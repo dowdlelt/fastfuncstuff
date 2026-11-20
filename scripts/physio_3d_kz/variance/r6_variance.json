@@ -1,0 +1,64 @@
+{
+ "run": "r6",
+ "tr": 3.5,
+ "nt": 225,
+ "n_vox": 789999,
+ "null_from": "r3",
+ "task": true,
+ "real": {
+  "cardiac": {
+   "frac_p001": 0.0,
+   "median_partial_r2": 0.0,
+   "p90_partial_r2": 0.0,
+   "expected_frac_p001": 0.001
+  },
+  "respiration": {
+   "frac_p001": 0.28452061331723205,
+   "median_partial_r2": 0.047026994764061386,
+   "p90_partial_r2": 0.2121129209403211,
+   "expected_frac_p001": 0.001
+  },
+  "rvt": {
+   "frac_p001": 0.017763313624447625,
+   "median_partial_r2": 0.026239806080490514,
+   "p90_partial_r2": 0.06005496675561525,
+   "expected_frac_p001": 0.001
+  },
+  "all_physio": {
+   "frac_p001": 0.2587231123077371,
+   "median_partial_r2": 0.07646819749587544,
+   "p90_partial_r2": 0.24705450359689016,
+   "expected_frac_p001": 0.001
+  },
+  "tsnr_gain_median_pct": 1.701335982812613,
+  "tsnr_gain_p90_pct": 12.634336948394775
+ },
+ "null": {
+  "cardiac": {
+   "frac_p001": 0.0,
+   "median_partial_r2": 0.0,
+   "p90_partial_r2": 0.0,
+   "expected_frac_p001": 0.001
+  },
+  "respiration": {
+   "frac_p001": 0.0005632918522681674,
+   "median_partial_r2": 0.01613978282705847,
+   "p90_partial_r2": 0.0376189147818902,
+   "expected_frac_p001": 0.001
+  },
+  "rvt": {
+   "frac_p001": 0.0012924066992489865,
+   "median_partial_r2": 0.022319201331722844,
+   "p90_partial_r2": 0.04746684868513585,
+   "expected_frac_p001": 0.001
+  },
+  "all_physio": {
+   "frac_p001": 0.0009037986124033068,
+   "median_partial_r2": 0.040768150964202936,
+   "p90_partial_r2": 0.07177962495550864,
+   "expected_frac_p001": 0.001
+  },
+  "tsnr_gain_median_pct": -0.18727819682722302,
+  "tsnr_gain_p90_pct": 1.8315553665161133
+ }
+}

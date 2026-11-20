@@ -1,0 +1,254 @@
+[
+ {
+  "session": "20260602_OHBMPilot02_ses01",
+  "protocol": "run01_fov208_reg10k_2.3x5z3_SKIP_BW1602_ES0p77_1708TR_rslh",
+  "shape": [
+   130,
+   130,
+   80,
+   158
+  ],
+  "tr": 1.708,
+  "tes": [
+   7.92,
+   25.02,
+   42.12
+  ],
+  "mags": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260602_OHBMPilot02_ses01/sorted/102_run01_fov208_reg10k_2.3x5z3_SKIP_BW1602_ES0p77_1708TR_E00_S00_M.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260602_OHBMPilot02_ses01/sorted/104_run01_fov208_reg10k_2.3x5z3_SKIP_BW1602_ES0p77_1708TR_E01_S00_M_e2.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260602_OHBMPilot02_ses01/sorted/106_run01_fov208_reg10k_2.3x5z3_SKIP_BW1602_ES0p77_1708TR_E02_S00_M_e3.nii.gz"
+  ],
+  "phases": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260602_OHBMPilot02_ses01/sorted/103_run01_fov208_reg10k_2.3x5z3_SKIP_BW1602_ES0p77_1708TR_E00_S00_P_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260602_OHBMPilot02_ses01/sorted/105_run01_fov208_reg10k_2.3x5z3_SKIP_BW1602_ES0p77_1708TR_E01_S00_P_e2_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260602_OHBMPilot02_ses01/sorted/107_run01_fov208_reg10k_2.3x5z3_SKIP_BW1602_ES0p77_1708TR_E02_S00_P_e3_ph.nii.gz"
+  ],
+  "rz": 5,
+  "ry": 3,
+  "pf": 0.875,
+  "vox": 1.6
+ },
+ {
+  "session": "20260605_OHBMPilot01_ses-02",
+  "protocol": "A02Db_reg10_longbino_5e-1.4x3z1_1540TR_2mm",
+  "shape": [
+   100,
+   100,
+   66,
+   180
+  ],
+  "tr": 1.54,
+  "tes": [
+   7.62,
+   20.52,
+   33.42,
+   46.32,
+   59.22
+  ],
+  "mags": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/110_A02Db_reg10_longbino_5e-1.4x3z1_1540TR_2mm_RR_RR_E00_M.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/111_A02Db_reg10_longbino_5e-1.4x3z1_1540TR_2mm_RR_RR_E01_M_e2.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/112_A02Db_reg10_longbino_5e-1.4x3z1_1540TR_2mm_RR_RR_E02_M_e3.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/113_A02Db_reg10_longbino_5e-1.4x3z1_1540TR_2mm_RR_RR_E03_M_e4.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/114_A02Db_reg10_longbino_5e-1.4x3z1_1540TR_2mm_RR_RR_E04_M_e5.nii.gz"
+  ],
+  "phases": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/105_A02Db_reg10_longbino_5e-1.4x3z1_1540TR_2mm_RR_E00_P_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/106_A02Db_reg10_longbino_5e-1.4x3z1_1540TR_2mm_RR_E01_P_e2_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/107_A02Db_reg10_longbino_5e-1.4x3z1_1540TR_2mm_RR_E02_P_e3_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/108_A02Db_reg10_longbino_5e-1.4x3z1_1540TR_2mm_RR_E03_P_e4_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/109_A02Db_reg10_longbino_5e-1.4x3z1_1540TR_2mm_RR_E04_P_e5_ph.nii.gz"
+  ],
+  "rz": 3,
+  "ry": 4,
+  "pf": 0.875,
+  "vox": 2
+ },
+ {
+  "session": "20260605_OHBMPilot01_ses-02",
+  "protocol": "run1_A01D_reg10_fatsat_5e-1.4x3z1_1700TR_2mm",
+  "shape": [
+   100,
+   100,
+   66,
+   158
+  ],
+  "tr": 1.7,
+  "tes": [
+   7.45,
+   20.35,
+   33.25,
+   46.15,
+   59.05
+  ],
+  "mags": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/039_run1_A01D_reg10_fatsat_5e-1.4x3z1_1700TR_2mm_E00_M.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/041_run1_A01D_reg10_fatsat_5e-1.4x3z1_1700TR_2mm_E01_M_e2.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/043_run1_A01D_reg10_fatsat_5e-1.4x3z1_1700TR_2mm_E02_M_e3.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/045_run1_A01D_reg10_fatsat_5e-1.4x3z1_1700TR_2mm_E03_M_e4.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/047_run1_A01D_reg10_fatsat_5e-1.4x3z1_1700TR_2mm_E04_M_e5.nii.gz"
+  ],
+  "phases": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/040_run1_A01D_reg10_fatsat_5e-1.4x3z1_1700TR_2mm_E00_P_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/042_run1_A01D_reg10_fatsat_5e-1.4x3z1_1700TR_2mm_E01_P_e2_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/044_run1_A01D_reg10_fatsat_5e-1.4x3z1_1700TR_2mm_E02_P_e3_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/046_run1_A01D_reg10_fatsat_5e-1.4x3z1_1700TR_2mm_E03_P_e4_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/048_run1_A01D_reg10_fatsat_5e-1.4x3z1_1700TR_2mm_E04_P_e5_ph.nii.gz"
+  ],
+  "rz": 3,
+  "ry": 4,
+  "pf": 0.875,
+  "vox": 2
+ },
+ {
+  "session": "20260605_OHBMPilot01_ses-02",
+  "protocol": "run1_B20R1_FatSat_reg10_2.2x6z3_SS_BW1756_TR1723",
+  "shape": [
+   126,
+   126,
+   72,
+   150
+  ],
+  "tr": 1.723,
+  "tes": [
+   10.6,
+   30.8,
+   51.0
+  ],
+  "mags": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/115_run1_B20R1_FatSat_reg10_2.2x6z3_SS_BW1756_TR1723_RR_E00_S00_M.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/117_run1_B20R1_FatSat_reg10_2.2x6z3_SS_BW1756_TR1723_RR_E01_S00_M_e2.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/119_run1_B20R1_FatSat_reg10_2.2x6z3_SS_BW1756_TR1723_RR_E02_S00_M_e3.nii.gz"
+  ],
+  "phases": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/116_run1_B20R1_FatSat_reg10_2.2x6z3_SS_BW1756_TR1723_RR_E00_S00_P_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/118_run1_B20R1_FatSat_reg10_2.2x6z3_SS_BW1756_TR1723_RR_E01_S00_P_e2_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260605_OHBMPilot01_ses-02/120_run1_B20R1_FatSat_reg10_2.2x6z3_SS_BW1756_TR1723_RR_E02_S00_P_e3_ph.nii.gz"
+  ],
+  "rz": 6,
+  "ry": 2,
+  "pf": 0.875,
+  "vox": 1.6
+ },
+ {
+  "session": "20260607_OHBMPilot03_ses-01",
+  "protocol": "run1_ep2.7A02Dz_Linear_PCint_reg50k_bin121_3e-1.4x3z1_1120TR_2mm",
+  "shape": [
+   100,
+   100,
+   78,
+   440
+  ],
+  "tr": 1.1,
+  "tes": [
+   6.79,
+   19.69,
+   32.59
+  ],
+  "mags": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260607_OHBMPilot03_ses-01/058_run1_ep2.7A02Dz_Linear_PCint_reg50k_bin121_3e-1.4x3z1_1120_E00_M.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260607_OHBMPilot03_ses-01/060_run1_ep2.7A02Dz_Linear_PCint_reg50k_bin121_3e-1.4x3z1_1120_E01_M_e2.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260607_OHBMPilot03_ses-01/062_run1_ep2.7A02Dz_Linear_PCint_reg50k_bin121_3e-1.4x3z1_1120_E02_M_e3.nii.gz"
+  ],
+  "phases": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260607_OHBMPilot03_ses-01/059_run1_ep2.7A02Dz_Linear_PCint_reg50k_bin121_3e-1.4x3z1_1120_E00_P_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260607_OHBMPilot03_ses-01/061_run1_ep2.7A02Dz_Linear_PCint_reg50k_bin121_3e-1.4x3z1_1120_E01_P_e2_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260607_OHBMPilot03_ses-01/063_run1_ep2.7A02Dz_Linear_PCint_reg50k_bin121_3e-1.4x3z1_1120_E02_P_e3_ph.nii.gz"
+  ],
+  "rz": 3,
+  "ry": 4,
+  "pf": 0.875,
+  "vox": 2
+ },
+ {
+  "session": "20260607_OHBMPilot03_ses-01",
+  "protocol": "E01Rb_1p25_2e-4.2x6z_2650TR_reg1k_grappa",
+  "shape": [
+   160,
+   160,
+   114,
+   170
+  ],
+  "tr": 2.65,
+  "tes": [
+   8.4,
+   22.5,
+   36.6
+  ],
+  "mags": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260607_OHBMPilot03_ses-01/083_E01Rb_1p25_2e-4.2x6z_2650TR_reg1k_grappa_E00_S00_M.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260607_OHBMPilot03_ses-01/084_E01Rb_1p25_2e-4.2x6z_2650TR_reg1k_grappa_E01_S00_M_e2.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260607_OHBMPilot03_ses-01/085_E01Rb_1p25_2e-4.2x6z_2650TR_reg1k_grappa_E02_S00_M_e3.nii.gz"
+  ],
+  "phases": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260607_OHBMPilot03_ses-01/086_E01Rb_1p25_2e-4.2x6z_2650TR_reg1k_grappa_RR_E00_S00_P_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260607_OHBMPilot03_ses-01/087_E01Rb_1p25_2e-4.2x6z_2650TR_reg1k_grappa_RR_E01_S00_P_e2_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260607_OHBMPilot03_ses-01/088_E01Rb_1p25_2e-4.2x6z_2650TR_reg1k_grappa_RR_E02_S00_P_e3_ph.nii.gz"
+  ],
+  "rz": 6,
+  "ry": 2,
+  "pf": 0.875,
+  "vox": 1.25
+ },
+ {
+  "session": "20260609_OHBMPilot04_ses-01",
+  "protocol": "run1_E02Da_reg100_bin121_3e-4.2x6z3_3500TR_1p25iso",
+  "shape": [
+   160,
+   160,
+   114,
+   225
+  ],
+  "tr": 3.5,
+  "tes": [
+   7.61,
+   21.71,
+   35.81
+  ],
+  "mags": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260609_OHBMPilot04_ses-01/049_run1_E02Da_reg100_bin121_3e-4.2x6z3_3500TR_1p25iso_E00_M.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260609_OHBMPilot04_ses-01/051_run1_E02Da_reg100_bin121_3e-4.2x6z3_3500TR_1p25iso_E01_M_e2.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260609_OHBMPilot04_ses-01/053_run1_E02Da_reg100_bin121_3e-4.2x6z3_3500TR_1p25iso_E02_M_e3.nii.gz"
+  ],
+  "phases": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260609_OHBMPilot04_ses-01/050_run1_E02Da_reg100_bin121_3e-4.2x6z3_3500TR_1p25iso_E00_P_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260609_OHBMPilot04_ses-01/052_run1_E02Da_reg100_bin121_3e-4.2x6z3_3500TR_1p25iso_E01_P_e2_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260609_OHBMPilot04_ses-01/054_run1_E02Da_reg100_bin121_3e-4.2x6z3_3500TR_1p25iso_E02_P_e3_ph.nii.gz"
+  ],
+  "rz": 6,
+  "ry": 2,
+  "pf": 0.875,
+  "vox": 1.25
+ },
+ {
+  "session": "20260609_OHBMPilot04_ses-01",
+  "protocol": "run2_E02Da_reg100_bin121_3e-4.2x6z3_3500TR_1p25iso",
+  "shape": [
+   160,
+   160,
+   114,
+   209
+  ],
+  "tr": 3.5,
+  "tes": [
+   7.61,
+   21.71,
+   35.81
+  ],
+  "mags": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260609_OHBMPilot04_ses-01/055_run2_E02Da_reg100_bin121_3e-4.2x6z3_3500TR_1p25iso_E00_M.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260609_OHBMPilot04_ses-01/057_run2_E02Da_reg100_bin121_3e-4.2x6z3_3500TR_1p25iso_E01_M_e2.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260609_OHBMPilot04_ses-01/059_run2_E02Da_reg100_bin121_3e-4.2x6z3_3500TR_1p25iso_E02_M_e3.nii.gz"
+  ],
+  "phases": [
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260609_OHBMPilot04_ses-01/056_run2_E02Da_reg100_bin121_3e-4.2x6z3_3500TR_1p25iso_E00_P_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260609_OHBMPilot04_ses-01/058_run2_E02Da_reg100_bin121_3e-4.2x6z3_3500TR_1p25iso_E01_P_e2_ph.nii.gz",
+   "/mnt/belegost/Data/dicom_data/OHBMPILOT/20260609_OHBMPilot04_ses-01/060_run2_E02Da_reg100_bin121_3e-4.2x6z3_3500TR_1p25iso_E02_P_e3_ph.nii.gz"
+  ],
+  "rz": 6,
+  "ry": 2,
+  "pf": 0.875,
+  "vox": 1.25
+ }
+]
