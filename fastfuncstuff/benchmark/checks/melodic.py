@@ -40,6 +40,7 @@ import numpy as np
 from ..report_spec import Metric, ReportSpec
 from .base import (
     Check,
+    NotApplicableError,
     UnitResult,
     cpu_threads,
     ffs_threads,
@@ -132,7 +133,8 @@ class MelodicCheck(Check):
         means = volume_means(src)
         start = first_steady_volume(means)
         if len(means) - start < MIN_VOLUMES:
-            raise ValueError(f"only {len(means) - start} steady volumes (< {MIN_VOLUMES})")
+            # a short reverse-PE reference saved as _bold (ds003540 acq-MB3PA, 8 volumes)
+            raise NotApplicableError(f"only {len(means) - start} steady volumes (< {MIN_VOLUMES})")
         block, mean = work / "block.nii.gz", work / "mean.nii.gz"
         mask_p, smooth = work / "mask.nii.gz", work / "smooth.nii.gz"
         timed(["3dTcat", "-overwrite", "-prefix", str(block), f"{src}[{start}..$]"], work, log)
@@ -147,9 +149,14 @@ class MelodicCheck(Check):
         env = {**os.environ, "FSLOUTPUTTYPE": "NIFTI_GZ"}
 
         def melodic(out: Path, dim: list[str]) -> float:
-            return timed(["melodic", "-i", str(smooth), "-o", str(out), "-m", str(mask_p),
-                          "--nobet", f"--tr={tr:g}", *dim, "--Oall"],
-                         work, log, timeout_s=self.timeout_s, env=env)  # fmt: skip
+            t = timed(["melodic", "-i", str(smooth), "-o", str(out), "-m", str(mask_p),
+                       "--nobet", f"--tr={tr:g}", *dim, "--Oall"],
+                      work, log, timeout_s=self.timeout_s, env=env)  # fmt: skip
+            # MELODIC can report an error and still exit 0; say what it printed
+            if not (out / "melodic_IC.nii.gz").exists():
+                tail = "".join(log.read_text().splitlines(keepends=True)[-25:])
+                raise RuntimeError(f"melodic exited 0 but wrote no melodic_IC.nii.gz:\n{tail}")
+            return t
 
         ref, rep = work / "ref.ica", work / "ref_repeat.ica"
         res.timings.append(("ref", "cpu", melodic(ref, []), threads))
@@ -173,11 +180,13 @@ class MelodicCheck(Check):
                 raise FileNotFoundError(f"ffs_ica wrote no *_ica_zmaps.nii.gz under {d}")
             zmaps[side] = found[0]
 
-        m: dict[str, float | None] = {}
-        for tag, path in (("ffs", zmaps["ffs"]), ("ref_repeat", rep / "melodic_IC.nii.gz")):
-            m.update(
-                {f"{k}_{tag}": v for k, v in match_components(ic_ref, _maps(path, mask)).items()}
-            )
+        scores = {tag: match_components(ic_ref, _maps(path, mask))
+                  for tag, path in (("ffs", zmaps["ffs"]),
+                                    ("ref_repeat", rep / "melodic_IC.nii.gz"))}  # fmt: skip
+        # ffs beside the MELODIC ceiling, metric by metric: the run log shows the first few
+        m: dict[str, float | None] = {
+            f"{k}_{tag}": scores[tag][k] for k in scores["ffs"] for tag in scores
+        }
         n_ffs = _maps(zmaps["ffs_default"], mask).shape[0]
         res.metrics["reference"] = m
         res.metrics["intrinsic"] = {

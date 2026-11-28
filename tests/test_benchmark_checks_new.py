@@ -348,3 +348,21 @@ def test_moco_cbv_unit_uses_vaso_and_never_no_vaso(tmp_path, monkeypatch):
     assert res.provenance["vaso"]["n_noise"] == 2
     assert "nulled_motion_min_r" in res.metrics["reference"]
     assert "bold_motion_min_r" in res.metrics["reference"]
+
+
+def test_melodic_short_run_is_not_applicable(tmp_path):
+    """A reverse-PE reference saved as _bold (8 volumes) is excluded, not failed."""
+    import nibabel as nib
+    import pytest
+
+    from fastfuncstuff.benchmark.checks.base import NotApplicableError
+    from fastfuncstuff.benchmark.checks.melodic import MelodicCheck
+
+    rng = np.random.default_rng(0)
+    img = tmp_path / "sub-01_task-rest_acq-MB3PA_bold.nii.gz"
+    data = (1000 + rng.normal(0, 5, (8, 8, 6, 8))).astype(np.float32)
+    nib.Nifti1Image(data, np.eye(4)).to_filename(img)
+    chk = MelodicCheck()
+    chk.curation = {}
+    with pytest.raises(NotApplicableError):
+        chk.run({}, {img.name: img}, tmp_path / "w", "cpu")
