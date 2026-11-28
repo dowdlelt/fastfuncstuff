@@ -1393,6 +1393,111 @@ def _cmass_partial_normals(
     return normals
 
 
+def _partial_slab_cmass_shift(
+    base: Tensor,
+    source: Tensor,
+    base_affine: np.ndarray,
+    source_affine: np.ndarray,
+    normals: list[np.ndarray],
+) -> tuple[np.ndarray, list[float]]:
+    """Center-of-mass shift (base voxels) for a partial-FOV source slab.
+
+    A partial slab cannot be centred against the whole-brain base centroid along *any*
+    axis: an occipital coronal slab sits ~45 mm inferior to the whole brain's I-S centroid,
+    so dropping only the slab normal still drags the slab far away along the in-plane axes.
+    Conversely, a separate-session slab whose header starts outside the brain along the
+    slab normal has near-zero overlap and cannot climb into the brain without a nudge.
+
+    For each orthonormal partial direction ``q``:
+      1. If the source FOV already overlaps at least half its own thickness with the base
+         brain along ``q``, keep the header placement (shift 0 along ``q``).
+      2. Otherwise (the header missed the brain along ``q``), shift along ``q`` by the
+         minimum distance that brings the source FOV inside the base brain boundary.
+      3. Restrict the base centroid to voxels inside the slab's resulting band along every
+         partial direction, and take the in-plane centroid shift against *that* slice of
+         the base rather than the whole brain.
+
+    Returns ``(shift_base_vox, clamp_shifts_mm)``.
+    """
+    ab_full = np.asarray(base_affine, dtype=np.float64)
+    as_full = np.asarray(source_affine, dtype=np.float64)
+    ab = ab_full[:3, :3]
+    a_s = as_full[:3, :3]
+
+    basis: list[np.ndarray] = []
+    for n in normals:
+        v = np.asarray(n, dtype=np.float64) - sum(
+            (np.asarray(n, dtype=np.float64) @ q) * q for q in basis
+        )
+        nv = float(np.linalg.norm(v))
+        if nv > 1e-6:
+            basis.append(v / nv)
+
+    nz_b = (base != 0).nonzero(as_tuple=False)
+    if nz_b.shape[0] == 0 or not basis:
+        return np.zeros(3, dtype=np.float64), []
+
+    step = max(1, nz_b.shape[0] // 200_000)
+    nz_sub = nz_b[::step]
+    w_b = base[nz_sub[:, 0], nz_sub[:, 1], nz_sub[:, 2]].abs().cpu().double().numpy()
+    pts_b = nz_sub.cpu().flip(-1).double().numpy() @ ab.T + ab_full[:3, 3]
+
+    # Source FOV corners in world mm (source tensors are (z, y, x))
+    sz, sy, sx = source.shape[-3:]
+    corners_ijk = np.array(
+        [
+            [x, y, z]
+            for x in (0.0, float(sx - 1))
+            for y in (0.0, float(sy - 1))
+            for z in (0.0, float(sz - 1))
+        ],
+        dtype=np.float64,
+    )
+    corners_w = corners_ijk @ a_s.T + as_full[:3, 3]
+
+    clamp_shifts: list[float] = []
+    in_band = np.ones(pts_b.shape[0], dtype=bool)
+    for q in basis:
+        pb = pts_b @ q
+        b_lo, b_hi = float(np.percentile(pb, 1.0)), float(np.percentile(pb, 99.0))
+        ps = corners_w @ q
+        s_lo, s_hi = float(ps.min()), float(ps.max())
+        s_len = max(s_hi - s_lo, 1e-6)
+        ov = max(0.0, min(s_hi, b_hi) - max(s_lo, b_lo))
+        if ov < 0.5 * s_len:
+            if s_lo < b_lo:
+                # Pull source inward from past the low edge (base->source sign: s_lo - b_lo < 0)
+                sh_q = s_lo - b_lo
+                if s_hi - sh_q > b_hi:
+                    sh_q = 0.5 * ((s_lo + s_hi) - (b_lo + b_hi))
+            else:
+                sh_q = s_hi - b_hi
+                if s_lo - sh_q < b_lo:
+                    sh_q = 0.5 * ((s_lo + s_hi) - (b_lo + b_hi))
+        else:
+            sh_q = 0.0
+        clamp_shifts.append(sh_q)
+        band_lo = s_lo - sh_q
+        band_hi = s_hi - sh_q
+        in_band &= (pb >= band_lo) & (pb <= band_hi)
+
+    c_src_ijk = _center_of_mass(source).cpu().double().numpy()
+    c_src_w = a_s @ c_src_ijk + as_full[:3, 3]
+
+    if int(in_band.sum()) >= 100 and float(w_b[in_band].sum()) > 1e-10:
+        w_sel = w_b[in_band]
+        c_base_w = (pts_b[in_band] * w_sel[:, None]).sum(axis=0) / w_sel.sum()
+    else:
+        c_base_w = (pts_b * w_b[:, None]).sum(axis=0) / max(float(w_b.sum()), 1e-10)
+
+    diff_mm = c_src_w - c_base_w
+    for q in basis:
+        diff_mm = diff_mm - (diff_mm @ q) * q
+    for q, sh_q in zip(basis, clamp_shifts, strict=True):
+        diff_mm = diff_mm + sh_q * q
+    return np.linalg.solve(ab, diff_mm), clamp_shifts
+
+
 def _drop_along(shift_vox: np.ndarray, base_affine: np.ndarray, normals: list) -> np.ndarray:
     """Remove the components of a base-voxel shift along world directions ``normals``."""
     ab = np.asarray(base_affine, float)[:3, :3]
@@ -3376,27 +3481,42 @@ def _prepare_grid(
             t = cmass_shift
             print(f"  Direct cmass shift: dx={t[0]:.2f}, dy={t[1]:.2f}, dz={t[2]:.2f} voxels")
     elif config.cmass and config.init_matrix is None:
-        translation = _cmass_translation(base, source_native, grid_matrix=grid_matrix)
-        cmass_shift = translation.cpu().numpy()
-        if grid_matrix is not None and config.cmass_partial_frac > 0:
-            assert base_header is not None and source_header is not None
-            normals = _cmass_partial_normals(
+        normals = (
+            _cmass_partial_normals(
                 base, source_native.shape, base_header["affine"], source_header["affine"],
                 config.cmass_partial_frac,
-            )  # fmt: skip
-            if normals:
-                if verb >= 1:
-                    names = []
-                    for n in normals:
-                        j = int(np.argmax(np.abs(n)))
-                        tilt = float(np.degrees(np.arccos(min(1.0, abs(n[j])))))
-                        names.append(
-                            ("L-R", "A-P", "I-S")[j]
-                            + (f" (tilted {tilt:.0f} deg)" if tilt >= 2 else "")
-                        )
-                    print(f"  Center-of-mass: the source covers only part of the base along "
-                          f"{', '.join(names)}; no shift along it")  # fmt: skip
-                cmass_shift = _drop_along(cmass_shift, base_header["affine"], normals)
+            )
+            if grid_matrix is not None and config.cmass_partial_frac > 0
+            else []
+        )  # fmt: skip
+        if normals:
+            assert base_header is not None and source_header is not None
+            cmass_shift, clamp_mm = _partial_slab_cmass_shift(
+                base, source_native, base_header["affine"], source_header["affine"], normals
+            )
+            if verb >= 1:
+                names = []
+                for n in normals:
+                    j = int(np.argmax(np.abs(n)))
+                    tilt = float(np.degrees(np.arccos(min(1.0, abs(n[j])))))
+                    names.append(
+                        ("L-R", "A-P", "I-S")[j]
+                        + (f" (tilted {tilt:.0f} deg)" if tilt >= 2 else "")
+                    )
+                clamped = [f"{v:+.1f} mm" for v in clamp_mm if abs(v) > 0.5]
+                if clamped:
+                    print(
+                        f"  Center-of-mass: partial along {', '.join(names)} and outside "
+                        f"base brain; nudged inward ({', '.join(clamped)})"
+                    )
+                else:
+                    print(
+                        f"  Center-of-mass: the source covers only part of the base along "
+                        f"{', '.join(names)}; no shift along it (in-plane matched to slab band)"
+                    )
+        else:
+            translation = _cmass_translation(base, source_native, grid_matrix=grid_matrix)
+            cmass_shift = translation.cpu().numpy()
         if verb >= 1:
             t = cmass_shift
             print(f"  Center-of-mass shift: dx={t[0]:.2f}, dy={t[1]:.2f}, dz={t[2]:.2f} voxels")
@@ -3448,10 +3568,16 @@ def _prepare_grid(
             n = int(inside.sum().item())
             print(f"  Base mask: {n}/{inside.numel()} voxels ({100.0 * n / inside.numel():.1f}%)")
 
-    # Apply source validity mask to weight (exclude base voxels outside source)
+    # Apply source validity mask to weight (exclude base voxels outside source).
+    # Guard: if the start pose misses the base brain (< 2000 overlapping weight voxels),
+    # clipping weight to source_validity would starve _build_sample_set and fall back to
+    # full-volume Adam on a flat zero cost. Keep brain_weight so the coarse search can
+    # still run subsampled and see the brain.
     brain_weight = weight if weight is not None else (base != 0).float()
     if source_validity is not None and weight is not None:
-        weight = weight * source_validity.float()
+        masked_weight = weight * source_validity.float()
+        if int((masked_weight > 0).sum().item()) >= 2000:
+            weight = masked_weight
 
     # Source automask: restrict the SOURCE to its own object, the way AFNI does
     # (the source automask is applied to the source data, never to the base
@@ -3979,11 +4105,28 @@ def _header_or_cmass_start(
             )
 
     c_cmass, c_hdr = _start_cost(setup), _start_cost(hdr)
+
+    # Check whether the header start actually overlaps the base brain. When a separate-
+    # session slab sits outside the brain (e.g. <1% of its FOV hits brain weight while
+    # cmass brings it onto the brain), the header start has no real overlap to score and
+    # should not win by noise.
+    def _overlap_stats(stp: _GridSetup) -> tuple[int, float]:
+        if stp.start_footprint is None or stp.brain_weight is None:
+            return int((stp.base != 0).sum().item()), 1.0
+        n_sv = int(stp.start_footprint.sum().item())
+        n_ov = int(((stp.brain_weight > 0) & stp.start_footprint).sum().item())
+        return n_ov, n_ov / max(n_sv, 1)
+
+    hdr_ov, hdr_frac = _overlap_stats(hdr)
+    cm_ov, cm_frac = _overlap_stats(setup)
+    hdr_missed = (hdr_ov < 2000 or hdr_frac < 0.01) and cm_ov >= max(2000, 5 * hdr_ov)
     # The headers are the prior; cmass is a guess from two centroids. On ds003427
     # sub-05 a 2.5% start-cost edge sent cmass 29 mm off, while correct header
     # starts won by 1.4-9x, so cmass has to win clearly.
     if config.force_start is not None:
         use_hdr = config.force_start == "headers"
+    elif hdr_missed:
+        use_hdr = False
     else:
         use_hdr = not _cmass_wins(c_cmass, c_hdr)
     if verb >= 1:
