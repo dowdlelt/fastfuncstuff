@@ -167,3 +167,42 @@ def test_accuracy_prefers_a_complete_run_over_a_later_ffs_only_one(tmp_path):
     allruns, df, tim = load_check(root, "toy")
     assert len(allruns) == 2 and df.iloc[0]["truth.err_ffs"] == 0.2
     assert set(tim.device) == {"cpu", "cuda"}
+
+
+def test_stale_marker_ignores_benchmark_check_modules(tmp_path, monkeypatch):
+    """Editing a benchmark check or report spec must not mark units stale; only changes
+    to the tool's own code should."""
+    from fastfuncstuff.benchmark import report as R
+    from fastfuncstuff.benchmark.checks.moco import MocoCheck
+
+    # tool_code strips fastfuncstuff.benchmark.* so code_files contains only tool code
+    entries = R.tool_code(MocoCheck.report.code)
+    assert entries == ("fastfuncstuff.cli.moco",)
+    files = R.code_files(entries)
+    assert files and not any(f.startswith("fastfuncstuff/benchmark/") for f in files)
+
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("moco", "dsA", [({"sub": "01"}, ["x"]), ({"sub": "02"}, ["y"])])
+    u1, u2 = wl.claim_next()["id"], wl.claim_next()["id"]
+    _run(wl, u1, "sha_old", 0.1, "cpu", "EPYC")
+    time.sleep(0.01)
+    _run(wl, u2, "sha_new", 0.1, "cpu", "EPYC")
+    wl.close()
+
+    seen_files: list[tuple[str, ...]] = []
+
+    def fake_changed(old, new, f):
+        seen_files.append(f)
+        if old == new:
+            return False
+        # Pretend only fastfuncstuff/benchmark/checks/moco.py changed between sha_old and sha_new
+        return any(p.startswith("fastfuncstuff/benchmark/") for p in f)
+
+    monkeypatch.setattr(R, "code_changed", fake_changed)
+    monkeypatch.setattr(R, "commit_time", lambda s: 2.0 if s == "sha_new" else 1.0)
+    _, df, _ = R.load_check(root, "moco", MocoCheck.report.code)
+    assert not df["stale"].any()
+    assert seen_files and all(
+        not any(p.startswith("fastfuncstuff/benchmark/") for p in f) for f in seen_files
+    )

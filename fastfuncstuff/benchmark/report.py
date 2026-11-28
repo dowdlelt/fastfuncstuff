@@ -133,6 +133,16 @@ def _module_file(mod: str) -> Path | None:
     return None
 
 
+def tool_code(code: tuple[str, ...]) -> tuple[str, ...]:
+    """Restrict ``ReportSpec.code`` to the tool's own modules.
+
+    Benchmark check/scorer modules are tracked separately by ``scorer.check_hash``;
+    including them here would mark every unit stale whenever a report spec or scorer
+    is edited even though no tool code changed.
+    """
+    return tuple(m for m in code if not m.startswith("fastfuncstuff.benchmark."))
+
+
 @cache
 def code_files(entries: tuple[str, ...]) -> tuple[str, ...]:
     """Repo files the entry modules import. Every import of an entry module counts (CLIs
@@ -209,7 +219,8 @@ def load_check(
     # commit date first; a commit git does not know falls back to when its runs finished
     last = latest.groupby("ffs.ffs_sha").finished_at.max()
     head = max(shas, key=lambda s: (commit_time(s), last[s])) if shas else None
-    files = code_files(tuple(code)) if code else ()
+    tool_entries = tool_code(tuple(code))
+    files = code_files(tool_entries) if tool_entries else ()
     latest["stale"] = [
         code_changed(s if isinstance(s, str) else None, head, files) if files else s != head
         for s in latest["ffs.ffs_sha"]
