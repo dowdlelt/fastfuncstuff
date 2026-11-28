@@ -11,6 +11,10 @@ Arms:
   nonlinear backend: optiwarp_hs (the autoproc default) and qwarp with -type MNI_T1a, and
   formwarp with ANTs' own SyN stage flag for flag (it reproduces antsRegistration's SyN),
   from the same brain extraction as ANTs.
+- FireANTs SyN (GPU), on CUDA hosts where it is installed: from the same ffs affine as the
+  ffs backends, so it is judged as a nonlinear engine against the same affine
+  (``fastfuncstuff.benchmark.fireants_mni``). It is a CUDA-first package, and its MPS/CPU
+  paths are untested, so other hosts skip it rather than time it off its design target.
 ANTs and ffs share a strip neither made, so their comparison is registration only; @SSwarper
 is judged whole, strip included, because that is how it is used.
 
@@ -77,7 +81,13 @@ ANTS_STAGES = [
     "-t", "SyN[0.1,3,0]", "-m", "CC[{T},{S},1,4]", "-c", "[100x70x50x20,1e-6,10]",
     "-f", "8x4x2x1", "-s", "3x2x1x0vox",
 ]  # fmt: skip
-TOOLS = ("sswarper", "ants", *FFS_NL)
+TOOLS = ("sswarper", "ants", "fireants", *FFS_NL)
+
+
+def _fireants_available(device: str) -> bool:
+    import importlib.util
+
+    return device.startswith("cuda") and importlib.util.find_spec("fireants") is not None
 
 
 def _group(sid: str) -> str:
@@ -102,12 +112,14 @@ class WarpMniCheck(Check):
     report = ReportSpec(
         summary="Subject T1 to the MNI152 2009 template: @SSwarper and ANTs SyN against the ffs chain "
         "(ffs_allineate, then each ffs warp tool); DKT31 manual labels follow each warp.",
-        tools={"sswarper": "@SSwarper", "ants": "ANTs SyN", "qwarp": "ffs_qwarp",
+        tools={"sswarper": "@SSwarper", "ants": "ANTs SyN", "fireants": "FireANTs SyN",
+               "qwarp": "ffs_qwarp",
                "optiwarp_hs": "ffs_optiwarp (hs)", "formwarp": "ffs_formwarp"},
-        timing={"ref": "@SSwarper", "ref_ants": "ANTs SyN", "ffs_affine": "ffs_allineate",
+        timing={"ref": "@SSwarper", "ref_ants": "ANTs SyN", "ref_fireants": "FireANTs SyN (on the ffs affine)",
+                "ffs_affine": "ffs_allineate",
                 "ffs_qwarp": "ffs_qwarp", "ffs_optiwarp_hs": "ffs_optiwarp (hs)",
                 "ffs_formwarp": "ffs_formwarp"},
-        references=("sswarper", "ants", "ref", "ref_ants"),
+        references=("sswarper", "ants", "fireants", "ref", "ref_ants", "ref_fireants"),
         metrics=(
             Metric("label_loss.label_vol_ratio_min_{tool}", "Smallest label kept (volume after warp / after affine)",
                    better="higher", line=0.5, line_label="lost",
@@ -120,7 +132,8 @@ class WarpMniCheck(Check):
             Metric("deformation.brain_dice_{tool}", "Brain mask Dice with the template", better="higher"),
         ),
         speedup=(("ffs_affine+ffs_qwarp", "ref"), ("ffs_affine+ffs_formwarp", "ref"),
-                 ("ffs_affine+ffs_optiwarp_hs", "ref"), ("ffs_affine+ffs_formwarp", "ref_ants")),
+                 ("ffs_affine+ffs_optiwarp_hs", "ref"), ("ffs_affine+ffs_formwarp", "ref_ants"),
+                 ("ffs_formwarp", "ref_fireants"), ("ffs_optiwarp_hs", "ref_fireants")),
         code=("fastfuncstuff.cli.allineate", "fastfuncstuff.cli.qwarp", "fastfuncstuff.cli.optiwarp", "fastfuncstuff.cli.formwarp", "fastfuncstuff.benchmark.checks.warp_mni"),
     )  # fmt: skip
     timeout_s = 4 * 3600.0
@@ -300,6 +313,26 @@ class WarpMniCheck(Check):
                 (d / "fit.timing.json", "keep"),
             ]
 
+        # -- FireANTs SyN from the same affine (GPU reference; needs no with_reference: ~25 s)
+        if _fireants_available(device):
+            import sys
+
+            d = work / "fireants"
+            d.mkdir(exist_ok=True)
+            warped, warp = d / "nl.nii.gz", d / "nl_WARP.nii.gz"
+            t = timed_cached(
+                [sys.executable, "-m", "fastfuncstuff.benchmark.fireants_mni", str(T), str(al),
+                 str(d / "nl"), device.replace(",", ":")],
+                d / "fit.timing.json", [warped, warp], work, log, timeout_s=self.timeout_s,
+            )  # fmt: skip
+            # same convention as the ffs sides: the shared affine is part of the user's cost
+            res.timings.append(("ref_fireants", dev, t + t_aff, 1))
+            judge("fireants", warped, afni_labels(d, f"{warp} {aff}"), afni_detj(d, warp),
+                  afni_affine_labels(d, aff))  # fmt: skip
+            res.artifacts += [(warp, "host"), (warped, "host"), (d / "fit.timing.json", "keep")]
+            res.provenance["ref_fireants"] = {"tool": "fireants", "version": _fireants_version(),
+                                              "input": "ffs affine (ffs_affine/brain_al)"}  # fmt: skip
+
         res.metrics["deformation"] = {f"{k}_{t}": v for t, m in per.items() for k, v in m.items()}
         res.metrics["label_loss"] = loss
         res.metrics["reference"] = {f"brain_dice_{t}": per[t]["brain_dice"] for t in per}
@@ -313,6 +346,15 @@ class WarpMniCheck(Check):
         return res
 
 
+def _fireants_version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("fireants")
+    except PackageNotFoundError:
+        return ""
+
+
 def cohort_scores(unit_dirs: list[Path], tools: tuple[str, ...] = TOOLS) -> dict[str, dict]:
     """Pairwise Dice of the subjects' manual labels in template space, per tool.
 
@@ -320,7 +362,12 @@ def cohort_scores(unit_dirs: list[Path], tools: tuple[str, ...] = TOOLS) -> dict
     subjects scores the mean Dice over the labels both carry; reports the mean, median and
     5th percentile over pairs, and the number of subjects."""
     out: dict[str, dict] = {}
-    folder = {"sswarper": "sswarper", "ants": "ants", **{t: f"ffs_{t}" for t in FFS_NL}}
+    folder = {
+        "sswarper": "sswarper",
+        "ants": "ants",
+        "fireants": "fireants",
+        **{t: f"ffs_{t}" for t in FFS_NL},
+    }
     for tool in tools:
         labs = [_load(u / folder[tool] / "labels_mni.nii.gz").astype(np.int32)
                 for u in unit_dirs if (u / folder[tool] / "labels_mni.nii.gz").exists()]  # fmt: skip
