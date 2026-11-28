@@ -423,15 +423,19 @@ def test_moco_cbv_unit_uses_vaso_and_never_no_vaso(tmp_path, monkeypatch):
     assert res.provenance["vaso"]["n_noise"] == 2
     assert "nulled_motion_min_r" in res.metrics["reference"]
     assert "bold_motion_min_r" in res.metrics["reference"]
+    assert moco_chk._is_cbv_path("sub-01_acq-0.8mm_run-01_cbv.nii.gz")
+    assert not moco_chk._is_cbv_path("sub-01_acq-0.8mm_run-01_bold.nii.gz")
 
 
-def test_allineate_report_scores_truth_judges_and_treats_ref_distance_as_context():
+def test_allineate_report_scores_truth_judges_and_gates_rms_when_ref_aligned():
     from fastfuncstuff.benchmark.checks.allineate import AllineateCheck
 
     metrics = AllineateCheck.report.metrics
     assert metrics[0].key == "truth.aligned_{tool}"
-    rms = next(m for m in metrics if m.key == "reference.affine_rms_mm")
-    assert rms.better == "none" and rms.line is None
+    rms_gated = next(m for m in metrics if m.key == "reference.affine_rms_when_ref_aligned_mm")
+    assert rms_gated.better == "lower" and rms_gated.line == 2.0
+    rms_ctx = next(m for m in metrics if m.key == "reference.affine_rms_mm")
+    assert rms_ctx.better == "none" and rms_ctx.line is None
 
 
 def test_melodic_short_run_is_not_applicable(tmp_path):

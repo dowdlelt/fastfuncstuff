@@ -68,8 +68,9 @@ class _RemlMode:
       where the last kept correlation is ~``corcut`` (remla.c:692).
     - **Grid filter**: drop grid points with ``0 < lam < corcut`` — AFNI folds
       these near-white cases into the ``a=b=0`` point (remla.c:1355).
-    - **Hierarchical ``ltop``**: use AFNI's coarser top level
-      (``min(log2(na), log2(nb)) - 2`` on *interval* counts; remla.c:1444).
+
+    (The hierarchical ``ltop`` interval formula in :func:`_arma_level_params`
+    matches AFNI in both modes.)
 
     This is a module-level singleton on purpose: corcut/mode are constants for a
     whole run, exactly as in the C reference. Set via :func:`set_afni_mode`.

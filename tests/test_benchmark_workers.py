@@ -42,6 +42,15 @@ def test_restricted_affinity_and_missing_topology(tmp_path):
     assert full_cpu_cores({4, 1, 5, 2, 6}, sysfs) == [[1, 5], [2, 6]]
     assert cpu_cores({0, 1}, str(tmp_path / "nowhere")) == [[0], [1]]
 
+    # Hybrid CPU: 2-thread P-cores (0,1 and 2,3) + 1-thread whole E-cores (4, 5).
+    # Dropping a split P-core (only 0 of {0,1}) must NOT drop the whole 1-thread E-cores.
+    hybrid = tmp_path / "hybrid"
+    for c, sibs in ((0, "0,1"), (1, "0,1"), (2, "2,3"), (3, "2,3"), (4, "4"), (5, "5")):
+        d = hybrid / f"cpu{c}" / "topology"
+        d.mkdir(parents=True)
+        (d / "thread_siblings_list").write_text(sibs + "\n")
+    assert full_cpu_cores({0, 2, 3, 4, 5}, str(hybrid)) == [[2, 3], [4], [5]]
+
 
 def test_default_workers_respects_the_cpu_quota():
     cores = [[i] for i in range(128)]  # a k8s node shows every core...

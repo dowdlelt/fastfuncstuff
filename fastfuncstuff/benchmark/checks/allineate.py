@@ -225,10 +225,14 @@ class AllineateCheck(Check):
                    better="higher", line=0.0,
                    note="Aligned EPI sampled 1.5 mm either side of the T1's WM boundary; "
                    "T2*-weighted GM is brighter, so a right fit reads positive."),
+            Metric("reference.affine_rms_when_ref_aligned_mm",
+                   "ffs vs align_epi_anat (ref aligned), RMS displacement (mm)",
+                   better="lower", line=2.0, line_label="2 mm", log=True,
+                   note="RMS distance between the two affines over the T1's brain voxels, "
+                   "restricted to units where align_epi_anat passed the tissue judge."),
             Metric("reference.affine_rms_mm", "ffs vs align_epi_anat, RMS displacement (mm)",
                    better="none", log=True,
-                   note="Context only: RMS distance between the two affines over the T1's brain "
-                   "voxels (align_epi_anat fails on some units, so distance alone is not an error)."),
+                   note="Context only: RMS distance across all units including ref failures."),
         ),
         speedup=(("ffs", "ref"),),
         difficulty=("data.epi_extent_min_mm", "EPI extent along its thinnest axis (mm)"),
@@ -367,6 +371,11 @@ class AllineateCheck(Check):
                 truth[f"epi_in_brain_{s}"] > IN_BRAIN_MIN and pf == pf and pf > POS_FRAC_MIN
             )
         res.metrics["truth"] = truth
+        res.metrics["reference"]["affine_rms_when_ref_aligned_mm"] = (
+            res.metrics["reference"]["affine_rms_mm"]
+            if truth["aligned_ref"] > 0.5
+            else float("nan")
+        )
         res.artifacts += [(out[s] / "allcost.txt", "keep") for s in out]
         res.artifacts += [(out[s] / "al.nii.gz", "regenerable") for s in out]
         res.artifacts += [(out[s] / "al.aff12.1D", "keep") for s in out]

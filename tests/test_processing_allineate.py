@@ -2211,3 +2211,30 @@ def test_partial_slab_cmass_nudges_off_brain_slab_inward():
     assert -37.0 <= shift[1] <= -33.0
     assert abs(shift[0]) < 1.5 and abs(shift[2]) < 1.5
     assert -37.0 <= clamp_mm[0] <= -33.0
+
+    # High-edge nudge: slab starting ahead of the brain (y=155..174, 15 mm past y=140)
+    s_aff_hi = np.eye(4)
+    s_aff_hi[1, 3] = 155.0
+    shift_hi, clamp_hi = _partial_slab_cmass_shift(base, src, b_aff, s_aff_hi, normals)
+    assert 33.0 <= shift_hi[1] <= 37.0
+    assert abs(shift_hi[0]) < 1.5 and abs(shift_hi[2]) < 1.5
+    assert 33.0 <= clamp_hi[0] <= 37.0
+
+
+def test_cli_allineate_fast_preserves_zz_pure_cost_finish():
+    """-fast skips optional Powell polish on plain costs, but +ZZ costs keep the
+    pure-cost finish pass unless the user explicitly passes -no_polish."""
+    from fastfuncstuff.cli.allineate import build_align_config, parse_args
+
+    base = torch.zeros(16, 16, 16)
+    hdr = {"affine": np.eye(4)}
+    dev = torch.device("cpu")
+
+    cfg_plain_fast, _, _ = build_align_config(parse_args(["-cost", "lpc", "-fast"]), base, hdr, dev)
+    cfg_zz_fast, _, _ = build_align_config(parse_args(["-cost", "lpc+ZZ", "-fast"]), base, hdr, dev)
+    cfg_zz_nopol, _, _ = build_align_config(
+        parse_args(["-cost", "lpc+ZZ", "-fast", "-no_polish"]), base, hdr, dev
+    )
+    assert cfg_plain_fast.powell_maxfev == 0
+    assert cfg_zz_fast.powell_maxfev == 500
+    assert cfg_zz_nopol.powell_maxfev == 0

@@ -717,10 +717,14 @@ Examples:
     speed_group = parser.add_argument_group("Speed/quality")
     speed_ex = speed_group.add_mutually_exclusive_group()
     speed_ex.add_argument(
-        "-superfast", action="store_true", help="Minimal: onepass, <=150 Adam iters, no Powell"
+        "-superfast",
+        action="store_true",
+        help="Minimal: onepass, <=150 Adam iters, no optional Powell polish (+ZZ still finishes on pure cost unless -no_polish)",
     )
     speed_ex.add_argument(
-        "-fast", action="store_true", help="Quick: <=300 Adam iters, no Powell polish"
+        "-fast",
+        action="store_true",
+        help="Quick: <=300 Adam iters, no optional Powell polish (+ZZ still finishes on pure cost unless -no_polish)",
     )
     speed_ex.add_argument(
         "-slow", action="store_true", help="Thorough: <=600/800 Adam iters, 2000 Powell evals"
@@ -945,13 +949,15 @@ def build_align_config(
     if args.superfast:
         adam_iters_2x = 150
         adam_iters_1x = 150
-        powell_maxfev = 0
+        if not _is_zz:
+            powell_maxfev = 0
         twopass = False
         preset = "superfast"
     elif args.fast:
         adam_iters_2x = 300
         adam_iters_1x = 300
-        powell_maxfev = 0
+        if not _is_zz:
+            powell_maxfev = 0
         preset = "fast"
     elif args.slow:
         adam_iters_2x = 600

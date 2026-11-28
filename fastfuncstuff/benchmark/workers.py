@@ -45,15 +45,10 @@ def pin_to(cpus: list[int]) -> None:
         os.sched_setaffinity(0, cpus)
 
 
-def cpu_cores(
+def _partition_cpu_cores(
     cpus: set[int] | None = None, sysfs: str = "/sys/devices/system/cpu"
-) -> list[list[int]]:
-    """Allowed logical CPUs grouped by physical core, in core order.
-
-    Reads each CPU's SMT siblings from sysfs; a CPU whose topology cannot be read is its
-    own core. Whole cores (all hardware siblings present in ``allowed``) come before any
-    split half-cores whose sibling lies outside the container's cpuset, so worker slots
-    do not silently inherit a half-core shared with another workload."""
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Partition allowed CPUs into ``(whole_cores, split_half_cores)`` in core order."""
     allowed = sorted(cpus if cpus is not None else allowed_cpus())
     groups: dict[int, list[int]] = {}
     full_size: dict[int, int] = {}
@@ -70,19 +65,31 @@ def cpu_cores(
         full_size[key] = max(full_size.get(key, 1), len(sib))
     whole = [groups[k] for k in sorted(groups) if len(groups[k]) >= full_size[k]]
     split = [groups[k] for k in sorted(groups) if len(groups[k]) < full_size[k]]
+    return whole, split
+
+
+def cpu_cores(
+    cpus: set[int] | None = None, sysfs: str = "/sys/devices/system/cpu"
+) -> list[list[int]]:
+    """Allowed logical CPUs grouped by physical core, in core order.
+
+    Reads each CPU's SMT siblings from sysfs; a CPU whose topology cannot be read is its
+    own core. Whole cores (all hardware siblings present in ``allowed``) come before any
+    split half-cores whose sibling lies outside the container's cpuset, so worker slots
+    do not silently inherit a half-core shared with another workload."""
+    whole, split = _partition_cpu_cores(cpus, sysfs)
     return whole + split
 
 
 def full_cpu_cores(
     cpus: set[int] | None = None, sysfs: str = "/sys/devices/system/cpu"
 ) -> list[list[int]]:
-    """Whole physical cores only (drops split SMT half-cores when whole cores exist)."""
-    cores = cpu_cores(cpus, sysfs)
-    if not cores:
-        return cores
-    max_w = max(len(c) for c in cores)
-    whole = [c for c in cores if len(c) == max_w]
-    return whole or cores
+    """Whole physical cores only (drops split SMT half-cores when whole cores exist).
+
+    Uses each core's hardware sibling count rather than ``max(len(c))`` so 1-thread whole
+    E-cores on hybrid CPUs are kept alongside 2-thread P-cores."""
+    whole, split = _partition_cpu_cores(cpus, sysfs)
+    return whole or split
 
 
 def _parse_cpu_list(text: str) -> list[int]:

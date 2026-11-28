@@ -38,7 +38,7 @@ def test_millimetre_values_convert_with_the_grid():
     assert at_1mm["update_sigma"] == pytest.approx(1.5)
     assert at_07mm["update_sigma"] == pytest.approx(1.5 / 0.7)
     assert at_1mm["total_sigma"] == pytest.approx(0.5)
-    assert at_1mm["total_sigma"] >= 0.5
+    assert at_07mm["total_sigma"] == pytest.approx(0.5 / 0.7)
     # Unitless knobs must NOT be rescaled by the voxel size.
     assert at_1mm["conv_window"] == at_07mm["conv_window"] == 10
     assert at_1mm["jac_floor"] == at_07mm["jac_floor"] == 0.0

@@ -29,11 +29,21 @@ MOTION_PARAM_NAMES = ["roll", "pitch", "yaw", "dS", "dL", "dP"]
 # The base volume is chosen per run (first steady-state volume), not fixed at 0.
 REF_ARGS = ["-heptic"]
 FFS_ARGS = ["-interp", "heptic", "-final", "heptic", "-weight_automask", "-save_mean"]
-FFS_VASO_ARGS = ["-vaso", "-interp", "heptic", "-final", "heptic", "-weight_automask", "-vaso_save_unshifted"]
+FFS_VASO_ARGS = [
+    "-vaso",
+    "-interp",
+    "heptic",
+    "-final",
+    "heptic",
+    "-weight_automask",
+    "-vaso_save_unshifted",
+]
 
 
 def _is_cbv_path(src) -> bool:
-    return Path(src).name.split(".")[0].endswith("_cbv")
+    from ...cli_utils import parse_prefix
+
+    return parse_prefix(str(src)).stem.endswith("_cbv")
 
 
 def _score_moco_pair(
@@ -56,20 +66,27 @@ def _score_moco_pair(
     from ..stages.moco import THRESHOLDS as T
 
     m["old_gate_pass"] = float(
-        (m["mean_image_r"] or 0) >= T["mean_image_min_r"]
-        and (m["motion_mean_r"] or 0) >= T["motion_param_mean_r"]
-        and (m["aff12_max_trans_mm"] or 1e9) <= T["aff12_max_trans_diff_mm"]
-        and (m["aff12_max_rot"] or 1e9) <= T["aff12_max_rot_diff"]
+        (m["mean_image_r"] is not None and m["mean_image_r"] >= T["mean_image_min_r"])
+        and (m["motion_mean_r"] is not None and m["motion_mean_r"] >= T["motion_param_mean_r"])
+        and (
+            m["aff12_max_trans_mm"] is not None
+            and m["aff12_max_trans_mm"] <= T["aff12_max_trans_diff_mm"]
+        )
+        and (m["aff12_max_rot"] is not None and m["aff12_max_rot"] <= T["aff12_max_rot_diff"])
     )
     return m
 
 
-def _detect_vaso_first(means) -> str:
+def _detect_vaso_first(means, trim: int | None = None) -> str:
     """In tissue, nulled is darker than BOLD: whichever parity is brighter is BOLD."""
     import numpy as np
 
     m = np.asarray(means, dtype=float)
-    start = 4 if m.size >= 8 else 0
+    if trim is not None and trim + 2 <= m.size:
+        # Advance to an even index >= trim so index-0 parity matches the raw file.
+        start = trim + (trim % 2)
+    else:
+        start = 4 if m.size >= 8 else 0
     even = float(np.median(m[start::2]))
     odd = float(np.median(m[start + 1 :: 2]))
     return "bold" if even > odd else "nulled"
@@ -134,6 +151,8 @@ class MocoCheck(Check):
         log = work / "commands.log"
         res = UnitResult()
 
+        if getattr(self, "curation", None) and self.curation.get("noise_volumes") is not None:
+            src, _ = self.trim_noise(src, work, log, res)
         data, header_info = load_image(str(src))
         means = vaso_lib.volume_means(data)
         n_noise = vaso_lib.trailing_noise_volumes(means)
@@ -141,7 +160,7 @@ class MocoCheck(Check):
             data = data[: data.shape[0] - n_noise]
             means = means[: means.size - n_noise]
         trim = vaso_lib.detect_steady_state(means)
-        first = _detect_vaso_first(means)
+        first = _detect_vaso_first(means, trim=trim)
         split = vaso_lib.split_streams(data, first=first, trim=trim)
         pair_tr = _vaso_pair_tr(header_info)
         base = 0
@@ -173,10 +192,14 @@ class MocoCheck(Check):
             )  # fmt: skip
             timed(
                 [
-                    "3dTstat", "-overwrite", "-prefix", str(ref / f"{name}_mean.nii"),
+                    "3dTstat",
+                    "-overwrite",
+                    "-prefix",
+                    str(ref / f"{name}_mean.nii"),
                     str(ref / f"{name}_moco.nii"),
                 ],
-                work, log,
+                work,
+                log,
             )
         res.timings.append(("ref", "cpu", t_ref, threads))
 
@@ -185,25 +208,37 @@ class MocoCheck(Check):
         # Unshifted BOLD matches 3dvolreg on BOLD's own acquisition times.
         timed(
             [
-                "3dTstat", "-overwrite", "-prefix", str(ffs / "mean_moco_bold_unshifted.nii"),
+                "3dTstat",
+                "-overwrite",
+                "-prefix",
+                str(ffs / "mean_moco_bold_unshifted.nii"),
                 str(ffs / "moco_bold_unshifted.nii"),
             ],
-            work, log,
+            work,
+            log,
         )
         res.timings.append(("ffs", device.split(",")[0], t_ffs, ffs_threads(device)))
 
         scores = {
             "nulled": _score_moco_pair(
-                ref / "nulled_motion.1D", ref / "nulled_moco.aff12.1D",
-                ref / "nulled_mean.nii", ref / "nulled_moco.nii",
-                ffs / "moco_null_motion.1D", ffs / "moco_null.aff12.1D",
-                ffs / "mean_moco_null.nii", ffs / "moco_null.nii",
+                ref / "nulled_motion.1D",
+                ref / "nulled_moco.aff12.1D",
+                ref / "nulled_mean.nii",
+                ref / "nulled_moco.nii",
+                ffs / "moco_null_motion.1D",
+                ffs / "moco_null.aff12.1D",
+                ffs / "mean_moco_null.nii",
+                ffs / "moco_null.nii",
             ),
             "bold": _score_moco_pair(
-                ref / "bold_motion.1D", ref / "bold_moco.aff12.1D",
-                ref / "bold_mean.nii", ref / "bold_moco.nii",
-                ffs / "moco_bold_motion.1D", ffs / "moco_bold.aff12.1D",
-                ffs / "mean_moco_bold_unshifted.nii", ffs / "moco_bold_unshifted.nii",
+                ref / "bold_motion.1D",
+                ref / "bold_moco.aff12.1D",
+                ref / "bold_mean.nii",
+                ref / "bold_moco.nii",
+                ffs / "moco_bold_motion.1D",
+                ffs / "moco_bold.aff12.1D",
+                ffs / "mean_moco_bold_unshifted.nii",
+                ffs / "moco_bold_unshifted.nii",
             ),
         }
 
@@ -230,22 +265,34 @@ class MocoCheck(Check):
         res.metrics["reference"] = m
 
         for p in (
-            ref_in["nulled"], ref_in["bold"],
-            ref / "nulled_moco.nii", ref / "bold_moco.nii",
-            ffs / "moco_null.nii", ffs / "moco_bold.nii",
-            ffs / "moco_bold_unshifted.nii", ffs / "moco_vaso.nii",
+            ref_in["nulled"],
+            ref_in["bold"],
+            ref / "nulled_moco.nii",
+            ref / "bold_moco.nii",
+            ffs / "moco_null.nii",
+            ffs / "moco_bold.nii",
+            ffs / "moco_bold_unshifted.nii",
+            ffs / "moco_vaso.nii",
         ):
             res.artifacts.append((p, "regenerable"))
         for p in (
-            ref / "nulled_motion.1D", ref / "bold_motion.1D",
-            ref / "nulled_moco.aff12.1D", ref / "bold_moco.aff12.1D",
-            ref / "nulled_mean.nii", ref / "bold_mean.nii",
-            ffs / "moco_null_motion.1D", ffs / "moco_bold_motion.1D",
+            ref / "nulled_motion.1D",
+            ref / "bold_motion.1D",
+            ref / "nulled_moco.aff12.1D",
+            ref / "bold_moco.aff12.1D",
+            ref / "nulled_mean.nii",
+            ref / "bold_mean.nii",
+            ffs / "moco_null_motion.1D",
+            ffs / "moco_bold_motion.1D",
             ffs / "moco_bold_motion_aligned.1D",
-            ffs / "moco_null.aff12.1D", ffs / "moco_bold.aff12.1D",
-            ffs / "mean_moco_null.nii", ffs / "mean_moco_bold.nii",
-            ffs / "mean_moco_bold_unshifted.nii", ffs / "mean_moco_vaso.nii",
-            ffs / "moco_motion_compare.tsv", log,
+            ffs / "moco_null.aff12.1D",
+            ffs / "moco_bold.aff12.1D",
+            ffs / "mean_moco_null.nii",
+            ffs / "mean_moco_bold.nii",
+            ffs / "mean_moco_bold_unshifted.nii",
+            ffs / "mean_moco_vaso.nii",
+            ffs / "moco_motion_compare.tsv",
+            log,
         ):
             if p.exists():
                 res.artifacts.append((p, "keep"))
@@ -305,8 +352,14 @@ class MocoCheck(Check):
         res.timings.append(("ffs", device.split(",")[0], t_ffs, ffs_threads(device)))
 
         res.metrics["reference"] = _score_moco_pair(
-            ref / "motion.1D", ref / "moco.aff12.1D", ref / "mean.nii", ref / "moco.nii",
-            ffs / "motion.1D", ffs / "moco.aff12.1D", ffs / "mean.nii", ffs / "moco.nii",
+            ref / "motion.1D",
+            ref / "moco.aff12.1D",
+            ref / "mean.nii",
+            ref / "moco.nii",
+            ffs / "motion.1D",
+            ffs / "moco.aff12.1D",
+            ffs / "mean.nii",
+            ffs / "moco.nii",
         )
 
         for p in (ref / "moco.nii", ffs / "moco.nii"):

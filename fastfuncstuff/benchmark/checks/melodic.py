@@ -122,7 +122,7 @@ class MelodicCheck(Check):
 
         src = next(p for r, p in inputs.items() if r.endswith((".nii", ".nii.gz")))
         tr = float(self.read_meta(inputs).get("RepetitionTime") or 0) or float(
-            nib.load(str(src)).header.get_zooms()[3]
+            nib.Nifti1Image.from_filename(str(src)).header.get_zooms()[3]
         )
         work.mkdir(parents=True, exist_ok=True)
         log = work / "commands.log"
@@ -154,7 +154,7 @@ class MelodicCheck(Check):
                       work, log, timeout_s=self.timeout_s, env=env)  # fmt: skip
             # MELODIC can report an error and still exit 0; say what it printed
             if not (out / "melodic_IC.nii.gz").exists():
-                tail = "".join(log.read_text().splitlines(keepends=True)[-25:])
+                tail = "".join(log.read_text(errors="replace").splitlines(keepends=True)[-25:])
                 raise RuntimeError(f"melodic exited 0 but wrote no melodic_IC.nii.gz:\n{tail}")
             return t
 

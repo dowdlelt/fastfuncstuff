@@ -3481,14 +3481,17 @@ def _prepare_grid(
             t = cmass_shift
             print(f"  Direct cmass shift: dx={t[0]:.2f}, dy={t[1]:.2f}, dz={t[2]:.2f} voxels")
     elif config.cmass and config.init_matrix is None:
-        normals = (
-            _cmass_partial_normals(
-                base, source_native.shape, base_header["affine"], source_header["affine"],
+        if grid_matrix is not None and config.cmass_partial_frac > 0:
+            assert base_header is not None and source_header is not None
+            normals = _cmass_partial_normals(
+                base,
+                source_native.shape,
+                base_header["affine"],
+                source_header["affine"],
                 config.cmass_partial_frac,
             )
-            if grid_matrix is not None and config.cmass_partial_frac > 0
-            else []
-        )  # fmt: skip
+        else:
+            normals = []
         if normals:
             assert base_header is not None and source_header is not None
             cmass_shift, clamp_mm = _partial_slab_cmass_shift(
@@ -3569,14 +3572,16 @@ def _prepare_grid(
             print(f"  Base mask: {n}/{inside.numel()} voxels ({100.0 * n / inside.numel():.1f}%)")
 
     # Apply source validity mask to weight (exclude base voxels outside source).
-    # Guard: if the start pose misses the base brain (< 2000 overlapping weight voxels),
-    # clipping weight to source_validity would starve _build_sample_set and fall back to
-    # full-volume Adam on a flat zero cost. Keep brain_weight so the coarse search can
-    # still run subsampled and see the brain.
+    # Guard: if the start pose misses the base brain (< 2000 overlapping weight voxels
+    # AND < 5% of the source's valid footprint), clipping weight to source_validity would
+    # starve _build_sample_set and fall back to full-volume Adam on a flat zero cost.
+    # Valid coarse-grid thin slabs or small volumes still have high overlap fraction.
     brain_weight = weight if weight is not None else (base != 0).float()
     if source_validity is not None and weight is not None:
         masked_weight = weight * source_validity.float()
-        if int((masked_weight > 0).sum().item()) >= 2000:
+        n_masked = int((masked_weight > 0).sum().item())
+        n_sv = int(source_validity.sum().item())
+        if n_masked >= 2000 or (n_masked > 0 and n_masked / max(n_sv, 1) >= 0.05):
             weight = masked_weight
 
     # Source automask: restrict the SOURCE to its own object, the way AFNI does
@@ -4130,7 +4135,11 @@ def _header_or_cmass_start(
     else:
         use_hdr = not _cmass_wins(c_cmass, c_hdr)
     if verb >= 1:
-        why = " (forced)" if config.force_start is not None else ""
+        why = (
+            " (forced)"
+            if config.force_start is not None
+            else (" (header missed brain)" if hdr_missed else "")
+        )
         print(
             f"  Start: headers cost {c_hdr:.4f}, headers + cmass {c_cmass:.4f} "
             f"-> {'headers' if use_hdr else 'cmass'}{why}"
