@@ -66,7 +66,7 @@ from .base import (
 # shear (distortion is not affine), and autoproc's own EPI->anat step is -rigid. Both tools
 # default to a 12-parameter affine (align_epi_anat's -Allineate_opts carries -warp aff),
 # which let align_epi_anat scale Forest unit 662 by 1.13 to fit a slab.
-ARGS = ["-rigid", "-cost", "lpc", "-source_automask", "-final", "wsinc5"]
+ARGS = ["-rigid", "-cost", "lpc+ZZ", "-source_automask", "-final", "wsinc5"]
 
 # align_epi_anat.py as afni_proc.py writes it (db_mod.py, align block) plus the options
 # its help recommends for EPI to anatomy; the -partial_* flag is added per unit.
