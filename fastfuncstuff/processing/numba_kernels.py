@@ -1497,3 +1497,124 @@ def scatter_last_wins_cpu(
         vals[2].detach().contiguous().reshape(-1).numpy(),
         vals[3].detach().contiguous().reshape(-1).numpy(),
     )
+
+
+@njit(parallel=True, cache=True)
+def _slicetime_fir_cpu_numba(
+    vol_in: np.ndarray,
+    vol_out: np.ndarray,
+    slices: np.ndarray,
+    offset_0: int,
+    weights: np.ndarray,
+    ignore: int,
+) -> None:
+    """Fused detrend -> FIR shift -> clamp -> retrend -> clamp on CPU.
+
+    Processes contiguous 32-voxel spatial tiles so DRAM reads/writes along
+    ``(nt, nz, ny*nx)`` hit sequential cache lines while each voxel's time series
+    stays L1-resident in float64 across detrend, shift, and retrend.
+    """
+    nt_total = vol_in.shape[0]
+    n_vox = vol_in.shape[2]
+    nt = nt_total - ignore
+    n_slices = slices.shape[0]
+    k_len = weights.shape[0]
+    t_mean = 0.5 * (nt - 1)
+    t_var = 0.0
+    for t in range(nt):
+        dt = t - t_mean
+        t_var += dt * dt
+    inv_nt = 1.0 / nt
+    inv_tvar = 1.0 / t_var if t_var > 0.0 else 0.0
+
+    tile = 32
+    n_tiles = (n_vox + tile - 1) // tile
+    total_tasks = n_slices * n_tiles
+
+    for task in prange(total_tasks):  # ty: ignore[not-iterable]
+        si = task // n_tiles
+        ti = task - si * n_tiles
+        kk = slices[si]
+        v0 = ti * tile
+        v1 = v0 + tile
+        if v1 > n_vox:
+            v1 = n_vox
+        nv = v1 - v0
+
+        tile_in = np.empty((nv, nt), dtype=np.float32)
+        tile_out = np.empty((nv, nt), dtype=np.float32)
+        for t in range(nt):
+            t_in = ignore + t
+            for dv in range(nv):
+                tile_in[dv, t] = vol_in[t_in, kk, v0 + dv]
+
+        buf = np.empty(nt, dtype=np.float64)
+        for dv in range(nv):
+            # 1. Copy to float64 + orig range + linear trend
+            x0 = float(tile_in[dv, 0])
+            orig_min = x0
+            orig_max = x0
+            sum_x = 0.0
+            sum_tx = 0.0
+            for t in range(nt):
+                x = float(tile_in[dv, t])
+                buf[t] = x
+                if x < orig_min:
+                    orig_min = x
+                if x > orig_max:
+                    orig_max = x
+                sum_x += x
+                sum_tx += (t - t_mean) * x
+            mean = sum_x * inv_nt
+            slope = sum_tx * inv_tvar
+
+            # 2. Detrend + detrended range
+            d0 = buf[0] - (mean + slope * (0 - t_mean))
+            buf[0] = d0
+            dt_min = d0
+            dt_max = d0
+            for t in range(1, nt):
+                d = buf[t] - (mean + slope * (t - t_mean))
+                buf[t] = d
+                if d < dt_min:
+                    dt_min = d
+                if d > dt_max:
+                    dt_max = d
+
+            # 3. FIR shift + clamp + retrend + clamp
+            for t in range(nt):
+                s0 = t + offset_0
+                acc = 0.0
+                j_start = 0 if s0 >= 0 else -s0
+                j_end = k_len if s0 + k_len <= nt else nt - s0
+                for j in range(j_start, j_end):
+                    acc += weights[j] * buf[s0 + j]
+                if acc < dt_min:
+                    acc = dt_min
+                elif acc > dt_max:
+                    acc = dt_max
+                acc += mean + slope * (t - t_mean)
+                if acc < orig_min:
+                    acc = orig_min
+                elif acc > orig_max:
+                    acc = orig_max
+                tile_out[dv, t] = np.float32(acc)
+
+        for t in range(nt):
+            t_out = ignore + t
+            for dv in range(nv):
+                vol_out[t_out, kk, v0 + dv] = tile_out[dv, t]
+
+
+def slicetime_fir_cpu(
+    vol_in: np.ndarray,
+    vol_out: np.ndarray,
+    slices: np.ndarray,
+    offset_0: int,
+    weights: np.ndarray,
+    ignore: int,
+) -> None:
+    """Run fused tiled CPU FIR slice-timing correction under torch's thread cap."""
+    _with_threads(
+        _slicetime_fir_cpu_numba, vol_in, vol_out, slices, int(offset_0), weights, int(ignore)
+    )

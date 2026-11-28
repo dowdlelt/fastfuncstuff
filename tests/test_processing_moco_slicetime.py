@@ -262,12 +262,41 @@ class TestSlicetimeCorrect:
         out_fast = slicetime_correct(
             vol, timing, tr=1.5, tzero=0.5, method=method, ignore=ignore, device=DEV
         )
-        monkeypatch.setattr(st_mod, "_HAS_NUMBA", False)
+        monkeypatch.setattr(st_mod, "_USE_CPU_NUMBA", False)
         out_torch = slicetime_correct(
             vol, timing, tr=1.5, tzero=0.5, method=method, ignore=ignore, device=DEV
         )
         # Float64 detrend+FIR+retrend matches PyTorch conv1d/fourier to float32 rounding (~1e-4 on 1000-scale)
         torch.testing.assert_close(out_fast, out_torch, rtol=1e-5, atol=1e-4)
+
+    @pytest.mark.parametrize("method", ["linear", "cubic", "quintic", "heptic", "wsinc5", "wsinc9"])
+    def test_slicetime_short_series_matches_between_conv1d_and_numba(self, method, monkeypatch):
+        """Short nt (<= FIR half-width) must NOT trigger a false no-overlap zero return
+        in _shift_fir_conv1d, and must match the Numba CPU kernel."""
+        from fastfuncstuff.processing import slicetime as st_mod
+
+        torch.manual_seed(7)
+        vol = torch.randn(6, 4, 4, 4, dtype=torch.float32) * 50.0 + 1000.0
+        timing = [0.0, 0.3, 0.6, 0.9]
+        out_numba = slicetime_correct(vol, timing, tr=1.2, tzero=0.3, method=method, device=DEV)
+        monkeypatch.setattr(st_mod, "_USE_CPU_NUMBA", False)
+        out_conv = slicetime_correct(vol, timing, tr=1.2, tzero=0.3, method=method, device=DEV)
+        assert float(out_conv.abs().max()) > 100.0
+        torch.testing.assert_close(out_numba, out_conv, rtol=1e-5, atol=1e-4)
+
+    def test_slicetime_handles_channels_last_and_requires_grad(self):
+        """Non-contiguous memory_format and autograd inputs must not crash the CPU path."""
+        torch.manual_seed(11)
+        vol = torch.randn(10, 4, 5, 6, dtype=torch.float32) * 20.0 + 500.0
+        timing = [0.0, 0.25, 0.5, 0.75]
+        ref = slicetime_correct(vol, timing, tr=1.0, tzero=0.25, method="heptic", device=DEV)
+        cl = vol.to(memory_format=torch.channels_last)
+        out_cl = slicetime_correct(cl, timing, tr=1.0, tzero=0.25, method="heptic", device=DEV)
+        torch.testing.assert_close(out_cl, ref, rtol=1e-5, atol=1e-4)
+        vg = vol.clone().requires_grad_(True)
+        out_vg = slicetime_correct(vg, timing, tr=1.0, tzero=0.25, method="heptic", device=DEV)
+        assert out_vg.requires_grad
+        torch.testing.assert_close(out_vg.detach(), ref, rtol=1e-5, atol=1e-4)
 
 
 class TestTemporalResample:

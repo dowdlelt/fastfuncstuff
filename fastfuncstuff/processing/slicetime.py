@@ -30,14 +30,9 @@ from tqdm.auto import tqdm
 
 from fastfuncstuff.utils import widest_float_dtype
 
-try:
-    from numba import config as _numba_config
-    from numba import njit, prange
-    from numba import set_num_threads as _numba_set_num_threads
-
-    _HAS_NUMBA = True
-except ImportError:
-    _HAS_NUMBA = False
+# Toggle for tests comparing the fused CPU Numba path against the PyTorch conv1d path.
+# Numba itself is imported lazily via numba_kernels only when the CPU FIR path runs.
+_USE_CPU_NUMBA = True
 
 
 def _interp_dtype(device: torch.device) -> torch.dtype:
@@ -270,7 +265,7 @@ def _shift_fir_conv1d(ts: Tensor, offset_0: int, weights_np: np.ndarray) -> Tens
     k = int(weights_np.size)
     lo = offset_0
     hi = offset_0 + k - 1
-    if nt + lo <= 0 or nt - 1 + hi < 0:
+    if nt == 0 or lo >= nt or nt - 1 + hi < 0:
         return torch.zeros_like(ts)
 
     # Slice the overlapping source range [src_start, src_end) and zero-pad outside [0, nt).
@@ -307,113 +302,6 @@ def _shift_wsinc(ts: Tensor, frac_shift: float, half_width: int) -> Tensor:
     kern = _fir_kernel(frac_shift, method)
     assert kern is not None
     return _shift_fir_conv1d(ts, kern[0], kern[1])
-
-
-if _HAS_NUMBA:
-
-    @njit(parallel=True, cache=True)
-    def _slicetime_fir_cpu_numba(
-        vol_in: np.ndarray,
-        vol_out: np.ndarray,
-        slices: np.ndarray,
-        offset_0: int,
-        weights: np.ndarray,
-        ignore: int,
-    ) -> None:
-        """Fused detrend -> FIR shift -> clamp -> retrend -> clamp on CPU.
-
-        Processes contiguous 32-voxel spatial tiles so DRAM reads/writes along
-        (nt, nz, ny*nx) hit sequential cache lines while each voxel's time series
-        stays L1-resident in float64 across detrend, shift, and retrend.
-        """
-        nt_total = vol_in.shape[0]
-        n_vox = vol_in.shape[2]
-        nt = nt_total - ignore
-        n_slices = slices.shape[0]
-        k_len = weights.shape[0]
-        t_mean = 0.5 * (nt - 1)
-        t_var = 0.0
-        for t in range(nt):
-            dt = t - t_mean
-            t_var += dt * dt
-        inv_nt = 1.0 / nt
-        inv_tvar = 1.0 / t_var if t_var > 0.0 else 0.0
-
-        tile = 32
-        n_tiles = (n_vox + tile - 1) // tile
-        total_tasks = n_slices * n_tiles
-
-        for task in prange(total_tasks):
-            si = task // n_tiles
-            ti = task - si * n_tiles
-            kk = slices[si]
-            v0 = ti * tile
-            v1 = v0 + tile
-            if v1 > n_vox:
-                v1 = n_vox
-            nv = v1 - v0
-
-            tile_in = np.empty((nv, nt), dtype=np.float32)
-            tile_out = np.empty((nv, nt), dtype=np.float32)
-            for t in range(nt):
-                t_in = ignore + t
-                for dv in range(nv):
-                    tile_in[dv, t] = vol_in[t_in, kk, v0 + dv]
-
-            buf = np.empty(nt, dtype=np.float64)
-            for dv in range(nv):
-                # 1. Copy to float64 + orig range + linear trend
-                x0 = float(tile_in[dv, 0])
-                orig_min = x0
-                orig_max = x0
-                sum_x = 0.0
-                sum_tx = 0.0
-                for t in range(nt):
-                    x = float(tile_in[dv, t])
-                    buf[t] = x
-                    if x < orig_min:
-                        orig_min = x
-                    if x > orig_max:
-                        orig_max = x
-                    sum_x += x
-                    sum_tx += (t - t_mean) * x
-                mean = sum_x * inv_nt
-                slope = sum_tx * inv_tvar
-
-                # 2. Detrend + detrended range
-                dt_min = 1e308
-                dt_max = -1e308
-                for t in range(nt):
-                    d = buf[t] - (mean + slope * (t - t_mean))
-                    buf[t] = d
-                    if d < dt_min:
-                        dt_min = d
-                    if d > dt_max:
-                        dt_max = d
-
-                # 3. FIR shift + clamp + retrend + clamp
-                for t in range(nt):
-                    s0 = t + offset_0
-                    acc = 0.0
-                    j_start = 0 if s0 >= 0 else -s0
-                    j_end = k_len if s0 + k_len <= nt else nt - s0
-                    for j in range(j_start, j_end):
-                        acc += weights[j] * buf[s0 + j]
-                    if acc < dt_min:
-                        acc = dt_min
-                    elif acc > dt_max:
-                        acc = dt_max
-                    acc += mean + slope * (t - t_mean)
-                    if acc < orig_min:
-                        acc = orig_min
-                    elif acc > orig_max:
-                        acc = orig_max
-                    tile_out[dv, t] = np.float32(acc)
-
-            for t in range(nt):
-                t_out = ignore + t
-                for dv in range(nv):
-                    vol_out[t_out, kk, v0 + dv] = tile_out[dv, t]
 
 
 # ---------------------------------------------------------------------------
@@ -535,22 +423,25 @@ def slicetime_correct(
     # Fast CPU path for FIR kernels: one L1-resident Numba pass per 32-voxel tile,
     # avoiding the full-volume clone, per-group permute copies, and 18-tap DRAM traffic.
     use_cpu_fir = (
-        _HAS_NUMBA
+        _USE_CPU_NUMBA
         and compute.type == "cpu"
         and source.type == "cpu"
         and vol4d.dtype == torch.float32
         and nt_shift >= 2
         and method.lower() != "fourier"
+        and not vol4d.requires_grad
+        and not torch.compiler.is_compiling()
     )
     if use_cpu_fir:
-        out = torch.empty_like(vol4d)
+        from .numba_kernels import slicetime_fir_cpu
+
+        out = torch.empty_like(vol4d, memory_format=torch.contiguous_format)
         if ignore > 0:
             out[:ignore] = vol4d[:ignore]
         if skip_slices:
             out[ignore:, skip_slices] = vol4d[ignore:, skip_slices]
         vol_in_np = vol4d.contiguous().view(nt, nz, ny * nx).numpy()
         vol_out_np = out.view(nt, nz, ny * nx).numpy()
-        _numba_set_num_threads(min(max(1, torch.get_num_threads()), _numba_config.NUMBA_NUM_THREADS))
         pbar = tqdm(
             total=nz - n_skip,
             desc="  Slicetime",
@@ -562,7 +453,7 @@ def slicetime_correct(
             kern = _fir_kernel(fshift, method)
             assert kern is not None
             offset_0, weights = kern
-            _slicetime_fir_cpu_numba(
+            slicetime_fir_cpu(
                 vol_in_np,
                 vol_out_np,
                 np.asarray(slices, dtype=np.int64),
