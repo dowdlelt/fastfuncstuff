@@ -327,6 +327,18 @@ def _conv1d_along_axis(vol: Tensor, kernel: Tensor, axis: int, n_groups: int) ->
         out = torch.matmul(padded.unfold(2, kernel.shape[0], 1), kernel)
         return out.movedim(2, axis) if axis != 2 else out
 
+    if vol.device.type == "mps":
+        # Metal's 3-D conv with 1-D kernels (1x1xK / 1xKx1 / Kx1x1) is ~14x slower
+        # than 1-D conv1d (104.9 ms vs 7.6 ms on 3x179x210x179, torch 2.14 M4 Max),
+        # and 1-D replicate pad avoids Metal's 5-D depth-pad bug at H*W >= 2**16.
+        mv = vol if axis == 4 else vol.movedim(axis, -1).contiguous()
+        lead = mv.shape[:-1]
+        length = mv.shape[-1]
+        padded = F.pad(mv.reshape(-1, 1, length), (radius, radius), mode="replicate")
+        out = F.conv1d(padded, kernel.to(vol.dtype).reshape(1, 1, -1))
+        out = out.reshape(*lead, length)
+        return out if axis == 4 else out.movedim(-1, axis)
+
     pad = [0, 0, 0, 0, 0, 0]
     pad[(4 - axis) * 2] = radius
     pad[(4 - axis) * 2 + 1] = radius
@@ -927,6 +939,7 @@ class BatchedIncrementalCorrelation:
         patch_slices: list[tuple[int, int, int, int, int, int]],
         base_patches: Tensor | None = None,
         weight_patches: Tensor | None = None,
+        source_patches: Tensor | None = None,
     ) -> None:
         """Precompute fixed (outside-patch) statistics for all B patches.
 
@@ -938,6 +951,7 @@ class BatchedIncrementalCorrelation:
             patch_slices: List of (ibot, itop, jbot, jtop, kbot, ktop) for B patches.
             base_patches: Optional pre-extracted (B, V) base patches (avoids re-extraction).
             weight_patches: Optional pre-extracted (B, V) weight patches (avoids re-extraction).
+            source_patches: Optional pre-extracted (B, V) warped_source patches.
         """
         _B = len(patch_slices)
         _device = base.device
@@ -971,13 +985,15 @@ class BatchedIncrementalCorrelation:
                     for ibot, itop, jbot, jtop, kbot, ktop in patch_slices
                 ]
             )
-        # warped_source patches always extracted fresh (warped_source changes between phases)
-        sp_all = torch.stack(
-            [
-                warped_source[kbot : ktop + 1, jbot : jtop + 1, ibot : itop + 1].reshape(-1)
-                for ibot, itop, jbot, jtop, kbot, ktop in patch_slices
-            ]
-        )
+        if source_patches is not None:
+            sp_all = source_patches
+        else:
+            sp_all = torch.stack(
+                [
+                    warped_source[kbot : ktop + 1, jbot : jtop + 1, ibot : itop + 1].reshape(-1)
+                    for ibot, itop, jbot, jtop, kbot, ktop in patch_slices
+                ]
+            )
         if weight_patches is not None:
             wp_all = weight_patches
         else:
@@ -1012,6 +1028,37 @@ class BatchedIncrementalCorrelation:
         This is the HOT PATH that runs every optimizer iteration.
         No .item() calls, no Python loops, pure tensor ops.
         """
+        if (
+            base_patches.device.type == "cpu"
+            and base_patches.dtype == source_patches.dtype == weight_patches.dtype == torch.float32
+            and not (
+                torch.is_grad_enabled()
+                and (
+                    base_patches.requires_grad
+                    or source_patches.requires_grad
+                    or weight_patches.requires_grad
+                )
+            )
+            and not torch.compiler.is_compiling()
+        ):
+            from .numba_kernels import incor_eval_cpu
+
+            corr, _ = incor_eval_cpu(
+                base_patches,
+                source_patches,
+                weight_patches,
+                self._sw_fixed,
+                self._swx_fixed,
+                self._swy_fixed,
+                self._swxx_fixed,
+                self._swyy_fixed,
+                self._swxy_fixed,
+                self.base_clip,
+                self.source_clip,
+                self.fisher_z,
+                False,
+            )
+            return corr
         x, nx_ = apply_incor_clip(base_patches, self.base_clip)
         y, ny_ = apply_incor_clip(source_patches, self.source_clip)
         w = _clip_weight(weight_patches, nx_, ny_)
@@ -1052,6 +1099,30 @@ class BatchedIncrementalCorrelation:
         and the Fisher z multiplies by ``1 / (1 - r^2)`` inside its clamp. Matches
         autograd away from the variance and correlation clamps.
         """
+        if (
+            base_patches.device.type == "cpu"
+            and base_patches.dtype == source_patches.dtype == weight_patches.dtype == torch.float32
+            and not torch.compiler.is_compiling()
+        ):
+            from .numba_kernels import incor_eval_cpu
+
+            r, grad = incor_eval_cpu(
+                base_patches,
+                source_patches,
+                weight_patches,
+                self._sw_fixed,
+                self._swx_fixed,
+                self._swy_fixed,
+                self._swxx_fixed,
+                self._swyy_fixed,
+                self._swxy_fixed,
+                self.base_clip,
+                self.source_clip,
+                self.fisher_z,
+                True,
+            )
+            assert grad is not None
+            return r, grad
         x, nx_ = apply_incor_clip(base_patches, self.base_clip)
         y, ny_ = apply_incor_clip(source_patches, self.source_clip)
         w = _clip_weight(weight_patches, nx_, ny_)
