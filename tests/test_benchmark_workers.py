@@ -32,8 +32,14 @@ def test_cores_group_smt_siblings_and_slots_are_disjoint(tmp_path):
 
 
 def test_restricted_affinity_and_missing_topology(tmp_path):
+    from fastfuncstuff.benchmark.workers import full_cpu_cores
+
     sysfs = _sysfs(tmp_path, n_cores=4, smt=2)
     assert cpu_cores({0, 4, 1}, sysfs) == [[0, 4], [1]]  # only allowed CPUs are handed out
+    # A split SMT half-core (4 without sibling 0) sorts after whole cores and is dropped
+    # by full_cpu_cores so a worker never runs 6 threads on 5.5 cores (epyc4 worker 0/10).
+    assert cpu_cores({4, 1, 5, 2, 6}, sysfs) == [[1, 5], [2, 6], [4]]
+    assert full_cpu_cores({4, 1, 5, 2, 6}, sysfs) == [[1, 5], [2, 6]]
     assert cpu_cores({0, 1}, str(tmp_path / "nowhere")) == [[0], [1]]
 
 

@@ -352,3 +352,100 @@ def test_allineate_partial_axes_raises_clear_error_on_empty_mask():
 
     with pytest.raises(ValueError, match="empty brain mask"):
         partial_axes(np.eye(4), (64, 64, 30), np.eye(4), np.zeros((10, 10, 10), dtype=bool))
+
+
+def test_moco_cbv_unit_uses_vaso_and_never_no_vaso(tmp_path, monkeypatch):
+    """A *_cbv unit must run ffs_moco -vaso (never -no_vaso) and split both contrasts
+    identically for 3dvolreg."""
+    import torch
+
+    from fastfuncstuff.benchmark.checks import moco as moco_chk
+    from fastfuncstuff.processing.io import save_image
+
+    # Synthetic interleaved VASO: even=BOLD (100), odd=nulled (70), plus 2 trailing noise vols
+    nz, ny, nx = 6, 8, 8
+    nt = 18
+    vol = torch.full((nz, ny, nx), 100.0)
+    data = torch.empty((nt, nz, ny, nx), dtype=torch.float32)
+    data[0::2] = vol
+    data[1::2] = 0.7 * vol
+    data[-2:] = 10.0
+    src = tmp_path / "sub-01_task-stim_run-01_cbv.nii.gz"
+    save_image(data, str(src), header_info=None)
+
+    cmds: list[list[str]] = []
+
+    def fake_timed(cmd, cwd, log, **kwargs):
+        cmds.append(list(cmd))
+        return 0.1
+
+    monkeypatch.setattr(moco_chk, "timed", fake_timed)
+    monkeypatch.setattr(
+        moco_chk,
+        "_score_moco_pair",
+        lambda *a, **kw: {
+            "motion_min_r": 0.99,
+            "motion_mean_r": 0.995,
+            "aff12_max_trans_mm": 0.05,
+            "aff12_max_rot": 0.002,
+            "mean_image_r": 0.999,
+            "series_nrmsd": 0.01,
+            "old_gate_pass": 1.0,
+            **{f"motion_r_{n}": 0.99 for n in moco_chk.MOTION_PARAM_NAMES},
+        },
+    )
+
+    res = moco_chk.MocoCheck().run({}, {src.name: src}, tmp_path / "work", "cpu")
+
+    ffs_cmds = [c for c in cmds if c[0] == "ffs_moco"]
+    ref_cmds = [c for c in cmds if c[0] == "3dvolreg"]
+    assert len(ffs_cmds) == 1
+    assert "-no_vaso" not in ffs_cmds[0]
+    assert "-vaso" in ffs_cmds[0]
+    assert "-vaso_save_unshifted" in ffs_cmds[0]
+    assert ffs_cmds[0][ffs_cmds[0].index("-vaso_first") + 1] == "bold"
+    assert len(ref_cmds) == 2  # nulled and bold separately
+    assert res.provenance["vaso"]["first"] == "bold"
+    assert res.provenance["vaso"]["n_noise"] == 2
+    assert "nulled_motion_min_r" in res.metrics["reference"]
+    assert "bold_motion_min_r" in res.metrics["reference"]
+
+
+def test_allineate_report_scores_truth_judges_and_treats_ref_distance_as_context():
+    from fastfuncstuff.benchmark.checks.allineate import AllineateCheck
+
+    metrics = AllineateCheck.report.metrics
+    assert metrics[0].key == "truth.aligned_{tool}"
+    rms = next(m for m in metrics if m.key == "reference.affine_rms_mm")
+    assert rms.better == "none" and rms.line is None
+
+
+def test_melodic_short_run_is_not_applicable(tmp_path):
+    """A reverse-PE reference saved as _bold (8 volumes) is excluded, not failed."""
+    import nibabel as nib
+    import pytest
+
+    from fastfuncstuff.benchmark.checks.base import NotApplicableError
+    from fastfuncstuff.benchmark.checks.melodic import MelodicCheck
+
+    rng = np.random.default_rng(0)
+    img = tmp_path / "sub-01_task-rest_acq-MB3PA_bold.nii.gz"
+    data = (1000 + rng.normal(0, 5, (8, 8, 6, 8))).astype(np.float32)
+    nib.Nifti1Image(data, np.eye(4)).to_filename(img)
+    chk = MelodicCheck()
+    chk.curation = {}
+    with pytest.raises(NotApplicableError):
+        chk.run({}, {img.name: img}, tmp_path / "w", "cpu")
+
+
+def test_locomoco_select_volume_indices_strides_across_full_run():
+    from fastfuncstuff.benchmark.checks.locomoco import select_volume_indices
+
+    # Long run: spans from first steady volume to the very last non-noise volume
+    idx = select_volume_indices(start=3, n_total=200, n_volumes=40)
+    assert len(idx) == 40
+    assert idx[0] == 3 and idx[-1] == 199
+    assert idx == sorted(set(idx))
+    # Short run (<= n_volumes steady frames): keeps all of them sequentially
+    short = select_volume_indices(start=2, n_total=25, n_volumes=40)
+    assert short == list(range(2, 25))

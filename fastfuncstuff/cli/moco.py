@@ -1987,6 +1987,8 @@ def _vaso_paths(prefix: str) -> dict[str, str]:
         paths[f"{k}_mean"] = derive_prefixed_output_path(paths[k], "mean")
     for k in ("null_motion", "bold_motion", "bold_motion_aligned"):
         paths[k] = f"{p.stem}_{k}.1D"
+    for k in ("null_aff12", "bold_aff12"):
+        paths[k] = f"{p.stem}_{k.removesuffix('_aff12')}.aff12.1D"
     paths["compare"] = f"{p.stem}_motion_compare.tsv"
     return paths
 
@@ -2171,9 +2173,26 @@ def _run_vaso(args, input_files: list[str], device: torch.device, verb: int) -> 
     np.savetxt(paths["null_motion"], res.motion_nulled, fmt="%9.4f")
     np.savetxt(paths["bold_motion"], res.motion_bold, fmt="%9.4f")
     np.savetxt(paths["bold_motion_aligned"], res.comparison.bold_aligned, fmt="%9.4f")
+    save_matrix_1D(
+        res.matrices_nulled,
+        paths["null_aff12"],
+        header="ffs_moco -vaso nulled matrices (DICOM-to-DICOM, row-by-row):",
+    )
+    save_matrix_1D(
+        res.matrices_bold,
+        paths["bold_aff12"],
+        header="ffs_moco -vaso BOLD matrices (DICOM-to-DICOM, row-by-row):",
+    )
     Path(paths["compare"]).write_text(vaso_lib.format_motion_comparison(res.comparison) + "\n")
     if verb >= 1:
-        for key in ("null_motion", "bold_motion", "bold_motion_aligned", "compare"):
+        for key in (
+            "null_motion",
+            "bold_motion",
+            "bold_motion_aligned",
+            "null_aff12",
+            "bold_aff12",
+            "compare",
+        ):
             print(f"  {paths[key]}")
 
 

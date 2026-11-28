@@ -3,9 +3,9 @@
 No tool does per-volume nonlinear motion correction, so the reference is built by hand
 (wiki: Benchmark overhaul plan, "locomoco: per-volume SyN as the reference"):
 
-1. A fixed block of ``N_VOLUMES`` volumes from the run's first steady-state volume is
-   motion corrected once with ffs_moco (shared by both sides, untimed), and its temporal
-   median is the target for both.
+1. ``N_VOLUMES`` volumes evenly strided from the run's first steady-state volume through
+   its last non-noise volume (after ``trim_noise``) are motion corrected once with ffs_moco
+   (shared by both sides, untimed), and their temporal median is the target for both.
 2. ffs side: ``ffs_locomoco -ref median`` on the moco'd block.
 3. Reference side: split into 3-D volumes, ``antsRegistration`` SyN of each volume to the
    median with the deformation restricted to the phase-encode axis (``-g``, the physical
@@ -174,6 +174,17 @@ def _intrinsic(series: np.ndarray, median: np.ndarray, mask: np.ndarray) -> dict
     }
 
 
+def select_volume_indices(start: int, n_total: int, n_volumes: int = N_VOLUMES) -> list[int]:
+    """Pick up to ``n_volumes`` evenly strided indices from ``start`` through ``n_total - 1``.
+
+    Subsampling the full steady-state run rather than taking only the first block captures
+    late-run scanner drift and head motion (typically largest near the end).
+    """
+    if n_total - start <= n_volumes:
+        return list(range(start, n_total))
+    return [int(i) for i in np.linspace(start, n_total - 1, n_volumes).round().astype(int)]
+
+
 class LocomocoCheck(Check):
     name = "locomoco"
     description = "Residual nonlinear motion: ffs_locomoco vs per-volume ANTs SyN (PE axis)"
@@ -183,9 +194,10 @@ class LocomocoCheck(Check):
     timeout_s = 4 * 3600.0
     ffs_only_ok = True  # ffs-only keeps the intrinsic judges; agreement needs ANTs
     report = ReportSpec(
-        summary=f"{N_VOLUMES} volumes of high-resolution 2-D EPI, moco'd once and shared: "
-        "ffs_locomoco against antsRegistration SyN per volume (PE axis only), both to the "
-        "block's temporal median.",
+        summary=f"{N_VOLUMES} volumes evenly strided across the steady-state run of "
+        "high-resolution 2-D EPI, moco'd once and shared: ffs_locomoco against "
+        "antsRegistration SyN per volume (PE axis only), both to the subsampled block's "
+        "temporal median.",
         tools={"moco": "moco only", "ants": "ANTs SyN", "ffs": "ffs_locomoco"},
         timing={"ref": "ANTs per volume", "ffs": "ffs_locomoco"},
         references=("ref",),
@@ -245,11 +257,12 @@ class LocomocoCheck(Check):
 
         means = volume_means(src)
         start = first_steady_volume(means)
-        stop = min(start + N_VOLUMES, len(means)) - 1
-        if stop - start < 9:
-            raise ValueError(f"only {stop - start + 1} steady volumes")
+        indices = select_volume_indices(start, len(means), N_VOLUMES)
+        if len(indices) < 10:
+            raise ValueError(f"only {len(indices)} steady volumes")
         block = work / "block.nii.gz"
-        timed(["3dTcat", "-overwrite", "-prefix", str(block), f"{src}[{start}..{stop}]"],
+        sel = ",".join(str(i) for i in indices)
+        timed(["3dTcat", "-overwrite", "-prefix", str(block), f"{src}[{sel}]"],
               work, log)  # fmt: skip
         moco = work / "moco.nii.gz"
         timed(["ffs_moco", *MOCO_ARGS, "-base", "0", "-input", str(block), "-prefix", str(moco),
@@ -259,8 +272,9 @@ class LocomocoCheck(Check):
         mask_p = work / "mask.nii.gz"
         timed(["3dAutomask", "-overwrite", "-prefix", str(mask_p), str(median)], work, log)
         res.provenance["block"] = {
-            "first": start, "last": stop, "n": stop - start + 1, "moco_args": MOCO_ARGS,
-            "rule": "first steady-state volume (within 5% of the run median mean) onward",
+            "first": indices[0], "last": indices[-1], "n": len(indices), "indices": indices,
+            "moco_args": MOCO_ARGS,
+            "rule": "evenly strided from first steady-state volume to last non-noise volume",
         }  # fmt: skip
 
         # ffs side

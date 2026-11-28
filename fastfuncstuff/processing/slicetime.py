@@ -22,11 +22,22 @@ import json
 import math
 from pathlib import Path
 
+import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 from tqdm.auto import tqdm
 
 from fastfuncstuff.utils import widest_float_dtype
+
+try:
+    from numba import config as _numba_config
+    from numba import njit, prange
+    from numba import set_num_threads as _numba_set_num_threads
+
+    _HAS_NUMBA = True
+except ImportError:
+    _HAS_NUMBA = False
 
 
 def _interp_dtype(device: torch.device) -> torch.dtype:
@@ -177,49 +188,6 @@ def _shift_fourier(ts: Tensor, frac_shift: float) -> Tensor:
     return shifted[:, :nt].to(orig_dtype)
 
 
-def _shift_polynomial(ts: Tensor, frac_shift: float, order: int) -> Tensor:
-    """Shift using Lagrange polynomial interpolation.  Promoted to float64.
-
-    order: 1=linear, 3=cubic, 5=quintic, 7=heptic
-    """
-    orig_dtype = ts.dtype
-    dtype = _interp_dtype(ts.device)
-    ts = ts.to(dtype)
-    nt = ts.shape[1]
-
-    af = -frac_shift
-    ia = int(math.floor(af))
-    aa = af - ia  # fractional part in [0, 1)
-
-    half = order // 2
-    n_pts = order + 1
-
-    # Lagrange weights
-    nodes = [float(-half + j) for j in range(n_pts)]
-    weights_list = []
-    for j in range(n_pts):
-        w = 1.0
-        for k_idx in range(n_pts):
-            if k_idx != j:
-                w *= (aa - nodes[k_idx]) / (nodes[j] - nodes[k_idx])
-        weights_list.append(w)
-    weights = torch.tensor(weights_list, dtype=dtype, device=ts.device)
-
-    # Build output: weighted sum of shifted versions
-    out = torch.zeros_like(ts)
-    time_idx = torch.arange(nt, device=ts.device)
-    for j in range(n_pts):
-        offset = ia + int(nodes[j])
-        src_idx = time_idx + offset
-        valid = (src_idx >= 0) & (src_idx < nt)
-        src_clamped = src_idx.clamp(0, nt - 1)
-        gathered = ts[:, src_clamped]
-        gathered[:, ~valid] = 0.0
-        out += weights[j] * gathered
-
-    return out.to(orig_dtype)
-
-
 def _sinc(x: Tensor) -> Tensor:
     """Normalized sinc: sin(pi*x) / (pi*x), Taylor near zero."""
     result = torch.ones_like(x)
@@ -241,37 +209,211 @@ def _m3_window(x: Tensor) -> Tensor:
     return result
 
 
-def _shift_wsinc(ts: Tensor, frac_shift: float, half_width: int) -> Tensor:
-    """Windowed-sinc shift.  Promoted to float64.  half_width=5 or 9."""
-    orig_dtype = ts.dtype
-    dtype = _interp_dtype(ts.device)
-    ts = ts.to(dtype)
-    nt = ts.shape[1]
+def _fir_kernel(frac_shift: float, method: str) -> tuple[int, np.ndarray] | None:
+    """Return ``(offset_0, weights_f64)`` for an FIR temporal shift, or None for fourier.
 
+    Output sample ``t`` is ``sum_j weights[j] * x[t + offset_0 + j]`` with out-of-range
+    samples treated as zero (matching AFNI's 3dTshift).
+    """
+    m = method.lower()
+    if m == "fourier":
+        return None
     af = -frac_shift
     ia = int(math.floor(af))
     aa = af - ia
 
-    n_pts = 2 * half_width
-    offsets = torch.arange(-(half_width - 1), half_width + 1, dtype=dtype, device=ts.device)
-    dist = aa - offsets
-    weights = _sinc(dist) * _m3_window(dist / half_width)
-    wsum = weights.sum()
-    if wsum.abs() > 1e-10:
-        weights = weights / wsum
+    poly_orders = {"linear": 1, "cubic": 3, "quintic": 5, "heptic": 7}
+    if m in poly_orders:
+        order = poly_orders[m]
+        half = order // 2
+        n_pts = order + 1
+        nodes = [float(-half + j) for j in range(n_pts)]
+        w = np.empty(n_pts, dtype=np.float64)
+        for j in range(n_pts):
+            val = 1.0
+            for k_idx in range(n_pts):
+                if k_idx != j:
+                    val *= (aa - nodes[k_idx]) / (nodes[j] - nodes[k_idx])
+            w[j] = val
+        return ia - half, w
 
-    out = torch.zeros_like(ts)
-    time_idx = torch.arange(nt, device=ts.device)
-    for j in range(n_pts):
-        offset = ia + int(offsets[j].item())
-        src_idx = time_idx + offset
-        valid = (src_idx >= 0) & (src_idx < nt)
-        src_clamped = src_idx.clamp(0, nt - 1)
-        gathered = ts[:, src_clamped]
-        gathered[:, ~valid] = 0.0
-        out += weights[j] * gathered
+    wsinc_hw = {"wsinc5": 5, "wsinc9": 9}
+    if m in wsinc_hw:
+        hw = wsinc_hw[m]
+        offsets = np.arange(-(hw - 1), hw + 1, dtype=np.float64)
+        dist = aa - offsets
+        ad = np.abs(dist)
+        sinc = np.ones_like(dist)
+        big = ad >= 0.01
+        px = math.pi * dist[big]
+        sinc[big] = np.sin(px) / px
+        small = (~big) & (ad > 0.0)
+        sinc[small] = 1.0 - 1.6449341 * dist[small] * dist[small]
+        x = dist / hw
+        win = 0.4243801 + 0.4973406 * np.cos(math.pi * x) + 0.0782793 * np.cos(2.0 * math.pi * x)
+        win[np.abs(x) > 1.0] = 0.0
+        w = sinc * win
+        wsum = float(w.sum())
+        if abs(wsum) > 1e-10:
+            w /= wsum
+        return ia - (hw - 1), w
 
+    raise ValueError(f"Unknown interpolation method: {method}")
+
+
+def _shift_fir_conv1d(ts: Tensor, offset_0: int, weights_np: np.ndarray) -> Tensor:
+    """Apply a 1-D zero-padded FIR shift to ``(n_vox, nt)`` via ``F.conv1d``."""
+    orig_dtype = ts.dtype
+    dtype = _interp_dtype(ts.device)
+    x = ts.to(dtype)
+    nt = x.shape[1]
+    k = int(weights_np.size)
+    lo = offset_0
+    hi = offset_0 + k - 1
+    if nt + lo <= 0 or nt - 1 + hi < 0:
+        return torch.zeros_like(ts)
+
+    # Slice the overlapping source range [src_start, src_end) and zero-pad outside [0, nt).
+    src_start = max(0, lo)
+    src_end = min(nt, nt + hi)
+    pad_l = max(0, -lo)
+    pad_r = max(0, hi)
+    # Trim excess pad if the whole window shifted past one edge.
+    src = x[:, src_start:src_end]
+    need_len = nt + k - 1
+    if src.shape[1] + pad_l + pad_r != need_len:
+        pad_r = need_len - src.shape[1] - pad_l
+    if pad_l > 0 or pad_r > 0:
+        src = F.pad(src, (pad_l, pad_r), mode="constant", value=0.0)
+    w = torch.as_tensor(weights_np, dtype=dtype, device=ts.device).view(1, 1, k)
+    out = F.conv1d(src.unsqueeze(1), w).squeeze(1)
     return out.to(orig_dtype)
+
+
+def _shift_polynomial(ts: Tensor, frac_shift: float, order: int) -> Tensor:
+    """Shift using Lagrange polynomial interpolation.  Promoted to float64.
+
+    order: 1=linear, 3=cubic, 5=quintic, 7=heptic
+    """
+    method = {1: "linear", 3: "cubic", 5: "quintic", 7: "heptic"}[order]
+    kern = _fir_kernel(frac_shift, method)
+    assert kern is not None
+    return _shift_fir_conv1d(ts, kern[0], kern[1])
+
+
+def _shift_wsinc(ts: Tensor, frac_shift: float, half_width: int) -> Tensor:
+    """Windowed-sinc shift.  Promoted to float64.  half_width=5 or 9."""
+    method = {5: "wsinc5", 9: "wsinc9"}[half_width]
+    kern = _fir_kernel(frac_shift, method)
+    assert kern is not None
+    return _shift_fir_conv1d(ts, kern[0], kern[1])
+
+
+if _HAS_NUMBA:
+
+    @njit(parallel=True, cache=True)
+    def _slicetime_fir_cpu_numba(
+        vol_in: np.ndarray,
+        vol_out: np.ndarray,
+        slices: np.ndarray,
+        offset_0: int,
+        weights: np.ndarray,
+        ignore: int,
+    ) -> None:
+        """Fused detrend -> FIR shift -> clamp -> retrend -> clamp on CPU.
+
+        Processes contiguous 32-voxel spatial tiles so DRAM reads/writes along
+        (nt, nz, ny*nx) hit sequential cache lines while each voxel's time series
+        stays L1-resident in float64 across detrend, shift, and retrend.
+        """
+        nt_total = vol_in.shape[0]
+        n_vox = vol_in.shape[2]
+        nt = nt_total - ignore
+        n_slices = slices.shape[0]
+        k_len = weights.shape[0]
+        t_mean = 0.5 * (nt - 1)
+        t_var = 0.0
+        for t in range(nt):
+            dt = t - t_mean
+            t_var += dt * dt
+        inv_nt = 1.0 / nt
+        inv_tvar = 1.0 / t_var if t_var > 0.0 else 0.0
+
+        tile = 32
+        n_tiles = (n_vox + tile - 1) // tile
+        total_tasks = n_slices * n_tiles
+
+        for task in prange(total_tasks):
+            si = task // n_tiles
+            ti = task - si * n_tiles
+            kk = slices[si]
+            v0 = ti * tile
+            v1 = v0 + tile
+            if v1 > n_vox:
+                v1 = n_vox
+            nv = v1 - v0
+
+            tile_in = np.empty((nv, nt), dtype=np.float32)
+            tile_out = np.empty((nv, nt), dtype=np.float32)
+            for t in range(nt):
+                t_in = ignore + t
+                for dv in range(nv):
+                    tile_in[dv, t] = vol_in[t_in, kk, v0 + dv]
+
+            buf = np.empty(nt, dtype=np.float64)
+            for dv in range(nv):
+                # 1. Copy to float64 + orig range + linear trend
+                x0 = float(tile_in[dv, 0])
+                orig_min = x0
+                orig_max = x0
+                sum_x = 0.0
+                sum_tx = 0.0
+                for t in range(nt):
+                    x = float(tile_in[dv, t])
+                    buf[t] = x
+                    if x < orig_min:
+                        orig_min = x
+                    if x > orig_max:
+                        orig_max = x
+                    sum_x += x
+                    sum_tx += (t - t_mean) * x
+                mean = sum_x * inv_nt
+                slope = sum_tx * inv_tvar
+
+                # 2. Detrend + detrended range
+                dt_min = 1e308
+                dt_max = -1e308
+                for t in range(nt):
+                    d = buf[t] - (mean + slope * (t - t_mean))
+                    buf[t] = d
+                    if d < dt_min:
+                        dt_min = d
+                    if d > dt_max:
+                        dt_max = d
+
+                # 3. FIR shift + clamp + retrend + clamp
+                for t in range(nt):
+                    s0 = t + offset_0
+                    acc = 0.0
+                    j_start = 0 if s0 >= 0 else -s0
+                    j_end = k_len if s0 + k_len <= nt else nt - s0
+                    for j in range(j_start, j_end):
+                        acc += weights[j] * buf[s0 + j]
+                    if acc < dt_min:
+                        acc = dt_min
+                    elif acc > dt_max:
+                        acc = dt_max
+                    acc += mean + slope * (t - t_mean)
+                    if acc < orig_min:
+                        acc = orig_min
+                    elif acc > orig_max:
+                        acc = orig_max
+                    tile_out[dv, t] = np.float32(acc)
+
+            for t in range(nt):
+                t_out = ignore + t
+                for dv in range(nv):
+                    vol_out[t_out, kk, v0 + dv] = tile_out[dv, t]
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +520,6 @@ def slicetime_correct(
         )
 
     nt_shift = nt - ignore
-    out = vol4d.clone()
 
     # Group slices by fractional shift → batch all slices with same shift
     shift_groups: dict[float, list[int]] = {}
@@ -387,9 +528,58 @@ def slicetime_correct(
         fshift_key = round(fshift, 10)
         shift_groups.setdefault(fshift_key, []).append(kk)
 
-    n_skip = sum(len(ss) for f, ss in shift_groups.items() if abs(f) < 1e-6)
+    skip_slices = [kk for f, ss in shift_groups.items() if abs(f) < 1e-6 for kk in ss]
+    n_skip = len(skip_slices)
     groups_to_shift = {f: ss for f, ss in shift_groups.items() if abs(f) >= 1e-6}
 
+    # Fast CPU path for FIR kernels: one L1-resident Numba pass per 32-voxel tile,
+    # avoiding the full-volume clone, per-group permute copies, and 18-tap DRAM traffic.
+    use_cpu_fir = (
+        _HAS_NUMBA
+        and compute.type == "cpu"
+        and source.type == "cpu"
+        and vol4d.dtype == torch.float32
+        and nt_shift >= 2
+        and method.lower() != "fourier"
+    )
+    if use_cpu_fir:
+        out = torch.empty_like(vol4d)
+        if ignore > 0:
+            out[:ignore] = vol4d[:ignore]
+        if skip_slices:
+            out[ignore:, skip_slices] = vol4d[ignore:, skip_slices]
+        vol_in_np = vol4d.contiguous().view(nt, nz, ny * nx).numpy()
+        vol_out_np = out.view(nt, nz, ny * nx).numpy()
+        _numba_set_num_threads(min(max(1, torch.get_num_threads()), _numba_config.NUMBA_NUM_THREADS))
+        pbar = tqdm(
+            total=nz - n_skip,
+            desc="  Slicetime",
+            unit="slices",
+            disable=not verbose,
+            leave=False,
+        )
+        for fshift, slices in groups_to_shift.items():
+            kern = _fir_kernel(fshift, method)
+            assert kern is not None
+            offset_0, weights = kern
+            _slicetime_fir_cpu_numba(
+                vol_in_np,
+                vol_out_np,
+                np.asarray(slices, dtype=np.int64),
+                int(offset_0),
+                weights,
+                int(ignore),
+            )
+            pbar.update(len(slices))
+        pbar.close()
+        if verbose:
+            print(
+                f"  slicetime: {nz} slices done, {len(shift_groups)} unique shifts "
+                f"({n_skip} at tzero, skipped)"
+            )
+        return out
+
+    out = vol4d.clone()
     pbar = tqdm(
         total=nz - n_skip,
         desc="  Slicetime",
@@ -398,6 +588,7 @@ def slicetime_correct(
         leave=False,
     )
 
+    hp_dtype = _interp_dtype(compute)
     for fshift, slices in groups_to_shift.items():
         n_slices = len(slices)
 
@@ -415,28 +606,22 @@ def slicetime_correct(
             orig_min = ts.min(dim=1).values
             orig_max = ts.max(dim=1).values
 
-            # 2. Detrend (float64 for accumulation precision; float32 on MPS)
-            ts_hp = ts.to(_interp_dtype(ts.device))
+            # 2. Detrend (stay in hp_dtype through shift + retrend to skip redundant casts)
+            ts_hp = ts.to(hp_dtype)
             ts_dt, intercepts, slopes = _linear_detrend(ts_hp)
-            ts_dt = ts_dt.to(ts.dtype)
 
             # 3. Record detrended range
             dt_min = ts_dt.min(dim=1).values
             dt_max = ts_dt.max(dim=1).values
 
             # 4. Shift — one call for all voxels in this chunk of the shift group
-            #    (shift functions promote to float64 internally)
             ts_shifted = shift_timeseries(ts_dt, fshift, method=method)
 
             # 5. Clip to detrended range
             ts_shifted = ts_shifted.clamp(min=dt_min[:, None], max=dt_max[:, None])
 
-            # 6. Retrend (float64 for accumulation precision; float32 on MPS)
-            ts_shifted = _linear_retrend(
-                ts_shifted.to(_interp_dtype(ts.device)),
-                intercepts,
-                slopes,
-            ).to(ts.dtype)
+            # 6. Retrend
+            ts_shifted = _linear_retrend(ts_shifted, intercepts, slopes).to(ts.dtype)
 
             # 7. Clip to original range
             ts_shifted = ts_shifted.clamp(min=orig_min[:, None], max=orig_max[:, None])

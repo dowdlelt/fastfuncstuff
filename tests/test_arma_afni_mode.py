@@ -94,3 +94,31 @@ class TestGridFilter:
         R = build_arma11_covariance(0.5, -0.5, n=20, device=DEVICE)
         assert R is not None
         assert torch.allclose(R, torch.eye(20), atol=1e-6)
+
+
+class TestHierarchicalLtop:
+    def test_default_uses_step2_coarsest_pass_not_step4(self):
+        """A narrow valley sitting on step=2 (ai=2, bi=2 of a 9x17 lattice) is skipped
+        under step=4 (ltop=2) if surrounded by higher values at (0,0), (4,0), (0,4), (4,4),
+        causing ltop=2 to fall back to (0,0). ltop=1 (step=2) lands on it directly."""
+        from fastfuncstuff.glm.arma import select_arma_params_hierarchical_from_surface
+
+        a_vals = torch.linspace(0.0, 0.8, 9).tolist()
+        b_vals = torch.linspace(-0.8, 0.8, 17).tolist()
+        plist = [(round(float(a), 4), round(float(b), 4)) for a in a_vals for b in b_vals]
+        surf = torch.full((1, len(plist)), 100.0, dtype=torch.float32)
+        target_idx = plist.index((0.2, -0.6))  # ai=2, bi=2 (multiples of 2, not 4)
+        zero_idx = plist.index((0.0, 0.0))
+        surf[0, zero_idx] = 50.0
+        surf[0, target_idx] = 10.0
+
+        set_afni_mode(False)
+        p_def, ll_def = select_arma_params_hierarchical_from_surface(surf, plist, DEVICE)
+        set_afni_mode(True)
+        p_afni, ll_afni = select_arma_params_hierarchical_from_surface(surf, plist, DEVICE)
+
+        assert float(p_def[0, 0]) == pytest.approx(0.2)
+        assert float(p_def[0, 1]) == pytest.approx(-0.6)
+        assert float(ll_def[0]) == pytest.approx(10.0)
+        assert torch.allclose(p_def, p_afni)
+        assert torch.allclose(ll_def, ll_afni)

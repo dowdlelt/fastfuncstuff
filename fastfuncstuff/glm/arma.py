@@ -2101,17 +2101,15 @@ def search_voxels_precomputed_grid_hierarchical(
     best_b_idx = torch.full((n_voxels_batch,), zero_b_idx, dtype=torch.long, device=device)
     best_likelihoods = torch.full((n_voxels_batch,), float("inf"), device=device, dtype=_dtype)
 
-    # Power-of-2 descent setup. AFNI computes ltop from *interval* counts:
-    # ltop = min(log2(na), log2(nb)) - 2 where na,nb are intervals = points-1
-    # (remla.c:1444). FFS defaults to one coarser top level (an extra dab pass) —
-    # strictly more thorough, never misses an AFNI minimum, but not byte-for-byte.
-    # -afni_mode restores AFNI's exact ltop for parity.
-    if _REML_MODE.afni_faithful:
-        pna = (n_a - 1).bit_length() - 1  # floor(log2(n_a - 1))
-        pnb = (n_b - 1).bit_length() - 1
-        ltop = max(0, min(pna, pnb) - 2)
-    else:
-        ltop = max(0, min(n_a, n_b).bit_length() - 2)
+    # Power-of-2 descent setup (AFNI remla.c:1444): compute ltop from *interval*
+    # counts (points - 1), which gives ltop=1 (step=2, 45 coarse points) on a 9x17
+    # grid. We previously used min(n_a, n_b).bit_length() - 2 (ltop=2, step=4, only
+    # 15 coarse points); held-out split-half REML -LogLik and Ljung-Box whiteness on
+    # ds005454/ds006947/ds003357 showed step=4 skipped the narrow ARMA(1,1) valley and
+    # collapsed voxels to (0, 0). Use the interval formula in both modes.
+    pna = (n_a - 1).bit_length() - 1  # floor(log2(n_a - 1))
+    pnb = (n_b - 1).bit_length() - 1
+    ltop = max(0, min(pna, pnb) - 2)
     levels = list(range(ltop, -1, -1))
 
     if verbose:
@@ -2268,13 +2266,10 @@ def select_arma_params_hierarchical_from_surface(
     grid = torch.full((n_voxels, n_a, n_b), float("inf"), device=device, dtype=_dtype)
     grid[:, col_ai, col_bi] = surface.to(device)
 
-    # ltop: same convention as search_voxels_precomputed_grid_hierarchical.
-    if _REML_MODE.afni_faithful:
-        pna = (n_a - 1).bit_length() - 1
-        pnb = (n_b - 1).bit_length() - 1
-        ltop = max(0, min(pna, pnb) - 2)
-    else:
-        ltop = max(0, min(n_a, n_b).bit_length() - 2)
+    # ltop: same interval-count convention as search_voxels_precomputed_grid_hierarchical.
+    pna = (n_a - 1).bit_length() - 1
+    pnb = (n_b - 1).bit_length() - 1
+    ltop = max(0, min(pna, pnb) - 2)
 
     zero_a_idx = next(i for i, v in enumerate(a_vals_sorted) if abs(v) < 1e-6)
     zero_b_idx = next(i for i, v in enumerate(b_vals_sorted) if abs(v) < 1e-6)

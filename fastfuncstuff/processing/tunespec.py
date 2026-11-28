@@ -857,23 +857,19 @@ PRESETS: dict[tuple[str, str], Preset] = {
         recipe="MNI_T1a",
         backend="optiwarp_hs",
         config={
-            "total_sigma": 0.0,
-            "update_sigma": 1.0,
-            "max_step": 2.0,
+            "total_sigma": 0.5,
+            "update_sigma": 1.5,
+            "max_step": 1.5,
             "conv_window": 10,
             "conv_threshold": 1e-06,
             "jac_floor": 0.0,
         },
         extra={"force": "hs"},
         preferred=True,
-        dated="2026-09-10",
-        provenance=_NIREP16 + ".",
-        caveat=(
-            "The search that chose these ran with jac_floor at its 0.05 default "
-            "and every warp came out pressed against it. jac_floor=0.0 was "
-            "measured afterwards and folded nothing -- the diffeo step already "
-            "cannot fold -- so the rest of these settings are the best UNDER a "
-            "throttle that is now off, and are worth re-tuning without it."
+        dated="2026-11-28",
+        provenance=(
+            _NIREP16
+            + "; Mindboggle101 (3 worst subjects) + 3 NIREP16 pairs re-tuned with jac_floor=0.0."
         ),
     ),
     ("MNI_T1a", "optiwarp_gradient"): Preset(

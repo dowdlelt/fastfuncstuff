@@ -248,6 +248,27 @@ class TestSlicetimeCorrect:
         out = slicetime_correct(vol, timing, tr=2.0)
         assert out.shape == vol.shape
 
+    @pytest.mark.parametrize(
+        "method", ["linear", "cubic", "quintic", "heptic", "wsinc5", "wsinc9", "fourier"]
+    )
+    @pytest.mark.parametrize("ignore", [0, 3])
+    def test_slicetime_cpu_numba_matches_pytorch(self, method, ignore, monkeypatch):
+        from fastfuncstuff.processing import slicetime as st_mod
+
+        torch.manual_seed(42)
+        nt, nz, ny, nx = 25, 6, 7, 9
+        vol = torch.randn(nt, nz, ny, nx, dtype=torch.float32) * 50.0 + 1000.0
+        timing = [0.0, 0.25, 0.5, 0.75, 1.0, 1.25]
+        out_fast = slicetime_correct(
+            vol, timing, tr=1.5, tzero=0.5, method=method, ignore=ignore, device=DEV
+        )
+        monkeypatch.setattr(st_mod, "_HAS_NUMBA", False)
+        out_torch = slicetime_correct(
+            vol, timing, tr=1.5, tzero=0.5, method=method, ignore=ignore, device=DEV
+        )
+        # Float64 detrend+FIR+retrend matches PyTorch conv1d/fourier to float32 rounding (~1e-4 on 1000-scale)
+        torch.testing.assert_close(out_fast, out_torch, rtol=1e-5, atol=1e-4)
+
 
 class TestTemporalResample:
     def test_temporal_resample_shape(self):

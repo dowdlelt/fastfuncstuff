@@ -163,8 +163,19 @@ def test_moco_vaso_cli_writes_aligned_streams(tmp_path):
     meta = json.loads((tmp_path / "out_vaso.json").read_text())
     assert meta["NumberOfVolumesDiscardedByUser"] == 4
     assert meta["StartTimeOffset"] == pytest.approx(5.0)
-    for suffix in ("_null.nii.gz", "_bold.nii.gz", "_null_motion.1D", "_motion_compare.tsv"):
+    for suffix in (
+        "_null.nii.gz",
+        "_bold.nii.gz",
+        "_null_motion.1D",
+        "_bold_motion.1D",
+        "_null.aff12.1D",
+        "_bold.aff12.1D",
+        "_motion_compare.tsv",
+    ):
         assert (tmp_path / f"out{suffix}").exists()
+    null_mats = np.loadtxt(tmp_path / "out_null.aff12.1D")
+    bold_mats = np.loadtxt(tmp_path / "out_bold.aff12.1D")
+    assert null_mats.shape == (5, 12) and bold_mats.shape == (5, 12)
     assert (tmp_path / "mean_out_vaso.nii.gz").exists()
 
 

@@ -2160,3 +2160,54 @@ def test_weak_fit_is_refitted_from_the_other_start(monkeypatch):
     assert calls == ["headers"] and w == "first"  # no second fit
     off = replace(cfg, start_rescue=False)
     assert al._rescue_weak_start(None, None, off, None, None, first, "first", weak)[1] == "first"
+
+
+def test_partial_slab_cmass_uses_slab_band_not_whole_brain():
+    """An occipital coronal slab sits inferior to the whole-brain centroid: matching its
+    in-plane centroid against only the base voxels inside the slab's A-P band avoids a
+    ~45 mm I-S pull (ds002295 u3495)."""
+    from fastfuncstuff.processing.allineate import _cmass_partial_normals, _partial_slab_cmass_shift
+
+    # (z, y, x) 1 mm: anterior brain sits high (z=60..110), posterior pole sits low (z=20..50)
+    base = torch.zeros(130, 160, 120)
+    base[60:110, 40:150, 25:95] = 1.0
+    base[20:50, 10:40, 25:95] = 1.0
+    b_aff = np.eye(4)
+
+    # Coronal slab already sitting cleanly on the posterior pole (y=15..35, z=20..50)
+    src = torch.zeros(130, 20, 120)
+    src[20:50, :, 25:95] = 1.0
+    s_aff = np.eye(4)
+    s_aff[1, 3] = 15.0
+
+    normals = _cmass_partial_normals(base, tuple(src.shape), b_aff, s_aff, 0.5)
+    assert len(normals) == 1
+    shift, clamp_mm = _partial_slab_cmass_shift(base, src, b_aff, s_aff, normals)
+    assert abs(clamp_mm[0]) < 1e-6  # already inside base along A-P
+    # Old whole-brain cmass dragged z by ~-40 mm; band-matched cmass stays near 0.
+    assert np.allclose(shift, [0.0, 0.0, 0.0], atol=1.5)
+
+
+def test_partial_slab_cmass_nudges_off_brain_slab_inward():
+    """A separate-session thin slab starting behind the brain along its partial axis is
+    nudged just inside the nearest brain boundary (ds002295 u3496/u3498), not left in air
+    and not jumped to the middle of the brain."""
+    from fastfuncstuff.processing.allineate import _cmass_partial_normals, _partial_slab_cmass_shift
+
+    base = torch.zeros(120, 160, 120)
+    base[25:95, 20:140, 25:95] = 1.0
+    b_aff = np.eye(4)
+
+    # 20 mm coronal slab starting at y=-15..+4 (15 mm behind base brain edge y=20)
+    src = torch.zeros(120, 20, 120)
+    src[25:95, :, 25:95] = 1.0
+    s_aff = np.eye(4)
+    s_aff[1, 3] = -15.0
+
+    normals = _cmass_partial_normals(base, tuple(src.shape), b_aff, s_aff, 0.5)
+    assert len(normals) == 1
+    shift, clamp_mm = _partial_slab_cmass_shift(base, src, b_aff, s_aff, normals)
+    # base->source shift is negative to pull the source forward (+35 mm into y=20..40)
+    assert -37.0 <= shift[1] <= -33.0
+    assert abs(shift[0]) < 1.5 and abs(shift[2]) < 1.5
+    assert -37.0 <= clamp_mm[0] <= -33.0

@@ -435,6 +435,8 @@ class VasoResult:
     vaso: Tensor  # nulled / BOLD
     motion_nulled: np.ndarray  # (n_pairs, 6) AFNI order
     motion_bold: np.ndarray  # (n_pairs, 6) AFNI order, BOLD's own times
+    matrices_nulled: np.ndarray  # (n_pairs, 3, 4) DICOM-to-DICOM affine matrices
+    matrices_bold: np.ndarray  # (n_pairs, 3, 4) DICOM-to-DICOM affine matrices
     comparison: MotionComparison
     shift: float  # samples: bold_delay / pair_tr
     upsample: int  # output TR is pair_tr / upsample
@@ -498,6 +500,8 @@ def run_vaso(
         vaso=bold_correct(nulled, bold),
         motion_nulled=motion_nulled,
         motion_bold=motion_bold,
+        matrices_nulled=results[NULLED].matrices_dicom,
+        matrices_bold=results[BOLD].matrices_dicom,
         comparison=compare_motion(motion_nulled, motion_bold, shift, method=tinterp),
         shift=shift,
         upsample=upsample,
