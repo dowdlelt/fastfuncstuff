@@ -1200,7 +1200,8 @@ def _hex_penalty_vg_batch(xd, yd, zd, cut, pen_fac, ext_sums, values, grad):
         if hsum > 0.0:
             values[b] = pen_fac * (hsum**0.25)
             if total > 0.0:
-                coef = np.float32(0.25 * pen_fac * (hsum**-0.75))
+                hsum_safe = hsum if hsum > 1e-30 else 1e-30
+                coef = np.float32(0.25 * pen_fac * (hsum_safe**-0.75))
                 for k in range(nz):
                     for j in range(ny):
                         for i in range(nx):
@@ -1209,6 +1210,13 @@ def _hex_penalty_vg_batch(xd, yd, zd, cut, pen_fac, ext_sums, values, grad):
                             gz[b, k, j, i] *= coef
         else:
             values[b] = _F0
+            if total > 0.0:
+                for k in range(nz):
+                    for j in range(ny):
+                        for i in range(nx):
+                            gx[b, k, j, i] = _F0
+                            gy[b, k, j, i] = _F0
+                            gz[b, k, j, i] = _F0
 
 
 @njit(parallel=True, cache=True)
@@ -1236,7 +1244,8 @@ def _hex_penalty_vg_slices(xd, yd, zd, cut, pen_fac, ext_sums, values, grad):
         if hsum > 0.0:
             values[b] = pen_fac * (hsum**0.25)
             if total > 0.0:
-                coef = np.float32(0.25 * pen_fac * (hsum**-0.75))
+                hsum_safe = hsum if hsum > 1e-30 else 1e-30
+                coef = np.float32(0.25 * pen_fac * (hsum_safe**-0.75))
                 for k in prange(nz):  # ty: ignore[not-iterable]
                     for j in range(ny):
                         for i in range(nx):
@@ -1245,6 +1254,13 @@ def _hex_penalty_vg_slices(xd, yd, zd, cut, pen_fac, ext_sums, values, grad):
                             gz[b, k, j, i] *= coef
         else:
             values[b] = _F0
+            if total > 0.0:
+                for k in prange(nz):  # ty: ignore[not-iterable]
+                    for j in range(ny):
+                        for i in range(nx):
+                            gx[b, k, j, i] = _F0
+                            gy[b, k, j, i] = _F0
+                            gz[b, k, j, i] = _F0
 
 
 def hexahedron_penalty_value_and_grad_cpu(
@@ -1257,7 +1273,7 @@ def hexahedron_penalty_value_and_grad_cpu(
     """
     b, nz, ny, nx = xd.shape
     arrs = [t.detach().contiguous().numpy() for t in (xd, yd, zd)]
-    ext = external_sums.detach().to(torch.float64).contiguous().numpy()
+    ext = external_sums.detach().to(torch.float64).broadcast_to(b).contiguous().numpy()
     values = np.empty(b, dtype=np.float32)
     grad = np.zeros((3, b, nz, ny, nx), dtype=np.float32)
     kernel = _hex_penalty_vg_batch if b >= 4 else _hex_penalty_vg_slices
@@ -1471,10 +1487,10 @@ def scatter_last_wins_cpu(
     sorting millions of indices per checkerboard phase on the CPU.
     """
     _scatter_last_wins_4(
-        fields[0].reshape(-1).numpy(),
-        fields[1].reshape(-1).numpy(),
-        fields[2].reshape(-1).numpy(),
-        fields[3].reshape(-1).numpy(),
+        fields[0].view(-1).numpy(),
+        fields[1].view(-1).numpy(),
+        fields[2].view(-1).numpy(),
+        fields[3].view(-1).numpy(),
         flat_idx.detach().contiguous().reshape(-1).numpy(),
         vals[0].detach().contiguous().reshape(-1).numpy(),
         vals[1].detach().contiguous().reshape(-1).numpy(),

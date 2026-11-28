@@ -266,7 +266,7 @@ def test_rowconv_shear_matches_the_tap_loop(mode, dim):
     Its pad has to cover a whole kernel width: at H+1 a window starting just
     outside the row clamped onto real voxels and the edge rows came out wrong.
     """
-    from fastfuncstuff.processing.shear import _interp_1d_along, _interp_1d_rowconv
+    from fastfuncstuff.processing.shear import _interp_1d_along, _interp_1d_cpu, _interp_1d_rowconv
 
     g = torch.Generator().manual_seed(dim)
     vol = torch.randn(9, 11, 13, generator=g)
@@ -276,7 +276,20 @@ def test_rowconv_shear_matches_the_tap_loop(mode, dim):
     af.view(-1)[:3] = torch.tensor([40.0, -40.0, 10.5])  # rows shifted out of the FOV
     ref = _interp_1d_along(vol, dim, af, mode)
     out = _interp_1d_rowconv(vol, dim, af, mode)
+    cpu_out = _interp_1d_cpu(vol, dim, af, mode)
     torch.testing.assert_close(out, ref, rtol=0, atol=2e-5)
+    torch.testing.assert_close(cpu_out, ref, rtol=0, atol=2e-5)
+
+
+def test_interp_1d_cpu_preserves_autograd():
+    from fastfuncstuff.processing.shear import _interp_1d_cpu
+
+    vol = torch.randn(5, 6, 7, requires_grad=True)
+    af = torch.full((5, 6, 1), 0.35)
+    out = _interp_1d_cpu(vol, 2, af, "cubic")
+    assert out.requires_grad
+    out.sum().backward()
+    assert vol.grad is not None and float(vol.grad.abs().sum()) > 0.0
 
 
 @pytest.mark.parametrize(

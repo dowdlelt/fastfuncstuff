@@ -241,6 +241,14 @@ def test_physio_skips_text_columns_including_late_labels(tmp_path):
     assert set(d) == {"respiratory", "cardiac"}
     assert d["cardiac"].tolist() == [2.0, 2.5]
 
+    # Uppercase N/A must also be treated as NaN (matches _is_numeric_token)
+    p_na = tmp_path / "upper_na_physio.tsv.gz"
+    with gzip.open(p_na, "wt") as f:
+        f.write("0.1\tN/A\tInhalation\n0.2\t2.5\tExhalation\n")
+    d_na = _read_physio(p_na, {"Columns": ["resp", "cardiac", "state"]})
+    assert set(d_na) == {"resp", "cardiac"}
+    assert np.isnan(d_na["cardiac"][0]) and d_na["cardiac"][1] == 2.5
+
     # A text column whose first >200 rows are n/a triggers the full-scan fallback.
     p_late = tmp_path / "late_text_physio.tsv.gz"
     with gzip.open(p_late, "wt") as f:
@@ -338,8 +346,14 @@ def test_blipflip_detects_mislabelled_phase_images():
     from fastfuncstuff.benchmark.checks.blipflip import _is_phase_image
 
     mag = np.array([0.0, 10.0, 500.0, 1200.0], dtype=np.float32)
+    # Magnitude EPI with tiny zero-mean negative ringing in air (~60% of voxels)
+    mag_ringing = np.concatenate(
+        [np.full(60, -1.0, dtype=np.float32), np.full(40, 1000.0, dtype=np.float32)]
+    )
     phase = np.array([-4096.0, -1200.0, 0.0, 1500.0, 4092.0], dtype=np.float32)
     assert not _is_phase_image({"ImageType": ["ORIGINAL", "PRIMARY", "M", "ND"]}, mag)
+    assert not _is_phase_image({"ImageType": ["ORIGINAL", "PRIMARY", "M", "ND"]}, phase)
+    assert not _is_phase_image({}, mag_ringing)
     assert _is_phase_image({"ImageType": ["ORIGINAL", "PRIMARY", "P", "ND"]}, mag)
     assert _is_phase_image({}, phase)
     assert not _is_phase_image({}, mag)

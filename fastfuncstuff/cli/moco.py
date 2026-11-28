@@ -949,7 +949,7 @@ def parse_args(
     hw_group = parser.add_argument_group("Hardware")
     add_device_arg(
         hw_group,
-        extra="On Apple Silicon, auto uses CPU; pass mps explicitly to experiment with Metal.",
+        extra="On Apple Silicon, MPS is routed to CPU because CPU beats Metal on this tool.",
     )
     add_verbose_arg(hw_group, default=1)
     hw_group.add_argument(
@@ -967,13 +967,14 @@ def parse_args(
     return args
 
 
-def _select_device(arg_device: str | None) -> torch.device:
+def _select_device(arg_device: str | None, verb: int = 1) -> torch.device:
     """Resolve the -device flag (or auto-detect); route MPS to CPU per _MPS_CPU_OPS."""
     from fastfuncstuff.utils import cpu_if_mps
 
     device = setup_device(arg_device, tf32=REGISTRATION_TF32)
     if cpu_if_mps(device, "moco_registration") != device:
-        print("ffs_moco: the CPU beats Metal on this tool; running there.")
+        if verb >= 1:
+            print("ffs_moco: the CPU beats Metal on this tool; running there.")
         device = setup_device("cpu", tf32=REGISTRATION_TF32)
     return device
 
@@ -2315,7 +2316,7 @@ def _run_batch(args: argparse.Namespace) -> None:
     estimate / write cost is unchanged. With -batch_skip, jobs whose outputs all
     exist are skipped.
     """
-    device = _select_device(args.device)  # chosen once; reused for every run
+    device = _select_device(args.device, args.verb)  # chosen once; reused for every run
     jobs = collect_batch_jobs(args.batch, args.batch_run)
     run_batch_jobs(
         tool="ffs_moco",
@@ -2353,8 +2354,8 @@ def main(argv: list[str] | None = None) -> None:
 
     _validate_run_args(args)
 
-    device = _select_device(args.device)
     verb = args.verb
+    device = _select_device(args.device, verb)
     if verb >= 1:
         print_cli_header("ffs_moco", "Rigid-body motion correction")
         print_cli_section("Configuration", leading_blank=False)
@@ -2421,7 +2422,7 @@ def _run_stack(args: argparse.Namespace) -> None:
         setattr(args, "1Dmatrix_save", mat_path)
         args.prefix = f"{tmp}/stack_mc.nii.gz" if args.stack_aligned else None
         _validate_run_args(args)
-        device = _select_device(args.device)
+        device = _select_device(args.device, args.verb)
         if args.verb >= 1:
             print_cli_header("ffs_moco", f"Cross-run stack: {len(sources)} source(s) -> base")
         _dispatch_run(args, device, args.verb)

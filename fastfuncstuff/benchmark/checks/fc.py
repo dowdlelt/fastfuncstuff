@@ -131,9 +131,9 @@ class FcCheck(Check):
                        "-prefix", str(d / "fc"), *extra, "-device", device, "-quiet"],
                       work, log, timeout_s=self.timeout_s)  # fmt: skip
             res.timings.append((side, device.split(",")[0], t, ffs_threads(device)))
-            npz = np.load(d / "fc_fc.npz")
-            cc[side] = npz["CC"]
-            fz[side] = npz["FZ"]
+            with np.load(d / "fc_fc.npz") as npz:
+                cc[side] = npz["CC"]
+                fz[side] = npz["FZ"]
         if cc["ffs"].shape != cc_ref.shape:
             raise ValueError(f"ROI count differs: ref {cc_ref.shape}, ffs {cc['ffs'].shape}")
 

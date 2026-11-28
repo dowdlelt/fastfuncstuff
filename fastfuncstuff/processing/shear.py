@@ -738,8 +738,12 @@ def _interp_1d_rowconv(vol: Tensor, dim: int, af: Tensor, mode: str) -> Tensor:
 
 
 def _interp_1d_cpu(vol: Tensor, dim: int, af: Tensor, mode: str) -> Tensor:
-    """Fused threaded Numba 1-D shear on CPU (falls back if compiling or exotic dtype)."""
-    if vol.dtype in (torch.float32, torch.float64) and not torch.compiler.is_compiling():
+    """Fused threaded Numba 1-D shear on CPU (falls back if compiling, grad, or exotic dtype)."""
+    if (
+        vol.dtype in (torch.float32, torch.float64)
+        and not torch.compiler.is_compiling()
+        and not (torch.is_grad_enabled() and (vol.requires_grad or af.requires_grad))
+    ):
         from .numba_kernels import shear_1d_cpu
 
         nshift = -af
@@ -796,7 +800,7 @@ def _interp_1d_cpu(vol: Tensor, dim: int, af: Tensor, mode: str) -> Tensor:
 # compiling for still trips it -- 5s of eager shear is ~75 volumes of estimation
 # -- while a trivial one-off run never pays a cold warmup it can't earn back.
 _SHEAR_COMPILE_BOOTSTRAP_S = 5.0
-_shear_eager_seconds: dict[str, float] = {"cpu": 0.0, "cuda": 0.0, "mps": 0.0}
+_shear_eager_seconds: dict[str, float] = {"cuda": 0.0}
 _compiled_shear_interp: dict[str, object] = {}
 _shear_compile_pending: set[str] = set()
 
@@ -810,8 +814,6 @@ def _sync(device: torch.device) -> None:
     """
     if device.type == "cuda":
         torch.cuda.synchronize()
-    elif device.type == "mps":
-        torch.mps.synchronize()
 
 
 def _shear_compile_allowed(device: torch.device) -> bool:

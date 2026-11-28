@@ -76,12 +76,20 @@ def _is_phase_image(meta: dict, data: np.ndarray) -> bool:
     img_type = meta.get("ImageType")
     if isinstance(img_type, list):
         tokens = {str(t).upper() for t in img_type}
-        if ("P" in tokens or "PHASE" in tokens) and not ("M" in tokens or "MAGNITUDE" in tokens):
+        is_phase = "P" in tokens or "PHASE" in tokens
+        is_mag = "M" in tokens or "MAGNITUDE" in tokens
+        if is_phase and not is_mag:
             return True
-    # Magnitude EPI is non-negative; wrapped phase spans symmetric negative/positive values.
+        if is_mag and not is_phase:
+            return False
+    # Magnitude EPI is non-negative (aside from tiny air ringing); wrapped phase spans
+    # large symmetric negative and positive values.
     nz = data[data != 0]
-    if nz.size and float((nz < 0).mean()) > 0.25:
-        return True
+    if nz.size:
+        p98 = float(np.percentile(np.abs(nz), 98))
+        sig = nz[np.abs(nz) > 0.05 * p98] if p98 > 0 else nz
+        if sig.size and float((sig < 0).mean()) > 0.25:
+            return True
     return False
 
 

@@ -664,7 +664,13 @@ def test_has_baseline_accepts_drifting_positive_bold_and_rejects_demeaned():
     assert float(bold_drift.mean(1).median()) < 5.0 * float(bold_drift.std(1).median())
     assert has_baseline(bold_drift)
 
-    # Demeaned / z-scored / shifted low-SNR noise must still be rejected
+    # Demeaned / z-scored / shifted low-SNR / autocorrelated rectified noise must be rejected
     assert not has_baseline(torch.randn(50, 300, generator=g))
     assert not has_baseline(torch.randn(50, 300, generator=g).clamp_min(0.0))
     assert not has_baseline(2.0 + torch.randn(50, 300, generator=g))
+    smooth_sin = torch.sin(2.0 * torch.pi * 2.0 * t)[None, :] + 0.05 * torch.randn(
+        50, 300, generator=g
+    )
+    assert not has_baseline(smooth_sin.abs())
+    # T = 2 must not produce NaN or crash
+    assert has_baseline(torch.full((10, 2), 1000.0) + torch.randn(10, 2, generator=g))

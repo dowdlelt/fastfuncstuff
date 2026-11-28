@@ -969,6 +969,21 @@ def test_find_beats_at_a_10khz_recording_rate():
     assert abs(1 / np.median(np.diff(pk)) - hr) < 0.02
 
 
+def test_resp_input_narrow_tr_harmonic_exclusion_preserves_nearby_breathing():
+    """At TR=4s (1/TR = 0.25 Hz), a 0.03 Hz exclusion band would block 13.2-16.8/min;
+    matching the Q=30 notch keeps normal breathing at 14/min (~0.233 Hz) recoverable."""
+    from fastfuncstuff.processing.physio import RESP_BAND, _resp_input, peak_rate
+
+    tr = 4.0
+    t = np.arange(0, 300.0, 0.2)
+    f_resp = 14.0 / 60.0  # 0.233 Hz: within 0.017 Hz of 1/TR = 0.25 Hz
+    x = np.sin(2 * np.pi * f_resp * t) + 1.5 * np.sin(2 * np.pi * (1.0 / tr) * t)
+    t_r, x_r, avoid = _resp_input("magnitude", t, x, tr)
+    assert all(isinstance(a, tuple) and a[1] <= 0.02 for a in avoid if a[0] <= RESP_BAND[1])
+    _, rate_f, _ = peak_rate(t_r, x_r, RESP_BAND, avoid=avoid)
+    assert abs(float(np.median(rate_f)) * 60.0 - 14.0) < 0.5
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs Metal")
 def test_refine_cardiac_on_metal_matches_cpu():

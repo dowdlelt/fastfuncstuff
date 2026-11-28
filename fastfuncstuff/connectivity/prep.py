@@ -116,9 +116,9 @@ def has_baseline(rows: Tensor, run_starts: Sequence[int] = (0,)) -> bool:
             return False
         med_mean = float(mean.median())
         med_sd = float(sd.median())
-        if not med_mean > med_sd:
+        if not med_mean > 2.5 * med_sd:
             return False
-        if seg.shape[1] >= 2:
+        if seg.shape[1] >= 3:
             # First-difference std / sqrt(2) measures local fluctuation without slow drift.
             med_local = float((seg.diff(dim=1).std(1) / (2.0**0.5)).median())
             eff_sd = min(med_sd, med_local)

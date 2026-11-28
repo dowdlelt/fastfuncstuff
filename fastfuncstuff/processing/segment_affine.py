@@ -11,8 +11,8 @@ parameters, with a Gaussian prior on the 6 zoom/shear parameters learned from re
 brains (``spm_affine_priors``), keeps the zooms from running away.
 
 :func:`register_to_tpm` is ``spm_maff8``; :func:`affine_to_tpm` is
-``spm_preproc_run.m:run_affine`` (two coarse starts — header origin and FoV centre —
-then two refinements at ``samp``).
+``spm_preproc_run.m:run_affine`` (up to three coarse starts — header origin, FoV centre,
+and intensity-weighted centroid when off-centre — then two refinements at ``samp``).
 
 Coordinates are 0-based nibabel voxel indices throughout; SPM's 1-based ``y3>=1``
 "above the bottom of the TPM" test becomes ``z >= 0``. The returned matrix maps
@@ -345,11 +345,11 @@ def affine_to_tpm(
 ) -> np.ndarray:
     """``run_affine``: SPM Segment's automatic subject→TPM affine.
 
-    Headers often put the origin somewhere arbitrary, so two coarse (8 mm) registrations
-    start from identity — one with the header origin, one with the origin moved to the
-    centre of the field of view — and the better log-likelihood seeds two refinements at
-    ``samp``: first with the prior inflated ``(fwhm+1)*16`` ("closer to rigid"), then at
-    the real ``fwhm``.
+    Headers often put the origin somewhere arbitrary, so coarse (8 mm) registrations
+    start from identity — with the header origin, with the origin moved to the centre of
+    the field of view, and (when off-centre) at the intensity-weighted data centroid —
+    and the better log-likelihood seeds two refinements at ``samp``: first with the prior
+    inflated ``(fwhm+1)*16`` ("closer to rigid"), then at the real ``fwhm``.
 
     Returns:
         4×4 subject world → TPM world (SPM's ``Affine``; ``fit_segment``'s ``world_affine``).
@@ -361,11 +361,13 @@ def affine_to_tpm(
     # The FoV-centre and data-centroid starts only change the origin; the samples (in
     # voxels) are shared. A small/child head sitting off-centre in a large padded FoV
     # (e.g. ds004440 sub-CLC06) can leave both header-origin and FoV-centre >30 mm off
-    # the TPM brain in opposite directions; centring the nonzero sample centroid lands
-    # directly inside the basin of attraction.
+    # the TPM brain in opposite directions; centring the intensity-weighted centroid
+    # handles both zero-padded and Rician-noise air while skipping a redundant 3rd start
+    # when the head is already near FoV centre.
     dims = np.array(volume.shape[::-1], dtype=np.float64)  # (nx, ny, nz)
+    fov_mid = (dims - 1) / 2
     centred = subj_affine.copy()
-    centred[:3, 3] = -subj_affine[:3, :3] @ ((dims - 1) / 2)
+    centred[:3, 3] = -subj_affine[:3, :3] @ fov_mid
     a1, ll1 = register_to_tpm(
         volume, centred, **common, samp=8.0, fwhm=(fwhm + 1) * 16, samples=coarse, **kw
     )
@@ -376,18 +378,25 @@ def affine_to_tpm(
     starts = [(a1, ll1), (a2, ll2)]
     ll3_str = ""
     if coarse.coords.numel() > 0:
-        com_ijk = coarse.coords.mean(dim=0).cpu().numpy()
-        com_aff = subj_affine.copy()
-        com_aff[:3, 3] = -subj_affine[:3, :3] @ com_ijk
-        a3, ll3 = register_to_tpm(
-            volume, com_aff, **common, samp=8.0, fwhm=(fwhm + 1) * 16, samples=coarse, **kw
+        w = coarse.g.to(torch.float64)
+        wsum = float(w.sum())
+        com_ijk = (
+            ((coarse.coords * w[:, None]).sum(dim=0) / wsum).cpu().numpy()
+            if wsum > 0
+            else coarse.coords.mean(dim=0).cpu().numpy()
         )
-        a3 = a3 @ com_aff @ np.linalg.inv(subj_affine)
-        starts.append((a3, ll3))
-        ll3_str = f", data-centroid ll={ll3:.4f}"
+        if float(np.linalg.norm(subj_affine[:3, :3] @ (com_ijk - fov_mid))) >= 5.0:
+            com_aff = subj_affine.copy()
+            com_aff[:3, 3] = -subj_affine[:3, :3] @ com_ijk
+            a3, ll3 = register_to_tpm(
+                volume, com_aff, **common, samp=8.0, fwhm=(fwhm + 1) * 16, samples=coarse, **kw
+            )
+            a3 = a3 @ com_aff @ np.linalg.inv(subj_affine)
+            starts.append((a3, ll3))
+            ll3_str = f", data-centroid ll={ll3:.4f}"
     if verbose:
         print(f"  affine starts: FoV-centre ll={ll1:.4f}, header-origin ll={ll2:.4f}{ll3_str}")
-    aff = max(starts, key=lambda pair: pair[1])[0]
+    aff = max(starts, key=lambda pair: pair[1] if math.isfinite(pair[1]) else float("-inf"))[0]
 
     fine = _Samples(volume, subj_affine, samp, dither=dither, seed=1)
     aff, _ = register_to_tpm(

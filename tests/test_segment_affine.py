@@ -105,10 +105,9 @@ def test_affine_to_tpm_recovers_off_centre_head_in_zero_padded_fov():
     nz, ny, nx, vox = 72, 48, 48, 2.5
     subj_aff = np.diag([vox, vox, vox, 1.0])
     subj_aff[:3, 3] = [-vox * (nx - 1) / 2, -vox * (ny - 1) / 2, -vox * (nz - 1) / 2 - 45.0]
+    # Put the head near the bottom (z_subj = -90), so header-origin puts it at -90 mm
+    # and FoV-centre puts it at -45 mm, both far off 0.
     true = np.eye(4)
-    true[2, 3] = 45.0  # subject world -> TPM world (head sits at z_subj = -45 -> z_tpm = 0)
-    # Wait: put the head at z_vox near the bottom (z_subj = -45 - 45 = -90), so
-    # header-origin puts it at -90 mm and FoV-centre puts it at -45 mm, both far off 0.
     true[2, 3] = 90.0
 
     idx_z = torch.arange(nz, dtype=torch.float64)

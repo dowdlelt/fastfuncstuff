@@ -332,3 +332,42 @@ def test_scatter_last_wins_cpu_is_bit_identical_to_dedup():
     scatter_last_wins_cpu(new_fields, idx, vals)
     for a, b in zip(new_fields, ref_fields, strict=True):
         assert torch.equal(a, b)
+
+    # Non-contiguous target must fail loudly instead of silently mutating a copy.
+    bad = tuple(torch.zeros(shape).transpose(0, 2) for _ in range(4))
+    with pytest.raises(RuntimeError):
+        scatter_last_wins_cpu(bad, idx, vals)
+
+
+def test_fused_hexahedron_penalty_edge_cases(torch_route):
+    """Negative external sums (float32-minus-float64 SAT cancellation), tiny hsum,
+    scalar external_sums, nz==1, and all-deadband must never leak unscaled grads or NaNs."""
+    from fastfuncstuff.processing.penalty import penalty_value_and_grad
+
+    g = torch.Generator().manual_seed(19)
+    # 1) ext + total <= 0 and tiny positive ext + total (both slice-parallel and batch-parallel)
+    for b in (2, 4):
+        f = [torch.randn((b, 4, 5, 5), generator=g) * 1.2 for _ in range(3)]
+        val0, _ = penalty_value_and_grad(*f, pen_fac=0.05, external_sums=torch.zeros(b))
+        # Exact total energy per patch is (val0 / 0.05) ** 4
+        totals = (val0.double() / 0.05) ** 4
+        assert (totals > 0).all()
+        ext = torch.empty(b, dtype=torch.float64)
+        ext[0] = -totals[0] * 1.1 - 1.0  # hsum < 0 -> value and grad must be 0
+        ext[1] = -totals[1] + 1e-55  # tiny positive hsum -> must not overflow to inf/NaN
+        for i in range(2, b):
+            ext[i] = 0.5
+        val, grad = penalty_value_and_grad(*f, pen_fac=0.05, external_sums=ext)
+        assert torch.isfinite(val).all() and torch.isfinite(grad).all()
+        assert float(val[0]) == 0.0
+        assert float(grad[:, 0].abs().max()) == 0.0
+
+    # 2) Scalar external_sums, nz == 1, and all-deadband match autograd
+    for shape, scale in [((2, 1, 5, 5), 1.0), ((2, 4, 4, 4), 0.0)]:
+        f = [torch.randn(shape, generator=g) * scale for _ in range(3)]
+        ext = torch.tensor(0.25)
+        val_new, grad_new = penalty_value_and_grad(*f, pen_fac=0.05, external_sums=ext)
+        torch_route()
+        val_old, grad_old = penalty_value_and_grad(*f, pen_fac=0.05, external_sums=ext)
+        torch.testing.assert_close(val_new, val_old, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(grad_new, grad_old, rtol=1e-4, atol=1e-5)

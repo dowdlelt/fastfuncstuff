@@ -655,16 +655,20 @@ def _depth_rvt(traces: ExcitationTraces, t_r, x_r, rt, rf) -> np.ndarray:
 
 def _resp_input(
     resp_from: str, t_r: np.ndarray, x_r: np.ndarray, tr: float
-) -> tuple[np.ndarray, np.ndarray, tuple[float, ...]]:
+) -> tuple[np.ndarray, np.ndarray, tuple[tuple[float, float], ...]]:
     """The respiratory trace as ``peak_rate`` should see it, and k/TR lines to avoid.
 
     At TR >= 1.67 s, 1/TR falls directly inside ``RESP_BAND`` (e.g. 30/min at TR 2 s,
     33.3/min at TR 1.8 s, 20/min at TR 3 s). Magnitude traces carry that comb line
     while phase traces do not, so notch and exclude k/TR when reading from magnitude.
+    Use a narrow half-width matching the Q=30 notch rather than cardiac's 0.03 Hz window
+    so slow-TR harmonics (TR 3-6 s) do not mask normal breathing rates nearby.
     """
     if resp_from != "magnitude":
         return t_r, x_r, ()
-    harmonics = tuple(k / tr for k in range(1, int(RESP_BAND[1] * tr * 1.2) + 2))
+    harmonics = tuple(
+        (k / tr, max(0.01, (k / tr) / 30.0)) for k in range(1, int(RESP_BAND[1] * tr * 1.2) + 2)
+    )
     return t_r, notch_tr_harmonics(t_r, x_r, tr, RESP_BAND), harmonics
 
 

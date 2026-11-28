@@ -92,6 +92,16 @@ def _numeric_col_indices(
     return [i for i, keep in enumerate(ok) if keep], delim
 
 
+def _replace_na(ln: str) -> str:
+    if "n/a" in ln:
+        ln = ln.replace("n/a", "nan")
+    if "N/A" in ln:
+        ln = ln.replace("N/A", "nan")
+    if "N/a" in ln:
+        ln = ln.replace("N/a", "nan")
+    return ln
+
+
 def _read_physio(path, meta: dict) -> dict[str, np.ndarray]:
     cols = meta.get("Columns") or []
     if not cols:
@@ -105,7 +115,7 @@ def _read_physio(path, meta: dict) -> dict[str, np.ndarray]:
     try:
         with gzip.open(path, "rt") as f:
             data = np.loadtxt(
-                (ln.replace("n/a", "nan") for ln in f),
+                (_replace_na(ln) for ln in f),
                 delimiter=delim,
                 ndmin=2,
                 dtype=float,
@@ -118,7 +128,7 @@ def _read_physio(path, meta: dict) -> dict[str, np.ndarray]:
             return {}
         with gzip.open(path, "rt") as f:
             data = np.loadtxt(
-                (ln.replace("n/a", "nan") for ln in f),
+                (_replace_na(ln) for ln in f),
                 delimiter=delim,
                 ndmin=2,
                 dtype=float,
