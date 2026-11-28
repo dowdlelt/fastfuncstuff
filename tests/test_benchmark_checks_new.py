@@ -283,7 +283,9 @@ def test_locomoco_score_without_reference_keeps_intrinsic_only():
     intr, none = score(series, None, series, med, mask, None, d)
     assert none == {} and agree
     assert not any(k.endswith("_ants") for k in intr) and "same_volumes_r" not in intr
-    assert {k: v for k, v in full.items() if not k.endswith("_ants") and k != "same_volumes_r"} == intr
+    assert {
+        k: v for k, v in full.items() if not k.endswith("_ants") and k != "same_volumes_r"
+    } == intr
 
 
 def test_ffs_only_flag_reaches_only_checks_that_can_skip_their_reference():
@@ -375,3 +377,16 @@ def test_melodic_short_run_is_not_applicable(tmp_path):
     chk.curation = {}
     with pytest.raises(NotApplicableError):
         chk.run({}, {img.name: img}, tmp_path / "w", "cpu")
+
+
+def test_locomoco_select_volume_indices_strides_across_full_run():
+    from fastfuncstuff.benchmark.checks.locomoco import select_volume_indices
+
+    # Long run: spans from first steady volume to the very last non-noise volume
+    idx = select_volume_indices(start=3, n_total=200, n_volumes=40)
+    assert len(idx) == 40
+    assert idx[0] == 3 and idx[-1] == 199
+    assert idx == sorted(set(idx))
+    # Short run (<= n_volumes steady frames): keeps all of them sequentially
+    short = select_volume_indices(start=2, n_total=25, n_volumes=40)
+    assert short == list(range(2, 25))
