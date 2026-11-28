@@ -350,6 +350,15 @@ def test_moco_cbv_unit_uses_vaso_and_never_no_vaso(tmp_path, monkeypatch):
     assert "bold_motion_min_r" in res.metrics["reference"]
 
 
+def test_allineate_report_scores_truth_judges_and_treats_ref_distance_as_context():
+    from fastfuncstuff.benchmark.checks.allineate import AllineateCheck
+
+    metrics = AllineateCheck.report.metrics
+    assert metrics[0].key == "truth.aligned_{tool}"
+    rms = next(m for m in metrics if m.key == "reference.affine_rms_mm")
+    assert rms.better == "none" and rms.line is None
+
+
 def test_melodic_short_run_is_not_applicable(tmp_path):
     """A reverse-PE reference saved as _bold (8 volumes) is excluded, not failed."""
     import nibabel as nib

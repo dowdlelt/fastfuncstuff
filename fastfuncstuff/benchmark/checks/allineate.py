@@ -214,18 +214,19 @@ class AllineateCheck(Check):
         timing={"ref": "align_epi_anat.py", "ffs": "ffs_allineate"},
         references=("ref",),
         metrics=(
-            Metric("reference.affine_rms_mm", "ffs vs align_epi_anat, RMS displacement (mm)",
-                   line=2.0, line_label="2 mm", log=True,
-                   note="RMS distance between the two affines over the T1's brain voxels."),
             Metric("truth.aligned_{tool}", "Aligned (tissue judge)", better="higher", kind="rate",
                    note=f"EPI's bright voxels inside the brain (> {IN_BRAIN_MIN:g}) and GM brighter "
                    f"than WM at > {POS_FRAC_MIN:g} of WM-boundary points; needs no cost either tool fits."),
+            Metric("truth.epi_in_brain_{tool}", "EPI bright voxels inside the brain (share)",
+                   better="higher", line=IN_BRAIN_MIN),
             Metric("truth.wm_contrast_{tool}", "GM-WM contrast across the WM boundary",
                    better="higher", line=0.0,
                    note="Aligned EPI sampled 1.5 mm either side of the T1's WM boundary; "
                    "T2*-weighted GM is brighter, so a right fit reads positive."),
-            Metric("truth.epi_in_brain_{tool}", "EPI bright voxels inside the brain (share)",
-                   better="higher", line=IN_BRAIN_MIN),
+            Metric("reference.affine_rms_mm", "ffs vs align_epi_anat, RMS displacement (mm)",
+                   better="none", log=True,
+                   note="Context only: RMS distance between the two affines over the T1's brain "
+                   "voxels (align_epi_anat fails on some units, so distance alone is not an error)."),
         ),
         speedup=(("ffs", "ref"),),
         difficulty=("data.epi_extent_min_mm", "EPI extent along its thinnest axis (mm)"),
