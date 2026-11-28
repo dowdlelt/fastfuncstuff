@@ -291,3 +291,60 @@ def test_ffs_only_flag_reaches_only_checks_that_can_skip_their_reference():
 
     can = {n for n, c in CHECKS.items() if c.ffs_only_ok}
     assert {"warp_mni", "warp_pair", "locomoco"} <= can and "moco" not in can
+
+
+def test_moco_cbv_unit_uses_vaso_and_never_no_vaso(tmp_path, monkeypatch):
+    """A *_cbv unit must run ffs_moco -vaso (never -no_vaso) and split both contrasts
+    identically for 3dvolreg."""
+    import torch
+
+    from fastfuncstuff.benchmark.checks import moco as moco_chk
+    from fastfuncstuff.processing.io import save_image
+
+    # Synthetic interleaved VASO: even=BOLD (100), odd=nulled (70), plus 2 trailing noise vols
+    nz, ny, nx = 6, 8, 8
+    nt = 18
+    vol = torch.full((nz, ny, nx), 100.0)
+    data = torch.empty((nt, nz, ny, nx), dtype=torch.float32)
+    data[0::2] = vol
+    data[1::2] = 0.7 * vol
+    data[-2:] = 10.0
+    src = tmp_path / "sub-01_task-stim_run-01_cbv.nii.gz"
+    save_image(data, str(src), header_info=None)
+
+    cmds: list[list[str]] = []
+
+    def fake_timed(cmd, cwd, log, **kwargs):
+        cmds.append(list(cmd))
+        return 0.1
+
+    monkeypatch.setattr(moco_chk, "timed", fake_timed)
+    monkeypatch.setattr(
+        moco_chk,
+        "_score_moco_pair",
+        lambda *a, **kw: {
+            "motion_min_r": 0.99,
+            "motion_mean_r": 0.995,
+            "aff12_max_trans_mm": 0.05,
+            "aff12_max_rot": 0.002,
+            "mean_image_r": 0.999,
+            "series_nrmsd": 0.01,
+            "old_gate_pass": 1.0,
+            **{f"motion_r_{n}": 0.99 for n in moco_chk.MOTION_PARAM_NAMES},
+        },
+    )
+
+    res = moco_chk.MocoCheck().run({}, {src.name: src}, tmp_path / "work", "cpu")
+
+    ffs_cmds = [c for c in cmds if c[0] == "ffs_moco"]
+    ref_cmds = [c for c in cmds if c[0] == "3dvolreg"]
+    assert len(ffs_cmds) == 1
+    assert "-no_vaso" not in ffs_cmds[0]
+    assert "-vaso" in ffs_cmds[0]
+    assert "-vaso_save_unshifted" in ffs_cmds[0]
+    assert ffs_cmds[0][ffs_cmds[0].index("-vaso_first") + 1] == "bold"
+    assert len(ref_cmds) == 2  # nulled and bold separately
+    assert res.provenance["vaso"]["first"] == "bold"
+    assert res.provenance["vaso"]["n_noise"] == 2
+    assert "nulled_motion_min_r" in res.metrics["reference"]
+    assert "bold_motion_min_r" in res.metrics["reference"]

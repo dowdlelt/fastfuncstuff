@@ -7,6 +7,8 @@ Synthetic-truth scoring (scripts/moco_truth) is the next judge to add.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from ..report_spec import Metric, ReportSpec
 from ..validation import compare_1d_params, compare_aff12_series, compare_moco_ssd, compare_volumes
 from .base import (
@@ -27,6 +29,66 @@ MOTION_PARAM_NAMES = ["roll", "pitch", "yaw", "dS", "dL", "dP"]
 # The base volume is chosen per run (first steady-state volume), not fixed at 0.
 REF_ARGS = ["-heptic"]
 FFS_ARGS = ["-interp", "heptic", "-final", "heptic", "-weight_automask", "-save_mean"]
+FFS_VASO_ARGS = ["-vaso", "-interp", "heptic", "-final", "heptic", "-weight_automask", "-vaso_save_unshifted"]
+
+
+def _is_cbv_path(src) -> bool:
+    return Path(src).name.split(".")[0].endswith("_cbv")
+
+
+def _score_moco_pair(
+    ref_motion, ref_aff12, ref_mean, ref_moco, ffs_motion, ffs_aff12, ffs_mean, ffs_moco
+) -> dict[str, float | None]:
+    mp = compare_1d_params(str(ref_motion), str(ffs_motion))
+    af = compare_aff12_series(str(ref_aff12), str(ffs_aff12))
+    mv = compare_volumes(str(ref_mean), str(ffs_mean))
+    sd = compare_moco_ssd(str(ref_moco), str(ffs_moco))
+    m: dict[str, float | None] = {
+        "motion_min_r": mp.get("min_r"),
+        "motion_mean_r": mp.get("mean_r"),
+        "aff12_max_trans_mm": af.get("max_trans_diff"),
+        "aff12_max_rot": af.get("max_rot_diff"),
+        "mean_image_r": mv.get("r"),
+        "series_nrmsd": sd.get("nrmsd"),
+    }
+    for name, r in zip(MOTION_PARAM_NAMES, mp.get("per_column_r", []), strict=False):
+        m[f"motion_r_{name}"] = r
+    from ..stages.moco import THRESHOLDS as T
+
+    m["old_gate_pass"] = float(
+        (m["mean_image_r"] or 0) >= T["mean_image_min_r"]
+        and (m["motion_mean_r"] or 0) >= T["motion_param_mean_r"]
+        and (m["aff12_max_trans_mm"] or 1e9) <= T["aff12_max_trans_diff_mm"]
+        and (m["aff12_max_rot"] or 1e9) <= T["aff12_max_rot_diff"]
+    )
+    return m
+
+
+def _detect_vaso_first(means) -> str:
+    """In tissue, nulled is darker than BOLD: whichever parity is brighter is BOLD."""
+    import numpy as np
+
+    m = np.asarray(means, dtype=float)
+    start = 4 if m.size >= 8 else 0
+    even = float(np.median(m[start::2]))
+    odd = float(np.median(m[start + 1 :: 2]))
+    return "bold" if even > odd else "nulled"
+
+
+def _vaso_pair_tr(header_info: dict) -> float:
+    zooms = header_info["header"].get_zooms()
+    hdr_tr = float(zooms[3]) if len(zooms) > 3 else 0.0
+    return max(hdr_tr * 2.0, 2.0) if hdr_tr > 0 else 2.0
+
+
+def _vaso_ffs_cmd(
+    src, prefix, first: str, trim: int, pair_tr: float, base: int, device: str
+) -> list[str]:
+    return [
+        "ffs_moco", *FFS_VASO_ARGS,
+        "-vaso_first", first, "-vaso_trim", str(trim), "-pair_tr", f"{pair_tr:g}",
+        "-base", str(base), "-input", str(src), "-prefix", str(prefix), "-device", device,
+    ]  # fmt: skip
 
 
 class MocoCheck(Check):
@@ -62,9 +124,147 @@ class MocoCheck(Check):
         first = sorted(mags, key=lambda f: int(f.ent.get("echo", "1")))[0]
         return [first.rel]
 
+    def _run_vaso(self, src: Path, work: Path, device: str) -> UnitResult:
+        from ...processing import vaso as vaso_lib
+        from ...processing.io import load_image, save_image
+
+        ref, ffs = work / "ref", work / "ffs"
+        ref.mkdir(parents=True, exist_ok=True)
+        ffs.mkdir(parents=True, exist_ok=True)
+        log = work / "commands.log"
+        res = UnitResult()
+
+        data, header_info = load_image(str(src))
+        means = vaso_lib.volume_means(data)
+        n_noise = vaso_lib.trailing_noise_volumes(means)
+        if n_noise:
+            data = data[: data.shape[0] - n_noise]
+            means = means[: means.size - n_noise]
+        trim = vaso_lib.detect_steady_state(means)
+        first = _detect_vaso_first(means)
+        split = vaso_lib.split_streams(data, first=first, trim=trim)
+        pair_tr = _vaso_pair_tr(header_info)
+        base = 0
+        res.provenance["vaso"] = {
+            "first": first, "trim": trim, "n_noise": n_noise,
+            "n_discarded": split.n_discarded, "n_tail": split.n_tail,
+            "n_pairs": split.n_pairs, "pair_tr": pair_tr, "base_index": base,
+        }  # fmt: skip
+        res.provenance["base_volume"] = {
+            "index": base,
+            "rule": "first pair after vaso steady-state trim",
+        }
+
+        threads = cpu_threads()
+        t_ref = 0.0
+        ref_in = {"nulled": ref / "nulled_in.nii", "bold": ref / "bold_in.nii"}
+        save_image(split.nulled.contiguous(), str(ref_in["nulled"]), header_info=header_info)
+        save_image(split.bold.contiguous(), str(ref_in["bold"]), header_info=header_info)
+        for name in ("nulled", "bold"):
+            t_ref += timed(
+                [
+                    "3dvolreg", "-overwrite", *REF_ARGS, "-base", str(base),
+                    "-prefix", str(ref / f"{name}_moco.nii"),
+                    "-1Dfile", str(ref / f"{name}_motion.1D"),
+                    "-1Dmatrix_save", str(ref / f"{name}_moco.aff12.1D"),
+                    str(ref_in[name]),
+                ],
+                work, log, timeout_s=self.timeout_s,
+            )  # fmt: skip
+            timed(
+                [
+                    "3dTstat", "-overwrite", "-prefix", str(ref / f"{name}_mean.nii"),
+                    str(ref / f"{name}_moco.nii"),
+                ],
+                work, log,
+            )
+        res.timings.append(("ref", "cpu", t_ref, threads))
+
+        ffs_cmd = _vaso_ffs_cmd(src, ffs / "moco.nii", first, trim, pair_tr, base, device)
+        t_ffs = timed(ffs_cmd, work, log, timeout_s=self.timeout_s)
+        # Unshifted BOLD matches 3dvolreg on BOLD's own acquisition times.
+        timed(
+            [
+                "3dTstat", "-overwrite", "-prefix", str(ffs / "mean_moco_bold_unshifted.nii"),
+                str(ffs / "moco_bold_unshifted.nii"),
+            ],
+            work, log,
+        )
+        res.timings.append(("ffs", device.split(",")[0], t_ffs, ffs_threads(device)))
+
+        scores = {
+            "nulled": _score_moco_pair(
+                ref / "nulled_motion.1D", ref / "nulled_moco.aff12.1D",
+                ref / "nulled_mean.nii", ref / "nulled_moco.nii",
+                ffs / "moco_null_motion.1D", ffs / "moco_null.aff12.1D",
+                ffs / "mean_moco_null.nii", ffs / "moco_null.nii",
+            ),
+            "bold": _score_moco_pair(
+                ref / "bold_motion.1D", ref / "bold_moco.aff12.1D",
+                ref / "bold_mean.nii", ref / "bold_moco.nii",
+                ffs / "moco_bold_motion.1D", ffs / "moco_bold.aff12.1D",
+                ffs / "mean_moco_bold_unshifted.nii", ffs / "moco_bold_unshifted.nii",
+            ),
+        }
+
+        def _agg(key: str, fn) -> float | None:
+            vals = [scores[c][key] for c in ("nulled", "bold") if scores[c][key] is not None]
+            return float(fn(vals)) if vals else None
+
+        m: dict[str, float | None] = {
+            "motion_min_r": _agg("motion_min_r", min),
+            "motion_mean_r": _agg("motion_mean_r", lambda v: sum(v) / len(v)),
+            "aff12_max_trans_mm": _agg("aff12_max_trans_mm", max),
+            "aff12_max_rot": _agg("aff12_max_rot", max),
+            "mean_image_r": _agg("mean_image_r", min),
+            "series_nrmsd": _agg("series_nrmsd", max),
+            "old_gate_pass": float(
+                bool(scores["nulled"]["old_gate_pass"]) and bool(scores["bold"]["old_gate_pass"])
+            ),
+        }
+        for name in MOTION_PARAM_NAMES:
+            m[f"motion_r_{name}"] = _agg(f"motion_r_{name}", min)
+        for contrast, sc in scores.items():
+            for k, v in sc.items():
+                m[f"{contrast}_{k}"] = v
+        res.metrics["reference"] = m
+
+        for p in (
+            ref_in["nulled"], ref_in["bold"],
+            ref / "nulled_moco.nii", ref / "bold_moco.nii",
+            ffs / "moco_null.nii", ffs / "moco_bold.nii",
+            ffs / "moco_bold_unshifted.nii", ffs / "moco_vaso.nii",
+        ):
+            res.artifacts.append((p, "regenerable"))
+        for p in (
+            ref / "nulled_motion.1D", ref / "bold_motion.1D",
+            ref / "nulled_moco.aff12.1D", ref / "bold_moco.aff12.1D",
+            ref / "nulled_mean.nii", ref / "bold_mean.nii",
+            ffs / "moco_null_motion.1D", ffs / "moco_bold_motion.1D",
+            ffs / "moco_bold_motion_aligned.1D",
+            ffs / "moco_null.aff12.1D", ffs / "moco_bold.aff12.1D",
+            ffs / "mean_moco_null.nii", ffs / "mean_moco_bold.nii",
+            ffs / "mean_moco_bold_unshifted.nii", ffs / "mean_moco_vaso.nii",
+            ffs / "moco_motion_compare.tsv", log,
+        ):
+            if p.exists():
+                res.artifacts.append((p, "keep"))
+
+        res.provenance["ref"] = {
+            "tool": "3dvolreg (split nulled + bold)",
+            "version": afni_version("3dvolreg"),
+            "args": REF_ARGS,
+        }
+        res.provenance["ffs"] = {
+            "tool": "ffs_moco -vaso", **ffs_version(), "args": FFS_VASO_ARGS, "device": device,
+            "note": "single-run process: timing includes interpreter and compile warm-up",
+        }  # fmt: skip
+        return res
+
     def run(self, key, inputs, work, device):
         (src,) = inputs.values()
-        is_cbv = "_cbv." in str(src).rsplit("/", 1)[-1]
+        if _is_cbv_path(src):
+            return self._run_vaso(Path(src), work, device)
         ref, ffs = work / "ref", work / "ffs"
         ref.mkdir(parents=True, exist_ok=True)
         ffs.mkdir(parents=True, exist_ok=True)
@@ -93,12 +293,9 @@ class MocoCheck(Check):
         )
         res.timings.append(("ref", "cpu", t_ref, threads))
 
-        # ffs_moco turns VASO mode on for a *_cbv input (ds004539); this check is plain rigid
-        # moco against 3dvolreg, which sees one series.
-        vaso_off = ["-no_vaso"] if is_cbv else []
         t_ffs = timed(
             [
-                "ffs_moco", *FFS_ARGS, *vaso_off, "-base", str(base), "-input", str(src), "-prefix", str(ffs / "moco.nii"),
+                "ffs_moco", *FFS_ARGS, "-base", str(base), "-input", str(src), "-prefix", str(ffs / "moco.nii"),
                 "-1Dfile", str(ffs / "motion.1D"), "-1Dmatrix_save", str(ffs / "moco.aff12.1D"),
                 "-device", device,
             ],
@@ -107,30 +304,10 @@ class MocoCheck(Check):
         (ffs / "mean_moco.nii").replace(ffs / "mean.nii")
         res.timings.append(("ffs", device.split(",")[0], t_ffs, ffs_threads(device)))
 
-        mp = compare_1d_params(str(ref / "motion.1D"), str(ffs / "motion.1D"))
-        af = compare_aff12_series(str(ref / "moco.aff12.1D"), str(ffs / "moco.aff12.1D"))
-        mv = compare_volumes(str(ref / "mean.nii"), str(ffs / "mean.nii"))
-        sd = compare_moco_ssd(str(ref / "moco.nii"), str(ffs / "moco.nii"))
-        m: dict[str, float | None] = {
-            "motion_min_r": mp.get("min_r"),
-            "motion_mean_r": mp.get("mean_r"),
-            "aff12_max_trans_mm": af.get("max_trans_diff"),
-            "aff12_max_rot": af.get("max_rot_diff"),
-            "mean_image_r": mv.get("r"),
-            "series_nrmsd": sd.get("nrmsd"),
-        }
-        for name, r in zip(MOTION_PARAM_NAMES, mp.get("per_column_r", []), strict=False):
-            m[f"motion_r_{name}"] = r
-        # The old stage's gate (stages/moco.py THRESHOLDS), so results read on the known scale.
-        from ..stages.moco import THRESHOLDS as T
-
-        m["old_gate_pass"] = float(
-            (m["mean_image_r"] or 0) >= T["mean_image_min_r"]
-            and (m["motion_mean_r"] or 0) >= T["motion_param_mean_r"]
-            and (m["aff12_max_trans_mm"] or 1e9) <= T["aff12_max_trans_diff_mm"]
-            and (m["aff12_max_rot"] or 1e9) <= T["aff12_max_rot_diff"]
+        res.metrics["reference"] = _score_moco_pair(
+            ref / "motion.1D", ref / "moco.aff12.1D", ref / "mean.nii", ref / "moco.nii",
+            ffs / "motion.1D", ffs / "moco.aff12.1D", ffs / "mean.nii", ffs / "moco.nii",
         )
-        res.metrics["reference"] = m
 
         for p in (ref / "moco.nii", ffs / "moco.nii"):
             res.artifacts.append((p, "regenerable"))
