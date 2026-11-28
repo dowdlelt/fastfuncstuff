@@ -35,8 +35,10 @@ def test_millimetre_values_convert_with_the_grid():
     at_1mm = preset_config_for_cli("MNI_T1a", "optiwarp_hs", (1.0, 1.0, 1.0))
     at_07mm = preset_config_for_cli("MNI_T1a", "optiwarp_hs", (0.7, 0.7, 0.7))
 
-    assert at_1mm["update_sigma"] == pytest.approx(1.0)
-    assert at_07mm["update_sigma"] == pytest.approx(1.0 / 0.7)
+    assert at_1mm["update_sigma"] == pytest.approx(1.5)
+    assert at_07mm["update_sigma"] == pytest.approx(1.5 / 0.7)
+    assert at_1mm["total_sigma"] == pytest.approx(0.5)
+    assert at_1mm["total_sigma"] >= 0.5
     # Unitless knobs must NOT be rescaled by the voxel size.
     assert at_1mm["conv_window"] == at_07mm["conv_window"] == 10
     assert at_1mm["jac_floor"] == at_07mm["jac_floor"] == 0.0
@@ -55,9 +57,10 @@ def test_help_lists_one_flag_per_line_and_marks_the_default():
     """argparse wraps, so a settings list on one line comes out broken mid-value."""
     text = describe_presets("optiwarp")
     lines = [ln.strip() for ln in text.split("\n")]
-    assert "MNI_T1a  (set 2026-09-10)  [default]" in lines
+    assert "MNI_T1a  (set 2026-11-28)  [default]" in lines
     assert "-jac_floor 0.0" in lines
-    assert "-update_sigma 1.0 mm" in lines
+    assert "-update_sigma 1.5 mm" in lines
+    assert "-total_sigma 0.5 mm" in lines
     assert any(ln.startswith("MNI_T1a") and "[-force gradient]" in ln for ln in lines)
     # The family listing must cover every engine behind the one command.
     assert any("-force demons" == ln for ln in lines)
