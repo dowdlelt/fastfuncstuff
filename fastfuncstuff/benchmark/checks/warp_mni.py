@@ -131,8 +131,10 @@ class WarpMniCheck(Check):
             Metric("deformation.template_r_{tool}", "Warped brain, r with the template", better="higher"),
             Metric("deformation.brain_dice_{tool}", "Brain mask Dice with the template", better="higher"),
         ),
-        speedup=(("ffs_affine+ffs_qwarp", "ref"), ("ffs_affine+ffs_formwarp", "ref"),
-                 ("ffs_affine+ffs_optiwarp_hs", "ref"), ("ffs_affine+ffs_formwarp", "ref_ants"),
+        # each ffs_<tool> time already includes the shared affine (see run), so the pairs
+        # name the tool alone; "ffs_affine+ffs_<tool>" counted the affine twice
+        speedup=(("ffs_qwarp", "ref"), ("ffs_formwarp", "ref"),
+                 ("ffs_optiwarp_hs", "ref"), ("ffs_formwarp", "ref_ants"),
                  ("ffs_formwarp", "ref_fireants"), ("ffs_optiwarp_hs", "ref_fireants")),
         code=("fastfuncstuff.cli.allineate", "fastfuncstuff.cli.qwarp", "fastfuncstuff.cli.optiwarp", "fastfuncstuff.cli.formwarp", "fastfuncstuff.benchmark.checks.warp_mni"),
     )  # fmt: skip
@@ -331,7 +333,8 @@ class WarpMniCheck(Check):
                   afni_affine_labels(d, aff))  # fmt: skip
             res.artifacts += [(warp, "host"), (warped, "host"), (d / "fit.timing.json", "keep")]
             res.provenance["ref_fireants"] = {"tool": "fireants", "version": _fireants_version(),
-                                              "input": "ffs affine (ffs_affine/brain_al)"}  # fmt: skip
+                                              "input": "ffs affine (ffs_affine/brain_al)",
+                                              "fused_ops": _fireants_fused()}  # fmt: skip
 
         res.metrics["deformation"] = {f"{k}_{t}": v for t, m in per.items() for k, v in m.items()}
         res.metrics["label_loss"] = loss
@@ -353,6 +356,15 @@ def _fireants_version() -> str:
         return version("fireants")
     except PackageNotFoundError:
         return ""
+
+
+def _fireants_fused() -> bool:
+    """FireANTs uses its fused CUDA kernels when they import (and USE_FFO is not false)."""
+    import importlib.util
+    import os
+
+    return (importlib.util.find_spec("fireants_fused_ops") is not None
+            and os.getenv("USE_FFO", "True").lower() == "true")  # fmt: skip
 
 
 def cohort_scores(unit_dirs: list[Path], tools: tuple[str, ...] = TOOLS) -> dict[str, dict]:
