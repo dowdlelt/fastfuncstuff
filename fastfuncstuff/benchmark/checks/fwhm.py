@@ -1,0 +1,266 @@
+"""fwhm: ffs_util_fwhm against AFNI 3dFWHMx on real BOLD residuals.
+
+Also provides ``prepare_residuals`` so ``clustsim`` and ``localacf`` share the exact
+same frozen-residual preparation without touching ``reml.py``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from ..report_spec import Metric, ReportSpec
+from .base import (
+    Check,
+    NotApplicableError,
+    UnitResult,
+    afni_version,
+    cpu_threads,
+    ffs_threads,
+    ffs_version,
+    timed,
+)
+from .reml import MIN_EVENTS, _conditions, _stim_args
+
+MIN_VOLUMES = 20
+
+
+def prepare_residuals(
+    check: Check,
+    inputs: dict[str, Path],
+    work: Path,
+    log: Path,
+    res: UnitResult,
+    *,
+    curation: dict | None = None,
+) -> tuple[Path, Path, str]:
+    """Produce frozen ``(resid, mask, resid_kind)`` inside ``work``.
+
+    Uses task GLM ``3dDeconvolve -errts`` when usable events + valid TR exist, else
+    ``3dDeconvolve -polort A -num_stimts 0 -errts`` for resting-state or unmodelled runs.
+    """
+    import nibabel as nib
+
+    image = next(p for rel, p in inputs.items() if rel.endswith((".nii", ".nii.gz")))
+    events = next((p for rel, p in inputs.items() if rel.endswith("_events.tsv")), None)
+    meta = check.read_meta(inputs)
+    tr = meta.get("RepetitionTime")
+    if meta.get("MRAcquisitionType") == "3D" and isinstance(tr, (int, float)) and tr < 0.3:
+        raise NotApplicableError(f"3D run with shot TR={tr} s")
+
+    image, _ = check.trim_noise(image, work, log, res)
+    nt = int(nib.Nifti1Image.from_filename(str(image)).shape[3])
+    if nt < MIN_VOLUMES:
+        raise NotApplicableError(f"only {nt} volumes (< {MIN_VOLUMES})")
+
+    mean, mask, scaled = work / "mean.nii.gz", work / "mask.nii.gz", work / "scaled.nii.gz"
+    resid = work / "resid.nii.gz"
+    timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(mean), str(image)], work, log)
+    timed(["3dAutomask", "-overwrite", "-prefix", str(mask), str(mean)], work, log)
+    timed(
+        [
+            "3dcalc", "-overwrite", "-a", str(image), "-b", str(mean), "-c", str(mask),
+            "-expr", "c*step(b)*min(200,a/b*100)", "-float", "-prefix", str(scaled),
+        ],
+        work, log,
+    )  # fmt: skip
+
+    cur = curation if curation is not None else check.curation
+    cols = cur.get("events_columns") or {}
+    model = cur.get("stimulus_model")
+    conds = _conditions(events, cols) if (events is not None and not model) else {}
+    tdir = work / "timing"
+    tdir.mkdir(exist_ok=True)
+    tr_args = ["-force_TR", f"{float(tr):g}"] if isinstance(tr, (int, float)) else []
+    if conds:
+        stim = _stim_args(conds, tdir)
+        resid_kind = "task_errts"
+    else:
+        stim = ["-num_stimts", "0"]
+        resid_kind = "rest_polort"
+    timed(
+        [
+            "3dDeconvolve", "-overwrite", *tr_args,
+            "-input", str(scaled), "-mask", str(mask), "-polort", "A",
+            "-float", *stim, "-errts", str(resid), "-nobucket",
+        ],
+        work, log, timeout_s=600,
+    )  # fmt: skip
+    if conds:
+        res.artifacts += [(p, "keep") for p in sorted(tdir.glob("*.1D"))]
+    res.artifacts += [(mean, "regenerable"), (scaled, "regenerable"), (resid, "regenerable")]
+    res.artifacts.append((mask, "keep"))
+    return resid, mask, resid_kind
+
+
+def _numeric_lines(text: str) -> list[list[float]]:
+    rows: list[list[float]] = []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith(("#", "+", "*", "$")):
+            continue
+        parts = s.split()
+        if len(parts) != 4:
+            continue
+        try:
+            rows.append([float(x) for x in parts])
+        except ValueError:
+            continue
+    return rows
+
+
+def parse_fwhmx_stdout(text: str) -> dict[str, float]:
+    """Parse classic FWHM and ACF rows printed by ``3dFWHMx -ShowMeClassicFWHM -acf NULL``."""
+    rows = _numeric_lines(text)
+    if len(rows) < 2:
+        raise ValueError(f"expected >=2 numeric lines from 3dFWHMx, got {len(rows)}: {text!r}")
+    classic, acf = rows[-2], rows[-1]
+    return {
+        "classic_x": classic[0],
+        "classic_y": classic[1],
+        "classic_z": classic[2],
+        "classic_fwhm": classic[3],
+        "a": acf[0],
+        "b": acf[1],
+        "c": acf[2],
+        "fwhm": acf[3],
+    }
+
+
+def parse_acf1d(path: Path) -> tuple[float, float, float, float]:
+    """Parse the data row written by ``ffs_util_fwhm -acf1D`` (``a b c FWHM``)."""
+    rows = _numeric_lines(path.read_text())
+    if not rows:
+        raise ValueError(f"no numeric ACF row in {path}")
+    a, b, c, fwhm = rows[-1]
+    return a, b, c, fwhm
+
+
+def _rel_diff(a: float, b: float) -> float | None:
+    if not (np.isfinite(a) and np.isfinite(b)) or abs(b) < 1e-12:
+        return None
+    return float(abs(a - b) / abs(b))
+
+
+class FwhmCheck(Check):
+    name = "fwhm"
+    description = (
+        "Spatial smoothness: ffs_util_fwhm vs 3dFWHMx (-acf + classic FWHM) on real residuals"
+    )
+    needs = [["epi_2d"], ["epi_3d"]]
+    sampling = "breadth"
+    reference = "AFNI 3dFWHMx"
+    ffs_only_ok = True
+    report = ReportSpec(
+        summary="Overall mixed-ACF and Forman smoothness on frozen BOLD residuals: "
+        "ffs_util_fwhm against AFNI 3dFWHMx.",
+        tools={"ref": "3dFWHMx", "ffs": "ffs_util_fwhm"},
+        timing={"ref": "3dFWHMx", "ffs": "ffs_util_fwhm"},
+        references=("ref",),
+        metrics=(
+            Metric("reference.acf_fwhm_rel_diff", "ACF FWHM relative difference vs 3dFWHMx",
+                   better="lower", line=0.05, line_label="5%"),
+            Metric("reference.acf_a_abs_diff", "ACF Gaussian weight a, |Δ| vs 3dFWHMx",
+                   better="lower", line=0.05, line_label="0.05"),
+            Metric("reference.acf_b_rel_diff", "ACF Gaussian σ b, relative diff vs 3dFWHMx",
+                   better="lower", line=0.05, line_label="5%"),
+            Metric("reference.acf_c_rel_diff", "ACF exponential c, relative diff vs 3dFWHMx",
+                   better="lower", line=0.05, line_label="5%"),
+            Metric("reference.classic_fwhm_rel_diff", "Classic Forman FWHM relative diff vs 3dFWHMx",
+                   better="lower", line=0.05, line_label="5%"),
+        ),
+        speedup=(("ffs", "ref"),),
+        difficulty=("reference.n_mask_voxels", "masked voxels"),
+        code=("fastfuncstuff.cli.util_fwhm", "fastfuncstuff.stats.fwhmx", "fastfuncstuff.benchmark.checks.fwhm"),
+    )  # fmt: skip
+
+    def unit_inputs(self, files, index):
+        mags = [f for f in files if f.ent.get("part") != "phase" and f.suffix != "phase"]
+        first = sorted(mags, key=lambda f: int(f.ent.get("echo", "1")))[0]
+        ev = index.matching(first, ".tsv", suffix="events")
+        return (
+            [first.rel] + [m.rel for m in index.matching(first, ".json")] + [m.rel for m in ev[-1:]]
+        )
+
+    def run(
+        self, key: dict[str, Any], inputs: dict[str, Path], work: Path, device: str
+    ) -> UnitResult:
+        import nibabel as nib
+
+        work.mkdir(parents=True, exist_ok=True)
+        log = work / "commands.log"
+        res = UnitResult()
+        resid, mask, resid_kind = prepare_residuals(self, inputs, work, log, res)
+        m_arr = np.asarray(nib.Nifti1Image.from_filename(str(mask)).dataobj) > 0
+        n_mask = int(m_arr.sum())
+        if n_mask < 100:
+            raise NotApplicableError(f"mask too small ({n_mask} voxels)")
+
+        threads = cpu_threads()
+        ref_dir, ffs_dir = work / "ref", work / "ffs"
+        ref_dir.mkdir(exist_ok=True)
+        ffs_dir.mkdir(exist_ok=True)
+
+        ref_parsed: dict[str, float] | None = None
+        if self.with_reference:
+            ref_log = ref_dir / "fwhmx.txt"
+            t_ref = timed(
+                [
+                    "3dFWHMx", "-overwrite", "-mask", str(mask),
+                    "-ShowMeClassicFWHM", "-acf", "NULL", "-input", str(resid),
+                ],
+                work, ref_log, timeout_s=self.timeout_s,
+            )  # fmt: skip
+            res.timings.append(("ref", "cpu", t_ref, threads))
+            ref_parsed = parse_fwhmx_stdout(ref_log.read_text())
+            res.artifacts.append((ref_log, "keep"))
+            res.provenance["ref"] = {"tool": "3dFWHMx", "version": afni_version("3dFWHMx")}
+
+        ffs_log = ffs_dir / "fwhm.txt"
+        acf1d = ffs_dir / "acf.1D"
+        t_ffs = timed(
+            [
+                "ffs_util_fwhm", "-input", str(resid), "-mask", str(mask),
+                "-acf1D", str(acf1d), "-device", device,
+            ],
+            work, ffs_log, timeout_s=self.timeout_s,
+        )  # fmt: skip
+        res.timings.append(("ffs", device.split(",")[0], t_ffs, ffs_threads(device)))
+        a_f, b_f, c_f, fwhm_f = parse_acf1d(acf1d)
+        ffs_rows = _numeric_lines(ffs_log.read_text())
+        classic_f = ffs_rows[-2][3] if len(ffs_rows) >= 2 else float("nan")
+        res.artifacts += [(acf1d, "keep"), (ffs_log, "keep"), (log, "keep")]
+
+        metrics: dict[str, float | None] = {
+            "acf_a_ffs": a_f,
+            "acf_b_ffs": b_f,
+            "acf_c_ffs": c_f,
+            "acf_fwhm_ffs": fwhm_f,
+            "n_mask_voxels": float(n_mask),
+            "is_task_resid": float(resid_kind == "task_errts"),
+            "min_events_gate": float(MIN_EVENTS),
+        }
+        if ref_parsed is not None:
+            metrics.update(
+                {
+                    "acf_a_ref": ref_parsed["a"],
+                    "acf_b_ref": ref_parsed["b"],
+                    "acf_c_ref": ref_parsed["c"],
+                    "acf_fwhm_ref": ref_parsed["fwhm"],
+                    "acf_a_abs_diff": float(abs(a_f - ref_parsed["a"])),
+                    "acf_b_rel_diff": _rel_diff(b_f, ref_parsed["b"]),
+                    "acf_c_rel_diff": _rel_diff(c_f, ref_parsed["c"]),
+                    "acf_fwhm_rel_diff": _rel_diff(fwhm_f, ref_parsed["fwhm"]),
+                    "classic_fwhm_rel_diff": _rel_diff(classic_f, ref_parsed["classic_fwhm"]),
+                }
+            )
+        res.metrics["reference"] = metrics
+        res.provenance["ffs"] = {
+            "tool": "ffs_util_fwhm",
+            **ffs_version(),
+            "device": device,
+            "resid_kind": resid_kind,
+        }
+        return res
