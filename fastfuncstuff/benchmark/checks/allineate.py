@@ -208,6 +208,7 @@ class AllineateCheck(Check):
     needs = [["@ds:anat_t1"]]
     sampling = "breadth"
     reference = "AFNI align_epi_anat.py (lpc+ZZ -giant_move, -partial_* per unit)"
+    ffs_only_ok = True
     report = ReportSpec(
         summary="Mean EPI to the subject's stripped T1w, rigid: ffs_allineate -rigid against "
         "align_epi_anat.py -rigid_body (lpc+ZZ -giant_move, -partial_* where the EPI covers part "
@@ -288,23 +289,31 @@ class AllineateCheck(Check):
         mask = np.asarray(nib.Nifti1Image.from_filename(f"{seg}_brainmask.nii.gz").dataobj) > 0
         e = nib.Nifti1Image.from_filename(str(mean))
         axes = partial_axes(e.affine, e.shape[:3], b.affine, mask)
-        aea_args = [*AEA_ARGS, *partial_flag(axes)]
-        # align_epi_anat names its outputs after the inputs' prefixes, in -output_dir.
-        # Cached (minutes per unit), so `work -redo allineate -tools ffs` refits ffs alone.
-        t = timed_cached(
-            ["align_epi_anat.py", "-overwrite", "-anat", str(brain), "-epi", str(mean),
-             "-output_dir", str(out["ref"]), *aea_args],
-            out["ref"] / "fit.timing.json", [out["ref"] / "epi_mean_al_mat.aff12.1D"],
-            work, log, timeout_s=self.timeout_s,
-        )  # fmt: skip
-        shutil.copy(out["ref"] / "epi_mean_al_mat.aff12.1D", out["ref"] / "al.aff12.1D")
-        t += timed(
-            ["3dAllineate", "-overwrite", "-base", str(brain), "-source", str(mean),
-             "-1Dmatrix_apply", str(out["ref"] / "al.aff12.1D"), "-master", str(brain),
-             "-final", "wsinc5", "-prefix", str(out["ref"] / "al.nii.gz")],
-            work, log, timeout_s=self.timeout_s,
-        )  # fmt: skip
-        res.timings.append(("ref", "cpu", t, threads))
+        if self.with_reference:
+            aea_args = [*AEA_ARGS, *partial_flag(axes)]
+            # align_epi_anat names its outputs after the inputs' prefixes, in -output_dir.
+            # Cached (minutes per unit), so `work -redo allineate -tools ffs` refits ffs alone.
+            t = timed_cached(
+                ["align_epi_anat.py", "-overwrite", "-anat", str(brain), "-epi", str(mean),
+                 "-output_dir", str(out["ref"]), *aea_args],
+                out["ref"] / "fit.timing.json", [out["ref"] / "epi_mean_al_mat.aff12.1D"],
+                work, log, timeout_s=self.timeout_s,
+            )  # fmt: skip
+            shutil.copy(out["ref"] / "epi_mean_al_mat.aff12.1D", out["ref"] / "al.aff12.1D")
+            t += timed(
+                ["3dAllineate", "-overwrite", "-base", str(brain), "-source", str(mean),
+                 "-1Dmatrix_apply", str(out["ref"] / "al.aff12.1D"), "-master", str(brain),
+                 "-final", "wsinc5", "-prefix", str(out["ref"] / "al.nii.gz")],
+                work, log, timeout_s=self.timeout_s,
+            )  # fmt: skip
+            res.timings.append(("ref", "cpu", t, threads))
+            res.artifacts += [
+                (out["ref"] / f, "keep") for f in ("epi_mean_al_mat.aff12.1D", "fit.timing.json")
+            ]
+            res.provenance["ref"] = {
+                "tool": "align_epi_anat.py", "version": afni_version("3dAllineate"),
+                "args": aea_args, "apply": "3dAllineate -1Dmatrix_apply -final wsinc5",
+            }  # fmt: skip
         t = timed(
             ["ffs_allineate", "-base", str(brain), "-source", str(mean),
              "-prefix", str(out["ffs"] / "al.nii.gz"),
@@ -313,48 +322,60 @@ class AllineateCheck(Check):
         )  # fmt: skip
         res.timings.append(("ffs", device.split(",")[0], t, ffs_threads(device)))
 
+        sides = ("ref", "ffs") if self.with_reference else ("ffs",)
         ijk = np.argwhere(mask)[:: max(1, int(mask.sum() // 200000))]
         ras = apply_affine(b.affine, ijk)
         rai = ras * np.array([-1.0, -1.0, 1.0])
-        mats = {s: read_aff12(out[s] / "al.aff12.1D") for s in out}
+        mats = {s: read_aff12(out[s] / "al.aff12.1D") for s in sides}
         imgs = {s: np.asarray(nib.Nifti1Image.from_filename(str(out[s] / "al.nii.gz")).dataobj)
-                for s in out}  # fmt: skip
-        m_ref, m_ffs = mats["ref"], mats["ffs"]
-        a, c = imgs["ref"], imgs["ffs"]
-        x, y = a[mask].astype(float), c[mask].astype(float)
-        x, y = x - x.mean(), y - y.mean()
-        res.metrics["reference"] = {
-            "affine_rms_mm": rms_displacement(m_ref, m_ffs, rai),
-            "aligned_r": float((x * y).sum() / np.sqrt((x * x).sum() * (y * y).sum())),
-            "ref_rms_from_identity_mm": rms_displacement(m_ref, np.eye(4), rai),
+                for s in sides}  # fmt: skip
+        m_ffs = mats["ffs"]
+        c = imgs["ffs"]
+        ref_metrics: dict[str, float] = {
             "ffs_rms_from_identity_mm": rms_displacement(m_ffs, np.eye(4), rai),
             # isotropic scale: 1 under -rigid; kept as a guard that the fit really was rigid
-            "scale_ref": float(abs(np.linalg.det(m_ref[:3, :3])) ** (1 / 3)),
             "scale_ffs": float(abs(np.linalg.det(m_ffs[:3, :3])) ** (1 / 3)),
         }
+        if self.with_reference:
+            m_ref = mats["ref"]
+            a = imgs["ref"]
+            x, y = a[mask].astype(float), c[mask].astype(float)
+            x, y = x - x.mean(), y - y.mean()
+            ref_metrics.update(
+                {
+                    "affine_rms_mm": rms_displacement(m_ref, m_ffs, rai),
+                    "aligned_r": float((x * y).sum() / np.sqrt((x * x).sum() * (y * y).sum())),
+                    "ref_rms_from_identity_mm": rms_displacement(m_ref, np.eye(4), rai),
+                    "scale_ref": float(abs(np.linalg.det(m_ref[:3, :3])) ** (1 / 3)),
+                }
+            )
+        res.metrics["reference"] = ref_metrics
         # How much of the problem the EPI poses: a thin slab or partial field of view is the
         # hard case for both tools, so failures are read against coverage.
         vox = np.sqrt((e.affine[:3, :3] ** 2).sum(0))
         ext = vox * np.asarray(e.shape[:3])
-        res.metrics["data"] = {
+        data_metrics: dict[str, float] = {
             "epi_extent_min_mm": float(ext.min()), "epi_extent_max_mm": float(ext.max()),
             "epi_n_min_axis": float(min(e.shape[:3])), "epi_voxel_max_mm": float(vox.max()),
             # share of the T1 brain inside the EPI's field of view under each fit
-            "brain_coverage_ref": float((np.abs(a[mask]) > 0).mean()),
             "brain_coverage_ffs": float((np.abs(c[mask]) > 0).mean()),
             # axes align_epi_anat was told are partial (bit per axis: x=1, y=2, z=4)
             "partial_axes": float(sum(1 << "xyz".index(k) for k in axes)),
         }  # fmt: skip
+        if self.with_reference:
+            data_metrics["brain_coverage_ref"] = float((np.abs(imgs["ref"][mask]) > 0).mean())
+        res.metrics["data"] = data_metrics
         yard: dict[str, float | None] = {}
-        for s in out:
+        for s in sides:
             ylog = out[s] / "allcost.txt"
             timed(["3dAllineate", "-base", str(brain), "-source", str(out[s] / "al.nii.gz"),
                    "-cost", "lpc", "-nocmass", "-allcostX"], out[s], ylog)  # fmt: skip
             for k, v in parse_allcost(ylog.read_text()).items():
                 yard[f"{k}_{s}"] = v
-        for k in ("hel", "nmi", "mi"):
-            if f"{k}_ref" in yard and f"{k}_ffs" in yard:
-                yard[f"{k}_ffs_minus_ref"] = yard[f"{k}_ffs"] - yard[f"{k}_ref"]
+        if self.with_reference:
+            for k in ("hel", "nmi", "mi"):
+                if f"{k}_ref" in yard and f"{k}_ffs" in yard:
+                    yard[f"{k}_ffs_minus_ref"] = yard[f"{k}_ffs"] - yard[f"{k}_ref"]
         res.metrics["yardstick"] = yard
 
         # tissue judge: needs no cost either tool optimises (see the module docstring)
@@ -371,22 +392,17 @@ class AllineateCheck(Check):
                 truth[f"epi_in_brain_{s}"] > IN_BRAIN_MIN and pf == pf and pf > POS_FRAC_MIN
             )
         res.metrics["truth"] = truth
-        res.metrics["reference"]["affine_rms_when_ref_aligned_mm"] = (
-            res.metrics["reference"]["affine_rms_mm"]
-            if truth["aligned_ref"] > 0.5
-            else float("nan")
-        )
-        res.artifacts += [(out[s] / "allcost.txt", "keep") for s in out]
-        res.artifacts += [(out[s] / "al.nii.gz", "regenerable") for s in out]
-        res.artifacts += [(out[s] / "al.aff12.1D", "keep") for s in out]
+        if self.with_reference:
+            res.metrics["reference"]["affine_rms_when_ref_aligned_mm"] = (
+                res.metrics["reference"]["affine_rms_mm"]
+                if truth["aligned_ref"] > 0.5
+                else float("nan")
+            )
+        res.artifacts += [(out[s] / "allcost.txt", "keep") for s in sides]
+        res.artifacts += [(out[s] / "al.nii.gz", "regenerable") for s in sides]
+        res.artifacts += [(out[s] / "al.aff12.1D", "keep") for s in sides]
         res.artifacts += [(mean, "keep"), (log, "keep")]
-        # the cached reference fit, so a -redo of ffs reuses it on pruned host sets too
-        res.artifacts += [
-            (out["ref"] / f, "keep") for f in ("epi_mean_al_mat.aff12.1D", "fit.timing.json")
-        ]
         res.artifacts += [(f, "regenerable") for f in sorted(seg.parent.glob("*.nii.gz"))]
-        res.provenance["ref"] = {"tool": "align_epi_anat.py", "version": afni_version("3dAllineate"),
-                                 "args": aea_args, "apply": "3dAllineate -1Dmatrix_apply -final wsinc5"}  # fmt: skip
         res.provenance["ffs"] = {"tool": "ffs_allineate", **ffs_version(), "args": ARGS,
                                  "device": device}  # fmt: skip
         res.provenance["inputs_prep"] = {

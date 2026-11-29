@@ -150,6 +150,7 @@ class RemlCheck(Check):
     needs = [["events"]]
     sampling = "breadth"
     reference = "AFNI 3dREMLfit"
+    ffs_only_ok = True
     report = ReportSpec(
         summary="GLM with ARMA(1,1) noise on a task run: ffs_reml against 3dREMLfit, same "
         "design matrix (parity settings; _default is ffs's own defaults).",
@@ -255,13 +256,14 @@ class RemlCheck(Check):
         ref = work / "ref"
         ref.mkdir(exist_ok=True)
         threads = cpu_threads()
-        t_ref = timed(
-            ["3dREMLfit", "-overwrite", "-matrix", str(xmat), "-input", str(scaled),
-             "-mask", str(mask), "-tout", "-nofdr", "-Obuck", str(ref / "ols.nii.gz"),
-             "-Rbuck", str(ref / "reml.nii.gz"), "-Rvar", str(ref / "var.nii.gz")],
-            work, log, timeout_s=self.timeout_s,
-        )  # fmt: skip
-        res.timings.append(("ref", "cpu", t_ref, threads))
+        if self.with_reference:
+            t_ref = timed(
+                ["3dREMLfit", "-overwrite", "-matrix", str(xmat), "-input", str(scaled),
+                 "-mask", str(mask), "-tout", "-nofdr", "-Obuck", str(ref / "ols.nii.gz"),
+                 "-Rbuck", str(ref / "reml.nii.gz"), "-Rvar", str(ref / "var.nii.gz")],
+                work, log, timeout_s=self.timeout_s,
+            )  # fmt: skip
+            res.timings.append(("ref", "cpu", t_ref, threads))
 
         for side, extra in FFS_VARIANTS.items():
             out = work / side
@@ -277,46 +279,52 @@ class RemlCheck(Check):
 
         from ..stages.glm import THRESHOLDS as T
 
-        for side in FFS_VARIANTS:
-            sfx = "" if side == "ffs" else "_" + side.removeprefix("ffs_")
-            out = work / side
-            ols = compare_bucket_volumes(ref / "ols.nii.gz", out / "ols.nii.gz", mask_path=mask)
-            reml = compare_bucket_volumes(ref / "reml.nii.gz", out / "reml.nii.gz", mask_path=mask)
-            var = compare_bucket_volumes(ref / "var.nii.gz", out / "var.nii.gz", mask_path=mask)
-            vr = {
-                n: e["r"]
-                for n, e in zip(("a", "b", "lambda", "stdev"), var["per_brick"], strict=False)
-            }
-            o_min, o_med = _brick_stats(ols)
-            r_min, r_med = _brick_stats(reml)
-            m = {
-                f"ols_min_r{sfx}": o_min, f"ols_median_r{sfx}": o_med,
-                f"reml_min_r{sfx}": r_min, f"reml_median_r{sfx}": r_med,
-                f"lambda_r{sfx}": vr.get("lambda"), f"stdev_r{sfx}": vr.get("stdev"),
-                f"a_r{sfx}": vr.get("a"), f"b_r{sfx}": vr.get("b"),
-            }  # fmt: skip
-            if side == "ffs":
-                m["old_gate_pass"] = float(
-                    o_min >= T["ols_beta_min_r"]
-                    and r_min >= T["reml_beta_min_r"]
-                    and (vr.get("lambda") or 0) >= T["reml_lambda_min_r"]
-                    and (vr.get("stdev") or 0) >= T["reml_stdev_min_r"]
+        if self.with_reference:
+            for side in FFS_VARIANTS:
+                sfx = "" if side == "ffs" else "_" + side.removeprefix("ffs_")
+                out = work / side
+                ols = compare_bucket_volumes(ref / "ols.nii.gz", out / "ols.nii.gz", mask_path=mask)
+                reml = compare_bucket_volumes(
+                    ref / "reml.nii.gz", out / "reml.nii.gz", mask_path=mask
                 )
-            res.metrics.setdefault("reference", {}).update(m)
-        res.metrics["reference"]["n_conditions"] = len(conds) if not model else 1.0
+                var = compare_bucket_volumes(ref / "var.nii.gz", out / "var.nii.gz", mask_path=mask)
+                vr = {
+                    n: e["r"]
+                    for n, e in zip(("a", "b", "lambda", "stdev"), var["per_brick"], strict=False)
+                }
+                o_min, o_med = _brick_stats(ols)
+                r_min, r_med = _brick_stats(reml)
+                m = {
+                    f"ols_min_r{sfx}": o_min, f"ols_median_r{sfx}": o_med,
+                    f"reml_min_r{sfx}": r_min, f"reml_median_r{sfx}": r_med,
+                    f"lambda_r{sfx}": vr.get("lambda"), f"stdev_r{sfx}": vr.get("stdev"),
+                    f"a_r{sfx}": vr.get("a"), f"b_r{sfx}": vr.get("b"),
+                }  # fmt: skip
+                if side == "ffs":
+                    m["old_gate_pass"] = float(
+                        o_min >= T["ols_beta_min_r"]
+                        and r_min >= T["reml_beta_min_r"]
+                        and (vr.get("lambda") or 0) >= T["reml_lambda_min_r"]
+                        and (vr.get("stdev") or 0) >= T["reml_stdev_min_r"]
+                    )
+                res.metrics.setdefault("reference", {}).update(m)
+            res.artifacts += [
+                (ref / f, "keep") for f in ("ols.nii.gz", "reml.nii.gz", "var.nii.gz")
+            ]
+            res.provenance["ref"] = {
+                "tool": "3dREMLfit",
+                "version": afni_version("3dREMLfit"),
+                "design": "3dDeconvolve -polort A -x1D_stop",
+            }
+        res.metrics.setdefault("reference", {})["n_conditions"] = len(conds) if not model else 1.0
         first_row = next(ln for ln in xmat.read_text().splitlines() if ln and ln[0] != "#")
         res.metrics["reference"]["n_regressors"] = len(first_row.split())
 
         res.artifacts += [(scaled, "regenerable"), (mean, "regenerable")]
-        for d in (ref, *(work / s for s in FFS_VARIANTS)):
+        for d in (work / s for s in FFS_VARIANTS):
             res.artifacts += [(d / f, "keep") for f in ("ols.nii.gz", "reml.nii.gz", "var.nii.gz")]
         res.artifacts += [(mask, "keep"), (xmat, "keep"), (log, "keep")]
         res.artifacts += [(p, "keep") for p in sorted(tdir.glob("*.1D"))]
-        res.provenance["ref"] = {
-            "tool": "3dREMLfit",
-            "version": afni_version("3dREMLfit"),
-            "design": "3dDeconvolve -polort A -x1D_stop",
-        }
         res.provenance["ffs"] = {
             "tool": "ffs_reml", **ffs_version(), "variants": FFS_VARIANTS, "device": device,
         }  # fmt: skip

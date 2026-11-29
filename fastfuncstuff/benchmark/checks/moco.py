@@ -114,6 +114,7 @@ class MocoCheck(Check):
     needs = [[]]  # any functional run
     sampling = "breadth"
     reference = "AFNI 3dvolreg"
+    ffs_only_ok = True
     report = ReportSpec(
         summary="Raw run, registered to its first steady-state volume: ffs_moco against 3dvolreg, "
         "both heptic.",
@@ -175,33 +176,34 @@ class MocoCheck(Check):
         }
 
         threads = cpu_threads()
-        t_ref = 0.0
         ref_in = {"nulled": ref / "nulled_in.nii", "bold": ref / "bold_in.nii"}
-        save_image(split.nulled.contiguous(), str(ref_in["nulled"]), header_info=header_info)
-        save_image(split.bold.contiguous(), str(ref_in["bold"]), header_info=header_info)
-        for name in ("nulled", "bold"):
-            t_ref += timed(
-                [
-                    "3dvolreg", "-overwrite", *REF_ARGS, "-base", str(base),
-                    "-prefix", str(ref / f"{name}_moco.nii"),
-                    "-1Dfile", str(ref / f"{name}_motion.1D"),
-                    "-1Dmatrix_save", str(ref / f"{name}_moco.aff12.1D"),
-                    str(ref_in[name]),
-                ],
-                work, log, timeout_s=self.timeout_s,
-            )  # fmt: skip
-            timed(
-                [
-                    "3dTstat",
-                    "-overwrite",
-                    "-prefix",
-                    str(ref / f"{name}_mean.nii"),
-                    str(ref / f"{name}_moco.nii"),
-                ],
-                work,
-                log,
-            )
-        res.timings.append(("ref", "cpu", t_ref, threads))
+        if self.with_reference:
+            t_ref = 0.0
+            save_image(split.nulled.contiguous(), str(ref_in["nulled"]), header_info=header_info)
+            save_image(split.bold.contiguous(), str(ref_in["bold"]), header_info=header_info)
+            for name in ("nulled", "bold"):
+                t_ref += timed(
+                    [
+                        "3dvolreg", "-overwrite", *REF_ARGS, "-base", str(base),
+                        "-prefix", str(ref / f"{name}_moco.nii"),
+                        "-1Dfile", str(ref / f"{name}_motion.1D"),
+                        "-1Dmatrix_save", str(ref / f"{name}_moco.aff12.1D"),
+                        str(ref_in[name]),
+                    ],
+                    work, log, timeout_s=self.timeout_s,
+                )  # fmt: skip
+                timed(
+                    [
+                        "3dTstat",
+                        "-overwrite",
+                        "-prefix",
+                        str(ref / f"{name}_mean.nii"),
+                        str(ref / f"{name}_moco.nii"),
+                    ],
+                    work,
+                    log,
+                )
+            res.timings.append(("ref", "cpu", t_ref, threads))
 
         ffs_cmd = _vaso_ffs_cmd(src, ffs / "moco.nii", first, trim, pair_tr, base, device)
         t_ffs = timed(ffs_cmd, work, log, timeout_s=self.timeout_s)
@@ -219,56 +221,76 @@ class MocoCheck(Check):
         )
         res.timings.append(("ffs", device.split(",")[0], t_ffs, ffs_threads(device)))
 
-        scores = {
-            "nulled": _score_moco_pair(
-                ref / "nulled_motion.1D",
-                ref / "nulled_moco.aff12.1D",
-                ref / "nulled_mean.nii",
+        if self.with_reference:
+            scores = {
+                "nulled": _score_moco_pair(
+                    ref / "nulled_motion.1D",
+                    ref / "nulled_moco.aff12.1D",
+                    ref / "nulled_mean.nii",
+                    ref / "nulled_moco.nii",
+                    ffs / "moco_null_motion.1D",
+                    ffs / "moco_null.aff12.1D",
+                    ffs / "mean_moco_null.nii",
+                    ffs / "moco_null.nii",
+                ),
+                "bold": _score_moco_pair(
+                    ref / "bold_motion.1D",
+                    ref / "bold_moco.aff12.1D",
+                    ref / "bold_mean.nii",
+                    ref / "bold_moco.nii",
+                    ffs / "moco_bold_motion.1D",
+                    ffs / "moco_bold.aff12.1D",
+                    ffs / "mean_moco_bold_unshifted.nii",
+                    ffs / "moco_bold_unshifted.nii",
+                ),
+            }
+
+            def _agg(key: str, fn) -> float | None:
+                vals = [scores[c][key] for c in ("nulled", "bold") if scores[c][key] is not None]
+                return float(fn(vals)) if vals else None
+
+            m: dict[str, float | None] = {
+                "motion_min_r": _agg("motion_min_r", min),
+                "motion_mean_r": _agg("motion_mean_r", lambda v: sum(v) / len(v)),
+                "aff12_max_trans_mm": _agg("aff12_max_trans_mm", max),
+                "aff12_max_rot": _agg("aff12_max_rot", max),
+                "mean_image_r": _agg("mean_image_r", min),
+                "series_nrmsd": _agg("series_nrmsd", max),
+                "old_gate_pass": float(
+                    bool(scores["nulled"]["old_gate_pass"])
+                    and bool(scores["bold"]["old_gate_pass"])
+                ),
+            }
+            for name in MOTION_PARAM_NAMES:
+                m[f"motion_r_{name}"] = _agg(f"motion_r_{name}", min)
+            for contrast, sc in scores.items():
+                for k, v in sc.items():
+                    m[f"{contrast}_{k}"] = v
+            res.metrics["reference"] = m
+            for p in (
+                ref_in["nulled"],
+                ref_in["bold"],
                 ref / "nulled_moco.nii",
-                ffs / "moco_null_motion.1D",
-                ffs / "moco_null.aff12.1D",
-                ffs / "mean_moco_null.nii",
-                ffs / "moco_null.nii",
-            ),
-            "bold": _score_moco_pair(
-                ref / "bold_motion.1D",
-                ref / "bold_moco.aff12.1D",
-                ref / "bold_mean.nii",
                 ref / "bold_moco.nii",
-                ffs / "moco_bold_motion.1D",
-                ffs / "moco_bold.aff12.1D",
-                ffs / "mean_moco_bold_unshifted.nii",
-                ffs / "moco_bold_unshifted.nii",
-            ),
-        }
-
-        def _agg(key: str, fn) -> float | None:
-            vals = [scores[c][key] for c in ("nulled", "bold") if scores[c][key] is not None]
-            return float(fn(vals)) if vals else None
-
-        m: dict[str, float | None] = {
-            "motion_min_r": _agg("motion_min_r", min),
-            "motion_mean_r": _agg("motion_mean_r", lambda v: sum(v) / len(v)),
-            "aff12_max_trans_mm": _agg("aff12_max_trans_mm", max),
-            "aff12_max_rot": _agg("aff12_max_rot", max),
-            "mean_image_r": _agg("mean_image_r", min),
-            "series_nrmsd": _agg("series_nrmsd", max),
-            "old_gate_pass": float(
-                bool(scores["nulled"]["old_gate_pass"]) and bool(scores["bold"]["old_gate_pass"])
-            ),
-        }
-        for name in MOTION_PARAM_NAMES:
-            m[f"motion_r_{name}"] = _agg(f"motion_r_{name}", min)
-        for contrast, sc in scores.items():
-            for k, v in sc.items():
-                m[f"{contrast}_{k}"] = v
-        res.metrics["reference"] = m
+            ):
+                res.artifacts.append((p, "regenerable"))
+            for p in (
+                ref / "nulled_motion.1D",
+                ref / "bold_motion.1D",
+                ref / "nulled_moco.aff12.1D",
+                ref / "bold_moco.aff12.1D",
+                ref / "nulled_mean.nii",
+                ref / "bold_mean.nii",
+            ):
+                if p.exists():
+                    res.artifacts.append((p, "keep"))
+            res.provenance["ref"] = {
+                "tool": "3dvolreg (split nulled + bold)",
+                "version": afni_version("3dvolreg"),
+                "args": REF_ARGS,
+            }
 
         for p in (
-            ref_in["nulled"],
-            ref_in["bold"],
-            ref / "nulled_moco.nii",
-            ref / "bold_moco.nii",
             ffs / "moco_null.nii",
             ffs / "moco_bold.nii",
             ffs / "moco_bold_unshifted.nii",
@@ -276,12 +298,6 @@ class MocoCheck(Check):
         ):
             res.artifacts.append((p, "regenerable"))
         for p in (
-            ref / "nulled_motion.1D",
-            ref / "bold_motion.1D",
-            ref / "nulled_moco.aff12.1D",
-            ref / "bold_moco.aff12.1D",
-            ref / "nulled_mean.nii",
-            ref / "bold_mean.nii",
             ffs / "moco_null_motion.1D",
             ffs / "moco_bold_motion.1D",
             ffs / "moco_bold_motion_aligned.1D",
@@ -297,11 +313,6 @@ class MocoCheck(Check):
             if p.exists():
                 res.artifacts.append((p, "keep"))
 
-        res.provenance["ref"] = {
-            "tool": "3dvolreg (split nulled + bold)",
-            "version": afni_version("3dvolreg"),
-            "args": REF_ARGS,
-        }
         res.provenance["ffs"] = {
             "tool": "ffs_moco -vaso", **ffs_version(), "args": FFS_VASO_ARGS, "device": device,
             "note": "single-run process: timing includes interpreter and compile warm-up",
@@ -325,20 +336,21 @@ class MocoCheck(Check):
         }
 
         threads = cpu_threads()
-        t_ref = timed(
-            [
-                "3dvolreg", "-overwrite", *REF_ARGS, "-base", str(base), "-prefix", str(ref / "moco.nii"),
-                "-1Dfile", str(ref / "motion.1D"), "-1Dmatrix_save", str(ref / "moco.aff12.1D"),
-                str(src),
-            ],
-            work, log, timeout_s=self.timeout_s,
-        )  # fmt: skip
-        timed(
-            ["3dTstat", "-overwrite", "-prefix", str(ref / "mean.nii"), str(ref / "moco.nii")],
-            work,
-            log,
-        )
-        res.timings.append(("ref", "cpu", t_ref, threads))
+        if self.with_reference:
+            t_ref = timed(
+                [
+                    "3dvolreg", "-overwrite", *REF_ARGS, "-base", str(base), "-prefix", str(ref / "moco.nii"),
+                    "-1Dfile", str(ref / "motion.1D"), "-1Dmatrix_save", str(ref / "moco.aff12.1D"),
+                    str(src),
+                ],
+                work, log, timeout_s=self.timeout_s,
+            )  # fmt: skip
+            timed(
+                ["3dTstat", "-overwrite", "-prefix", str(ref / "mean.nii"), str(ref / "moco.nii")],
+                work,
+                log,
+            )
+            res.timings.append(("ref", "cpu", t_ref, threads))
 
         t_ffs = timed(
             [
@@ -351,30 +363,30 @@ class MocoCheck(Check):
         (ffs / "mean_moco.nii").replace(ffs / "mean.nii")
         res.timings.append(("ffs", device.split(",")[0], t_ffs, ffs_threads(device)))
 
-        res.metrics["reference"] = _score_moco_pair(
-            ref / "motion.1D",
-            ref / "moco.aff12.1D",
-            ref / "mean.nii",
-            ref / "moco.nii",
-            ffs / "motion.1D",
-            ffs / "moco.aff12.1D",
-            ffs / "mean.nii",
-            ffs / "moco.nii",
-        )
+        if self.with_reference:
+            res.metrics["reference"] = _score_moco_pair(
+                ref / "motion.1D",
+                ref / "moco.aff12.1D",
+                ref / "mean.nii",
+                ref / "moco.nii",
+                ffs / "motion.1D",
+                ffs / "moco.aff12.1D",
+                ffs / "mean.nii",
+                ffs / "moco.nii",
+            )
+            res.artifacts.append((ref / "moco.nii", "regenerable"))
+            for p in (ref / "motion.1D", ref / "moco.aff12.1D", ref / "mean.nii"):
+                res.artifacts.append((p, "keep"))
+            res.provenance["ref"] = {
+                "tool": "3dvolreg",
+                "version": afni_version("3dvolreg"),
+                "args": REF_ARGS,
+            }
 
-        for p in (ref / "moco.nii", ffs / "moco.nii"):
-            res.artifacts.append((p, "regenerable"))
-        for p in (
-            ref / "motion.1D", ffs / "motion.1D", ref / "moco.aff12.1D", ffs / "moco.aff12.1D",
-            ref / "mean.nii", ffs / "mean.nii", log,
-        ):  # fmt: skip
+        res.artifacts.append((ffs / "moco.nii", "regenerable"))
+        for p in (ffs / "motion.1D", ffs / "moco.aff12.1D", ffs / "mean.nii", log):
             res.artifacts.append((p, "keep"))
 
-        res.provenance["ref"] = {
-            "tool": "3dvolreg",
-            "version": afni_version("3dvolreg"),
-            "args": REF_ARGS,
-        }
         res.provenance["ffs"] = {
             "tool": "ffs_moco", **ffs_version(), "args": FFS_ARGS, "device": device,
             "note": "single-run process: timing includes interpreter and compile warm-up",

@@ -99,6 +99,7 @@ class BlipflipCheck(Check):
     needs = [["@ds:fmap_epi"]]
     sampling = "breadth"
     reference = "FSL topup"
+    ffs_only_ok = True
     report = ReportSpec(
         summary="Field from a blip-up/blip-down pair: ffs_blipflip (standard, workhard) against "
         "topup b02b0; judged by how well the corrected pair agrees and by the field itself.",
@@ -224,12 +225,13 @@ class BlipflipCheck(Check):
 
         res = UnitResult()
         threads = cpu_threads()
-        t_ref = timed(
-            ["topup", f"--imain={both}", f"--datain={acqp}", f"--config={TOPUP_CONFIG}",
-             f"--out={ref / 'tu'}", f"--fout={ref / 'field'}", f"--iout={ref / 'unwarped'}"],
-            work, log, timeout_s=self.timeout_s,
-        )  # fmt: skip
-        res.timings.append(("ref", "cpu", t_ref, threads))
+        if self.with_reference:
+            t_ref = timed(
+                ["topup", f"--imain={both}", f"--datain={acqp}", f"--config={TOPUP_CONFIG}",
+                 f"--out={ref / 'tu'}", f"--fout={ref / 'field'}", f"--iout={ref / 'unwarped'}"],
+                work, log, timeout_s=self.timeout_s,
+            )  # fmt: skip
+            res.timings.append(("ref", "cpu", t_ref, threads))
         for side, args in FFS_VARIANTS.items():
             out = work / side
             out.mkdir(exist_ok=True)
@@ -243,58 +245,73 @@ class BlipflipCheck(Check):
         def load(p: Path) -> np.ndarray:
             return np.asarray(nib.Nifti1Image.from_filename(str(p)).dataobj, dtype=np.float64)
 
-        tu_field = load(ref / "field.nii.gz")
-        tu_unw = load(ref / "unwarped.nii.gz")  # (x, y, z, 2)
         ff_field = load(ffs / "dc_field.nii.gz")
         ff_unw = load(ffs / "dc_unwarped.nii.gz")
         if ff_unw.ndim == 4 and ff_unw.shape[-1] != 2 and ff_unw.shape[0] == 2:
             ff_unw = np.moveaxis(ff_unw, 0, -1)
         raw = np.stack(vols, -1).astype(np.float64)
 
-        mean_tu = tu_unw.mean(-1)
-        thr = 0.1 * np.percentile(mean_tu, 98)
-        mask = (mean_tu > thr) & (ff_unw.mean(-1) > thr)
+        ff_mean = ff_unw.mean(-1)
+        if self.with_reference:
+            tu_field = load(ref / "field.nii.gz")
+            tu_unw = load(ref / "unwarped.nii.gz")  # (x, y, z, 2)
+            mean_tu = tu_unw.mean(-1)
+            thr = 0.1 * np.percentile(mean_tu, 98)
+            mask = (mean_tu > thr) & (ff_mean > thr)
+        else:
+            thr = 0.1 * np.percentile(ff_mean, 98)
+            mask = ff_mean > thr
 
         def consistency(pair: np.ndarray) -> tuple[float, float]:
             a, b = pair[..., 0][mask], pair[..., 1][mask]
             return _r(a, b), float(np.sqrt(np.mean((a - b) ** 2)) / np.mean((a + b) / 2))
 
         r_raw, nrms_raw = consistency(raw)
-        r_tu, nrms_tu = consistency(tu_unw)
         r_ff, nrms_ff = consistency(ff_unw)
         wh_field = load(work / "ffs_workhard" / "dc_field.nii.gz")
         wh_unw = load(work / "ffs_workhard" / "dc_unwarped.nii.gz")
         if wh_unw.ndim == 4 and wh_unw.shape[-1] != 2 and wh_unw.shape[0] == 2:
             wh_unw = np.moveaxis(wh_unw, 0, -1)
         r_wh, nrms_wh = consistency(wh_unw)
-        fdiff = (ff_field - tu_field)[mask]
-        res.metrics["reference"] = {
-            "field_r": _r(ff_field[mask], tu_field[mask]),
-            "field_median_abs_diff_hz": float(np.median(np.abs(fdiff))),
-            "field_p95_abs_diff_hz": float(np.percentile(np.abs(fdiff), 95)),
-            "field_topup_p95_abs_hz": float(np.percentile(np.abs(tu_field[mask]), 95)),
-            "corrected_mean_r": _r(ff_unw.mean(-1)[mask], mean_tu[mask]),
-            "field_r_workhard": _r(wh_field[mask], tu_field[mask]),
-            "field_median_abs_diff_hz_workhard": float(
-                np.median(np.abs((wh_field - tu_field)[mask]))
-            ),
-            "mask_voxels": float(mask.sum()),
-        }
-        res.metrics["consistency"] = {
-            "updown_r_raw": r_raw, "updown_r_topup": r_tu, "updown_r_ffs": r_ff,
-            "updown_nrms_raw": nrms_raw, "updown_nrms_topup": nrms_tu, "updown_nrms_ffs": nrms_ff,
+        cons: dict[str, float] = {
+            "updown_r_raw": r_raw, "updown_r_ffs": r_ff,
+            "updown_nrms_raw": nrms_raw, "updown_nrms_ffs": nrms_ff,
             "updown_r_ffs_workhard": r_wh, "updown_nrms_ffs_workhard": nrms_wh,
         }  # fmt: skip
+        if self.with_reference:
+            r_tu, nrms_tu = consistency(tu_unw)
+            cons["updown_r_topup"] = r_tu
+            cons["updown_nrms_topup"] = nrms_tu
+            fdiff = (ff_field - tu_field)[mask]
+            res.metrics["reference"] = {
+                "field_r": _r(ff_field[mask], tu_field[mask]),
+                "field_median_abs_diff_hz": float(np.median(np.abs(fdiff))),
+                "field_p95_abs_diff_hz": float(np.percentile(np.abs(fdiff), 95)),
+                "field_topup_p95_abs_hz": float(np.percentile(np.abs(tu_field[mask]), 95)),
+                "corrected_mean_r": _r(ff_mean[mask], mean_tu[mask]),
+                "field_r_workhard": _r(wh_field[mask], tu_field[mask]),
+                "field_median_abs_diff_hz_workhard": float(
+                    np.median(np.abs((wh_field - tu_field)[mask]))
+                ),
+                "mask_voxels": float(mask.sum()),
+            }
+            res.artifacts += [
+                (ref / "unwarped.nii.gz", "regenerable"),
+                (ref / "field.nii.gz", "keep"),
+                (ref / "tu_movpar.txt", "keep"),
+            ]
+            res.provenance["ref"] = {"tool": "topup", "config": TOPUP_CONFIG, "fsl": _fsl_version()}
+        else:
+            res.metrics["reference"] = {"mask_voxels": float(mask.sum())}
+        res.metrics["consistency"] = cons
 
-        for p in (both, up, down, ref / "unwarped.nii.gz", ffs / "dc_unwarped.nii.gz",
+        for p in (both, up, down, ffs / "dc_unwarped.nii.gz",
                   ffs / "dc_warp.nii.gz", ffs / "dc_invwarp.nii.gz",
                   *(work / "ffs_workhard" / f"dc_{n}.nii.gz" for n in ("unwarped", "warp", "invwarp"))):  # fmt: skip
             res.artifacts.append((p, "regenerable"))
-        for p in (ref / "field.nii.gz", ffs / "dc_field.nii.gz", ffs / "dc_mean.nii.gz",
-                  work / "ffs_workhard" / "dc_field.nii.gz",
-                  ref / "tu_movpar.txt", acqp, log):  # fmt: skip
+        for p in (ffs / "dc_field.nii.gz", ffs / "dc_mean.nii.gz",
+                  work / "ffs_workhard" / "dc_field.nii.gz", acqp, log):  # fmt: skip
             res.artifacts.append((p, "keep"))
-        res.provenance["ref"] = {"tool": "topup", "config": TOPUP_CONFIG, "fsl": _fsl_version()}
         res.provenance["ffs"] = {
             "tool": "ffs_blipflip",
             **ffs_version(),

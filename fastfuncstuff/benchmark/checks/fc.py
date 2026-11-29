@@ -72,6 +72,7 @@ class FcCheck(Check):
     needs = [["rest"]]
     sampling = "breadth"
     reference = "AFNI 3dNetCorr"
+    ffs_only_ok = True
     report = ReportSpec(
         summary="ROI correlation matrices: ffs_fc (parity) against 3dNetCorr on the same ROIs; "
         "_default is ffs's own cleaning, compared with parity.",
@@ -115,12 +116,15 @@ class FcCheck(Check):
         ref = work / "ref"
         ref.mkdir(exist_ok=True)
         threads = cpu_threads()
-        t_ref = timed(["3dNetCorr", "-overwrite", "-inset", str(src), "-in_rois", str(rois_p),
-                       "-mask", str(mask_p), "-fish_z", "-prefix", str(ref / "net")],
-                      work, log, timeout_s=self.timeout_s)  # fmt: skip
-        res.timings.append(("ref", "cpu", t_ref, threads))
-        ref_netcc = next(ref.glob("net*.netcc"))
-        cc_ref = read_netcc(ref_netcc)
+        ref_netcc = None
+        cc_ref = None
+        if self.with_reference:
+            t_ref = timed(["3dNetCorr", "-overwrite", "-inset", str(src), "-in_rois", str(rois_p),
+                           "-mask", str(mask_p), "-fish_z", "-prefix", str(ref / "net")],
+                          work, log, timeout_s=self.timeout_s)  # fmt: skip
+            res.timings.append(("ref", "cpu", t_ref, threads))
+            ref_netcc = next(ref.glob("net*.netcc"))
+            cc_ref = read_netcc(ref_netcc)
 
         cc = {}
         fz = {}
@@ -134,29 +138,34 @@ class FcCheck(Check):
             with np.load(d / "fc_fc.npz") as npz:
                 cc[side] = npz["CC"]
                 fz[side] = npz["FZ"]
-        if cc["ffs"].shape != cc_ref.shape:
-            raise ValueError(f"ROI count differs: ref {cc_ref.shape}, ffs {cc['ffs'].shape}")
 
-        m: dict[str, float | None] = {
-            f"cc_{k}": v for k, v in matrix_agreement(cc_ref, cc["ffs"]).items()
-        }
-        m["n_rois"] = float(cc_ref.shape[0])
-        # Both 3dNetCorr (BOBatanhf) and ffs_fc (fisher_z) cap |z| at 4.0; compare ffs_fc's
-        # stored FZ directly rather than recomputing atanh with an arbitrary clip.
-        fz_ref = read_netcc(ref_netcc, "FZ")
-        m["fz_max_abs_diff"] = matrix_agreement(fz_ref, fz["ffs"])["max_abs_diff"]
-        res.metrics["reference"] = m
+        if self.with_reference and cc_ref is not None and ref_netcc is not None:
+            if cc["ffs"].shape != cc_ref.shape:
+                raise ValueError(f"ROI count differs: ref {cc_ref.shape}, ffs {cc['ffs'].shape}")
+            m: dict[str, float | None] = {
+                f"cc_{k}": v for k, v in matrix_agreement(cc_ref, cc["ffs"]).items()
+            }
+            m["n_rois"] = float(cc_ref.shape[0])
+            # Both 3dNetCorr (BOBatanhf) and ffs_fc (fisher_z) cap |z| at 4.0; compare ffs_fc's
+            # stored FZ directly rather than recomputing atanh with an arbitrary clip.
+            fz_ref = read_netcc(ref_netcc, "FZ")
+            m["fz_max_abs_diff"] = matrix_agreement(fz_ref, fz["ffs"])["max_abs_diff"]
+            res.metrics["reference"] = m
+            res.artifacts.append((ref_netcc, "keep"))
+            res.provenance["ref"] = {"tool": "3dNetCorr", "version": afni_version("3dNetCorr"),
+                                     "args": ["-fish_z"]}  # fmt: skip
+        else:
+            res.metrics["reference"] = {"n_rois": float(cc["ffs"].shape[0])}
+
         res.metrics["intrinsic"] = {f"default_vs_parity_{k}": v
                                     for k, v in matrix_agreement(cc["ffs"], cc["ffs_default"]).items()}  # fmt: skip
 
-        res.artifacts += [(rois_p, "keep"), (mask_p, "keep"), (ref_netcc, "keep"), (log, "keep")]
+        res.artifacts += [(rois_p, "keep"), (mask_p, "keep"), (log, "keep")]
         for side in FFS_VARIANTS:
             res.artifacts += [
                 (work / side / "fc_fc.npz", "keep"),
                 (work / side / "fc.json", "keep"),
             ]
-        res.provenance["ref"] = {"tool": "3dNetCorr", "version": afni_version("3dNetCorr"),
-                                 "args": ["-fish_z"]}  # fmt: skip
         res.provenance["ffs"] = {"tool": "ffs_fc", **ffs_version(), "device": device,
                                  "variants": FFS_VARIANTS}  # fmt: skip
         res.provenance["inputs_prep"] = {"rois": f"grid cubes ~{CUBE_MM:g} mm in 3dAutomask, "

@@ -338,7 +338,18 @@ def test_ffs_only_flag_reaches_only_checks_that_can_skip_their_reference():
     from fastfuncstuff.benchmark.checks import CHECKS
 
     can = {n for n, c in CHECKS.items() if c.ffs_only_ok}
-    assert {"warp_mni", "warp_pair", "locomoco"} <= can and "moco" not in can
+    assert {
+        "warp_mni",
+        "warp_pair",
+        "locomoco",
+        "moco",
+        "slicetime",
+        "fc",
+        "reml",
+        "blipflip",
+        "allineate",
+    } <= can
+    assert "melodic" not in can and "segment" not in can
 
 
 def test_blipflip_detects_mislabelled_phase_images():
@@ -467,3 +478,138 @@ def test_locomoco_select_volume_indices_strides_across_full_run():
     # Short run (<= n_volumes steady frames): keeps all of them sequentially
     short = select_volume_indices(start=2, n_total=25, n_volumes=40)
     assert short == list(range(2, 25))
+
+
+def test_core_checks_support_ffs_only(tmp_path, monkeypatch):
+    """Core checks allow -sides ffs (with_reference=False) without running slow CPU references."""
+    import json
+
+    import nibabel as nib
+
+    from fastfuncstuff.benchmark.checks.allineate import AllineateCheck
+    from fastfuncstuff.benchmark.checks.blipflip import BlipflipCheck
+    from fastfuncstuff.benchmark.checks.fc import FcCheck
+    from fastfuncstuff.benchmark.checks.moco import MocoCheck
+    from fastfuncstuff.benchmark.checks.reml import RemlCheck
+    from fastfuncstuff.benchmark.checks.slicetime import SlicetimeCheck
+
+    for cls in (SlicetimeCheck, FcCheck, MocoCheck, RemlCheck, BlipflipCheck, AllineateCheck):
+        assert cls.ffs_only_ok is True
+
+    # 1. SlicetimeCheck with_reference=False
+    from fastfuncstuff.benchmark.checks import slicetime as st_mod
+
+    cmds: list[list[str]] = []
+    monkeypatch.setattr(st_mod, "timed", lambda cmd, *a, **kw: cmds.append(list(cmd)) or 0.5)
+    st_img = tmp_path / "bold.nii.gz"
+    nib.save(nib.Nifti1Image(np.ones((4, 4, 4, 10), np.float32), np.eye(4)), st_img)
+    st_json = tmp_path / "bold.json"
+    st_json.write_text(json.dumps({"SliceTiming": [0.0, 0.5, 0.25, 0.75]}))
+    chk_st = SlicetimeCheck()
+    chk_st.curation = {}
+    chk_st.with_reference = False
+    monkeypatch.setattr(chk_st, "trim_noise", lambda src, w, l, r: (src, 0))
+    res_st = chk_st.run({}, {"bold.nii.gz": st_img, "bold.json": st_json}, tmp_path / "st", "cuda")
+    assert all(c[0] != "3dTshift" for c in cmds)
+    assert [t[0] for t in res_st.timings] == ["ffs"]
+    assert res_st.metrics["reference"]["n_slices"] == 4
+
+    # 2. FcCheck with_reference=False
+    from fastfuncstuff.benchmark.checks import fc as fc_mod
+
+    cmds.clear()
+
+    fc_aff = np.diag([3.0, 3.0, 3.0, 1.0])
+
+    def fake_fc_timed(cmd, *a, **kw):
+        cmds.append(list(cmd))
+        if cmd[0] == "3dAutomask":
+            mask_p = cmd[cmd.index("-prefix") + 1]
+            nib.save(nib.Nifti1Image(np.ones((20, 20, 10), np.uint8), fc_aff), mask_p)
+        elif cmd[0] == "ffs_fc":
+            pref = cmd[cmd.index("-prefix") + 1]
+            mat = np.eye(4, dtype=np.float32)
+            np.savez(f"{pref}_fc.npz", CC=mat, FZ=mat)
+        return 0.4
+
+    monkeypatch.setattr(fc_mod, "timed", fake_fc_timed)
+    fc_img = tmp_path / "fc.nii.gz"
+    nib.save(nib.Nifti1Image(np.ones((20, 20, 10, 12), np.float32), fc_aff), fc_img)
+    chk_fc = FcCheck()
+    chk_fc.curation = {}
+    chk_fc.with_reference = False
+    monkeypatch.setattr(chk_fc, "trim_noise", lambda src, w, l, r: (src, 0))
+    res_fc = chk_fc.run({}, {"fc.nii.gz": fc_img}, tmp_path / "fc_w", "cuda")
+    assert all(c[0] != "3dNetCorr" for c in cmds)
+    assert [t[0] for t in res_fc.timings] == ["ffs", "ffs_default"]
+    assert "n_rois" in res_fc.metrics["reference"]
+
+    # 3. MocoCheck with_reference=False
+    from fastfuncstuff.benchmark.checks import moco as moco_mod
+
+    cmds.clear()
+
+    def fake_moco_timed(cmd, *a, **kw):
+        cmds.append(list(cmd))
+        if cmd[0] == "ffs_moco":
+            pref = cmd[cmd.index("-prefix") + 1]
+            (tmp_path / "moco_w" / "ffs").mkdir(parents=True, exist_ok=True)
+            nib.save(
+                nib.Nifti1Image(np.ones((4, 4, 4), np.float32), np.eye(4)),
+                tmp_path / "moco_w/ffs/mean_moco.nii",
+            )
+            nib.save(nib.Nifti1Image(np.ones((4, 4, 4, 8), np.float32), np.eye(4)), pref)
+        return 0.3
+
+    monkeypatch.setattr(moco_mod, "timed", fake_moco_timed)
+    monkeypatch.setattr(moco_mod, "volume_means", lambda p: np.ones(8))
+    monkeypatch.setattr(moco_mod, "first_steady_volume", lambda m: 0)
+    chk_mc = MocoCheck()
+    chk_mc.curation = {}
+    chk_mc.with_reference = False
+    monkeypatch.setattr(chk_mc, "trim_noise", lambda src, w, l, r: (src, 0))
+    res_mc = chk_mc.run({}, {"bold.nii.gz": st_img}, tmp_path / "moco_w", "cuda")
+    assert all(c[0] != "3dvolreg" for c in cmds)
+    assert [t[0] for t in res_mc.timings] == ["ffs"]
+
+    # 4. BlipflipCheck with_reference=False
+    from fastfuncstuff.benchmark.checks import blipflip as bf_mod
+
+    cmds.clear()
+
+    def fake_bf_timed(cmd, *a, **kw):
+        cmds.append(list(cmd))
+        if cmd[0] == "ffs_blipflip":
+            pref = cmd[cmd.index("-prefix") + 1]
+            nib.save(
+                nib.Nifti1Image(np.zeros((4, 4, 4), np.float32), np.eye(4)), f"{pref}_field.nii.gz"
+            )
+            nib.save(
+                nib.Nifti1Image(np.ones((4, 4, 4, 2), np.float32), np.eye(4)),
+                f"{pref}_unwarped.nii.gz",
+            )
+        return 0.6
+
+    monkeypatch.setattr(bf_mod, "timed", fake_bf_timed)
+    ap = tmp_path / "ap.nii.gz"
+    pa = tmp_path / "pa.nii.gz"
+    rng = np.random.default_rng(1)
+    nib.save(nib.Nifti1Image(rng.uniform(50, 100, (4, 4, 4)).astype(np.float32), np.eye(4)), ap)
+    nib.save(nib.Nifti1Image(rng.uniform(50, 100, (4, 4, 4)).astype(np.float32), np.eye(4)), pa)
+    ap_j = tmp_path / "ap.json"
+    pa_j = tmp_path / "pa.json"
+    ap_j.write_text(json.dumps({"PhaseEncodingDirection": "j-", "TotalReadoutTime": 0.05}))
+    pa_j.write_text(json.dumps({"PhaseEncodingDirection": "j", "TotalReadoutTime": 0.05}))
+    chk_bf = BlipflipCheck()
+    chk_bf.curation = {}
+    chk_bf.with_reference = False
+    res_bf = chk_bf.run(
+        {},
+        {"ap.nii.gz": ap, "ap.json": ap_j, "pa.nii.gz": pa, "pa.json": pa_j},
+        tmp_path / "bf_w",
+        "cuda",
+    )
+    assert all(c[0] != "topup" for c in cmds)
+    assert [t[0] for t in res_bf.timings] == ["ffs", "ffs_workhard"]
+    assert "updown_r_ffs" in res_bf.metrics["consistency"]
+    assert "updown_r_topup" not in res_bf.metrics["consistency"]
