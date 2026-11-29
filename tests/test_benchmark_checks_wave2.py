@@ -199,8 +199,10 @@ def test_nwarp_label_dice_and_ffs_only_run(tmp_path, monkeypatch):
 
     epi = tmp_path / "bold.nii.gz"
     t1 = tmp_path / "t1.nii.gz"
+    tpl = tmp_path / "MNI152_2009_template_SSW.nii.gz"
     nib.save(nib.Nifti1Image(np.ones((8, 8, 8, 10), np.float32), np.eye(4)), epi)
     nib.save(nib.Nifti1Image(np.ones((10, 10, 10), np.float32), np.eye(4)), t1)
+    nib.save(nib.Nifti1Image(np.ones((10, 10, 10, 4), np.float32), np.eye(4)), tpl)
 
     cmds: list[list[str]] = []
 
@@ -209,22 +211,29 @@ def test_nwarp_label_dice_and_ffs_only_run(tmp_path, monkeypatch):
         prog = cmd[0]
         if "-prefix" in cmd:
             pref = cmd[cmd.index("-prefix") + 1]
-            if prog == "3dTcat":
+            if prog in ("3dTcat", "3dvolreg"):
                 nib.save(nib.Nifti1Image(np.ones((8, 8, 8, 10), np.float32), np.eye(4)), pref)
             elif prog == "3dQwarp":
                 nib.save(
                     nib.Nifti1Image(np.zeros((10, 10, 10, 3), np.float32), np.eye(4)),
                     pref.replace(".nii.gz", "_WARP.nii.gz"),
                 )
-            elif prog == "3dresample":
+                nib.save(
+                    nib.Nifti1Image(np.zeros((10, 10, 10, 3), np.float32), np.eye(4)),
+                    pref.replace(".nii.gz", "_WARPINV.nii.gz"),
+                )
+            elif prog in ("3dbucket", "3dresample"):
                 nib.save(nib.Nifti1Image(np.ones((10, 10, 10), np.float32), np.eye(4)), pref)
             else:
                 nib.save(nib.Nifti1Image(np.ones((8, 8, 8), np.float32), np.eye(4)), pref)
         if "-1Dmatrix_save" in cmd:
+            n_rows = 10 if prog == "3dvolreg" else 1
             with open(cmd[cmd.index("-1Dmatrix_save") + 1], "w") as f:
-                f.write("1 0 0 0 0 1 0 0 0 0 1 0\n")
+                for _ in range(n_rows):
+                    f.write("1 0 0 0 0 1 0 0 0 0 1 0\n")
         return 0.3
 
+    monkeypatch.setattr(nw_mod, "template_path", lambda: tpl)
     monkeypatch.setattr(nw_mod, "timed", fake_timed)
     chk = NwarpCheck()
     chk.curation = {}
@@ -234,6 +243,102 @@ def test_nwarp_label_dice_and_ffs_only_run(tmp_path, monkeypatch):
     assert all(c[0] != "3dNwarpApply" for c in cmds)
     assert [t[0] for t in res.timings] == ["ffs"]
     assert res.metrics["reference"]["n_bold40_voxels"] == pytest.approx(10000.0)
+    nw_chains = [c[c.index("-nwarp") + 1] for c in cmds if c[0] == "ffs_nwarp"]
+    assert len(nw_chains) == 4
+    assert [s.rsplit("/", 1)[-1] for s in nw_chains[0].split()] == [
+        "mni_qw_WARP.nii.gz",
+        "t12mni.aff12.1D",
+        "epi2t1.aff12.1D",
+        "motion.aff12.1D",
+    ]
+    inv_tokens = nw_chains[2].split()
+    assert inv_tokens[0].startswith("INV(") and inv_tokens[0].endswith("epi2t1.aff12.1D)")
+    assert inv_tokens[1].startswith("INV(") and inv_tokens[1].endswith("t12mni.aff12.1D)")
+    assert inv_tokens[2].endswith("mni_qw_WARPINV.nii.gz")
+
+
+def test_nwarp_boundary_distances_with_reference(tmp_path, monkeypatch):
+    from fastfuncstuff.benchmark.checks import nwarp as nw_mod
+    from fastfuncstuff.benchmark.checks.nwarp import NwarpCheck
+    from fastfuncstuff.benchmark.checks.warp_pair import boundary_distances
+
+    lbl_a = np.zeros((10, 10, 10), dtype=np.int32)
+    lbl_a[3:7, 3:7, 3:7] = 1
+    hd_id, msd_id = boundary_distances(
+        lbl_a, lbl_a, np.array([1], dtype=np.int32), spacing=(2.0, 2.0, 2.0)
+    )
+    assert hd_id[0] == pytest.approx(0.0)
+    assert msd_id[0] == pytest.approx(0.0)
+
+    lbl_b = np.zeros((10, 10, 10), dtype=np.int32)
+    lbl_b[4:8, 3:7, 3:7] = 1
+    hd_sh, msd_sh = boundary_distances(
+        lbl_a, lbl_b, np.array([1], dtype=np.int32), spacing=(2.0, 2.0, 2.0)
+    )
+    assert hd_sh[0] >= 2.0
+    assert msd_sh[0] > 0.0
+
+    epi = tmp_path / "bold.nii.gz"
+    t1 = tmp_path / "t1.nii.gz"
+    tpl = tmp_path / "MNI152_2009_template_SSW.nii.gz"
+    nib.save(nib.Nifti1Image(np.ones((8, 8, 8, 6), np.float32), np.eye(4)), epi)
+    aff_2mm = np.diag([2.0, 2.0, 2.0, 1.0])
+    nib.save(nib.Nifti1Image(np.ones((10, 10, 10), np.float32), aff_2mm), t1)
+    nib.save(nib.Nifti1Image(np.ones((10, 10, 10, 4), np.float32), aff_2mm), tpl)
+
+    def fake_timed(cmd, cwd, log, **kw):
+        prog = cmd[0]
+        if "-prefix" in cmd:
+            pref = cmd[cmd.index("-prefix") + 1]
+            if prog in ("3dTcat", "3dvolreg"):
+                nib.save(nib.Nifti1Image(np.ones((8, 8, 8, 6), np.float32), np.eye(4)), pref)
+            elif prog == "3dQwarp":
+                nib.save(
+                    nib.Nifti1Image(np.zeros((10, 10, 10, 3), np.float32), aff_2mm),
+                    pref.replace(".nii.gz", "_WARP.nii.gz"),
+                )
+                nib.save(
+                    nib.Nifti1Image(np.zeros((10, 10, 10, 3), np.float32), aff_2mm),
+                    pref.replace(".nii.gz", "_WARPINV.nii.gz"),
+                )
+            elif prog in ("3dbucket", "3dresample"):
+                nib.save(nib.Nifti1Image(np.ones((10, 10, 10), np.float32), aff_2mm), pref)
+            elif prog in ("3dNwarpApply", "ffs_nwarp"):
+                interp = cmd[cmd.index("-interp") + 1]
+                if interp == "NN":
+                    arr = lbl_a if prog == "3dNwarpApply" else lbl_b
+                    nib.save(nib.Nifti1Image(arr[..., None].astype(np.int16), aff_2mm), pref)
+                elif "bold40" in pref:
+                    nib.save(nib.Nifti1Image(np.ones((10, 10, 10, 6), np.float32), aff_2mm), pref)
+                elif "inv_wsinc5" in pref:
+                    nib.save(nib.Nifti1Image(np.ones((8, 8, 8), np.float32), np.eye(4)), pref)
+                else:
+                    nib.save(nib.Nifti1Image(np.ones((10, 10, 10), np.float32), aff_2mm), pref)
+            else:
+                nib.save(nib.Nifti1Image(np.ones((8, 8, 8), np.float32), np.eye(4)), pref)
+        if "-1Dmatrix_save" in cmd:
+            n_rows = 6 if prog == "3dvolreg" else 1
+            with open(cmd[cmd.index("-1Dmatrix_save") + 1], "w") as f:
+                for _ in range(n_rows):
+                    f.write("1 0 0 0 0 1 0 0 0 0 1 0\n")
+        return 0.25
+
+    def fake_timed_cached(cmd, stamp, outputs, cwd, log, **kw):
+        return fake_timed(cmd, cwd, log, **kw)
+
+    monkeypatch.setattr(nw_mod, "template_path", lambda: tpl)
+    monkeypatch.setattr(nw_mod, "timed", fake_timed)
+    monkeypatch.setattr(nw_mod, "timed_cached", fake_timed_cached)
+    monkeypatch.setattr(nw_mod, "afni_version", lambda *a: "test")
+    chk = NwarpCheck()
+    chk.curation = {}
+    chk.with_reference = True
+    monkeypatch.setattr(chk, "trim_noise", lambda img, w, l, r: (img, ()))
+    res = chk.run({}, {"bold.nii.gz": epi, "t1.nii.gz": t1}, tmp_path / "nw_ref", "cpu")
+    m = res.metrics["reference"]
+    assert m["nn_label_hd95_mm"] == pytest.approx(float(hd_sh[0]))
+    assert m["nn_label_msd_mm"] == pytest.approx(float(msd_sh[0]))
+    assert m["nn_label_hd95_mm"] >= 2.0
 
 
 def test_bbr_ffs_only_run(tmp_path, monkeypatch):
@@ -399,9 +504,12 @@ def test_group_plan_and_ffs_only_run(tmp_path, monkeypatch):
     cmds: list[list[str]] = []
 
     def fake_timed(cmd, cwd, log, **kw):
+        from pathlib import Path
+
         cmds.append(list(cmd))
-        pref = cmd[cmd.index("-prefix") + 1]
-        nib.save(nib.Nifti1Image(np.ones((6, 6, 6), np.float32), np.eye(4)), pref)
+        pref = Path(cmd[cmd.index("-prefix") + 1])
+        out_p = pref if pref.is_absolute() else cwd / pref
+        nib.save(nib.Nifti1Image(np.ones((6, 6, 6), np.float32), np.eye(4)), out_p)
         return 0.2
 
     monkeypatch.setattr(grp_mod, "template_path", lambda: tpl)
@@ -412,3 +520,46 @@ def test_group_plan_and_ffs_only_run(tmp_path, monkeypatch):
     assert all(c[0] != "3dttest++" for c in cmds)
     assert [t[0] for t in res.timings] == ["ffs", "ffs_clustsim"]
     assert res.metrics["reference"]["n_subjects"] == float(GROUP_SIZE)
+
+
+def test_group_parse_clustsim_1d_and_fallback(tmp_path):
+    from fastfuncstuff.benchmark.checks.clustsim import compare_clustsim_tables
+    from fastfuncstuff.benchmark.checks.group import _read_ttest_clustsim
+    from fastfuncstuff.stats.clustsim import ClustSimTable, parse_clustsim_1d
+
+    sample_1d = (
+        "# 3dClustSim -prefix cs_sim.CSimA\n"
+        "# bi-sided thresholding\n"
+        "# CLUSTER SIZE THRESHOLD(pthr,alpha) in Voxels\n"
+        "# -NN 1  | alpha = Prob(Cluster >= given size)\n"
+        "#  pthr  | .10000 .05000 .02000 .01000\n"
+        "# ------ | ------ ------ ------ ------\n"
+        " 0.010000    466    666   1087   1683\n"
+        " 0.005000    257    376    611    939\n"
+        " 0.001000     77    111    192    265\n"
+    )
+    tab = parse_clustsim_1d(sample_1d, nn=1, sidedness="bi-sided")
+    assert tab is not None
+    assert tab.pthr == pytest.approx((0.01, 0.005, 0.001))
+    assert tab.athr == pytest.approx((0.1, 0.05, 0.02, 0.01))
+    assert tab.min_size(0.001, 0.05) == pytest.approx(111.0)
+
+    dset = tmp_path / "cs.nii.gz"
+    nib.save(nib.Nifti1Image(np.zeros((4, 4, 4), np.float32), np.eye(4)), dset)
+    sim_pref = tmp_path / "cs_sim"
+    (tmp_path / "cs_sim.CSimA.NN1_bisided.1D").write_text(sample_1d)
+    tabs = _read_ttest_clustsim(dset, sim_pref)
+    assert (1, "bi-sided") in tabs
+    ffs_tab = {
+        (1, "bi-sided"): ClustSimTable(
+            1,
+            "bi-sided",
+            (0.01, 0.005, 0.001),
+            (0.05, 0.01),
+            np.array([[700.0, 1586.0], [385.5, 868.0], [114.3, 259.0]]),
+            10000,
+        )
+    }
+    cmp = compare_clustsim_tables(tabs, ffs_tab)
+    assert cmp["nn1_bisided_rel_diff_med"] is not None
+    assert cmp["p001_a05_nn1_bisided_abs_diff"] == pytest.approx(3.3)

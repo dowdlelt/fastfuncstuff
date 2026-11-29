@@ -36,7 +36,7 @@ from .base import (
 class BbrCheck(Check):
     name = "bbr"
     description = "Boundary-based refinement: ffs_bbr (wm, wm+tissue) vs FSL epi_reg"
-    needs = [["epi_2d", "anat_t1"], ["epi_3d", "anat_t1"]]
+    needs = [["epi_2d", "@ds:anat_t1"], ["epi_3d", "@ds:anat_t1"]]
     sampling = "breadth"
     reference = "FSL epi_reg"
     ffs_only_ok = True

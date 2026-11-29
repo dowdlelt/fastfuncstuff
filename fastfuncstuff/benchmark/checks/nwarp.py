@@ -1,10 +1,10 @@
 """nwarp: ffs_nwarp against AFNI 3dNwarpApply on identical frozen warps and affines.
 
-Tests 4 regimes per unit across diverse 2D/3D/oblique BOLD + T1 grids:
-1. 4D BOLD composed chain (``qwarp_WARP + aff12.1D``) with ``wsinc5`` (timed).
-2. 3D EPI mean composed chain with ``cubic``.
-3. Inverse affine ``INV(aff12.1D)`` back to EPI grid with ``wsinc5``.
-4. Integer 4-quadrant labels composed onto template grid with ``NN``.
+Tests 4 regimes per unit across diverse 2D/3D/oblique BOLD + T1 grids onto 2 mm MNI:
+1. 4D BOLD full 4-transform chain (``mni_WARP + t12mni + epi2t1 + motion``) with ``wsinc5`` (timed).
+2. 3D EPI mean 3-transform chain (``mni_WARP + t12mni + epi2t1``) with ``cubic``.
+3. Inverse chain (``INV(epi2t1) INV(t12mni) mni_WARPINV``) back to EPI grid with ``wsinc5``.
+4. Integer 4-quadrant labels composed onto 2 mm MNI template grid with ``NN``.
 """
 
 from __future__ import annotations
@@ -28,6 +28,8 @@ from .base import (
     timed,
     timed_cached,
 )
+from .warp_mni import template_path
+from .warp_pair import boundary_distances
 
 MAX_BOLD_VOLS = 40
 
@@ -77,7 +79,7 @@ class NwarpCheck(Check):
     description = (
         "Warp application & composition: ffs_nwarp vs 3dNwarpApply (4D wsinc5, cubic, INV, NN)"
     )
-    needs = [["epi_2d", "anat_t1"], ["epi_3d", "anat_t1"]]
+    needs = [["epi_2d", "@ds:anat_t1"], ["epi_3d", "@ds:anat_t1"]]
     sampling = "breadth"
     reference = "AFNI 3dNwarpApply"
     ffs_only_ok = True
@@ -92,10 +94,12 @@ class NwarpCheck(Check):
                    better="higher", line=0.999, line_label="0.999"),
             Metric("reference.wsinc5_4d_nrms", "4D BOLD wsinc5 chain, NRMS vs 3dNwarpApply",
                    better="lower", line=0.02, line_label="2%"),
-            Metric("reference.inv_aff_r", "INV(affine) wsinc5, r with 3dNwarpApply",
+            Metric("reference.inv_aff_r", "Inverse chain (INV aff + WARPINV) wsinc5, r with 3dNwarpApply",
                    better="higher", line=0.999, line_label="0.999"),
             Metric("reference.nn_label_dice", "Integer label NN Dice vs 3dNwarpApply",
                    better="higher", line=0.999, line_label="0.999"),
+            Metric("reference.nn_label_hd95_mm", "Integer label NN boundary HD95 (mm) vs 3dNwarpApply",
+                   better="lower", line=2.0, line_label="2 mm"),
         ),
         speedup=(("ffs", "ref"),),
         difficulty=("reference.n_bold40_voxels", "4D output voxels"),
@@ -140,11 +144,16 @@ class NwarpCheck(Check):
 
         n_take = min(nt, MAX_BOLD_VOLS)
         bold40 = prep / "bold40.nii.gz"
+        bold40_vr = prep / "bold40_vr.nii.gz"
+        motion_aff = prep / "motion.aff12.1D"
         epi_mean, epi_mask = prep / "epi_mean.nii.gz", prep / "epi_mask.nii.gz"
         epi_labels, t1_2mm = prep / "epi_labels.nii.gz", prep / "t1_2mm.nii.gz"
         epi_aff, aff12 = prep / "epi_aff.nii.gz", prep / "epi2t1.aff12.1D"
-        qw_pref = prep / "qw.nii.gz"
-        qw_warp = prep / "qw_WARP.nii.gz"
+        mni_raw, mni_2mm = prep / "mni_raw.nii.gz", prep / "mni_2mm.nii.gz"
+        t1_mni_aff, t12mni = prep / "t1_mni_aff.nii.gz", prep / "t12mni.aff12.1D"
+        mni_pref = prep / "mni_qw.nii.gz"
+        mni_warp = prep / "mni_qw_WARP.nii.gz"
+        mni_warpinv = prep / "mni_qw_WARPINV.nii.gz"
 
         timed(
             ["3dTcat", "-overwrite", "-prefix", str(bold40), f"{epi}[0..{n_take - 1}]"], work, log
@@ -157,18 +166,37 @@ class NwarpCheck(Check):
             raise NotApplicableError("EPI automask empty")
         nib.save(nib.Nifti1Image(_quadrant_labels(mk), em.affine), epi_labels)
 
-        timed(["3dresample", "-overwrite", "-dxyz", "2", "2", "2", "-rmode", "Li",
-               "-input", str(t1), "-prefix", str(t1_2mm)], work, log)  # fmt: skip
+        if not motion_aff.exists():
+            timed(
+                [
+                    "3dvolreg", "-overwrite", "-base", "0",
+                    "-1Dmatrix_save", str(motion_aff), "-prefix", str(bold40_vr), str(bold40),
+                ],
+                work, log,
+            )  # fmt: skip
+        if not t1_2mm.exists():
+            timed(["3dresample", "-overwrite", "-dxyz", "2", "2", "2", "-rmode", "Li",
+                   "-input", str(t1), "-prefix", str(t1_2mm)], work, log)  # fmt: skip
+        if not mni_2mm.exists():
+            tpl = template_path()
+            timed(["3dbucket", "-overwrite", "-prefix", str(mni_raw), f"{tpl}[1]"], work, log)
+            timed(["3dresample", "-overwrite", "-dxyz", "2", "2", "2", "-rmode", "Cu",
+                   "-input", str(mni_raw), "-prefix", str(mni_2mm)], work, log)  # fmt: skip
         if not aff12.exists():
             timed(["ffs_allineate", "-base", str(t1_2mm), "-source", str(epi_mean),
                    "-rigid", "-cost", "lpc+ZZ", "-source_automask", "-prefix", str(epi_aff),
                    "-1Dmatrix_save", str(aff12), "-device", device], work, log)  # fmt: skip
-        if not qw_warp.exists():
-            timed(["3dQwarp", "-overwrite", "-base", str(t1_2mm), "-source", str(epi_aff),
-                   "-minpatch", "25", "-maxlev", "3", "-prefix", str(qw_pref)], work, log)  # fmt: skip
+        if not t12mni.exists():
+            timed(["ffs_allineate", "-base", str(mni_2mm), "-source", str(t1_2mm),
+                   "-affine", "-cost", "lpa", "-source_automask", "-prefix", str(t1_mni_aff),
+                   "-1Dmatrix_save", str(t12mni), "-device", device], work, log)  # fmt: skip
+        if not (mni_warp.exists() and mni_warpinv.exists()):
+            timed(["3dQwarp", "-overwrite", "-base", str(mni_2mm), "-source", str(t1_mni_aff),
+                   "-minpatch", "35", "-maxlev", "1", "-iwarp", "-prefix", str(mni_pref)], work, log)  # fmt: skip
 
-        chain = f"{qw_warp} {aff12}"
-        inv_chain = f"INV({aff12})"
+        chain_4d = f"{mni_warp} {t12mni} {aff12} {motion_aff}"
+        chain_3d = f"{mni_warp} {t12mni} {aff12}"
+        chain_inv = f"INV({aff12}) INV({t12mni}) {mni_warpinv}"
         threads = cpu_threads()
         ref_dir, ffs_dir = work / "ref", work / "ffs"
         ref_dir.mkdir(exist_ok=True)
@@ -197,17 +225,25 @@ class NwarpCheck(Check):
             return timed(cmd, work, log, timeout_s=self.timeout_s)
 
         outputs = {
-            "4d": ("wsinc5", bold40, chain, t1_2mm, "bold40_w.nii.gz"),
-            "cubic": ("cubic", epi_mean, chain, t1_2mm, "mean_cubic.nii.gz"),
-            "inv": ("wsinc5", t1_2mm, inv_chain, epi_mean, "inv_wsinc5.nii.gz"),
-            "nn": ("NN", epi_labels, chain, t1_2mm, "labels_nn.nii.gz"),
+            "4d": ("wsinc5", bold40, chain_4d, mni_2mm, "bold40_w.nii.gz"),
+            "cubic": ("cubic", epi_mean, chain_3d, mni_2mm, "mean_cubic.nii.gz"),
+            "inv": ("wsinc5", mni_2mm, chain_inv, epi_mean, "inv_wsinc5.nii.gz"),
+            "nn": ("NN", epi_labels, chain_3d, mni_2mm, "labels_nn.nii.gz"),
         }
         sides = ("ref", "ffs") if self.with_reference else ("ffs",)
         for side in sides:
             d = ref_dir if side == "ref" else ffs_dir
             for tag, (interp, src, nws, master, fname) in outputs.items():
                 stamp = (d / "fit.timing.json") if (side == "ref" and tag == "4d") else None
-                dt = _run_pair(side, src, nws, master, interp, d / fname, timed_cache_stamp=stamp)
+                dt = _run_pair(
+                    side,
+                    src,
+                    nws,
+                    master,
+                    interp,
+                    d / fname,
+                    timed_cache_stamp=stamp,
+                )
                 if tag == "4d":
                     res.timings.append(
                         (
@@ -228,12 +264,21 @@ class NwarpCheck(Check):
 
         res.artifacts += [
             (p, "regenerable")
-            for p in (bold40, epi_mean, epi_labels, t1_2mm, epi_aff, qw_pref, qw_warp)
+            for p in (
+                bold40, bold40_vr, epi_mean, epi_labels, t1_2mm,
+                mni_raw, mni_2mm, epi_aff, t1_mni_aff, mni_pref, mni_warp, mni_warpinv,
+            )
+        ]  # fmt: skip
+        res.artifacts += [
+            (motion_aff, "keep"),
+            (aff12, "keep"),
+            (t12mni, "keep"),
+            (epi_mask, "keep"),
+            (log, "keep"),
         ]
-        res.artifacts += [(aff12, "keep"), (epi_mask, "keep"), (log, "keep")]
 
-        t1_shape = nib.Nifti1Image.from_filename(str(t1_2mm)).shape[:3]
-        metrics: dict[str, float | None] = {"n_bold40_voxels": float(np.prod(t1_shape) * n_take)}
+        mni_shape = nib.Nifti1Image.from_filename(str(mni_2mm)).shape[:3]
+        metrics: dict[str, float | None] = {"n_bold40_voxels": float(np.prod(mni_shape) * n_take)}
         if self.with_reference:
             r4d = np.asarray(
                 nib.Nifti1Image.from_filename(str(ref_dir / "bold40_w.nii.gz")).dataobj,
@@ -271,14 +316,31 @@ class NwarpCheck(Check):
             ir, inrms, _ = _volume_nrms(ri, fi, mk & (np.abs(ri) > 0))
             metrics.update({"inv_aff_r": ir, "inv_aff_nrms": inrms})
 
-            rl = np.asarray(
-                nib.Nifti1Image.from_filename(str(ref_dir / "labels_nn.nii.gz")).dataobj
-            )
-            fl = np.asarray(
-                nib.Nifti1Image.from_filename(str(ffs_dir / "labels_nn.nii.gz")).dataobj
+            rl_img = nib.Nifti1Image.from_filename(str(ref_dir / "labels_nn.nii.gz"))
+            rl = np.squeeze(np.asarray(rl_img.dataobj))
+            fl = np.squeeze(
+                np.asarray(nib.Nifti1Image.from_filename(str(ffs_dir / "labels_nn.nii.gz")).dataobj)
             )
             dice, exact = label_dice_micro(rl, fl)
-            metrics.update({"nn_label_dice": dice, "nn_exact_match_frac": exact})
+            zooms = tuple(float(z) for z in rl_img.header.get_zooms()[:3])
+            labs = np.union1d(np.unique(rl), np.unique(fl))
+            labs = labs[labs > 0].astype(np.int32)
+            if labs.size:
+                hd, msd = boundary_distances(
+                    rl.astype(np.int32), fl.astype(np.int32), labs, spacing=zooms
+                )
+                hd95 = float(np.nanmean(hd)) if np.isfinite(hd).any() else None
+                msd_v = float(np.nanmean(msd)) if np.isfinite(msd).any() else None
+            else:
+                hd95, msd_v = None, None
+            metrics.update(
+                {
+                    "nn_label_dice": dice,
+                    "nn_exact_match_frac": exact,
+                    "nn_label_hd95_mm": hd95,
+                    "nn_label_msd_mm": msd_v,
+                }
+            )
 
         res.metrics["reference"] = metrics
         res.provenance["ffs"] = {"tool": "ffs_nwarp", **ffs_version(), "device": device}

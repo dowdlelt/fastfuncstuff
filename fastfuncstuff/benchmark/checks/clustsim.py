@@ -176,8 +176,8 @@ class ClustsimCheck(Check):
                 [
                     "3dClustSim", "-mask", str(mask),
                     "-acf", f"{a_v:.6g}", f"{b_v:.6g}", f"{c_v:.6g}",
-                    "-iter", str(NITER), "-pthr", *PTHR, "-athr", *ATHR,
-                    "-niml", "-prefix", str(ref_pref),
+                    "-iter", str(NITER), "-niml", "-pthr", *PTHR, "-athr", *ATHR,
+                    "-prefix", str(ref_pref),
                 ],
                 ref_dir / "fit.timing.json", ref_expected, work, log,
                 timeout_s=self.timeout_s, env={"OMP_NUM_THREADS": str(threads)},

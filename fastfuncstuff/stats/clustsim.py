@@ -1024,6 +1024,43 @@ def parse_clustsim_niml(text: str) -> ClustSimTable | None:
     )
 
 
+def parse_clustsim_1d(text: str, nn: int, sidedness: str) -> ClustSimTable | None:
+    """Parse AFNI ``3dClustSim`` plain-text ``.1D`` table (written by ``3dttest++ -Clustsim``)."""
+    athr: tuple[float, ...] = ()
+    pthrs: list[float] = []
+    rows: list[list[float]] = []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            if "pthr" in s and "|" in s:
+                try:
+                    athr = tuple(float(x) for x in s.split("|", 1)[1].split())
+                except ValueError:
+                    return None
+            continue
+        if not athr:
+            continue
+        try:
+            vals = [float(x) for x in s.split()]
+        except ValueError:
+            continue
+        if len(vals) == len(athr) + 1:
+            pthrs.append(vals[0])
+            rows.append(vals[1:])
+    if not pthrs or not athr:
+        return None
+    return ClustSimTable(
+        nn=nn,
+        sidedness=sidedness,
+        pthr=tuple(pthrs),
+        athr=athr,
+        sizes=np.asarray(rows, dtype=np.float64),
+        n_iter=0,
+    )
+
+
 def read_clustsim_tables(img) -> dict[tuple[int, str], ClustSimTable]:
     """Every ClustSim table attached to a dataset, keyed ``(nn, sidedness)``.
 

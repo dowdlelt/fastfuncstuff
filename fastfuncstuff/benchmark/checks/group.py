@@ -7,7 +7,12 @@ from typing import Any
 
 import numpy as np
 
-from ...stats.clustsim import ClustSimTable, parse_clustsim_niml, read_clustsim_tables_from
+from ...stats.clustsim import (
+    ClustSimTable,
+    parse_clustsim_1d,
+    parse_clustsim_niml,
+    read_clustsim_tables_from,
+)
 from ..report_spec import Metric, ReportSpec
 from ..validation import compare_bucket_volumes
 from .allineate import _is_inversion
@@ -44,6 +49,13 @@ def _read_ttest_clustsim(dset_path: Path, sim_prefix: Path) -> dict[tuple[int, s
                 if tab is not None:
                     found[(nn, SIDED_MAP[tag])] = tab
                     break
+            if (nn, SIDED_MAP[tag]) in found:
+                continue
+            for cand in sorted(sim_prefix.parent.glob(f"{sim_prefix.name}*.NN{nn}_{tag}.1D")):
+                tab = parse_clustsim_1d(cand.read_text(), nn, SIDED_MAP[tag])
+                if tab is not None:
+                    found[(nn, SIDED_MAP[tag])] = tab
+                    break
     return found
 
 
@@ -76,7 +88,7 @@ def _bucket_diffs(ref_path: Path, ffs_path: Path, mask: Path) -> dict[str, float
 class GroupCheck(Check):
     name = "group"
     description = "Group stats & permutation ClustSim: ffs_group vs 3dttest++ on 2 mm MNI maps"
-    needs = [["labels_cohort_head"], ["labels_cohort"], ["anat_t1"]]
+    needs = [["@ds:labels_cohort_head"], ["@ds:labels_cohort"], ["@ds:anat_t1"]]
     sampling = "breadth"
     reference = "AFNI 3dttest++"
     ffs_only_ok = True
@@ -240,14 +252,15 @@ class GroupCheck(Check):
                 *args_body,
                 *extra_ffs,
                 "-prefix",
-                str(f_out),
+                f_out.name,
                 "-device",
                 device,
             ]
             r_out = ref_dir / f"{name}.nii.gz"
             if self.with_reference:
                 r_extra = ["-Clustsim", "-prefix_clustsim", "cs_sim"] if timed_cs else []
-                r_cmd = ["3dttest++", "-overwrite", *args_body, *r_extra, "-prefix", str(r_out)]
+                # 3dttest++ -Clustsim rejects an absolute -prefix; cwd=ref_dir keeps both relative.
+                r_cmd = ["3dttest++", "-overwrite", *args_body, *r_extra, "-prefix", r_out.name]
                 if timed_cs:
                     dt_r = timed_cached(
                         r_cmd,
@@ -329,6 +342,7 @@ class GroupCheck(Check):
             cs_cmp = compare_clustsim_tables(r_tabs, f_tabs)
             metrics.update({f"clustsim_{k}": v for k, v in cs_cmp.items()})
             res.artifacts.append((ref_dir / "cs.timing.json", "keep"))
+            res.artifacts += [(p, "keep") for p in sorted(ref_dir.glob("cs_sim*.NN*.1D"))]
             res.provenance["ref"] = {"tool": "3dttest++", "version": afni_version("3dttest++")}
 
         res.metrics["reference"] = metrics

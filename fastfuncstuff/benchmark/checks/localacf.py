@@ -129,8 +129,12 @@ class LocalAcfCheck(Check):
             "nt": float(min(nt, MAX_TIMEPOINTS)),
         }
         if self.with_reference:
-            ra = np.asarray(nib.Nifti1Image.from_filename(str(ref_out)).dataobj, dtype=np.float64)
-            fa = np.asarray(nib.Nifti1Image.from_filename(str(ffs_out)).dataobj, dtype=np.float64)
+            ra = np.squeeze(
+                np.asarray(nib.Nifti1Image.from_filename(str(ref_out)).dataobj, dtype=np.float64)
+            )
+            fa = np.squeeze(
+                np.asarray(nib.Nifti1Image.from_filename(str(ffs_out)).dataobj, dtype=np.float64)
+            )
             for idx, bname in enumerate(BRICK_NAMES):
                 if idx >= ra.shape[3] or idx >= fa.shape[3]:
                     continue
