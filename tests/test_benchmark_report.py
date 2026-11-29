@@ -206,3 +206,130 @@ def test_stale_marker_ignores_benchmark_check_modules(tmp_path, monkeypatch):
     assert seen_files and all(
         not any(p.startswith("fastfuncstuff/benchmark/") for p in f) for f in seen_files
     )
+
+
+def test_new_synthesis_figures_and_ecdf(tmp_path):
+    """Cover overview dashboard (>30x unclipped), >12-dataset ECDF+caterpillar, paired,
+    pareto, warp_mni cohort figure, and fresh percentage in build_section."""
+    import json
+
+    import matplotlib
+    import pandas as pd
+
+    from fastfuncstuff.benchmark.report import (
+        fig_metric,
+        fig_overview_dashboard,
+        fig_paired,
+        fig_pareto,
+        fig_warp_mni_cohort,
+    )
+
+    matplotlib.use("Agg")
+    out = tmp_path / "figs"
+    out.mkdir()
+
+    # 1. High-dataset-count (>12) pair metric -> ECDF + caterpillar
+    rows_d = [
+        {
+            "unit_id": i,
+            "dataset": f"ds{i:02d}",
+            "tool": "",
+            "suffix": "",
+            "value": 0.01 * (i + 1),
+            "stale": False,
+        }
+        for i in range(15)
+    ]
+    d15 = pd.DataFrame(rows_d)
+    stem = fig_metric(d15, SPEC.metrics[1], SPEC, {}, out, "ecdf_test")
+    assert stem == "ecdf_test"
+    for ext in ("svg", "pdf", "csv"):
+        assert (out / f"ecdf_test.{ext}").stat().st_size > 0
+
+    # 2. Overview dashboard with >30x speedup (verifying no 16x clipping)
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": s}, ["x"]) for s in ("01", "02", "03")])
+    for _ in range(3):
+        uid = wl.claim_next()["id"]
+        _run(wl, uid, "same0000", 0.2, "cuda", "AMD EPYC 9555", (0.5, 0.5))  # 50x speedup
+    wl.close()
+    s = build_section(root, "toy", SPEC, out)
+    assert s is not None
+    assert s["row"]["fresh"] == "100%"
+    dash = fig_overview_dashboard([s], s["speedups"], out, "dash_test")
+    assert dash == "dash_test"
+    dash_csv = pd.read_csv(out / "dash_test.csv")
+    assert dash_csv["best_speedup"].max() == pytest.approx(50.0)
+
+    # 3. Paired + Pareto on toy multi-tool spec
+    _, df, tim = load_check(root, "toy")
+    paired_spec = ReportSpec(
+        summary="p",
+        tools={"ref": "reftool", "ffs": "ffstool"},
+        timing={"ref": "reftool", "ffs_a": "ffs a"},
+        references=("ref",),
+        metrics=(Metric("truth.err_{tool}", "error"),),
+    )
+    # remap timing side ffs_a -> ffs for pareto matching
+    tim_p = tim.replace({"ffs_a": "ffs"})
+    p_spec = ReportSpec(
+        summary="p",
+        tools={"ref": "reftool", "ffs": "ffstool"},
+        timing={"ref": "reftool", "ffs": "ffstool"},
+        references=("ref",),
+        metrics=(Metric("truth.err_{tool}", "error"),),
+    )
+    assert fig_paired(df, paired_spec, {"dsA": "#1f5a9e"}, out, "paired_test") is not None
+    assert fig_pareto(df, tim_p, p_spec, out, "pareto_test") is not None
+
+    # 4. warp_mni cohort figure from temporary cohort_*.json
+    coh_dir = root / "units/warp_mni/Mindboggle101"
+    coh_dir.mkdir(parents=True)
+    (coh_dir / "cohort_20261129-0000.json").write_text(
+        json.dumps(
+            {
+                "scores": {
+                    "ants": {
+                        "n_subjects": 10,
+                        "pair_dice_median": 0.54,
+                        "pair_dice_p05": 0.50,
+                        "label_vol_cv_median": 0.16,
+                    },
+                    "fireants": {
+                        "n_subjects": 10,
+                        "pair_dice_median": 0.57,
+                        "pair_dice_p05": 0.54,
+                        "label_vol_cv_median": 0.17,
+                    },
+                    "optiwarp_hs": {
+                        "n_subjects": 10,
+                        "pair_dice_median": 0.58,
+                        "pair_dice_p05": 0.55,
+                        "label_vol_cv_median": 0.16,
+                    },
+                }
+            }
+        )
+    )
+    w_tim = pd.DataFrame(
+        [
+            {"side": "ref_ants", "arch": "EPYC 9555 (CPU)", "seconds": 600.0},
+            {"side": "ref_fireants", "arch": "RTX 5070 Ti (CUDA)", "seconds": 45.0},
+            {"side": "ffs_optiwarp_hs", "arch": "RTX 5070 Ti (CUDA)", "seconds": 33.0},
+        ]
+    )
+    w_spec = ReportSpec(
+        summary="w",
+        tools={"ants": "ANTs", "fireants": "FireANTs", "optiwarp_hs": "ffs_optiwarp (hs)"},
+        timing={
+            "ref_ants": "ANTs",
+            "ref_fireants": "FireANTs",
+            "ffs_optiwarp_hs": "ffs_optiwarp (hs)",
+        },
+        references=("ants", "fireants"),
+    )
+    coh_info = fig_warp_mni_cohort(root, w_tim, w_spec, out, "coh_test")
+    assert coh_info is not None
+    for ext in ("svg", "pdf", "csv"):
+        assert (out / f"coh_test.{ext}").stat().st_size > 0

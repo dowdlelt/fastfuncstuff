@@ -206,14 +206,19 @@ def load_check(
             tims.append(t)
     if not runs:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
-    allruns = pd.concat(runs, ignore_index=True)
+    allruns = pd.concat(runs, ignore_index=True).copy()
     # Accuracy comes from the latest complete run; an ffs-only run (no reference judges)
     # counts only when nothing complete exists. Every run still feeds the timings.
     if "run.sides" not in allruns:
-        allruns["run.sides"] = None
+        allruns = allruns.assign(**{"run.sides": None})
     complete = allruns["run.sides"].fillna("all").eq("all")
-    latest = (allruns.assign(_c=complete).sort_values(["_c", "finished_at"])
-              .drop_duplicates("unit_id", keep="last").drop(columns="_c"))  # fmt: skip
+    latest = (
+        allruns.assign(_c=complete)
+        .sort_values(["_c", "finished_at"])
+        .drop_duplicates("unit_id", keep="last")
+        .drop(columns="_c")
+        .copy()
+    )
     # A unit whose latest run predates a change to the tool's code is drawn hollow.
     shas = [s for s in latest["ffs.ffs_sha"].dropna().unique() if isinstance(s, str)]
     # commit date first; a commit git does not know falls back to when its runs finished
@@ -221,10 +226,11 @@ def load_check(
     head = max(shas, key=lambda s: (commit_time(s), last[s])) if shas else None
     tool_entries = tool_code(tuple(code))
     files = code_files(tool_entries) if tool_entries else ()
-    latest["stale"] = [
+    stale_flags = [
         code_changed(s if isinstance(s, str) else None, head, files) if files else s != head
         for s in latest["ffs.ffs_sha"]
     ]
+    latest = latest.assign(stale=stale_flags)
     return allruns, latest.sort_values("unit_id").reset_index(drop=True), pd.concat(tims)
 
 
@@ -411,6 +417,87 @@ def _wrap(label: str, width: int = 34) -> str:
     return "\n".join(textwrap.wrap(label, width))
 
 
+def _arch_style(arch: str) -> tuple[str, str]:
+    """Colorblind-safe (color, marker) per hardware architecture label."""
+    if "CUDA" in arch:
+        return ("#1f5a9e", "o")
+    if "MPS" in arch:
+        return ("#0f8b8d", "D")
+    if "EPYC" in arch:
+        return ("#d95f02", "s")
+    if "Xeon" in arch:
+        return ("#6c757d", "^")
+    if "CPU" in arch:
+        return ("#8c564b", "v")
+    return ("#495057", "P")
+
+
+def _arch_display(arch: str) -> str:
+    return arch.replace("arm (MPS)", "Apple GPU (MPS)").replace("arm (CPU)", "Apple Silicon (CPU)")
+
+
+def _grid(ax, axis: str = "both") -> None:
+    ax.grid(True, axis=axis, which="major", ls=":", lw=0.6, alpha=0.35, color="0.65", zorder=0)
+
+
+def _repel_annotations(fig, ax, anns: list, pad_px: float = 3.0) -> None:
+    """Nudge overlapping point annotations in display space so labels never collide."""
+    if len(anns) < 2:
+        return
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    ax_bb = ax.get_window_extent(renderer)
+    pts_to_px = fig.dpi / 72.0
+    for _ in range(45):
+        moved = False
+        bbs = [a.get_window_extent(renderer) for a in anns]
+        for i in range(len(anns)):
+            for j in range(i + 1, len(anns)):
+                b1, b2 = bbs[i], bbs[j]
+                dx_ov = min(b1.x1, b2.x1) - max(b1.x0, b2.x0) + pad_px
+                dy_ov = min(b1.y1, b2.y1) - max(b1.y0, b2.y0) + pad_px
+                if dx_ov > 0 and dy_ov > 0:
+                    cy1 = (b1.y0 + b1.y1) / 2
+                    cy2 = (b2.y0 + b2.y1) / 2
+                    shift_y = (dy_ov / 2.0 + 1.5) / pts_to_px
+                    sgn = 1.0 if cy1 >= cy2 else -1.0
+                    # If stacked closely, separate vertically (and slightly horizontally if needed)
+                    x1, y1 = anns[i].xyann
+                    x2, y2 = anns[j].xyann
+                    anns[i].xyann = (x1, y1 + sgn * shift_y)
+                    anns[j].xyann = (x2, y2 - sgn * shift_y)
+                    moved = True
+            # Keep inside axes vertically
+            bb = anns[i].get_window_extent(renderer)
+            x, y = anns[i].xyann
+            if bb.y1 > ax_bb.y1 - 2:
+                anns[i].xyann = (x, y - (bb.y1 - ax_bb.y1 + 3) / pts_to_px)
+                moved = True
+            elif bb.y0 < ax_bb.y0 + 2:
+                anns[i].xyann = (x, y + (ax_bb.y0 - bb.y0 + 3) / pts_to_px)
+                moved = True
+        if not moved:
+            break
+        fig.canvas.draw()
+
+
+def _tool_timing_pairs(spec: ReportSpec) -> list[tuple[str, str]]:
+    """Map metric tool suffixes in ``spec.tools`` to timing sides in ``spec.timing``."""
+    out: list[tuple[str, str]] = []
+    for tkey, tname in spec.tools.items():
+        if tkey in spec.timing:
+            out.append((tkey, tkey))
+        elif f"ffs_{tkey}" in spec.timing:
+            out.append((tkey, f"ffs_{tkey}"))
+        elif f"ref_{tkey}" in spec.timing:
+            out.append((tkey, f"ref_{tkey}"))
+        else:
+            matches = [side for side, sname in spec.timing.items() if sname == tname]
+            if matches:
+                out.append((tkey, matches[0]))
+    return out
+
+
 def _dots(ax, d: pd.DataFrame, x: str, order, pal, by_dataset: bool = False) -> None:
     """One dot per unit, jittered by a fixed seed (figures do not change between builds);
     units whose latest run predates a change to the code under test are hollow. On a
@@ -462,6 +549,110 @@ def _threshold(ax, m: Metric, horizontal=True):
         )  # fmt: skip
 
 
+def _fig_metric_ecdf(d: pd.DataFrame, m: Metric, out: Path, stem: str) -> str:
+    """Two-panel ECDF + worst-datasets caterpillar for high-dataset-count pair metrics."""
+    import matplotlib.pyplot as plt
+
+    vals = np.sort(d.value.to_numpy(float))
+    n = len(vals)
+    cdf = np.arange(1, n + 1, dtype=float) / n
+
+    fig, (ax_ecdf, ax_cat) = plt.subplots(
+        1, 2, figsize=(7.8, 3.3), gridspec_kw={"width_ratios": [1.35, 1.0], "wspace": 0.42}
+    )
+    ax_ecdf.step(vals, cdf, where="post", color="#1f5a9e", lw=1.6, zorder=3)
+    if m.log:
+        ax_ecdf.set_xscale("log")
+    _grid(ax_ecdf)
+
+    if m.line is not None:
+        ax_ecdf.axvline(m.line, ls="--", lw=0.9, c="0.35", zorder=2)
+        if m.better == "higher":
+            ax_ecdf.axvspan(
+                m.line, max(vals[-1], m.line) * 1.1, color="#e8f5e9", alpha=0.45, zorder=0
+            )
+            pass_pct = float((vals >= m.line).mean() * 100)
+        elif m.better == "lower":
+            lo_x = min(vals[0], m.line) * (0.7 if m.log else 0.95)
+            ax_ecdf.axvspan(lo_x, m.line, color="#e8f5e9", alpha=0.45, zorder=0)
+            pass_pct = float((vals <= m.line).mean() * 100)
+        else:
+            pass_pct = np.nan
+    else:
+        pass_pct = np.nan
+
+    p50 = float(np.median(vals))
+    tail_q, tail_lbl = (10, "p10") if m.better == "higher" else (90, "p90")
+    ptail = float(np.percentile(vals, tail_q))
+    ax_ecdf.axvline(p50, ls=":", lw=1.0, c="#d95f02", zorder=2)
+    ax_ecdf.axvline(ptail, ls=":", lw=0.9, c="0.5", zorder=2)
+
+    lines = [
+        f"n = {n} ({d.dataset.nunique()} ds)",
+        f"median = {p50:.3g}",
+        f"{tail_lbl} = {ptail:.3g}",
+    ]
+    if pass_pct == pass_pct:
+        lines.append(f"pass ({m.line:g}) = {pass_pct:.1f}%")
+    ax_ecdf.text(
+        0.04 if m.better == "higher" else 0.96,
+        0.95 if m.better == "higher" else 0.08,
+        "\n".join(lines),
+        transform=ax_ecdf.transAxes,
+        ha="left" if m.better == "higher" else "right",
+        va="top" if m.better == "higher" else "bottom",
+        fontsize=6.5,
+        bbox={"boxstyle": "round,pad=0.3", "fc": "white", "ec": "0.85", "alpha": 0.9},
+        zorder=4,
+    )
+    ax_ecdf.set(xlabel=_wrap(m.label, 40), ylabel="cumulative share of units", ylim=(0, 1.03))
+    ax_ecdf.set_title("Distribution across all units", fontsize=8.5, pad=6)
+
+    # Right panel: worst 12 datasets by median (or largest IQR when direction is "none")
+    agg = d.groupby("dataset").agg(
+        q25=("value", lambda s: s.quantile(0.25)),
+        med=("value", "median"),
+        q75=("value", lambda s: s.quantile(0.75)),
+        n=("value", "count"),
+        stale=("stale", lambda s: float(s.fillna(False).mean()) if "stale" in d else 0.0),
+    )
+    if m.better == "higher":
+        worst_ds = agg.sort_values("med", ascending=True).head(12)
+        title_r = "Lowest-scoring datasets"
+    elif m.better == "lower":
+        worst_ds = agg.sort_values("med", ascending=False).head(12)
+        title_r = "Highest-error datasets"
+    else:
+        worst_ds = agg.assign(_iqr=agg.q75 - agg.q25).sort_values("_iqr", ascending=False).head(12)
+        title_r = "Widest-spread datasets"
+
+    worst_ds = worst_ds.iloc[::-1]  # worst at top
+    ys = np.arange(len(worst_ds))
+    ax_cat.axvline(p50, ls=":", lw=1.0, c="#d95f02", zorder=1)
+    if m.line is not None:
+        ax_cat.axvline(m.line, ls="--", lw=0.9, c="0.35", zorder=1)
+    for y, (_ds_name, r) in zip(ys, worst_ds.iterrows(), strict=False):
+        ax_cat.plot([r.q25, r.q75], [y, y], color="0.45", lw=1.2, zorder=2)
+        is_stale = r.stale > 0.5
+        ax_cat.scatter(
+            [r.med],
+            [y],
+            s=24,
+            facecolors="white" if is_stale else "#1f5a9e",
+            edgecolors="#1f5a9e",
+            linewidths=1.1,
+            zorder=3,
+        )
+    if m.log:
+        ax_cat.set_xscale("log")
+    _grid(ax_cat, axis="x")
+    ax_cat.set_yticks(ys)
+    ax_cat.set_yticklabels([f"{ds} ({int(r.n)})" for ds, r in worst_ds.iterrows()], fontsize=6.5)
+    ax_cat.set_xlabel(_wrap(m.label, 34))
+    ax_cat.set_title(title_r, fontsize=8.5, pad=6)
+    return _save(fig, out, stem, d)
+
+
 def fig_metric(d: pd.DataFrame, m: Metric, spec: ReportSpec, pal, out: Path, stem: str) -> str:
     import matplotlib.pyplot as plt
     import seaborn as sns
@@ -473,6 +664,8 @@ def fig_metric(d: pd.DataFrame, m: Metric, spec: ReportSpec, pal, out: Path, ste
     order = (
         sorted(d.dataset.unique()) if pair else [t for t in spec.tools.values() if t in set(d.tool)]
     )
+    if pair and m.kind != "rate" and len(order) > 12:
+        return _fig_metric_ecdf(d, m, out, stem)
     if m.kind == "rate":
         share = d.groupby(x).value.agg(["mean", "sum", "count"]).reindex(order).reset_index()
         fig, ax = plt.subplots(figsize=(max(2.6, 0.75 * len(order) + 1), 2.8))
@@ -484,16 +677,16 @@ def fig_metric(d: pd.DataFrame, m: Metric, spec: ReportSpec, pal, out: Path, ste
         ax.set_ylim(0, 1.12)
         ax.set_ylabel(_wrap(f"{m.label} (share of units)"))
         _shade_refs(ax, order, spec)
+        _grid(ax, axis="y")
     else:
         w = min(7.2, 0.32 * len(order) + 1.5) if pair else max(3.0, 0.8 * len(order) + 1.2)
         fig, ax = plt.subplots(figsize=(max(3.0, w), 3.0))
         sns.boxplot(data=d, x=x, y="value", order=order, color="white", showfliers=False,
                     width=0.55, linecolor="0.3", linewidth=0.9, ax=ax)  # fmt: skip
         _dots(ax, d, x, order, pal, by_dataset=pair)
-        if pair and len(order) > 12:
-            ax.tick_params(axis="x", labelsize=6)
         if m.log:
             ax.set_yscale("log")
+        _grid(ax, axis="y")
         _threshold(ax, m)
         bad = failures(d, m)
         if not bad.empty:  # name the worst units, so a failure leads straight to its folder
@@ -665,6 +858,859 @@ def fig_overview(sp_all: pd.DataFrame, out: Path, stem: str) -> str | None:
     return _save(fig, out, stem, med.reset_index())
 
 
+def fig_overview_dashboard(
+    sections: list[dict], sp_all: pd.DataFrame, out: Path, stem: str
+) -> str | None:
+    """Two-panel master synthesis: unclipped speed-up across architectures + accuracy & freshness."""
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
+    if not sections:
+        return None
+
+    # Headline speed-up stats per (check, ffs_arch, estimated) on each check's first pair
+    sp_stats = pd.DataFrame()
+    if not sp_all.empty:
+        first = sp_all.groupby("check").pair.transform("first") == sp_all.pair
+        est = (
+            sp_all.get("estimated", pd.Series(False, index=sp_all.index)).fillna(False).astype(bool)
+        )
+        sub = sp_all[first].assign(est=est[first])
+        # Prefer measured over estimated for the same (check, ffs_arch)
+        sp_stats = (
+            sub.groupby(["check", "ffs_arch", "est"], as_index=False)
+            .agg(
+                q25=("speedup", lambda s: s.quantile(0.25)),
+                med=("speedup", "median"),
+                q75=("speedup", lambda s: s.quantile(0.75)),
+                n=("speedup", "count"),
+            )
+            .sort_values(["check", "ffs_arch", "est"])
+            .drop_duplicates(["check", "ffs_arch"], keep="first")
+        )
+
+    best_sp = sp_stats.groupby("check").med.max().to_dict() if not sp_stats.empty else {}
+    ordered = sorted(sections, key=lambda s: best_sp.get(s["name"], -1.0), reverse=True)
+    names = [s["name"] for s in ordered]
+    n_rows = len(names)
+
+    fig, (ax_sp, ax_acc) = plt.subplots(
+        1,
+        2,
+        figsize=(9.6, max(3.6, 0.50 * n_rows + 1.25)),
+        gridspec_kw={"width_ratios": [1.85, 1.25], "wspace": 0.06},
+    )
+
+    ys = np.arange(n_rows)[::-1]
+    row_y = {name: float(y) for name, y in zip(names, ys, strict=False)}
+
+    # Left panel: horizontal speed-ups (log scale, unclipped)
+    all_vals = []
+    if not sp_stats.empty:
+        archs = sorted(
+            sp_stats.ffs_arch.unique(),
+            key=lambda a: ("CUDA" not in a, "MPS" not in a, a),
+        )
+        n_a = max(len(archs), 1)
+        offsets = np.linspace(-0.22, 0.22, n_a) if n_a > 1 else np.array([0.0])
+        arch_off = dict(zip(archs, offsets, strict=False))
+        for _, r in sp_stats.iterrows():
+            if r.check not in row_y:
+                continue
+            y = row_y[r.check] + arch_off[r.ffs_arch]
+            col, mk = _arch_style(r.ffs_arch)
+            ax_sp.plot([r.q25, r.q75], [y, y], color=col, lw=1.4, alpha=0.8, zorder=3)
+            ax_sp.scatter(
+                [r.med],
+                [y],
+                marker=mk,
+                s=34,
+                facecolors="white" if r.est else col,
+                edgecolors=col,
+                linewidths=1.2,
+                zorder=4,
+            )
+            all_vals.extend([r.q25, r.q75])
+        for name in names:
+            sub_c = sp_stats[sp_stats.check == name]
+            if not sub_c.empty:
+                top_r = sub_c.loc[sub_c.med.idxmax()]
+                prefix = "~" if top_r.est else ""
+                ax_sp.annotate(
+                    f"{prefix}{top_r.med:.1f}×",
+                    (max(top_r.q75, top_r.med), row_y[name]),
+                    xytext=(5, 0),
+                    textcoords="offset points",
+                    fontsize=6.5,
+                    color="0.2",
+                    va="center",
+                    fontweight="bold",
+                )
+    else:
+        archs = []
+
+    lo_x = min([0.35, *(v * 0.75 for v in all_vals)]) if all_vals else 0.35
+    hi_x = max([8.0, *(v * 1.85 for v in all_vals)]) if all_vals else 8.0
+    ax_sp.set_xscale("log")
+    ax_sp.set_xlim(lo_x, hi_x)
+    ax_sp.axvspan(lo_x, 1.0, color="#fdecea", alpha=0.55, zorder=0)
+    ax_sp.axvline(1.0, ls="--", lw=1.0, c="0.35", zorder=2)
+    ticks = [
+        t for t in (0.25, 0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500) if lo_x * 0.9 <= t <= hi_x * 1.05
+    ]
+    if ticks:
+        ax_sp.set_xticks(ticks)
+        ax_sp.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:g}×"))
+    ax_sp.xaxis.set_minor_formatter(plt.NullFormatter())
+    _grid(ax_sp, axis="x")
+
+    for i in range(n_rows):
+        if i % 2 == 1:
+            ax_sp.axhspan(ys[i] - 0.45, ys[i] + 0.45, color="0.96", zorder=-1)
+            ax_acc.axhspan(ys[i] - 0.45, ys[i] + 0.45, color="0.96", zorder=-1)
+
+    ax_sp.set_yticks(ys)
+    ax_sp.set_yticklabels(
+        [f"{s['name']}  ({s['row']['units']}u · {s['row']['datasets']}d)" for s in ordered],
+        fontsize=7.5,
+    )
+    ax_sp.set_ylim(-0.6, n_rows - 0.4)
+    ax_sp.set_xlabel("speed-up (reference time / ffs time, log scale)")
+    ax_sp.set_title("Speed-up across architectures (median & IQR)", fontsize=9, pad=8)
+
+    if archs:
+        handles = [
+            Line2D(
+                [],
+                [],
+                ls="",
+                marker=_arch_style(a)[1],
+                ms=5,
+                color=_arch_style(a)[0],
+                label=_arch_display(a),
+            )
+            for a in archs
+        ]
+        if not sp_stats.empty and sp_stats.est.any():
+            handles.append(
+                Line2D(
+                    [], [], ls="", marker="o", ms=5, mfc="white", color="0.35", label="calibrated ~"
+                )
+            )
+        ax_sp.legend(
+            handles=handles,
+            loc="lower left",
+            bbox_to_anchor=(0.0, 1.09),
+            ncol=min(len(handles), 3),
+            fontsize=6.5,
+            handletextpad=0.25,
+            columnspacing=0.9,
+        )
+
+    # Right panel: headline accuracy summary + code freshness bar
+    ax_acc.set_xlim(0, 1)
+    ax_acc.set_ylim(-0.6, n_rows - 0.4)
+    ax_acc.set_yticks([])
+    ax_acc.set_xticks([])
+    for sp_name in ("left", "bottom"):
+        ax_acc.spines[sp_name].set_visible(False)
+    ax_acc.set_title("Headline accuracy & code freshness", fontsize=9, pad=8)
+
+    csv_rows = []
+    for s in ordered:
+        y = row_y[s["name"]]
+        hs = s.get("headline", {})
+        txt = hs.get("text", "—")
+        fresh_pct = float(s.get("fresh_pct", 0.0))
+        ax_acc.text(0.02, y + 0.10, txt, fontsize=6.8, va="center", ha="left", color="0.15")
+        if hs.get("sub"):
+            ax_acc.text(
+                0.02, y - 0.18, hs["sub"], fontsize=5.8, va="center", ha="left", color="0.45"
+            )
+        # Freshness bar at right [0.74 .. 0.92]
+        bar_x0, bar_w = 0.74, 0.16
+        fcol = "#2a9d8f" if fresh_pct >= 99.5 else ("#d9822b" if fresh_pct >= 50.0 else "#c44536")
+        ax_acc.barh(y, bar_w, left=bar_x0, height=0.26, color="0.88", zorder=1)
+        ax_acc.barh(y, bar_w * (fresh_pct / 100.0), left=bar_x0, height=0.26, color=fcol, zorder=2)
+        ax_acc.text(
+            bar_x0 + bar_w + 0.015,
+            y,
+            f"{fresh_pct:.0f}%",
+            fontsize=6.5,
+            va="center",
+            ha="left",
+            color=fcol,
+            fontweight="bold",
+        )
+        csv_rows.append(
+            {
+                "check": s["name"],
+                "units": s["row"]["units"],
+                "datasets": s["row"]["datasets"],
+                "fresh_pct": round(fresh_pct, 1),
+                "headline": txt,
+                "best_speedup": best_sp.get(s["name"]),
+            }
+        )
+
+    if not sp_stats.empty:
+        sp_out = sp_stats.merge(pd.DataFrame(csv_rows), on="check", how="right")
+    else:
+        sp_out = pd.DataFrame(csv_rows)
+    return _save(fig, out, stem, sp_out)
+
+
+def fig_dataset_landscape(
+    root: Path, all_datasets: set[str], unit_counts: dict[str, int], out: Path, stem: str
+) -> str | None:
+    """Acquisition diversity across benchmarked datasets: TR vs voxel size + structural cohorts."""
+    import matplotlib.pyplot as plt
+    import yaml
+    from matplotlib.lines import Line2D
+
+    mdir = Path(root) / "manifests"
+    if not mdir.is_dir() or not all_datasets:
+        return None
+
+    rows = []
+    for ds in sorted(all_datasets):
+        mp = mdir / f"{ds}.yaml"
+        if not mp.is_file():
+            continue
+        m = yaml.safe_load(mp.read_text()) or {}
+        acqs = m.get("acquisitions") or []
+        trs = [float(a["tr_s"]) for a in acqs if a.get("tr_s")]
+        voxs = [float(min(a["voxel_mm"])) for a in acqs if a.get("voxel_mm")]
+        fields = [float(a["field_T"]) for a in acqs if a.get("field_T")]
+        if not fields and "10.5 Tesla" in str(m.get("name", "")):
+            fields = [10.5]
+        offers = set(m.get("offers") or [])
+        if "vaso" in offers:
+            mod = "VASO"
+        elif "multi_echo" in offers:
+            mod = "Multi-echo"
+        elif "epi_3d" in offers or (voxs and min(voxs) <= 1.1):
+            mod = "Sub-mm / 3D EPI"
+        elif not trs:
+            mod = "Structural T1w"
+        else:
+            mod = "2D EPI"
+        b_val = float(np.median(fields)) if fields else np.nan
+        if b_val != b_val:
+            b_bin = "unspecified"
+        elif b_val >= 8.5:
+            b_bin = "9.4–10.5 T"
+        elif b_val >= 6.0:
+            b_bin = "7 T"
+        else:
+            b_bin = "3 T"
+        rows.append(
+            {
+                "dataset": ds,
+                "units": unit_counts.get(ds, 1),
+                "tr_s": float(np.median(trs)) if trs else np.nan,
+                "vox_min_mm": float(np.min(voxs)) if voxs else np.nan,
+                "field_T": b_val,
+                "field_bin": b_bin,
+                "modality": mod,
+            }
+        )
+    if not rows:
+        return None
+
+    df_ds = pd.DataFrame(rows)
+    func = df_ds.dropna(subset=["tr_s", "vox_min_mm"]).copy()
+    anat = df_ds[df_ds["tr_s"].isna() | df_ds["vox_min_mm"].isna()].copy()
+    if func.empty and anat.empty:
+        return None
+
+    b_pal = {"3 T": "#2b6cb0", "7 T": "#d95f02", "9.4–10.5 T": "#9b2226", "unspecified": "#6c757d"}
+    m_mk = {
+        "2D EPI": "o",
+        "Multi-echo": "s",
+        "VASO": "D",
+        "Sub-mm / 3D EPI": "^",
+        "Structural T1w": "P",
+    }
+
+    if not anat.empty:
+        fig, (ax, ax_a) = plt.subplots(
+            1, 2, figsize=(8.8, 3.8), gridspec_kw={"width_ratios": [2.8, 1.0], "wspace": 0.34}
+        )
+    else:
+        fig, ax = plt.subplots(figsize=(6.8, 3.8))
+        ax_a = None
+
+    if not func.empty:
+        for _, r in func.iterrows():
+            sz = 26.0 + 4.5 * np.sqrt(max(r.units, 1))
+            ax.scatter(
+                [r.vox_min_mm],
+                [r.tr_s],
+                s=sz,
+                c=b_pal.get(r.field_bin, "#6c757d"),
+                marker=m_mk.get(r.modality, "o"),
+                alpha=0.86,
+                edgecolors="white",
+                linewidths=0.6,
+                zorder=3,
+            )
+        ax.set_yscale("log")
+        _grid(ax)
+        ax.set(xlabel="minimum voxel size (mm)", ylabel="TR (s, log scale)")
+        ax.set_title(f"Functional datasets (n = {len(func)})", fontsize=9, pad=6)
+
+        callouts = {
+            "MassedEvents9pt4T": (5, 3),
+            "ds004645": (5, -4),
+            "ds003357": (5, 3),
+            "ds002295": (5, 3),
+            "ds003427": (5, 4),
+            "ds006206": (5, 4),
+            "ds004539": (5, -6),
+            "ds003540": (5, 6),
+            "ds001555": (5, -8),
+            "ds000224": (-6, 5),
+        }
+        anns = []
+        for _, r in func.iterrows():
+            if r.dataset in callouts:
+                dx, dy = callouts[r.dataset]
+                anns.append(
+                    ax.annotate(
+                        r.dataset,
+                        (r.vox_min_mm, r.tr_s),
+                        xytext=(dx, dy),
+                        textcoords="offset points",
+                        fontsize=6,
+                        color="0.2",
+                        ha="right" if dx < 0 else "left",
+                    )
+                )
+        _repel_annotations(fig, ax, anns)
+
+        b_handles = [
+            Line2D([], [], ls="", marker="o", ms=5, color=c, label=k)
+            for k, c in b_pal.items()
+            if k in set(func.field_bin)
+        ]
+        m_handles = [
+            Line2D([], [], ls="", marker=mk, ms=5, color="0.3", label=k)
+            for k, mk in m_mk.items()
+            if k in set(func.modality)
+        ]
+        leg1 = ax.legend(
+            handles=b_handles,
+            title="field",
+            loc="lower right",
+            bbox_to_anchor=(0.74, 0.02),
+            fontsize=6,
+            title_fontsize=6.5,
+        )
+        ax.add_artist(leg1)
+        ax.legend(
+            handles=m_handles,
+            title="acquisition",
+            loc="lower right",
+            bbox_to_anchor=(0.99, 0.02),
+            fontsize=6,
+            title_fontsize=6.5,
+        )
+
+    if ax_a is not None and not anat.empty:
+        anat = anat.sort_values("units", ascending=True)
+        ys = np.arange(len(anat))
+        ax_a.barh(ys, anat.units, color="#457b9d", height=0.55, zorder=2)
+        for y, (_, r) in zip(ys, anat.iterrows(), strict=False):
+            ax_a.text(r.units + 1.5, y, str(int(r.units)), va="center", fontsize=6.5, color="0.2")
+        ax_a.set_yticks(ys)
+        ax_a.set_yticklabels(anat.dataset, fontsize=7)
+        ax_a.set_xlim(0, anat.units.max() * 1.25)
+        _grid(ax_a, axis="x")
+        ax_a.set_xlabel("benchmarked units")
+        ax_a.set_title("Anatomical cohorts", fontsize=9, pad=6)
+
+    return _save(fig, out, stem, df_ds)
+
+
+def fig_paired(
+    df: pd.DataFrame, spec: ReportSpec, pal: dict[str, tuple], out: Path, stem: str
+) -> dict | None:
+    """Paired unit-by-unit scatter: ffs tool(s) against the primary reference tool."""
+    import matplotlib.pyplot as plt
+
+    refs = [s for s in spec.references if s in spec.tools]
+    ffs_tools = [s for s in spec.tools if s not in spec.references]
+    if not refs or not ffs_tools:
+        return None
+    m = next((mm for mm in spec.metrics if "{tool}" in mm.key and mm.kind != "rate"), None)
+    if m is None:
+        return None
+
+    ref_s = refs[-1] if "ref_repeat" in refs else refs[0]
+    ref_col = m.key.format(tool=ref_s)
+    if ref_col not in df:
+        return None
+
+    pairs = []
+    for fk in ffs_tools:
+        fc = m.key.format(tool=fk)
+        if fc in df:
+            sub = df[["unit_id", "dataset", "stale", ref_col, fc]].dropna(subset=[ref_col, fc])
+            if len(sub) >= 3:
+                pairs.append((fk, spec.tools[fk], fc, sub))
+    if not pairs:
+        return None
+
+    pairs = pairs[:3]  # keep figure compact when a check tests many variants
+    ncols = len(pairs)
+    fig, axes = plt.subplots(1, ncols, figsize=(3.3 * ncols + 0.5, 3.2), squeeze=False)
+    axes_1d = axes[0]
+    all_rows = []
+
+    for ax, (_fk, fname, fc, sub) in zip(axes_1d, pairs, strict=False):
+        xv = sub[ref_col].to_numpy(float)
+        yv = sub[fc].to_numpy(float)
+        if m.log:
+            keep = (xv > 0) & (yv > 0)
+            sub, xv, yv = sub[keep], xv[keep], yv[keep]
+        if len(sub) == 0:
+            continue
+        stale = sub["stale"].fillna(False).to_numpy(bool)
+        cols = [pal.get(ds, "#3b6ea8") for ds in sub.dataset]
+        ax.scatter(
+            xv[~stale],
+            yv[~stale],
+            s=14,
+            c=[c for c, st in zip(cols, stale, strict=False) if not st],
+            alpha=0.8,
+            lw=0,
+            zorder=3,
+        )
+        if stale.any():
+            ax.scatter(
+                xv[stale],
+                yv[stale],
+                s=14,
+                facecolors="none",
+                edgecolors=[c for c, st in zip(cols, stale, strict=False) if st],
+                lw=0.8,
+                zorder=3,
+            )
+        lo = float(min(xv.min(), yv.min()))
+        hi = float(max(xv.max(), yv.max()))
+        pad = 0.04 * (hi - lo) if hi > lo else 0.05
+        lo_p, hi_p = (lo * 0.85, hi * 1.15) if m.log else (lo - pad, hi + pad)
+        ax.plot([lo_p, hi_p], [lo_p, hi_p], ls="--", lw=0.9, c="0.4", zorder=1)
+        ax.set_xlim(lo_p, hi_p)
+        ax.set_ylim(lo_p, hi_p)
+        if m.log:
+            ax.set_xscale("log")
+            ax.set_yscale("log")
+        _grid(ax)
+
+        diff = yv - xv
+        med_d = float(np.median(diff))
+        if m.better == "higher":
+            win = float((yv >= xv).mean() * 100)
+            win_lbl = f"ffs ≥ ref: {win:.0f}%"
+        elif m.better == "lower":
+            win = float((yv <= xv).mean() * 100)
+            win_lbl = f"ffs ≤ ref: {win:.0f}%"
+        else:
+            win_lbl = f"r = {np.corrcoef(xv, yv)[0, 1]:.2f}" if len(xv) > 2 else ""
+        ax.text(
+            0.04,
+            0.96,
+            f"n = {len(sub)}\nmed Δ = {med_d:+.3g}\n{win_lbl}",
+            transform=ax.transAxes,
+            va="top",
+            ha="left",
+            fontsize=6.5,
+            bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": "0.85", "alpha": 0.9},
+            zorder=4,
+        )
+        ax.set(xlabel=spec.tools[ref_s], ylabel=fname, title=_wrap(m.label, 34))
+        ax.title.set_fontsize(8)
+        all_rows.append(
+            sub.rename(columns={ref_col: "ref_value", fc: "ffs_value"}).assign(ffs_tool=fname)
+        )
+
+    if not all_rows:
+        plt.close(fig)
+        return None
+    _save(fig, out, stem, pd.concat(all_rows, ignore_index=True))
+    return {
+        "stem": stem,
+        "alt": f"{m.label} paired",
+        "caption": f"<b>Paired comparison: {_wrap(m.label, 60)}.</b> Each dot is one unit "
+                   f"({spec.tools[ref_s]} on x, ffs on y; dashed diagonal is parity). "
+                   f"Hollow dots predate a code change.",
+    }  # fmt: skip
+
+
+def fig_pareto(
+    df: pd.DataFrame, tim: pd.DataFrame, spec: ReportSpec, out: Path, stem: str
+) -> dict | None:
+    """Speed vs accuracy frontier (median + IQR) across tools and architectures."""
+    import matplotlib.pyplot as plt
+
+    pairs = _tool_timing_pairs(spec)
+    m = next((mm for mm in spec.metrics if "{tool}" in mm.key and mm.kind != "rate"), None)
+    if m is None or len(pairs) < 2 or tim.empty:
+        return None
+
+    rows = []
+    has_epyc = tim["arch"].str.contains("EPYC", na=False).any()
+    for tkey, tside in pairs:
+        col = m.key.format(tool=tkey)
+        if col not in df:
+            continue
+        tsub = tim[tim.side == tside]
+        if tsub.empty:
+            continue
+        # Accuracy comes from the full cohort/set for that tool so partial hardware subsets
+        # (e.g. 4 Mac units vs 48 full units) do not distort the y-position.
+        y_all = df[col].dropna()
+        if y_all.empty:
+            continue
+        yq25, ymed, yq75 = (
+            float(y_all.quantile(0.25)),
+            float(y_all.median()),
+            float(y_all.quantile(0.75)),
+        )
+        max_n = int(tsub.groupby("arch").seconds.count().max())
+        for arch, g in tsub.groupby("arch"):
+            if has_epyc and "CPU" in arch and "EPYC" not in arch:
+                continue
+            if len(g) < max(2, int(0.15 * max_n)) and max_n >= 10:
+                continue
+            rows.append(
+                {
+                    "tool": spec.tools[tkey],
+                    "tkey": tkey,
+                    "arch": arch,
+                    "is_ref": tkey in spec.references or tside in spec.references,
+                    "n": len(g),
+                    "t_q25": g.seconds.quantile(0.25),
+                    "t_med": g.seconds.median(),
+                    "t_q75": g.seconds.quantile(0.75),
+                    "y_q25": yq25,
+                    "y_med": ymed,
+                    "y_q75": yq75,
+                }
+            )
+    if len(rows) < 2:
+        return None
+
+    pts = pd.DataFrame(rows)
+    fig, ax = plt.subplots(figsize=(6.2, 3.8))
+    anns = []
+    for i, (_, r) in enumerate(pts.iterrows()):
+        col, mk = _arch_style(r.arch)
+        ax.plot([r.t_q25, r.t_q75], [r.y_med, r.y_med], color=col, lw=1.1, alpha=0.65, zorder=2)
+        ax.plot([r.t_med, r.t_med], [r.y_q25, r.y_q75], color=col, lw=1.1, alpha=0.65, zorder=2)
+        ax.scatter(
+            [r.t_med],
+            [r.y_med],
+            marker=mk,
+            s=46,
+            facecolors="white" if r.is_ref else col,
+            edgecolors=col,
+            linewidths=1.4,
+            zorder=4,
+        )
+        short_arch = "CUDA" if "CUDA" in r.arch else ("MPS" if "MPS" in r.arch else "CPU")
+        dy = 5 if i % 2 == 0 else -9
+        anns.append(
+            ax.annotate(
+                f"{r.tool} ({short_arch})",
+                (r.t_med, r.y_med),
+                xytext=(5, dy),
+                textcoords="offset points",
+                fontsize=6.2,
+                color="0.2",
+            )
+        )
+
+    ax.set_xscale("log")
+    if m.log:
+        ax.set_yscale("log")
+    _grid(ax)
+    _threshold(ax, m)
+    ax.set(xlabel="wall time per unit (s, log scale)", ylabel=_wrap(m.label, 38))
+    arrow_hint = "top-left is better" if m.better == "higher" else "bottom-left is better"
+    ax.set_title(f"Speed–accuracy frontier ({arrow_hint})", fontsize=8.5, pad=6)
+    ax.set_xlim(float(pts.t_q25.min()) * 0.7, float(pts.t_q75.max()) * 2.2)
+    _repel_annotations(fig, ax, anns)
+    _save(fig, out, stem, pts)
+    return {
+        "stem": stem,
+        "alt": "speed-accuracy frontier",
+        "caption": f"<b>Speed–accuracy frontier.</b> Median wall time (log s) vs {_wrap(m.label, 50)}, "
+                   f"with interquartile bars per tool and architecture. Hollow markers are reference tools; "
+                   f"filled markers are ffs.",
+    }  # fmt: skip
+
+
+def fig_warp_mni_cohort(
+    root: Path, tim: pd.DataFrame, spec: ReportSpec, out: Path, stem: str
+) -> dict | None:
+    """Mindboggle101 cohort pairwise DKT31 Dice vs wall time and label-volume consistency."""
+    import json
+
+    import matplotlib.pyplot as plt
+
+    cohs = sorted((Path(root) / "units/warp_mni/Mindboggle101").glob("cohort_*.json"))
+    if not cohs:
+        return None
+    coh = json.loads(cohs[-1].read_text())
+    scores = coh.get("scores") or {}
+    if not scores:
+        return None
+
+    # Map cohort tool keys -> timing side
+    tside_map = {
+        "sswarper": "ref",
+        "ants": "ref_ants",
+        "fireants": "ref_fireants",
+        "qwarp": "ffs_qwarp",
+        "optiwarp_hs": "ffs_optiwarp_hs",
+        "formwarp": "ffs_formwarp",
+    }
+    rows = []
+    for tool, sc in scores.items():
+        tside = tside_map.get(tool)
+        tsub = tim[tim.side == tside] if tside else pd.DataFrame()
+        if tsub.empty:
+            continue
+        for arch, g in tsub.groupby("arch"):
+            # Only show representative CPU (EPYC) or CUDA timings to avoid clutter
+            if "Xeon" in arch and "CPU" in arch:
+                continue
+            rows.append(
+                {
+                    "tool": spec.tools.get(tool, tool),
+                    "tool_key": tool,
+                    "arch": arch,
+                    "is_ref": tool in ("sswarper", "ants", "fireants"),
+                    "n_subjects": sc.get("n_subjects"),
+                    "pair_dice_med": sc["pair_dice_median"],
+                    "pair_dice_p05": sc["pair_dice_p05"],
+                    "label_vol_cv_med": sc["label_vol_cv_median"],
+                    "t_med": float(g.seconds.median()),
+                }
+            )
+    if not rows:
+        return None
+
+    df_c = pd.DataFrame(rows)
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(8.2, 3.4), gridspec_kw={"wspace": 0.30})
+
+    anns_l = []
+    for i, (_, r) in enumerate(df_c.iterrows()):
+        col, mk = _arch_style(r.arch)
+        ax_l.plot(
+            [r.t_med, r.t_med],
+            [r.pair_dice_p05, r.pair_dice_med],
+            color=col,
+            lw=1.2,
+            alpha=0.65,
+            zorder=2,
+        )
+        ax_l.scatter(
+            [r.t_med],
+            [r.pair_dice_med],
+            marker=mk,
+            s=50,
+            facecolors="white" if r.is_ref else col,
+            edgecolors=col,
+            linewidths=1.4,
+            zorder=4,
+        )
+        short_a = "CUDA" if "CUDA" in r.arch else "CPU"
+        anns_l.append(
+            ax_l.annotate(
+                f"{r.tool} ({short_a})",
+                (r.t_med, r.pair_dice_med),
+                xytext=(5, 4 if i % 2 == 0 else -8),
+                textcoords="offset points",
+                fontsize=6,
+                color="0.2",
+            )
+        )
+    ax_l.set_xscale("log")
+    _grid(ax_l)
+    ax_l.set(
+        xlabel="median wall time per subject (s, incl. affine)",
+        ylabel="Mindboggle101 pairwise DKT31 Dice",
+        title="Cohort label agreement vs wall time (med & p05)",
+    )
+    ax_l.title.set_fontsize(8.5)
+    ax_l.set_xlim(float(df_c.t_med.min()) * 0.7, float(df_c.t_med.max()) * 2.3)
+    ax_l.set_ylim(float(df_c.pair_dice_p05.min()) - 0.008, float(df_c.pair_dice_med.max()) + 0.014)
+    _repel_annotations(fig, ax_l, anns_l)
+
+    # Right panel: one point per engine (Dice vs Label-volume CV)
+    uniq = df_c.drop_duplicates("tool_key")
+    anns_r = []
+    for i, (_, r) in enumerate(uniq.iterrows()):
+        col = "#6c757d" if r.is_ref else "#1f5a9e"
+        ax_r.scatter(
+            [r.label_vol_cv_med],
+            [r.pair_dice_med],
+            marker="o",
+            s=52,
+            facecolors="white" if r.is_ref else col,
+            edgecolors=col,
+            linewidths=1.5,
+            zorder=4,
+        )
+        anns_r.append(
+            ax_r.annotate(
+                r.tool,
+                (r.label_vol_cv_med, r.pair_dice_med),
+                xytext=(5, 3 if i % 2 == 0 else -6),
+                textcoords="offset points",
+                fontsize=6.5,
+                color="0.2",
+            )
+        )
+    _grid(ax_r)
+    ax_r.set(
+        xlabel="label volume CV across subjects (lower = steadier)",
+        ylabel="pairwise DKT31 Dice (median)",
+        title="Label overlap vs volume consistency",
+    )
+    ax_r.title.set_fontsize(8.5)
+    x_span = float(uniq.label_vol_cv_med.max() - uniq.label_vol_cv_med.min()) or 0.02
+    ax_r.set_xlim(
+        float(uniq.label_vol_cv_med.min()) - 0.1 * x_span,
+        float(uniq.label_vol_cv_med.max()) + 0.35 * x_span,
+    )
+    _repel_annotations(fig, ax_r, anns_r)
+
+    _save(fig, out, stem, df_c)
+    return {
+        "stem": stem,
+        "alt": "Mindboggle101 cohort pairwise Dice",
+        "caption": f"<b>Mindboggle101 cohort evaluation ({cohs[-1].name}).</b> Pairwise DKT31 label Dice "
+                   f"across all subjects (median marker, lower bar to 5th percentile) against wall time "
+                   f"(left, incl. shared affine) and cross-subject label-volume CV (right). Hollow markers "
+                   f"are reference tools (@SSwarper, ANTs SyN, FireANTs SyN).",
+    }  # fmt: skip
+
+
+def fig_scaling(
+    root: Path, df: pd.DataFrame, tim: pd.DataFrame, spec: ReportSpec, out: Path, stem: str
+) -> dict | None:
+    """Wall time vs problem size (log-log) separating startup cost from throughput."""
+    import json
+
+    import matplotlib.pyplot as plt
+    import yaml
+
+    if tim.empty:
+        return None
+    size_col = None
+    xlabel = ""
+    work = df[["unit_id", "dataset", "unit_key"]].copy()
+    if "intrinsic.mask_voxels" in df and "intrinsic.n_volumes" in df:
+        work["_sz"] = df["intrinsic.mask_voxels"] * df["intrinsic.n_volumes"]
+        size_col = "_sz"
+        xlabel = "masked voxels × volumes"
+    elif "reference.mask_voxels" in df:
+        work["_sz"] = df["reference.mask_voxels"]
+        size_col = "_sz"
+        xlabel = "masked voxels"
+    elif (Path(root) / "manifests").is_dir():
+        acq_size: dict[tuple[str, str], float] = {}
+        for ds in work.dataset.unique():
+            mp = Path(root) / "manifests" / f"{ds}.yaml"
+            if not mp.is_file():
+                continue
+            m = yaml.safe_load(mp.read_text()) or {}
+            for a in m.get("acquisitions") or []:
+                if a.get("matrix") and a.get("n_vols"):
+                    acq_size[(ds, a["id"])] = float(np.prod(a["matrix"]) * a["n_vols"])
+        if acq_size:
+            szs = []
+            for ds, uk in zip(work.dataset, work.unit_key, strict=False):
+                try:
+                    acq = json.loads(uk).get("acq", "")
+                except Exception:
+                    acq = ""
+                szs.append(acq_size.get((ds, acq), np.nan))
+            work["_sz"] = szs
+            if work["_sz"].notna().sum() >= 15:
+                size_col = "_sz"
+                xlabel = "image voxels × volumes"
+
+    if size_col is None:
+        return None
+    t = tim[tim.side.isin(spec.timing)].merge(work[["unit_id", "_sz"]], on="unit_id")
+    t = t.dropna(subset=["_sz", "seconds"])
+    t = t[(t["_sz"] > 0) & (t["seconds"] > 0)]
+    if len(t) < 12 or t["_sz"].nunique() < 4:
+        return None
+
+    # Keep primary ref + primary ffs sides so the scaling lines stay readable
+    keep_sides = [s for s in ("ref", "ffs") if s in set(t.side)]
+    if len(keep_sides) < 2:
+        keep_sides = list(dict.fromkeys(t.side))[:3]
+    t = t[t.side.isin(keep_sides)].copy()
+
+    fig, ax = plt.subplots(figsize=(5.4, 3.3))
+    for (side, arch), g in t.groupby(["side", "arch"]):
+        if len(g) < 4:
+            continue
+        is_ref = side in spec.references
+        col, mk = ("0.45", "x") if is_ref else _arch_style(arch)
+        lbl = f"{spec.timing.get(side, side)} [{_arch_display(arch)}]"
+        ax.scatter(
+            g["_sz"],
+            g["seconds"],
+            s=11,
+            color=col,
+            marker=mk,
+            alpha=0.55,
+            lw=0.7 if is_ref else 0,
+            label=lbl,
+            zorder=3,
+        )
+
+    # Slope-1 reference lines
+    x0, x1 = float(t["_sz"].min()), float(t["_sz"].max())
+    y_med = float(t["seconds"].median())
+    x_med = float(t["_sz"].median())
+    for mult in (0.1, 1.0, 10.0):
+        ax.plot(
+            [x0, x1],
+            [y_med * mult * (x0 / x_med), y_med * mult * (x1 / x_med)],
+            ls=":",
+            lw=0.7,
+            c="0.75",
+            zorder=0,
+        )
+
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    _grid(ax)
+    ax.set(xlabel=f"{xlabel} (log scale)", ylabel="wall time (s, log scale)")
+    ax.set_title(
+        "Wall time scaling with problem size (dotted: linear slope 1)", fontsize=8.5, pad=6
+    )
+    ax.legend(bbox_to_anchor=(1.01, 1), loc="upper left", fontsize=6)
+    _save(fig, out, stem, t[["unit_id", "dataset", "side", "arch", "_sz", "seconds"]])
+    return {
+        "stem": stem,
+        "alt": "wall time scaling",
+        "caption": "<b>Wall time vs problem size.</b> Dotted diagonals have slope 1 (linear scaling): "
+                   "a flat left tail shows fixed start-up overhead, while vertical separation at the right "
+                   "shows compute throughput.",
+    }  # fmt: skip
+
+
 # ---------------------------------------------------------------- captions and page
 
 
@@ -741,11 +1787,17 @@ td,th{border-bottom:1px solid var(--line);padding:2px 8px;text-align:right}td:fi
 </style></head><body>
 <h1>ffs benchmark</h1>
 <p class="mut">Built {{ built }} from {{ sources }}. Every figure links its PDF and the CSV it was drawn from.</p>
-{% if overview %}<figure><img src="{{ overview }}.svg" alt="speed-up overview">
+{% if dashboard %}<figure><img src="{{ dashboard }}.svg" alt="benchmark overview dashboard">
+<figcaption><b>Benchmark overview.</b> Left: median speed-up (reference / ffs) and IQR across architectures on each check's headline comparison (log scale, unclipped; hollow markers with "~" are calibrated estimates). Right: headline accuracy metric and share of units on current tool code.
+<a href="{{ dashboard }}.pdf">pdf</a> · <a href="{{ dashboard }}.csv">csv</a></figcaption></figure>{% endif %}
+{% if datasets_fig %}<figure><img src="{{ datasets_fig }}.svg" alt="dataset breadth landscape">
+<figcaption><b>Dataset breadth.</b> Functional datasets mapped by TR and minimum voxel size, coloured by field strength and shaped by acquisition type (marker area scales with benchmarked units); structural cohorts on the right.
+<a href="{{ datasets_fig }}.pdf">pdf</a> · <a href="{{ datasets_fig }}.csv">csv</a></figcaption></figure>{% endif %}
+{% if overview %}<details><summary class="mut">Speed-up matrix (legacy heatmap)</summary><figure><img src="{{ overview }}.svg" alt="speed-up overview">
 <figcaption><b>Speed-up overview.</b> Median reference time / ffs time per unit, for each check's
 first comparison, by the architecture ffs ran on (the reference runs on that host's CPU).
 "~" marks a cell estimated from calibration units: that machine ran ffs but not the reference.
-<a href="{{ overview }}.pdf">pdf</a> · <a href="{{ overview }}.csv">csv</a></figcaption></figure>{% endif %}
+<a href="{{ overview }}.pdf">pdf</a> · <a href="{{ overview }}.csv">csv</a></figcaption></figure></details>{% endif %}
 {{ summary_table }}
 {% for s in sections %}
 <details {% if loop.first %}open{% endif %}><summary><h2>{{ s.name }}</h2>
@@ -762,6 +1814,10 @@ first comparison, by the architecture ffs ran on (the reference runs on that hos
 {% for f in s.tim %}<figure><img src="{{ f.stem }}.svg" alt="{{ f.alt }}">
 <figcaption>{{ f.caption }} <a href="{{ f.stem }}.pdf">pdf</a> · <a href="{{ f.stem }}.csv">csv</a></figcaption></figure>{% endfor %}
 </details>
+{% if s.extra_figs %}<details open><summary><h3 style="display:inline">Comparisons &amp; scaling</h3></summary>
+{% for f in s.extra_figs %}<figure><img src="{{ f.stem }}.svg" alt="{{ f.alt }}">
+<figcaption>{{ f.caption }} <a href="{{ f.stem }}.pdf">pdf</a> · <a href="{{ f.stem }}.csv">csv</a></figcaption></figure>{% endfor %}
+</details>{% endif %}
 {% if s.agree %}<details><summary><h3 style="display:inline">Agreement across hosts</h3></summary>
 <p class="mut">Units run on more than one host; differences on different code are code changes, not hosts.</p>{{ s.agree }}</details>{% endif %}
 <details><summary><h3 style="display:inline">All metrics</h3></summary>{{ s.all }}</details>
@@ -772,6 +1828,43 @@ first comparison, by the architecture ffs ran on (the reference runs on that hos
 
 def _table(df: pd.DataFrame) -> str:
     return df.to_html(index=False, border=0, float_format=lambda v: f"{v:.4g}", na_rep="")
+
+
+def _headline_summary(df: pd.DataFrame, spec: ReportSpec) -> dict[str, str]:
+    """One-line accuracy summary for the master overview dashboard."""
+    if not spec.metrics:
+        return {}
+    m = next((mm for mm in spec.metrics if mm.better != "none"), spec.metrics[0])
+    d = metric_long(df, m, spec)
+    if d.empty:
+        return {}
+    short_lbl = m.label.split("(")[0].split(",")[0].strip()[:36]
+    if (d.tool == "").all():
+        vals = d.value
+        if m.kind == "rate":
+            return {
+                "text": f"{vals.mean() * 100:.0f}% ({int(vals.sum())}/{len(vals)})",
+                "sub": short_lbl,
+            }
+        return {
+            "text": f"{vals.median():.3g} [{vals.quantile(0.25):.3g}, {vals.quantile(0.75):.3g}]",
+            "sub": short_lbl,
+        }
+    ffs_names = [t for k, t in spec.tools.items() if k not in spec.references and t in set(d.tool)]
+    ref_names = [t for k, t in spec.tools.items() if k in spec.references and t in set(d.tool)]
+    ft = ffs_names[0] if ffs_names else d.tool.iloc[0]
+    fv = d.loc[d.tool == ft, "value"]
+    if m.kind == "rate":
+        main = f"{ft}: {fv.mean() * 100:.0f}%"
+        if ref_names:
+            rv = d.loc[d.tool == ref_names[-1], "value"]
+            main += f" vs {rv.mean() * 100:.0f}%"
+    else:
+        main = f"{ft}: {fv.median():.3g}"
+        if ref_names:
+            rv = d.loc[d.tool == ref_names[-1], "value"]
+            main += f" vs {rv.median():.3g}"
+    return {"text": main, "sub": short_lbl}
 
 
 def build_section(root: Path, check: str, spec: ReportSpec, out: Path) -> dict | None:
@@ -834,18 +1927,42 @@ def build_section(root: Path, check: str, spec: ReportSpec, out: Path) -> dict |
                        "its time is another machine's x the median ratio of the two over the "
                        "units both ran (the csv has the ratio, its quartiles and n).",
         })  # fmt: skip
+
+    extra_figs = []
+    if check == "warp_mni":
+        coh_fig = fig_warp_mni_cohort(root, tim, spec, out, f"{check}_cohort")
+        if coh_fig is not None:
+            extra_figs.append(coh_fig)
+    for fig_info in (
+        fig_paired(df, spec, pal, out, f"{check}_paired"),
+        fig_pareto(df, tim, spec, out, f"{check}_pareto"),
+        fig_scaling(root, df, tim, spec, out, f"{check}_scaling"),
+    ):
+        if fig_info is not None:
+            extra_figs.append(fig_info)
+
     ag = agreement(allruns, spec)
     metric_cols = [c for c in df.columns if "." in c and c.split(".")[0] not in PROV_KEYS]
     allm = (
         df[metric_cols].apply(pd.to_numeric, errors="coerce").describe(percentiles=[0.1, 0.5, 0.9])
     )
     allm = allm.T[["count", "10%", "50%", "90%"]].reset_index().rename(columns={"index": "metric"})
+    fresh_pct = float((~df["stale"].fillna(False)).mean() * 100)
+    archs = ", ".join(
+        sorted({_arch_display(a) for a in tim.loc[tim.side.isin(spec.timing), "arch"].unique()})
+    )
     return {
         "name": check, "who": _who(df) + f", hosts: {', '.join(sorted(allruns.host.unique()))}",
         "summary": html.escape(spec.summary), "code": code, "mixed": mixed,
-        "acc": acc, "tim": tims, "agree": _table(ag) if len(ag) else "", "all": _table(allm),
+        "acc": acc, "tim": tims, "extra_figs": extra_figs,
+        "agree": _table(ag) if len(ag) else "", "all": _table(allm),
         "speedups": sp.assign(check=check) if len(sp) else sp,
+        "fresh_pct": fresh_pct,
+        "headline": _headline_summary(df, spec),
+        "datasets": df.dataset.value_counts().to_dict(),
         "row": {"check": check, "units": len(df), "datasets": df.dataset.nunique(),
+                "fresh": f"{fresh_pct:.0f}%",
+                "archs": archs,
                 "hosts": ", ".join(sorted(allruns.host.unique())),
                 "ffs code versions": df["ffs.ffs_sha"].nunique(),
                 "scorer versions": df["scorer.check_hash"].fillna("?").nunique()},
@@ -871,13 +1988,30 @@ def build_report(root: Path, out: Path, checks: list[str] | None = None) -> Path
         if s is None:
             print(f"{n}: no finished units")
             continue
-        print(f"{n}: {len(s['acc'])} accuracy + {len(s['tim'])} timing figures")
+        print(
+            f"{n}: {len(s['acc'])} accuracy + {len(s['tim'])} timing + {len(s['extra_figs'])} synthesis figures"
+        )
         sections.append(s)
     sp = [s["speedups"] for s in sections if len(s["speedups"])]
-    overview = fig_overview(pd.concat(sp), out, "overview_speedup") if sp else None
+    sp_all = pd.concat(sp, ignore_index=True) if sp else pd.DataFrame()
+    dashboard = (
+        fig_overview_dashboard(sections, sp_all, out, "overview_dashboard") if sections else None
+    )
+    all_ds: set[str] = set()
+    ds_counts: dict[str, int] = {}
+    for s in sections:
+        for ds, cnt in s.get("datasets", {}).items():
+            all_ds.add(ds)
+            ds_counts[ds] = ds_counts.get(ds, 0) + int(cnt)
+    datasets_fig = (
+        fig_dataset_landscape(root, all_ds, ds_counts, out, "overview_datasets") if all_ds else None
+    )
+    overview = fig_overview(sp_all, out, "overview_speedup") if not sp_all.empty else None
     page = jinja2.Template(PAGE).render(
         built=time.strftime("%Y-%m-%d %H:%M"),
         sources=html.escape(", ".join(h for h, _ in worklist_files(root))),
+        dashboard=dashboard,
+        datasets_fig=datasets_fig,
         overview=overview,
         summary_table=_table(pd.DataFrame([s["row"] for s in sections])) if sections else "",
         sections=sections,
