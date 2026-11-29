@@ -294,18 +294,27 @@ def test_new_synthesis_figures_and_ecdf(tmp_path):
                         "n_subjects": 10,
                         "pair_dice_median": 0.54,
                         "pair_dice_p05": 0.50,
+                        "pair_hd95_median": 4.2,
+                        "pair_hd95_p95": 5.1,
+                        "pair_msd_median": 1.4,
                         "label_vol_cv_median": 0.16,
                     },
                     "fireants": {
                         "n_subjects": 10,
                         "pair_dice_median": 0.57,
                         "pair_dice_p05": 0.54,
+                        "pair_hd95_median": 3.8,
+                        "pair_hd95_p95": 4.7,
+                        "pair_msd_median": 1.2,
                         "label_vol_cv_median": 0.17,
                     },
                     "optiwarp_hs": {
                         "n_subjects": 10,
                         "pair_dice_median": 0.58,
                         "pair_dice_p05": 0.55,
+                        "pair_hd95_median": 3.5,
+                        "pair_hd95_p95": 4.4,
+                        "pair_msd_median": 1.1,
                         "label_vol_cv_median": 0.16,
                     },
                 }
@@ -333,3 +342,5 @@ def test_new_synthesis_figures_and_ecdf(tmp_path):
     assert coh_info is not None
     for ext in ("svg", "pdf", "csv"):
         assert (out / f"coh_test.{ext}").stat().st_size > 0
+    coh_csv = pd.read_csv(out / "coh_test.csv")
+    assert "pair_hd95_med" in coh_csv.columns and coh_csv["pair_hd95_med"].notna().all()

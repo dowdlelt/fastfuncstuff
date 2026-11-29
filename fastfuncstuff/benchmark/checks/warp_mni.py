@@ -30,8 +30,10 @@ The ffs MNI_T1a presets were tuned on NIREP16, so Mindboggle tests them out of s
 
 from __future__ import annotations
 
+import concurrent.futures
 import itertools
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -367,12 +369,112 @@ def _fireants_fused() -> bool:
             and os.getenv("USE_FFO", "True").lower() == "true")  # fmt: skip
 
 
+def _cohort_boundary_distances(
+    labs: list[np.ndarray],
+    ids: np.ndarray,
+    spacing: tuple[float, float, float],
+    *,
+    label_desc: str = "cohort HD95",
+) -> dict[str, float]:
+    """Pairwise label boundary HD95 and MSD (mm) across all subject pairs in a cohort.
+
+    Computes each subject's per-label boundary EDT once inside the label's cohort bounding
+    box rather than per pair, reducing O(N^2 * L) distance transforms to O(N * L).
+    """
+    from scipy import ndimage
+    from tqdm import tqdm
+
+    n_subj = len(labs)
+    n_labels = len(ids)
+    if n_subj < 2 or n_labels == 0:
+        return {}
+
+    id_min, id_max = int(ids.min()), int(ids.max())
+    if id_min >= 0 and id_max <= 65535:
+        lut = np.zeros(id_max + 1, dtype=np.uint16)
+        lut[ids] = np.arange(1, n_labels + 1, dtype=np.uint16)
+        compact = [lut[np.clip(x, 0, id_max)] for x in labs]
+    else:
+        compact = [np.where(x > 0, np.searchsorted(ids, x) + 1, 0).astype(np.uint16) for x in labs]
+
+    objs = [ndimage.find_objects(c, max_label=n_labels) for c in compact]
+    vol_shape = compact[0].shape
+    n_pairs = n_subj * (n_subj - 1) // 2
+    hd95_sum = np.zeros(n_pairs, dtype=np.float64)
+    msd_sum = np.zeros(n_pairs, dtype=np.float64)
+    pair_cnt = np.zeros(n_pairs, dtype=np.int32)
+
+    def _prep_subj(s: int, lab_idx: int, box: tuple[slice, ...]):
+        x = np.pad(compact[s][box] == lab_idx, 1)
+        b = x & ~ndimage.binary_erosion(x)
+        b_idx = np.flatnonzero(b).astype(np.int32)
+        if b_idx.size == 0:
+            return s, None
+        edt = ndimage.distance_transform_edt(~b, sampling=spacing).astype(np.float32).ravel()
+        return s, (b_idx, edt)
+
+    max_workers = min(4, os.cpu_count() or 1)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for k in tqdm(range(n_labels), desc=label_desc, leave=True, disable=n_subj < 10):
+            present = [s for s in range(n_subj) if objs[s][k] is not None]
+            if len(present) < 2:
+                continue
+            lo = [max(min(objs[s][k][ax].start for s in present) - 1, 0) for ax in range(3)]
+            hi = [
+                min(max(objs[s][k][ax].stop for s in present) + 1, vol_shape[ax]) for ax in range(3)
+            ]
+            box = tuple(slice(lo[ax], hi[ax]) for ax in range(3))
+            lab_idx = k + 1
+            prepared: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+            for s, item in pool.map(
+                _prep_subj, present, itertools.repeat(lab_idx), itertools.repeat(box)
+            ):
+                if item is not None:
+                    prepared[s] = item
+
+            avail = sorted(prepared)
+            for idx_i, i in enumerate(avail[:-1]):
+                bi, ei = prepared[i]
+                row_off = i * (2 * n_subj - i - 1) // 2 - i - 1
+                for j in avail[idx_i + 1 :]:
+                    bj, ej = prepared[j]
+                    d = np.concatenate([ej[bi], ei[bj]])
+                    m = d.size
+                    pos = 0.95 * (m - 1)
+                    p_lo = int(pos)
+                    p_hi = min(p_lo + 1, m - 1)
+                    if p_lo == p_hi:
+                        h95 = float(np.partition(d, p_lo)[p_lo])
+                    else:
+                        part = np.partition(d, (p_lo, p_hi))
+                        h95 = float(part[p_lo] + (pos - p_lo) * (part[p_hi] - part[p_lo]))
+                    p_idx = row_off + j
+                    hd95_sum[p_idx] += h95
+                    msd_sum[p_idx] += float(d.mean())
+                    pair_cnt[p_idx] += 1
+
+    valid = pair_cnt > 0
+    if not valid.any():
+        return {}
+    ph = hd95_sum[valid] / pair_cnt[valid]
+    pm = msd_sum[valid] / pair_cnt[valid]
+    return {
+        "pair_hd95_mean": float(ph.mean()),
+        "pair_hd95_median": float(np.median(ph)),
+        "pair_hd95_p95": float(np.percentile(ph, 95)),
+        "pair_msd_mean": float(pm.mean()),
+        "pair_msd_median": float(np.median(pm)),
+    }
+
+
 def cohort_scores(unit_dirs: list[Path], tools: tuple[str, ...] = TOOLS) -> dict[str, dict]:
-    """Pairwise Dice of the subjects' manual labels in template space, per tool.
+    """Pairwise Dice and boundary distance (HD95, MSD) of manual labels in template space.
 
     ``unit_dirs`` are finished warp_mni units of one cohort. For each tool, every pair of
-    subjects scores the mean Dice over the labels both carry; reports the mean, median and
-    5th percentile over pairs, and the number of subjects."""
+    subjects scores the mean Dice and boundary distance (mm) over labels both carry; reports
+    mean, median and 5th/95th percentiles over pairs, and the number of subjects."""
+    import nibabel as nib
+
     out: dict[str, dict] = {}
     folder = {
         "sswarper": "sswarper",
@@ -381,10 +483,17 @@ def cohort_scores(unit_dirs: list[Path], tools: tuple[str, ...] = TOOLS) -> dict
         **{t: f"ffs_{t}" for t in FFS_NL},
     }
     for tool in tools:
-        labs = [_load(u / folder[tool] / "labels_mni.nii.gz").astype(np.int32)
-                for u in unit_dirs if (u / folder[tool] / "labels_mni.nii.gz").exists()]  # fmt: skip
-        if len(labs) < 2:
+        paths = [
+            u / folder[tool] / "labels_mni.nii.gz"
+            for u in unit_dirs
+            if (u / folder[tool] / "labels_mni.nii.gz").exists()
+        ]
+        if len(paths) < 2:
             continue
+        spacing = tuple(
+            float(z) for z in nib.Nifti1Image.from_filename(str(paths[0])).header.get_zooms()[:3]
+        )
+        labs = [_load(p).astype(np.int32) for p in paths]
         # Per-label masks over the full template made this hours on one core (100 labels x
         # 4 passes x 8.5M voxels per pair). Instead: compact label indices on the voxels any
         # subject labels, per-subject counts once, and per pair one bincount of the voxels
@@ -392,6 +501,9 @@ def cohort_scores(unit_dirs: list[Path], tools: tuple[str, ...] = TOOLS) -> dict
         ids = np.unique(np.concatenate([np.unique(x) for x in labs]))
         ids = ids[ids != 0]
         n = len(ids)
+        b_scores = _cohort_boundary_distances(
+            labs, ids, spacing, label_desc=f"cohort HD95 ({tool})"
+        )
         keep = np.zeros(labs[0].shape, bool)
         for x in labs:
             keep |= x != 0
@@ -415,7 +527,8 @@ def cohort_scores(unit_dirs: list[Path], tools: tuple[str, ...] = TOOLS) -> dict
         out[tool] = {"label_vol_cv_median": float(np.median(cv)),
                      "label_vol_median_by_label": {str(int(i)): float(v) for i, v in zip(ids, med, strict=True)}}  # fmt: skip
         out[tool] |= {"n_subjects": len(idx), "pair_dice_mean": float(p.mean()),
-                     "pair_dice_median": float(np.median(p)), "pair_dice_p05": float(np.percentile(p, 5))}  # fmt: skip
+                     "pair_dice_median": float(np.median(p)), "pair_dice_p05": float(np.percentile(p, 5)),
+                     **b_scores}  # fmt: skip
     return out
 
 

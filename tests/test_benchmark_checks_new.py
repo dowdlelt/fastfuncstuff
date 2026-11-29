@@ -104,6 +104,7 @@ def test_cohort_scores_match_per_label_dice(tmp_path):
 
     from fastfuncstuff.benchmark.checks.qwarp import _dice_per_label
     from fastfuncstuff.benchmark.checks.warp_mni import cohort_scores
+    from fastfuncstuff.benchmark.checks.warp_pair import boundary_distances
 
     rng = np.random.default_rng(0)
     labs = []
@@ -117,11 +118,20 @@ def test_cohort_scores_match_per_label_dice(tmp_path):
         nib.save(nib.Nifti1Image(x, np.eye(4)), d / "labels_mni.nii.gz")
     s = cohort_scores(sorted(tmp_path.glob("unit*")), tools=("ants",))["ants"]
     want = []
+    want_hd, want_msd = [], []
     for a, b in itertools.combinations(labs, 2):
         common = np.intersect1d(np.unique(a), np.unique(b))
-        want.append(np.nanmean(_dice_per_label(a, b, common[common != 0])))
+        c_nz = common[common != 0]
+        want.append(np.nanmean(_dice_per_label(a, b, c_nz)))
+        hd, msd = boundary_distances(a, b, c_nz, spacing=(1.0, 1.0, 1.0))
+        want_hd.append(np.nanmean(hd))
+        want_msd.append(np.nanmean(msd))
     assert abs(s["pair_dice_mean"] - np.mean(want)) < 1e-12
     assert abs(s["pair_dice_p05"] - np.percentile(want, 5)) < 1e-12
+    assert abs(s["pair_hd95_mean"] - np.mean(want_hd)) < 1e-4
+    assert abs(s["pair_hd95_median"] - np.median(want_hd)) < 1e-4
+    assert abs(s["pair_hd95_p95"] - np.percentile(want_hd, 95)) < 1e-4
+    assert abs(s["pair_msd_mean"] - np.mean(want_msd)) < 1e-4
     assert s["label_vol_median_by_label"]["41"] == np.median([(x == 41).sum() for x in labs])
     assert "0" not in s["label_vol_median_by_label"]
 

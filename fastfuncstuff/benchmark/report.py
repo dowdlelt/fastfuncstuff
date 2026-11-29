@@ -1456,7 +1456,7 @@ def fig_pareto(
 def fig_warp_mni_cohort(
     root: Path, tim: pd.DataFrame, spec: ReportSpec, out: Path, stem: str
 ) -> dict | None:
-    """Mindboggle101 cohort pairwise DKT31 Dice vs wall time and label-volume consistency."""
+    """Mindboggle101 cohort pairwise DKT31 Dice & HD95 vs wall time and volume consistency."""
     import json
 
     import matplotlib.pyplot as plt
@@ -1497,6 +1497,9 @@ def fig_warp_mni_cohort(
                     "n_subjects": sc.get("n_subjects"),
                     "pair_dice_med": sc["pair_dice_median"],
                     "pair_dice_p05": sc["pair_dice_p05"],
+                    "pair_hd95_med": sc.get("pair_hd95_median"),
+                    "pair_hd95_p95": sc.get("pair_hd95_p95"),
+                    "pair_msd_med": sc.get("pair_msd_median"),
                     "label_vol_cv_med": sc["label_vol_cv_median"],
                     "t_med": float(g.seconds.median()),
                 }
@@ -1505,7 +1508,14 @@ def fig_warp_mni_cohort(
         return None
 
     df_c = pd.DataFrame(rows)
-    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(8.2, 3.4), gridspec_kw={"wspace": 0.30})
+    has_hd95 = bool(df_c["pair_hd95_med"].notna().any())
+    if has_hd95:
+        fig, (ax_l, ax_m, ax_r) = plt.subplots(
+            1, 3, figsize=(11.4, 3.5), gridspec_kw={"wspace": 0.30}
+        )
+    else:
+        fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(8.2, 3.4), gridspec_kw={"wspace": 0.30})
+        ax_m = None
 
     anns_l = []
     for i, (_, r) in enumerate(df_c.iterrows()):
@@ -1551,6 +1561,61 @@ def fig_warp_mni_cohort(
     ax_l.set_ylim(float(df_c.pair_dice_p05.min()) - 0.008, float(df_c.pair_dice_med.max()) + 0.014)
     _repel_annotations(fig, ax_l, anns_l)
 
+    if ax_m is not None:
+        anns_m = []
+        hd_rows = df_c[df_c["pair_hd95_med"].notna()]
+        for i, (_, r) in enumerate(hd_rows.iterrows()):
+            col, mk = _arch_style(r.arch)
+            h_med = float(r.pair_hd95_med)
+            h_p95 = float(r.pair_hd95_p95) if pd.notna(r.pair_hd95_p95) else np.nan
+            if np.isfinite(h_p95):
+                ax_m.plot(
+                    [r.t_med, r.t_med],
+                    [h_med, h_p95],
+                    color=col,
+                    lw=1.2,
+                    alpha=0.65,
+                    zorder=2,
+                )
+            ax_m.scatter(
+                [r.t_med],
+                [h_med],
+                marker=mk,
+                s=50,
+                facecolors="white" if r.is_ref else col,
+                edgecolors=col,
+                linewidths=1.4,
+                zorder=4,
+            )
+            short_a = "CUDA" if "CUDA" in r.arch else "CPU"
+            anns_m.append(
+                ax_m.annotate(
+                    f"{r.tool} ({short_a})",
+                    (r.t_med, h_med),
+                    xytext=(5, 4 if i % 2 == 0 else -8),
+                    textcoords="offset points",
+                    fontsize=6,
+                    color="0.2",
+                )
+            )
+        ax_m.set_xscale("log")
+        _grid(ax_m)
+        ax_m.set(
+            xlabel="median wall time per subject (s, incl. affine)",
+            ylabel="Mindboggle101 pairwise DKT31 HD95 (mm)",
+            title="Cohort boundary error vs wall time (med & p95, lower = better)",
+        )
+        ax_m.title.set_fontsize(8.5)
+        ax_m.set_xlim(float(df_c.t_med.min()) * 0.7, float(df_c.t_med.max()) * 2.3)
+        h_vals = (
+            pd.concat([hd_rows["pair_hd95_med"], hd_rows["pair_hd95_p95"]]).dropna().astype(float)
+        )
+        if not h_vals.empty:
+            h_lo, h_hi = float(h_vals.min()), float(h_vals.max())
+            pad_h = max(0.15, 0.08 * (h_hi - h_lo))
+            ax_m.set_ylim(max(0.0, h_lo - pad_h), h_hi + pad_h)
+        _repel_annotations(fig, ax_m, anns_m)
+
     # Right panel: one point per engine (Dice vs Label-volume CV)
     uniq = df_c.drop_duplicates("tool_key")
     anns_r = []
@@ -1591,6 +1656,16 @@ def fig_warp_mni_cohort(
     _repel_annotations(fig, ax_r, anns_r)
 
     _save(fig, out, stem, df_c)
+    if has_hd95:
+        return {
+            "stem": stem,
+            "alt": "Mindboggle101 cohort pairwise Dice and HD95",
+            "caption": f"<b>Mindboggle101 cohort evaluation ({cohs[-1].name}).</b> Pairwise DKT31 Dice "
+                       f"(left: median & 5th percentile) and boundary HD95 in mm (middle: median & "
+                       f"95th percentile, lower = better) against wall time (incl. shared affine), "
+                       f"and cross-subject label-volume CV (right). Hollow markers are reference "
+                       f"tools (@SSwarper, ANTs SyN, FireANTs SyN).",
+        }  # fmt: skip
     return {
         "stem": stem,
         "alt": "Mindboggle101 cohort pairwise Dice",
