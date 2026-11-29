@@ -8,12 +8,19 @@ from __future__ import annotations
 
 from .allineate import AllineateCheck
 from .base import Check, UnitResult
+from .bbr import BbrCheck
 from .blipflip import BlipflipCheck
+from .clustsim import ClustsimCheck
+from .deconvolve import DeconvolveCheck
 from .fc import FcCheck
+from .fwhm import FwhmCheck
+from .group import GroupCheck
+from .localacf import LocalAcfCheck
 from .locomoco import LocomocoCheck
 from .melodic import MelodicCheck
 from .moco import MocoCheck
 from .nordic import NordicCheck
+from .nwarp import NwarpCheck
 from .physio import PhysioCheck
 from .qwarp import QwarpCheck
 from .reml import RemlCheck
@@ -39,6 +46,13 @@ CHECKS: dict[str, type[Check]] = {
         WarpMniCheck,
         LocomocoCheck,
         MelodicCheck,
+        FwhmCheck,
+        ClustsimCheck,
+        LocalAcfCheck,
+        NwarpCheck,
+        BbrCheck,
+        DeconvolveCheck,
+        GroupCheck,
     )
 }
 
