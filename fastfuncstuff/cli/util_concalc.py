@@ -242,6 +242,21 @@ def _afni_brick_labels_extension(labels: list[str], idcode: str | None = None):
 # ---------------------------------------------------------------------------
 
 
+def full_rank_rows(c_mat: np.ndarray, rtol: float = 1e-8) -> tuple[np.ndarray, int]:
+    """A full-row-rank contrast spanning the same row space as *c_mat*.
+
+    A GLT whose rows are linearly dependent (A-B, B-C, A-C) leaves C M C' singular.
+    The F-test of the hypothesis it states is the one on an independent basis of its
+    rows, with rank(C) numerator dof -- not the row count. (3dREMLfit only warns of
+    "collinearity problems" and keeps the row count.) Returns ``(S_k V_k', k)`` from
+    the SVD; the F statistic does not depend on which basis is chosen.
+    """
+    c = np.asarray(c_mat, np.float64)
+    _, sv, vt = np.linalg.svd(c, full_matrices=False)
+    k = int((sv > rtol * max(sv.max(initial=0.0), 1e-300)).sum()) if sv.size else 0
+    return sv[:k, None] * vt[:k], k
+
+
 def _bin_index(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Map per-voxel (a, b) onto compact bin indices.
 
@@ -946,14 +961,28 @@ def main() -> int:
     dof_residual = max(1, n_tp_design - X.shape[1])
     invalid_voxel = (bin_idx_flat < 0) | (~bin_keep[np.clip(bin_idx_flat, 0, n_bins - 1)])
 
+    f_dof_num: dict[str, int] = {}
     for label, c_mat in contrast_matrices:
+        if c_mat.shape[0] > 1:
+            n_given = c_mat.shape[0]
+            c_mat, rank = full_rank_rows(c_mat)
+            if rank == 0:
+                print(f"WARN: contrast {label!r} is all zero. Skipping.", file=sys.stderr)
+                continue
+            if rank < n_given:
+                print(
+                    f"WARN: contrast {label!r}: its rows are linearly dependent; testing "
+                    f"the {rank} independent direction(s), F on ({rank}, {dof_residual}).",
+                    file=sys.stderr,
+                )
+            f_dof_num[label] = rank
         n_rows = c_mat.shape[0]
         C = torch.from_numpy(c_mat.astype(np.float32)).to(device)  # (r, n_reg)
 
         # Cβ for every row, every voxel: (n_vox, r)
         Cb = (beta_t @ C.T).cpu().numpy()
 
-        if n_rows == 1:
+        if label not in f_dof_num:
             c = C[0]  # (n_reg,)
             cMc_bins = torch.einsum("r,brs,s->b", c, M_inv, c).cpu().numpy()
             cMc_vox = np.where(bin_idx_flat >= 0, cMc_bins[bin_idx_flat], np.nan)
@@ -988,14 +1017,8 @@ def main() -> int:
                 M_inv,
                 C,
             )  # (n_bins, r, r)
-            try:
-                CMC_bins_inv = plinalg.inv(CMC_bins)
-            except RuntimeError as exc:
-                print(
-                    f"WARN: contrast {label!r}: CMᵢⱼC inversion failed ({exc}). Skipping.",
-                    file=sys.stderr,
-                )
-                continue
+            # full row rank (above), so CMC is positive definite in every fitted bin
+            CMC_bins_inv = plinalg.inv(CMC_bins)
             CMC_inv_np = CMC_bins_inv.cpu().numpy()  # (n_bins, r, r)
             # Per voxel: q = Cb[v]ᵀ · CMC_inv[bin[v]] · Cb[v]
             bin_per_vox = np.clip(bin_idx_flat, 0, n_bins - 1)
@@ -1103,41 +1126,27 @@ def main() -> int:
             out_labels.append(f"{label}#0_Coef")
             out_subs.append(tstat_vol)
             out_labels.append(f"{label}#0_Tstat")
-            # -fout: emit F = t² with dof=(1, residual). AFNI's "-fout"
-            # behaviour for contrasts. Single coef brick is still kept (you
-            # need the magnitude for direction), the F sub-brick lands after.
-            if args.fout:
-                fstat_vol = tstat_vol * tstat_vol
-                out_subs.append(fstat_vol)
-                out_labels.append(f"{label}_Fstat")
-                out_stataux[len(out_labels) - 1] = (
-                    _STAT_CODE_FTEST,
-                    (1.0, float(dof_residual)),
-                )
-                n_new_subs += 1
-            # Coef brick has no stat metadata; Tstat brick gets fitt(dof).
-            out_stataux[len(out_labels) - 1] = (
-                _STAT_CODE_TTEST,
-                (float(dof_residual),),
-            )
+            # Coef brick has no stat metadata; Tstat brick gets fitt(dof). Tagged
+            # before the -fout brick goes on: tagging "the last brick" afterwards
+            # labelled the F as a t and left the t untagged.
+            out_stataux[len(out_labels) - 1] = (_STAT_CODE_TTEST, (float(dof_residual),))
             n_new_subs += 2
+            # -fout: F = t² on (1, residual dof), after the t, as 3dREMLfit does.
+            if args.fout:
+                out_subs.append(tstat_vol * tstat_vol)
+                out_labels.append(f"{label}_Fstat")
+                out_stataux[len(out_labels) - 1] = (_STAT_CODE_FTEST, (1.0, float(dof_residual)))
+                n_new_subs += 1
         else:  # "F"
-            n_rows = entry[2] if len(entry) > 3 else None  # legacy guard
             _, _, fstat_vox = entry
             fstat_vol = np.zeros(vol_shape, dtype=np.float32)
             fstat_vol[mask] = fstat_vox
             out_subs.append(fstat_vol)
             out_labels.append(f"{label}_Fstat")
-            # Look up n_rows from the matching contrast matrix.
-            f_n_rows = next(
-                (cm.shape[0] for lab, cm in contrast_matrices if lab == label),
-                1,
-            )
             out_stataux[len(out_labels) - 1] = (
                 _STAT_CODE_FTEST,
-                (float(f_n_rows), float(dof_residual)),
+                (float(f_dof_num[label]), float(dof_residual)),
             )
-            del n_rows
             n_new_subs += 1
 
     out_4d = np.stack(out_subs, axis=-1)

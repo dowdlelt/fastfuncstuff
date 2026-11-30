@@ -555,3 +555,69 @@ def test_concalc_recomputes_a_conjunction_like_reml(tmp_path, monkeypatch):
             rtol=1e-3,
             atol=1e-3,
         )
+
+
+def test_full_rank_rows_keeps_the_row_space():
+    from fastfuncstuff.cli.util_concalc import full_rank_rows
+
+    C = np.array([[1, -1, 0, 0], [0, 1, -1, 0], [1, 0, -1, 0]], float)  # row3 = row1 + row2
+    R, k = full_rank_rows(C)
+    assert k == 2 and R.shape == (2, 4)
+    # same row space: each matrix's rows are combinations of the other's
+    assert np.linalg.matrix_rank(np.vstack([R, C])) == 2
+    assert full_rank_rows(np.zeros((2, 4)))[1] == 0
+
+
+def test_concalc_dependent_f_rows_and_fout_stat_codes(tmp_path, monkeypatch):
+    """A GLT with linearly dependent rows (A-B, B-C, A-C) used to give a singular
+    C M C'; it must equal the F of its two independent rows, on (2, dof). And with
+    -fout the t brick keeps its Ttest code while the F after it gets Ftest(1, dof)
+    (tagging "the last brick" after appending the F swapped them)."""
+    import sys
+
+    from fastfuncstuff.cli import reml, util_concalc
+    from fastfuncstuff.design.spec import ContrastSpec, build_stub_spec, write_spec
+    from fastfuncstuff.io.headers import read_brick_labels, read_brick_stataux
+
+    shape, t_n, tr = (4, 4, 3), 120, 2.0
+    rng = np.random.default_rng(5)
+    with open(tmp_path / "ev.tsv", "w") as f:
+        f.write("onset\tduration\ttrial_type\n")
+        for i, o in enumerate(np.arange(4, t_n * tr - 20, 12)):
+            f.write(f"{o}\t4\t{'abc'[i % 3]}\n")
+    data = 100 + rng.normal(0, 1, (*shape, t_n))
+    img = nib.Nifti1Image(data.astype(np.float32), np.eye(4))
+    img.header.set_xyzt_units("mm", "sec")
+    img.header["pixdim"][4] = tr
+    vol = tmp_path / "vol.nii"
+    img.to_filename(str(vol))
+    spec, _ = build_stub_spec([vol], [tmp_path / "ev.tsv"], tr=tr)
+    write_spec(spec, tmp_path / "plain.toml")
+    spec.contrasts = [
+        ContrastSpec(label="a_vs_b", sym="SYM: +1*a -1*b"),
+        ContrastSpec(label="dep", sym=["SYM: +1*a -1*b", "SYM: +1*b -1*c", "SYM: +1*a -1*c"]),
+        ContrastSpec(label="ind", sym=["SYM: +1*a -1*b", "SYM: +1*b -1*c"]),
+    ]
+    write_spec(spec, tmp_path / "con.toml")
+
+    def run(mod, prog, *argv):
+        monkeypatch.setattr(sys, "argv", [prog, *argv, "-device", "cpu", "-verb", "0"])
+        assert not mod.main()
+
+    run(reml, "ffs_reml", "-input", str(vol), "-spec", str(tmp_path / "plain.toml"),
+        "-Rbuck", str(tmp_path / "plain.nii"), "-Rvar", str(tmp_path / "plain_Rvar.nii"))  # fmt: skip
+    run(util_concalc, "ffs_util_concalc", "-stats", str(tmp_path / "plain.nii"),
+        "-rvar", str(tmp_path / "plain_Rvar.nii"), "-spec", str(tmp_path / "con.toml"),
+        "-fout", "-out", str(tmp_path / "out.nii"))  # fmt: skip
+    out = nib.load(str(tmp_path / "out.nii"))
+    labels = read_brick_labels(out)
+    stat = read_brick_stataux(out)
+    v = np.asarray(out.dataobj, np.float64)
+    dep, ind = labels.index("dep_Fstat"), labels.index("ind_Fstat")
+    np.testing.assert_allclose(v[..., dep], v[..., ind], rtol=1e-4, atol=1e-5)
+    assert v[..., dep].max() > 0
+    dof = stat[ind][1][1]
+    assert stat[dep] == stat[ind] == (4, (2.0, dof))
+    t_i, f_i = labels.index("a_vs_b#0_Tstat"), labels.index("a_vs_b_Fstat")
+    assert stat[t_i] == (3, (dof,)) and stat[f_i] == (4, (1.0, dof))
+    np.testing.assert_allclose(v[..., f_i], v[..., t_i] ** 2, rtol=1e-5)
