@@ -370,3 +370,45 @@ def test_default_report_shows_current_code_only_and_drops_split_worker_timings(t
     assert l3_split("9,10,11,137,138,139", epyc, 128) is False  # siblings above 128
     assert l3_split("15,16", "Intel Xeon", None) is False  # unknown topology: kept
     assert l3_split("15,16", epyc, 128, recorded="False") is False  # a recorded flag wins
+
+
+def test_ffs_only_fresh_run_keeps_reference_results_from_an_older_complete_run(tmp_path):
+    """-sides ffs re-times ffs on new code; @SSwarper / ANTs / topup results of the older
+    complete run stay valid (their code is not ours) and must stay in the report."""
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": "01"}, ["x"])])
+    uid = wl.claim_next()["id"]
+    _run(wl, uid, "oldsha00", 5.0, "cpu", "Intel Xeon")  # complete run, old ffs code
+    hs_dir = tmp_path / "hs"
+    hs = Worklist(hs_dir / "worklist.sqlite")
+    hs.db.execute(
+        "INSERT INTO units (id, check_name, dataset, unit_key, inputs, added_at)"
+        " VALUES (?, 'toy', 'dsA', '{\"sub\": \"01\"}', '[\"x\"]', ?)",
+        (uid, time.time()),
+    )
+    hs.db.commit()
+    hs.claim_next()
+    time.sleep(0.01)
+    hs.record_metrics(uid, "truth", {"err_ffs": 0.2, "ok_ffs": 1})
+    hs.record_timing(uid, "ffs_a", "cuda", 1.0, None)
+    hs.record_timing(uid, "ffs_b", "cuda", 1.0, None)
+    hs.record_provenance(uid, "ffs", {"ffs_sha": "newsha00"})
+    hs.record_provenance(uid, "run", {"sides": "ffs"})
+    hs.finish(uid, "done")
+    hs.close()
+    wl.db.execute(
+        "INSERT INTO hostsets VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("abc", "chronos", str(hs_dir), "c", "Xeon", 1, 0, time.time()),
+    )
+    wl.db.commit()
+    wl.close()
+    _, df, tim = load_check(root, "toy", ref_tools=("ref",))
+    row = df.iloc[0]
+    assert row["truth.err_ffs"] == 0.2 and row["truth.err_ref"] == 0.5  # ffs new, ref carried
+    assert row.get("reference.dist") != row.get(
+        "reference.dist"
+    )  # NaN: a pair metric from old ffs code is not
+    assert set(tim.side) == {"ref", "ffs_a", "ffs_b"} and set(tim[tim.side == "ref"].host) == {
+        "local"
+    }

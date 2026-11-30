@@ -229,14 +229,23 @@ def l3_split(cpus: object, cpu_model: object, n_physical: object, recorded: obje
 
 
 def load_check(
-    root: Path, check: str, code: tuple[str, ...] = (), include_stale: bool = False
+    root: Path,
+    check: str,
+    code: tuple[str, ...] = (),
+    include_stale: bool = False,
+    ref_tools: tuple[str, ...] = (),
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """(all runs wide, one row per unit (latest run), timings long over the runs kept).
 
     By default the report shows the code as it is: runs on tool code that has changed
     since are dropped from accuracy and timing alike (a unit with only such runs drops
     out until it is rerun), and so are timings from workers that straddled an L3 domain.
-    ``include_stale`` keeps every run, old ones flagged ``stale`` (drawn hollow)."""
+    ``include_stale`` keeps every run, old ones flagged ``stale`` (drawn hollow).
+
+    A reference tool's results do not age with our code, so ``ref_tools`` (the spec's
+    references) carry over: an ffs-only run (``-sides ffs``) takes its reference columns
+    (``*_<ref>``) from the unit's latest complete run, and reference-side timings of
+    stale runs stay. Pair metrics (ffs against the reference) come from fresh runs only."""
     runs, tims = [], []
     for host, path in worklist_files(root):
         u, t = _read_db(path, check, host)
@@ -260,14 +269,23 @@ def load_check(
         code_changed(s if isinstance(s, str) else None, head, files) if files else s != head
         for s in allruns["ffs.ffs_sha"]
     ]
+    everything = allruns
     if not include_stale:
         fresh = allruns.loc[~allruns.stale, ["host", "unit_id"]]
         split = allruns[[l3_split(c, m, n, r) for c, m, n, r in zip(
             allruns["worker.cpus"], allruns["host.cpu_model"],
             allruns["host.n_physical_cores"], allruns["worker.l3_split"], strict=False)]]  # fmt: skip
-        keep = fresh.merge(split[["host", "unit_id"]], how="left", indicator=True)
-        keep = keep[keep._merge == "left_only"].drop(columns="_merge")
-        tim = tim.merge(keep, on=["host", "unit_id"])
+        unsplit = allruns[["host", "unit_id"]].merge(
+            split[["host", "unit_id"]], how="left", indicator=True
+        )
+        unsplit = unsplit[unsplit._merge == "left_only"].drop(columns="_merge")
+        keep = fresh.merge(unsplit)
+        is_ref = tim.side.isin(ref_tools)
+        tim = pd.concat(
+            [tim[~is_ref].merge(keep, on=["host", "unit_id"]),
+             tim[is_ref].merge(unsplit, on=["host", "unit_id"])],
+            ignore_index=True,
+        )  # fmt: skip
         allruns = allruns[~allruns.stale].copy()
         if allruns.empty:
             return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
@@ -281,7 +299,30 @@ def load_check(
         .drop(columns="_c")
         .copy()
     )
+    if not include_stale and ref_tools:
+        latest = _fill_reference_columns(latest, everything, ref_tools)
     return allruns, latest.sort_values("unit_id").reset_index(drop=True), tim
+
+
+def _fill_reference_columns(
+    latest: pd.DataFrame, everything: pd.DataFrame, ref_tools: tuple[str, ...]
+) -> pd.DataFrame:
+    """Reference-tool columns of ffs-only rows, from each unit's latest complete run."""
+    cols = [c for c in everything.columns if any(c.endswith(f"_{r}") for r in ref_tools)]
+    ffs_only = latest["run.sides"].eq("ffs")
+    if not cols or not ffs_only.any():
+        return latest
+    complete = everything[everything["run.sides"].fillna("all").eq("all")]
+    donor = complete.sort_values("finished_at").drop_duplicates("unit_id", keep="last")
+    donor = donor.set_index("unit_id")[cols]
+    latest = latest.copy()
+    for c in cols:
+        if c not in latest:
+            latest[c] = np.nan
+    rows = latest.index[ffs_only & latest.unit_id.isin(donor.index)]
+    vals = donor.loc[latest.loc[rows, "unit_id"], cols].to_numpy()
+    latest.loc[rows, cols] = latest.loc[rows, cols].where(latest.loc[rows, cols].notna(), vals)
+    return latest
 
 
 def metric_long(df: pd.DataFrame, m: Metric, spec: ReportSpec) -> pd.DataFrame:
@@ -1995,7 +2036,7 @@ def _headline_summary(df: pd.DataFrame, spec: ReportSpec) -> dict[str, str]:
 def build_section(
     root: Path, check: str, spec: ReportSpec, out: Path, include_stale: bool = False
 ) -> dict | None:
-    allruns, df, tim = load_check(root, check, spec.code, include_stale)
+    allruns, df, tim = load_check(root, check, spec.code, include_stale, tuple(spec.references))
     if df.empty:
         return None
     pal = _palette(df.dataset)
