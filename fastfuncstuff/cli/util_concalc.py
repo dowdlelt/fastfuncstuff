@@ -47,7 +47,8 @@ from fastfuncstuff.cli_utils import add_device_arg, setup_device, spinner
 from fastfuncstuff.design.spec import load_spec, resolve_contrast
 from fastfuncstuff.glm.arma import build_arma11_covariance
 from fastfuncstuff.glm.conjunction import _INTERNAL_PREFIX as _CONJ_PREFIX
-from fastfuncstuff.io.afni import carry_afni_atrs, load_nifti, read_afni_design_matrix
+from fastfuncstuff.io.afni import load_nifti, read_afni_design_matrix
+from fastfuncstuff.io.headers import read_brick_stataux
 from fastfuncstuff.unique import sorted_unique
 
 # ---------------------------------------------------------------------------
@@ -148,69 +149,9 @@ _XML_LABS_RE = re.compile(
     r'atr_name\s*=\s*"BRICK_LABS"[^>]*>\s*"([^"]+)"',
     re.S,
 )
-_XML_STATAUX_RE = re.compile(
-    r'<AFNI_atr[^>]*atr_name\s*=\s*"BRICK_STATAUX"[^>]*>\s*([0-9eE.+\-\s]+?)\s*</AFNI_atr>',
-    re.S,
-)
-
-
 # AFNI numeric stat codes (a subset — what fitt/fift map to in BRICK_STATAUX).
 _STAT_CODE_TTEST = 3  # `fitt`
 _STAT_CODE_FTEST = 4  # `fift`
-
-
-def _parse_stataux(xml_text: str) -> dict[int, tuple[int, tuple[float, ...]]]:
-    """Parse an AFNI ``BRICK_STATAUX`` block into ``{brick_idx: (code, params)}``.
-
-    Returns an empty dict when no STATAUX attribute is present (i.e. the
-    bucket carries no per-sub-brick stat metadata).
-    """
-    m = _XML_STATAUX_RE.search(xml_text)
-    if not m:
-        return {}
-    floats = [float(x) for x in m.group(1).split()]
-    out: dict[int, tuple[int, tuple[float, ...]]] = {}
-    i = 0
-    while i < len(floats):
-        if i + 3 > len(floats):
-            break
-        idx = int(floats[i])
-        code = int(floats[i + 1])
-        n_par = int(floats[i + 2])
-        params = tuple(floats[i + 3 : i + 3 + n_par])
-        out[idx] = (code, params)
-        i += 3 + n_par
-    return out
-
-
-def _statsym_for(code: int, params: tuple[float, ...]) -> str:
-    """Symbolic AFNI label for one sub-brick's stat (``Ttest(1052)`` /
-    ``Ftest(4,1052)``). Returns ``"none"`` for non-stat sub-bricks."""
-    if code == _STAT_CODE_TTEST and len(params) == 1:
-        return f"Ttest({int(params[0])})"
-    if code == _STAT_CODE_FTEST and len(params) == 2:
-        return f"Ftest({int(params[0])},{int(params[1])})"
-    return "none"
-
-
-def _format_stataux_block(
-    stataux: dict[int, tuple[int, tuple[float, ...]]],
-    n_sub: int,
-) -> tuple[str, str]:
-    """Build ``BRICK_STATAUX`` (float list) and ``BRICK_STATSYM`` (string)
-    attribute payloads from a per-sub-brick stat-info dict."""
-    # STATAUX: flat list of (idx, code, n_par, *params) tuples.
-    stataux_floats: list[float] = []
-    for idx in sorted(stataux):
-        code, params = stataux[idx]
-        stataux_floats.extend([float(idx), float(code), float(len(params))])
-        stataux_floats.extend(float(p) for p in params)
-    # STATSYM: one entry per sub-brick, "none" for non-stat sub-bricks.
-    syms = [_statsym_for(*stataux[i]) if i in stataux else "none" for i in range(n_sub)]
-    return (
-        " " + "\n ".join(f"{v:g}" for v in stataux_floats),
-        ";".join(syms),
-    )
 
 
 #: The AFNI attributes concalc rewrites itself. Everything else in the source
@@ -258,62 +199,6 @@ def _read_brick_labels(img) -> list[str]:
         if m:
             return [s.strip() for s in m.group(1).split("~") if s.strip()]
     return []
-
-
-def _afni_bucket_extension(
-    labels: list[str],
-    stataux: dict[int, tuple[int, tuple[float, ...]]] | None = None,
-    idcode: str | None = None,
-):
-    """Like :func:`_afni_brick_labels_extension` but also carries per-sub-brick
-    statistical metadata so AFNI viewers can compute p-values live.
-
-    ``stataux`` is ``{brick_idx: (stat_code, params_tuple)}``. Sub-bricks that
-    aren't statistics (β coefficients, masks, etc.) are simply absent from
-    the dict and end up as ``"none"`` in BRICK_STATSYM.
-    """
-    import nibabel as nib
-
-    from fastfuncstuff.io.afni import _generate_afni_idcode
-
-    labs = "~".join(labels)
-    idc = idcode or _generate_afni_idcode()
-
-    parts = [
-        "<?xml version='1.0' ?>\n"
-        "<AFNI_attributes\n"
-        f'  self_idcode="{idc}"\n'
-        '  ni_form="ni_group" >\n',
-        "<AFNI_atr\n"
-        '  ni_type="String"\n'
-        '  ni_dimen="1"\n'
-        '  atr_name="BRICK_LABS" >\n'
-        f' "{labs}"\n'
-        "</AFNI_atr>\n",
-    ]
-
-    if stataux:
-        floats_str, sym_str = _format_stataux_block(stataux, len(labels))
-        n_floats = sum(3 + len(p) for _, p in stataux.values())
-        parts.append(
-            "<AFNI_atr\n"
-            '  ni_type="float"\n'
-            f'  ni_dimen="{n_floats}"\n'
-            '  atr_name="BRICK_STATAUX" >\n'
-            f"{floats_str}\n"
-            "</AFNI_atr>\n"
-        )
-        parts.append(
-            "<AFNI_atr\n"
-            '  ni_type="String"\n'
-            '  ni_dimen="1"\n'
-            '  atr_name="BRICK_STATSYM" >\n'
-            f' "{sym_str}"\n'
-            "</AFNI_atr>\n"
-        )
-
-    parts.append("</AFNI_attributes>\n\x00")
-    return nib.nifti1.Nifti1Extension(4, "".join(parts).encode("utf-8"))
 
 
 def _afni_brick_labels_extension(labels: list[str], idcode: str | None = None):
@@ -762,46 +647,24 @@ def _save_bucket(
     reference_img,
     stataux: dict[int, tuple[int, tuple[float, ...]]] | None = None,
 ) -> None:
-    """Write a 4D NIfTI with AFNI BRICK_LABS + BRICK_STATAUX + BRICK_STATSYM."""
-    import nibabel as nib
+    """Write the bucket with its recomputed BRICK_LABS / STATAUX / STATSYM.
 
-    if str(out_path).lower().endswith(".gii"):
-        # A surface bucket: labels and stat codes go into each array's metadata, and
-        # the file metadata -- mesh, geometry, the ClustSim tables -- comes from the
-        # input's (io/gifti.py).
-        from fastfuncstuff.io.afni import save_nifti
+    save_nifti keeps the rest of the input's AFNI extension -- the AFNI_CLUSTSIM_*
+    tables above all -- and replaces only the sub-brick metadata concalc owns
+    (_CONCALC_OWNED_ATRS); dropping the tables would quietly un-cluster-correct a
+    bucket that was. On a .gii they go into each array's metadata (io/gifti.py).
+    """
+    from fastfuncstuff.io.afni import save_nifti
 
-        with spinner(f"Writing {out_path.name}"):
-            save_nifti(
-                data_4d,
-                out_path,
-                header=reference_img.header,
-                brick_labels=labels,
-                brick_stataux=stataux,
-            )
-        return
-
-    affine = reference_img.affine
-    header = reference_img.header.copy()
-    header.set_data_dtype(np.float32)
-    header.set_data_shape(data_4d.shape)
-    new_img = nib.Nifti1Image(data_4d.astype(np.float32), affine, header)
-    # Strip pre-existing AFNI extensions; we re-add ours.
-    new_img.header.extensions[:] = [
-        ext for ext in (new_img.header.extensions or []) if ext.get_code() != 4
-    ]
-    new_img.header.extensions.append(_afni_bucket_extension(labels, stataux))
-    # concalc owns the sub-brick metadata it just recomputed and nothing else.
-    # The rest of the extension describes the dataset -- the AFNI_CLUSTSIM_*
-    # tables above all -- so it rides across; dropping it would quietly
-    # un-cluster-correct a bucket that was.
-    carried = carry_afni_atrs(reference_img.header, new_img.header, skip=_CONCALC_OWNED_ATRS)
-    if carried:
-        n_cs = sum(1 for c in carried if c.startswith("AFNI_CLUSTSIM"))
-        extra = f" (incl. {n_cs} ClustSim)" if n_cs else ""
-        print(f"   carried {len(carried)} AFNI attribute(s) across{extra}", flush=True)
     with spinner(f"Writing {out_path.name}"):
-        nib.save(new_img, str(out_path))
+        save_nifti(
+            data_4d.astype(np.float32, copy=False),
+            out_path,
+            header=reference_img.header,
+            affine=getattr(reference_img, "affine", None),
+            brick_labels=labels,
+            brick_stataux=stataux or {},
+        )
 
 
 def main() -> int:
@@ -985,14 +848,7 @@ def main() -> int:
     # Parse the input bucket's stat metadata so we can preserve per-sub-brick
     # dof info on the kept sub-bricks. Empty dict if absent — concalc still
     # writes correct STATAUX for the new contrast sub-bricks below.
-    input_stataux: dict[int, tuple[int, tuple[float, ...]]] = {}
-    for ext in stats_img.header.extensions or []:
-        if ext.get_code() == 4:
-            txt = ext.get_content()
-            if isinstance(txt, bytes):
-                txt = txt.decode("utf-8", errors="ignore")
-            input_stataux = _parse_stataux(txt)
-            break
+    input_stataux = read_brick_stataux(stats_img)
 
     if args.ols:
         vol_shape = stats_data.shape[:3]

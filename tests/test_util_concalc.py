@@ -159,46 +159,27 @@ def test_brick_labels_extension_round_trip(tmp_path):
 
 
 def test_stataux_parses_and_round_trips(tmp_path):
-    """STATAUX from an AFNI-style bucket is parsed, preserved across save/
-    load, and STATSYM matches the AFNI semicolon form."""
-    from fastfuncstuff.cli.util_concalc import (
-        _afni_bucket_extension,
-        _parse_stataux,
-    )
+    """concalc's bucket carries STATAUX through save/load, and STATSYM in the AFNI
+    semicolon form -- including the codes its own forked symbol table used to drop
+    (a z-score or chi-square brick came out as "none")."""
+    from fastfuncstuff.cli.util_concalc import _save_bucket
+    from fastfuncstuff.io.headers import read_brick_stataux
 
-    labels = [
-        "Full_Fstat",
-        "DI#0_Coef",
-        "DI#0_Tstat",
-        "FvH_Coef",
-        "FvH_Tstat",
-        "anyOf_Fstat",
-    ]
+    labels = ["Full_Fstat", "DI#0_Coef", "DI#0_Tstat", "FvH_Coef", "FvH_Z", "anyOf_Chisq"]
     stataux = {
         0: (4, (7.0, 1052.0)),  # Full_Fstat: Ftest(7,1052)
         2: (3, (1052.0,)),  # DI#0_Tstat: Ttest(1052)
-        4: (3, (1052.0,)),  # FvH_Tstat
-        5: (4, (4.0, 1052.0)),  # anyOf_Fstat
+        4: (5, ()),  # fizt: Zscore()
+        5: (6, (4.0,)),  # fict: Chisq(4)
     }
-
     arr = np.zeros((2, 2, 2, len(labels)), dtype=np.float32)
-    img = nib.Nifti1Image(arr, np.eye(4))
-    img.header.extensions.append(_afni_bucket_extension(labels, stataux))
     p = tmp_path / "bucket.nii.gz"
-    nib.save(img, p)
+    _save_bucket(p, arr, labels, nib.Nifti1Image(arr, np.eye(4)), stataux=stataux)
 
     loaded = nib.load(p)
-    txt = loaded.header.extensions[0].get_content()
-    if isinstance(txt, bytes):
-        txt = txt.decode("utf-8", errors="ignore")
-    parsed = _parse_stataux(txt)
-    assert parsed == stataux
-
-    # STATSYM should carry one entry per sub-brick, "none" for the
-    # non-stat ones.
-    assert "Ftest(7,1052)" in txt
-    assert "Ttest(1052)" in txt
-    assert ";none;" in txt  # at least one non-stat sub-brick separates them
+    assert read_brick_stataux(loaded) == stataux
+    txt = "".join(e.get_content().decode("utf-8", "ignore") for e in loaded.header.extensions)
+    assert '"Ftest(7,1052);none;Ttest(1052);none;Zscore();Chisq(4)"' in txt
 
 
 def test_legacy_brick_labs_form_still_readable(tmp_path):
