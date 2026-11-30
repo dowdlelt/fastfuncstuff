@@ -442,3 +442,38 @@ def test_residual_null_table_holds_its_false_positive_rate_where_one_acf_cannot(
         hits_a += big >= k_a
     assert 0.02 < hits_r / 600 < 0.085
     assert hits_a / 600 > 0.10
+
+
+def test_mps_null_batches_stay_under_the_verified_size(monkeypatch):
+    """Metal returned wrong null maps, silently, for 239k-voxel batches above ~512 maps
+    (tables ~50% small); free memory alone planned 2220."""
+    import types
+
+    import numpy as np
+    import torch
+
+    import fastfuncstuff.memory as M
+    from fastfuncstuff.stats.clustsim import MPS_MAX_BATCH_ELEMENTS, _plan_batch
+
+    monkeypatch.setattr(M, "get_available_memory", lambda device: 64 * 1024**3)
+    mask = np.ones(238823, bool)
+    sim = types.SimpleNamespace(
+        device=torch.device("mps"), mask=mask, bytes_per_field=lambda: 40 * mask.size
+    )
+    n = _plan_batch(sim, 10000)
+    assert n * mask.size <= MPS_MAX_BATCH_ELEMENTS and n >= 128
+    sim.device = torch.device("cpu")
+    assert _plan_batch(sim, 10000) > n  # the cap is Metal's alone
+
+
+def test_ols_null_memory_estimate_covers_t_to_z():
+    """The OLS null's peak is ~40 bytes per voxel per map (t, then t->z); 16 sized
+    batches 2.5x too big."""
+    import numpy as np
+    import torch
+
+    from fastfuncstuff.stats.group_ttest import OlsNull
+
+    y = torch.randn(16, 1000)
+    nl = OlsNull(y, np.ones((16, 1)), np.ones(1), n_iter=4, seed=0)
+    assert nl.bytes_per_map() >= 40 * 1000

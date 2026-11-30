@@ -468,8 +468,11 @@ class OlsNull:
         return float(np.exp(min(logn, 700.0)))
 
     def bytes_per_map(self) -> int:
-        """Device bytes one null map costs while it is built (t, proj, z)."""
-        return 4 * int(self._r.shape[1]) * (self.x.shape[1] + 3)
+        """Device bytes one null map costs while it is built: t (numerator, ``p``
+        projections, rss, se) and then t->z (asinh, floor, weight, an int64 index,
+        two table gathers). Measured 40 bytes per voxel at p=1 on CUDA; the old
+        ``p + 3`` words (16 bytes) sized Metal batches 2.5x too big."""
+        return 4 * int(self._r.shape[1]) * (self.x.shape[1] + 9)
 
     def t_maps(self, start: int, nb: int) -> Tensor:
         dev = self._r.device

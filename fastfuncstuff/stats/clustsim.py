@@ -656,6 +656,10 @@ def _simulate_on_device(
     return null
 
 
+# maps x mask voxels in one Metal null batch; see _plan_batch.
+MPS_MAX_BATCH_ELEMENTS = 2**26
+
+
 def _plan_batch(sim: NullFieldSimulator | ResidualNull, n_iter: int) -> int:
     """Fields per generation batch, from free memory on the target device."""
     from fastfuncstuff.memory import get_available_memory
@@ -671,6 +675,12 @@ def _plan_batch(sim: NullFieldSimulator | ResidualNull, n_iter: int) -> int:
         # with the batch.  Measured ~48 bytes per (volume x mask voxel).
         per_field = max(per_field, 48 * int(sim.mask.sum()))
     n = max(2, budget // max(per_field, 1))
+    if sim.device.type == "mps":
+        # Metal hands back wrong null maps, without raising, once a batch is large: on an
+        # M4 Max (torch 2.14) 239k-voxel batches of 512 maps matched the CPU, 1024 and
+        # 2048 went wrong part-way through, 4096 raised out-of-memory -- free memory said
+        # 2220 fit. Tables from such a batch were ~50% small. Half the largest verified.
+        n = min(n, max(2, MPS_MAX_BATCH_ELEMENTS // max(1, int(sim.mask.sum()))))
     return int(min(n, n_iter, 4096))
 
 
