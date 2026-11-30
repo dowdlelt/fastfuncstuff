@@ -103,23 +103,73 @@ def _parse_cpu_list(text: str) -> list[int]:
     return out
 
 
-def default_workers(cores: list[list[int]], threads: int, quota: float | None) -> int:
-    """How many ``threads``-wide workers fit in the cores and the container's CPU quota."""
-    usable = len(cores) if quota is None else min(len(cores), math.floor(quota))
-    return max(1, usable // threads)
+def l3_domains(
+    cores: list[list[int]], sysfs: str = "/sys/devices/system/cpu"
+) -> list[list[list[int]]]:
+    """``cores`` grouped by the last-level (L3) cache they share, in core order.
+
+    An EPYC 9555 has one 8-core L3 per CCD. A worker whose cores straddle two of them ran
+    ffs 10-25x slower on blipflip and 5-8x on allineate (epyc4-6), while AFNI and FSL
+    barely noticed: torch's many small parallel regions pay a cross-CCD barrier each time.
+    Without readable cache topology (macOS, some containers) every core is one domain."""
+    groups: dict[int, list[list[int]]] = {}
+    for core in cores:
+        key = -1
+        for idx in Path(f"{sysfs}/cpu{core[0]}/cache").glob("index*"):
+            try:
+                if (idx / "level").read_text().strip() == "3":
+                    key = min(_parse_cpu_list((idx / "shared_cpu_list").read_text()))
+                    break
+            except (OSError, ValueError):
+                continue
+        groups.setdefault(key, []).append(core)
+    return [groups[k] for k in sorted(groups, key=lambda k: min(groups[k][0]))]
 
 
-def core_slots(cores: list[list[int]], workers: int, threads: int) -> list[list[int]]:
-    """Disjoint logical-CPU sets, ``threads`` physical cores (plus siblings) per worker."""
+def _aligned_slots(domains: list[list[list[int]]], threads: int) -> list[list[list[int]]]:
+    return [d[i * threads : (i + 1) * threads] for d in domains for i in range(len(d) // threads)]
+
+
+def default_workers(
+    cores: list[list[int]],
+    threads: int,
+    quota: float | None,
+    domains: list[list[list[int]]] | None = None,
+) -> int:
+    """How many ``threads``-wide workers fit in the cores and the container's CPU quota,
+    each inside one L3 domain when ``threads`` fits in one (otherwise by core count)."""
+    fit = len(_aligned_slots(domains or [cores], threads)) or len(cores) // threads
+    if quota is not None:
+        fit = min(fit, math.floor(quota) // threads)
+    return max(1, fit)
+
+
+def core_slots(
+    cores: list[list[int]],
+    workers: int,
+    threads: int,
+    domains: list[list[list[int]]] | None = None,
+) -> list[list[int]]:
+    """Disjoint logical-CPU sets, ``threads`` physical cores (plus siblings) per worker,
+    each within one L3 domain while enough such slots exist; past that, consecutive cores
+    in domain order (some slots then straddle a cache boundary, see ``straddles``)."""
     if workers * threads > len(cores):
         raise ValueError(
             f"{workers} workers x {threads} threads needs {workers * threads} physical cores; "
             f"{len(cores)} are available"
         )
-    return [
-        sorted(c for core in cores[i * threads : (i + 1) * threads] for c in core)
-        for i in range(workers)
-    ]
+    domains = domains or [cores]
+    aligned = _aligned_slots(domains, threads)
+    if workers > len(aligned):
+        flat = [core for d in domains for core in d]
+        aligned = [flat[i * threads : (i + 1) * threads] for i in range(workers)]
+    return [sorted(c for core in slot for c in core) for slot in aligned[:workers]]
+
+
+def straddles(slot: list[int], domains: list[list[list[int]]]) -> bool:
+    """Whether a slot's CPUs come from more than one L3 domain."""
+    owner = {c: i for i, d in enumerate(domains) for core in d for c in core}
+    return len({owner.get(c) for c in slot}) > 1
 
 
 def thread_env(threads: int) -> dict[str, str]:
@@ -139,15 +189,25 @@ def launch(argv: list[str], workers: int | None, threads: int, device: str, max_
         )
     cores = full_cpu_cores()
     quota = cgroup_cpu_quota()
-    n = workers or default_workers(cores, threads, quota)
+    domains = l3_domains(cores)
+    n = workers or default_workers(cores, threads, quota, domains)
     if quota is not None and n * threads > quota:
         raise SystemExit(f"{n} x {threads} threads exceeds the CPU quota of {quota:g}")
-    slots = core_slots(cores, n, threads)
+    slots = core_slots(cores, n, threads, domains)
+    if split := sum(straddles(s, domains) for s in slots):
+        print(
+            f"warning: {split} of {n} workers straddle an L3 cache boundary and will time ffs "
+            f"slow; L3 domains here hold {sorted({len(d) for d in domains})} cores, so pick "
+            "-threads dividing that, or fewer -workers",
+            flush=True,
+        )
     share = math.ceil(max_units / n) if max_units < 10**9 else max_units
     # The MATLAB memory guard is per process; split the host's budget between workers.
     matlab_gb = float(os.environ.get("FFS_MATLAB_MAX_GB") or 160) / n
     print(
-        f"{n} workers x {threads} threads (quota {quota or 'none'}, {len(cores)} cores)", flush=True
+        f"{n} workers x {threads} threads (quota {quota or 'none'}, {len(cores)} cores in "
+        f"{len(domains)} L3 domains)",
+        flush=True,
     )
 
     procs = []

@@ -374,3 +374,38 @@ def test_submit_sends_keep_files_and_leaves_host_outputs(tmp_path):
     dest = ingest(wl, root, bundle)
     (res,) = Worklist(dest / "worklist.sqlite").results("warp_pair")
     assert res["truth.dice_mean_ants"] == 0.7
+
+
+def _l3_sysfs(tmp_path, n_cores, per_l3):
+    """1-thread cores, ``per_l3`` to an L3 (an EPYC CCD), with an L2 index to skip past."""
+    for c in range(n_cores):
+        lo = c // per_l3 * per_l3
+        for idx, level, shared in ((2, 2, str(c)), (3, 3, f"{lo}-{lo + per_l3 - 1}")):
+            d = tmp_path / f"cpu{c}" / "cache" / f"index{idx}"
+            d.mkdir(parents=True)
+            (d / "level").write_text(f"{level}\n")
+            (d / "shared_cpu_list").write_text(shared + "\n")
+    return str(tmp_path)
+
+
+def test_slots_stay_inside_one_l3_domain(tmp_path):
+    """epyc4-6 handed workers 6 cores from a pod cpuset starting at 9: 15-20, 21-26 ... all
+    straddled two 8-core CCDs, and ffs timed 10-25x slow on them (blipflip timeouts)."""
+    from fastfuncstuff.benchmark.workers import l3_domains, straddles
+
+    sysfs = _l3_sysfs(tmp_path, n_cores=32, per_l3=8)
+    cores = [[c] for c in range(9, 32)]  # pod cpuset starts mid-CCD
+    domains = l3_domains(cores, sysfs)
+    assert [len(d) for d in domains] == [7, 8, 8]
+    assert default_workers(cores, 6, None, domains) == 3  # one per domain
+    assert default_workers(cores, 4, None, domains) == 5  # 1 + 2 + 2
+    assert default_workers(cores, 3, None, domains) == 6  # 2 + 2 + 2, where 23 // 3 = 7
+    slots = core_slots(cores, 3, 6, domains)
+    assert slots == [list(range(9, 15)), list(range(16, 22)), list(range(24, 30))]
+    assert not any(straddles(s, domains) for s in slots)
+    # More workers than aligned slots: still placed, but the overflow straddles.
+    over = core_slots(cores, 7, 3, domains)
+    assert sum(straddles(s, domains) for s in over) >= 1
+    # Wider than any domain: plain core count, no crash.
+    assert default_workers(cores, 12, None, domains) == 1
+    assert l3_domains(cores, str(tmp_path / "nowhere")) == [cores]
