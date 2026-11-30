@@ -212,3 +212,22 @@ def test_metadata_records_the_plan(library):
     assert meta["mode"] == "joint" and meta["enabled"] == [True]
     assert res.hrf_metadata["task_column_labels"] == ["blk", "blk_ON", "blk_OFF"]
     json.dumps(res.hrf_metadata["oso"])
+
+
+def test_voxelwise_refit_honours_chunk_size(library, monkeypatch):
+    # the per-HRF-group refit and the canonical fit planned their own chunks and
+    # dropped the caller's -chunk_size, so a user capping memory had no say
+    import fastfuncstuff.design.hrf_selection as hs
+
+    sizes = []
+    real = hs.fit_glm
+
+    def spy(data, *a, **kw):
+        if kw.get("extra_regressors") is not None:  # canonical fit + voxelwise refit
+            sizes.append(min(int(data.shape[0]), kw.get("chunk_size") or 10**9))
+        return real(data, *a, **kw)
+
+    monkeypatch.setattr(hs, "fit_glm", spy)
+    data, run_starts, events, onset_matrix = _synth(library, 3, [1.0, 0.0, 0.0], n_voxels=40)
+    _fit(library, data, run_starts, events, onset_matrix, chunk_size=7)
+    assert len(sizes) > 2 and max(sizes) <= 7

@@ -1686,6 +1686,7 @@ def fit_glm_hrf_library_with_xval(
             device=device,
             verbose=False,
             preload_data_to_device=(data.device == device),  # Stream chunks if data on CPU
+            chunk_size=chunk_size,
         )
         if verbose:
             assert canonical_glm_results.r2 is not None  # fit_glm always computes r2
@@ -1954,16 +1955,20 @@ def _fit_voxelwise_hrf(
             device=device,
         )
 
-        # Chunk within HRF group if too large (to avoid OOM)
-        # Use smaller chunks for GPU to prevent memory issues
-        max_voxels_per_chunk = estimate_chunk_size(
-            n_voxels=n_group_voxels,
-            n_timepoints=n_timepoints,
-            n_regressors=n_stim_cols + nuisance_design.shape[1],
-            device=device,
-            operation="glm",
-            max_chunk_size=n_group_voxels,
-            empty_cache=False,
+        # Chunk within HRF group if too large (to avoid OOM). A caller's chunk_size
+        # (-chunk_size) wins over the planner, as in the selection pass before it.
+        max_voxels_per_chunk = (
+            min(int(chunk_size), n_group_voxels)
+            if chunk_size
+            else estimate_chunk_size(
+                n_voxels=n_group_voxels,
+                n_timepoints=n_timepoints,
+                n_regressors=n_stim_cols + nuisance_design.shape[1],
+                device=device,
+                operation="glm",
+                max_chunk_size=n_group_voxels,
+                empty_cache=False,
+            )
         )
         n_chunks = (n_group_voxels + max_voxels_per_chunk - 1) // max_voxels_per_chunk
 
