@@ -31,6 +31,13 @@ def test_no_torch_device_of_args_device():
     assert bad == []
 
 
+def test_no_hand_rolled_backend_setup():
+    # parse_device_arg + configure_torch_backends by hand dropped the cpu,N
+    # thread override in ffs_phasereg; setup_device is the one place that wires it.
+    bad = [p.name for p in _cli_sources() if "configure_torch_backends(" in p.read_text()]
+    assert bad == []
+
+
 def test_no_hand_rolled_device_flag():
     pat = re.compile(r"""add_argument\(\s*["']-device["']""")
     bad = [

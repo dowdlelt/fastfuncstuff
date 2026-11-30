@@ -520,8 +520,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from fastfuncstuff.cli_utils import (
             input_nifti_ext,
-            parse_device_arg,
             parse_prefix,
+            setup_device,
         )
         from fastfuncstuff.io.afni import (
             from_voxel_major,
@@ -531,7 +531,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         from fastfuncstuff.io.headers import nifti_shape, read_nifti_header
         from fastfuncstuff.phasereg.core import phase_regress
-        from fastfuncstuff.utils import configure_torch_backends, get_device  # noqa: F401
     except ImportError as e:
         print(f"ERROR: Could not import fastfuncstuff: {e}", file=sys.stderr)
         return 1
@@ -540,8 +539,7 @@ def main(argv: list[str] | None = None) -> int:
     args.prefix = pfx.stem
     nii_ext = pfx.nifti_ext
 
-    device, _, _ = parse_device_arg(args.device)
-    configure_torch_backends(device)
+    device = setup_device(args.device)
 
     if args.verb >= 1:
         print(f"\n{'=' * 70}")
