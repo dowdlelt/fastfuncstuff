@@ -83,3 +83,23 @@ for k in tabs["cpu"]:
         )
     except Exception as e:
         print("table", k, type(a), e)
+
+if REAL:
+    # The tables are clustered on the CPU either way; only the null maps come from the
+    # device, in batches sized from free memory (up to 4096 maps, ~1e9 elements here).
+    from fastfuncstuff.stats.clustsim import _plan_batch
+
+    print(
+        f"batch the planner picks on {dev.type}: {_plan_batch(PermutationFields(nd, mask), NITER)}"
+    )
+    zc_all = nc(0, 4096)
+    for nb in (512, 1024, 2048, 4096):
+        zd = nd(0, nb).cpu()
+        diff = (zc_all[:nb] - zd).abs().amax(1)
+        bad = torch.nonzero(diff > 1e-3).flatten()
+        first = int(bad[0]) if len(bad) else None
+        print(
+            f"batch {nb:5d} ({nb * zd.shape[1] / 2**24:5.1f} x 2**24 elements): "
+            f"max|diff| {float(diff.max()):.3g}, rows off {len(bad)}, first {first}"
+        )
+        del zd
