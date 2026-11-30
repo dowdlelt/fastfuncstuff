@@ -184,15 +184,25 @@ class DeconvolveCheck(Check):
 
         threads = cpu_threads()
         if self.with_reference:
-            t_ref = timed(
-                [
-                    "3dDeconvolve", "-overwrite", "-force_TR", f"{tr_f:g}",
-                    "-input", str(scaled), "-mask", str(mask), "-polort", str(design.polort),
-                    "-float", "-noFDR", *stim_args, *iresp_args,
-                    "-bucket", str(ref_dir / "stats.nii.gz"),
-                ],
-                work, log, timeout_s=self.timeout_s,
-            )  # fmt: skip
+            try:
+                t_ref = timed(
+                    [
+                        "3dDeconvolve", "-overwrite", "-force_TR", f"{tr_f:g}",
+                        "-input", str(scaled), "-mask", str(mask), "-polort", str(design.polort),
+                        "-float", "-noFDR", *stim_args, *iresp_args,
+                        "-bucket", str(ref_dir / "stats.nii.gz"),
+                    ],
+                    work, log, timeout_s=self.timeout_s,
+                )  # fmt: skip
+            except RuntimeError as e:
+                # Collinear TENT columns (events locked to each other, ds000031 breathe
+                # in/out) have no unique betas, so there is nothing to compare; -GOFORIT
+                # would only make 3dDeconvolve pick one arbitrary solution.
+                if "GOFORIT" in str(e):
+                    raise NotApplicableError(
+                        "TENT design collinear (3dDeconvolve matrix warnings)"
+                    ) from e
+                raise
             res.timings.append(("ref", "cpu", t_ref, threads))
             res.artifacts.append((ref_dir / "stats.nii.gz", "regenerable"))
             res.provenance["ref"] = {

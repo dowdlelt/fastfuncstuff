@@ -24,6 +24,7 @@ from .fwhm import prepare_residuals
 
 MAX_MASK_VOXELS = 400_000  # guard CPU 3dLocalACF against ultra-high-res whole-brain runs
 MAX_TIMEPOINTS = 120
+MIN_TIMEPOINTS = 39  # 3dLocalACF.c refuses shorter series (ERROR_exit at nt < 39)
 NBHD = "SPHERE(-6.5)"
 BRICK_NAMES = ("a", "b", "c", "fwhm", "fwqm")
 
@@ -80,6 +81,10 @@ class LocalAcfCheck(Check):
             raise NotApplicableError(f"mask {n_mask} voxels > {MAX_MASK_VOXELS} cap for 3dLocalACF")
 
         nt = int(nib.Nifti1Image.from_filename(str(resid)).shape[3])
+        if self.with_reference and nt < MIN_TIMEPOINTS:
+            raise NotApplicableError(
+                f"{nt} residual volumes < {MIN_TIMEPOINTS} (3dLocalACF minimum)"
+            )
         if nt > MAX_TIMEPOINTS:
             resid_sub = work / f"resid_{MAX_TIMEPOINTS}.nii.gz"
             timed(

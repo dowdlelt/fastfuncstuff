@@ -185,6 +185,10 @@ def test_localacf_mask_cap_and_ffs_only(tmp_path, monkeypatch):
     res = chk.run({}, {}, tmp_path / "la_ok", "cpu")
     assert [t[0] for t in res.timings] == ["ffs"]
     assert res.metrics["reference"]["n_mask_voxels"] == pytest.approx(512.0)
+    # 3dLocalACF refuses < 39 volumes (Forest mb3R2, 27): not applicable, not a failure.
+    chk.with_reference = True
+    with pytest.raises(NotApplicableError, match="3dLocalACF minimum"):
+        chk.run({}, {}, tmp_path / "la_short", "cpu")
 
 
 def test_nwarp_label_dice_and_ffs_only_run(tmp_path, monkeypatch):
