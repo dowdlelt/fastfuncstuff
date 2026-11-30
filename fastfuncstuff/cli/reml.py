@@ -75,9 +75,6 @@ try:
         trim_spec_from_args,
         xmat_nuisance_per_run,
     )
-    from fastfuncstuff.design.builder import (
-        create_onset_matrix_microtime,
-    )
     from fastfuncstuff.design.stim_vec import (
         add_stim_vec_arguments,
         append_stim_vecs_to_task_design,
@@ -3062,16 +3059,6 @@ def main():
                 f"  {len(unique_hrfs)} unique HRFs across {hrf_indices_obj.numel():,} volume voxels"
             )
 
-        # The onset matrix is built AFTER the library is resolved: a
-        # duration-convolved library carries the boxcar itself, so its design
-        # has to start from impulses here too, not only in the builder call.
-        print()
-        print("Building onset matrix at microtime resolution...")
-        onset_matrix_micro = create_onset_matrix_microtime(
-            all_onsets, run_starts, tr, n_timepoints, args.microtime_dt, model_durations, device
-        )
-        print(f"  Onset matrix shape: {onset_matrix_micro.shape}")
-
         # Build task design matrix using refactored function
         print()
         from fastfuncstuff.cli_utils import build_task_design_from_args
@@ -3084,7 +3071,6 @@ def main():
             n_basis=n_basis,
             all_onsets=all_onsets,
             stim_durations=model_durations,
-            onset_matrix_micro=onset_matrix_micro,
             n_conditions=n_conditions,
             n_timepoints=n_timepoints,
             run_starts=run_starts,

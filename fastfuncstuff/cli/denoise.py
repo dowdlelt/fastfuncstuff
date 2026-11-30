@@ -95,9 +95,6 @@ try:
         estimate_noise_component_caps_per_run,
         fit_denoising_model,
     )
-    from fastfuncstuff.design.builder import (
-        create_onset_matrix_microtime,
-    )
     from fastfuncstuff.design.hrf_selection import load_nuisance_file  # noqa: F401
     from fastfuncstuff.design.stim_vec import (
         add_stim_vec_arguments,
@@ -2546,18 +2543,6 @@ def main():
         args, all_onsets, args.tr, args.microtime_offset, verbose=True
     )
 
-    # Build onset matrix at microtime resolution (shared function ensures
-    # grid-consistent bin placement matching convolve_hrf_microtime)
-    onset_matrix_micro = create_onset_matrix_microtime(
-        all_onsets=all_onsets,
-        run_starts=run_starts,
-        tr=args.tr,
-        n_timepoints=n_timepoints,
-        microtime_dt=args.microtime_dt,
-        stim_durations=model_durations,
-        device=device,
-    )
-
     # Build design matrix based on HRF model
     from fastfuncstuff.cli_utils import build_task_design_from_args
 
@@ -2569,7 +2554,6 @@ def main():
         n_basis=n_basis,
         all_onsets=all_onsets,
         stim_durations=model_durations,
-        onset_matrix_micro=onset_matrix_micro,
         n_conditions=n_conditions,
         n_timepoints=n_timepoints,
         run_starts=run_starts,

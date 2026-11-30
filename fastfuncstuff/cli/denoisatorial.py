@@ -885,22 +885,6 @@ def build_task_designs(
     """
     from fastfuncstuff.cli_utils import build_task_design_from_args
 
-    bins_per_tr = int(np.round(tr / microtime_dt))
-    n_microtime = n_timepoints * bins_per_tr
-    onset_matrix_micro = torch.zeros((n_microtime, n_conditions), device=device)
-
-    for cond_idx in range(n_conditions):
-        duration_bins = max(1, int(np.round(durations[cond_idx] / microtime_dt)))
-        for run_idx in range(len(run_starts)):
-            run_start_micro = run_starts[run_idx] * bins_per_tr
-            for onset_time in all_onsets[cond_idx][run_idx]:
-                onset_bin = run_start_micro + int(np.round(onset_time / microtime_dt))
-                if onset_bin < n_microtime:
-                    onset_matrix_micro[
-                        onset_bin : min(onset_bin + duration_bins, n_microtime),
-                        cond_idx,
-                    ] = 1.0
-
     return build_task_design_from_args(
         hrf_model_name=hrf_model_name,
         is_fir_model=is_fir_model,
@@ -909,7 +893,6 @@ def build_task_designs(
         n_basis=n_basis,
         all_onsets=all_onsets,
         stim_durations=durations,
-        onset_matrix_micro=onset_matrix_micro,
         n_conditions=n_conditions,
         n_timepoints=n_timepoints,
         run_starts=run_starts,

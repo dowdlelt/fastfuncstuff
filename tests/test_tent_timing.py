@@ -95,7 +95,6 @@ def _glm_family_design(model, bot, top, n_basis, onsets, run_starts, n_tp, tr=2.
         n_basis,
         onsets,
         [0.0] * len(onsets),
-        torch.zeros(1),
         len(onsets),
         n_tp,
         run_starts,
@@ -139,7 +138,7 @@ def test_convolved_model_microtime_offset_shifts_the_regressor():
     from fastfuncstuff.cli_utils import build_task_design_from_args
 
     def spmg1(onset, **kw):
-        args = ([[np.array([onset])]], [0.0], torch.zeros(1), 1, 40, [0], 2.0, 0.1, CPU)
+        args = ([[np.array([onset])]], [0.0], 1, 40, [0], 2.0, 0.1, CPU)
         design, _ = build_task_design_from_args("SPMG1", False, None, None, 1, *args, **kw)
         return design[:, 0]
 

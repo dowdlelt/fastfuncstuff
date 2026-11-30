@@ -4835,7 +4835,6 @@ def build_task_design_from_args(
     n_basis: int | None,
     all_onsets: list,
     stim_durations: list[float],
-    onset_matrix_micro: torch.Tensor,
     n_conditions: int,
     n_timepoints: int,
     run_starts: list[int],
@@ -4870,8 +4869,6 @@ def build_task_design_from_args(
         Number of basis functions, required if is_fir_model
     all_onsets : list
         List of [condition][run] onset arrays
-    onset_matrix_micro : torch.Tensor
-        Onset matrix at microtime resolution (n_microtime, n_conditions)
     n_conditions : int
         Number of conditions
     n_timepoints : int
