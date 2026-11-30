@@ -75,7 +75,7 @@ def test_report_latest_run_per_unit_and_chain_speedup(tmp_path):
     wl.db.commit()
     wl.close()
 
-    allruns, df, tim = load_check(root, "toy")
+    allruns, df, tim = load_check(root, "toy", include_stale=True)
     assert len(allruns) == 4 and len(df) == 3
     one = df.set_index("unit_id").loc[ids[0]]
     assert one["truth.err_ffs"] == 0.2 and one["host"] == "epyc"  # the latest run counts
@@ -91,7 +91,7 @@ def test_report_latest_run_per_unit_and_chain_speedup(tmp_path):
     import matplotlib
 
     matplotlib.use("Agg")
-    s = build_section(root, "toy", SPEC, out)
+    s = build_section(root, "toy", SPEC, out, include_stale=True)
     assert s is not None and s["mixed"]
     for stem in [f["stem"] for f in s["acc"] + s["tim"]]:
         for ext in ("svg", "pdf", "csv"):
@@ -164,7 +164,7 @@ def test_accuracy_prefers_a_complete_run_over_a_later_ffs_only_one(tmp_path):
     )
     wl.db.commit()
     wl.close()
-    allruns, df, tim = load_check(root, "toy")
+    allruns, df, tim = load_check(root, "toy", include_stale=True)
     assert len(allruns) == 2 and df.iloc[0]["truth.err_ffs"] == 0.2
     assert set(tim.device) == {"cpu", "cuda"}
 
@@ -344,3 +344,29 @@ def test_new_synthesis_figures_and_ecdf(tmp_path):
         assert (out / f"coh_test.{ext}").stat().st_size > 0
     coh_csv = pd.read_csv(out / "coh_test.csv")
     assert "pair_hd95_med" in coh_csv.columns and coh_csv["pair_hd95_med"].notna().all()
+
+
+def test_default_report_shows_current_code_only_and_drops_split_worker_timings(tmp_path):
+    """The report is the evidence the code works: runs on older tool code, and timings
+    from a worker straddling two EPYC CCDs (10-25x slow on epyc4-6), must not appear."""
+    from fastfuncstuff.benchmark.report import l3_split
+
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": s}, ["x"]) for s in ("01", "02", "03")])
+    ids = [wl.claim_next()["id"] for _ in range(3)]
+    epyc = "AMD EPYC 9555 64-Core Processor"
+    _run(wl, ids[0], "oldsha00", 5.0, "cpu", epyc)  # old code, gone from the report
+    for uid, cpus in ((ids[1], "9,10,11,12,13,14"), (ids[2], "15,16,17,18,19,20")):
+        _run(wl, uid, "newsha00", 0.2, "cpu", epyc)
+        wl.record_provenance(uid, "worker", {"cpus": cpus})
+        wl.record_provenance(uid, "host", {"n_physical_cores": 128})
+    wl.db.execute("UPDATE units SET finished_at = finished_at + 1 WHERE id != ?", (ids[0],))
+    wl.db.commit()
+    wl.close()
+    allruns, df, tim = load_check(root, "toy")
+    assert sorted(df.unit_id) == ids[1:] and not df.stale.any()
+    assert set(tim.unit_id) == {ids[1]}  # 15-20 spans cores 8-15 and 16-23
+    assert l3_split("9,10,11,137,138,139", epyc, 128) is False  # siblings above 128
+    assert l3_split("15,16", "Intel Xeon", None) is False  # unknown topology: kept
+    assert l3_split("15,16", epyc, 128, recorded="False") is False  # a recorded flag wins

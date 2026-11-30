@@ -26,13 +26,21 @@ def worker_info() -> dict:
     import os
     import socket
 
-    from .workers import allowed_cpus
+    from .workers import allowed_cpus, full_cpu_cores, l3_domains, straddles
 
+    cpus = os.environ.get("FFS_BENCH_CPUS")
+    try:  # the report drops timings from a worker split across L3 caches
+        split = bool(cpus) and straddles(
+            [int(c) for c in cpus.split(",")], l3_domains(full_cpu_cores())
+        )
+    except (OSError, ValueError):
+        split = None
     return {
         "hostname": socket.gethostname(),
         "worker": os.environ.get("FFS_BENCH_WORKER", "0/1"),
-        "cpus": os.environ.get("FFS_BENCH_CPUS") or ",".join(map(str, sorted(allowed_cpus()))),
+        "cpus": cpus or ",".join(map(str, sorted(allowed_cpus()))),
         "threads": int(os.environ.get("OMP_NUM_THREADS") or 0) or None,
+        "l3_split": split,
     }
 
 
@@ -363,6 +371,12 @@ def main(argv: list[str] | None = None) -> int:
         "Without -tools nothing refits: only tools the units have not run yet (a tool "
         "newly added to the check) run on the next -run.",
     )
+    p.add_argument(
+        "-include_stale",
+        action="store_true",
+        help="-report: also show runs on tool code that has changed since (hollow) and "
+        "timings from workers split across L3 caches. Default: current code only.",
+    )
     act.add_argument(
         "-report",
         metavar="DIR",
@@ -576,7 +590,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.report:
         from .report import build_report
 
-        print(build_report(args.root, Path(args.report), args.checks or None))
+        print(build_report(args.root, Path(args.report), args.checks or None, args.include_stale))
     elif args.results:
         from .hostset import hostsets
 

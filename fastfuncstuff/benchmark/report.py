@@ -30,7 +30,7 @@ from .report_spec import Metric, ReportSpec
 
 PROV_KEYS = {
     "host": ("cpu_model", "gpu", "n_physical_cores"),
-    "worker": ("threads", "hostname"),
+    "worker": ("threads", "hostname", "cpus", "l3_split"),
     "ffs": ("ffs_sha",),
     "scorer": ("check_hash",),  # recorded from 2026-11-28; older units show "?"
     "run": ("sides",),  # "ffs" for an ffs-only run (work -run -sides ffs)
@@ -92,7 +92,16 @@ def _read_db(path: Path, check: str, host: str) -> tuple[pd.DataFrame, pd.DataFr
     wide = met.pivot_table(index="unit_id", columns="key", values="value", aggfunc="first")
     units = units.set_index("unit_id").join(prov).join(wide).reset_index()
     units.insert(0, "host", host)
-    for c in ("host.cpu_model", "host.gpu", "ffs.ffs_sha", "worker.threads", "scorer.check_hash"):
+    for c in (
+        "host.cpu_model",
+        "host.gpu",
+        "host.n_physical_cores",
+        "ffs.ffs_sha",
+        "worker.threads",
+        "worker.cpus",
+        "worker.l3_split",
+        "scorer.check_hash",
+    ):
         if c not in units:
             units[c] = None
     tim = tim.merge(
@@ -194,10 +203,40 @@ def code_changed(old: str | None, new: str | None, files: tuple[str, ...]) -> bo
     return r.returncode != 0
 
 
+# Cores per L3 cache, for runs recorded before workers logged ``l3_split`` themselves.
+L3_CORES = {"AMD EPYC 9555": 8}
+
+
+def l3_split(cpus: object, cpu_model: object, n_physical: object, recorded: object = None) -> bool:
+    """Whether a pinned worker's cores spanned more than one L3 cache domain.
+
+    ffs timed 10-25x slow on such workers (epyc4-6 blipflip, allineate) while the
+    references barely changed, so their timings measure placement, not the code. Runs
+    from 2026-11-30 record it (``worker.l3_split``); older EPYC runs are judged from the
+    CPU list: physical cores number below ``n_physical`` (SMT siblings sit above)."""
+    if recorded is not None and not (isinstance(recorded, float) and np.isnan(recorded)):
+        return str(recorded).lower() in ("true", "1")
+    size = next((n for k, n in L3_CORES.items() if k in str(cpu_model)), None)
+    if size is None or not isinstance(cpus, str) or not cpus:
+        return False
+    try:
+        nphys = int(float(n_physical))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        nphys = 10**9
+    phys = {int(c) for c in cpus.split(",") if c.strip()}
+    phys = {c for c in phys if c < nphys} or phys
+    return len({c // size for c in phys}) > 1
+
+
 def load_check(
-    root: Path, check: str, code: tuple[str, ...] = ()
+    root: Path, check: str, code: tuple[str, ...] = (), include_stale: bool = False
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """(all runs wide, one row per unit (latest run), timings long over all runs)."""
+    """(all runs wide, one row per unit (latest run), timings long over the runs kept).
+
+    By default the report shows the code as it is: runs on tool code that has changed
+    since are dropped from accuracy and timing alike (a unit with only such runs drops
+    out until it is rerun), and so are timings from workers that straddled an L3 domain.
+    ``include_stale`` keeps every run, old ones flagged ``stale`` (drawn hollow)."""
     runs, tims = [], []
     for host, path in worklist_files(root):
         u, t = _read_db(path, check, host)
@@ -207,10 +246,33 @@ def load_check(
     if not runs:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     allruns = pd.concat(runs, ignore_index=True).copy()
-    # Accuracy comes from the latest complete run; an ffs-only run (no reference judges)
-    # counts only when nothing complete exists. Every run still feeds the timings.
+    tim = pd.concat(tims, ignore_index=True)
     if "run.sides" not in allruns:
         allruns = allruns.assign(**{"run.sides": None})
+    # Stale: the run's tool code differs from the newest code any run used (commit date
+    # first; a commit git does not know falls back to when its runs finished).
+    shas = [s for s in allruns["ffs.ffs_sha"].dropna().unique() if isinstance(s, str)]
+    last = allruns.groupby("ffs.ffs_sha").finished_at.max()
+    head = max(shas, key=lambda s: (commit_time(s), last[s])) if shas else None
+    tool_entries = tool_code(tuple(code))
+    files = code_files(tool_entries) if tool_entries else ()
+    allruns["stale"] = [
+        code_changed(s if isinstance(s, str) else None, head, files) if files else s != head
+        for s in allruns["ffs.ffs_sha"]
+    ]
+    if not include_stale:
+        fresh = allruns.loc[~allruns.stale, ["host", "unit_id"]]
+        split = allruns[[l3_split(c, m, n, r) for c, m, n, r in zip(
+            allruns["worker.cpus"], allruns["host.cpu_model"],
+            allruns["host.n_physical_cores"], allruns["worker.l3_split"], strict=False)]]  # fmt: skip
+        keep = fresh.merge(split[["host", "unit_id"]], how="left", indicator=True)
+        keep = keep[keep._merge == "left_only"].drop(columns="_merge")
+        tim = tim.merge(keep, on=["host", "unit_id"])
+        allruns = allruns[~allruns.stale].copy()
+        if allruns.empty:
+            return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+    # Accuracy comes from the latest complete run; an ffs-only run (no reference judges)
+    # counts only when nothing complete exists. Every kept run still feeds the timings.
     complete = allruns["run.sides"].fillna("all").eq("all")
     latest = (
         allruns.assign(_c=complete)
@@ -219,19 +281,7 @@ def load_check(
         .drop(columns="_c")
         .copy()
     )
-    # A unit whose latest run predates a change to the tool's code is drawn hollow.
-    shas = [s for s in latest["ffs.ffs_sha"].dropna().unique() if isinstance(s, str)]
-    # commit date first; a commit git does not know falls back to when its runs finished
-    last = latest.groupby("ffs.ffs_sha").finished_at.max()
-    head = max(shas, key=lambda s: (commit_time(s), last[s])) if shas else None
-    tool_entries = tool_code(tuple(code))
-    files = code_files(tool_entries) if tool_entries else ()
-    stale_flags = [
-        code_changed(s if isinstance(s, str) else None, head, files) if files else s != head
-        for s in latest["ffs.ffs_sha"]
-    ]
-    latest = latest.assign(stale=stale_flags)
-    return allruns, latest.sort_values("unit_id").reset_index(drop=True), pd.concat(tims)
+    return allruns, latest.sort_values("unit_id").reset_index(drop=True), tim
 
 
 def metric_long(df: pd.DataFrame, m: Metric, spec: ReportSpec) -> pd.DataFrame:
@@ -1942,8 +1992,10 @@ def _headline_summary(df: pd.DataFrame, spec: ReportSpec) -> dict[str, str]:
     return {"text": main, "sub": short_lbl}
 
 
-def build_section(root: Path, check: str, spec: ReportSpec, out: Path) -> dict | None:
-    allruns, df, tim = load_check(root, check, spec.code)
+def build_section(
+    root: Path, check: str, spec: ReportSpec, out: Path, include_stale: bool = False
+) -> dict | None:
+    allruns, df, tim = load_check(root, check, spec.code, include_stale)
     if df.empty:
         return None
     pal = _palette(df.dataset)
@@ -2044,7 +2096,9 @@ def build_section(root: Path, check: str, spec: ReportSpec, out: Path) -> dict |
     }  # fmt: skip
 
 
-def build_report(root: Path, out: Path, checks: list[str] | None = None) -> Path:
+def build_report(
+    root: Path, out: Path, checks: list[str] | None = None, include_stale: bool = False
+) -> Path:
     import jinja2
 
     from .checks import CHECKS
@@ -2059,7 +2113,7 @@ def build_report(root: Path, out: Path, checks: list[str] | None = None) -> Path
         if spec is None:
             print(f"{n}: no report spec, skipped")
             continue
-        s = build_section(root, n, spec, out)
+        s = build_section(root, n, spec, out, include_stale)
         if s is None:
             print(f"{n}: no finished units")
             continue
