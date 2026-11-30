@@ -104,13 +104,17 @@ def gpu_busy(device: str, min_free_gb: float = 6.0, util_pct: float = 20.0) -> s
     q = ["nvidia-smi", f"--id={idx}", "--query-gpu=utilization.gpu,memory.used,memory.total",
          "--format=csv,noheader,nounits"]  # fmt: skip
     samples = []
-    for _ in range(5):
+    for i in range(5):
         try:
             out = subprocess.run(q, capture_output=True, text=True, timeout=30).stdout
             u, used, total = (float(x) for x in out.strip().split(","))
         except (OSError, ValueError, subprocess.TimeoutExpired):
             return None
         samples.append((u, used, total))
+        # An idle first look ends it: the 10 s confirmation is for a busy-looking card,
+        # and paying it before every unit cost ~40 min over one night's Wave-2 sweep.
+        if i == 0 and u < util_pct and (total - used) / 1024 >= min_free_gb:
+            return None
         time.sleep(2)
     util = min(s[0] for s in samples)
     free_gb = (samples[-1][2] - samples[-1][1]) / 1024

@@ -392,3 +392,26 @@ def test_progress_counts_medians_and_flags_a_hung_unit(tmp_path):
     text = format_progress(list(rows.values()))
     assert "<- slow" in text  # 500 s running against a 20 s median
     assert "ETA >0m40s" in text  # 2 pending x 20 s / 1 worker, fwhm unknown
+
+
+def test_gpu_busy_returns_at_once_on_an_idle_card(monkeypatch):
+    import subprocess
+    import time
+
+    from fastfuncstuff.benchmark import work
+
+    calls, slept = [], []
+
+    def smi(util, used):
+        def run(*a, **kw):
+            calls.append(1)
+            return subprocess.CompletedProcess(a, 0, stdout=f"{util}, {used}, 16000\n")
+
+        return run
+
+    monkeypatch.setattr(time, "sleep", lambda s: slept.append(s))
+    monkeypatch.setattr(subprocess, "run", smi(0, 900))
+    assert work.gpu_busy("cuda") is None and len(calls) == 1 and not slept
+    calls.clear()
+    monkeypatch.setattr(subprocess, "run", smi(95, 900))
+    assert "sustained" in work.gpu_busy("cuda") and len(calls) == 5
