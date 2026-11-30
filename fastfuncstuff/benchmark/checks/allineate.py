@@ -238,6 +238,7 @@ class AllineateCheck(Check):
         speedup=(("ffs", "ref"),),
         difficulty=("data.epi_extent_min_mm", "EPI extent along its thinnest axis (mm)"),
         code=("fastfuncstuff.cli.allineate", "fastfuncstuff.benchmark.checks.allineate"),
+        since="233a9541",  # -cost lpc+ZZ back to lpc
     )  # fmt: skip
 
     def unit_inputs(self, files, index):

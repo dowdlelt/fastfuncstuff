@@ -203,6 +203,17 @@ def code_changed(old: str | None, new: str | None, files: tuple[str, ...]) -> bo
     return r.returncode != 0
 
 
+@cache
+def contains(sha: str | None, since: str) -> bool:
+    """Whether commit ``sha`` includes ``since``; an unknown commit does not."""
+    if not sha or not (REPO / ".git").exists():
+        return False
+    r = subprocess.run(
+        ["git", "-C", str(REPO), "merge-base", "--is-ancestor", since, sha], capture_output=True
+    )
+    return r.returncode == 0
+
+
 # Cores per L3 cache, for runs recorded before workers logged ``l3_split`` themselves.
 L3_CORES = {"AMD EPYC 9555": 8}
 
@@ -234,6 +245,7 @@ def load_check(
     code: tuple[str, ...] = (),
     include_stale: bool = False,
     ref_tools: tuple[str, ...] = (),
+    since: str | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """(all runs wide, one row per unit (latest run), timings long over the runs kept).
 
@@ -245,7 +257,10 @@ def load_check(
     A reference tool's results do not age with our code, so ``ref_tools`` (the spec's
     references) carry over: an ffs-only run (``-sides ffs``) takes its reference columns
     (``*_<ref>``) from the unit's latest complete run, and reference-side timings of
-    stale runs stay. Pair metrics (ffs against the reference) come from fresh runs only."""
+    stale runs stay. Pair metrics (ffs against the reference) come from fresh runs only.
+
+    ``since`` (``ReportSpec.since``) also ages runs on commits without it, for changes to
+    the check's own arguments, which the tool-code comparison cannot see."""
     runs, tims = [], []
     for host, path in worklist_files(root):
         u, t = _read_db(path, check, host)
@@ -269,6 +284,11 @@ def load_check(
         code_changed(s if isinstance(s, str) else None, head, files) if files else s != head
         for s in allruns["ffs.ffs_sha"]
     ]
+    if since:
+        old = [
+            not contains(s if isinstance(s, str) else None, since) for s in allruns["ffs.ffs_sha"]
+        ]
+        allruns["stale"] |= np.array(old, bool)
     everything = allruns
     if not include_stale:
         fresh = allruns.loc[~allruns.stale, ["host", "unit_id"]]
@@ -2036,7 +2056,9 @@ def _headline_summary(df: pd.DataFrame, spec: ReportSpec) -> dict[str, str]:
 def build_section(
     root: Path, check: str, spec: ReportSpec, out: Path, include_stale: bool = False
 ) -> dict | None:
-    allruns, df, tim = load_check(root, check, spec.code, include_stale, tuple(spec.references))
+    allruns, df, tim = load_check(
+        root, check, spec.code, include_stale, tuple(spec.references), spec.since
+    )
     if df.empty:
         return None
     pal = _palette(df.dataset)
@@ -2147,6 +2169,10 @@ def build_report(
     _style()
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
+    if checks is None:  # a full build replaces the last one; figures of dropped runs go too
+        for f in out.iterdir():
+            if f.is_file() and f.suffix in (".csv", ".pdf", ".svg", ".png", ".html"):
+                f.unlink()
     names = checks or [n for n, c in CHECKS.items() if getattr(c, "report", None)]
     sections = []
     for n in names:

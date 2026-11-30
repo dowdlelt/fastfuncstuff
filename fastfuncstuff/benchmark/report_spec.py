@@ -44,4 +44,7 @@ class ReportSpec:
     # Entry modules of the tools under test (CLI + check): a unit is drawn hollow when a file
     # they import changed between its run's commit and the newest run's.
     code: tuple[str, ...] = ()
+    # Commit from which the check's own arguments hold (e.g. a changed -cost): runs on
+    # commits that do not contain it are stale too. Check modules are outside ``code``.
+    since: str | None = None
     extra: dict[str, str] = field(default_factory=dict)  # free notes for the section

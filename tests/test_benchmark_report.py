@@ -412,3 +412,36 @@ def test_ffs_only_fresh_run_keeps_reference_results_from_an_older_complete_run(t
     assert set(tim.side) == {"ref", "ffs_a", "ffs_b"} and set(tim[tim.side == "ref"].host) == {
         "local"
     }
+
+
+def test_since_ages_runs_before_a_check_argument_change(tmp_path, monkeypatch):
+    """A changed check argument (allineate -cost lpc+ZZ back to lpc) is invisible to the
+    tool-code diff, so ``since`` drops runs on commits without that change."""
+    import fastfuncstuff.benchmark.report as R
+
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": s}, ["x"]) for s in ("01", "02")])
+    ids = [wl.claim_next()["id"] for _ in range(2)]
+    _run(wl, ids[0], "beforefix", 5.0, "cuda", "x")
+    _run(wl, ids[1], "afterfix", 0.2, "cuda", "x")
+    wl.close()
+    monkeypatch.setattr(R, "code_changed", lambda old, new, files: False)
+    monkeypatch.setattr(R, "contains", lambda sha, since: sha == "afterfix")
+    code = ("fastfuncstuff.cli.allineate",)
+    _, df, tim = load_check(root, "toy", code, since="fixsha")
+    assert list(df.unit_id) == [ids[1]] and set(tim.unit_id) == {ids[1]}
+    _, df, _ = load_check(root, "toy", code)
+    assert len(df) == 2
+
+
+def test_full_build_removes_figures_from_the_last_build(tmp_path):
+    from fastfuncstuff.benchmark.report import build_report
+
+    out = tmp_path / "report"
+    out.mkdir()
+    (out / "gone_acc00_old.svg").write_text("<svg/>")
+    (out / "notes").mkdir()
+    Worklist(tmp_path / "bench" / "worklist.sqlite").close()
+    build_report(tmp_path / "bench", out, checks=None)
+    assert not (out / "gone_acc00_old.svg").exists() and (out / "notes").is_dir()

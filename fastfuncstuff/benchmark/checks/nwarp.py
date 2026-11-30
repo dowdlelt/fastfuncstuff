@@ -104,6 +104,7 @@ class NwarpCheck(Check):
         speedup=(("ffs", "ref"),),
         difficulty=("reference.n_bold40_voxels", "4D output voxels"),
         code=("fastfuncstuff.cli.nwarp", "fastfuncstuff.processing.nwarpforge", "fastfuncstuff.benchmark.checks.nwarp"),
+        since="233a9541",  # EPI-to-anat -cost lpc+ZZ back to lpc
     )  # fmt: skip
 
     def unit_inputs(self, files, index):
