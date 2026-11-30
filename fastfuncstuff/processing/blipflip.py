@@ -45,11 +45,13 @@ only motion modelled is an optional single global translation along PE
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from dataclasses import field as _dc_field
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor
@@ -1723,6 +1725,16 @@ class _NormalOperator:
         self.pair = len(lin.P) == 2 and len(self.tdims) == 1 and not self.has_anat
         self.own = own_buffers
         self._bind(*self._derive(lin, self.pair))
+        # CPU: the pair operator as fused numba passes (numba_kernels.blip_pair_normal_cpu).
+        # Barrier and air rows sit on the scans' PE axis, so they fold into one weight.
+        self.fused = (
+            self.pair
+            and lin.P[0].device.type == "cpu"
+            and all(td == self.tdims[0] for td in self.barrier_tdim)
+            and os.environ.get("FFS_BLIPFLIP_NUMBA", "1") != "0"
+        )
+        if self.fused:
+            self._fused_setup()
 
     @staticmethod
     def _derive(lin: _Linearization, pair: bool = False):
@@ -1768,7 +1780,42 @@ class _NormalOperator:
         ):
             dst.copy_(src)
 
+    def _fused_setup(self) -> None:
+        from .numba_kernels import spline_taps
+
+        basis = self.basis
+        taps = basis.__dict__.get("_taps")
+        if taps is None:  # one per level; the basis outlives each step's operator
+            taps = tuple(spline_taps(B.cpu().numpy()) for B in (basis.Bz, basis.By, basis.Bx))
+            basis.__dict__["_taps"] = taps
+        self.taps = taps
+        dp = self.dpq[0]
+        nz, ny, nx = dp.shape
+        kz, ky, kx = basis.coeff_shape
+        dt = dp.numpy().dtype
+        self.bufs = tuple(
+            np.empty(sh, dt) for sh in ((nz, ky, kx), (nz, ny, kx), (nz, ny, nx), (nz, ny, nx),
+                                        (nz, ny, nx), (nz, ny, nx), (nz, ny, kx), (nz, ky, kx))
+        )  # fmt: skip
+        b2 = sum(self.b2) if self.b2 else torch.zeros_like(dp)
+        self.fused_arrays = [t.contiguous().numpy() for t in (*self.dpq, b2)]
+
+    def _fused_call(self, v: Tensor) -> Tensor:
+        from .numba_kernels import blip_pair_normal_cpu
+
+        c = v.reshape(self.basis.coeff_shape)
+        dp, dq, half, b2 = self.fused_arrays
+        data = blip_pair_normal_cpu(
+            np.ascontiguousarray(c.numpy()), self.taps, dp, dq, half, b2, self.tdims[0], self.bufs
+        )
+        out = torch.from_numpy(data)
+        if self.penalty is not None:
+            out = out + self.lam * self.penalty(c)
+        return out.reshape(-1) + 1e-8 * v
+
     def __call__(self, v: Tensor) -> Tensor:
+        if self.fused:
+            return self._fused_call(v)
         c = v.reshape(self.basis.coeff_shape)
         dfield = self.basis.field(c)
         if self.pair:

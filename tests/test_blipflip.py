@@ -798,11 +798,14 @@ def test_fused_normal_matvec_equals_jt_j():
         got = matvec(v.reshape(-1))
         assert (got - ref).norm() < 1e-10 * ref.norm(), reg_mode
         # A blip pair takes the difference-image shortcut; the per-scan path must agree.
-        assert matvec.pair
-        general = T._NormalOperator(lin, T.reg_gram_terms(basis, reg_mode))
-        general.pair = False
-        alt = general(v.reshape(-1))
-        assert (alt - ref).norm() < 1e-10 * ref.norm(), reg_mode
+        # On the CPU a pair goes through the fused numba passes; the torch pair path and
+        # the per-scan path must agree with it.
+        assert matvec.pair and matvec.fused
+        for pair in (True, False):
+            other = T._NormalOperator(lin, T.reg_gram_terms(basis, reg_mode))
+            other.fused, other.pair = False, pair
+            alt = other(v.reshape(-1))
+            assert (alt - ref).norm() < 1e-10 * ref.norm(), (reg_mode, pair)
 
 
 def _anat_term_for(basis, scans, mask_idx, coeff):

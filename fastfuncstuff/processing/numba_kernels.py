@@ -1618,3 +1618,273 @@ def slicetime_fir_cpu(
     _with_threads(
         _slicetime_fir_cpu_numba, vol_in, vol_out, slices, int(offset_0), weights, int(ignore)
     )
+
+
+# ---------------------------------------------------------------------------
+# blipflip: the Gauss-Newton CG matvec J^T J v for a blip pair, CPU
+# ---------------------------------------------------------------------------
+# The torch matvec is ~60 small calls (dense spline einsums with their permutes and
+# copies, then ~10 volume-sized elementwise ops); on the CPU the call count, not the
+# arithmetic, set the wall (2026-11-30 profile). Here: three separable 4-tap spline
+# passes out, two voxel passes, three passes back. Each B-spline row has at most four
+# nonzeros, so the taps also drop the dense contraction's work by n_knots / 4.
+
+
+def spline_taps(B: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(first knot, 4 weights) per voxel row of a dense cubic B-spline axis matrix."""
+    n_vox, n_k = B.shape
+    # The tap kernels read knots start..start+3 unchecked; blipflip's axes always have
+    # ceil((n - 1) / h) + 3 >= 4 knots.
+    if n_k < 4:
+        raise ValueError(f"need >= 4 knots per axis, got {n_k}")
+    start = np.zeros(n_vox, np.int64)
+    w = np.zeros((n_vox, 4), B.dtype)
+    for i in range(n_vox):
+        nz = np.flatnonzero(B[i])
+        s = int(nz[0]) if len(nz) else 0
+        s = min(s, max(0, n_k - 4))
+        start[i] = s
+        m = min(4, n_k - s)
+        w[i, :m] = B[i, s : s + m]
+    return start, w
+
+
+@njit(parallel=True, cache=True)
+def _taps_fwd0(src, start, w, out):  # out[Z, b, a] = sum_t w[Z, t] src[start[Z] + t, b, a]
+    nz, nb, na = out.shape
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        s = start[Z]
+        for b in range(nb):
+            for a in range(na):
+                out[Z, b, a] = 0
+        for t in range(4):
+            wt = w[Z, t]
+            for b in range(nb):
+                for a in range(na):
+                    out[Z, b, a] += wt * src[s + t, b, a]
+
+
+@njit(parallel=True, cache=True)
+def _taps_fwd1(src, start, w, out):  # along dim 1
+    nz, ny, na = out.shape
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        for Y in range(ny):
+            s = start[Y]
+            for a in range(na):
+                out[Z, Y, a] = 0
+            for t in range(4):
+                wt = w[Y, t]
+                for a in range(na):
+                    out[Z, Y, a] += wt * src[Z, s + t, a]
+
+
+@njit(parallel=True, cache=True)
+def _taps_fwd2(src, start, w, out):  # along dim 2
+    nz, ny, nx = out.shape
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        for Y in range(ny):
+            for X in range(nx):
+                s = start[X]
+                out[Z, Y, X] = 0
+                for t in range(4):
+                    out[Z, Y, X] += w[X, t] * src[Z, Y, s + t]
+
+
+@njit(parallel=True, cache=True)
+def _taps_adj0(g, start, w, out):  # out[c, b, a] = sum_Z B[Z, c] g[Z, b, a]
+    nzv, nb, na = g.shape
+    nk = out.shape[0]
+    for b in prange(nb):  # ty: ignore[not-iterable]
+        for c in range(nk):
+            for a in range(na):
+                out[c, b, a] = 0
+        for Z in range(nzv):
+            s = start[Z]
+            for t in range(4):
+                wt = w[Z, t]
+                for a in range(na):
+                    out[s + t, b, a] += wt * g[Z, b, a]
+
+
+@njit(parallel=True, cache=True)
+def _taps_adj1(g, start, w, out):  # along dim 1
+    nz, nyv, na = g.shape
+    nk = out.shape[1]
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        for c in range(nk):
+            for a in range(na):
+                out[Z, c, a] = 0
+        for Y in range(nyv):
+            s = start[Y]
+            for t in range(4):
+                wt = w[Y, t]
+                for a in range(na):
+                    out[Z, s + t, a] += wt * g[Z, Y, a]
+
+
+@njit(parallel=True, cache=True)
+def _taps_adj2(g, start, w, out):  # along dim 2
+    nz, ny, nx = g.shape
+    nk = out.shape[2]
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        for Y in range(ny):
+            for c in range(nk):
+                out[Z, Y, c] = 0
+            for X in range(nx):
+                s = start[X]
+                gx = g[Z, Y, X]
+                for t in range(4):
+                    out[Z, Y, s + t] += w[X, t] * gx
+
+
+@njit(inline="always")
+def _cdiff_line(f, i, n):
+    # penalty._central_diff_batched: one-sided at the faces, central inside. The 0.5 is
+    # exact in either precision.
+    if i == 0:
+        return f[1] - f[0]
+    if i == n - 1:
+        return f[n - 1] - f[n - 2]
+    return (f[i + 1] - f[i - 1]) * 0.5
+
+
+@njit(cache=True)
+def _pair_line(f, dp, dq, half, b2, w, back, g):
+    # One PE line: w = half (dp f + dq D f); back = dq w + b2 D f; g = dp w + D^T back.
+    n = f.shape[0]
+    if n < 2:
+        for i in range(n):
+            g[i] = 0
+        return
+    for i in range(n):
+        d = _cdiff_line(f, i, n)
+        w[i] = half[i] * (dp[i] * f[i] + dq[i] * d)
+        back[i] = dq[i] * w[i] + b2[i] * d
+    for j in range(n):
+        acc = dp[j] * w[j]
+        # D^T in gather form (_central_diff_pe_adjoint; interior rows are 1..n-2).
+        if 1 <= j - 1 <= n - 2:
+            acc += back[j - 1] * 0.5
+        if 1 <= j + 1 <= n - 2:
+            acc -= back[j + 1] * 0.5
+        if j == 0:
+            acc -= back[0]
+        if j == 1:
+            acc += back[0]
+        if j == n - 1:
+            acc += back[n - 1]
+        if j == n - 2:
+            acc -= back[n - 1]
+        g[j] = acc
+
+
+@njit(inline="always")
+def _cd_rows(f, Z, Y, n, axis):
+    # (lo, hi, scale) of the central difference at plane index Y (axis 1) or Z (axis 0).
+    i = Y if axis == 1 else Z
+    if i == 0:
+        return 0, 1, 1.0
+    if i == n - 1:
+        return n - 2, n - 1, 1.0
+    return i - 1, i + 1, 0.5
+
+
+@njit(parallel=True, cache=True)
+def _pair_wb_y(f, dp, dq, half, b2, w, back):  # PE along tensor dim 1, x innermost
+    nz, ny, nx = f.shape
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        for Y in range(ny):
+            lo, hi, sc = _cd_rows(f, Z, Y, ny, 1)
+            for X in range(nx):
+                d = (f[Z, hi, X] - f[Z, lo, X]) * sc
+                wv = half[Z, Y, X] * (dp[Z, Y, X] * f[Z, Y, X] + dq[Z, Y, X] * d)
+                w[Z, Y, X] = wv
+                back[Z, Y, X] = dq[Z, Y, X] * wv + b2[Z, Y, X] * d
+
+
+@njit(parallel=True, cache=True)
+def _pair_g_y(dp, w, back, g):
+    nz, ny, nx = w.shape
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        for Y in range(ny):
+            for X in range(nx):
+                g[Z, Y, X] = dp[Z, Y, X] * w[Z, Y, X]
+            _adj_rows_y(back, g, Z, Y, ny)
+
+
+@njit(inline="always")
+def _adj_rows_y(back, g, Z, j, n):
+    # D^T in gather form (_central_diff_pe_adjoint; interior rows are 1..n-2).
+    nx = g.shape[2]
+    if 1 <= j - 1 <= n - 2:
+        for X in range(nx):
+            g[Z, j, X] += back[Z, j - 1, X] * 0.5
+    if 1 <= j + 1 <= n - 2:
+        for X in range(nx):
+            g[Z, j, X] -= back[Z, j + 1, X] * 0.5
+    if j == 0:
+        for X in range(nx):
+            g[Z, j, X] -= back[Z, 0, X]
+    if j == 1:
+        for X in range(nx):
+            g[Z, j, X] += back[Z, 0, X]
+    if j == n - 1:
+        for X in range(nx):
+            g[Z, j, X] += back[Z, n - 1, X]
+    if j == n - 2:
+        for X in range(nx):
+            g[Z, j, X] -= back[Z, n - 1, X]
+
+
+def _pair_voxels_y(f, dp, dq, half, b2, g, w, back):
+    _pair_wb_y(f, dp, dq, half, b2, w, back)
+    _pair_g_y(dp, w, back, g)
+
+
+def _pair_voxels_z(f, dp, dq, half, b2, g, w, back):
+    # PE along tensor dim 0: the y kernels on the (y, z, x) view (strided, but rare).
+    v = [a.transpose(1, 0, 2) for a in (f, dp, dq, half, b2, g, w, back)]
+    _pair_wb_y(v[0], v[1], v[2], v[3], v[4], v[6], v[7])
+    _pair_g_y(v[1], v[6], v[7], v[5])
+
+
+@njit(parallel=True, cache=True)
+def _pair_voxels_x_kernel(f, dp, dq, half, b2, g):  # PE along tensor dim 2
+    nz, ny, nx = f.shape
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        w = np.empty(nx, f.dtype)
+        back = np.empty(nx, f.dtype)
+        for Y in range(ny):
+            _pair_line(f[Z, Y], dp[Z, Y], dq[Z, Y], half[Z, Y], b2[Z, Y], w, back, g[Z, Y])
+
+
+def _pair_voxels_x(f, dp, dq, half, b2, g, w, back):  # PE along x: lines are contiguous
+    _pair_voxels_x_kernel(f, dp, dq, half, b2, g)
+
+
+_PAIR_VOXELS = (_pair_voxels_z, _pair_voxels_y, _pair_voxels_x)
+
+
+def blip_pair_normal_cpu(c, taps, dp, dq, half, b2, td, bufs):
+    """Data block of the blip-pair J^T J on the knot grid: B^T (pair operator) B c.
+
+    ``taps`` = ((start, w) for z, y, x), ``bufs`` = preallocated
+    ``(t1 (nz,ky,kx), t2 (nz,ny,kx), f, g, w, back (nz,ny,nx), a1 (nz,ny,kx),
+    a2 (nz,ky,kx))``; returns a new (kz, ky, kx) array.
+    """
+    (sz, wz), (sy, wy), (sx, wx) = taps
+    t1, t2, f, g, w, back, a1, a2 = bufs
+    out = np.empty_like(c)
+    prev = numba.get_num_threads()
+    numba.set_num_threads(max(1, min(torch.get_num_threads(), prev)))
+    try:
+        _taps_fwd0(c, sz, wz, t1)
+        _taps_fwd1(t1, sy, wy, t2)
+        _taps_fwd2(t2, sx, wx, f)
+        _PAIR_VOXELS[td](f, dp, dq, half, b2, g, w, back)
+        _taps_adj2(g, sx, wx, a1)
+        _taps_adj1(a1, sy, wy, a2)
+        _taps_adj0(a2, sz, wz, out)
+    finally:
+        numba.set_num_threads(prev)
+    return out
