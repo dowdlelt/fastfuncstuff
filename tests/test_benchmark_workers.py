@@ -54,7 +54,8 @@ def test_restricted_affinity_and_missing_topology(tmp_path):
 
 def test_default_workers_respects_the_cpu_quota():
     cores = [[i] for i in range(128)]  # a k8s node shows every core...
-    assert default_workers(cores, 6, quota=32.0) == 5  # ...but the pod gets 32 CPUs of time
+    assert default_workers(cores, 6, quota=32.0) == 4  # ...but the pod gets 32 CPUs of time,
+    assert default_workers(cores, 4, quota=64.0) == 14  # with headroom (epyc7: 16 x 4 throttled)
     assert default_workers(cores, 6, quota=None) == 21
     assert default_workers(cores[:4], 6, quota=None) == 1
     assert thread_env(6)["OMP_NUM_THREADS"] == thread_env(6)["FFS_NUM_THREADS"] == "6"

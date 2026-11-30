@@ -130,6 +130,12 @@ def _aligned_slots(domains: list[list[list[int]]], threads: int) -> list[list[li
     return [d[i * threads : (i + 1) * threads] for d in domains for i in range(len(d) // threads)]
 
 
+# Share of the container's CPU quota the workers' compute threads may fill. Each worker
+# also runs Python, I/O, pigz and the reference tools' extra threads; epyc7 packed
+# 16 x 4 = 64 threads into a 64-CPU quota and the pod spent ~91 h throttled by 11-30.
+QUOTA_SHARE = 0.875
+
+
 def default_workers(
     cores: list[list[int]],
     threads: int,
@@ -140,7 +146,7 @@ def default_workers(
     each inside one L3 domain when ``threads`` fits in one (otherwise by core count)."""
     fit = len(_aligned_slots(domains or [cores], threads)) or len(cores) // threads
     if quota is not None:
-        fit = min(fit, math.floor(quota) // threads)
+        fit = min(fit, math.floor(quota * QUOTA_SHARE) // threads)
     return max(1, fit)
 
 
