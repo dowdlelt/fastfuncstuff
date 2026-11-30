@@ -1480,10 +1480,41 @@ def _axis_grams(B: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     return B.T @ B, d1.T @ d1, d2.T @ d2
 
 
-def _kron3_apply(Kz: Tensor, Ky: Tensor, Kx: Tensor, c: Tensor) -> Tensor:
-    t = torch.einsum("ac,cyx->ayx", Kz, c)
-    t = torch.einsum("by,ayx->abx", Ky, t)
-    return torch.einsum("cx,abx->abc", Kx, t)
+class _KronSum:
+    """``sum_t w_t (Kz_t (x) Ky_t (x) Kx_t) c`` in four einsums instead of three per term.
+
+    The bending terms draw their factors from three 1-D Grams per axis, so every x factor
+    is applied at once, then every y factor to each of those, the weighted (z, y, x)
+    combinations are summed, and the z factors close it. On the CPU the CG matvec is bound
+    by the count of small torch calls (2026-11-30 profile: 18 penalty einsums of 24 per
+    matvec, each with its permutes and copies), not by arithmetic. Same operator; only
+    the summation order differs.
+    """
+
+    def __init__(self, terms: list[tuple[float, Tensor, Tensor, Tensor]]):
+        def unique(ms: list[Tensor]) -> list[Tensor]:
+            out: list[Tensor] = []
+            for m in ms:
+                if not any(m is u for u in out):
+                    out.append(m)
+            return out
+
+        zs = unique([t[1] for t in terms])
+        ys = unique([t[2] for t in terms])
+        xs = unique([t[3] for t in terms])
+        idx = lambda ms, m: next(i for i, u in enumerate(ms) if u is m)  # noqa: E731
+        ref = terms[0][1]
+        w = torch.zeros((len(zs), len(ys), len(xs)), dtype=ref.dtype, device=ref.device)
+        for wgt, kz, ky, kx in terms:
+            w[idx(zs, kz), idx(ys, ky), idx(xs, kx)] += wgt
+        self.kz, self.ky, self.kx = torch.stack(zs), torch.stack(ys), torch.stack(xs)
+        self.w = w
+
+    def __call__(self, c: Tensor) -> Tensor:
+        t = torch.einsum("icx,abx->iabc", self.kx, c)
+        t = torch.einsum("jby,iayc->jiabc", self.ky, t)
+        t = torch.einsum("kji,jiabc->kabc", self.w.to(c.dtype), t)
+        return torch.einsum("kAa,kabc->Abc", self.kz, t)
 
 
 def reg_gram_terms(
@@ -1682,15 +1713,19 @@ class _NormalOperator:
     ):
         self.basis = lin.basis
         self.reg_terms = reg_terms or []
+        self.penalty = _KronSum(self.reg_terms) if self.reg_terms else None
         self.pe_tdim = list(lin.pe_tdim)
         self.tdims = sorted(set(lin.pe_tdim))
         self.barrier_tdim = list(lin.barrier_tdim)
         self.has_anat = lin.anat_sqrt > 0
+        # A blip-up/down pair on one PE axis: each scan's centred row is +-half their
+        # difference, so the data block needs one difference image, not one per scan.
+        self.pair = len(lin.P) == 2 and len(self.tdims) == 1 and not self.has_anat
         self.own = own_buffers
-        self._bind(*self._derive(lin))
+        self._bind(*self._derive(lin, self.pair))
 
     @staticmethod
-    def _derive(lin: _Linearization):
+    def _derive(lin: _Linearization, pair: bool = False):
         shape = lin.shape
         ref = lin.P[0]
         mask_f = torch.zeros(
@@ -1708,30 +1743,36 @@ class _NormalOperator:
         b2 = [B * B for B in lin.barrier_b]
         lam = torch.tensor(lin.lam_eff, device=ref.device, dtype=ref.dtype)
         anat = torch.tensor(lin.anat_sqrt**2, device=ref.device, dtype=ref.dtype)
-        return mask_f.reshape(shape), data_f.reshape(shape), aP, aQ, b2, lam, anat
+        # Pair: (P0 - P1, Q0 - Q1, data weight / 2), see __call__.
+        dpq = [aP[0] - aP[1], aQ[0] - aQ[1], 0.5 * data_f.reshape(shape)] if pair else []
+        return mask_f.reshape(shape), data_f.reshape(shape), aP, aQ, b2, lam, anat, dpq
 
-    def _bind(self, mask_f, data_f, aP, aQ, b2, lam, anat):
+    def _bind(self, mask_f, data_f, aP, aQ, b2, lam, anat, dpq):
         if self.own:
             mask_f, data_f, lam, anat = mask_f.clone(), data_f.clone(), lam.clone(), anat.clone()
-            aP, aQ, b2 = ([t.clone() for t in ts] for ts in (aP, aQ, b2))
+            aP, aQ, b2, dpq = ([t.clone() for t in ts] for ts in (aP, aQ, b2, dpq))
         self.mask_f, self.aP, self.aQ, self.b2, self.lam = mask_f, aP, aQ, b2, lam
-        self.data_f, self.anat = data_f, anat
+        self.data_f, self.anat, self.dpq = data_f, anat, dpq
 
     def load(self, lin: _Linearization) -> None:
-        mask_f, data_f, aP, aQ, b2, lam, anat = self._derive(lin)
+        mask_f, data_f, aP, aQ, b2, lam, anat, dpq = self._derive(lin, self.pair)
         if not self.own:
-            self._bind(mask_f, data_f, aP, aQ, b2, lam, anat)
+            self._bind(mask_f, data_f, aP, aQ, b2, lam, anat, dpq)
             return
         self.mask_f.copy_(mask_f)
         self.data_f.copy_(data_f)
         self.lam.copy_(lam)
         self.anat.copy_(anat)
-        for dst, src in zip([*self.aP, *self.aQ, *self.b2], [*aP, *aQ, *b2], strict=True):
+        for dst, src in zip(
+            [*self.aP, *self.aQ, *self.b2, *self.dpq], [*aP, *aQ, *b2, *dpq], strict=True
+        ):
             dst.copy_(src)
 
     def __call__(self, v: Tensor) -> Tensor:
         c = v.reshape(self.basis.coeff_shape)
         dfield = self.basis.field(c)
+        if self.pair:
+            return self._pair_call(c, dfield, v)
         n_scans = len(self.aP)
         diffs = {td: _central_diff_pe(dfield, td) for td in self.tdims}
         dms = [self.aP[s] * dfield + self.aQ[s] * diffs[self.pe_tdim[s]] for s in range(n_scans)]
@@ -1750,8 +1791,28 @@ class _NormalOperator:
         for td, b in back.items():
             g = g + _central_diff_pe_adjoint(b, td)
         out = self.basis.field_adjoint(g)
-        for wgt, Kz, Ky, Kx in self.reg_terms:
-            out = out + (self.lam * wgt) * _kron3_apply(Kz, Ky, Kx, c)
+        if self.penalty is not None:
+            out = out + self.lam * self.penalty(c)
+        return out.reshape(-1) + 1e-8 * v
+
+    def _pair_call(self, c: Tensor, dfield: Tensor, v: Tensor) -> Tensor:
+        # Two scans: dm_s - mean = +-(dm_0 - dm_1)/2, so with w = (data_f / 2) *
+        # (dm_0 - dm_1) the scans' contributions sum to (P0 - P1) w and (Q0 - Q1) w.
+        # The same operator as the general path in about a third of the volume passes
+        # (the CPU wall is these passes; 2026-11-30 profile).
+        dp, dq, half = self.dpq
+        td = self.tdims[0]
+        w = half * (dp * dfield + dq * _central_diff_pe(dfield, td))
+        back = {td: dq * w}
+        for B2, btd in zip(self.b2, self.barrier_tdim, strict=True):
+            b = B2 * _central_diff_pe(dfield, btd)
+            back[btd] = back[btd] + b if btd in back else b
+        g = dp * w
+        for btd, b in back.items():
+            g = g + _central_diff_pe_adjoint(b, btd)
+        out = self.basis.field_adjoint(g)
+        if self.penalty is not None:
+            out = out + self.lam * self.penalty(c)
         return out.reshape(-1) + 1e-8 * v
 
 

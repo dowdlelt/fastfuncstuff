@@ -797,6 +797,12 @@ def test_fused_normal_matvec_equals_jt_j():
         ref = T._lin_jtu(lin, T._lin_jv(lin, v)) + 1e-8 * v.reshape(-1)
         got = matvec(v.reshape(-1))
         assert (got - ref).norm() < 1e-10 * ref.norm(), reg_mode
+        # A blip pair takes the difference-image shortcut; the per-scan path must agree.
+        assert matvec.pair
+        general = T._NormalOperator(lin, T.reg_gram_terms(basis, reg_mode))
+        general.pair = False
+        alt = general(v.reshape(-1))
+        assert (alt - ref).norm() < 1e-10 * ref.norm(), reg_mode
 
 
 def _anat_term_for(basis, scans, mask_idx, coeff):
