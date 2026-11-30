@@ -72,6 +72,7 @@ CPU_DEFAULTS = {
     "pcell": 2,  # physarum: 64.8 ms at 1 px cells
     "agents": 20000,
     "pixel_copies": 2,
+    "petri_plankton": 0.08,  # petri: plankton is most of the CPU step
     "cell": 3,  # turing: 33.8 ms at 2 px cells
     "iters": 10,  # turing: half the reaction steps (slower growth)
     "ccell": 3,  # coral: 30.4 ms at 2 px cells

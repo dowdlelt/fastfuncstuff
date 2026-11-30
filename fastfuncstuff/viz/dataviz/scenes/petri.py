@@ -408,7 +408,7 @@ class PetriScene(Scene):
         ),
         Param(
             "petri_plankton",
-            0.12,
+            0.2,
             0.0,
             0.4,
             S,
@@ -582,7 +582,7 @@ class PetriScene(Scene):
     def _alloc_organisms(self) -> None:
         dev = self.device
         area = self.height * self.width
-        cap = int(area * self.p["petri_population"] / (self.spacing**2 * 110))
+        cap = int(area * self.p["petri_population"] / (self.spacing**2 * 80))
         self.cap = max(32, min(cap, 20000))
         o = self.cap
         self.population_key = (self.p["petri_population"], self.p["petri_zoom"])
@@ -997,7 +997,7 @@ class PetriScene(Scene):
         share = count / count.sum().clamp_min(1)
         crowding = (share / self.target_share).clamp(0.5, 6.0)
         cost = self.k_cost[morph] * nodes * (0.6 + 0.6 * act) * crowding[morph]
-        gain = 0.55 * fert * eaten + 25.0 * catch
+        gain = 0.42 * fert * eaten + 25.0 * catch
         self.energy = torch.where(
             alive,
             (self.energy + STEP * (gain - 0.16 * cost - 2.5 * bitten)).clamp_max(self.emax),
@@ -1124,8 +1124,8 @@ class PetriScene(Scene):
         energy = self._plankton_energy()
         # Grazed plankton dies and regrows at home, faster where it is active.
         graze = _sample(self.grazing, self.ppos[:, 0], self.ppos[:, 1], GRID)
-        eaten = self.palive & (self.rand(n) < (graze * 0.06).clamp_max(0.5))
-        self.ptimer = torch.where(eaten, 1.0, self.ptimer - STEP * 0.4 * fert * energy)
+        eaten = self.palive & (self.rand(n) < (graze * 0.025).clamp_max(0.3))
+        self.ptimer = torch.where(eaten, 1.0, self.ptimer - STEP * 0.9 * fert * energy)
         regrow = ~self.palive & (self.ptimer <= 0)
         self.ppos = torch.where(regrow[:, None], self.phome + self.randn(n, 2) * 1.5, self.ppos)
         self.palive = (self.palive & ~eaten) | regrow
@@ -1160,7 +1160,7 @@ class PetriScene(Scene):
         under = torch.zeros(h * w, 3, device=dev)
         palette = self._palette()
         pe = self.relative(self.dr.live.clamp_min(0)[self.pvox], "plankton_draw")
-        prgb = palette[self.pvox] * (0.22 + 1.2 * pe * glow)[:, None] * self.palive[:, None]
+        prgb = palette[self.pvox] * (0.3 + 1.4 * pe * glow)[:, None] * self.palive[:, None]
         splat(under, self.ppos[:, 0], self.ppos[:, 1], prgb, w, h)
         dl = self.dlife.clamp_min(0)
         splat(under, self.dpos[:, 0], self.dpos[:, 1], self.drgb * (dl * 0.8)[:, None], w, h)
