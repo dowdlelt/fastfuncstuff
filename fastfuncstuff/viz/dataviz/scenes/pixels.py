@@ -1,4 +1,4 @@
-"""A voxel's gliders and sparks live, spend energy and hatch again."""
+"""One agent per pixel, with a shared food supply and a trail field."""
 
 from __future__ import annotations
 
@@ -6,308 +6,473 @@ import math
 
 import numba
 import torch
+import torch.nn.functional as F
 
 from fastfuncstuff.memory import dataviz_pixel_chunk
 
-from ..drives import Param, uniform_disc
-from .base import Scene
+from ..drives import COLOR_SOURCES, Param, family_hues, hsv_to_rgb
+from .base import Scene, blur, filled_field
 
 S = "pixels"
 HOMES = ("function", "anatomy")
+FIELD_CELL = 4
+STEP = 1 / 30
+DIRECTIONS = ((1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1))
 
 
 @numba.njit(cache=True)
-def _step_cpu(voxels, styles, temperaments, energy, offsets, headings, rates, wind, dt, tick):
-    # A fused loop avoids copying a whole swarm through several temporary arrays.
-    for i in range(len(energy)):
-        voxel, style, temper = voxels[i], styles[i], temperaments[i]
-        burn, recharge, push, cosine, sine = rates[style, voxel]
-        x, y = offsets[i]
-        hx, hy = headings[i]
-        if energy[i] > 0:
-            energy[i] -= dt * burn / temper
-            if energy[i] <= 0:
-                energy[i] = -temper
-        else:
-            energy[i] += dt * recharge
-            if energy[i] > 0:
-                energy[i] = 1
-                radius = 0.035 + 0.09 * temper
-                offsets[i, 0], offsets[i, 1] = hx * radius, hy * radius
-                headings[i, 0], headings[i, 1] = -hy, hx
-                continue
-        wind_scale = 0.45 if style else 1.0
-        wx, wy = wind[voxel]
-        offsets[i, 0] = x * cosine - y * sine + tick * (wx * wind_scale + hx * push * temper)
-        offsets[i, 1] = y * cosine + x * sine + tick * (wy * wind_scale + hy * push * temper)
-
-
-@numba.njit(cache=True)
-def _raster_cpu(
-    raster, voxels, home, offsets, energy, mute, scale_x, scale_y, w, h, stride, stages
+def _act_cpu(
+    cells,
+    heading,
+    energy,
+    homes,
+    rates,
+    random,
+    dirs,
+    family,
+    stride,
+    affinity,
+    food,
+    lure,
+    flock,
+    owners,
+    next_owners,
+    claims,
+    proposals,
+    deposits,
+    w,
+    h,
+    reach,
+    attraction,
+    priority,
 ):
-    for i in range(len(energy)):
-        voxel = voxels[i]
-        age = energy[i]
-        if age <= 0 or mute[voxel]:
-            continue
-        x = math.floor((home[voxel, 0] + offsets[i, 0]) * scale_x + w * 0.5)
-        y = math.floor((home[voxel, 1] + offsets[i, 1]) * scale_y + h * 0.5)
-        if 0 <= x < w and 0 <= y < h:
-            cell = y * w + x
-            key = int(min(age, 1) * stages) * stride + i + 1
-            raster[cell] = max(raster[cell], key)
+    """Fused proposal and commit passes over the same pre-step occupancy."""
+    next_owners.fill(0)
+    claims.fill(0)
+    deposits.fill(0)
+    count = len(cells)
+    for i in range(count):
+        old = cells[i]
+        target = -1
+        draw, jitter_x, jitter_y = random[i]
+        burn, boost, recharge, pace = rates[i]
+        if old < 0:
+            energy[i] = min(0, energy[i] + recharge)
+            if energy[i] == 0:
+                x = min(w - 1, max(0, homes[i, 0] + int((jitter_x - 0.5) * 4 * reach)))
+                y = min(h - 1, max(0, homes[i, 1] + int((jitter_y - 0.5) * 4 * reach)))
+                if food[y // FIELD_CELL, x // FIELD_CELL] > 0.10 and draw < pace * 0.35:
+                    target = y * w + x
+                    heading[i] = int(jitter_x * 8)
+        else:
+            y, x = old // w, old % w
+            energy[i] = min(1, energy[i] + boost * food[y // FIELD_CELL, x // FIELD_CELL] - burn)
+            if energy[i] <= 0:
+                cells[i] = -1
+                energy[i] = -0.65 - 0.7 * jitter_x
+            elif draw < pace:
+                best = heading[i]
+                score = -math.inf
+                for turn in (0, -1, 1):
+                    d = (heading[i] + turn) % 8
+                    dx, dy = dirs[d]
+                    probe = reach + 2 * (stride[i] - 1)
+                    px = min(w - 1, max(0, x + probe * dx))
+                    py = min(h - 1, max(0, y + probe * dy))
+                    nx, ny = x + stride[i] * dx, y + stride[i] * dy
+                    if 0 <= nx < w and 0 <= ny < h and owners[ny * w + nx] == 0:
+                        gy, gx = py // FIELD_CELL, px // FIELD_CELL
+                        scent, flow_x, flow_y = flock[family[i], gy, gx]
+                        val = lure[gy, gx] + affinity[i] * (
+                            attraction * scent + 0.9 * (dx * flow_x + dy * flow_y)
+                        )
+                        val += 0.16 * jitter_x if turn == -1 else 0.16 * jitter_y if turn else 0.15
+                        if val > score:
+                            best, score, target = d, val, ny * w + nx
+                if target < 0 or jitter_x < 0.025:
+                    best = (best + (-2 if jitter_y < 0.5 else 2)) % 8
+                heading[i] = best
+        proposals[i] = target
+        if target >= 0 and owners[target] == 0:
+            key = (i + priority) % count + 1
+            claims[target] = max(claims[target], key)
+
+    for i in range(count):
+        target = proposals[i]
+        if target >= 0 and claims[target] == (i + priority) % count + 1:
+            if owners[target] == 0:
+                if cells[i] < 0:
+                    energy[i] = 0.62
+                cells[i] = target
+        if cells[i] >= 0:
+            next_owners[cells[i]] = i + 1
+            y, x = cells[i] // w, cells[i] % w
+            group, gy, gx = family[i], y // FIELD_CELL, x // FIELD_CELL
+            dx, dy = dirs[heading[i]]
+            deposits[group, gy, gx, 0] += 1
+            deposits[group, gy, gx, 1] += dx
+            deposits[group, gy, gx, 2] += dy
 
 
 @numba.njit(cache=True)
-def _shade_cpu(raster, owner_mask, energy, palette, frame, winners):
-    n_voxels = len(palette)
-    for cell in range(len(raster)):
-        agent = (raster[cell] & owner_mask) - 1
-        if agent < 0:
-            continue
-        voxel = agent % n_voxels
-        winners[cell] = voxel
-        strength = 0.28 + 0.42 * min(energy[agent], 1) + 0.15 * ((agent // n_voxels) % 2)
-        for channel in range(3):
-            frame[cell, channel] = int(min(1, max(0, palette[voxel, channel] * strength)) * 255)
+def _shade_cpu(owners, voxels, energy, palette, frame):
+    for cell in range(len(owners)):
+        agent = owners[cell] - 1
+        if agent >= 0:
+            voxel = voxels[agent]
+            strength = 0.58 + 0.42 * energy[agent]
+            for channel in range(3):
+                frame[cell, channel] = int(min(1, max(0, palette[voxel, channel] * strength)) * 255)
 
 
 class PixelsScene(Scene):
     name = S
-    blurb = "living pixels: voxel gliders and sparks hatch, drift and die"
+    blurb = "a pixel petri dish: related voxels school as fast agents dart through"
     PARAMS = (
-        Param("pixel_copies", 5, 1, 12, S, "agents per voxel", scene=S),
-        Param("pixel_life", 1.5, 0.25, 5.0, S, "base lifetime in seconds", scene=S),
-        Param("pixel_dormancy", 0.75, 0.1, 4.0, S, "time before a dead agent can hatch", scene=S),
-        Param("pixel_drift", 0.6, 0.05, 2.0, S, "how fast agents move", scene=S),
+        Param("pixel_copies", 5, 1, 12, S, "maximum agents per voxel", scene=S),
+        Param(
+            "pixel_density",
+            0.23,
+            0.06,
+            0.48,
+            S,
+            "fraction of pixels available to the population",
+            scene=S,
+        ),
+        Param("pixel_life", 1.5, 0.25, 5.0, S, "how slowly agents gain and spend energy", scene=S),
+        Param(
+            "pixel_dormancy",
+            0.75,
+            0.1,
+            4.0,
+            S,
+            "how long dead agents wait before hatching",
+            scene=S,
+        ),
+        Param(
+            "pixel_drift",
+            0.82,
+            0.05,
+            1.0,
+            S,
+            "movement rate, scaled by each voxel's fast power",
+            scene=S,
+        ),
         Param(
             "pixel_coupling",
             1.0,
             0.0,
             2.0,
             S,
-            "how strongly correlated partners steer agents",
+            "how strongly BOLD and connectivity feed the field",
             scene=S,
         ),
-        Param("pixel_home", 0, 0, 1, S, "where agents hatch", HOMES, scene=S),
-        Param("pixel_zoom", 0.82, 0.3, 2.0, S, "zoom", scene=S),
+        Param(
+            "pixel_trail",
+            2.0,
+            0.1,
+            5.0,
+            S,
+            "how strongly agents follow their family's trails",
+            scene=S,
+        ),
+        Param(
+            "pixel_crowding", 1.35, 0.1, 3.0, S, "how strongly agents avoid crowded areas", scene=S
+        ),
+        Param("pixel_reach", 9, 3, 15, S, "how far ahead agents sense food and trails", scene=S),
+        Param("pixel_home", 0, 0, 1, S, "layout of the food and hatch sites", HOMES, scene=S),
     )
 
     def __init__(self, drives, width, height, seed=0):
         super().__init__(drives, width, height, seed)
         f = self.f
-        self.homes = (
-            uniform_disc(f.func[:, :2]),
-            f.anat[:, :2] * f.anat.new_tensor([1.0, -1.0]),
-        )
-        # Pick one local partner using the existing low-rank correlation model.
-        # A boundary self-entry must never win the comparison.
+        self.dirs = torch.tensor(DIRECTIONS, device=self.device)
+        self.elapsed = 0.0
+        self.tick = 0
+        self.layout: int | None = None
+        slow, _, fast = f.extras["bands"].unbind(1)
+        self.reserve = 0.68 + 0.55 * slow + 0.65 * f.tsnr
+        self.speed = (1.7 * fast + 0.35 * drives.innovation).clamp(0, 1)
+        self.hue = family_hues(drives.n_fam).to(self.device)[f.family] + 0.22 * (slow - fast)
+        self.saturation = 0.72 + 0.23 * f.family_weight
+        self.value = 0.78 + 0.22 * f.mean
+        # Face-neighbour correlations estimated in the shared PCA subspace.
         neighbours = f.extras["neighbours"]
         self.partner = torch.empty(f.n_voxels, dtype=torch.long, device=self.device)
         self.link = torch.empty_like(f.coherence)
-        chunk = dataviz_pixel_chunk(f.n_voxels * f.k_active, self.device) // f.k_active
-        chunk = max(1, chunk)
+        chunk = max(1, dataviz_pixel_chunk(f.n_voxels * f.k_active, self.device) // f.k_active)
         for start in range(0, f.n_voxels, chunk):
             end = min(start + chunk, f.n_voxels)
             nb = neighbours[start:end]
             ids = torch.arange(start, end, device=self.device)
             corr = (f.loadings[nb] * f.loadings[start:end, None]).sum(-1)
-            corr = corr.masked_fill(nb == ids[:, None], -1.0)
-            strength, best = corr.max(1)
+            strength, best = corr.masked_fill(nb == ids[:, None], -1.0).max(1)
             self.partner[start:end] = nb.gather(1, best[:, None])[:, 0]
             self.link[start:end] = strength.clamp(0.0, 1.0)
-        self.reserve = 0.75 + 0.65 * f.extras["bands"][:, 0] + 0.35 * f.tsnr
-        self._reset()
-
-    def _reset(self) -> None:
-        n = self.f.n_voxels
-        count = n * int(self.p["pixel_copies"])
-        ids = torch.arange(count, device=self.device)
-        self.vox = ids % n
-        self.style = (ids // n) % 2
-        self.agent_ids = ids.to(torch.int32) + 1
-        self.chunk = dataviz_pixel_chunk(count, self.device)
-        self._set_home()
-        # Per-agent temperaments and staggered ages keep births asynchronous.
-        angle = self.rand(count) * (2 * math.pi)
-        self.heading = torch.stack((angle.cos(), angle.sin()), dim=1)
-        self.temper = 0.6 + self.rand(count) * 0.8
-        self.energy = self.rand(count) * 1.9 - 0.9
-        self.offset = torch.empty_like(self.heading)
-        for sl in self._chunks():
-            self.offset[sl] = self.heading[sl] * (0.035 + 0.18 * self.rand(len(self.vox[sl]), 1))
-
-    def _chunks(self):
-        for start in range(0, self.vox.numel(), self.chunk):
-            yield slice(start, start + self.chunk)
-
-    def _set_home(self) -> None:
-        self.home = self.homes[int(self.p["pixel_home"])]
-        self._vortex_phase = 10 * self.home.flip((1,))
-        self._winner = None
-
-    def on_param(self, name, value):
-        if name == "pixel_copies" and self.vox.numel() != self.f.n_voxels * int(value):
-            self._reset()
-        elif name == "pixel_home":
-            self._set_home()
+        self.on_resize()
 
     def on_resize(self):
-        self._winner = None
+        h, w = self.height, self.width
+        self.gh, self.gw = math.ceil(h / FIELD_CELL), math.ceil(w / FIELD_CELL)
+        self.layout = int(self.p["pixel_home"])
+        if self.layout == 0:
+            y, x, _, _ = self.dr.weave(w / h)
+        else:
+            scale = 0.44 * min(w, h)
+            x = (self.f.anat[:, 0] * scale + w * 0.5) / w
+            y = (-self.f.anat[:, 1] * scale + h * 0.5) / h
+        home_x = (x * w).long().clamp(0, w - 1)
+        home_y = (y * h).long().clamp(0, h - 1)
+        self.homes = torch.stack((home_x, home_y), dim=1)
+        self.sources = (home_y // FIELD_CELL) * self.gw + home_x // FIELD_CELL
+        count = torch.bincount(self.sources, minlength=self.gh * self.gw).float()
+        self.source_weight = blur(count.view(self.gh, self.gw), 2).clamp_min(1e-3)
+        traits = (self.f.communality + self.f.coherence.clamp(0, 1) + self.reserve * 0.4) / 2
+        support = filled_field(traits, self.sources, self.gh, self.gw)
+        # Long- and short-scale gaps give distant foragers a reason to build
+        # narrow bridges. Their usable food still follows the voxel map.
+        hills = torch.zeros_like(support)
+        for n, weight in ((7, 0.65), (19, 0.35)):
+            hill = F.interpolate(
+                self.rand(1, 1, n, 2 * n),
+                size=(self.gh, self.gw),
+                mode="bilinear",
+                align_corners=False,
+            )[0, 0]
+            hills += hill * weight
+        self.terrain = 0.07 + (hills.square() * 1.35) * (0.45 + support.clamp(0, 1))
+        self.food = self.terrain.clone()
+        shape = (self.dr.n_fam, self.gh, self.gw, 3)
+        self.flock = torch.zeros(shape, device=self.device)
+        self.deposits = torch.zeros_like(self.flock)
+        tile_x = (w - FIELD_CELL * torch.arange(self.gw, device=self.device)).clamp_max(FIELD_CELL)
+        tile_y = (h - FIELD_CELL * torch.arange(self.gh, device=self.device)).clamp_max(FIELD_CELL)
+        self.tile_area = tile_y[:, None] * tile_x[None, :]
+        self.crowd = torch.zeros_like(self.food)
+        self._alloc_agents()
+
+    def _alloc_agents(self) -> None:
+        h, w = self.height, self.width
+        n = self.f.n_voxels
+        self.population = self.p["pixel_copies"], self.p["pixel_density"]
+        copies, density = self.population
+        requested = min(n * int(copies), int(h * w * density))
+        count = dataviz_pixel_chunk(max(1, requested), self.device)
+        self.ids = torch.arange(count, device=self.device)
+        # Spread the budget across the full map when the screen has fewer
+        # available slots than the volume has voxels.
+        order = torch.randperm(n, generator=self.gen).to(self.device)
+        ordinal = self.ids % n
+        self.vox = order[ordinal]
+        self.spark = (ordinal + self.ids // n) % 2 == 1
+        self.birthplaces = self.homes[self.vox]
+        self.agent_reserve = self.reserve[self.vox]
+        self.species = self.f.family[self.vox]
+        speed = (self.speed[self.vox] + 0.15 * self.spark).clamp_max(1)
+        self.stride = 1 + (speed >= 0.61).long()
+        self.pace = 0.48 + 0.52 * speed
+        self.affinity = (0.6 + self.f.family_weight[self.vox]) * (1 - 0.62 * speed)
+        self.cells = torch.full_like(self.ids, -1)
+        self.heading = (self.rand(count) * 8).long()
+        self.energy = -self.rand(count) * 0.25
+        self.owners = torch.zeros(h * w + 1, dtype=torch.int32, device=self.device)
+        self.next_owners = torch.zeros_like(self.owners)
+        self.claims = torch.zeros_like(self.owners)
+        self.proposals = torch.empty_like(self.cells)
+
+    def on_param(self, name, value):
+        if name == "pixel_home" and int(value) != self.layout:
+            self.on_resize()
+        elif name in ("pixel_copies", "pixel_density") and self.population != (
+            self.p["pixel_copies"],
+            self.p["pixel_density"],
+        ):
+            self._alloc_agents()
+
+    def _advance_cpu(self, rates, random, lure, reach, attraction, priority) -> None:
+        _act_cpu(
+            self.cells.numpy(),
+            self.heading.numpy(),
+            self.energy.numpy(),
+            self.birthplaces.numpy(),
+            rates.numpy(),
+            random.numpy(),
+            self.dirs.numpy(),
+            self.species.numpy(),
+            self.stride.numpy(),
+            self.affinity.numpy(),
+            self.food.numpy(),
+            lure.numpy(),
+            self.flock.numpy(),
+            self.owners.numpy(),
+            self.next_owners.numpy(),
+            self.claims.numpy(),
+            self.proposals.numpy(),
+            self.deposits.numpy(),
+            self.width,
+            self.height,
+            reach,
+            attraction,
+            priority,
+        )
+
+    def _advance_tensor(self, rates, random, lure, reach, attraction, priority) -> None:
+        w, h = self.width, self.height
+        burn, boost, recharge, pace = rates.unbind(1)
+        draw, jitter_x, jitter_y = random.unbind(1)
+        old = self.cells
+        was_alive = old >= 0
+        y, x = old.clamp_min(0) // w, old.clamp_min(0) % w
+        energy = (
+            self.energy + boost * self.food[y // FIELD_CELL, x // FIELD_CELL] - burn
+        ).clamp_max(1)
+        awake = was_alive & (energy > 0)
+        sleeping = (self.energy + recharge).clamp_max(0)
+        self.energy = torch.where(
+            was_alive, torch.where(awake, energy, -0.65 - 0.7 * jitter_x), sleeping
+        )
+
+        best = self.heading
+        target = torch.full_like(old, w * h)
+        score = torch.full_like(energy, -math.inf)
+        probe = reach + 2 * (self.stride - 1)
+        for turn, jitter in ((0, 0.15), (-1, 0.16 * jitter_x), (1, 0.16 * jitter_y)):
+            direction = (self.heading + turn) % 8
+            dx, dy = self.dirs[direction].unbind(1)
+            px = (x + probe * dx).clamp(0, w - 1)
+            py = (y + probe * dy).clamp(0, h - 1)
+            nx, ny = x + self.stride * dx, y + self.stride * dy
+            cell = ny.clamp(0, h - 1) * w + nx.clamp(0, w - 1)
+            valid = (nx >= 0) & (nx < w) & (ny >= 0) & (ny < h) & (self.owners[cell] == 0)
+            gy, gx = py // FIELD_CELL, px // FIELD_CELL
+            scent, flow_x, flow_y = self.flock[self.species, gy, gx].unbind(1)
+            value = (
+                lure[gy, gx]
+                + self.affinity * (attraction * scent + 0.9 * (dx * flow_x + dy * flow_y))
+                + jitter
+            )
+            take = valid & (value > score)
+            score = torch.where(take, value, score)
+            target = torch.where(take, cell, target)
+            best = torch.where(take, direction, best)
+        moving = awake & (draw < pace)
+        turn = (target == w * h) | (jitter_x < 0.025)
+        heading = (best + torch.where(jitter_y < 0.5, -2, 2)) % 8
+        self.heading = torch.where(moving, torch.where(turn, heading, best), self.heading)
+
+        born_x = (self.birthplaces[:, 0] + ((jitter_x - 0.5) * (4 * reach)).long()).clamp(0, w - 1)
+        born_y = (self.birthplaces[:, 1] + ((jitter_y - 0.5) * (4 * reach)).long()).clamp(0, h - 1)
+        fertile = self.food[born_y // FIELD_CELL, born_x // FIELD_CELL] > 0.10
+        hatching = ~was_alive & (sleeping == 0) & fertile & (draw < pace * 0.35)
+        self.heading = torch.where(hatching, (jitter_x * 8).long(), self.heading)
+        target = torch.where(hatching, born_y * w + born_x, torch.where(moving, target, w * h))
+
+        key = ((self.ids + priority) % self.ids.numel() + 1).int()
+        eligible = (target < w * h) & (self.owners[target] == 0)
+        self.claims.zero_()
+        self.claims.scatter_reduce_(0, target, torch.where(eligible, key, 0), reduce="amax")
+        won = eligible & (self.claims[target] == key)
+        self.energy = torch.where(won & hatching, 0.62, self.energy)
+        self.cells = torch.where(won, target, torch.where(awake, old, -1))
+        self.next_owners.zero_()
+        self.next_owners.scatter_(
+            0,
+            torch.where(self.cells >= 0, self.cells, w * h),
+            torch.where(self.cells >= 0, self.ids.int() + 1, 0),
+        )
+        y, x = self.cells.clamp_min(0) // w, self.cells.clamp_min(0) % w
+        tile = (self.species * self.gh + y // FIELD_CELL) * self.gw + x // FIELD_CELL
+        alive = (self.cells >= 0).float()[:, None]
+        vectors = torch.cat((alive, self.dirs[self.heading] * alive), dim=1)
+        self.deposits.zero_().view(-1, 3).index_add_(0, tile, vectors)
 
     def step(self, dt: float) -> None:
-        p, dr, f = self.p, self.dr, self.f
-        if dt <= 0:
+        self.elapsed += dt
+        if self.elapsed < STEP:
             return
-        live = dr.live.clamp(-3.0, 3.0)
+        p, dr = self.p, self.dr
+        live = dr.live.clamp(-3, 3)
         activity = (live.abs() / 2).clamp_max(1)
-        family = (dr.fam[f.family] / 2).clamp(-1, 1) * f.family_weight
-        edge = (live * live[self.partner]).clamp(-2, 2) * (0.5 * self.link)
-        # Signed co-fluctuation modulates the turn in place. The edge carries
-        # no direction of influence between the two source voxels.
-        current = (0.6 * family + 0.4 * edge) * p["pixel_coupling"]
-        wake = 0.45 + 1.6 * activity + 0.5 * edge.clamp_min(0)
-        trend = ((dr.live - dr.shadow).abs() * 1.8).clamp_max(1)
-        # Nearby births feel the same eddies, whose direction follows the
-        # phase of their network. Individual headings loosen that alignment.
-        phase = dr.fam_phase[f.family, None]
-        wind = (self._vortex_phase + phase).sin() * (0.15 + 0.35 * current.abs())[:, None]
-        food = torch.stack((activity, trend))
-        burn = (1.35 - 0.85 * food) / (p["pixel_life"] * self.reserve)
-        recharge = wake * (0.55 + 0.9 * food) / p["pixel_dormancy"]
-        push = (0.12 + 0.45 * food) * food.new_tensor([[0.65], [1.8]])
-        tick = dt * p["pixel_drift"]
-        # Normalise the rotation so strong currents cannot increase the orbit
-        # radius by taking a larger integration step.
-        rotation = (current * 3.5 + food.new_tensor([[1.0], [-1.4]])) * tick
-        cosine = (1 - 0.9 * tick) * torch.rsqrt(1 + rotation.square())
-        rates = torch.stack((burn, recharge, push, cosine, cosine * rotation), dim=-1)
-        if self.device.type == "cpu":
-            _step_cpu(
-                self.vox.numpy(),
-                self.style.numpy(),
-                self.temper.numpy(),
-                self.energy.numpy(),
-                self.offset.numpy(),
-                self.heading.numpy(),
-                rates.numpy(),
-                wind.numpy(),
-                dt,
-                tick,
-            )
-            return
-        for sl in self._chunks():
-            vox = self.vox[sl]
-            style = self.style[sl]
-            temper = self.temper[sl]
-            energy = self.energy[sl]
-            active = energy > 0
-            burn, recharge, push, cosine, sine = rates[style, vox].unbind(-1)
-            next_energy = torch.where(active, energy - dt * burn / temper, energy + dt * recharge)
-            birth = ~active & (next_energy > 0)
-            next_energy = torch.where(birth, 1.0, next_energy)
-            self.energy[sl] = torch.where(active & (next_energy <= 0), -temper, next_energy)
-
-            offset = self.offset[sl]
-            heading = self.heading[sl]
-            spin = torch.stack((-offset[:, 1], offset[:, 0]), dim=1)
-            # The spring keeps a region recognisable while the circulation
-            # lets its agents trace arcs through neighbouring territories.
-            drift = wind[vox] * torch.where(style == 1, 0.45, 1.0)[:, None]
-            turned = offset * cosine[:, None] + spin * sine[:, None]
-            moved = turned + (drift + heading * (push * temper)[:, None]) * tick
-            hatch = heading * (0.035 + 0.09 * temper[:, None])
-            self.offset[sl] = torch.where(birth[:, None], hatch, moved)
-            # Turn the next hatch away from the last path, without an RNG
-            # draw or a transfer each frame.
-            rotated = torch.stack((-heading[:, 1], heading[:, 0]), dim=1)
-            self.heading[sl] = torch.where(birth[:, None], rotated, heading)
+        edge = (live * live[self.partner]).clamp(0, 2) * self.link
+        source = (0.25 + 0.65 * activity + 0.25 * edge) * dr.voxel_mute()
+        field = torch.zeros_like(self.food.flatten()).index_add_(0, self.sources, source)
+        drive = blur(field.view_as(self.food), 2) / self.source_weight
+        capacity = (self.terrain * (0.77 + p["pixel_coupling"] * drive)).clamp_max(1)
+        reach = int(p["pixel_reach"])
+        # Activity and rapid changes favour distinct copies of each voxel.
+        trend = ((dr.live - dr.shadow).abs() * 2).clamp_max(1)
+        wake = torch.where(self.spark, trend[self.vox], activity[self.vox])
+        reserve = self.agent_reserve * p["pixel_life"]
+        rates = torch.stack(
+            (
+                STEP * (0.79 - 0.29 * wake) / reserve,
+                STEP * 2.25 / reserve,
+                STEP * (0.25 + 1.5 * wake + 0.35 * edge[self.vox]) / p["pixel_dormancy"],
+                p["pixel_drift"] * self.pace * (0.80 + 0.20 * wake),
+            ),
+            dim=1,
+        )
+        advance = self._advance_cpu if self.device.type == "cpu" else self._advance_tensor
+        while self.elapsed >= STEP:
+            self.elapsed -= STEP
+            self.tick += 1
+            lure = 0.95 * self.food - p["pixel_crowding"] * self.crowd
+            random = self.rand(self.ids.numel(), 3)
+            priority = (self.tick * 131) % self.ids.numel()
+            advance(rates, random, lure, reach, p["pixel_trail"], priority)
+            self.owners, self.next_owners = self.next_owners, self.owners
+            deposit = self.deposits / self.tile_area[None, :, :, None]
+            self.crowd = deposit[..., 0].sum(0)
+            self.food = (self.food + 0.052 * (capacity - self.food) - 0.05 * self.crowd).clamp(0, 1)
+            scent = self.flock[..., 0]
+            scent.copy_(scent.lerp(blur(scent), 0.15) * 0.92 + 0.35 * deposit[..., 0])
+            self.flock[..., 1:].lerp_(deposit[..., 1:], 0.45)
 
     def render(self) -> torch.Tensor:
         h, w = self.height, self.width
-        zoom = 0.45 * self.p["pixel_zoom"]
-        scale_x = zoom * (w if self.p["pixel_home"] == 0 else min(w, h))
-        scale_y = zoom * (h if self.p["pixel_home"] == 0 else min(w, h))
-        count = self.vox.numel()
-        # Store the winning agent and its life stage in one integer. Integer
-        # max is order independent and collisions keep a single crisp colour.
-        stride = 1 << count.bit_length()
-        stages = min(31, (2**31 - 1 - count) // stride)
-        raster = torch.zeros(h * w, dtype=torch.int32, device=self.device)
-        mute = self.dr.mute[self.f.family]
-        palette = self.dr.colors()
+        source = COLOR_SOURCES[int(self.p["color"])]
+        if source == "family":
+            phase = self.dr.fam_phase[self.f.family].sin()
+            hue = self.hue + 0.14 * phase + 0.09 * self.dr.live.clamp(-2, 2)
+            palette = hsv_to_rgb(hue, self.saturation, self.value)
+        else:
+            palette = self.dr.colors() if source in ("phase", "sign") else self.dr.base_colors()
+        palette = palette * self.dr.voxel_mute()[:, None]
         if self.device.type == "cpu":
-            _raster_cpu(
-                raster.numpy(),
-                self.vox.numpy(),
-                self.home.numpy(),
-                self.offset.numpy(),
-                self.energy.numpy(),
-                mute.numpy(),
-                scale_x,
-                scale_y,
-                w,
-                h,
-                stride,
-                stages,
-            )
-            winners = torch.full((h * w,), -1, dtype=torch.int32, device=self.device)
             frame = torch.zeros((h * w, 3), dtype=torch.uint8, device=self.device)
             _shade_cpu(
-                raster.numpy(),
-                stride - 1,
+                self.owners[:-1].numpy(),
+                self.vox.numpy(),
                 self.energy.numpy(),
                 palette.numpy(),
                 frame.numpy(),
-                winners.numpy(),
             )
-            self._winner = winners.view(h, w)
             return frame.view(h, w, 3)
-        for sl in self._chunks():
-            vox = self.vox[sl]
-            xy = self.home[vox] + self.offset[sl]
-            x = (xy[:, 0] * scale_x + w * 0.5).floor().long()
-            y = (xy[:, 1] * scale_y + h * 0.5).floor().long()
-            energy = self.energy[sl]
-            visible = (energy > 0) & ~mute[vox] & (x >= 0) & (x < w) & (y >= 0) & (y < h)
-            cell = y.clamp(0, h - 1) * w + x.clamp(0, w - 1)
-            score = (energy.clamp(0, 1) * stages).to(torch.int32)
-            key = score * stride + self.agent_ids[sl]
-            raster.scatter_reduce_(0, cell, torch.where(visible, key, 0), reduce="amax")
-        owner = (raster & (stride - 1)).long()
-        self._winner = torch.where(owner > 0, (owner - 1) % self.f.n_voxels, -1).view(h, w)
-        slot = (owner - 1).clamp_min(0)
-        strength = 0.28 + 0.42 * self.energy[slot].clamp(0, 1) + 0.15 * self.style[slot]
-        rgb = palette[self._winner.flatten().clamp_min(0)]
-        rgb = (rgb * strength[:, None]).clamp(0, 1) * 255
-        return torch.where(owner[:, None] > 0, rgb, 0).to(torch.uint8).view(h, w, 3)
+        agent = self.owners[:-1].long() - 1
+        slot = agent.clamp_min(0)
+        strength = 0.58 + 0.42 * self.energy[slot].clamp(0, 1)
+        rgb = (palette[self.vox[slot]] * strength[:, None]).clamp(0, 1) * 255
+        return torch.where(agent[:, None] >= 0, rgb, 0).to(torch.uint8).view(h, w, 3)
 
     def pick(self, x: float, y: float, radius: float = 6.0) -> int | None:
-        if self._winner is None:
-            return None
         r = math.ceil(radius)
         x0, x1 = max(0, math.floor(x) - r), min(self.width, math.floor(x) + r + 1)
         y0, y1 = max(0, math.floor(y) - r), min(self.height, math.floor(y) + r + 1)
         if x0 >= x1 or y0 >= y1:
             return None
-        patch = self._winner[y0:y1, x0:x1]
+        patch = self.owners[:-1].view(self.height, self.width)[y0:y1, x0:x1]
         dx = torch.arange(x0, x1, dtype=torch.float32, device=self.device) - x
         dy = torch.arange(y0, y1, dtype=torch.float32, device=self.device) - y
         distance = dx.square()[None, :] + dy.square()[:, None]
-        distance.masked_fill_((patch < 0) | (distance > radius**2), math.inf)
+        distance.masked_fill_((patch == 0) | (distance > radius**2), math.inf)
         winner = int(distance.argmin())
-        return (
-            int(patch.flatten()[winner])
-            if math.isfinite(float(distance.flatten()[winner]))
-            else None
-        )
+        if not math.isfinite(float(distance.flatten()[winner])):
+            return None
+        return int(self.vox[int(patch.flatten()[winner]) - 1])
 
     def locate(self, v: int) -> tuple[float, float] | None:
-        if self._winner is None:
-            return None
-        hits = torch.nonzero(self._winner == v)
+        hits = torch.nonzero((self.vox == v) & (self.cells >= 0))
         if hits.numel() == 0:
             return None
-        y, x = hits[0].tolist()
+        y, x = divmod(int(self.cells[int(hits[0, 0])]), self.width)
         return float(x), float(y)

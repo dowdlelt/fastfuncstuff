@@ -56,9 +56,8 @@ REMIX_SKIP = frozenset(
         "scene", "speed", "families", "components", "mute_noise",
         "cell", "ccell", "lcell", "ncell", "pcell", "gcell", "icell", "fcell", "grain",
         "sparks", "stars", "agents", "panes", "columns", "rows", "radius", "links", "span", "bins", "window",
-        "pixel_copies",
+        "pixel_copies", "pixel_density", "pixel_home",
         "yaw", "pitch", "zoom", "mzoom", "fzoom", "gzoom", "czoom", "szoom", "azoom", "isize",
-        "pixel_zoom",
     }
 )  # fmt: skip
 

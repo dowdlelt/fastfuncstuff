@@ -196,34 +196,73 @@ def test_every_scene_renders(run, scene):
     assert vis.render_tensor().shape == (32, 48, 3)
 
 
-def test_pixels_die_and_hatch_again(run):
+@pytest.mark.parametrize("backend", ["cpu", "tensor"])
+def test_pixels_claim_empty_cells_and_hatch_again(run, backend, monkeypatch):
     from fastfuncstuff.viz.dataviz.scenes.pixels import PixelsScene
 
     vis = Visualizer(run[0], 128, 72)
     vis.set_param("scene", SCENE_NAMES.index("pixels"))
-    vis.set_param("pixel_copies", 3)
     scene = vis.scene
     assert isinstance(scene, PixelsScene)
-    assert scene.energy.numel() == 3 * run[0].n_voxels
-    scene.energy.fill_(0.0001)
+    if backend == "tensor":
+        monkeypatch.setattr(scene, "_advance_cpu", scene._advance_tensor)
+    # Give two agents the same birthplace and no alternate target.
+    scene.energy.fill_(-100)
+    scene.energy[:2] = -0.0001
+    scene.birthplaces[:2].copy_(torch.tensor([64, 36]))
+    scene.food.fill_(0.5)
+    scene.p["pixel_drift"] = 1.0
+    scene.rand = lambda *shape: torch.tensor([0.0, 0.5, 0.5]).expand(shape).contiguous()
     vis.step(1 / 30)
-    assert not vis.render_tensor().any()
-    scene.energy.fill_(-0.0001)
-    vis.step(1 / 30)
-    assert torch.all(scene.energy == 1)
-    frame = vis.render_tensor()
-    y, x = torch.nonzero(frame.any(-1))[0].tolist()
-    voxel = scene.pick(x, y, radius=0)
-    assert voxel is not None
-    location = scene.locate(voxel)
-    assert location is not None
-    assert scene.pick(*location, radius=0) == voxel
-    scene.energy.zero_()
-    scene.energy[0] = 1
-    scene.offset[0] = -scene.home[0]
     frame = vis.render_tensor()
     assert int(frame.any(-1).sum()) == 1
-    assert scene.pick(64, 36, radius=0) == 0
+    assert int((scene.cells >= 0).sum()) == 1
+    voxel = scene.pick(64, 36, radius=0)
+    assert voxel is not None
+    location = scene.locate(voxel)
+    assert location == (64, 36)
+    # A dead occupant leaves a hole and the other agent can claim it on
+    # the following tick.
+    scene.food.zero_()
+    scene.energy[scene.cells >= 0] = 0.0001
+    vis.step(1 / 30)
+    assert not vis.render_tensor().any()
+    scene.food.fill_(0.5)
+    vis.step(1 / 30)
+    assert int(vis.render_tensor().any(-1).sum()) == 1
+
+
+@pytest.mark.parametrize("backend", ["cpu", "tensor"])
+def test_pixels_follow_their_own_familys_trail(run, backend, monkeypatch):
+    from fastfuncstuff.viz.dataviz.scenes.pixels import FIELD_CELL, PixelsScene
+
+    vis = Visualizer(run[0], 128, 72)
+    vis.set_param("scene", SCENE_NAMES.index("pixels"))
+    scene = vis.scene
+    assert isinstance(scene, PixelsScene)
+    if backend == "tensor":
+        monkeypatch.setattr(scene, "_advance_cpu", scene._advance_tensor)
+    scene.energy.fill_(-100)
+    scene.energy[:2] = 0.6
+    scene.stride[:2] = 1
+    scene.heading[:2] = 0
+    scene.species[:2] = torch.tensor([0, 1])
+    scene.food.fill_(0.5)
+    scene.rand = lambda *shape: torch.tensor([0.0, 0.5, 0.5]).expand(shape).contiguous()
+    x, ys = 40, (24, 48)
+    probe = int(scene.p["pixel_reach"])
+    for i, y in enumerate(ys):
+        cell = y * scene.width + x
+        scene.cells[i] = cell
+        scene.owners[cell] = i + 1
+        for family, dy in ((0, -1), (1, 1)):
+            scene.flock[family, (y + dy * probe) // FIELD_CELL, (x + probe) // FIELD_CELL, 0] = 1.0
+    vis.step(1 / 30)
+    assert scene.cells[:2].tolist() == [
+        (ys[0] - 1) * scene.width + x + 1,
+        (ys[1] + 1) * scene.width + x + 1,
+    ]
+    assert scene.deposits[0, ..., 0].sum() == scene.deposits[1, ..., 0].sum() == 1
 
 
 def test_speed_is_a_multiple_of_real_time(run, monkeypatch):
