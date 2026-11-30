@@ -56,6 +56,8 @@ REMIX_SKIP = frozenset(
         "scene", "speed", "families", "components", "mute_noise",
         "cell", "ccell", "lcell", "ncell", "pcell", "gcell", "icell", "fcell", "grain",
         "sparks", "stars", "agents", "panes", "columns", "rows", "radius", "links", "span", "bins", "window",
+        "pixel_copies", "pixel_density", "pixel_home",
+        "petri_zoom", "petri_population", "petri_plankton", "petri_dish", "petri_home",
         "yaw", "pitch", "zoom", "mzoom", "fzoom", "gzoom", "czoom", "szoom", "azoom", "isize",
     }
 )  # fmt: skip
@@ -69,6 +71,8 @@ CPU_DEFAULTS = {
     "lcell": 2,  # life: 51.7 ms at 1 px cells
     "pcell": 2,  # physarum: 64.8 ms at 1 px cells
     "agents": 20000,
+    "pixel_copies": 2,
+    "petri_plankton": 0.08,  # petri: plankton is most of the CPU step
     "cell": 3,  # turing: 33.8 ms at 2 px cells
     "iters": 10,  # turing: half the reaction steps (slower growth)
     "ccell": 3,  # coral: 30.4 ms at 2 px cells

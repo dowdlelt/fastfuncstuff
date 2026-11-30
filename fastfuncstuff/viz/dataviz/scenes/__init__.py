@@ -16,7 +16,9 @@ from .lenia import LeniaScene
 from .life import LifeScene
 from .mandala import MandalaScene
 from .milkdrop import MilkdropScene
+from .petri import PetriScene
 from .physarum import PhysarumScene
+from .pixels import PixelsScene
 from .ridgeline import RidgelineScene
 from .sand import SandScene
 from .spectrum import SpectrumScene
@@ -47,6 +49,8 @@ SCENES: dict[str, type[Scene]] = {
         StatespaceScene,
         SpectrumScene,
         TapestryScene,
+        PixelsScene,
+        PetriScene,
     )
 }
 SCENE_NAMES = tuple(SCENES)
@@ -55,9 +59,19 @@ SCENE_NAMES = tuple(SCENES)
 SETS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "particles",
-        ("mandala", "milkdrop", "galaxies", "constellation", "flow", "sand", "ridgeline", "brain"),
+        (
+            "mandala",
+            "milkdrop",
+            "galaxies",
+            "constellation",
+            "flow",
+            "sand",
+            "ridgeline",
+            "brain",
+            "pixels",
+        ),
     ),
-    ("growth", ("life", "lenia", "turing", "coral", "physarum", "glass", "attractor")),
+    ("growth", ("life", "lenia", "turing", "coral", "physarum", "glass", "attractor", "petri")),
     ("full field", ("fluid", "interference", "statespace", "spectrum", "tapestry")),
 )
 assert all(name in SCENES for _, names in SETS for name in names)

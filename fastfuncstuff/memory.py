@@ -763,6 +763,12 @@ def spectral_voxel_chunk(n_voxels: int, n_timepoints: int, device: torch.device)
     return int(max(1024, min(n_voxels, chunk)))
 
 
+def dataviz_pixel_chunk(n_pixels: int, device: torch.device) -> int:
+    """Agents per update or raster pass, allowing 128 bytes of scratch per agent."""
+    available = get_available_memory(device, empty_cache=False)
+    return max(1, min(n_pixels, int(available // 128)))
+
+
 def bytes_per_volume_cluster_fom(n_voxels: int, n_fom: int = 1) -> int:
     """Per-volume peak of batched null clustering (``cluster_gpu``).
 

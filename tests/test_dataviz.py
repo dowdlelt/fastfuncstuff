@@ -196,6 +196,210 @@ def test_every_scene_renders(run, scene):
     assert vis.render_tensor().shape == (32, 48, 3)
 
 
+@pytest.mark.parametrize("backend", ["cpu", "tensor"])
+def test_pixels_claim_empty_cells_and_hatch_again(run, backend, monkeypatch):
+    from fastfuncstuff.viz.dataviz.scenes.pixels import PixelsScene
+
+    vis = Visualizer(run[0], 128, 72)
+    vis.set_param("scene", SCENE_NAMES.index("pixels"))
+    scene = vis.scene
+    assert isinstance(scene, PixelsScene)
+    if backend == "tensor":
+        monkeypatch.setattr(scene, "_advance_cpu", scene._advance_tensor)
+    # Give two agents the same birthplace and no alternate target.
+    scene.energy.fill_(-100)
+    scene.energy[:2] = -0.0001
+    scene.birthplaces[:2].copy_(torch.tensor([64, 36]))
+    scene.food.fill_(0.5)
+    scene.p["pixel_drift"] = 1.0
+    scene.rand = lambda *shape: torch.tensor([0.0, 0.5, 0.5]).expand(shape).contiguous()
+    vis.step(1 / 30)
+    frame = vis.render_tensor()
+    assert int(frame.any(-1).sum()) == 1
+    assert int((scene.cells >= 0).sum()) == 1
+    voxel = scene.pick(64, 36, radius=0)
+    assert voxel is not None
+    location = scene.locate(voxel)
+    assert location == (64, 36)
+    # A dead occupant leaves a hole and the other agent can claim it on
+    # the following tick.
+    scene.food.zero_()
+    scene.energy[scene.cells >= 0] = 0.0001
+    vis.step(1 / 30)
+    assert not vis.render_tensor().any()
+    scene.food.fill_(0.5)
+    vis.step(1 / 30)
+    assert int(vis.render_tensor().any(-1).sum()) == 1
+
+
+@pytest.mark.parametrize("backend", ["cpu", "tensor"])
+def test_pixels_follow_their_own_familys_trail(run, backend, monkeypatch):
+    from fastfuncstuff.viz.dataviz.scenes.pixels import FIELD_CELL, PixelsScene
+
+    vis = Visualizer(run[0], 128, 72)
+    vis.set_param("scene", SCENE_NAMES.index("pixels"))
+    scene = vis.scene
+    assert isinstance(scene, PixelsScene)
+    if backend == "tensor":
+        monkeypatch.setattr(scene, "_advance_cpu", scene._advance_tensor)
+    scene.energy.fill_(-100)
+    scene.energy[:2] = 0.6
+    scene.stride[:2] = 1
+    scene.heading[:2] = 0
+    scene.species[:2] = torch.tensor([0, 1])
+    scene.food.fill_(0.5)
+    scene.rand = lambda *shape: torch.tensor([0.0, 0.5, 0.5]).expand(shape).contiguous()
+    x, ys = 40, (24, 48)
+    probe = int(scene.p["pixel_reach"])
+    for i, y in enumerate(ys):
+        cell = y * scene.width + x
+        scene.cells[i] = cell
+        scene.owners[cell] = i + 1
+        for family, dy in ((0, -1), (1, 1)):
+            scene.flock[family, (y + dy * probe) // FIELD_CELL, (x + probe) // FIELD_CELL, 0] = 1.0
+    vis.step(1 / 30)
+    assert scene.cells[:2].tolist() == [
+        (ys[0] - 1) * scene.width + x + 1,
+        (ys[1] + 1) * scene.width + x + 1,
+    ]
+    assert scene.deposits[0, ..., 0].sum() == scene.deposits[1, ..., 0].sum() == 1
+
+
+def _petri(run, w=160, h=90):
+    from fastfuncstuff.viz.dataviz.scenes.petri import PetriScene
+
+    vis = Visualizer(run[0], w, h)
+    vis.set_param("scene", SCENE_NAMES.index("petri"))
+    scene = vis.scene
+    assert isinstance(scene, PetriScene)
+    return vis, scene
+
+
+def test_petri_shaders_agree():
+    # The CPU path is a fused numba kernel and every other device runs tensor
+    # ops: one picture, two implementations. Odd sizes catch a half-resolution
+    # field stretched to the frame instead of upsampled by exactly 2.
+    from fastfuncstuff.viz.dataviz.scenes import petri
+
+    h, w = 37, 53
+    g = torch.Generator().manual_seed(0)
+    chans = torch.rand(8, (h + 1) // 2, (w + 1) // 2, generator=g)
+    chans[0] *= 0.5
+    under = torch.rand(h * w, 3, generator=g) * 0.1
+    over = torch.rand(h * w, 3, generator=g) * 0.1
+    haze = torch.rand(h // petri.GRID + 2, w // petri.GRID + 2, generator=g)
+    yy = (torch.arange(h) + 0.5 - h / 2) / (0.475 * h)
+    xx = (torch.arange(w) + 0.5 - w / 2) / (0.485 * w)
+    dish = (yy[:, None] ** 2 + xx[None] ** 2).sqrt()
+    shade = (3.0, 1.0, 0.1, 1.0)
+    out = torch.empty(h, w, 3, dtype=torch.uint8)
+    petri._shade_cpu(
+        chans.numpy(), under.numpy(), over.numpy(), haze.numpy(), dish.numpy(), out.numpy(),
+        petri.GAMMA, *shade,
+    )  # fmt: skip
+    ref = petri._shade_tensor(chans, under, over, haze, dish, h, w, *shade)
+    # One grey level: the CPU tone curve is a 4096-entry table.
+    assert int((out.int() - ref.int()).abs().max()) <= 1
+
+
+def test_petri_starved_bodies_die_into_debris_and_fed_ones_divide(run):
+    vis, scene = _petri(run)
+    scene._hatch = -1e9  # no spontaneous generation in this test
+    alive = scene.alive.clone()
+    assert int(alive.sum()) > 4
+    scene.energy[alive] = 1e-4
+    scene.food.zero_()
+    scene.nutrient.zero_()
+    scene.palive.zero_()
+    scene.ptimer.fill_(1e9)
+    vis.step(1 / 30)
+    assert not scene.alive.any()
+    assert int((scene.dlife > 0).sum()) >= int(alive.sum()) * 3
+    # Revive one and feed it past the division threshold.
+    slot = torch.nonzero(alive)[0, 0]
+    scene.alive[slot] = True
+    scene.energy[slot] = scene.emax[slot]
+    scene.age[slot] = 10.0
+    scene.palive.fill_(True)
+    vis.step(1 / 30)
+    kids = torch.nonzero(scene.alive)[:, 0]
+    assert len(kids) == 2
+    kid = int(kids[kids != slot][0])
+    # The daughter takes a run of voxels a little along the weave from her
+    # mother's, and the same body plan.
+    drift = int(scene.p["petri_mutation"])
+    n = run[0].n_voxels
+    gap = (int(scene.lineage[kid]) - int(scene.lineage[slot])) % n
+    assert min(gap, n - gap) <= drift
+    assert scene.morph[kid] == scene.morph[slot]
+    assert scene.energy[kid] < scene.emax[kid] and scene.energy[slot] < scene.emax[slot]
+
+
+def test_petri_bodies_hold_their_shape(run):
+    vis, scene = _petri(run, 200, 120)
+    for _ in range(150):
+        vis.step(1 / 30)
+    alive = scene.alive
+    assert alive.any()
+    pos = scene.pos[alive]
+    assert torch.isfinite(pos).all()
+    w = scene.bank["w"][scene.plan[alive]] > 0
+    centre = pos.mean(1, keepdim=True)
+    spread = ((pos - centre).norm(dim=-1) * w).amax(1)
+    rest = scene._rest(torch.nonzero(alive)[:, 0])
+    extent = (rest - rest.mean(1, keepdim=True)).norm(dim=-1).amax(1)
+    # Muscles bend and pseudopods bulge, but no body bursts or smears.
+    assert bool((spread < 2.5 * extent + 3 * scene.spacing).all())
+    # Every body stays in the dish.
+    dx = (pos[..., 0] - scene.cx) / scene.rx
+    dy = (pos[..., 1] - scene.cy) / scene.ry
+    assert bool(((dx**2 + dy**2) <= 1.0).all())
+
+
+def test_petri_touching_fed_kin_fuse_and_share(run):
+    vis, scene = _petri(run)
+    scene._hatch = -1e9
+    scene.alive.zero_()
+    a, b, c = 0, 1, 2
+    for slot, x in ((a, 60.0), (b, 66.0), (c, 120.0)):
+        scene.alive[slot] = True
+        scene._place(torch.tensor([slot]), torch.tensor([x]), torch.tensor([45.0]), torch.zeros(1))
+    scene.fam[[a, b, c]] = torch.tensor([0, 0, 0])
+    scene.energy[[a, b, c]] = scene.emax[[a, b, c]] * torch.tensor([0.8, 0.5, 0.8])
+    scene._merge()
+    # Touching kin fuse; a distant one stays apart.
+    assert scene.group[a] == scene.group[b] != scene.group[c]
+    assert scene.flash[a] > 1.0 and scene.flash[b] > 1.0
+    for _ in range(10):
+        vis.step(1 / 30)
+    frac = scene.energy / scene.emax
+    # Members share energy: the gap closes.
+    assert abs(float(frac[a] - frac[b])) < 0.15
+
+
+def test_petri_strangers_do_not_fuse(run):
+    _, scene = _petri(run)
+    scene.alive.zero_()
+    for slot, x in ((0, 60.0), (1, 66.0)):
+        scene.alive[slot] = True
+        scene._place(torch.tensor([slot]), torch.tensor([x]), torch.tensor([45.0]), torch.zeros(1))
+    scene.fam[[0, 1]] = torch.tensor([0, 1])
+    scene.energy[[0, 1]] = scene.emax[[0, 1]] * 0.8
+    scene._merge()
+    assert scene.group[0] != scene.group[1]
+
+
+def test_petri_hunters_are_hubs(run):
+    _, scene = _petri(run)
+    from fastfuncstuff.viz.dataviz.scenes.petri import HUNTER
+
+    hunters = scene.alive & (scene.morph == HUNTER)
+    others = scene.alive & (scene.morph != HUNTER)
+    if hunters.any() and others.any():
+        lead = scene.vox[:, 0]
+        assert scene.hub[lead[hunters]].min() > scene.hub[lead[others]].mean()
+
+
 def test_speed_is_a_multiple_of_real_time(run, monkeypatch):
     # A 3.2 s TR played at a fixed 2 TRs per second ran 6.4x real time, whatever
     # the status bar's "x2.0" said.
@@ -259,7 +463,7 @@ def test_projection_silhouette_has_no_gap_rows(run):
     assert rows[first : last + 1].all()
 
 
-@pytest.mark.parametrize("scene", ["brain", "mandala", "flow", "galaxies"])
+@pytest.mark.parametrize("scene", ["brain", "mandala", "flow", "galaxies", "petri"])
 def test_clicking_a_drawn_voxel_picks_it(run, scene):
     feats, _, _ = run
     vis = Visualizer(feats, 160, 90)
