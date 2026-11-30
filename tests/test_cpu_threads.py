@@ -151,3 +151,18 @@ def test_explicit_thread_choice_is_not_capped_by_the_quota(clean_env):
     clean_env.setenv("OMP_NUM_THREADS", "5")
     assert resolve_cpu_threads() == (5, "$OMP_NUM_THREADS")
     assert resolve_cpu_threads(requested=7)[0] == 7
+
+
+def test_automatic_thread_count_has_a_ceiling(clean_env):
+    # EPYC pod, 64-CPU quota: blipflip 17.5 s at 16 threads, 36.8 s at the old automatic
+    # 64. The ceiling binds only the automatic count, never an explicit one.
+    clean_env.setattr(utils, "cgroup_cpu_quota", lambda: 64.0)
+    clean_env.setattr(os, "sched_getaffinity", lambda pid: set(range(239)), raising=False)
+    clean_env.setattr(os, "cpu_count", lambda: 239)
+    psutil = pytest.importorskip("psutil")
+    clean_env.setattr(psutil, "cpu_count", lambda logical=True: 239 if logical else 119)
+    n, source = resolve_cpu_threads()
+    assert n == utils.AUTO_THREAD_CEILING and "ceiling" in source
+    clean_env.setenv("FFS_NUM_THREADS", "48")
+    assert resolve_cpu_threads() == (48, "$FFS_NUM_THREADS")
+    assert resolve_cpu_threads(requested=64)[0] == 64

@@ -760,11 +760,26 @@ def cgroup_cpu_quota(
     return None
 
 
+# Ceiling on the automatic thread count. Our CPU work is many short parallel steps on
+# volumes of ~1e6 voxels, which stop scaling long before a big server runs out of
+# cores: on an EPYC 9555 pod (64-CPU quota) blipflip took 26.8 / 19.8 / 17.5 / 18.2 /
+# 36.8 s at 4 / 8 / 16 / 32 / 64 threads (2026-11-30), and 64 -- the old default there
+# -- was throttled at the quota besides. A 6-core desktop stops gaining at ~4. Cost: a
+# tool dominated by one large GEMM may leave some speed on a 32+ core box; ask for it
+# with -device cpu,N or FFS_NUM_THREADS, which this ceiling never touches.
+AUTO_THREAD_CEILING = 16
+
+
 def _cap_to_quota(n: int, source: str) -> tuple[int, str]:
     quota = cgroup_cpu_quota()
     # Floor, not round: 2.5 CPUs of quota with 3 busy threads is throttled.
     if quota is not None and int(quota) < n:
-        return max(1, int(quota)), f"cgroup CPU quota ({quota:g} CPUs; was {n} from {source})"
+        n, source = max(1, int(quota)), f"cgroup CPU quota ({quota:g} CPUs; was {n} from {source})"
+    if n > AUTO_THREAD_CEILING:
+        return (
+            AUTO_THREAD_CEILING,
+            f"automatic ceiling {AUTO_THREAD_CEILING} (was {n} from {source})",
+        )
     return n, source
 
 
@@ -785,6 +800,9 @@ def resolve_cpu_threads(requested: int | None = None) -> tuple[int, str]:
        taskset, falling back to ``os.cpu_count()`` -- then capped by the
        container's CPU *quota* (:func:`cgroup_cpu_quota`), which affinity
        does not show. An explicit choice in 1-4 is never capped.
+
+    Case 5 is also held to :data:`AUTO_THREAD_CEILING` (16): past that our small-volume
+    work gets slower, not faster, and an explicit choice in 1-4 is never capped.
 
     In case 5 only, and only when nothing has narrowed the affinity mask, the
     count drops to *physical* cores: hyperthread siblings share an FPU and
