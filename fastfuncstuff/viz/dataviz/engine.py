@@ -57,6 +57,7 @@ REMIX_SKIP = frozenset(
         "cell", "ccell", "lcell", "ncell", "pcell", "gcell", "icell", "fcell", "grain",
         "sparks", "stars", "agents", "panes", "columns", "rows", "radius", "links", "span", "bins", "window",
         "pixel_copies", "pixel_density", "pixel_home",
+        "petri_zoom", "petri_population", "petri_plankton", "petri_dish", "petri_home",
         "yaw", "pitch", "zoom", "mzoom", "fzoom", "gzoom", "czoom", "szoom", "azoom", "isize",
     }
 )  # fmt: skip

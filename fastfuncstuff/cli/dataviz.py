@@ -66,6 +66,14 @@ same drives feed every scene; a scene is only a way of drawing them:
   tapestry  the weave itself: every voxel a stitch, the live field rippling it.
   pixels    one agent per pixel. Foragers follow trails and compete for room
             and food shaped by voxel activity, spectral power and connectivity.
+  petri     a dish of soft-bodied organisms, each built from a run of correlated
+            voxels: slow voxels make eels that lay and follow slime, fast ones
+            darts that school, oscillatory ones pulsing medusae, high-tSNR
+            ones amoebae that pack into tissue, hubs spiny hunters. the voxels'
+            live value drives each body's muscles and whims; every voxel is
+            also plankton glowing with its signal, grazed by the rest. fed
+            bodies divide (a daughter's voxels drift along the weave), starved,
+            bitten or old ones die into debris.
 
 the weave (canvas=weave) tiles every voxel over the full screen with correlated
 voxels adjacent -- a self-organising map trained on each voxel's correlation
@@ -103,6 +111,7 @@ examples
   ffs_dataviz -input run1.nii.zst run2.nii.zst -set scene=sand speed=4
   ffs_dataviz -input run1.nii.zst -movie tunnel.mp4 -duration 60 -set scene=milkdrop
   ffs_dataviz -input run1.nii.zst -size 1280x720 -set scene=pixels pixel_density=0.28
+  ffs_dataviz -input run1.nii.zst -size 1280x720 -set scene=petri petri_zoom=1.3
 """
 
 
