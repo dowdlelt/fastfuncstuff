@@ -220,6 +220,7 @@ OLS_VOXEL_SCATTER_ATTRS = [
     "contrast_betas",
     "contrast_tstats",
     "contrast_fstats",
+    "set_fstats",
 ]
 
 # Arrays whose second axis is TIME, not regressors. A censored fit produces
@@ -4315,6 +4316,7 @@ def fit_glm_arma11(
             glt_matrices=glt_matrices,
             task_indices=fitted_column_indices,  # Extract these columns for output
             debug_memory=debug_memory,
+            column_sets=column_sets,
         )
         if verbose:
             print("✓ OLS fit complete")

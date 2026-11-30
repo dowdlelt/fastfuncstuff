@@ -76,6 +76,7 @@ class GLMResults:
         self.stderr: torch.Tensor | None = None  # (n_voxels, n_regressors)
         self.sigma2: torch.Tensor | None = None  # (n_voxels,)
         self.fstats: torch.Tensor | None = None  # (n_voxels,)
+        self.set_fstats: torch.Tensor | None = None  # (n_voxels, n_sets) - fit_glm column_sets
         self.dof: int | None = None  # Degrees of freedom used for contrasts
         self.xtx_inv: torch.Tensor | None = (
             None  # (n_regressors, n_regressors) - needed for contrasts
@@ -542,6 +543,7 @@ def fit_glm(
     task_indices: list | None = None,
     debug_memory: bool = False,
     debug_design: bool = False,
+    column_sets: list[list[int]] | None = None,
 ) -> GLMResults:
     """
     Fast GPU-accelerated GLM fitting
@@ -588,6 +590,9 @@ def fit_glm(
     use_double : bool, default=False
         If True, use float64 precision (matches AFNI exactly, ~2x memory, ~1.5x slower).
         If False, use float32 precision (faster, tiny differences from AFNI).
+    column_sets : list of list of int, optional
+        Full-design column sets to test jointly: fills ``results.set_fstats``
+        (n_voxels, n_sets) with each set's Wald F on (len(set), dof).
 
     Returns
     -------
@@ -900,6 +905,14 @@ def fit_glm(
     all_tstats: list[torch.Tensor] = []
     all_stderr: list[torch.Tensor] = []
     all_fstats: list[torch.Tensor] = []
+    # Wald F per column set (ffs_reml -fout: one set per stimulus), same contract
+    # as fit_glm_arma11(column_sets=...). X'X is shared, so its blocks are built once.
+    set_mats = None
+    all_set_fstats: list[torch.Tensor] = []
+    if column_sets:
+        from .arma import _column_set_matrices
+
+        set_mats = _column_set_matrices(xtx_inv.to(dtype), design_concat.to(dtype), column_sets)
 
     # Progress bar for chunks
     chunk_iterator = range(n_chunks)
@@ -1149,6 +1162,11 @@ def fit_glm(
         all_tstats.append(tstats_cpu)
         all_stderr.append(stderr_cpu)
         all_fstats.append(fstats_cpu)
+        if set_mats is not None:
+            from .arma import _column_set_stats
+
+            set_f = _column_set_stats(betas_dev, sigma2_dev, set_mats)[0]
+            all_set_fstats.append(set_f if preload_data_to_device else set_f.cpu())
 
         # Store contrast results
         if glt_contrasts_tensor is not None:
@@ -1242,6 +1260,8 @@ def fit_glm(
     results.stderr = torch.cat(all_stderr, dim=0).to(concat_device)
     results.sigma2 = torch.cat(all_sigma2, dim=0).to(concat_device)
     results.fstats = torch.cat(all_fstats, dim=0).to(concat_device)
+    if all_set_fstats:
+        results.set_fstats = torch.cat(all_set_fstats, dim=0).to(concat_device)
     results.dof = dof
     results.tr = tr
     # Store (X'X)^-1 for contrast computation (task regressors only, matching betas)

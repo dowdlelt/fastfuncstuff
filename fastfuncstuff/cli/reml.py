@@ -598,7 +598,11 @@ Examples:
     # Statistics options
     stats_opts = parser.add_argument_group("Statistics Options")
     stats_opts.add_argument(
-        "-fout", action="store_true", help="Include F-statistics in output buckets"
+        "-fout",
+        action="store_true",
+        help="Add an F-statistic per stimulus (over all its columns, after its last "
+        "coefficient) and per contrast (after its t) to -Rbuck/-Obuck, as 3dREMLfit "
+        "-fout does. Full_Fstat is written either way.",
     )
     stats_opts.add_argument(
         "-tout", action="store_true", help="Include t-statistics in output buckets"
@@ -2029,7 +2033,7 @@ def print_output_summary(args, out_ext: str = ".nii.gz"):
     if stat_flags:
         print(f"Statistics: {', '.join(stat_flags)}")
     else:
-        print("Statistics: Default (F-statistics only)")
+        print("Statistics: Default (Full_Fstat, coefficients and t-statistics)")
 
     print("=" * 70)
     print()
@@ -2552,6 +2556,12 @@ def main():
         raise SystemExit(
             "❌ -nuisance_summary cannot be combined with -handle_missing (the censored "
             "family refits would leave its maps from the uncensored fit)."
+        )
+    if args.fout and args.handle_missing:
+        # same reason: the per-stimulus F is tested inside the fit, before the refits
+        raise SystemExit(
+            "❌ -fout cannot be combined with -handle_missing (the censored family refits "
+            "would leave its per-stimulus F from the uncensored fit)."
         )
     if args.handle_missing:
         # OLS-only and REML-only both refit families fine. What cannot work is
@@ -3409,10 +3419,6 @@ def main():
     # Setup OLS write callback if any OLS output is requested
     _ols_write_callback = None
     if want_ols:
-        # Determine stat flags (default to -fout if none specified)
-        _want_fstat = args.fout or (not args.tout and not args.rout)
-        _want_tstat = args.tout
-        _want_rstat = args.rout
         # Capture single_trials flag and design_info for callback
         want_single_trials = args.single_trials
         callback_design_info = design_info  # Capture in closure
@@ -3540,6 +3546,8 @@ def main():
                             ols_results.contrast_r2_semipartial
                         )
 
+                if args.fout:
+                    _tag_stim_fstats(ols_results, callback_design_info, stim_indices)
                 with _spliced_ols_dsort(stim_labels) as _obuck_labels:
                     write_glm_bucket_as_nifti(
                         ols_results,
@@ -4470,6 +4478,7 @@ def main():
             censor_trim=trim,
             want_nuisance_summary=bool(args.nuisance_summary),
             nuisance_groups=[tuple(g) for g in args.nuisance_group or []],
+            want_stim_fstats=bool(args.fout),
             want_residuals=bool(args.Rerrts)
             or bool(args.save_clean)
             or (analysis_method == "ols" and bool(args.Oerrts))
@@ -4727,10 +4736,6 @@ def main():
     print("💾 Writing outputs...")
     print()
 
-    # Determine stat flags (default to -fout if none specified)
-    _want_fstat = args.fout or (not args.tout and not args.rout and not args.rpartial)
-    _want_tstat = args.tout
-    _want_rstat = args.rout
     want_r2_partial = args.rpartial
 
     # Extract design metadata using helper function (clean naming!)
@@ -4840,6 +4845,8 @@ def main():
             ):
                 contrast_results["contrast_r2_semipartial"] = results.contrast_r2_semipartial
 
+        if args.fout:
+            _tag_stim_fstats(results, design_info, fitted_column_indices)
         with _spliced_dsort(results, fitted_labels) as _rbuck_labels:
             write_glm_bucket_as_nifti(
                 results,
@@ -5553,6 +5560,27 @@ def main():
     print("=" * 70)
     print("✅ ffs_reml completed successfully!")
     print("=" * 70)
+
+
+def _tag_stim_fstats(results, design_info: dict, condition_columns) -> None:
+    """-fout: tell the bucket writer where each stimulus's F brick goes.
+
+    ``condition_columns`` are the full-design columns the bucket's coefficients come
+    from (None = all of them); stimulus k's F (``set_fstats[:, k]``) follows its last.
+    """
+    from fastfuncstuff.io.afni import stimulus_column_sets
+
+    if getattr(results, "set_fstats", None) is None:
+        return
+    sets = stimulus_column_sets(design_info)
+    labels = list(design_info.get("stim_labels") or [])
+    labels += [f"stim{k + 1:02d}" for k in range(len(labels), len(sets))]
+    cols = list(condition_columns) if condition_columns else None
+    results.fout = True
+    results.stim_fstat_sets = [
+        (lab, cols.index(cs[-1]) if cols is not None else cs[-1], len(cs))
+        for lab, cs in zip(labels, sets, strict=False)
+    ]
 
 
 def _write_nuisance_summary(path_arg: str, results) -> None:

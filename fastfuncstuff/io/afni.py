@@ -2096,6 +2096,16 @@ def extract_design_metadata(
     return full_labels, stim_labels, stim_column_indices
 
 
+def stimulus_column_sets(design_info: dict) -> list[list[int]]:
+    """Full-design column indices of each stimulus (StimBots..StimTops), in order.
+
+    The column sets 3dREMLfit -fout tests one F per stimulus over.
+    """
+    bots = design_info.get("stim_bots") or []
+    tops = design_info.get("stim_tops") or []
+    return [list(range(int(b), int(t) + 1)) for b, t in zip(bots, tops, strict=True)]
+
+
 def get_regressor_groups(design_info: dict) -> dict[str, list[int]]:
     """
     Get regressor indices organized by ColumnGroups

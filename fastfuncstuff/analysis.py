@@ -32,6 +32,7 @@ from fastfuncstuff.io.afni import (
     read_afni_design_matrix,
     read_afni_onset_files,
     read_nifti_header,
+    stimulus_column_sets,
 )
 
 from .utils import get_device, to_tensor
@@ -441,6 +442,7 @@ def analyze_from_design_matrix(
     censor_trim=None,
     want_nuisance_summary: bool = False,
     nuisance_groups: list[tuple[str, str]] | None = None,
+    want_stim_fstats: bool = False,
     want_residuals: bool = False,
     want_predicted: bool = False,
     want_ljung_box: bool = False,
@@ -1083,6 +1085,14 @@ def analyze_from_design_matrix(
 
     full_labels, stim_labels, stim_indices = extract_design_metadata(design_info)
 
+    # -fout: one Wald F per stimulus (its StimBots..StimTops columns), tested in-loop
+    # as the leading column sets, so set_fstats[:, k] is stimulus k in every fit route.
+    stim_sets: list[list[int]] = []
+    if want_stim_fstats:
+        if use_stimulus_only:
+            raise ValueError("per-stimulus F (-fout) needs the full design fitted")
+        stim_sets = stimulus_column_sets(design_info)
+
     # 5. Fit GLM
     glm_poly = None if use_stimulus_only else -1
 
@@ -1120,6 +1130,7 @@ def analyze_from_design_matrix(
             dsort=dsort_tensor,
             dsort_labels=dsort_labels,
             dsort_run_bounds=dsort_run_bounds,
+            column_sets=stim_sets or None,
         )
 
     elif method == "ols" and per_voxel_hrf:
@@ -1160,6 +1171,7 @@ def analyze_from_design_matrix(
             dsort=dsort_tensor,
             dsort_labels=dsort_labels,
             dsort_run_bounds=dsort_run_bounds,
+            column_sets=stim_sets or None,
         )
 
     elif method == "ols":
@@ -1182,6 +1194,7 @@ def analyze_from_design_matrix(
             debug_memory=debug_memory,
             want_residuals=want_residuals,
             want_predicted=want_predicted,
+            column_sets=stim_sets or None,
         )
 
     elif method == "arma11":
@@ -1416,7 +1429,7 @@ def analyze_from_design_matrix(
 
         # -nuisance_summary: group the non-task columns now that the labels are final
         # (slibase appended above, dsort known); the fit tests each set in-loop.
-        column_sets = None
+        column_sets = list(stim_sets) or None
         nuisance_sets = None
         if want_nuisance_summary:
             from fastfuncstuff.glm.nuisance_summary import build_nuisance_sets
@@ -1427,10 +1440,13 @@ def analyze_from_design_matrix(
                     "the stimulus columns)"
                 )
 
-            nuisance_sets, column_sets = build_nuisance_sets(
+            nuisance_sets, nuisance_column_sets = build_nuisance_sets(
                 design_info.get("column_labels") or [], stim_indices or [],
                 dsort_labels or [], nuisance_groups or [],
             )  # fmt: skip
+            for g in nuisance_sets:  # they follow the -fout stimulus sets
+                g.column_sets = [i + len(stim_sets) for i in g.column_sets]
+            column_sets = list(stim_sets) + nuisance_column_sets
 
         if has_hrf or has_sli:
             from fastfuncstuff.glm.arma import fit_glm_arma11_grouped

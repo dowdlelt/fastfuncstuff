@@ -951,12 +951,29 @@ def _bucket_subbricks(
     volume_shape: Sequence[int],
     voxel_mask: np.ndarray | None,
     dtype: np.dtype,
-) -> tuple[list[np.ndarray], list[str], list[str], list[str] | None, int, bool]:
+) -> tuple[
+    list[np.ndarray],
+    list[str],
+    list[str],
+    list[str] | None,
+    int,
+    bool,
+    dict[int, tuple[str, int | None]],
+]:
     """The sub-bricks of a stats bucket, in AFNI order, with their labels.
 
     Returns ``(subbricks, labels, condition_names, contrast_names, n_regressors,
-    has_tstats)``; the names come back resolved (defaults filled in, contrast
-    labels read off *results*) because the metadata pass needs the same lists.
+    has_tstats, stat_kinds)``; the names come back resolved (defaults filled in,
+    contrast labels read off *results*) because the metadata pass needs the same
+    lists. ``stat_kinds`` maps a brick index to ``("fitt", None)`` or ``("fift", q)``
+    (q = numerator dof); it is recorded as each brick is appended, because counting
+    positions afterwards drifted as soon as optional bricks (contrast R2) sat between
+    the stats.
+
+    With ``results.fout`` set, each stimulus gets an ``<stim>_Fstat`` brick after its
+    last column (``results.stim_fstat_sets``: ``(label, last condition position, q)``,
+    F in ``results.set_fstats[:, k]`` for stimulus k), and each single-row contrast an
+    ``<name>_Fstat`` = t^2, as 3dREMLfit -fout does.
     Shared by the volume writer and the per-ROI table, so a bucket and its ROI
     twin can never disagree on what a column is called.
     """
@@ -983,13 +1000,26 @@ def _bucket_subbricks(
     # Build sub-brick stack
     subbricks = []
     labels = []
+    stat_kinds: dict[int, tuple[str, int | None]] = {}
+
+    def _add(vol: np.ndarray, label: str, kind: tuple[str, int | None] | None = None) -> None:
+        if kind is not None:
+            stat_kinds[len(subbricks)] = kind
+        subbricks.append(vol.astype(dtype, copy=False))
+        labels.append(label)
+
+    fout = bool(getattr(results, "fout", False))
+    stim_f_after: dict[int, tuple[str, int, int]] = {}
+    if fout and getattr(results, "set_fstats", None) is not None:
+        for k, (stim, last_pos, q) in enumerate(getattr(results, "stim_fstat_sets", None) or []):
+            stim_f_after[int(last_pos)] = (stim, k, int(q))
+        set_f_np = _ensure_numpy(results.set_fstats)
 
     # 1. Overall F-statistic (first sub-brick, AFNI style) - optional
     if getattr(results, "fstats", None) is not None:
         fstat_np = _ensure_numpy(results.fstats)
         fstat_vol = _reshape_parameter_map(fstat_np, volume_shape, voxel_mask)
-        subbricks.append(fstat_vol.astype(dtype, copy=False))
-        labels.append("Full_Fstat")
+        _add(fstat_vol, "Full_Fstat", ("fift", n_regressors))
 
     # 2. Beta and T-stat for each condition
     _already_indexed = re.compile(r"#\d+$")
@@ -1003,13 +1033,16 @@ def _bucket_subbricks(
         else:
             coef_label = f"{name}#0_Coef"
             tstat_label = f"{name}#0_Tstat"
-        subbricks.append(betas_vol[..., idx].astype(dtype, copy=False))
-        labels.append(coef_label)
+        _add(betas_vol[..., idx], coef_label)
 
         # T-statistic (if available)
         if has_tstats and tstats_vol is not None:
-            subbricks.append(tstats_vol[..., idx].astype(dtype, copy=False))
-            labels.append(tstat_label)
+            _add(tstats_vol[..., idx], tstat_label, ("fitt", None))
+
+        if idx in stim_f_after:
+            stim, k, q = stim_f_after[idx]
+            f_vol = _reshape_parameter_map(set_f_np[:, k], volume_shape, voxel_mask)
+            _add(f_vol, f"{stim}_Fstat", ("fift", q))
 
     # 3. Beta and T-stat for each contrast
     # Check if contrasts are in results object first (from in-loop GLT computation)
@@ -1061,31 +1094,35 @@ def _bucket_subbricks(
             cb_vol = _reshape_parameter_map(contrast_betas[:, idx], volume_shape, voxel_mask)
             ct_vol = _reshape_parameter_map(contrast_tstats[:, idx], volume_shape, voxel_mask)
 
-            # Beta coefficient
-            subbricks.append(cb_vol.astype(dtype, copy=False))
-            labels.append(f"{name}#0_Coef")
-
-            # T-statistic
-            subbricks.append(ct_vol.astype(dtype, copy=False))
-            labels.append(f"{name}#0_Tstat")
+            _add(cb_vol, f"{name}#0_Coef")
+            _add(ct_vol, f"{name}#0_Tstat", ("fitt", None))
+            if fout:
+                # single-row GLT: its F is t^2 on (1, dof)
+                _add(np.square(ct_vol), f"{name}_Fstat", ("fift", 1))
 
             # Partial R² (if available)
             if contrast_r2_partial is not None:
                 cr2_vol = _reshape_parameter_map(
                     contrast_r2_partial[:, idx], volume_shape, voxel_mask
                 )
-                subbricks.append(cr2_vol.astype(dtype, copy=False))
-                labels.append(f"{name}#0_R2")
+                _add(cr2_vol, f"{name}#0_R2")
 
             # Semi-partial R² (if available)
             if contrast_r2_semipartial is not None:
                 cr2semi_vol = _reshape_parameter_map(
                     contrast_r2_semipartial[:, idx], volume_shape, voxel_mask
                 )
-                subbricks.append(cr2semi_vol.astype(dtype, copy=False))
-                labels.append(f"{name}#0_R2semi")
+                _add(cr2semi_vol, f"{name}#0_R2semi")
 
-    return subbricks, labels, list(condition_names), contrast_names, n_regressors, has_tstats
+    return (
+        subbricks,
+        labels,
+        list(condition_names),
+        contrast_names,
+        n_regressors,
+        has_tstats,
+        stat_kinds,
+    )
 
 
 def write_glm_bucket_as_nifti(
@@ -1165,7 +1202,7 @@ def write_glm_bucket_as_nifti(
     tr = getattr(results, "tr", None)
     voxel_mask = _get_voxel_mask(results)
 
-    subbricks, labels, condition_names, contrast_names, n_regressors, has_tstats = (
+    subbricks, labels, condition_names, contrast_names, n_regressors, has_tstats, stat_kinds = (
         _bucket_subbricks(
             results,
             condition_names,
@@ -1253,28 +1290,13 @@ def write_glm_bucket_as_nifti(
     if apply_afni_metadata and dof is None:
         print("  ⚠ Warning: No DoF found in results, skipping stat parameters")
     if apply_afni_metadata and dof is not None:
-        brick_idx = 0
-        # F-statistic (sub-brick 0) — only if we have fstats
-        if getattr(results, "fstats", None) is not None:
-            brick_stataux[brick_idx] = stat_type_to_stataux("fift", (n_regressors, dof))
-            fdr_specs.append((brick_idx, "fift", (float(n_regressors), float(dof))))
-            brick_idx += 1
-
-        # Regressor t-statistics (beta then t-stat per condition)
-        if getattr(results, "tstats", None) is not None:
-            for _ in condition_names or []:
-                brick_stataux[brick_idx + 1] = stat_type_to_stataux("fitt", (dof,))
-                fdr_specs.append((brick_idx + 1, "fitt", float(dof)))
-                brick_idx += 2
-        else:
-            brick_idx += len(condition_names or [])
-
-        # Contrast t-statistics (if any)
-        if contrast_names:
-            for _ in contrast_names:
-                brick_stataux[brick_idx + 1] = stat_type_to_stataux("fitt", (dof,))
-                fdr_specs.append((brick_idx + 1, "fitt", float(dof)))
-                brick_idx += 2
+        for brick_idx, (code, q) in stat_kinds.items():
+            if code == "fift":
+                brick_stataux[brick_idx] = stat_type_to_stataux("fift", (q, dof))
+                fdr_specs.append((brick_idx, "fift", (float(q), float(dof))))
+            else:
+                brick_stataux[brick_idx] = stat_type_to_stataux("fitt", (dof,))
+                fdr_specs.append((brick_idx, "fitt", float(dof)))
 
     bucket_data = np.asarray(bucket_img.dataobj)
     stataux_arg = brick_stataux or None
