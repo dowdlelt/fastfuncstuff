@@ -254,6 +254,41 @@ def run(
     return n_done
 
 
+def _hms(s: float | None) -> str:
+    if s is None:
+        return "?"
+    s = int(s)
+    return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s"
+
+
+def format_progress(rows: list[dict]) -> str:
+    """The -progress table. The ETA divides each check's pending units, at its median wall
+    time on this worklist, by the number of units running now: a pool works through one
+    check after another, so every worker counts toward whichever check is next. A check
+    with nothing finished here has no median and adds '?' (its ETA is a lower bound)."""
+    workers = max(1, sum(r["running"] for r in rows))
+    head = f"{'check':<12} {'pending':>7} {'run':>4} {'done':>5} {'fail':>5} {'excl':>5}  {'median':>8} {'oldest run':>10}  {'eta':>8}"  # fmt: skip
+    lines, total, unknown = [head], 0.0, False
+    for r in rows:
+        eta = None if r["median_s"] is None else r["pending"] * r["median_s"] / workers
+        if r["pending"] and eta is None:
+            unknown = True
+        total += eta or 0.0
+        old = r["oldest_running_s"]
+        flag = "  <- slow" if old and r["median_s"] and old > 5 * r["median_s"] else ""
+        lines.append(
+            f"{r['check']:<12} {r['pending']:>7} {r['running']:>4} {r['done']:>5} "
+            f"{r['failed']:>5} {r['excluded']:>5}  {_hms(r['median_s']):>8} "
+            f"{_hms(old) if old else '-':>10}  {_hms(eta) if r['pending'] else '-':>8}{flag}"
+        )
+    left = sum(r["pending"] + r["running"] for r in rows)
+    lines.append(
+        f"{left} units left, {workers} running; ETA {'>' if unknown else ''}{_hms(total)}"
+        + (" ('?' = no finished unit of that check yet)" if unknown else "")
+    )
+    return "\n".join(lines)
+
+
 def redo(wl, root: Path, check: str, tools: list[str]) -> int:
     """Send finished units of ``check`` back to pending with ``tools`` marked stale.
 
@@ -305,6 +340,13 @@ def main(argv: list[str] | None = None) -> int:
     act.add_argument("-plan", metavar="CHECK", help="Add units of CHECK for -datasets.")
     act.add_argument("-run", action="store_true", help="Work through pending units.")
     act.add_argument("-status", action="store_true", help="Unit counts by check, dataset, status.")
+    act.add_argument(
+        "-progress",
+        action="store_true",
+        help="One line per check: units left, median unit wall time, the oldest running "
+        "unit's age (a hung tool shows here), and an ETA at the current number of workers. "
+        "Read-only; safe beside a running -run.",
+    )
     act.add_argument("-results", metavar="CHECK", help="Print finished units of CHECK as TSV.")
     act.add_argument("-retry_failed", action="store_true", help="Return failed units to pending.")
     act.add_argument(
@@ -517,6 +559,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.status:
         for r in wl.status():
             print(f"{r['check_name']:<12} {r['dataset']:<24} {r['status']:<10} {r['n']}")
+    elif args.progress:
+        print(format_progress(wl.progress()))
     elif args.retry_failed:
         print(f"{wl.reset('failed', args.check)} units back to pending")
     elif args.reset_running:

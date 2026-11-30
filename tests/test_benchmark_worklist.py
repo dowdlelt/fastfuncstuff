@@ -371,3 +371,24 @@ def test_allineate_t1_skips_mp2rage_inversions():
     idx = Index({bold: 1, **{anat.format(a): 1 for a in ("inv1", "inv2", "uni")}})
     bold_name = next(n for n in idx.names if n.rel == bold)
     assert AllineateCheck().unit_inputs([bold_name], idx) == [bold, anat.format("uni")]
+
+
+def test_progress_counts_medians_and_flags_a_hung_unit(tmp_path):
+    from fastfuncstuff.benchmark.work import format_progress
+
+    wl = Worklist(tmp_path / "w.sqlite")
+    wl.add_units("moco", "dsA", [({"sub": f"{i}"}, []) for i in range(5)])
+    for wall in (10.0, 30.0):  # two finished units, median 20 s
+        u = wl.claim_next(check="moco")
+        wl.finish(u["id"])
+        wl.db.execute("UPDATE units SET claimed_at=0, finished_at=? WHERE id=?", (wall, u["id"]))
+    hung = wl.claim_next(check="moco")
+    wl.db.execute("UPDATE units SET claimed_at=0 WHERE id=?", (hung["id"],))
+    wl.add_units("fwhm", "dsA", [({"sub": "0"}, [])])  # nothing finished: no median
+    rows = {r["check"]: r for r in wl.progress(now=500.0)}
+    m = rows["moco"]
+    assert (m["pending"], m["running"], m["done"], m["median_s"]) == (2, 1, 2, 20.0)
+    assert m["oldest_running_s"] == 500.0 and rows["fwhm"]["median_s"] is None
+    text = format_progress(list(rows.values()))
+    assert "<- slow" in text  # 500 s running against a 20 s median
+    assert "ETA >0m40s" in text  # 2 pending x 20 s / 1 worker, fwhm unknown

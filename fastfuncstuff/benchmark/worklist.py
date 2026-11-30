@@ -285,6 +285,39 @@ class Worklist:
             " GROUP BY check_name, dataset, status ORDER BY check_name, dataset, status"
         ).fetchall()
 
+    def progress(self, now: float | None = None) -> list[dict[str, Any]]:
+        """Per check: unit counts by status, median wall time of a finished unit, and the
+        age of its oldest running unit, the number that shows a hung tool."""
+        import statistics
+
+        now = time.time() if now is None else now
+        out: dict[str, dict[str, Any]] = {}
+        walls: dict[str, list[float]] = {}
+        for r in self.db.execute(
+            "SELECT check_name, status, claimed_at, finished_at FROM units ORDER BY check_name"
+        ):
+            d = out.setdefault(
+                r["check_name"],
+                {
+                    "check": r["check_name"],
+                    "pending": 0,
+                    "running": 0,
+                    "done": 0,
+                    "failed": 0,
+                    "excluded": 0,
+                    "oldest_running_s": None,
+                },  # fmt: skip
+            )
+            d[r["status"]] = d.get(r["status"], 0) + 1
+            if r["status"] == "done" and None not in (r["claimed_at"], r["finished_at"]):
+                walls.setdefault(r["check_name"], []).append(r["finished_at"] - r["claimed_at"])
+            if r["status"] == "running" and r["claimed_at"] is not None:
+                age = now - r["claimed_at"]
+                d["oldest_running_s"] = max(d["oldest_running_s"] or 0.0, age)
+        for name, d in out.items():
+            d["median_s"] = statistics.median(walls[name]) if name in walls else None
+        return list(out.values())
+
     def results(self, check: str) -> list[dict[str, Any]]:
         """One dict per finished unit: key, metrics (judge.metric), timings (side.device)."""
         out = []
