@@ -806,6 +806,12 @@ def test_fused_normal_matvec_equals_jt_j():
             other.fused, other.pair = False, pair
             alt = other(v.reshape(-1))
             assert (alt - ref).norm() < 1e-10 * ref.norm(), (reg_mode, pair)
+        # The whole-CG numba solve must be the torch CG over the same operator. Only a few
+        # steps: past ~15 this toy system amplifies rounding even between the torch routes.
+        assert matvec.slab
+        x, n = matvec.cg_solve(ref, 8, 0.0)
+        xt, nt = T._cg_solve(other, ref, 8, 0.0)
+        assert n == nt == 8 and (x - xt).norm() < 1e-10 * xt.norm(), reg_mode
 
 
 def _anat_term_for(basis, scans, mask_idx, coeff):

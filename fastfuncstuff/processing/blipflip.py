@@ -1799,15 +1799,60 @@ class _NormalOperator:
         )  # fmt: skip
         b2 = sum(self.b2) if self.b2 else torch.zeros_like(dp)
         self.fused_arrays = [t.contiguous().numpy() for t in (*self.dpq, b2)]
+        # PE along y or x: three symmetric weights and the x passes fused per z slice.
+        self.slab = self.tdims[0] in (1, 2)
+        if self.slab:
+            from .numba_kernels import pair_weights
+
+            self.slab_weights = [np.ascontiguousarray(w) for w in pair_weights(*self.fused_arrays)]
+            self.slab_bufs = (self.bufs[0], self.bufs[1], self.bufs[6], self.bufs[7])
+
+    def cg_solve(self, b: Tensor, max_iter: int, tol: float) -> tuple[Tensor, int] | None:
+        """The whole CG solve compiled (numba_kernels._cg_pair), or None where only the
+        per-matvec route applies (PE along z, or a penalty wider than its stencil)."""
+        if not (self.fused and self.slab):
+            return None
+        from .numba_kernels import _cg_pair, band_diagonals, numba_threads
+
+        a, bw, cc = self.slab_weights
+        dt = a.dtype
+        kshape = self.basis.coeff_shape
+        if self.penalty is not None:
+            ks = [m.numpy().astype(dt) for m in (self.penalty.kz, self.penalty.ky, self.penalty.kx)]
+            # Half-bandwidth of the 1-D Grams (3, or 4 for second differences), measured
+            # so the banded stencils can never drop a term.
+            hw = max(int(np.abs(np.diff(np.argwhere(m != 0), axis=1)).max()) for k in ks for m in k)
+            ks = [np.stack([band_diagonals(m, hw) for m in k]) for k in ks]
+            w = self.penalty.w.numpy().astype(dt)
+            lam = dt.type(float(self.lam))
+            kt1 = np.empty((ks[2].shape[0], *kshape), dt)
+            kt2 = np.empty((ks[1].shape[0], ks[2].shape[0], *kshape), dt)
+            km, ktmp, pen = (np.empty(kshape, dt) for _ in range(3))
+        else:
+            ks = [np.zeros((1, 1, 1), dt)] * 3
+            w, lam = np.zeros((1, 1, 1), dt), dt.type(0)
+            kt1, kt2 = np.zeros((1, 1, 1, 1), dt), np.zeros((1, 1, 1, 1, 1), dt)
+            km = ktmp = pen = np.zeros((1, 1, 1), dt)
+        (sz, wz), (sy, wy), (sx, wx) = self.taps
+        t1, t2, a1, a2 = self.slab_bufs
+        bn = np.ascontiguousarray(b.reshape(kshape).numpy())
+        with numba_threads():
+            x, n = _cg_pair(bn, int(max_iter), float(tol), (sz, sy, sx), (wz, wy, wx),
+                            a, bw, cc, int(self.tdims[0]), t1, t2, a1, a2, pen,
+                            *ks, w, kt1, kt2, km, ktmp, lam, dt.type(1e-8))  # fmt: skip
+        return torch.from_numpy(x).reshape(-1), int(n)
 
     def _fused_call(self, v: Tensor) -> Tensor:
-        from .numba_kernels import blip_pair_normal_cpu
+        from .numba_kernels import blip_pair_normal_cpu, blip_pair_normal_slab_cpu
 
         c = v.reshape(self.basis.coeff_shape)
-        dp, dq, half, b2 = self.fused_arrays
-        data = blip_pair_normal_cpu(
-            np.ascontiguousarray(c.numpy()), self.taps, dp, dq, half, b2, self.tdims[0], self.bufs
-        )
+        cn = np.ascontiguousarray(c.numpy())
+        if self.slab:
+            a, b, cc = self.slab_weights
+            data = blip_pair_normal_slab_cpu(cn, self.taps, a, b, cc, self.tdims[0], self.slab_bufs)
+        else:
+            dp, dq, half, b2 = self.fused_arrays
+            data = blip_pair_normal_cpu(cn, self.taps, dp, dq, half, b2, self.tdims[0], self.bufs)
         out = torch.from_numpy(data)
         if self.penalty is not None:
             out = out + self.lam * self.penalty(c)
@@ -1892,7 +1937,9 @@ class _LevelCG:
     def solve(self, lin: _Linearization, b: Tensor, max_iter: int, tol: float) -> Tensor:
         self.solves += 1
         if not self.use_graph:
-            x, n = _cg_solve(_NormalOperator(lin, self.reg_terms), b, max_iter, tol)
+            op = _NormalOperator(lin, self.reg_terms)
+            done = op.cg_solve(b, max_iter, tol)
+            x, n = done if done is not None else _cg_solve(op, b, max_iter, tol)
             self.iters += n
             return x
         if self.graph is None or self.op is None:

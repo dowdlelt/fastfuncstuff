@@ -1872,6 +1872,126 @@ def _pair_voxels_x(f, dp, dq, half, b2, g, w, back):  # PE along x: lines are co
 _PAIR_VOXELS = (_pair_voxels_z, _pair_voxels_y, _pair_voxels_x)
 
 
+@njit(inline="always")
+def _cd_index(i, n):
+    # (lo, hi, scale) of penalty._central_diff_batched at index i of n.
+    if i == 0:
+        return 0, 1, 1.0
+    if i == n - 1:
+        return n - 2, n - 1, 1.0
+    return i - 1, i + 1, 0.5
+
+
+@njit(inline="always")
+def _cd_adj_weights(j, n):
+    # Weights of back[j-1], back[j+1], back[0], back[n-1] in (D^T back)[j], the gather
+    # form of _central_diff_pe_adjoint (interior rows are 1..n-2).
+    wm = 0.5 if 1 <= j - 1 <= n - 2 else 0.0
+    wp = -0.5 if 1 <= j + 1 <= n - 2 else 0.0
+    w0 = (-1.0 if j == 0 else 0.0) + (1.0 if j == 1 else 0.0)
+    wn = (1.0 if j == n - 1 else 0.0) + (-1.0 if j == n - 2 else 0.0)
+    return wm, wp, w0, wn
+
+
+@njit(parallel=True, cache=True)
+def _pair_slab_y(t2, sx, wx, a, b, cc, a1):
+    """Per z slice, PE along y: f = x-expansion of t2, then
+    g = a f + b D f + D^T (b f + cc D f), then the x adjoint into a1. The slice stays
+    in cache; only t2, the three weights and a1 cross memory."""
+    nz, ny, nx = a.shape
+    kx = t2.shape[2]
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        fs = np.empty((ny, nx), a.dtype)
+        bk = np.empty((ny, nx), a.dtype)
+        gs = np.empty((ny, nx), a.dtype)
+        for Y in range(ny):
+            for X in range(nx):
+                s = sx[X]
+                fs[Y, X] = (wx[X, 0] * t2[Z, Y, s] + wx[X, 1] * t2[Z, Y, s + 1]
+                            + wx[X, 2] * t2[Z, Y, s + 2] + wx[X, 3] * t2[Z, Y, s + 3])  # fmt: skip
+        for Y in range(ny):
+            lo, hi, sc = _cd_index(Y, ny)
+            for X in range(nx):
+                d = (fs[hi, X] - fs[lo, X]) * sc
+                bk[Y, X] = b[Z, Y, X] * fs[Y, X] + cc[Z, Y, X] * d
+                gs[Y, X] = a[Z, Y, X] * fs[Y, X] + b[Z, Y, X] * d
+        for Y in range(ny):
+            wm, wp, w0, wn = _cd_adj_weights(Y, ny)
+            ym, yp = max(Y - 1, 0), min(Y + 1, ny - 1)
+            for X in range(nx):
+                gs[Y, X] += wm * bk[ym, X] + wp * bk[yp, X] + w0 * bk[0, X] + wn * bk[ny - 1, X]
+        for Y in range(ny):
+            for c in range(kx):
+                a1[Z, Y, c] = 0
+            for X in range(nx):
+                s = sx[X]
+                g = gs[Y, X]
+                a1[Z, Y, s] += wx[X, 0] * g
+                a1[Z, Y, s + 1] += wx[X, 1] * g
+                a1[Z, Y, s + 2] += wx[X, 2] * g
+                a1[Z, Y, s + 3] += wx[X, 3] * g
+
+
+@njit(parallel=True, cache=True)
+def _pair_slab_x(t2, sx, wx, a, b, cc, a1):
+    """As :func:`_pair_slab_y`, PE along x (the differences run along each row)."""
+    nz, ny, nx = a.shape
+    kx = t2.shape[2]
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        fr = np.empty(nx, a.dtype)
+        bk = np.empty(nx, a.dtype)
+        gr = np.empty(nx, a.dtype)
+        for Y in range(ny):
+            for X in range(nx):
+                s = sx[X]
+                fr[X] = (wx[X, 0] * t2[Z, Y, s] + wx[X, 1] * t2[Z, Y, s + 1]
+                         + wx[X, 2] * t2[Z, Y, s + 2] + wx[X, 3] * t2[Z, Y, s + 3])  # fmt: skip
+            for X in range(nx):
+                lo, hi, sc = _cd_index(X, nx)
+                d = (fr[hi] - fr[lo]) * sc
+                bk[X] = b[Z, Y, X] * fr[X] + cc[Z, Y, X] * d
+                gr[X] = a[Z, Y, X] * fr[X] + b[Z, Y, X] * d
+            for X in range(nx):
+                wm, wp, w0, wn = _cd_adj_weights(X, nx)
+                gr[X] += (wm * bk[max(X - 1, 0)] + wp * bk[min(X + 1, nx - 1)]
+                          + w0 * bk[0] + wn * bk[nx - 1])  # fmt: skip
+            for c in range(kx):
+                a1[Z, Y, c] = 0
+            for X in range(nx):
+                s = sx[X]
+                g = gr[X]
+                a1[Z, Y, s] += wx[X, 0] * g
+                a1[Z, Y, s + 1] += wx[X, 1] * g
+                a1[Z, Y, s + 2] += wx[X, 2] * g
+                a1[Z, Y, s + 3] += wx[X, 3] * g
+
+
+def pair_weights(dp, dq, half, b2):
+    """(a, b, cc) of the pair's data block in symmetric form, from P0-P1, Q0-Q1, the data
+    weight / 2 and the summed barrier weight: with w = half (dp f + dq D f),
+    dp w + D^T (dq w + b2 D f) = a f + b D f + D^T (b f + cc D f)."""
+    a = half * dp * dp
+    b = half * dp * dq
+    cc = half * dq * dq + b2
+    return a, b, cc
+
+
+def blip_pair_normal_slab_cpu(c, taps, a, b, cc, td, bufs):
+    """:func:`blip_pair_normal_cpu` with the symmetric weights and the x passes fused
+    per z slice (PE along y or x). ``bufs`` = ``(t1 (nz,ky,kx), t2 (nz,ny,kx),
+    a1 (nz,ny,kx), a2 (nz,ky,kx))``."""
+    (sz, wz), (sy, wy), (sx, wx) = taps
+    t1, t2, a1, a2 = bufs
+    out = np.empty_like(c)
+    with numba_threads():
+        _taps_fwd0(c, sz, wz, t1)
+        _taps_fwd1(t1, sy, wy, t2)
+        (_pair_slab_y if td == 1 else _pair_slab_x)(t2, sx, wx, a, b, cc, a1)
+        _taps_adj1(a1, sy, wy, a2)
+        _taps_adj0(a2, sz, wz, out)
+    return out
+
+
 def blip_pair_normal_cpu(c, taps, dp, dq, half, b2, td, bufs):
     """Data block of the blip-pair J^T J on the knot grid: B^T (pair operator) B c.
 
@@ -1891,3 +2011,180 @@ def blip_pair_normal_cpu(c, taps, dp, dq, half, b2, td, bufs):
         _taps_adj1(a1, sy, wy, a2)
         _taps_adj0(a2, sz, wz, out)
     return out
+
+
+# --- the whole Gauss-Newton CG solve for a blip pair, one compiled call -------------
+# Per CG iteration the torch loop paid ~1 ms of glue around ~1.5 ms of kernels (penalty
+# einsums, reshapes, float64 dots, vector updates). Here the loop, the penalty (banded
+# 1-D Gram stencils on the knot grid) and the dots run compiled; only the data block
+# kernels above open parallel regions.
+
+
+def band_diagonals(K: np.ndarray, hw: int) -> np.ndarray:
+    """(2 hw + 1, n) diagonals of a banded square matrix: D[hw + d, A] = K[A, A + d]."""
+    n = K.shape[0]
+    D = np.zeros((2 * hw + 1, n), K.dtype)
+    for d in range(-hw, hw + 1):
+        lo, hi = max(0, -d), min(n, n - d)
+        D[hw + d, lo:hi] = K[np.arange(lo, hi), np.arange(lo, hi) + d]
+    return D
+
+
+@njit(parallel=True, cache=True)
+def _bandd0(src, D, out):  # out[A] = sum_d D[d, A] src[A + d - hw], along dim 0
+    n0, n1, n2 = src.shape
+    hw = (D.shape[0] - 1) // 2
+    for A in prange(n0):  # ty: ignore[not-iterable]
+        for b in range(n1):
+            for a in range(n2):
+                out[A, b, a] = 0
+        for d in range(-hw, hw + 1):
+            C = A + d
+            if 0 <= C < n0:
+                k = D[hw + d, A]
+                for b in range(n1):
+                    for a in range(n2):
+                        out[A, b, a] += k * src[C, b, a]
+
+
+@njit(parallel=True, cache=True)
+def _bandd1(src, D, out):  # along dim 1
+    n0, n1, n2 = src.shape
+    hw = (D.shape[0] - 1) // 2
+    for Z in prange(n0):  # ty: ignore[not-iterable]
+        for A in range(n1):
+            for a in range(n2):
+                out[Z, A, a] = 0
+            for d in range(-hw, hw + 1):
+                C = A + d
+                if 0 <= C < n1:
+                    k = D[hw + d, A]
+                    for a in range(n2):
+                        out[Z, A, a] += k * src[Z, C, a]
+
+
+@njit(parallel=True, cache=True)
+def _bandd2(src, D, out):  # along dim 2: diagonal by diagonal, contiguous inner loops
+    n0, n1, n2 = src.shape
+    hw = (D.shape[0] - 1) // 2
+    for Z in prange(n0):  # ty: ignore[not-iterable]
+        for Y in range(n1):
+            for A in range(n2):
+                out[Z, Y, A] = 0
+            for d in range(-hw, hw + 1):
+                lo, hi = max(0, -d), min(n2, n2 - d)
+                for A in range(lo, hi):
+                    out[Z, Y, A] += D[hw + d, A] * src[Z, Y, A + d]
+
+
+@njit(parallel=True, cache=True)
+def _to_xfirst(c, out):  # out[a, Z, Y] = c[Z, Y, a]
+    n0, n1, n2 = c.shape
+    for a in prange(n2):  # ty: ignore[not-iterable]
+        for Z in range(n0):
+            for Y in range(n1):
+                out[a, Z, Y] = c[Z, Y, a]
+
+
+@njit(parallel=True, cache=True)
+def _from_xfirst(t, out):  # out[Z, Y, a] = t[a, Z, Y]
+    n2, n0, n1 = t.shape
+    for Z in prange(n0):  # ty: ignore[not-iterable]
+        for Y in range(n1):
+            for a in range(n2):
+                out[Z, Y, a] = t[a, Z, Y]
+
+
+@njit(cache=True)
+def _kron_penalty(c, dz, dy, dx, w, t1, t2, m, tmp, out):
+    """sum_t w_t (Kz (x) Ky (x) Kx) c with the factors as diagonals (band_diagonals) and
+    stacked as in blipflip._KronSum: every x factor, the y factors a term uses, the
+    weighted sum per z factor, then the z factors."""
+    nzu, nyu, nxu = w.shape
+    # The x factors through an x-first copy: a band along the last axis runs on short
+    # rows, where loop setup outweighs the arithmetic (0.8 ms against 0.07 ms on axis 0).
+    n0, n1, n2 = c.shape
+    ct = np.empty((n2, n0, n1), c.dtype)
+    rt = np.empty((n2, n0, n1), c.dtype)
+    _to_xfirst(c, ct)
+    for i in range(nxu):
+        _bandd0(ct, dx[i], rt)
+        _from_xfirst(rt, t1[i])
+    for j in range(nyu):
+        for i in range(nxu):
+            used = False
+            for k in range(nzu):
+                used = used or w[k, j, i] != 0
+            if used:
+                _bandd1(t1[i], dy[j], t2[j, i])
+    of = out.ravel()
+    mf = m.ravel()
+    tf = tmp.ravel()
+    of[:] = 0
+    for k in range(nzu):
+        mf[:] = 0
+        for j in range(nyu):
+            for i in range(nxu):
+                wt = w[k, j, i]
+                if wt != 0:
+                    sf = t2[j, i].ravel()
+                    for q in range(mf.size):
+                        mf[q] += wt * sf[q]
+        _bandd0(m, dz[k], tmp)
+        for q in range(of.size):
+            of[q] += tf[q]
+
+
+@njit(cache=True)
+def _dot64(x, y):
+    xf, yf = x.ravel(), y.ravel()
+    acc = 0.0
+    for i in range(xf.size):
+        acc += np.float64(xf[i]) * np.float64(yf[i])
+    return acc
+
+
+@njit(cache=True)
+def _pair_matvec(p, taps_s, taps_w, a, b, cc, td, t1, t2, a1, a2, pen, kz, ky, kx, w,
+                 kt1, kt2, km, ktmp, lam, ridge, out):  # fmt: skip
+    _taps_fwd0(p, taps_s[0], taps_w[0], t1)
+    _taps_fwd1(t1, taps_s[1], taps_w[1], t2)
+    if td == 1:
+        _pair_slab_y(t2, taps_s[2], taps_w[2], a, b, cc, a1)
+    else:
+        _pair_slab_x(t2, taps_s[2], taps_w[2], a, b, cc, a1)
+    _taps_adj1(a1, taps_s[1], taps_w[1], a2)
+    _taps_adj0(a2, taps_s[0], taps_w[0], out)
+    if lam != 0:
+        _kron_penalty(p, kz, ky, kx, w, kt1, kt2, km, ktmp, pen)
+        # torch: (data + lam * penalty) + 1e-8 * v, each op rounding in float32
+        out += lam * pen
+    out += ridge * p
+
+
+@njit(cache=True)
+def _cg_pair(bvec, max_iter, tol, taps_s, taps_w, a, b, cc, td, t1, t2, a1, a2, pen,
+             kz, ky, kx, w, kt1, kt2, km, ktmp, lam, ridge):  # fmt: skip
+    # blipflip._cg_solve step for step: x0 = 0, float64 inner products, updates in the
+    # vectors' dtype (alpha and beta rounded to it first, as torch's .to(dt) does).
+    x = np.zeros_like(bvec)
+    r = bvec.copy()
+    p = r.copy()
+    ap = np.empty_like(bvec)
+    rs = _dot64(r, r)
+    rs0 = rs
+    if rs0 <= 0:
+        return x, 0
+    for it in range(max_iter):
+        _pair_matvec(p, taps_s, taps_w, a, b, cc, td, t1, t2, a1, a2, pen, kz, ky, kx, w,
+                     kt1, kt2, km, ktmp, lam, ridge, ap)  # fmt: skip
+        alpha = bvec.dtype.type(rs / max(_dot64(p, ap), 1e-30))
+        x += alpha * p
+        r -= alpha * ap
+        rs_new = _dot64(r, r)
+        if rs_new <= tol * tol * rs0:
+            return x, it + 1
+        beta = bvec.dtype.type(rs_new / rs)
+        p[:] = r + beta * p
+        rs = rs_new
+    return x, max_iter
