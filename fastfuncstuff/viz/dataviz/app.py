@@ -27,6 +27,7 @@ ZOOM_PARAM = {
     "brain": "zoom",
     "mandala": "mzoom",
     "flow": "fzoom",
+    "pixels": "pixel_zoom",
     "milkdrop": "isize",
     "galaxies": "gzoom",
     "constellation": "czoom",

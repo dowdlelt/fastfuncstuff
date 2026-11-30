@@ -64,6 +64,8 @@ same drives feed every scene; a scene is only a way of drawing them:
             recurrence arcs join the present to past visits of the same state.
   spectrum  a Winamp analyser: one group of bars per family, with a waterfall.
   tapestry  the weave itself: every voxel a stitch, the live field rippling it.
+  pixels    one-pixel gliders and sparks hatch, drift and die, driven by each
+            voxel's activity, spectral power, tSNR and correlated partners.
 
 the weave (canvas=weave) tiles every voxel over the full screen with correlated
 voxels adjacent -- a self-organising map trained on each voxel's correlation
@@ -100,6 +102,7 @@ examples
   ffs_dataviz -input run1.nii.zst
   ffs_dataviz -input run1.nii.zst run2.nii.zst -set scene=sand speed=4
   ffs_dataviz -input run1.nii.zst -movie tunnel.mp4 -duration 60 -set scene=milkdrop
+  ffs_dataviz -input run1.nii.zst -size 1280x720 -set scene=pixels pixel_copies=8
 """
 
 
@@ -182,7 +185,7 @@ def build_parser() -> FfsArgumentParser:
         default=[],
         metavar="NAME=VALUE",
         help=f"starting parameter values; names: {params}. choice parameters "
-        "(scene, color, canvas, rule, map, inject, home) also take their names",
+        "(scene, color, canvas, rule, map, inject, home, pixel_home) also take their names",
     )
     parser.add_argument(
         "-config",

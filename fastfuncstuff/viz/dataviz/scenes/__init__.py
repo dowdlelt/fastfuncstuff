@@ -17,6 +17,7 @@ from .life import LifeScene
 from .mandala import MandalaScene
 from .milkdrop import MilkdropScene
 from .physarum import PhysarumScene
+from .pixels import PixelsScene
 from .ridgeline import RidgelineScene
 from .sand import SandScene
 from .spectrum import SpectrumScene
@@ -47,6 +48,7 @@ SCENES: dict[str, type[Scene]] = {
         StatespaceScene,
         SpectrumScene,
         TapestryScene,
+        PixelsScene,
     )
 }
 SCENE_NAMES = tuple(SCENES)
@@ -55,7 +57,17 @@ SCENE_NAMES = tuple(SCENES)
 SETS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "particles",
-        ("mandala", "milkdrop", "galaxies", "constellation", "flow", "sand", "ridgeline", "brain"),
+        (
+            "mandala",
+            "milkdrop",
+            "galaxies",
+            "constellation",
+            "flow",
+            "sand",
+            "ridgeline",
+            "brain",
+            "pixels",
+        ),
     ),
     ("growth", ("life", "lenia", "turing", "coral", "physarum", "glass", "attractor")),
     ("full field", ("fluid", "interference", "statespace", "spectrum", "tapestry")),

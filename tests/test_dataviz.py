@@ -196,6 +196,36 @@ def test_every_scene_renders(run, scene):
     assert vis.render_tensor().shape == (32, 48, 3)
 
 
+def test_pixels_die_and_hatch_again(run):
+    from fastfuncstuff.viz.dataviz.scenes.pixels import PixelsScene
+
+    vis = Visualizer(run[0], 128, 72)
+    vis.set_param("scene", SCENE_NAMES.index("pixels"))
+    vis.set_param("pixel_copies", 3)
+    scene = vis.scene
+    assert isinstance(scene, PixelsScene)
+    assert scene.energy.numel() == 3 * run[0].n_voxels
+    scene.energy.fill_(0.0001)
+    vis.step(1 / 30)
+    assert not vis.render_tensor().any()
+    scene.energy.fill_(-0.0001)
+    vis.step(1 / 30)
+    assert torch.all(scene.energy == 1)
+    frame = vis.render_tensor()
+    y, x = torch.nonzero(frame.any(-1))[0].tolist()
+    voxel = scene.pick(x, y, radius=0)
+    assert voxel is not None
+    location = scene.locate(voxel)
+    assert location is not None
+    assert scene.pick(*location, radius=0) == voxel
+    scene.energy.zero_()
+    scene.energy[0] = 1
+    scene.offset[0] = -scene.home[0]
+    frame = vis.render_tensor()
+    assert int(frame.any(-1).sum()) == 1
+    assert scene.pick(64, 36, radius=0) == 0
+
+
 def test_speed_is_a_multiple_of_real_time(run, monkeypatch):
     # A 3.2 s TR played at a fixed 2 TRs per second ran 6.4x real time, whatever
     # the status bar's "x2.0" said.
