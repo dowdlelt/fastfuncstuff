@@ -77,8 +77,10 @@ DEFAULT_OPTS: dict[str, str] = {
     # emitter adds the -no?dis flags from the runs' PE direction).
     "anat_nl": "-style legacy -metric lpa -cc_radius 4 -update_var 4 -final_interp wsinc5 "
     "-iters 1000x1000x1000 -smooth 0x0x0 -conv_thresh 1e-05",
-    # anat linear (cross-modal EPI→anat) — lpc+ZZ with EPI masked to brain.
-    "anat": "-rigid -cost lpc+ZZ -source_automask -autoweight -interp cubic -cmass -fast -final wsinc5",
+    # anat linear (cross-modal EPI→anat) — lpc with EPI masked to brain. lpc+ZZ was
+    # tried as default (11-28, for ds003357's skull-edge fit) and lost 23 of 597 bench
+    # units against 3 gained, 4x slower on CPU (epyc5 vs epyc6).
+    "anat": "-rigid -cost lpc -source_automask -autoweight -interp cubic -cmass -fast -final wsinc5",
     # anat nonlinear (ffs_segment). Two tunings: the FS-derived TPM has 8
     # hard-edge classes, so it needs its own ngaus/cleanup; an SPM-style TPM
     # uses the plain one. Which applies is set by -suma/-tpm, not by the user.

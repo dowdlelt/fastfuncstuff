@@ -184,7 +184,7 @@ class NwarpCheck(Check):
                    "-input", str(mni_raw), "-prefix", str(mni_2mm)], work, log)  # fmt: skip
         if not aff12.exists():
             timed(["ffs_allineate", "-base", str(t1_2mm), "-source", str(epi_mean),
-                   "-rigid", "-cost", "lpc+ZZ", "-source_automask", "-prefix", str(epi_aff),
+                   "-rigid", "-cost", "lpc", "-source_automask", "-prefix", str(epi_aff),
                    "-1Dmatrix_save", str(aff12), "-device", device], work, log)  # fmt: skip
         if not t12mni.exists():
             timed(["ffs_allineate", "-base", str(mni_2mm), "-source", str(t1_2mm),
