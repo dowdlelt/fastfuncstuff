@@ -108,6 +108,7 @@ class SegmentCheck(Check):
     needs = [["@ds:anat_t1"]]
     sampling = "depth"
     reference = "SPM25 unified segmentation"
+    ffs_only_ok = True  # -sides ffs, or no MATLAB on the host (the Mac)
     report = ReportSpec(
         summary="Unified segmentation of a T1w: ffs_segment against SPM25, and both against "
         "manual labels.",
@@ -209,9 +210,14 @@ class SegmentCheck(Check):
         threads = cpu_threads()
         matlab = os.environ.get("FFS_MATLAB", MATLAB)
         ref_c = [ref / f"c{k}t1.nii" for k in (1, 2, 3)]
-        t_ref = timed_cached([matlab, "-batch", spm_script(t1, tpm, threads)],
-                             ref / "stamp.json", ref_c, ref, log, timeout_s=self.timeout_s)  # fmt: skip
-        res.timings.append(("ref", "cpu", t_ref, threads))
+        # No MATLAB (the Mac host): time and truth-score ffs alone; the run is then
+        # recorded ffs-only and the report keeps SPM's side from a complete run.
+        if self.with_reference and not (shutil.which(matlab) or Path(matlab).is_file()):
+            self.with_reference = False
+        if self.with_reference:
+            t_ref = timed_cached([matlab, "-batch", spm_script(t1, tpm, threads)],
+                                 ref / "stamp.json", ref_c, ref, log, timeout_s=self.timeout_s)  # fmt: skip
+            res.timings.append(("ref", "cpu", t_ref, threads))
 
         ffs = work / "ffs"
         ffs.mkdir(exist_ok=True)
@@ -223,37 +229,43 @@ class SegmentCheck(Check):
         res.timings.append(("ffs", device.split(",")[0], t, ffs_threads(device)))
 
         load = lambda p: np.asarray(nib.Nifti1Image.from_filename(str(p)).dataobj, np.float32)  # noqa: E731
-        pr, pf = [load(p) for p in ref_c], [load(p) for p in ffs_c]
-        if pr[0].shape != pf[0].shape:
-            raise ValueError(f"grids differ: SPM {pr[0].shape}, ffs {pf[0].shape}")
-        head = (sum(pr) > 0.5) | (sum(pf) > 0.5)
-        lr, lf = hard_labels(pr), hard_labels(pf)
+        pf = [load(p) for p in ffs_c]
+        lf = hard_labels(pf)
         ml = float(np.prod(nib.Nifti1Image.from_filename(str(t1)).header.get_zooms()[:3])) / 1e3
-        m: dict[str, float | None] = {}
-        for k, name in enumerate(("gm", "wm", "csf")):
-            m[f"{name}_r"] = float(np.corrcoef(pr[k][head], pf[k][head])[0, 1])
-            m[f"{name}_dice"] = dice(lr == k + 1, lf == k + 1)
-            m[f"{name}_ml_ref"] = float(pr[k].sum()) * ml
-            m[f"{name}_ml_ffs"] = float(pf[k].sum()) * ml
-        res.metrics["reference"] = m
+        sides = {"ffs": lf}
+        if self.with_reference:
+            pr = [load(p) for p in ref_c]
+            if pr[0].shape != pf[0].shape:
+                raise ValueError(f"grids differ: SPM {pr[0].shape}, ffs {pf[0].shape}")
+            head = (sum(pr) > 0.5) | (sum(pf) > 0.5)
+            lr = hard_labels(pr)
+            sides = {"ref": lr, "ffs": lf}
+            m: dict[str, float | None] = {}
+            for k, name in enumerate(("gm", "wm", "csf")):
+                m[f"{name}_r"] = float(np.corrcoef(pr[k][head], pf[k][head])[0, 1])
+                m[f"{name}_dice"] = dice(lr == k + 1, lf == k + 1)
+                m[f"{name}_ml_ref"] = float(pr[k].sum()) * ml
+                m[f"{name}_ml_ffs"] = float(pf[k].sum()) * ml
+            res.metrics["reference"] = m
 
         if truth_rel:
             spec = next(s for s in TRUTH.values() if truth_rel.startswith(s["dir"]))
             manual = np.asarray(nib.Nifti1Image.from_filename(str(inputs[truth_rel])).dataobj)
-            if manual.shape != lr.shape:
-                raise ValueError(f"manual labels {manual.shape} not on the T1 grid {lr.shape}")
+            if manual.shape != lf.shape:
+                raise ValueError(f"manual labels {manual.shape} not on the T1 grid {lf.shape}")
             tr: dict[str, float | None] = {}
-            for side, lab in (("ref", lr), ("ffs", lf)):
+            for side, lab in sides.items():
                 tr.update({f"{k}_{side}": v for k, v in truth_scores(lab, manual, spec).items()})
             res.metrics["truth"] = tr
             res.provenance["truth"] = {"labels": truth_rel, "gm_codes": spec["gm"], "wm_codes": spec["wm"],
                                        "note": "raters labelled cortex and white matter only"}  # fmt: skip
 
-        for p in ref_c + ffs_c:
+        for p in (ref_c if self.with_reference else []) + ffs_c:
             res.artifacts.append((p, "regenerable"))
         res.artifacts += [(t1, "regenerable"), (log, "keep")]
-        res.provenance["ref"] = {"tool": "SPM25 spm_preproc8 (batch defaults)", "spm": str(SPM_DIR),
-                                 "tpm": tpm, "threads": threads}  # fmt: skip
+        if self.with_reference:
+            res.provenance["ref"] = {"tool": "SPM25 spm_preproc8 (batch defaults)", "spm": str(SPM_DIR),
+                                     "tpm": tpm, "threads": threads}  # fmt: skip
         res.provenance["ffs"] = {"tool": "ffs_segment", **ffs_version(), "device": device,
                                  "args": ["-no_invwarp"]}  # fmt: skip
         return res

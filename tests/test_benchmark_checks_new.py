@@ -358,8 +358,9 @@ def test_ffs_only_flag_reaches_only_checks_that_can_skip_their_reference():
         "reml",
         "blipflip",
         "allineate",
+        "segment",
     } <= can
-    assert "melodic" not in can and "segment" not in can
+    assert "melodic" not in can
 
 
 def test_blipflip_detects_mislabelled_phase_images():
@@ -657,3 +658,32 @@ def test_compress_keep_gzips_nii_only(tmp_path):
     assert gzip.decompress(out.read_bytes()) == b"vol"
     assert compress_keep(txt) == txt and txt.exists()
     assert compress_keep(tmp_path / "gone.nii") == tmp_path / "gone.nii"  # absent: untouched
+
+
+def test_segment_runs_ffs_only_without_matlab(tmp_path, monkeypatch):
+    """The Mac has no MATLAB: segment failed all 3 mac4 units on the hardcoded path."""
+    import nibabel as nib
+    import numpy as np
+
+    from fastfuncstuff.benchmark.checks import segment as seg
+
+    t1 = tmp_path / "t1.nii.gz"
+    nib.save(nib.Nifti1Image(np.ones((4, 4, 4), np.float32), np.eye(4)), t1)
+    calls = []
+
+    def fake_cached(cmd, stamp, outputs, cwd, log, timeout_s=0):
+        calls.append(cmd[0])
+        for k, o in enumerate(outputs):
+            vol = np.zeros((4, 4, 4), np.float32)
+            vol[k] = 1.0
+            nib.save(nib.Nifti1Image(vol, np.eye(4)), o)
+        return 1.0
+
+    monkeypatch.setattr(seg, "timed_cached", fake_cached)
+    monkeypatch.setenv("FFS_MATLAB", str(tmp_path / "no_matlab"))
+    monkeypatch.setenv("FFS_TPM", str(tmp_path / "TPM.nii"))
+    chk = seg.SegmentCheck()
+    chk.with_reference = True
+    res = chk.run({}, {"anat/t1.nii.gz": t1}, tmp_path / "w", "cpu")
+    assert calls == ["ffs_segment"] and chk.with_reference is False
+    assert [t[0] for t in res.timings] == ["ffs"] and "reference" not in res.metrics
