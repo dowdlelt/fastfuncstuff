@@ -73,7 +73,9 @@ same drives feed every scene; a scene is only a way of drawing them:
             live value drives each body's muscles and whims; every voxel is
             also plankton glowing with its signal, grazed by the rest. fed
             bodies divide (a daughter's voxels drift along the weave), starved,
-            bitten or old ones die into debris.
+            bitten or old ones die into debris. touching, well-fed kin fuse
+            into superorganisms (petri_merge) that steer as one, share
+            energy, shrug off bites and wear one shimmering film.
 
 the weave (canvas=weave) tiles every voxel over the full screen with correlated
 voxels adjacent -- a self-organising map trained on each voxel's correlation

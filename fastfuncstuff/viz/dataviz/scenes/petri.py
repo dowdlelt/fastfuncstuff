@@ -61,6 +61,10 @@ MORPH_SIZE = (1.0, 0.8, 1.15, 1.4, 1.15)
 OPACITY = (0.55, 1.0, 0.2, 0.8, 0.9)
 
 KIND_BODY, KIND_ORGANELLE, KIND_NUCLEUS = 0, 1, 2
+#: Most organisms one superorganism may hold, and how often kin are checked
+#: for fusion (ticks).
+MAX_SUPER = 12
+MERGE_EVERY = 6
 
 
 def _template(morph: int, rng: np.random.Generator) -> dict:
@@ -448,6 +452,15 @@ class PetriScene(Scene):
             "how far a daughter's voxels drift along the weave",
             scene=S,
         ),
+        Param(
+            "petri_merge",
+            1.0,
+            0.0,
+            3.0,
+            S,
+            "how readily touching, well-fed kin fuse into a superorganism (0: never)",
+            scene=S,
+        ),
         Param("petri_dish", 0, 0, 1, S, "dish shape", DISHES, scene=S),
         Param("petri_home", 0, 0, 1, S, "where the plankton lives", HOMES, scene=S),
     )
@@ -606,6 +619,12 @@ class PetriScene(Scene):
         self.hue = torch.zeros(o, device=dev)
         self.pulse_prev = torch.zeros(o, device=dev)
         self.flash = torch.zeros(o, device=dev)
+        # Superorganism label per body: a fresh label at every birth, shared
+        # once kin fuse. Labels, not founder slots, so a reused slot never
+        # inherits a group.
+        self.group = torch.arange(o, device=dev)
+        self.next_label = o
+        self._ticks = 0
         self.debris_n = min(60000, o * NODES)
         self.dpos = torch.zeros(self.debris_n, 2, device=dev)
         self.dvel = torch.zeros_like(self.dpos)
@@ -691,6 +710,8 @@ class PetriScene(Scene):
         )
         self.hue[slots] = self.voxel_hue[run[:, 0]] + 0.04 * self.randn(k)
         self.fam[slots] = fam
+        self.group[slots] = torch.arange(self.next_label, self.next_label + k, device=dev)
+        self.next_label += k
 
     def _place(self, slots: torch.Tensor, x: torch.Tensor, y: torch.Tensor, angle: torch.Tensor):
         rest = self._rest(slots)
@@ -834,6 +855,9 @@ class PetriScene(Scene):
         flex = bank["amp"][plan] * (strength * wave + bend * live * drive)
         rest = self._rest() + bank["lat"][plan] * (flex * sp * self.size[:, None])[..., None]
 
+        gs = self._group_stats()
+        is_super = (gs["size"] >= 2) & alive
+
         # ---- the brain: a desire vector, then turn toward it
         # Each drive is a direction -- a field's gradient at the head, made
         # contrast-relative so a faint trail steers as surely as a strong one,
@@ -892,6 +916,11 @@ class PetriScene(Scene):
         # Eels follow slime.
         slime = 1.6 * toward(lambda x, y: _sample(self.slime, x, y, FLOCK), e=reach * 1.5)
         desire += torch.where(is_eel, flock * slime, 0.0)
+        # A superorganism steers as one: along the group's heading, toward its
+        # middle.
+        to_mid = gs["centre"] - centre
+        to_mid = to_mid / (to_mid.norm(dim=1, keepdim=True) + sp * 3)
+        desire += torch.where(is_super[:, None], 3.0 * gs["head"] + 1.5 * to_mid, 0.0)
         # The rim pushes the wish inward as the head nears it.
         ex = (head_x + hx * reach - self.cx) / self.rx
         ey = (head_y + hy * reach - self.cy) / self.ry
@@ -932,6 +961,7 @@ class PetriScene(Scene):
         pull = torch.stack((kgx, kgy), 1)
         pull = pull / (pull.norm(dim=1, keepdim=True) + 0.05) * (0.25 * sp * p["petri_flock"])
         new = new + torch.where(is_amoeba, pull, 0.0)[:, None]
+        new = new + torch.where(is_super[:, None], (gs["centre"] - centre) * 0.03, 0.0)[:, None]
         fx = _sample(self.flow[0], new[..., 0], new[..., 1], FLOCK)
         fy = _sample(self.flow[1], new[..., 0], new[..., 1], FLOCK)
         new = new + torch.stack((fx, fy), -1) * 0.04
@@ -986,7 +1016,8 @@ class PetriScene(Scene):
         nx, ny = self.pos[..., 0], self.pos[..., 1]
         appetite = self.k_appetite[morph]
         eaten = (_sample(food_field, nx, ny, GRID) * w).sum(1) * appetite
-        bitten = (_sample(self.mouths, nx, ny, GRID) * w).sum(1) * (morph != HUNTER)
+        # A superorganism shrugs off bites in proportion to its size.
+        bitten = (_sample(self.mouths, nx, ny, GRID) * w).sum(1) * (morph != HUNTER) / gs["size"]
         catch = _sample(self.crowd_prey, head_x, head_y, GRID) * (morph == HUNTER)
         fert = p["petri_fertility"]
         nodes = w.sum(1)
@@ -997,11 +1028,19 @@ class PetriScene(Scene):
         share = count / count.sum().clamp_min(1)
         crowding = (share / self.target_share).clamp(0.5, 6.0)
         cost = self.k_cost[morph] * nodes * (0.6 + 0.6 * act) * crowding[morph]
+        cost = cost * gs["size"].clamp_min(1) ** -0.25  # fusion pays
         gain = 0.42 * fert * eaten + 25.0 * catch
         self.energy = torch.where(
             alive,
             (self.energy + STEP * (gain - 0.16 * cost - 2.5 * bitten)).clamp_max(self.emax),
             self.energy,
+        )
+        # Members share what they have.
+        frac = self.energy / self.emax
+        mean = torch.zeros_like(gs["count"]).index_add_(0, gs["inv"], frac * af)
+        mean = mean / gs["count"].clamp_min(1)
+        self.energy = torch.where(
+            is_super, self.energy.lerp(mean[gs["inv"]] * self.emax, 0.1), self.energy
         )
         self.age += STEP * af
         self.flash = (self.flash * 0.88 + 1.5 * bitten).clamp_max(1.5)
@@ -1021,9 +1060,93 @@ class PetriScene(Scene):
             self._spawn(int(self._hatch))
             self._hatch -= int(self._hatch)
 
+        self._ticks += 1
+        if self._ticks % MERGE_EVERY == 0 and p["petri_merge"] > 0:
+            self._merge()
         self._fields(head_x, head_y)
         self._plankton(fert)
         self._debris()
+
+    def _group_stats(self) -> dict[str, torch.Tensor]:
+        """Per body: its superorganism's size, centre, mean heading and hue."""
+        dev = self.device
+        af = self.alive.float()
+        w = self.bank["w"][self.plan] * af[:, None]
+        centre = (self.pos * w[..., None]).sum(1) / w.sum(1).clamp_min(1e-6)[:, None]
+        uniq, inv = torch.unique(self.group, return_inverse=True)
+        g = uniq.numel()
+        count = torch.zeros(g, device=dev).index_add_(0, inv, af)
+        csum = torch.zeros(g, 2, device=dev).index_add_(0, inv, centre * af[:, None])
+        hvec = torch.stack((self.heading.cos(), self.heading.sin()), 1) * af[:, None]
+        hsum = torch.zeros(g, 2, device=dev).index_add_(0, inv, hvec)
+        slot = torch.where(self.alive, torch.arange(self.cap, device=dev), self.cap - 1)
+        rep = torch.full((g,), self.cap - 1, device=dev, dtype=torch.long)
+        rep.scatter_reduce_(0, inv, slot, reduce="amin")
+        n = count.clamp_min(1)[:, None]
+        return {
+            "inv": inv,
+            "uniq": uniq,
+            "count": count,
+            "own_centre": centre,
+            "size": count[inv],
+            "centre": (csum / n)[inv],
+            "head": (hsum / n)[inv],
+            "hue": self.hue[rep][inv],
+        }
+
+    def _merge(self) -> None:
+        """Fuse touching, well-fed kin into superorganisms; let strays go.
+
+        Neighbours are found by sorting bodies on (16 px cell, family), so
+        only adjacent entries can pair -- no all-pairs distance. Two grids
+        offset by half a cell, so a touching pair shares a cell in at least
+        one of them.
+        """
+        dev = self.device
+        gs = self._group_stats()
+        centre, inv, count = gs["own_centre"], gs["inv"], gs["count"]
+        front = self.bank["front"][self.plan] * self.spacing * self.size
+        ok = self.alive & (self.energy > 0.45 * self.emax)
+        ids = torch.arange(self.cap, device=dev)
+        target = torch.arange(len(count), device=dev)
+        cols = self.width // 16 + 2
+        for shift in (0.0, 8.0):
+            cx = ((centre[:, 0] + shift) / 16).long().clamp(0, cols - 1)
+            cy = ((centre[:, 1] + shift) / 16).long().clamp_min(0)
+            key = (cy * cols + cx) * self.dr.n_fam + self.fam
+            key = torch.where(ok, key, -1 - ids)
+            order = torch.argsort(key)
+            k = key[order]
+            a, b = order[:-1], order[1:]
+            gap = (centre[a] - centre[b]).norm(dim=1)
+            pair = (
+                (k[:-1] == k[1:])
+                & (k[:-1] >= 0)
+                & (gap < (front[a] + front[b]) * 1.3 * self.p["petri_merge"])
+                & (inv[a] != inv[b])
+                & (count[inv[a]] + count[inv[b]] <= MAX_SUPER)
+            )
+            lo, hi = torch.minimum(inv[a], inv[b]), torch.maximum(inv[a], inv[b])
+            target.scatter_reduce_(0, hi, torch.where(pair, lo, hi), reduce="amin")
+        for _ in range(4):  # pointer jumping: chains of fusions resolve
+            target = target[target]
+        joined = target[inv]
+        # The whole new superorganism lights up, founder included.
+        grown = torch.zeros(len(count), dtype=torch.bool, device=dev)
+        grown[target[target != torch.arange(len(count), device=dev)]] = True
+        self.flash = torch.where(grown[joined], 1.2, self.flash)
+        group = gs["uniq"][joined]
+        # Strays: a member that has drifted far from its group's middle leaves.
+        reach = 3.0 * count[joined].sqrt() * front
+        mid = torch.zeros(len(count), 2, device=dev).index_add_(
+            0, joined, centre * self.alive.float()[:, None]
+        )
+        n = torch.zeros(len(count), device=dev).index_add_(0, joined, self.alive.float())
+        mid = mid / n.clamp_min(1)[:, None]
+        stray = (centre - mid[joined]).norm(dim=1) > reach
+        fresh = torch.arange(self.next_label, self.next_label + self.cap, device=dev)
+        self.next_label += self.cap
+        self.group = torch.where(stray, fresh, group)
 
     def _contain(self, pts: torch.Tensor) -> torch.Tensor:
         dx = (pts[..., 0] - self.cx) / self.rx
@@ -1174,14 +1297,17 @@ class PetriScene(Scene):
         nuc = (kind == KIND_NUCLEUS).float().reshape(-1) * wf
         # Film phase: hue plus how fed the body is; hunters sit on the red
         # order of the film, so they read hot whatever their family.
+        # A superorganism wears one film, its founder's, and shimmers.
+        gs = self._group_stats()
+        is_super = (gs["size"] >= 2) & self.alive
+        hue = torch.where(is_super, gs["hue"], self.hue)
         film = (
-            torch.where(self.morph == HUNTER, -0.42, self.hue + self.energy / self.emax * 0.4)[
-                :, None
-            ]
+            torch.where(self.morph == HUNTER, -0.42, hue + self.energy / self.emax * 0.4)[:, None]
             .expand(-1, NODES)
             .reshape(-1)
         )
-        flash = self.flash[:, None].expand(-1, NODES).reshape(-1)
+        shimmer = torch.where(is_super, 0.2 + 0.1 * (self.clock * 3 + hue * 6).sin(), 0.0)
+        flash = torch.maximum(self.flash, shimmer)[:, None].expand(-1, NODES).reshape(-1)
         vals = torch.cat(
             (
                 wf[:, None],

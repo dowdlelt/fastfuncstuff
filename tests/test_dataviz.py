@@ -356,6 +356,39 @@ def test_petri_bodies_hold_their_shape(run):
     assert bool(((dx**2 + dy**2) <= 1.0).all())
 
 
+def test_petri_touching_fed_kin_fuse_and_share(run):
+    vis, scene = _petri(run)
+    scene._hatch = -1e9
+    scene.alive.zero_()
+    a, b, c = 0, 1, 2
+    for slot, x in ((a, 60.0), (b, 66.0), (c, 120.0)):
+        scene.alive[slot] = True
+        scene._place(torch.tensor([slot]), torch.tensor([x]), torch.tensor([45.0]), torch.zeros(1))
+    scene.fam[[a, b, c]] = torch.tensor([0, 0, 0])
+    scene.energy[[a, b, c]] = scene.emax[[a, b, c]] * torch.tensor([0.8, 0.5, 0.8])
+    scene._merge()
+    # Touching kin fuse; a distant one stays apart.
+    assert scene.group[a] == scene.group[b] != scene.group[c]
+    assert scene.flash[a] > 1.0 and scene.flash[b] > 1.0
+    for _ in range(10):
+        vis.step(1 / 30)
+    frac = scene.energy / scene.emax
+    # Members share energy: the gap closes.
+    assert abs(float(frac[a] - frac[b])) < 0.15
+
+
+def test_petri_strangers_do_not_fuse(run):
+    _, scene = _petri(run)
+    scene.alive.zero_()
+    for slot, x in ((0, 60.0), (1, 66.0)):
+        scene.alive[slot] = True
+        scene._place(torch.tensor([slot]), torch.tensor([x]), torch.tensor([45.0]), torch.zeros(1))
+    scene.fam[[0, 1]] = torch.tensor([0, 1])
+    scene.energy[[0, 1]] = scene.emax[[0, 1]] * 0.8
+    scene._merge()
+    assert scene.group[0] != scene.group[1]
+
+
 def test_petri_hunters_are_hubs(run):
     _, scene = _petri(run)
     from fastfuncstuff.viz.dataviz.scenes.petri import HUNTER
