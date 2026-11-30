@@ -11,7 +11,7 @@ import torch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6 import QtCore, QtTest, QtWidgets  # noqa: E402
+from PySide6 import QtCore, QtGui, QtTest, QtWidgets  # noqa: E402
 
 from fastfuncstuff.viz.dataviz.app import Viz  # noqa: E402
 from fastfuncstuff.viz.dataviz.features import compute_features  # noqa: E402
@@ -86,6 +86,34 @@ def test_typing_digits_does_not_switch_scene(viz):
     scene = viz.vis.scene_name
     type_into(viz, "speed", "3")
     assert viz.vis.scene_name == scene and scene in SCENE_NAMES
+
+
+def test_pixels_shortcut_stays_visible_in_a_narrow_window(viz, monkeypatch):
+    previous = viz.vis.scene_name
+    viz.select_scene("mandala")
+    QtTest.QTest.keyClick(viz.canvas, KEY.Key_9)
+    try:
+        assert viz.vis.scene_name == "pixels"
+        metrics = QtGui.QFontMetrics(viz.canvas.font())
+        positions = []
+
+        class Painter:
+            def fontMetrics(self):
+                return metrics
+
+            def setPen(self, _color):
+                pass
+
+            def drawText(self, position, text):
+                positions.append((position, text))
+
+        monkeypatch.setattr(viz.canvas, "width", lambda: 320)
+        viz.canvas._draw_sets(Painter(), 16, 100)
+        assert positions[-1][1] == "9 pixels"
+        assert positions[-1][0].y() > positions[0][0].y()
+        assert all(at.x() + metrics.horizontalAdvance(text) <= 304 for at, text in positions)
+    finally:
+        viz.select_scene(previous)
 
 
 def test_leaving_an_untouched_field_applies_nothing(viz, monkeypatch):

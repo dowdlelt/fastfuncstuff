@@ -189,16 +189,24 @@ class Canvas(QtWidgets.QWidget):
         viz = self.viz
         name, names = SETS[viz.scene_set]
         fm = p.fontMetrics()
-        p.setPen(QtGui.QColor(120, 128, 160, 150))
         label = f"set {viz.scene_set + 1}/{len(SETS)} {name} (g)  "
-        p.drawText(QtCore.QPointF(x, y), label)
-        x += fm.horizontalAdvance(label)
+        labels = [(x, 0, label, QtGui.QColor(120, 128, 160, 150))]
+        right = self.width() - x
+        row, left = 0, x + fm.horizontalAdvance(label)
         for i, scene in enumerate(names):
             text = f"{(i + 1) % 10} {scene}"
-            lit = scene == viz.vis.scene_name
-            p.setPen(QtGui.QColor(235, 215, 160, 230) if lit else QtGui.QColor(150, 158, 190, 140))
-            p.drawText(QtCore.QPointF(x, y), text)
-            x += fm.horizontalAdvance(text + "   ")
+            if left + fm.horizontalAdvance(text) > right:
+                row, left = row + 1, x
+            color = (
+                QtGui.QColor(235, 215, 160, 230)
+                if scene == viz.vis.scene_name
+                else QtGui.QColor(150, 158, 190, 140)
+            )
+            labels.append((left, row, text, color))
+            left += fm.horizontalAdvance(text + "   ")
+        for left, line, text, color in labels:
+            p.setPen(color)
+            p.drawText(QtCore.QPointF(left, y - (row - line) * fm.lineSpacing()), text)
 
     def _in_hud(self, y: float) -> bool:
         return self.show_hud and y > self.height() - 50
