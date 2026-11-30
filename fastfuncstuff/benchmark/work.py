@@ -169,6 +169,7 @@ def run(
     until: float | None = None,
     gpu_wait_s: float = 300.0,
     ffs_only: bool = False,
+    rerun_only: bool = False,
 ) -> int:
     import time
 
@@ -186,7 +187,7 @@ def run(
             print(f"GPU in use by someone else ({busy}); waiting {gpu_wait_s:.0f} s", flush=True)
             time.sleep(gpu_wait_s)
             continue
-        u = wl.claim_next(check=check, known_checks=checks)
+        u = wl.claim_next(check=check, known_checks=checks, rerun_only=rerun_only)
         if u is None:
             break
         key = json.loads(u["unit_key"])
@@ -460,6 +461,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-device", default="cuda", help="ffs device for -run (cpu, cuda, cuda,N, mps).")
     p.add_argument("-keep", action="store_true", help="Do not prune regenerable outputs.")
     p.add_argument(
+        "-rerun_only",
+        action="store_true",
+        help="-run: only units that finished before (sent back by -redo / -retry_failed). "
+        "Re-times current code without starting never-run units, such as the ones a root "
+        "exported to other hosts.",
+    )
+    p.add_argument(
         "-sides",
         choices=("all", "ffs"),
         default="all",
@@ -548,6 +556,7 @@ def main(argv: list[str] | None = None) -> int:
         child += ["-until", args.until] if args.until else []
         child += ["-keep"] if args.keep else []
         child += ["-sides", args.sides]
+        child += ["-rerun_only"] if args.rerun_only else []
         wl.close()
         return launch(child, args.workers or None, args.threads, args.device, args.max_units)
     elif args.run:
@@ -573,6 +582,7 @@ def main(argv: list[str] | None = None) -> int:
             args.keep,
             until=deadline_from(args.until),
             ffs_only=args.sides == "ffs",
+            rerun_only=args.rerun_only,
         )
     elif args.status:
         for r in wl.status():

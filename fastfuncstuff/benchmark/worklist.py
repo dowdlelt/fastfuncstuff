@@ -154,13 +154,16 @@ class Worklist:
         check: str | None = None,
         dataset: str | None = None,
         known_checks: Iterable[str] | None = None,
+        rerun_only: bool = False,
     ) -> sqlite3.Row | None:
         """Atomically take the next pending unit (optionally of one check / dataset).
 
         Round-robin over (check, dataset): every pair's first pending unit goes before any
         pair's second, so a night cut off at its stop time still covers every dataset and
         check instead of finishing one and never reaching the rest. ``known_checks`` leaves
-        units of checks this runner cannot load (planned by newer code) pending."""
+        units of checks this runner cannot load (planned by newer code) pending. ``rerun_only``
+        takes only units that finished before (sent back by ``-redo`` or ``-retry_failed``),
+        leaving never-run ones, such as those exported to other hosts, for later."""
         where, args = ["status = 'pending'"], []
         if check:
             where.append("check_name = ?")
@@ -168,6 +171,8 @@ class Worklist:
         if dataset:
             where.append("dataset = ?")
             args.append(dataset)
+        if rerun_only:
+            where.append("finished_at IS NOT NULL")
         if known_checks is not None:
             names = list(known_checks)
             where.append(f"check_name IN ({','.join('?' * len(names))})")

@@ -415,3 +415,16 @@ def test_gpu_busy_returns_at_once_on_an_idle_card(monkeypatch):
     calls.clear()
     monkeypatch.setattr(subprocess, "run", smi(95, 900))
     assert "sustained" in work.gpu_busy("cuda") and len(calls) == 5
+
+
+def test_rerun_only_skips_never_run_units(tmp_path):
+    """A redo night on a root that exported most of its units must not start those."""
+    wl = Worklist(tmp_path / "w.sqlite")
+    wl.add_units("moco", "dsA", [({"sub": f"{i}"}, []) for i in range(3)])
+    u = wl.claim_next()
+    wl.finish(u["id"])
+    assert wl.claim_next(rerun_only=True) is None  # finished units stay done
+    wl.db.execute("UPDATE units SET status='pending' WHERE id=?", (u["id"],))  # what -redo does
+    assert wl.claim_next(rerun_only=True)["id"] == u["id"]
+    assert wl.claim_next(rerun_only=True) is None
+    assert wl.claim_next() is not None
