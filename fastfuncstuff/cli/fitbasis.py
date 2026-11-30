@@ -946,13 +946,6 @@ def create_parser() -> argparse.ArgumentParser:
     )
     add_microtime_offset_arg(proc)
     add_device_arg(proc, default="auto")
-    proc.add_argument(
-        "-debug-design",
-        "-debug_design",
-        dest="debug_design",
-        action="store_true",
-        help="Print design rank/conditioning before the fit.",
-    )
     add_load_threads_arg(proc)
     add_trim_args(proc)
     add_verbose_arg(proc, default=1)

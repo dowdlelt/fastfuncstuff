@@ -72,10 +72,6 @@ Examples:
   3dXvalR2fast ... -metric corr   # Pearson correlation
   3dXvalR2fast ... -metric corr2  # Pearson correlation squared
 
-  # Save all split R² values (for inspection)
-  3dXvalR2fast -input func.nii.gz -matrix X.xmat.1D \\
-               -output xvalR2 -save_splits
-
 Notes:
   - Requires multiple runs for cross-validation
   - Projects out nuisance regressors (motion, polynomials) before fitting
@@ -152,14 +148,6 @@ Notes:
             "'zero' (default) = use zero beta for missing events, "
             "'nuisance' = move unpredictable events to test nuisance"
         ),
-    )
-
-    # Output options
-    out_opts = parser.add_argument_group("Output Options")
-    out_opts.add_argument(
-        "-save_splits",
-        action="store_true",
-        help="Save R² for each split (creates large 4D file: n_splits × spatial)",
     )
 
     # Compute options
@@ -384,13 +372,6 @@ def main():
 
     # Save single R² map (GLMdenoise-style: from concatenated predictions)
     save_volume(xval_results["r2"], f"{args.output}_r2{_nii_ext}", "Cross-validated R²")
-
-    # Note: --save-splits is no longer applicable with GLMdenoise-style concatenation
-    if args.save_splits:
-        print()
-        print("  Note: --save-splits is deprecated with GLMdenoise-style concatenation.")
-        print("        The new approach computes a single R² from concatenated predictions,")
-        print(f"  • All splits: {args.output}_splits{_nii_ext}")
 
     print()
     print("=" * 70)

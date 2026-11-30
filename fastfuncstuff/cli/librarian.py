@@ -346,12 +346,6 @@ Notes:
             "the HRF library is derived from."
         ),
     )
-    fir_grp.add_argument(
-        "-microtime-dt",
-        type=float,
-        default=0.1,
-        help="Microtime resolution for onset matrices (s).",
-    )
 
     # Splitting
     split_grp = parser.add_argument_group("Condition splitting")

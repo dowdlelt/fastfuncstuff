@@ -4284,16 +4284,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="tcat: compute variance-normalization per run (legacy behavior).",
     )
-    modes.add_argument(
-        "-joined_whiten",
-        action="store_true",
-        default=False,
-        help=(
-            "tcat: whiten the concatenated data with a single global PCA. "
-            "Default is per-run PCA+whitening (MELODIC-style block-diagonal) "
-            "which preserves per-run subspaces before ICA."
-        ),
-    )
 
     misc = parser.add_argument_group("Misc")
     add_device_arg(

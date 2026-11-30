@@ -500,12 +500,6 @@ Notes:
     add_microtime_offset_arg(proc_opts)
     add_device_arg(proc_opts)
     proc_opts.add_argument(
-        "-keep_on_cpu",
-        action="store_true",
-        help="Load data to CPU and process voxels in GPU chunks (for large datasets). "
-        "Default: auto-detect based on dataset size (>4GB uses CPU chunking).",
-    )
-    proc_opts.add_argument(
         "-batch_size",
         type=int,
         default=None,

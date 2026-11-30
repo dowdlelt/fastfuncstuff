@@ -21,7 +21,7 @@ import pytest
 
 CLI_DIR = Path(__file__).resolve().parents[1] / "fastfuncstuff" / "cli"
 
-TOOLS = ["xval_r2", "tps", "pathfinder"]
+TOOLS = ["xval_r2", "tps", "pathfinder", "fitbasis", "librarian"]
 
 # Flags whose whole job is to be inspected by the help/completion machinery,
 # or that argparse itself consumes.
