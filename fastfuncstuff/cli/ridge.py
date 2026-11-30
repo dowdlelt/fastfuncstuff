@@ -261,7 +261,14 @@ Notes:
         action="store_true",
         default=True,
         help="Z-score betas per run before CV using OLS normalization stats "
-        "(GLMsingle default). Only applies with -single_trials.",
+        "(GLMsingle default; on unless -no_zscore_by_run). Only applies with "
+        "-single_trials.",
+    )
+    ridge_opts.add_argument(
+        "-no_zscore_by_run",
+        action="store_false",
+        dest="zscore_by_run",
+        help="Score the raw single-trial betas, keeping between-run amplitude shifts.",
     )
     ridge_opts.add_argument(
         "-temporal_similarity_voxels",

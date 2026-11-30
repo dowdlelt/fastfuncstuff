@@ -59,3 +59,13 @@ def test_single_trials_writes_temporal_similarity(tmp_path, monkeypatch):
     assert (tmp_path / "without_temporal_similarity.png").stat().st_size > 0
     header = (tmp_path / "without_temporal_similarity.tsv").read_text().splitlines()[0]
     assert header.startswith("trials_apart\tOLS (frac 1)\tridge (")
+
+
+def test_zscore_by_run_can_be_turned_off():
+    # it was store_true with default=True: no spelling could switch it off
+    from fastfuncstuff.cli.ridge import create_parser
+
+    base = ["-input", "x.nii", "-prefix", "p"]
+    p = create_parser()
+    assert p.parse_known_args(base)[0].zscore_by_run is True
+    assert p.parse_known_args([*base, "-no_zscore_by_run"])[0].zscore_by_run is False
