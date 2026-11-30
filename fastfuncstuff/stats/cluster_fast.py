@@ -507,18 +507,17 @@ def cluster_extent_null_batch(
 
     # get_num_threads() is the pool size (NUMBA_NUM_THREADS) unless something set
     # it lower, and set_num_threads refuses more than the pool.
+    from fastfuncstuff.processing.numba_kernels import numba_threads
+
     prev = numba.get_num_threads()
     n_threads = max(1, min(int(n_threads or prev), prev))
     n_perm = t_pv.shape[0]
-    numba.set_num_threads(n_threads)
-    try:
+    with numba_threads(n_threads):
         ext_plus, ext_minus, ext_abs = _null_extents_batch(
             np.ascontiguousarray(t_pv, dtype=np.float32), lutp, pflat, deltas,
             w0, w1, w2, tc_plus, tc_two, want_two, "2-sided" in sideds,
             max(1, min(n_perm, 4 * n_threads)),
         )  # fmt: skip
-    finally:
-        numba.set_num_threads(prev)
 
     out: dict[tuple[str, int], np.ndarray] = {}
     for nn in nns:

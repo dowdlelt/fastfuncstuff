@@ -371,3 +371,21 @@ def test_fused_hexahedron_penalty_edge_cases(torch_route):
         val_old, grad_old = penalty_value_and_grad(*f, pen_fac=0.05, external_sums=ext)
         torch.testing.assert_close(val_new, val_old, rtol=1e-5, atol=1e-6)
         torch.testing.assert_close(grad_new, grad_old, rtol=1e-4, atol=1e-5)
+
+
+def test_numba_section_leaves_torch_thread_count_alone():
+    """Under numba's OpenMP layer (no TBB) restoring numba's pool size set OpenMP's
+    thread count for torch too: a -device cpu,4 run went to every CPU on a 239-CPU pod.
+    The helper must hand torch back exactly what it had."""
+    import torch
+
+    from fastfuncstuff.processing.numba_kernels import numba_threads
+
+    before = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        with numba_threads():
+            pass
+        assert torch.get_num_threads() == 1
+    finally:
+        torch.set_num_threads(before)

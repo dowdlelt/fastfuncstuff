@@ -7,6 +7,7 @@ this does not help.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
 import platform
@@ -33,6 +34,28 @@ _F1 = np.float32(1.0)
 _F2 = np.float32(2.0)
 _F0 = np.float32(0.0)
 _F05 = np.float32(0.5)
+
+
+@contextlib.contextmanager
+def numba_threads(n: int | None = None):
+    """Run numba parallel kernels on ``n`` threads (default: torch's count), then put
+    both thread counts back.
+
+    Without TBB, numba's threading layer is OpenMP -- the same libgomp torch uses --
+    and numba's thread count is OpenMP's for the calling thread. Restoring numba's
+    default afterwards (its pool: every CPU the process can see) therefore lifted every
+    later torch op to the whole machine: on a 239-CPU pod a ``-device cpu,4`` blipflip
+    ran ~475 threads at ~5000% CPU and took 4620 s instead of ~90 (2026-11-30). Hence
+    torch's count is re-asserted on the way out.
+    """
+    t = torch.get_num_threads()
+    prev = numba.get_num_threads()
+    numba.set_num_threads(max(1, min(int(n or t), prev)))
+    try:
+        yield
+    finally:
+        numba.set_num_threads(prev)
+        torch.set_num_threads(t)
 
 
 @njit(inline="always")
@@ -151,12 +174,8 @@ def invert_displacement_field_cpu(
     field = torch.stack([t.detach() for t in (xd, yd, zd)], dim=-1).numpy()
     out = [np.empty(field.shape[:3], dtype=np.float32) for _ in range(3)]
     steps = np.zeros(field.shape[0], dtype=np.float32)
-    prev = numba.get_num_threads()
-    numba.set_num_threads(max(1, min(torch.get_num_threads(), prev)))
-    try:
+    with numba_threads():
         _invert_field_kernel(field, int(n_iter), *out, steps)
-    finally:
-        numba.set_num_threads(prev)
     ex, ey, ez = (torch.from_numpy(a) for a in out)
     return ex, ey, ez, torch.tensor(float(steps.max()) if steps.size else 0.0)
 
@@ -251,14 +270,10 @@ def jacobian_cpu(xd: Tensor, yd: Tensor, zd: Tensor, cut: float | None = None):
         raise TypeError("jacobian_cpu is float32-only")
     det = np.empty_like(arrays[0])
     owing = np.empty(arrays[0].shape if cut is not None else (1, 1, 1), dtype=np.bool_)
-    prev = numba.get_num_threads()
-    numba.set_num_threads(max(1, min(torch.get_num_threads(), prev)))
-    try:
+    with numba_threads():
         _jacobian_kernel(
             *arrays, np.float32(0.0 if cut is None else cut), cut is not None, det, owing
         )
-    finally:
-        numba.set_num_threads(prev)
     return torch.from_numpy(det), (torch.from_numpy(owing) if cut is not None else None)
 
 
@@ -346,13 +361,9 @@ def correlate1d_cpu(arr: np.ndarray, weights: np.ndarray, axis: int, zero_edges:
     out = np.empty_like(arr)
     w = np.ascontiguousarray(weights, dtype=np.float64)
     kernel = _CORRELATE_AXIS[axis]
-    prev = numba.get_num_threads()
-    numba.set_num_threads(max(1, min(torch.get_num_threads(), prev)))
-    try:
+    with numba_threads():
         for g in range(arr.shape[0]):
             kernel(arr[g], w, zero_edges, out[g])
-    finally:
-        numba.set_num_threads(prev)
     return out
 
 
@@ -485,12 +496,8 @@ def _warp_linear_bwd(src, xd, yd, zd, gout, gx_out, gy_out, gz_out):
 
 
 def _with_threads(fn, *args):
-    prev = numba.get_num_threads()
-    numba.set_num_threads(max(1, min(torch.get_num_threads(), prev)))
-    try:
+    with numba_threads():
         fn(*args)
-    finally:
-        numba.set_num_threads(prev)
 
 
 class WarpLinearCPU(torch.autograd.Function):
@@ -1875,9 +1882,7 @@ def blip_pair_normal_cpu(c, taps, dp, dq, half, b2, td, bufs):
     (sz, wz), (sy, wy), (sx, wx) = taps
     t1, t2, f, g, w, back, a1, a2 = bufs
     out = np.empty_like(c)
-    prev = numba.get_num_threads()
-    numba.set_num_threads(max(1, min(torch.get_num_threads(), prev)))
-    try:
+    with numba_threads():
         _taps_fwd0(c, sz, wz, t1)
         _taps_fwd1(t1, sy, wy, t2)
         _taps_fwd2(t2, sx, wx, f)
@@ -1885,6 +1890,4 @@ def blip_pair_normal_cpu(c, taps, dp, dq, half, b2, td, bufs):
         _taps_adj2(g, sx, wx, a1)
         _taps_adj1(a1, sy, wy, a2)
         _taps_adj0(a2, sz, wz, out)
-    finally:
-        numba.set_num_threads(prev)
     return out
