@@ -105,6 +105,29 @@ def template_path() -> Path:
     return Path(p)
 
 
+# @SSwarper's intermediates (unifized, skull-stripped, centred copies of the head): each a
+# full float volume, never read by the check, and never registered as artifacts, so pruning
+# left ~280 MB per unit behind (28 GB over 102 units).
+SSWARPER_SCRATCH = ("anatU", "anatUA", "anatUAC", "anatS", "anatSS", "anat_cp")
+
+
+def tidy_sswarper(sd: Path, sub: str, threads: int | None = None) -> None:
+    """Compress @SSwarper's kept outputs (the 1.1 GB warp, the warped head) and delete its
+    intermediates. AFNI writes .nii; the check keeps them so ``work -redo`` can reuse the
+    fit, and AFNI reads the .nii.gz just as well."""
+    import shutil
+    import subprocess
+
+    for stem in SSWARPER_SCRATCH:
+        (sd / f"{stem}.{sub}.nii").unlink(missing_ok=True)
+    raw = [p for p in (sd / f"anatQQ.{sub}.nii", sd / f"anatQQ.{sub}_WARP.nii") if p.exists()]
+    for p in raw:
+        p.with_name(p.name + ".gz").unlink(missing_ok=True)  # a half-written earlier attempt
+    if raw:
+        gz = ["pigz", "-p", str(threads or 4)] if shutil.which("pigz") else ["gzip"]
+        subprocess.run([*gz, "-f", *map(str, raw)], check=True)
+
+
 class WarpMniCheck(Check):
     name = "warp_mni"
     description = "Subject to MNI template: @SSwarper / ANTs SyN vs the ffs MNI chain"
@@ -227,15 +250,17 @@ class WarpMniCheck(Check):
             sd, sub = work / "sswarper", "s"
             sd.mkdir(exist_ok=True)
             qq, qwarp, qaff = (
-                sd / f"anatQQ.{sub}.nii",
-                sd / f"anatQQ.{sub}_WARP.nii",
+                sd / f"anatQQ.{sub}.nii.gz",
+                sd / f"anatQQ.{sub}_WARP.nii.gz",
                 sd / f"anatQQ.{sub}.aff12.1D",
             )
+            tidy_sswarper(sd, sub, threads)  # before the cache check: older units hold .nii
             t = timed_cached(
                 ["@SSwarper", "-input", str(head), "-base", str(tpl), "-subid", sub, "-odir", str(sd),
                  "-extra_qc_off"],
                 sd / "fit.timing.json", [qq, qwarp, qaff], work, log, timeout_s=self.timeout_s,
             )  # fmt: skip
+            tidy_sswarper(sd, sub, threads)
             res.timings.append(("ref", "cpu", t, threads))
             judge(
                 "sswarper",

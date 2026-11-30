@@ -623,3 +623,37 @@ def test_core_checks_support_ffs_only(tmp_path, monkeypatch):
     assert [t[0] for t in res_bf.timings] == ["ffs", "ffs_workhard"]
     assert "updown_r_ffs" in res_bf.metrics["consistency"]
     assert "updown_r_topup" not in res_bf.metrics["consistency"]
+
+
+def test_tidy_sswarper_compresses_outputs_and_drops_scratch(tmp_path):
+    """@SSwarper left ~280 MB of unregistered intermediates per unit (28 GB over 102) and
+    its kept 1.1 GB warp uncompressed; the tidy must not lose what -redo reuses."""
+    import gzip
+
+    from fastfuncstuff.benchmark.checks.warp_mni import SSWARPER_SCRATCH, tidy_sswarper
+
+    for stem in SSWARPER_SCRATCH:
+        (tmp_path / f"{stem}.s.nii").write_bytes(b"x" * 10)
+    (tmp_path / "anatQQ.s.nii").write_bytes(b"head")
+    (tmp_path / "anatQQ.s_WARP.nii").write_bytes(b"warp")
+    (tmp_path / "anatQQ.s.aff12.1D").write_text("1 0 0 0\n")
+    tidy_sswarper(tmp_path, "s", 1)
+    tidy_sswarper(tmp_path, "s", 1)  # idempotent: the check calls it before and after a fit
+    names = sorted(p.name for p in tmp_path.iterdir())
+    assert names == ["anatQQ.s.aff12.1D", "anatQQ.s.nii.gz", "anatQQ.s_WARP.nii.gz"]
+    assert gzip.decompress((tmp_path / "anatQQ.s_WARP.nii.gz").read_bytes()) == b"warp"
+
+
+def test_compress_keep_gzips_nii_only(tmp_path):
+    import gzip
+
+    from fastfuncstuff.benchmark.checks.base import compress_keep
+
+    nii, txt = tmp_path / "mean.nii", tmp_path / "motion.1D"
+    nii.write_bytes(b"vol")
+    txt.write_text("0 0 0\n")
+    out = compress_keep(nii)
+    assert out.name == "mean.nii.gz" and not nii.exists()
+    assert gzip.decompress(out.read_bytes()) == b"vol"
+    assert compress_keep(txt) == txt and txt.exists()
+    assert compress_keep(tmp_path / "gone.nii") == tmp_path / "gone.nii"  # absent: untouched

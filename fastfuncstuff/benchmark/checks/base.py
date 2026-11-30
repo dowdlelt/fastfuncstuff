@@ -86,6 +86,23 @@ def timed(
     return dt
 
 
+def compress_keep(p: Path) -> Path:
+    """Gzip a kept .nii in place once it has been scored; returns the path to record.
+
+    Keep files outlive the unit (and are synced back from hosts), so they are stored lean;
+    compressing after scoring keeps gzip out of every tool's timing."""
+    import gzip
+    import shutil
+
+    if p.suffix != ".nii" or not p.exists():
+        return p
+    gz = p.with_name(p.name + ".gz")
+    with open(p, "rb") as src, gzip.open(gz, "wb", compresslevel=6) as dst:
+        shutil.copyfileobj(src, dst, 1 << 20)
+    p.unlink()
+    return gz
+
+
 def timed_cached(
     cmd: list[str],
     stamp: Path,

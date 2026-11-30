@@ -15,6 +15,7 @@ from .base import (
     Check,
     UnitResult,
     afni_version,
+    compress_keep,
     cpu_threads,
     ffs_threads,
     ffs_version,
@@ -283,7 +284,7 @@ class MocoCheck(Check):
                 ref / "bold_mean.nii",
             ):
                 if p.exists():
-                    res.artifacts.append((p, "keep"))
+                    res.artifacts.append((compress_keep(p), "keep"))
             res.provenance["ref"] = {
                 "tool": "3dvolreg (split nulled + bold)",
                 "version": afni_version("3dvolreg"),
@@ -311,7 +312,7 @@ class MocoCheck(Check):
             log,
         ):
             if p.exists():
-                res.artifacts.append((p, "keep"))
+                res.artifacts.append((compress_keep(p), "keep"))
 
         res.provenance["ffs"] = {
             "tool": "ffs_moco -vaso", **ffs_version(), "args": FFS_VASO_ARGS, "device": device,
@@ -376,7 +377,7 @@ class MocoCheck(Check):
             )
             res.artifacts.append((ref / "moco.nii", "regenerable"))
             for p in (ref / "motion.1D", ref / "moco.aff12.1D", ref / "mean.nii"):
-                res.artifacts.append((p, "keep"))
+                res.artifacts.append((compress_keep(p), "keep"))
             res.provenance["ref"] = {
                 "tool": "3dvolreg",
                 "version": afni_version("3dvolreg"),
@@ -385,7 +386,7 @@ class MocoCheck(Check):
 
         res.artifacts.append((ffs / "moco.nii", "regenerable"))
         for p in (ffs / "motion.1D", ffs / "moco.aff12.1D", ffs / "mean.nii", log):
-            res.artifacts.append((p, "keep"))
+            res.artifacts.append((compress_keep(p), "keep"))
 
         res.provenance["ffs"] = {
             "tool": "ffs_moco", **ffs_version(), "args": FFS_ARGS, "device": device,
