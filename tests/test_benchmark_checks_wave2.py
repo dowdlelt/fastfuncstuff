@@ -56,13 +56,11 @@ def test_fwhm_parsers_and_ffs_only_run(tmp_path, monkeypatch):
     def fake_timed(cmd, cwd, log, **kw):
         cmds.append(list(cmd))
         prog = cmd[0]
-        if prog in ("3dTstat", "3dAutomask", "3dcalc", "3dDeconvolve"):
-            if "-errts" in cmd:
-                out = cmd[cmd.index("-errts") + 1]
-                nib.save(nib.Nifti1Image(np.ones((6, 6, 6, 24), np.float32), np.eye(4)), out)
-            else:
-                out = cmd[cmd.index("-prefix") + 1]
-                nib.save(nib.Nifti1Image(np.ones((6, 6, 6), np.float32), np.eye(4)), out)
+        if "fastfuncstuff.cli.util_tproject" in cmd:  # the residual prep
+            out = cmd[cmd.index("-prefix") + 1]
+            nib.save(nib.Nifti1Image(np.ones((6, 6, 6, 24), np.float32), np.eye(4)), out)
+            mask = cmd[cmd.index("-save_mask") + 1]
+            nib.save(nib.Nifti1Image(np.ones((6, 6, 6), np.uint8), np.eye(4)), mask)
         elif prog == "ffs_util_fwhm":
             acf_out = cmd[cmd.index("-acf1D") + 1]
             with open(acf_out, "w") as f:
@@ -75,10 +73,11 @@ def test_fwhm_parsers_and_ffs_only_run(tmp_path, monkeypatch):
     chk = FwhmCheck()
     chk.curation = {}
     chk.with_reference = False
-    monkeypatch.setattr(chk, "trim_noise", lambda img, w, l, r: (img, ()))
+    monkeypatch.setattr(chk, "noise_count", lambda img, r: (0, 24))
     res = chk.run({}, {"sub-01_task-rest_bold.nii.gz": bold, "sub-01_task-rest_bold.json": bjson},
                   tmp_path / "w", "cpu")  # fmt: skip
     assert all(c[0] != "3dFWHMx" for c in cmds)
+    assert not any(c[0] in ("3dDeconvolve", "3dcalc", "3dTstat") for c in cmds)  # rest: no design
     assert [t[0] for t in res.timings] == ["ffs"]
     assert res.metrics["reference"]["acf_fwhm_ffs"] == pytest.approx(6.4)
 
