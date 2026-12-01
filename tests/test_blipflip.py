@@ -1083,3 +1083,25 @@ def test_taper_field_to_object_separable_dilation_matches_3d_max_pool():
     mask_ref = F.max_pool3d(mask[None, None], kernel_size=2 * dil + 1, stride=1, padding=dil)[0, 0]
     mask_ref = _separable_smooth_3d(mask_ref, 4.0 / 2.0).clamp(0.0, 1.0)
     assert torch.equal(out, field * mask_ref)
+
+
+@pytest.mark.slow  # 36s: one full synthetic fit
+def test_cli_creates_the_prefix_folder(tmp_path):
+    # Outputs are written only once the fit is done; a -prefix in a folder that did not
+    # exist yet used to fail there, after the whole fit (seen on the EPYC A/B runs).
+    import nibabel as nib
+
+    from fastfuncstuff.cli.blipflip import main
+
+    _, _, (up, down) = _make_synthetic()
+    aff = np.diag([2.0, 2.0, 2.0, 1.0])
+    paths = []
+    for name, sc in (("up", up), ("down", down)):
+        p = tmp_path / f"{name}.nii.gz"
+        nib.save(nib.Nifti1Image(sc.data.numpy().transpose(2, 1, 0), aff), p)
+        paths.append(str(p))
+    out = tmp_path / "not" / "yet" / "dc"
+    rc = main(["-blip_up", paths[0], "-blip_down", paths[1], "-pe_dir", "j", "-readout", "0.5",
+               "-prefix", str(out), "-device", "cpu", "-verb", "0"])  # fmt: skip
+    assert rc in (0, None)
+    assert list(out.parent.glob("dc*_warp*.nii.gz"))

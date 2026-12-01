@@ -52,6 +52,7 @@ METHOD / CREDIT
 from __future__ import annotations
 
 import argparse
+import pathlib
 import re
 import shlex
 import sys
@@ -842,6 +843,9 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
 
     pinfo = parse_prefix(args.prefix)
     stem, ext = pinfo.stem, pinfo.nifti_ext
+    # Every output is written at the very end, so a missing folder in -prefix used to cost
+    # the whole fit before failing (FileNotFoundError on the first warp).
+    pathlib.Path(stem).parent.mkdir(parents=True, exist_ok=True)
 
     # ---- assemble the image list + geometry ----
     if args.imain:
