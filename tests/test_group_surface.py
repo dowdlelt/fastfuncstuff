@@ -238,3 +238,47 @@ def test_template_with_a_different_mesh_is_refused(tmp_path, mesh, capsys):
         main(["-setA", *map(str, paths), "-clustsim", "-niter", "20", "-prefix",
               str(tmp_path / "x"), "-device", "cpu", "-verb", "0"])  # fmt: skip
     assert "not the tpl mesh" in capsys.readouterr().err
+
+
+def test_paired_hemispheres_share_one_null_and_split_outputs(tmp_path, mesh):
+    """lh named, rh found beside it: one permutation null whose maximum runs over
+    both hemispheres. Run on the same seed, its cluster-area thresholds can only be
+    at or above the lh-only ones (each permutation's maximum is over a superset) --
+    the whole-cortex family-wise correction, rather than one per hemisphere."""
+    from fastfuncstuff.io.gifti import load_gifti_data
+
+    paths = _template_subjects(tmp_path, mesh, 8, hemis=("lh", "rh"), effect=1.5)
+    args = ["-device", "cpu", "-verb", "0", "-clustsim", "-niter", "80", "-seed", "3"]
+    main(["-setA", *map(str, paths["lh"]), "-prefix", str(tmp_path / "both.lh"), *args,
+          "-etac", "-etac_pthr", "0.01"])  # fmt: skip
+    main(["-setA", *map(str, paths["lh"]), "-prefix", str(tmp_path / "one"), *args,
+          "-hemi_pair", "off"])  # fmt: skip
+    assert not (tmp_path / "both.func.gii").exists()  # the merged file is gone
+    lh, rh = (load_surface_data(tmp_path / f"both.{h}.func.gii") for h in ("lh", "rh"))
+    one = load_surface_data(tmp_path / "one.func.gii")
+    assert len(lh.values) == len(rh.values) == len(one.values) == len(mesh[0])
+    np.testing.assert_allclose(lh.values, one.values, rtol=1e-5, atol=1e-6)  # same lh test
+    joint = np.asarray(lh.tables["bi-sided"]["area_mm2"])
+    assert np.array_equal(joint, np.asarray(rh.tables["bi-sided"]["area_mm2"]))
+    alone = np.asarray(one.tables["bi-sided"]["area_mm2"])
+    assert np.all(joint >= alone - 1e-6) and np.any(joint > alone)
+    for h in ("lh", "rh"):
+        _, meta = load_gifti_data(tmp_path / f"both.{h}.func.gii")
+        assert meta["hemisphere"] == h and meta["inference_scope"] == "lh+rh"
+        assert (tmp_path / meta["geometry"]).name == f"both.{h}.midthickness.surf.gii"
+        assert (tmp_path / f"both.ETAC.{h}.func.gii").exists()
+    peaks = [r.split("\t")[6] for r in (tmp_path / "both.ETAC.clusters.tsv").read_text().splitlines()[1:]]  # fmt: skip
+    assert peaks and all(p.split(":")[0] in ("lh", "rh") for p in peaks)
+
+
+def test_hemisphere_pairing_falls_back_and_refuses_mixed_lists(tmp_path, mesh, capsys):
+    paths = _template_subjects(tmp_path, mesh, 4, hemis=("lh", "rh"))
+    paths["rh"][2].unlink()
+    main(["-setA", *map(str, paths["lh"]), "-prefix", str(tmp_path / "g"), "-device", "cpu",
+          "-verb", "1"])  # fmt: skip
+    assert (tmp_path / "g.func.gii").exists()  # one hemisphere, as given
+    assert "testing the given hemisphere alone" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(["-setA", str(paths["lh"][0]), str(paths["lh"][1]), str(paths["rh"][0]),
+              str(paths["rh"][1]), "-prefix", str(tmp_path / "x"), "-device", "cpu"])  # fmt: skip
+    assert "-hemi_pair off" in capsys.readouterr().err

@@ -90,6 +90,17 @@ def build_parser() -> FfsArgumentParser:
         "pull the group mean toward zero.  Note that 3dttest++ uses the union.",
     )
     inp.add_argument(
+        "-hemi_pair",
+        choices=("auto", "off"),
+        default="auto",
+        help="Surface input (.gii) naming one hemisphere (...lh.func.gii): auto finds "
+        "each file's partner beside it and tests both hemispheres as one cortex -- one "
+        "permutation null whose maximum is taken over both, so -clustsim and -etac are "
+        "whole-cortex family-wise -- and writes every output as PREFIX.lh / PREFIX.rh.  "
+        "Falls back to the one hemisphere given when any partner is missing.  off: test "
+        "exactly what was given (e.g. -setA lh -setB rh -paired for laterality).",
+    )
+    inp.add_argument(
         "-surf_geom",
         metavar="MESH",
         help="Surface input (.gii): the mesh cluster areas and blur distances are "
@@ -486,15 +497,10 @@ def run(args) -> None:
     import torch
 
     from fastfuncstuff.cli_utils import parse_prefix, setup_device
-    from fastfuncstuff.io.afni import save_nifti
     from fastfuncstuff.stats.group_ttest import TtestDesign, run_ttest, to_z_bricks
 
     surface = any(_split_selector(t)[0].endswith(".gii") for t in args.setA)
     prefix = parse_prefix(args.prefix, default_ext=".func.gii" if surface else ".nii.gz")
-    args.prefix_stem = prefix.stem
-    out_path = Path(prefix.stem + prefix.nifti_ext)
-    if out_path.exists() and not args.overwrite:
-        raise ValueError(f"{out_path} exists (use -overwrite)")
     if (args.paired or args.unpooled) and not args.setB:
         raise ValueError("-paired and -unpooled need -setB")
     mema = args.model == "mema"
@@ -526,14 +532,26 @@ def run(args) -> None:
                 "-setA and -setB read the same sub-bricks; give each its own with "
                 "-brickA / -brickB (or [..] selectors)"
             )
+    pairing = _hemi_pairing(args, surface, [d for grp in dsets_a + dsets_b for d in grp])
+    if pairing is not None:
+        stem = _strip_hemi(prefix.stem)
+        if stem != prefix.stem:
+            prefix = parse_prefix(stem + prefix.nifti_ext, default_ext=prefix.nifti_ext)
+    args.prefix_stem = prefix.stem
+    args.written = []  # every output, split into .lh / .rh at the end when paired
+    out_path = Path(prefix.stem + prefix.nifti_ext)
+    finals = [Path(f"{prefix.stem}.{h}{prefix.nifti_ext}") for h in pairing.hemis] if pairing else [out_path]  # fmt: skip
+    if not args.overwrite and (there := [str(f) for f in finals if f.exists()]):
+        raise ValueError(f"{', '.join(there)} exists (use -overwrite)")
+    load = pairing.load if pairing else load_volume
 
     # No TF32: every product here contracts over the N subjects, so it buys nothing,
     # and its 10-bit mantissa moved covariate / pooled two-sample t by up to 9e-3
     # against 3dttest++ on CUDA (exact on the CPU), nulls included.
     device = setup_device(args.device, tf32=False)
     # vols[s][j]: subject s, dataset j (j=0 the map/beta, j=1 MEMA's t).
-    vols_a = [[load_volume(d) for d in grp] for grp in dsets_a]
-    vols_b = [[load_volume(d) for d in grp] for grp in dsets_b]
+    vols_a = [[load(d) for d in grp] for grp in dsets_a]
+    vols_b = [[load(d) for d in grp] for grp in dsets_b]
     ref_img = vols_a[0][0][1]
     shape = vols_a[0][0][0].shape
     for grp, vols in zip(dsets_a + dsets_b, vols_a + vols_b, strict=True):
@@ -542,7 +560,7 @@ def run(args) -> None:
                 raise ValueError(f"{spec}: grid {v.shape} differs from {shape}")
 
     if args.mask:
-        mask_vol, _ = load_volume(args.mask)
+        mask_vol, _ = load(args.mask)
         if mask_vol.shape != shape:
             raise ValueError(f"mask grid {mask_vol.shape} differs from the data {shape}")
         mask = mask_vol != 0
@@ -573,7 +591,7 @@ def run(args) -> None:
             if args.mask
             else f"no {unit} have data in every input (pass -mask to choose the region)"
         )
-    geom = _geometry(args, surface, dsets_a[0][0], ref_img, mask)
+    geom = _geometry(args, surface, dsets_a[0][0], ref_img, mask, pairing)
 
     # MEMA's REML wants float64 (on MPS that means the CPU: linalg_device).
     from fastfuncstuff.utils import linalg_device
@@ -646,7 +664,8 @@ def run(args) -> None:
     for kb, b in enumerate(bricks):
         out[..., kb][mask] = b.data.detach().cpu().numpy()
     stataux = {kb: b.stat for kb, b in enumerate(bricks) if b.stat is not None}
-    save_nifti(
+    _save(
+        args,
         out,
         out_path,
         affine=ref_img.affine,
@@ -669,10 +688,105 @@ def run(args) -> None:
         if args.etac:
             _run_etac(args, design, ya, yb, model_kw, mask, geom, prefix.stem,
                       prefix.nifti_ext, ref_img)  # fmt: skip
+    if pairing is not None:
+        from fastfuncstuff.processing.ribbon_sample import split_merged_surface
+
+        for merged in dict.fromkeys(args.written):
+            split_merged_surface(merged)
+            merged.unlink()
+        if args.verb:
+            print(f"[ffs_group] split {len(set(args.written))} output(s) into "
+                  f"{' / '.join(pairing.hemis)} files", file=sys.stderr)  # fmt: skip
 
 
-def _geometry(args, surface, spec, ref_img, mask):
-    """Volume grid, or the mesh a surface input lives on (fingerprint-checked)."""
+def _save(args, data, path, **kw) -> None:
+    """save_nifti, remembering the file: a paired-hemisphere run splits each one."""
+    from fastfuncstuff.io.afni import save_nifti
+
+    save_nifti(data, path, **kw)
+    args.written.append(Path(path))
+
+
+@dataclass
+class _HemiPairing:
+    """Both hemispheres of every surface input, tested as one cortex."""
+
+    hemis: tuple[str, ...] = ("lh", "rh")
+
+    def specs(self, spec: str) -> list[str]:
+        """``spec`` and its partner, in hemisphere order, selector kept."""
+        from fastfuncstuff.processing.ribbon_sample import hemisphere_partner
+
+        path, sel = _split_selector(spec)
+        tail = f"[{sel}]" if sel is not None else ""
+        out = [hemisphere_partner(path, h) + tail for h in self.hemis]
+        if missing := [o for o in out if not _exists(o)]:
+            raise ValueError(f"{spec}: no hemisphere partner {missing[0]} (-hemi_pair off "
+                             "to test one hemisphere)")  # fmt: skip
+        return out
+
+    def load(self, spec: str):
+        """The hemispheres stacked vertex-wise (lh first) -- one mesh with no edge
+        across the midline -- and the first hemisphere's image for its header."""
+        import numpy as np
+
+        parts = [load_volume(s) for s in self.specs(spec)]
+        return np.concatenate([d for d, _ in parts], axis=0), parts[0][1]
+
+
+def _hemi_pairing(args, surface: bool, specs: list[str]) -> _HemiPairing | None:
+    """-hemi_pair auto: pair when every input names one hemisphere, all the same one,
+    and every partner exists; None (test what was given) otherwise."""
+    if not surface or args.hemi_pair == "off":
+        return None
+    from fastfuncstuff.processing.ribbon_sample import hemisphere_of
+
+    found = [hemisphere_of(_split_selector(s)[0]) for s in specs]
+    if any(f is None for f in found):
+        return None
+    if len({f[0] for f in found if f}) > 1:
+        # On a symmetric template lh and rh have the same vertex count, so nothing
+        # downstream would notice them being tested against each other.
+        raise ValueError(
+            "the inputs name both hemispheres.  List one (...lh...) and each partner is "
+            "found beside it; for a deliberate lh-vs-rh test pass -hemi_pair off"
+        )
+    pairing = _HemiPairing()
+    for spec in specs:
+        try:
+            pairing.specs(spec)
+        except ValueError as err:
+            if args.verb:
+                print(f"[ffs_group] note: {err}; testing the given hemisphere alone",
+                      file=sys.stderr)  # fmt: skip
+            return None
+    return pairing
+
+
+def _strip_hemi(stem: str) -> str:
+    """``grp.lh`` -> ``grp``: a paired run adds .lh / .rh itself."""
+    from fastfuncstuff.processing.ribbon_sample import _HEMI_COMPONENT
+
+    p = Path(stem)
+    m = list(_HEMI_COMPONENT.finditer(p.name))
+    if len(m) != 1:
+        return stem
+    a, b = m[0].span()
+    name = p.name
+    if a > 0 and name[a - 1] in "._-":
+        a -= 1
+    elif b < len(name) and name[b] in "._-":
+        b += 1
+    return str(p.with_name(name[:a] + name[b:])) if name[:a] + name[b:] else stem
+
+
+def _geometry(args, surface, spec, ref_img, mask, pairing=None):
+    """Volume grid, or the mesh a surface input lives on (fingerprint-checked).
+
+    Paired hemispheres become one mesh: each hemisphere's own (template or
+    subject) midthickness, the second's vertex indices offset by the first's
+    count. No edge joins them, so no cluster or blur crosses the midline, and the
+    outputs carry the vertex ranges split_merged_surface cuts them back apart by."""
     from fastfuncstuff.stats.cluster_inference import SurfaceGeometry, VolumeGeometry
 
     if not surface:
@@ -681,9 +795,42 @@ def _geometry(args, surface, spec, ref_img, mask):
         return VolumeGeometry(mask, ref_img.header.get_zooms()[:3])
     from fastfuncstuff.io.gifti import set_surface_meta, surface_meta
 
-    mesh = _surface_mesh(args, spec, surface_meta(ref_img.header) or {}, mask.size)
-    set_surface_meta(ref_img.header, mesh.out_meta)
-    return SurfaceGeometry(mesh.vertices, mesh.faces, mask.reshape(-1))
+    if pairing is None:
+        mesh = _surface_mesh(args, spec, surface_meta(ref_img.header) or {}, mask.size)
+        set_surface_meta(ref_img.header, mesh.out_meta)
+        return SurfaceGeometry(mesh.vertices, mesh.faces, mask.reshape(-1))
+
+    import json
+
+    import numpy as np
+
+    from fastfuncstuff.io.gifti import mesh_fingerprint
+    from fastfuncstuff.processing.ribbon_sample import MERGED_HEMIS_KEY
+
+    geoms = pairing.specs(args.surf_geom) if args.surf_geom else [None] * len(pairing.hemis)
+    meshes, bounds, at = [], [], 0
+    for hemi, hspec, sg in zip(pairing.hemis, pairing.specs(spec), geoms, strict=True):
+        data, img = load_volume(hspec)
+        m = _surface_mesh(args, hspec, surface_meta(img.header) or {}, data.size, surf_geom=sg)
+        meshes.append(m)
+        n = len(m.vertices)
+        bounds.append({"hemi": hemi, "start": at, "stop": at + n,
+                       "mesh_fingerprint": m.out_meta.get("mesh_fingerprint", ""),
+                       "geometry": m.out_meta.get("geometry", "")})  # fmt: skip
+        at += n
+    vertices = np.concatenate([m.vertices for m in meshes])
+    faces = np.concatenate([m.faces + b["start"] for m, b in zip(meshes, bounds, strict=True)])
+    meta = {k: v for k, v in meshes[0].out_meta.items() if k not in ("geometry", "hemisphere")}
+    meta["mesh_fingerprint"] = mesh_fingerprint(faces, len(vertices))
+    meta[MERGED_HEMIS_KEY] = json.dumps(bounds)
+    meta["inference_scope"] = "+".join(pairing.hemis)  # one null over both hemispheres
+    set_surface_meta(ref_img.header, meta)
+    args.hemi_bounds = [(b["hemi"], b["start"], b["stop"]) for b in bounds]
+    if args.verb:
+        print("[ffs_group] hemispheres paired: "
+              + " + ".join(f"{b['hemi']} {b['stop'] - b['start']}" for b in bounds)
+              + " vertices, one null over both", file=sys.stderr)  # fmt: skip
+    return SurfaceGeometry(vertices, faces, mask.reshape(-1))
 
 
 #: Metadata that describes the one subject whose file a surface output's header was
@@ -699,7 +846,7 @@ class _SurfMesh:
     hemi: str | None
 
 
-def _surface_mesh(args, spec: str, meta: dict, n_vertices: int) -> _SurfMesh:
+def _surface_mesh(args, spec: str, meta: dict, n_vertices: int, surf_geom=None) -> _SurfMesh:
     """The mesh a surface input's cluster areas and blur distances are measured on.
 
     -surf_geom when given. Otherwise data on a template mesh (``mesh`` in its
@@ -714,11 +861,12 @@ def _surface_mesh(args, spec: str, meta: dict, n_vertices: int) -> _SurfMesh:
     from fastfuncstuff.io.gifti import data_geometry, mesh_fingerprint, save_gifti_surface
     from fastfuncstuff.processing.ribbon_sample import hemisphere_of
 
+    surf_geom = surf_geom or args.surf_geom
     path = _split_selector(spec)[0]
     found = hemisphere_of(path)
     hemi = meta.get("hemisphere") or (found[0] if found else None)
     out_meta = dict(meta)
-    template = meta.get("mesh") not in (None, "", "native") and not args.surf_geom
+    template = meta.get("mesh") not in (None, "", "native") and not surf_geom
     if template and hemi and meta.get("subject"):
         from fastfuncstuff.processing.surface_projection import template_midthickness
 
@@ -750,9 +898,9 @@ def _surface_mesh(args, spec: str, meta: dict, n_vertices: int) -> _SurfMesh:
         print(f"[ffs_group] note: {path} is on {meta['mesh']} but names no hemisphere "
               "or subject to find the template by; using the mesh it points at",
               file=sys.stderr)  # fmt: skip
-    vertices, faces = data_geometry(path, meta, n_vertices, args.surf_geom)
-    if args.surf_geom:
-        out_meta["geometry"] = str(Path(args.surf_geom).absolute())
+    vertices, faces = data_geometry(path, meta, n_vertices, surf_geom)
+    if surf_geom:
+        out_meta["geometry"] = str(Path(surf_geom).absolute())
     return _SurfMesh(vertices, faces, out_meta, hemi)
 
 
@@ -767,7 +915,6 @@ def _clustsim(args, design, ya, yb, model_kw, mask, geom, bricks, out_path, pref
     """
     import numpy as np
 
-    from fastfuncstuff.io.afni import save_nifti
     from fastfuncstuff.stats.group_inference import brick_nulls
 
     if args.verb and model_kw["model"] == "mema":
@@ -783,7 +930,7 @@ def _clustsim(args, design, ya, yb, model_kw, mask, geom, bricks, out_path, pref
             out = np.zeros((*mask.shape, 2), dtype=np.float32)
             for kb, b in enumerate(pair):
                 out[..., kb][mask] = b.data.detach().cpu().numpy()
-            save_nifti(out, path, affine=ref_img.affine, header=ref_img.header,
+            _save(args, out, path, affine=ref_img.affine, header=ref_img.header,
                        brick_labels=[b.label for b in pair],
                        brick_stataux={1: pair[1].stat} if pair[1].stat else None)  # fmt: skip
         _attach_tables(args, bn.source, geom, path)
@@ -835,7 +982,6 @@ def _clustsim_blur_case(args, design, ya, yb, mask, geom, fwhm, prefix, ref_img)
     """PREFIX.B<fwhm>: the test re-run on blurred inputs, with its own tables."""
     import numpy as np
 
-    from fastfuncstuff.io.afni import save_nifti
     from fastfuncstuff.stats.etac import case_label
     from fastfuncstuff.stats.group_ttest import run_ttest
 
@@ -847,7 +993,7 @@ def _clustsim_blur_case(args, design, ya, yb, mask, geom, fwhm, prefix, ref_img)
     out = np.zeros((*mask.shape, len(bricks)), dtype=np.float32)
     for kb, b in enumerate(bricks):
         out[..., kb][mask] = b.data.detach().cpu().numpy()
-    save_nifti(out, path, affine=ref_img.affine, header=ref_img.header,
+    _save(args, out, path, affine=ref_img.affine, header=ref_img.header,
                brick_labels=[b.label for b in bricks],
                brick_stataux={kb: b.stat for kb, b in enumerate(bricks) if b.stat})  # fmt: skip
     from fastfuncstuff.stats.group_inference import brick_nulls
@@ -882,7 +1028,7 @@ def _run_etac(args, design, ya, yb, model_kw, mask, geom, stem, ext, ref_img) ->
     from nibabel.affines import apply_affine
     from scipy.stats import norm
 
-    from fastfuncstuff.io.afni import save_nifti, stat_type_to_stataux
+    from fastfuncstuff.io.afni import stat_type_to_stataux
     from fastfuncstuff.stats.etac import (
         DEFAULT_PTHR,
         EtacOptions,
@@ -921,8 +1067,8 @@ def _run_etac(args, design, ya, yb, model_kw, mask, geom, stem, ext, ref_img) ->
     sub_labels = [f"{c}_p{p:.4g}" for c in res.case_labels for p in opts.pthr]
     for (goal, side), (union, per) in res.masks.items():
         tag = f"global.{side}.{goal:g}perc"
-        save_nifti(grid([union], np.uint8)[..., 0], folder / f"{name}.ETACmask.{tag}{ext}", **geo)
-        save_nifti(grid(list(per), np.uint8), folder / f"{name}.ETACmaskALL.{tag}{ext}",
+        _save(args, grid([union], np.uint8)[..., 0], folder / f"{name}.ETACmask.{tag}{ext}", **geo)
+        _save(args, grid(list(per), np.uint8), folder / f"{name}.ETACmaskALL.{tag}{ext}",
                    brick_labels=sub_labels, **geo)  # fmt: skip
 
     # The result bucket.
@@ -936,13 +1082,19 @@ def _run_etac(args, design, ya, yb, model_kw, mask, geom, stem, ext, ref_img) ->
              *(f"ETAC_clust_{g:g}perc" for g in goals)]  # fmt: skip
     fizt = stat_type_to_stataux("fizt", ())
     bucket = Path(f"{stem}.ETAC{ext}")
-    save_nifti(grid(bricks), bucket, brick_labels=names, brick_stataux={0: fizt, 1: fizt}, **geo)
+    _save(args, grid(bricks), bucket, brick_labels=names, brick_stataux={0: fizt, 1: fizt}, **geo)
 
     # The cluster table.
     if surface:
         coords = geom.vertices[geom.mask]
         weight = geom.weights(torch.device("cpu")).double().numpy()
         index = np.flatnonzero(geom.mask).astype(str)
+        if getattr(args, "hemi_bounds", None):  # merged numbering -> "lh:1234"
+            at = np.flatnonzero(geom.mask)
+            index = np.empty(len(at), dtype=object)
+            for hemi, start, stop in args.hemi_bounds:
+                sel = (at >= start) & (at < stop)
+                index[sel] = [f"{hemi}:{i - start}" for i in at[sel]]
         n_col, size_col, idx_col = "n_vert", "area_mm2", "peak_vertex"
     else:
         ijk = np.argwhere(mask)

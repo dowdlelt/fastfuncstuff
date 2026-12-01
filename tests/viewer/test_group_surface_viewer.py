@@ -28,6 +28,8 @@ def group(tmp_path_factory):
     d, f = _icosphere(4)
     centres = {"lh": np.array([-25.0, 0.0, 0.0]), "rh": np.array([25.0, 0.0, 0.0])}
     rng = np.random.default_rng(0)
+    common = ["-labelA", "vis", "-device", "cpu", "-verb", "0", "-clustsim", "-etac",
+              "-etac_pthr", "0.01", "0.002", "-niter", "300"]  # fmt: skip
     for h, c in centres.items():
         white, pial = c + 20 * d, c + 23 * d
         mid = 0.5 * (white + pial)
@@ -45,9 +47,11 @@ def group(tmp_path_factory):
             p = tmp / f"s{i:02d}.{h}.shape.gii"
             save_gifti_data(p, x.astype(np.float32), meta)
             paths.append(str(p))
-        main(["-setA", *paths, "-labelA", "vis", "-prefix", str(tmp / f"grp.{h}"),
-              "-device", "cpu", "-verb", "0", "-clustsim", "-etac", "-etac_pthr", "0.01",
-              "0.002", "-niter", "300"])  # fmt: skip
+        # One hemisphere at a time, each with its own null (what these tests are about).
+        main(["-setA", *paths, "-prefix", str(tmp / f"grp.{h}"), "-hemi_pair", "off", *common])
+    # Both at once: one null over the two hemispheres, split into pair.lh / pair.rh.
+    main(["-setA", *[str(tmp / f"s{i:02d}.lh.shape.gii") for i in range(N_SUBJ)],
+          "-prefix", str(tmp / "pair"), *common])  # fmt: skip
     aff = np.eye(4)
     aff[:3, 3] = [-55.0, -30.0, -30.0]
     nib.save(nib.Nifti1Image(np.ones((110, 60, 60), np.float32), aff), str(tmp / "anat.nii.gz"))
@@ -113,6 +117,21 @@ def test_alpha_rule_sizes_each_hemisphere_from_its_own_group_table(group, sessio
     assert len(table) >= 2
     for c in table:  # each survivor meets its own hemisphere's table (lh sits at x < 0)
         assert c.area_mm2 >= need["lh" if c.peak_xyz[0] < 0 else "rh"]
+
+
+def test_paired_result_sizes_both_hemispheres_from_one_table(group, session):
+    """-hemi_pair's null is over the whole cortex, so both halves carry the same
+    table and the alpha rule asks the same area of each."""
+    tmp, _ = group
+    key = session.load(str(tmp / "pair.lh.func.gii"))
+    assert session.state.layers.get(key).source == "surface:lh,rh"
+    _threshold(session, key, 0.002)
+    _, table = session.clusterize(key, min_voxels=1, alpha=0.05)
+    import re
+
+    rules = dict(re.findall(r"\b(lh|rh) ≥ ([\d,.]+)", table.size_rule))
+    assert set(rules) == {"lh", "rh"} and rules["lh"] == rules["rh"]
+    assert len(table) >= 2
 
 
 def test_etac_mask_and_per_test_files_open_as_surface_layers(group, session):
