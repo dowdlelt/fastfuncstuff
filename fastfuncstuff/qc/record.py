@@ -39,6 +39,7 @@ QC_ORDER: dict[str, int] = {
     "segment": 40,
     "allineate": 50,
     "nwarp": 60,
+    "surface": 65,
     "denoise": 70,
     "reml": 80,
 }

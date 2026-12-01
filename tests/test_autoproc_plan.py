@@ -2659,6 +2659,51 @@ def test_surface_qc_rides_the_same_line():
     assert "-surf_qc" not in plain
 
 
+def _surfplot_calls(s: str) -> list[list[str]]:
+    """Every ffs_util_surfplot call, as argv (continuations joined, the || tail cut)."""
+    import shlex
+
+    body = s.replace("\\\n", " ")
+    calls = []
+    for x in body.splitlines():
+        x = x.strip()
+        if x.startswith("ffs_util_surfplot"):
+            calls.append(shlex.split(x.split(" || ")[0])[1:])
+    return calls
+
+
+def test_surface_qc_figures_parse_and_survive_bash(tmp_path):
+    """stage10s draws mask + mean (+ blur with -surface_qc) per target into qc/, and
+    stage12s each task's stats; every call is one ffs_util_surfplot accepts, none can
+    stop the pipeline, and the script still parses."""
+    import subprocess
+
+    from fastfuncstuff.cli.util_surfplot import parse_args
+
+    s = _skull_script(
+        surface_target=["native", "onavg-ico64"], fs_subject="/fs/sub-X", surface_qc=True,
+        events=["/e/ev.tsv"], surface_glm=True, surface_clustsim=True,
+    )  # fmt: skip
+    calls = _surfplot_calls(s)
+    args = [parse_args([a.replace("${FRAG[$k]}", "F") for a in c]) for c in calls]
+    checks = sorted((a.qc_check, a.mesh) for a in args)
+    assert checks == sorted(
+        (c, m) for c in ("mask", "mean", "blur", "stats") for m in ("native", "onavg-ico64")
+    )
+    for a in args:
+        assert a.qc == "qc" and a.fs_subj == "/fs/sub-X" and a.prefix is None
+        if a.qc_check == "stats":
+            assert a.brick == ["auto"] and a.pthr == 0.001 and a.clust_alpha == 0.05
+            assert a.input[0].startswith("stage12s.") and a.input[0].endswith(".lh.func.gii")
+    assert s.count('|| echo "QC: surface figure') == len(calls)
+    assert s.index("== stage10s: surface masks") < s.index("-qc_check mask")
+    res = subprocess.run(["bash", "-n", str(_write(tmp_path / "p.sh", s))],
+                         capture_output=True, text=True)  # fmt: skip
+    assert res.returncode == 0, res.stderr
+    plain = _skull_script(surface_target=["native"], fs_subject="/fs/sub-X", qc=False)
+    assert "ffs_util_surfplot" not in plain
+
+
 def test_no_surface_target_emits_no_surface_stage():
     s = _skull_script()
     assert "SURFCHAIN" not in s and "stage10s" not in s and "skip_surface" not in s

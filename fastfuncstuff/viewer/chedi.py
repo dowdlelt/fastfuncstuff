@@ -175,49 +175,12 @@ def _rasterize(
     two triangles overlap -- a fold the flattening could not open -- the pixel
     takes the one it lies deepest inside.
     """
+    from fastfuncstuff.surface.rasterize import rasterize
+
     px = 2.0 * half_mm / size
-    n_pix = size * size
-    a, b, c = uv[tris[:, 0]], uv[tris[:, 1]], uv[tris[:, 2]]
-    e1, e2 = b - a, c - a
-    det = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
-    ok = np.abs(det) > 1e-12
-    tris, a, e1, e2, det = tris[ok], a[ok], e1[ok], e2[ok], det[ok]
-    corners_uv = np.stack([a, a + e1, a + e2], axis=1)
-    # Pixel centre (r, col) sits at x = -h + (col + 0.5) px, y = h - (r + 0.5) px.
-    col_lo = np.ceil((corners_uv[..., 0].min(1) + half_mm) / px - 0.5).astype(np.int64)
-    col_hi = np.floor((corners_uv[..., 0].max(1) + half_mm) / px - 0.5).astype(np.int64)
-    row_lo = np.ceil((half_mm - corners_uv[..., 1].max(1)) / px - 0.5).astype(np.int64)
-    row_hi = np.floor((half_mm - corners_uv[..., 1].min(1)) / px - 0.5).astype(np.int64)
-    col_lo, row_lo = np.maximum(col_lo, 0), np.maximum(row_lo, 0)
-    col_hi, row_hi = np.minimum(col_hi, size - 1), np.minimum(row_hi, size - 1)
-    n_c = np.maximum(col_hi - col_lo + 1, 0)
-    n_r = np.maximum(row_hi - row_lo + 1, 0)
-    count = n_c * n_r
-    face = np.repeat(np.arange(tris.shape[0]), count)
-    # Position of each (face, pixel) pair within its face's bounding box.
-    k = np.arange(face.size) - np.repeat(np.cumsum(count) - count, count)
-    row = row_lo[face] + k // n_c[face]
-    col = col_lo[face] + k % n_c[face]
-    p = np.stack([-half_mm + (col + 0.5) * px, half_mm - (row + 0.5) * px], -1) - a[face]
-    inv = 1.0 / det[face]
-    l1 = (p[:, 0] * e2[face, 1] - p[:, 1] * e2[face, 0]) * inv
-    l2 = (e1[face, 0] * p[:, 1] - e1[face, 1] * p[:, 0]) * inv
-    l0 = 1.0 - l1 - l2
-    depth = np.minimum(np.minimum(l0, l1), l2)
-    hit = depth >= -1e-9  # on a shared edge both claim it; either is the same point
-    face, row, col, depth = face[hit], row[hit], col[hit], depth[hit]
-    lam = np.stack([l0[hit], l1[hit], l2[hit]], -1)
-    pix = row * size + col
-    order = np.lexsort((-depth, pix))
-    first = order[np.r_[True, pix[order][1:] != pix[order][:-1]]] if order.size else order
-    tri_local = np.zeros((n_pix, 3), np.int64)
-    weights = np.zeros((n_pix, 3), np.float64)
-    inside = np.zeros(n_pix, bool)
-    tri_local[pix[first]] = tris[face[first]]
-    weights[pix[first]] = np.clip(lam[first], 0.0, 1.0)
-    inside[pix[first]] = True
-    weights /= np.maximum(weights.sum(axis=1, keepdims=True), 1e-12)
-    return tri_local, weights, inside
+    xy = np.stack([(uv[:, 0] + half_mm) / px, (half_mm - uv[:, 1]) / px], axis=-1)
+    r = rasterize(xy, tris, size, size)
+    return r.corners, r.weights, r.inside
 
 
 class PatchSampler:

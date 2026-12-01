@@ -325,56 +325,13 @@ def _resolve_surfaces(
     return str(path), vertices, faces, None, "none found"
 
 
-def _read_labels(path: str) -> tuple[np.ndarray, dict[int, str]]:
-    """A label file's integer per vertex (0 = none) and the names it carries."""
-    import nibabel as nib
-
-    name = os.path.basename(path)
-    if name.lower().endswith(".annot"):
-        values, _, names = nib.freesurfer.read_annot(path)
-        names = [n.decode() if isinstance(n, bytes) else n for n in names]
-        named = {i + 1: n for i, n in enumerate(names) if n.lower() not in ("unknown", "???")}
-        values = np.where(values < 0, 0, values + 1)
-        values[~np.isin(values, list(named))] = 0
-        return values.astype(np.int64), _short_names(named)
-    if name.lower().endswith(".label"):
-        ids = np.asarray(nib.freesurfer.read_label(path), np.int64)
-        values = np.zeros(int(ids.max()) + 1, np.int64)
-        values[ids] = 1
-        stem = name.removesuffix(".label")
-        stem = stem.split(".", 1)[1] if stem[:3] in ("lh.", "rh.") else stem
-        return values, {1: stem.replace(".", "_").split("_")[0]}
-    return _load_per_vertex(path, -1).astype(np.int64), {}  # any length: checked by the caller
-
-
-def _short_names(named: dict[int, str]) -> dict[int, str]:
-    """Drop the suffix every name shares (``_exvivo.thresh``, ``.mpm.vpnl``)."""
-    names = list(named.values())
-    if len(names) < 2:
-        return named
-    rev = os.path.commonprefix([n[::-1] for n in names])[::-1]
-    cut = min((rev.find(c) for c in "_." if c in rev), default=-1)
-    if cut < 0:
-        return named
-    suffix = rev[cut:]
-    return {k: v.removesuffix(suffix) or v for k, v in named.items()}
-
-
 def _pick_labels(wanted: list[str], names: dict[int, str], where: str) -> list[int]:
-    """Label values for names (exact, or a name's first ``_`` / ``.`` part) or numbers."""
-    import re
+    from fastfuncstuff.surface.labels import pick_labels
 
-    out = []
-    for want in wanted:
-        if want.isdigit():
-            out.append(int(want))
-            continue
-        hits = [k for k, n in names.items() if n == want or re.split(r"[_.]", n)[0] == want]
-        if not hits:
-            raise SystemExit(f"ffs_util_prfplot: {where} has no label {want!r}; it has "
-                             f"{', '.join(names.values()) or 'no names'}")  # fmt: skip
-        out += hits
-    return out
+    try:
+        return pick_labels(wanted, names, where)
+    except ValueError as e:
+        raise SystemExit(f"ffs_util_prfplot: {e}") from None
 
 
 def _load_rois(
@@ -386,71 +343,30 @@ def _load_rois(
     vertices: np.ndarray,
     keep: list[str] | None,
 ) -> tuple[np.ndarray, dict[int, str]]:
-    """``(label per bucket vertex, names)`` from one or more label files of a hemisphere.
+    """``(label per bucket vertex, names)``: :func:`surface.labels.load_rois`, with a
+    template bucket (drawn on its sphere.reg) as the mesh labels are carried onto."""
+    from fastfuncstuff.surface.labels import load_rois
 
-    Several files stack, each after the last one's values. A file on another mesh
-    (the subject's own, for a template bucket) is carried over through sphere.reg,
-    taking the nearest corner so labels are never blended.
-    """
-    from fastfuncstuff.processing.surface_projection import subject_lookup_on_mesh
-
-    labels = np.zeros(n_vertices, np.int64)
-    names: dict[int, str] = {}
-    for spec in specs:
-        values, these = _read_labels(spec)
-        owner = next((s for s in subjects if (s / "surf" / f"{hemi}.sphere.reg").is_file()), None)
-        # A .label lists vertex ids, so its length says nothing about its mesh: one in
-        # the subject's own folder is on the subject's mesh, any other on the bucket's.
-        is_label = spec.lower().endswith(".label")
-        in_subject = owner is not None and Path(spec).resolve().is_relative_to(owner.resolve())
-        on_bucket = (
-            len(values) <= n_vertices and not (in_subject and "sphere.reg" in sphere)
-            if is_label
-            else len(values) == n_vertices
-        )
-        if on_bucket:
-            values = np.pad(values, (0, n_vertices - len(values)))
-        else:
-            if owner is None or "sphere.reg" not in os.path.basename(sphere):
-                raise SystemExit(f"ffs_util_prfplot: {spec} has {len(values)} vertices, the "
-                                 f"bucket {n_vertices}, and no sphere.reg to carry it over")  # fmt: skip
-            look = subject_lookup_on_mesh(owner, hemi, vertices)
-            n_native = int(look.faces.max()) + 1
-            if is_label and len(values) <= n_native:
-                values = np.pad(values, (0, n_native - len(values)))
-            if len(values) != n_native:
-                raise SystemExit(f"ffs_util_prfplot: {spec} is on neither the bucket's mesh "
-                                 f"nor {owner}'s")  # fmt: skip
-            values = look.nearest(values)
-        if not these:
-            these = {int(v): str(int(v)) for v in np.unique(values) if v}
-        offset = max(names, default=0)
-        mask = values > 0
-        labels[mask] = values[mask] + offset
-        names.update({k + offset: n for k, n in these.items()})
-    if keep:
-        chosen = _pick_labels(keep, names, " ".join(specs))
-        labels[~np.isin(labels, chosen)] = 0
-        names = {k: n for k, n in names.items() if k in chosen}
+    owner = next((s for s in subjects if (s / "surf" / f"{hemi}.sphere.reg").is_file()), None)
+    target = vertices if "sphere.reg" in os.path.basename(sphere) else None
+    try:
+        labels, names, _ = load_rois(specs, hemi, n_vertices, owner, target, keep)
+    except ValueError as e:
+        raise SystemExit(f"ffs_util_prfplot: {e}") from None
     return labels, names
 
 
 def _roi_specs(rois: list[str], hemis: list[str], hemi: str, subjects: list[Path]) -> list[str]:
-    """One hemisphere's label files: one given per hemisphere, or names in label/."""
-    if all(os.path.isfile(r) for r in rois):
-        return [str(_per_hemi(rois, "rois", hemis)[hemis.index(hemi)])]
-    if any(os.sep in r for r in rois):
-        missing = [r for r in rois if not os.path.isfile(r)]
-        raise SystemExit(f"ffs_util_prfplot: -rois {' '.join(missing)}: no such file")
-    found = []
-    for name in rois:
-        paths = [s / "label" / f"{hemi}.{name}" for s in subjects]
-        hit = next((p for p in paths if p.is_file()), None)
-        if hit is None:
-            looked = ", ".join(str(p) for p in paths) or "no subject: give -fs_subj"
-            raise SystemExit(f"ffs_util_prfplot: -rois {name}: not found ({looked})")
-        found.append(str(hit))
-    return found
+    """One hemisphere's label files: :func:`surface.labels.roi_files`."""
+    from fastfuncstuff.surface.labels import roi_files
+
+    subject = next(
+        (s for s in subjects if (s / "label").is_dir()), subjects[0] if subjects else None
+    )
+    try:
+        return roi_files(rois, hemi, subject)
+    except ValueError as e:
+        raise SystemExit(f"ffs_util_prfplot: {e}") from None
 
 
 def _load_bucket(path: str) -> tuple[dict[str, np.ndarray], dict[str, str]]:

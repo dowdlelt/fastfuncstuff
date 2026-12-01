@@ -4815,7 +4815,76 @@ def _stage_surface(plan: Plan, script_stem: str) -> str:
 # stage10 wrote every run onto {" + ".join(Path(m).name for m in opt.surface_target)}
 # (stage10s.surf.<frag>.<SPACE>.?h.*.gii) in the same pass as its volume.
 echo '== stage10s: surface masks =='
-{_surface_masks(plan)}"""
+{_surface_masks(plan)}{_surface_qc_figures(plan)}"""
+
+
+def _surfplot(flags: list[str], what: str, indent: str = "") -> str:
+    """One ffs_util_surfplot QC call. A figure is not worth the pipeline: under
+    ``set -e`` a failed one would stop every later stage, so it only says so."""
+    return _ffs("ffs_util_surfplot", flags, indent=indent) + (
+        f' \\\n{indent}  || echo "QC: surface figure ({what}) failed -- not fatal"'
+    )
+
+
+def _surface_qc_figures(plan: Plan) -> str:
+    """stage10s QC on the inflated cortex, per target: the cross-run mask, the first
+    run's mean signal, and (-surface_qc) the projection's blur map."""
+    from fastfuncstuff.processing.surface_projection import space_name
+
+    opt = plan.options
+    if not _qc_on(plan) or not opt.surface_target:
+        return ""
+    assert opt.fs_subject is not None
+    out = [
+        "",
+        "# QC: the surface reads, whole cortex in one figure each (ffs_util_surfplot).",
+        'k="${RUN_KEYS[0]}"',
+    ]
+    for mesh in dict.fromkeys(opt.surface_target):
+        space = space_name(mesh)
+        where = [f"-fs_subj {shlex.quote(opt.fs_subject)}", f"-mesh {shlex.quote(mesh)}",
+                 f"-qc {QC_DIR}"]  # fmt: skip
+        mask = _surface_mask(space, "lh")
+        out.append(
+            _surfplot(
+                [
+                    f'-input "{mask}"', *where, f'-qc_label "allruns.{space}"',
+                    "-qc_check mask -qc_step 1 -thr 0.5 -thr_sided pos -interp nearest",
+                    '-caption "Coloured: cortex every run covers, with signal above the clip '
+                    "level -- what the surface GLM fits. Grey inside the slab is a hole: "
+                    'dropout, or a run that moved out of the field of view."',
+                ],
+                f"mask {space}",
+            )
+        )  # fmt: skip
+        run = f"stage10s.surf.${{FRAG[$k]}}.{space}.lh"
+        label = f'-qc_label "${{FRAG[$k]}}.{space}"'
+        out.append(
+            _surfplot(
+                [
+                    f'-input "{run}.mean.shape.gii"', *where, label,
+                    "-qc_check mean -qc_step 2",
+                    '-caption "Mean signal of the first run, read on the cortex. Dark patches '
+                    "are dropout (sinuses, ear canals) or the slab edge; a sharp straight band "
+                    'is a slice, not anatomy."',
+                ],
+                f"mean {space}",
+            )
+        )  # fmt: skip
+        if opt.surface_qc:
+            out.append(
+                _surfplot(
+                    [
+                        f'-input "{run}.blur_fwhm.shape.gii"', *where, label,
+                        "-qc_check blur -qc_step 3",
+                        '-caption "How much the projection smoothed, as the FWHM (mm) of a '
+                        "Gaussian on the native grid that leaves the same noise. Even is "
+                        'good; hot spots are where distortion correction stretched the EPI."',
+                    ],
+                    f"blur {space}",
+                )
+            )  # fmt: skip
+    return "\n".join(out) + "\n"
 
 
 def _surface_mask(space: str, hemi: str) -> str:
@@ -6095,8 +6164,34 @@ def _stage_surface_stats(plan: Plan, bids_root: str | None) -> str:
                     'Set skip_stats=0 above (or delete it) to refit."\n'
                     "fi"
                 )
+            if _qc_on(plan):
+                out.append(_surface_stats_figure(plan, stem, task, space))
     out.append("fi")
     return "\n".join(out) + "\n"
+
+
+def _surface_stats_figure(plan: Plan, stem: str, task: str, space: str) -> str:
+    """stage12s QC: the task's first t statistic on the inflated cortex, p < 0.001
+    (and the attached SurfClustSim table's alpha 0.05 clusters, when there is one)."""
+    from fastfuncstuff.processing.surface_projection import space_name
+
+    opt = plan.options
+    assert opt.fs_subject is not None
+    mesh = next(m for m in opt.surface_target or [] if space_name(m) == space)
+    clust = "-clust_alpha 0.05 " if opt.surface_clustsim else ""
+    return _surfplot(
+        [
+            f'-input "{stem}stats-reml.task-{task}.{space}.lh.func.gii"',
+            f"-fs_subj {shlex.quote(opt.fs_subject)}", f"-mesh {shlex.quote(mesh)}",
+            f"-qc {QC_DIR}", f'-qc_label "{stem}task-{task}.{space}"',
+            f"-qc_check stats -qc_step 4 -brick auto -pthr 0.001 {clust}-outline",
+            '-caption "The first t statistic of the REML fit, p < 0.001'
+            + (", clusters at alpha 0.05" if opt.surface_clustsim else "")
+            + '. Look for activation where the task predicts it, and none along the '
+            'slab edge or the medial wall."',
+        ],
+        f"stats task-{task} {space}",
+    )  # fmt: skip
 
 
 def _task_censor_path(task: str) -> str:
