@@ -28,7 +28,7 @@ import torch
 from tqdm.auto import tqdm
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.decomposition.model_order import select_model_order
+from fastfuncstuff.decomposition.model_order import select_model_order, select_model_order_pica
 from fastfuncstuff.denoise.sequential import estimate_noise_component_caps_per_run
 from fastfuncstuff.design.builder import (
     parse_afni_timing_file,
@@ -56,7 +56,7 @@ def parse_num_comps_spec(spec: str) -> int | float | str:
     if spec_norm == "melodic":
         # Back-compat: the mode used to be named after the tool it was matching.
         spec_norm = "laplace"
-    if spec_norm in {"auto", "laplace", "hybrid", "current", "erank", "mp", "parallel"}:
+    if spec_norm in {"auto", "laplace", "pica", "hybrid", "current", "erank", "mp", "parallel"}:
         return spec_norm
     try:
         if any(ch in spec_norm for ch in [".", "e"]):
@@ -65,7 +65,7 @@ def parse_num_comps_spec(spec: str) -> int | float | str:
     except ValueError as exc:
         raise ValueError(
             "Invalid -num_comps. Use int, float (0-1), or one of: "
-            "auto|laplace|hybrid|current|erank|mp|parallel"
+            "auto|laplace|pica|hybrid|current|erank|mp|parallel"
         ) from exc
 
 
@@ -446,6 +446,39 @@ def estimate_ica_component_count(
                 f"n_samples={res.n_samples:,})"
             )
         return res.k, diagnostics, {"mode": "laplace_mp", **res.as_dict()}
+
+    if mode == "pica":
+        # MELODIC-style reading of the spectrum (sorted adjusted spectrum, Laplace at
+        # N = n_time); see model_order.select_model_order_pica for what is matched.
+        res = select_model_order_pica(
+            ev,
+            n_samples=n_samples_minka,
+            n_time=n_time,
+            k_min=auto_min_components,
+            k_max=rank_cap,
+        )
+        if res.at_ceiling:
+            print(
+                f"  ⚠ Laplace evidence was still rising at k={res.k}, the -max_auto_components "
+                f"ceiling. Consider raising -max_auto_components."
+            )
+        diagnostics["mp_signal_count"] = int(res.k_mp)
+        diagnostics["noise_sigma2"] = float(res.sigma2)
+        if capture_ppca_trace:
+            diagnostics["ppca_trace"] = {
+                "eigenvalues": ev.tolist(),
+                "log_evidence": np.asarray(res.log_evidence, dtype=np.float64).tolist(),
+                "k_min": int(res.k_min),
+                "n_eigs_for_minka": int(n_eigs_for_minka),
+                "rank_cap": int(rank_cap),
+                **res.as_dict(),
+            }
+        if verbose:
+            print(
+                f"    Model order (pica): k={res.k} (n_samples={res.n_samples:,} for the "
+                f"adjustment, N={n_time} for the evidence; MP count {res.k_mp})"
+            )
+        return res.k, diagnostics, {"mode": "pica", **res.as_dict()}
 
     if mode == "parallel":
         # Horn's parallel analysis against phase-randomised surrogates: a null coloured

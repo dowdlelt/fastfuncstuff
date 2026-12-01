@@ -19,6 +19,7 @@ from fastfuncstuff.decomposition.model_order import (
     mp_noise_level,
     mp_signal_count,
     select_model_order,
+    select_model_order_pica,
 )
 
 
@@ -216,3 +217,53 @@ def test_adjustment_lowers_the_count_on_a_sloping_noise_tail():
     k_adj = select_model_order(ev, n_samples=8000, adjust_spectrum=True).k
     k_raw = select_model_order(ev, n_samples=8000, adjust_spectrum=False).k
     assert k_adj <= k_raw
+
+
+def _laplace_loop(ev, n, k_min, k_max):
+    """The pair term as the paper writes it, one i at a time (pre-vectorisation code)."""
+    from scipy.special import gammaln
+
+    d, eps = ev.size, 1e-15
+    idx = np.arange(1, d + 1, dtype=np.float64)
+    pu_cum = np.cumsum(gammaln((d - idx + 1) / 2) - np.log(np.pi) * (d - idx + 1) / 2)
+    out = []
+    for k in range(k_min, k_max + 1):
+        v = max(eps, ev[k:].sum() / (d - k))
+        hat = ev.copy()
+        hat[k:] = v
+        inv = 1 / np.maximum(hat, eps)
+        pa = sum(
+            np.sum(np.log(np.maximum((ev[i] - ev[i + 1 :]) * (inv[i + 1 :] - inv[i]) * n, eps)))
+            for i in range(k)
+        )
+        m = d * k - k * (k + 1) / 2
+        out.append(-k * np.log(2) + pu_cum[k - 1] - np.log(ev[:k]).sum() * n / 2
+                   - np.log(v) * n * (d - k) / 2 + np.log(2 * np.pi) * (m + k) / 2
+                   - pa / 2 - k * np.log(n) / 2)  # fmt: skip
+    return np.array(out)
+
+
+def test_vectorised_laplace_curve_equals_the_loop():
+    rng = np.random.default_rng(3)
+    ev = _planted(n_time=60, n_vox=2000, rank=6, snr=2.0, rng=rng)[:-1]
+    np.testing.assert_allclose(laplace_evidence_curve(ev, 500, 1, 40),
+                               _laplace_loop(ev, 500.0, 1, 40), rtol=1e-12)  # fmt: skip
+
+
+@pytest.mark.parametrize("rank", [5, 15])
+def test_pica_order_recovers_planted_rank(rank):
+    rng = np.random.default_rng(0xB1CA + rank)
+    ev = _planted(n_time=150, n_vox=6000, rank=rank, snr=3.0, rng=rng)
+    res = select_model_order_pica(ev, n_samples=6000, n_time=150)
+    assert abs(res.k - rank) <= max(2, rank // 4), f"k={res.k} for planted rank {rank}"
+
+
+def test_pica_order_models_the_top_t_minus_2():
+    # The modelled spectrum is T - 2 long whatever the input carries, and an extra
+    # trailing eigenvalue (zero or not) cannot change the answer.
+    rng = np.random.default_rng(5)
+    ev = _planted(n_time=100, n_vox=5000, rank=8, snr=3.0, rng=rng)
+    a = select_model_order_pica(ev, n_samples=3000, n_time=100)
+    b = select_model_order_pica(np.concatenate([ev[:98], [0.0, 0.0]]), n_samples=3000, n_time=100)
+    assert a.k == b.k
+    assert a.log_evidence.size <= 97

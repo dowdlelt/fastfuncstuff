@@ -67,6 +67,7 @@ __all__ = [
     "mp_noise_level",
     "mp_signal_count",
     "select_model_order",
+    "select_model_order_pica",
     "ParallelAnalysisResult",
     "parallel_analysis_order",
 ]
@@ -282,12 +283,10 @@ def laplace_evidence_curve(
         ev_hat = ev.copy()
         ev_hat[k:] = v
         inv_hat = 1.0 / np.maximum(ev_hat, eps)
-        pa = 0.0
-        for i in range(k):
-            diff_eig = ev[i] - ev[i + 1 :]
-            diff_inv = inv_hat[i + 1 :] - inv_hat[i]
-            prod = diff_eig * diff_inv * n
-            pa += float(np.sum(np.log(np.maximum(prod, eps))))
+        # All (i, j>i) pairs for this k at once: a (k, d) block, upper triangle kept.
+        prod = (ev[:k, None] - ev[None, :]) * (inv_hat[None, :] - inv_hat[:k, None]) * n
+        upper = np.arange(d)[None, :] > np.arange(k)[:, None]
+        pa = float(np.sum(np.log(np.maximum(prod[upper], eps))))
 
         out[k - k_min] = pu + pl + pv + pp - pa / 2.0 - k * np.log(n) / 2.0
 
@@ -300,13 +299,15 @@ def mp_expected_eigenvalues(
     sigma2: float = 1.0,
     *,
     grid: int = 20000,
+    offset: float = 0.5,
 ) -> np.ndarray:
     """Expected eigenvalues of pure Gaussian noise, descending (Marchenko-Pastur quantiles).
 
     Under a Gaussian-noise null the sample eigenvalues are Wishart distributed, and for
     ``n_features/n_samples = gamma`` their limiting density is Marchenko-Pastur (1967) on
     ``[lambda_-, lambda_+] = sigma2 * (1 -+ sqrt(gamma))^2``. The ``i``-th largest expected
-    eigenvalue is the ``1 - (i - 0.5)/p`` quantile of that law.
+    eigenvalue is the ``1 - (i - offset)/p`` quantile of that law (``offset`` 0.5, the
+    mid-rank, by default; :func:`select_model_order_pica` uses 0).
 
     Even pure noise produces a *sloping* spectrum -- the largest noise eigenvalue is
     ``(1+sqrt(gamma))^2`` and the smallest ``(1-sqrt(gamma))^2``, a real spread that has
@@ -332,7 +333,7 @@ def mp_expected_eigenvalues(
     if total <= 0:
         return np.full(p, s2, dtype=np.float64)
     cdf = cdf / total
-    q = 1.0 - (np.arange(1, p + 1) - 0.5) / p  # descending order statistics
+    q = 1.0 - (np.arange(1, p + 1) - float(offset)) / p  # descending order statistics
     return np.interp(q, cdf, x)
 
 
@@ -460,6 +461,90 @@ def select_model_order(
         k_min=lo,
         at_ceiling=at_ceiling,
         ceiling_source=ceiling_source,
+    )
+
+
+def select_model_order_pica(
+    evals: np.ndarray,
+    n_samples: int,
+    n_time: int,
+    *,
+    k_min: int = 1,
+    k_max: int | None = None,
+) -> ModelOrderResult:
+    """Model order the way FSL MELODIC 3.15 reads it, reconstructed from its outputs.
+
+    Three steps, each measured against MELODIC's ``--debug`` dumps (``pcaD``, ``AdjEV``,
+    ``tmpPPCA``) on 18 runs; no FSL source was consulted
+    (``../fmri_wiki/notes/FSL clean-room policy.md``):
+
+    1. **Adjust**: divide each eigenvalue by the Marchenko-Pastur quantile at
+       ``1 - i/p`` with ``gamma = p / n_samples`` (the paper's Lambda / G^-1(nu)), then
+       **sort** the result descending and rescale it to [0, 1]. This reproduces MELODIC's
+       adjusted spectrum to 1e-6..2.5e-4 on all 18 runs; without the sort the fit fails
+       on long runs. ``n_samples`` is the smoothness-corrected sample size; MELODIC's
+       implied value sits close to ffs's ACF estimate (median ratio ~1.0, 0.55-2.8x).
+    2. **Evidence**: Minka's Laplace evidence on that [0, 1] spectrum with ``N = n_time``.
+       This is an empirical match, not the paper's ``N``: it tracks MELODIC's evidence
+       curve to 0.02-0.07 on typical runs; the paper's ``N = n_samples`` runs away.
+    3. **Choose** the global maximum within ``[k_min, k_max]``.
+
+    Known gaps (future work, see the wiki note): runs where MELODIC picks a very large
+    order (0.2-0.4 x T on 300-1250 volume runs) come out 2-4x lower here, and MELODIC
+    bounds its search by a rule not yet identified (it decides ds000224, where MELODIC stops
+    at 16). ``k_mp`` reports the Marchenko-Pastur count of the unadjusted spectrum for
+    reference; it is not applied as a ceiling.
+    """
+    ev = np.asarray(evals, dtype=np.float64)
+    if ev.ndim != 1 or ev.size < 4:
+        raise ValueError(f"need at least 4 eigenvalues, got {ev.size}")
+    ev = np.clip(np.sort(ev)[::-1], 0.0, None)
+    # Temporal demeaning and the per-timepoint spatial mean each remove a dimension, so
+    # the modelled spectrum is the top T - 2 (MELODIC's AdjEV is always T - 2 long, even
+    # where only one eigenvalue is numerically zero).
+    ev = ev[ev > 1e-10 * max(float(ev[0]), 1e-300)][: max(4, int(n_time) - 2)]
+    p = ev.size
+    if p < 4:
+        raise ValueError(f"need at least 4 non-zero eigenvalues, got {p}")
+    k_mp, sigma2, lambda_plus = mp_signal_count(ev, n_samples)
+
+    expected = mp_expected_eigenvalues(p, max(int(n_samples), p), offset=0.0)
+    adj = np.sort(ev / np.maximum(expected, 1e-12))[::-1]
+    span = float(adj[0] - adj[-1])
+    if span <= 0:
+        return ModelOrderResult(k=1, k_mp=k_mp, sigma2=sigma2, lambda_plus=lambda_plus,
+                                n_samples=int(n_samples), k_min=1)  # fmt: skip
+    adj = ((adj - adj[-1]) / span)[:-1]  # the rescaled minimum is exactly 0: not a rank
+
+    hi_spectrum = adj.size - 1
+    hi = hi_spectrum if k_max is None else max(1, min(int(k_max), hi_spectrum))
+    # Safety ceiling: the evidence form above was matched on smoothed real data, and on
+    # white (unsmoothed) data it runs away -- 99 components on pure noise, where MELODIC
+    # picks 1. The Marchenko-Pastur count of the unadjusted spectrum (0 on that noise)
+    # stops it, and on the 18 real runs it sat above the selected order.
+    hi_mp = max(1, k_mp)
+    capped_by_mp = hi_mp < hi
+    hi = min(hi, hi_mp)
+    lo = max(1, min(int(k_min), hi))
+    curve = laplace_evidence_curve(adj, int(n_time), lo, hi)
+    if curve.size == 0 or not np.isfinite(curve).any():
+        k = int(max(1, min(k_mp if k_mp > 0 else 1, hi)))
+        return ModelOrderResult(k=k, k_mp=k_mp, sigma2=sigma2, lambda_plus=lambda_plus,
+                                n_samples=int(n_samples), log_evidence=curve, k_min=lo)  # fmt: skip
+    k = int(lo + int(np.argmax(np.where(np.isfinite(curve), curve, -np.inf))))
+    finite = curve[np.isfinite(curve)]
+    capped = not capped_by_mp and k_max is not None and hi < hi_spectrum
+    at_ceiling = bool(capped and k == hi and finite.size >= 2 and finite[-1] > finite[-2])
+    return ModelOrderResult(
+        k=k,
+        k_mp=k_mp,
+        sigma2=sigma2,
+        lambda_plus=lambda_plus,
+        n_samples=int(n_samples),
+        log_evidence=curve,
+        k_min=lo,
+        at_ceiling=at_ceiling,
+        ceiling_source="mp" if capped_by_mp else ("k_max" if capped else "spectrum"),
     )
 
 

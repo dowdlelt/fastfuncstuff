@@ -130,6 +130,23 @@ def _prune_constant_runs(
     return new_mask, n_drop
 
 
+def _resolve_single_run_recipe(args: argparse.Namespace) -> tuple[int | None, float | None]:
+    """Voxel normalisation for single-run ICA: ``(signal_rank, keep_z)``.
+
+    ``-recipe melodic`` (default) divides by the thresholded noise SD (rank 30, |z| > 2.3),
+    the divisor MELODIC applies, measured from its outputs; ``-recipe ffs`` keeps total SD.
+    An explicit ``-varnorm_rank`` overrides either: 0 is total SD, R > 0 the plain
+    rank-R residual estimator.
+    """
+    from fastfuncstuff.decomposition.varnorm import THRESHOLD_KEEP_Z, THRESHOLD_SIGNAL_RANK
+
+    if args.varnorm_rank is not None:
+        return _resolve_varnorm_rank(args, concatenated=False), None
+    if getattr(args, "recipe", "melodic") == "melodic":
+        return THRESHOLD_SIGNAL_RANK, THRESHOLD_KEEP_Z
+    return None, None
+
+
 def _resolve_varnorm_rank(args: argparse.Namespace, *, concatenated: bool) -> int | None:
     """Residual-noise rank for voxel variance normalization, or None for total SD.
 
@@ -438,6 +455,8 @@ def _run_single_ica(
     # Parse component mode before voxel normalization so we can
     # choose the exact preprocessing path for MELODIC-like estimation.
     num_spec = parse_num_comps_spec(args.num_comps)
+    if num_spec == "auto" and getattr(args, "recipe", "melodic") == "melodic":
+        num_spec = "pica"
 
     # --- Voxel-wise variance normalization ---
     # MELODIC's "variance normalize timecourses": divide each voxel's
@@ -445,7 +464,7 @@ def _run_single_ica(
     # rather than being dominated by high-amplitude voxels.
     # Also excludes constant/near-constant voxels (MELODIC step 3).
     varnorm_std_np: np.ndarray | None = None
-    vn_rank = _resolve_varnorm_rank(args, concatenated=False)
+    vn_rank, vn_keep_z = _resolve_single_run_recipe(args)
     if args.voxel_norm:
         _vsection(args.verb >= 1, "Voxel Variance Normalization")
         t_step = time.time()
@@ -458,6 +477,7 @@ def _run_single_ica(
             _trace_vn_dir.mkdir(parents=True, exist_ok=True)
         data_vox_t, norm_msg, varnorm_std = ica_workflow.apply_voxel_variance_normalization(
             signal_rank=vn_rank,
+            keep_z=vn_keep_z,
             data_vox_t=data_vox_t,
             n_vox_masked=n_vox_masked,
             trace_dir=_trace_vn_dir,
@@ -3747,6 +3767,22 @@ def build_parser() -> argparse.ArgumentParser:
         dest="voxel_norm",
         action="store_false",
         help="Disable MELODIC-style voxel variance normalization before PCA/ICA",
+    )
+    proc.add_argument(
+        "-recipe",
+        choices=["melodic", "ffs"],
+        default="melodic",
+        help="Settings bundle for single-run ICA.\n"
+        "melodic: MELODIC's voxel normalisation (each voxel divided by its SD after removing "
+        "only its strong loadings, |z| > 2.3, on the top 30 components) and its reading of "
+        "the eigenspectrum for -num_comps auto (mode 'pica'). Reconstructed from MELODIC's "
+        "outputs; maps at a matched order agree with MELODIC as well as MELODIC agrees with "
+        "itself, and the order is within ~20%% on typical runs (it runs low where MELODIC "
+        "picks very many components).\n"
+        "ffs: total-SD normalisation and Laplace evidence under a Marchenko-Pastur ceiling "
+        "(the earlier default).\n"
+        "-varnorm_rank and an explicit -num_comps mode override the recipe. Concatenated "
+        "and tensorial ICA are not affected.",
     )
     proc.add_argument(
         "-varnorm_rank",
