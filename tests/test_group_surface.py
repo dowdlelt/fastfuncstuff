@@ -8,6 +8,8 @@ weighting together.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
@@ -160,3 +162,160 @@ def test_cli_surface_mema_finds_tstat_in_gifti_buckets(tmp_path, mesh):
     data = load_surface_data(tmp_path / "m.func.gii")
     assert data.labels[:2] == ["SetA:b", "SetA:t"]
     assert "bi-sided" in data.tables
+
+
+def _template_subjects(tmp_path, mesh, n, *, hemis=("lh",), effect=0.0, midthickness=True):
+    """Per-subject files on template ``tpl`` (FreeSurfer layout: fs/tpl beside fs/subj).
+
+    Each file's ``geometry`` points at its own subject's cortex on the template's
+    vertices -- here a sphere 4/3 the template's size -- as ffs_nwarp -surf writes.
+    """
+    import nibabel.freesurfer as nfs
+
+    v, f = mesh
+    fs = tmp_path / "fs"
+    (fs / "tpl" / "surf").mkdir(parents=True)
+    (fs / "subj" / "surf").mkdir(parents=True)
+    for hemi in hemis:
+        if midthickness:
+            nfs.write_geometry(str(fs / "tpl" / "surf" / f"{hemi}.midthickness"), v, f)
+        else:
+            nfs.write_geometry(str(fs / "tpl" / "surf" / f"{hemi}.white"), 0.9 * v, f)
+            nfs.write_geometry(str(fs / "tpl" / "surf" / f"{hemi}.pial"), 1.1 * v, f)
+    blob = np.exp(-np.sum((v - v[0]) ** 2, 1) / (2 * 12.0**2))
+    paths = {h: [] for h in hemis}
+    for i, x in enumerate(_smooth_fields(mesh, n, 0)):
+        for k, hemi in enumerate(hemis):
+            geo = tmp_path / f"s{i:02d}.tpl.{hemi}.midthickness.surf.gii"
+            save_gifti_surface(geo, v * (4 / 3 + 0.01 * i), f)
+            meta = {"mesh_fingerprint": mesh_fingerprint(f, len(v)), "geometry": geo.name,
+                    "mesh": "tpl", "subject": str(fs / "subj"), "white_sha1": f"w{i}"}  # fmt: skip
+            p = tmp_path / f"s{i:02d}.tpl.{hemi}.func.gii"
+            y = x if k == 0 else np.roll(x, 7)
+            save_gifti_data(p, (y + effect * blob).astype(np.float32), meta)
+            paths[hemi].append(p)
+    return paths
+
+
+def test_template_mesh_measures_areas_in_the_subjects_mean(tmp_path, mesh):
+    """Adjacency on the template mesh, area per vertex the subjects' mean: an
+    averaged template is shrunken (onavg-ico64 holds ~60% of real cortex), and one
+    subject's cortex would size clusters by input order. The outputs point at both,
+    so the viewer measures the same way."""
+    from fastfuncstuff.io.gifti import load_gifti_data, load_gifti_surface
+
+    v, f = mesh
+    paths = _template_subjects(tmp_path, mesh, 8, effect=1.5)["lh"]
+    out = tmp_path / "grp"
+    main(["-setA", *map(str, paths), "-prefix", str(out), "-device", "cpu", "-verb", "0",
+          "-etac", "-etac_pthr", "0.01", "-niter", "60"])  # fmt: skip
+    geo = tmp_path / "grp.lh.midthickness.surf.gii"
+    gv, gf, _ = load_gifti_surface(geo)
+    np.testing.assert_allclose(gv, v, atol=1e-4)
+    _, meta = load_gifti_data(tmp_path / "grp.func.gii")
+    assert (tmp_path / meta["geometry"]).resolve() == geo.resolve()
+    assert "subject" not in meta and "white_sha1" not in meta
+    # subject i is the template scaled by 4/3 + 0.01 i, so its areas by that squared
+    scale = np.mean([(4 / 3 + 0.01 * i) ** 2 for i in range(8)])
+    area, am = load_gifti_data(meta["vertex_area"])
+    np.testing.assert_allclose(area, scale * vertex_areas(v, f), rtol=1e-5)
+    assert am["n_subjects"] == "8"
+    rows = [r.split("\t") for r in (tmp_path / "grp.ETAC.clusters.tsv").read_text().splitlines()]
+    n_vert, a_mm2 = int(rows[1][3]), float(rows[1][4])
+    mean_area = vertex_areas(v, f).sum() / len(v)
+    assert 0.8 * scale < a_mm2 / (n_vert * mean_area) < 1.2 * scale
+
+
+def test_subject_area_counts_each_cortex_once_and_falls_back(tmp_path, mesh, capsys):
+    """A paired design lists every subject twice; its cortex counts once. Inputs
+    whose cortex cannot be read are left out, and with none the template stands."""
+    from fastfuncstuff.io.gifti import load_gifti_data
+
+    v, f = mesh
+    import shutil
+
+    paths = _template_subjects(tmp_path, mesh, 4)["lh"]
+    second = [tmp_path / f"b{i}.tpl.lh.func.gii" for i in range(2)]  # same subjects' cortex
+    for src, dst in zip(paths, second, strict=False):
+        shutil.copy(src, dst)
+    main(["-setA", str(paths[0]), str(paths[1]), "-setB", *map(str, second),
+          "-paired", "-prefix", str(tmp_path / "p"), "-device", "cpu", "-verb", "0"])  # fmt: skip
+    _, meta = load_gifti_data(tmp_path / "p.func.gii")
+    area, am = load_gifti_data(meta["vertex_area"])
+    want = np.mean([(4 / 3 + 0.01 * i) ** 2 for i in range(2)]) * vertex_areas(v, f)
+    np.testing.assert_allclose(area, want, rtol=1e-5)
+    assert am["n_subjects"] == "2"
+    for i in range(4):
+        (tmp_path / f"s{i:02d}.tpl.lh.midthickness.surf.gii").unlink()
+    main(["-setA", *map(str, paths), "-prefix", str(tmp_path / "g"), "-device", "cpu",
+          "-verb", "1"])  # fmt: skip
+    _, meta = load_gifti_data(tmp_path / "g.func.gii")
+    assert "vertex_area" not in meta
+    assert "using the template's own" in capsys.readouterr().err
+
+
+def test_template_without_midthickness_averages_white_and_pial(tmp_path, mesh):
+    from fastfuncstuff.processing.surface_projection import template_midthickness
+
+    v, f = mesh
+    _template_subjects(tmp_path, mesh, 1, midthickness=False)
+    got, faces, src = template_midthickness("tpl", tmp_path / "fs" / "subj", "lh")
+    np.testing.assert_allclose(got, v, atol=1e-4)
+    assert np.array_equal(faces, f) and src.name == "lh.white+pial"
+
+
+def test_template_with_a_different_mesh_is_refused(tmp_path, mesh, capsys):
+    import nibabel.freesurfer as nfs
+
+    v, f = mesh
+    paths = _template_subjects(tmp_path, mesh, 4)["lh"]
+    nfs.write_geometry(str(tmp_path / "fs" / "tpl" / "surf" / "lh.midthickness"), v, f[:, ::-1])
+    with pytest.raises(SystemExit):
+        main(["-setA", *map(str, paths), "-clustsim", "-niter", "20", "-prefix",
+              str(tmp_path / "x"), "-device", "cpu", "-verb", "0"])  # fmt: skip
+    assert "not the tpl mesh" in capsys.readouterr().err
+
+
+def test_paired_hemispheres_share_one_null_and_split_outputs(tmp_path, mesh):
+    """lh named, rh found beside it: one permutation null whose maximum runs over
+    both hemispheres. Run on the same seed, its cluster-area thresholds can only be
+    at or above the lh-only ones (each permutation's maximum is over a superset) --
+    the whole-cortex family-wise correction, rather than one per hemisphere."""
+    from fastfuncstuff.io.gifti import load_gifti_data
+
+    paths = _template_subjects(tmp_path, mesh, 8, hemis=("lh", "rh"), effect=1.5)
+    args = ["-device", "cpu", "-verb", "0", "-clustsim", "-niter", "80", "-seed", "3"]
+    main(["-setA", *map(str, paths["lh"]), "-prefix", str(tmp_path / "both.lh"), *args,
+          "-etac", "-etac_pthr", "0.01"])  # fmt: skip
+    main(["-setA", *map(str, paths["lh"]), "-prefix", str(tmp_path / "one"), *args,
+          "-hemi_pair", "off"])  # fmt: skip
+    assert not (tmp_path / "both.func.gii").exists()  # the merged file is gone
+    lh, rh = (load_surface_data(tmp_path / f"both.{h}.func.gii") for h in ("lh", "rh"))
+    one = load_surface_data(tmp_path / "one.func.gii")
+    assert len(lh.values) == len(rh.values) == len(one.values) == len(mesh[0])
+    np.testing.assert_allclose(lh.values, one.values, rtol=1e-5, atol=1e-6)  # same lh test
+    joint = np.asarray(lh.tables["bi-sided"]["area_mm2"])
+    assert np.array_equal(joint, np.asarray(rh.tables["bi-sided"]["area_mm2"]))
+    alone = np.asarray(one.tables["bi-sided"]["area_mm2"])
+    assert np.all(joint >= alone - 1e-6) and np.any(joint > alone)
+    for h in ("lh", "rh"):
+        _, meta = load_gifti_data(tmp_path / f"both.{h}.func.gii")
+        assert meta["hemisphere"] == h and meta["inference_scope"] == "lh+rh"
+        assert (tmp_path / meta["geometry"]).name == f"both.{h}.midthickness.surf.gii"
+        assert Path(meta["vertex_area"]).name == f"both.{h}.vertex_area.shape.gii"
+        assert (tmp_path / f"both.ETAC.{h}.func.gii").exists()
+    peaks = [r.split("\t")[6] for r in (tmp_path / "both.ETAC.clusters.tsv").read_text().splitlines()[1:]]  # fmt: skip
+    assert peaks and all(p.split(":")[0] in ("lh", "rh") for p in peaks)
+
+
+def test_hemisphere_pairing_falls_back_and_refuses_mixed_lists(tmp_path, mesh, capsys):
+    paths = _template_subjects(tmp_path, mesh, 4, hemis=("lh", "rh"))
+    paths["rh"][2].unlink()
+    main(["-setA", *map(str, paths["lh"]), "-prefix", str(tmp_path / "g"), "-device", "cpu",
+          "-verb", "1"])  # fmt: skip
+    assert (tmp_path / "g.func.gii").exists()  # one hemisphere, as given
+    assert "testing the given hemisphere alone" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(["-setA", str(paths["lh"][0]), str(paths["lh"][1]), str(paths["rh"][0]),
+              str(paths["rh"][1]), "-prefix", str(tmp_path / "x"), "-device", "cpu"])  # fmt: skip
+    assert "-hemi_pair off" in capsys.readouterr().err

@@ -26,12 +26,12 @@ def test_intersection_then_clip_drops_dropout_not_bias():
     rng = np.random.default_rng(0)
     masks, means = _runs(rng)
     means[0][1000:1500] *= 0.7  # a smooth bias in one run is not dropout
-    mask, meanall, clip = combine_run_masks(masks, means)
+    mask, meanall, clip = combine_run_masks(masks, means, clfrac=0.5)
     assert not mask[:150].any() and not mask[1900:].any()  # union of what was lost
     assert not mask[500:560].any()
     assert mask[1000:1500].all() and mask[150:500].all()
     assert 150 < clip < 850 and meanall is not None
-    only, _, _ = combine_run_masks(masks, means, clfrac=0)
+    only, _, _ = combine_run_masks(masks, means)  # the default keeps dark data
     assert only[500:560].all()
 
 
@@ -51,7 +51,10 @@ def test_cli_writes_mask_and_meanall_and_refuses_mixed_meshes(tmp_path):
     main(["-mask", *m_args, "-mean", *a_args, "-prefix", str(tmp_path / "all.lh")])
     mask, meta = load_gifti_data(tmp_path / "all.lh.mask.shape.gii")
     assert meta["mesh_fingerprint"] == "abc" and meta["runs"] == "2"
-    assert mask[200] == 1 and mask[520] == 0 and mask[120] == 0
+    assert mask[200] == 1 and mask[520] == 1 and mask[120] == 0  # dark kept, lost not
+    main(["-mask", *m_args, "-mean", *a_args, "-clfrac", "0.5", "-prefix",
+          str(tmp_path / "clip.lh")])  # fmt: skip
+    assert load_gifti_data(tmp_path / "clip.lh.mask.shape.gii")[0][520] == 0
     assert (tmp_path / "all.lh.meanall.shape.gii").is_file()
     save_gifti_data(tmp_path / "r1.mask.shape.gii", masks[1], {"mesh_fingerprint": "zzz"},
                     time_series=False)  # fmt: skip

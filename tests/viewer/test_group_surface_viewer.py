@@ -28,6 +28,8 @@ def group(tmp_path_factory):
     d, f = _icosphere(4)
     centres = {"lh": np.array([-25.0, 0.0, 0.0]), "rh": np.array([25.0, 0.0, 0.0])}
     rng = np.random.default_rng(0)
+    common = ["-labelA", "vis", "-device", "cpu", "-verb", "0", "-clustsim", "-etac",
+              "-etac_pthr", "0.01", "0.002", "-niter", "300"]  # fmt: skip
     for h, c in centres.items():
         white, pial = c + 20 * d, c + 23 * d
         mid = 0.5 * (white + pial)
@@ -45,9 +47,11 @@ def group(tmp_path_factory):
             p = tmp / f"s{i:02d}.{h}.shape.gii"
             save_gifti_data(p, x.astype(np.float32), meta)
             paths.append(str(p))
-        main(["-setA", *paths, "-labelA", "vis", "-prefix", str(tmp / f"grp.{h}"),
-              "-device", "cpu", "-verb", "0", "-clustsim", "-etac", "-etac_pthr", "0.01",
-              "0.002", "-niter", "300"])  # fmt: skip
+        # One hemisphere at a time, each with its own null (what these tests are about).
+        main(["-setA", *paths, "-prefix", str(tmp / f"grp.{h}"), "-hemi_pair", "off", *common])
+    # Both at once: one null over the two hemispheres, split into pair.lh / pair.rh.
+    main(["-setA", *[str(tmp / f"s{i:02d}.lh.shape.gii") for i in range(N_SUBJ)],
+          "-prefix", str(tmp / "pair"), *common])  # fmt: skip
     aff = np.eye(4)
     aff[:3, 3] = [-55.0, -30.0, -30.0]
     nib.save(nib.Nifti1Image(np.ones((110, 60, 60), np.float32), aff), str(tmp / "anat.nii.gz"))
@@ -100,6 +104,9 @@ def test_alpha_rule_sizes_each_hemisphere_from_its_own_group_table(group, sessio
     _threshold(session, key, 0.002)
     _, table = session.clusterize(key, min_voxels=1, alpha=0.05)
     assert "lh ≥" in table.size_rule and "rh ≥" in table.size_rule
+    # The rule asked for, in both hemispheres: a per-cluster alpha once overwrote it
+    # after the first hemisphere, so rh was sized at lh's last cluster's alpha.
+    assert table.size_rule.startswith("α 0.05 →")
     from fastfuncstuff.stats.clustsim import clustsim_min_size
     from fastfuncstuff.surface.statmap import load_surface_data
 
@@ -110,6 +117,51 @@ def test_alpha_rule_sizes_each_hemisphere_from_its_own_group_table(group, sessio
     assert len(table) >= 2
     for c in table:  # each survivor meets its own hemisphere's table (lh sits at x < 0)
         assert c.area_mm2 >= need["lh" if c.peak_xyz[0] < 0 else "rh"]
+
+
+def test_paired_result_sizes_both_hemispheres_from_one_table(group, session):
+    """-hemi_pair's null is over the whole cortex, so both halves carry the same
+    table and the alpha rule asks the same area of each."""
+    tmp, _ = group
+    key = session.load(str(tmp / "pair.lh.func.gii"))
+    assert session.state.layers.get(key).source == "surface:lh,rh"
+    _threshold(session, key, 0.002)
+    _, table = session.clusterize(key, min_voxels=1, alpha=0.05)
+    import re
+
+    rules = dict(re.findall(r"\b(lh|rh) ≥ ([\d,.]+)", table.size_rule))
+    assert set(rules) == {"lh", "rh"} and rules["lh"] == rules["rh"]
+    assert len(table) >= 2
+
+
+def test_cluster_areas_come_from_the_results_vertex_area_map(group, session, tmp_path):
+    """ffs_group on a template mesh measures in the subjects' mean area per vertex
+    (``vertex_area``), not the displayed mesh's; the viewer must size clusters the
+    same way its tables were built."""
+    from fastfuncstuff.io.gifti import load_gifti_data
+    from fastfuncstuff.surface.mesh import vertex_areas
+
+    tmp, _ = group
+    for h in ("lh", "rh"):
+        img = nib.load(str(tmp / f"grp.{h}.func.gii"))
+        mid, faces = (
+            np.asarray(a.data) for a in nib.load(str(tmp / f"{h}.midthickness.surf.gii")).darrays
+        )
+        save_gifti_data(
+            tmp_path / f"{h}.area.shape.gii", 3 * vertex_areas(mid.astype(float), faces)
+        )
+        img.meta["vertex_area"] = f"{h}.area.shape.gii"  # relative to the result
+        img.meta["geometry"] = str(tmp / f"{h}.midthickness.surf.gii")
+        nib.save(img, str(tmp_path / f"grp.{h}.func.gii"))
+    assert load_gifti_data(tmp_path / "grp.lh.func.gii")[1]["vertex_area"]
+    sizes = []
+    for folder in (tmp, tmp_path):
+        key = session.load(str(folder / "grp.lh.func.gii"))
+        _threshold(session, key, 0.002)
+        _, table = session.clusterize(key, min_voxels=1)
+        sizes.append(sorted(c.area_mm2 for c in table))
+    assert len(sizes[0]) == len(sizes[1]) >= 2
+    np.testing.assert_allclose(sizes[1], 3 * np.asarray(sizes[0]), rtol=1e-4)
 
 
 def test_etac_mask_and_per_test_files_open_as_surface_layers(group, session):

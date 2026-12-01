@@ -264,7 +264,7 @@ Examples:
         "surface points through the same chain, in the same single interpolation, and "
         "write GIfTI per target mesh and hemisphere: PREFIX.SPACE.?h.func.gii, plus "
         "?h.coverage.shape.gii (share of each footprint inside the EPI in every frame), "
-        "?h.mask.shape.gii (cortex AND full coverage) and the target's white/pial/"
+        "?h.mask.shape.gii (cortex AND a read in every frame) and the target's white/pial/"
         "midthickness placed in this subject (?h.*.surf.gii). "
         "-master must be the anatomy the surfaces were built on (SUMA/brain.nii.gz, or "
         "the T1w recon-all ran on), and the chain must end there -- no MNI link. "

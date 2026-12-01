@@ -404,6 +404,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self._sync_layer_list()
         self._sync_mode_panel()
         self._sync_readout()
+        self._sync_clusters_button()
 
     def _sync_tabs(self) -> None:
         many = len(self.controllers) > 1
@@ -794,6 +795,11 @@ class ViewerWindow(QtWidgets.QMainWindow):
             b.setToolTip(f"{tip} ({key})")
             b.clicked.connect(slot)
             flow.addWidget(b)
+            if slot == self._new_clusters:
+                # Held down while this controller has its cluster window: one per
+                # controller, so the button says it is already running here.
+                b.setCheckable(True)
+                self.clusters_button = b
 
         # Names the palette you would switch *to*, not the one you are in: a
         # button labelled with the current state reads as a status light and
@@ -1305,10 +1311,35 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self._open_built(ViewKind.MATRIX)
 
     def _new_clusters(self) -> None:
+        if open_ := self.manager.cluster_windows():
+            # One table per controller: a second would cluster the same selected
+            # layer at the same threshold, and two HIDE SMALL masks would fight.
+            open_[0].show()
+            open_[0].raise_()
+            open_[0].activateWindow()
+            self.statusBar().showMessage(
+                f"clusters are already open for {self._active.letter}", 3000
+            )
+            self._sync_clusters_button()
+            return
         vid = self.manager.open(ViewKind.CLUSTERS, Plane.AXIAL)
         self.refresh(Aspect.VIEWPORTS)
         self.refresh_clusters(vid)
         self.manager.redraw(Aspect.SLICES)  # HIDE SMALL starts on
+
+    def _sync_clusters_button(self) -> None:
+        """+CLUSTERS held down while the active controller has its cluster window."""
+        button = getattr(self, "clusters_button", None)
+        if button is None:
+            return
+        on = bool(self._active.manager.cluster_windows())
+        button.setChecked(on)
+        button.setToolTip(
+            f"Clusters are open for {self._active.letter}: click to bring the window "
+            "forward (\u21e7K)"
+            if on
+            else "Clusterize the selected layer at its current threshold (\u21e7K)"
+        )
 
     def refresh_clusters(self, vid: str | None = None, ctl: Controller | None = None) -> None:
         """Recompute one cluster table, or every one, from the current threshold.
@@ -2738,6 +2769,8 @@ class ViewerWindow(QtWidgets.QMainWindow):
         # anything tries to draw into it.
         if dirty & (Aspect.VIEWPORTS | Aspect.LAYERS | Aspect.GRID):
             ctl.manager.sync()
+            if ctl is self._active:
+                self._sync_clusters_button()
         if dirty & (Aspect.LAYERS | Aspect.GRID):
             ctl.manager.mark_built_stale()
         # The cluster table describes the picture, so it follows the threshold

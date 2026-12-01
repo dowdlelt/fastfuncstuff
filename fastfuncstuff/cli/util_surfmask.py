@@ -19,10 +19,10 @@ _DESCRIPTION = """\
 The vertex twin of autoproc's volume masks, for ffs_reml -mask on surface data.
 
 Each run's ffs_nwarp -surf already writes PREFIX.SPACE.?h.mask.shape.gii: cortex label
-AND that run's footprints inside the EPI in every frame. This intersects them (a
-vertex any run lost would have a hole in its series), then drops vertices whose mean
-over runs is below AFNI's clip level (THD_cliplevel, 3dAutomask's threshold) of the
-vertices still in: signal dropout, not ordinary intensity bias.
+AND a read inside the EPI in every frame. This intersects them (a vertex any run lost
+would have a hole in its series). Nothing else is dropped by default: a weak vertex is
+left to the statistics. -clfrac > 0 adds AFNI's clip level (THD_cliplevel,
+3dAutomask's threshold) on the runs' mean signal, for those who want it.
 
 Outputs (prefix P): P.mask.shape.gii, and with -mean P.meanall.shape.gii. The mesh
 metadata (fingerprint, geometry) is carried from the first -mask.
@@ -35,8 +35,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Every run's ?h.mask.shape.gii, one hemisphere and mesh.")  # fmt: skip
     p.add_argument("-mean", nargs="+", default=None, metavar="MEAN.gii",
                    help="Every run's ?h.mean.shape.gii, same order. Without it, no clip.")  # fmt: skip
-    p.add_argument("-clfrac", type=float, default=0.5,
-                   help="Clip fraction (3dAutomask -clfrac); 0 = intersection only.")  # fmt: skip
+    p.add_argument("-clfrac", type=float, default=0.0,
+                   help="Clip fraction (3dAutomask -clfrac, e.g. 0.5) on the runs' mean "
+                   "signal; 0 = intersection only.")  # fmt: skip
     p.add_argument("-prefix", required=True, help="Output stem: PREFIX.mask.shape.gii.")
     return p.parse_args(argv)
 

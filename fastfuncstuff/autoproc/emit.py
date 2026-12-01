@@ -4893,16 +4893,15 @@ def _surface_mask(space: str, hemi: str) -> str:
 
 
 def _surface_masks(plan: Plan) -> str:
-    """stage10s masks: every run's cortex-and-coverage mask intersected, then clipped
-    on the runs' mean signal -- stage10b's rules, on vertices (ffs_util_surfmask)."""
+    """stage10s masks: every run's cortex-and-data mask intersected (ffs_util_surfmask).
+    No intensity clip: a vertex with data is fitted and the statistics judge it."""
     from fastfuncstuff.processing.surface_projection import space_name
 
     opt = plan.options
     assert opt.surface_target
     out = [
-        "# Masks: every run's (cortex AND full footprint coverage) intersected, then",
-        "# AFNI's clip level on the runs' mean signal -- stage10b's rules, on vertices.",
-        "# ffs_reml -mask on surface data takes these.",
+        "# Masks: every run's (cortex AND data in every frame) intersected. No clip:",
+        "# a weak vertex is left to the statistics. ffs_reml -mask takes these.",
     ]
     for space in dict.fromkeys(space_name(m) for m in opt.surface_target):
         for hemi in ("lh", "rh"):

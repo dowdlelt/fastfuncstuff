@@ -58,18 +58,34 @@ class SurfaceGeometry:
     measure of a vertex is its share of the triangle areas, and the heat
     kernel's distances are along this surface).  Neighbours are the same for any
     NN level -- a mesh has one connectivity.
+
+    ``areas`` (per vertex, the whole mesh) replaces the mesh's own triangle shares
+    as the measure: a template's coordinate-averaged midthickness is smoothed and
+    shrunken, so a group on it measures in the subjects' mean area per vertex
+    instead, keeping the template only for adjacency. Blur FWHMs are then taken in
+    the same cortex's millimetres: the template's in-mask lengths are scaled by
+    sqrt(area given / area of the mesh) -- one number, ~0.79 on onavg-ico64.
     """
 
     kind = "surface"
     unit = "mm2"
 
-    def __init__(self, vertices: np.ndarray, faces: np.ndarray, mask: np.ndarray | None = None):
+    def __init__(
+        self,
+        vertices: np.ndarray,
+        faces: np.ndarray,
+        mask: np.ndarray | None = None,
+        areas: np.ndarray | None = None,
+    ):
         self.vertices = np.asarray(vertices, np.float64)
         self.faces = np.asarray(faces, np.int64)
         n_all = self.vertices.shape[0]
         self.mask = np.ones(n_all, bool) if mask is None else np.asarray(mask, bool).reshape(-1)
         if self.mask.size != n_all:
             raise ValueError(f"mask has {self.mask.size} vertices, the mesh {n_all}")
+        self.areas = None if areas is None else np.asarray(areas, np.float64).reshape(-1)
+        if self.areas is not None and self.areas.size != n_all:
+            raise ValueError(f"areas has {self.areas.size} vertices, the mesh {n_all}")
         self.n = int(self.mask.sum())
         self._nbr: np.ndarray | None = None
 
@@ -100,15 +116,28 @@ class SurfaceGeometry:
     def weights(self, device: torch.device) -> torch.Tensor:
         from fastfuncstuff.surface.mesh import vertex_areas
 
-        area = vertex_areas(self.vertices, self.faces)[self.mask]
-        return torch.as_tensor(area, dtype=torch.float32, device=device)
+        area = self.areas if self.areas is not None else vertex_areas(self.vertices, self.faces)
+        return torch.as_tensor(area[self.mask], dtype=torch.float32, device=device)
+
+    def length_scale(self) -> float:
+        """mm of the measured cortex per mm of the mesh: sqrt of the in-mask area ratio."""
+        if self.areas is None:
+            return 1.0
+        from fastfuncstuff.surface.mesh import vertex_areas
+
+        own = vertex_areas(self.vertices, self.faces)[self.mask].sum()
+        return float(np.sqrt(self.areas[self.mask].sum() / own)) if own > 0 else 1.0
 
     def smoother(self, fwhm: float, device: torch.device):
-        """Callable heat-kernel blur of in-mask rows ``[k, n]`` (FWHM in mm along the mesh)."""
+        """Callable heat-kernel blur of in-mask rows ``[k, n]`` (FWHM in mm along the
+        cortex the areas measure: the mesh itself unless ``areas`` were given)."""
         from fastfuncstuff.surface.smooth import HeatSmoother
 
         dev = device if device.type == "cuda" else None  # exact direct solve on the CPU
-        hs = HeatSmoother(self.vertices, self.faces, fwhm, mask=self.mask, device=dev)
+        # A heat kernel scales with the mesh, so blurring a mesh s times too small
+        # at fwhm / s is the same as blurring the right-sized one at fwhm.
+        hs = HeatSmoother(self.vertices, self.faces, fwhm / self.length_scale(), mask=self.mask,
+                          device=dev)  # fmt: skip
         idx = torch.as_tensor(np.flatnonzero(self.mask))
 
         def rows(x: torch.Tensor) -> torch.Tensor:

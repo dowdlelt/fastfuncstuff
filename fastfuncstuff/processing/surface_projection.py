@@ -43,6 +43,7 @@ __all__ = [
     "subject_morph_on_mesh",
     "subject_on_mesh",
     "surface_targets",
+    "template_midthickness",
 ]
 
 
@@ -101,6 +102,30 @@ def resolve_mesh(mesh: str, subject_dir: str | os.PathLike) -> Path | None:
             return p
     looked = ", ".join(str(p.parent) for p in candidates[1:])
     raise FileNotFoundError(f"-surf_mesh {mesh!r}: not a folder, and not in {looked}")
+
+
+def template_midthickness(
+    mesh: str, subject_dir: str | os.PathLike, hemi: str
+) -> tuple[np.ndarray, np.ndarray, Path]:
+    """``(vertices, faces, source)``: template ``mesh``'s own midthickness for ``hemi``.
+
+    ``surf/<hemi>.midthickness`` when the template ships one (onavg does), else the
+    vertex average of its white and pial (fsaverage). The template's frame, not any
+    subject's: what a group measures cluster areas and blur distances on, so the
+    answer does not depend on which subject's resampled cortex is listed first."""
+    folder = resolve_mesh(mesh, subject_dir)
+    if folder is None:
+        raise ValueError("the native mesh has no template midthickness")
+    surf = folder / "surf"
+    mid = surf / f"{hemi}.midthickness"
+    if mid.is_file():
+        s = read_surface(mid)
+        return s.vertices.astype(np.float64), s.faces.astype(np.int64), mid
+    w, p = read_surface(surf / f"{hemi}.white"), read_surface(surf / f"{hemi}.pial")
+    if not np.array_equal(w.faces, p.faces):
+        raise ValueError(f"{surf}: {hemi}.white and {hemi}.pial are not the same mesh")
+    verts = 0.5 * (w.vertices.astype(np.float64) + p.vertices.astype(np.float64))
+    return verts, w.faces.astype(np.int64), surf / f"{hemi}.white+pial"
 
 
 def space_name(mesh: str) -> str:
@@ -425,8 +450,8 @@ def project_to_surface(
       with ``"none"``;
     * ``.coverage.shape.gii`` -- the smallest share of the footprint inside the EPI in
       any frame and depth; ``.mask.shape.gii`` -- cortex label (when the mesh has one)
-      AND full coverage; ``.mean.shape.gii`` -- the temporal mean (what a cross-run
-      mask clips on);
+      AND some depth read in every frame (data, however partial); ``.mean.shape.gii``
+      -- the temporal mean;
     * ``.white/.pial/.midthickness.surf.gii`` -- the target's vertices placed in THIS
       subject (scanner mm): the geometry smoothing, cluster areas and display need.
 
@@ -518,7 +543,11 @@ def project_to_surface(
                 save_gifti_data(path, values[k], {**meta, "depth": f"{f:g}"})
                 written.append(path)
         cover = cov.min(axis=0)  # (K, V) is already the min over frames
-        mask = cover > 0.99
+        # Any data is data: a vertex is in when some depth read inside the EPI in
+        # every frame, so its series has no holes. A weak or partly covered vertex
+        # is left to the statistics (the fold already averages only the reads
+        # that landed); dropping it here would only make group masks smaller.
+        mask = cov.max(axis=0) > 0
         if t.cortex is not None:
             mask &= t.cortex
         shapes = (

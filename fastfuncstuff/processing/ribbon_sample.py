@@ -360,6 +360,9 @@ def split_merged_surface(path: str | os.PathLike, out_prefix: str | None = None)
             os.path.dirname(os.path.abspath(f"{stem}.{part['hemi']}{ext}")) or ".",
         )
         out_meta["hemisphere"] = part["hemi"]
+        out_meta.pop("vertex_area", None)
+        if part.get("vertex_area"):  # absolute: the per-hemisphere area map, if any
+            out_meta["vertex_area"] = part["vertex_area"]
         arrays = []
         for array in img.darrays:
             arrays.append(
