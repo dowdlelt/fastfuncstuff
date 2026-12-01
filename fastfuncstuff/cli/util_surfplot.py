@@ -53,7 +53,8 @@ What is drawn (AFNI's split: one brick colours, another may threshold):
 Colour: signed data get a symmetric window, red-yellow up and blue-cyan down (sign
 reads from hue); data thresholded on their own brick get the positive half from the
 threshold up; any other non-negative map (a probability, a count) gets viridis over
-its 1st-99th percentile. -cmap (a matplotlib name) and -range override.
+its 1st-99th percentile; a mask (one value wherever drawn) one colour and no colour
+bar. -cmap (a matplotlib name) and -range override.
 
 Views (-views, rows in the order given): lateral medial ventral dorsal anterior
 posterior flat. flat needs a flattened patch (?h.*flat*.patch.3d or ?h.*.patch.flat
@@ -86,8 +87,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Surface file(s) (.func.gii/.shape.gii, one per hemisphere or one "
                    "with its partner beside it), or one volume (.nii*). Omit to draw the "
                    "folding alone.")  # fmt: skip
-    p.add_argument("-prefix", required=True, metavar="OUT.png",
-                   help="Figure to write. With several -brick, OUT.<label>.png each.")  # fmt: skip
+    p.add_argument("-prefix", default=None, metavar="OUT.png",
+                   help="Figure to write. With several -brick, OUT.<label>.png each. "
+                   "Not needed with -qc.")  # fmt: skip
     p.add_argument("-hemis", nargs="+", default=["lh", "rh"], choices=["lh", "rh"],
                    help="Hemispheres to draw.")  # fmt: skip
 
@@ -115,7 +117,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     data = p.add_argument_group("data and threshold")
     data.add_argument("-brick", nargs="+", default=["0"], metavar="SEL",
-                      help="Sub-brick(s) to colour: index or label. Several -> one figure each.")  # fmt: skip
+                      help="Sub-brick(s) to colour: index, label, or auto (the first t, else "
+                      "z, else F statistic, else #0). Several -> one figure each.")  # fmt: skip
     data.add_argument("-thr_brick", default=None, metavar="SEL",
                       help="Sub-brick that thresholds (default: the coloured one).")  # fmt: skip
     data.add_argument("-thr", type=float, default=None, metavar="VALUE",
@@ -158,7 +161,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     look.add_argument("-title", default=None, help="Header title (default: input and brick).")  # fmt: skip
     look.add_argument("-plain", action="store_true",
                       help="Hemispheres (and colour bar) only: no header or caption band.")  # fmt: skip
+    from fastfuncstuff.qc.record import add_qc_args
+
+    add_qc_args(p)
+    qc = next(g for g in p._action_groups if g.title == "Quality control")
+    qc.add_argument("-qc_check", default="map", metavar="NAME",
+                    help="With -qc: what the figure shows, in its file name "
+                    "(65.surface.NN-NAME.LABEL.png) and the record.")  # fmt: skip
+    qc.add_argument("-qc_step", type=int, default=1, metavar="N",
+                    help="With -qc: the check's place among the surface figures (NN).")  # fmt: skip
+    qc.add_argument("-caption", default=None, metavar="TEXT",
+                    help="What to look for, printed under the figure.")  # fmt: skip
     args = p.parse_args(argv)
+    if args.prefix is None and args.qc is None:
+        p.error("give -prefix, or -qc to write into a QC folder")
     if args.input is None and args.fs_subj is None:
         p.error("give -input, -fs_subj, or both")
     if args.pthr is not None and args.thr is not None:
@@ -232,12 +248,18 @@ def main(argv: list[str] | None = None) -> int:
     any_thr = args.thr is not None or args.pthr is not None
     bricks = args.brick if data else [None]
     written = []
+    rec = None
+    if args.qc:
+        from fastfuncstuff.qc.record import QCRecord
+
+        src = args.input[0] if args.input else str(subject)
+        rec = QCRecord.for_args(args, "surface", src)
     for sel in bricks:
         overlays, shown, cut, label, n_kept, n_all = {}, [], None, "", 0, 0
         thr_same = True
         if sel is not None:
             first = next(iter(data.values()))
-            k = fig.pick_brick(first, sel)
+            k = fig.auto_brick(first) if sel == "auto" else fig.pick_brick(first, sel)
             kt = fig.pick_brick(first, args.thr_brick) if args.thr_brick is not None else k
             thr_same = kt == k
             label = first.labels[k]
@@ -273,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
                              supersample=args.supersample, background=bg)  # fmt: skip
         parts = [body if bg is None else body.convert("RGB")]
         bar = None
-        if sel is not None:
+        if sel is not None and scale.name != "single":
             marks = []
             if cut is not None and thr_same:
                 marks = [(cut, f"{cut:.3g}")]
@@ -285,9 +307,13 @@ def main(argv: list[str] | None = None) -> int:
             bar = qr.colorbar(scale.table, scale.lo, scale.hi, _short(label), marks=marks,
                               note=note, width=args.width, fmt="{:.3g}",
                               bar_w=min(560, int(args.width * 0.4)))  # fmt: skip
-        out = Path(args.prefix)
-        if len(bricks) > 1:
-            out = out.with_name(f"{out.stem}.{_safe(label)}{out.suffix or '.png'}")
+        check = args.qc_check + (f"-{_safe(label)}" if len(bricks) > 1 else "")
+        if rec is not None:
+            out = rec.figure_path(args.qc_step, check)
+        else:
+            out = Path(args.prefix)
+            if len(bricks) > 1:
+                out = out.with_name(f"{out.stem}.{_safe(label)}{out.suffix or '.png'}")
         if bg is None:
             # Transparent: the hemispheres alone, to lay over anything; the bar apart.
             qr.save_png(body, out)
@@ -308,12 +334,45 @@ def main(argv: list[str] | None = None) -> int:
                 stats.append(
                     (f"thr {cut:.3g}" + (f" (p={args.pthr:g})" if args.pthr else ""), None)
                 )
-            img = qr.compose(img, title, sub, stats, width=args.width)
+            img = qr.compose(img, title, sub, stats, caption=args.caption or "",
+                             width=args.width)  # fmt: skip
         qr.save_png(img, out)
         written.append(out)
+        if rec is not None:
+            rec.add_figure(args.qc_step, check, title if not args.plain else check, out)
+            if n_all:
+                rec.metric(f"{check}.drawn_frac", round(n_kept / n_all, 4), "fraction",
+                           f"share of vertices drawn in {check}")  # fmt: skip
+    if rec is not None:
+        _merge_record(rec)
+        rec.write()
     print(f"ffs_util_surfplot: wrote {', '.join(map(str, written))} "
           f"({time.perf_counter() - t0:.1f} s)")  # fmt: skip
     return 0
+
+
+def _merge_record(rec) -> None:
+    """Keep the other checks already recorded under this label.
+
+    A record is one file per (tool, label), and autoproc draws several surface checks
+    for one label -- each call adds its own and must not drop the others'."""
+    import json
+
+    from fastfuncstuff.qc.record import RECORDS_DIR, Metric
+
+    path = rec.qc_dir / RECORDS_DIR / f"{rec.order:02d}.surface.{rec.label}.json"
+    if not path.is_file():
+        return
+    try:
+        old = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return
+    mine = {f["check"] for f in rec.figures}
+    rec.figures[:0] = [f for f in old.get("figures", []) if f.get("check") not in mine]
+    for name, m in old.get("metrics", {}).items():
+        if name not in rec.metrics:
+            rec.metrics[name] = Metric(m.get("value"), m.get("unit", ""), m.get("desc", ""),
+                                       m.get("warn"))  # fmt: skip
 
 
 def _short(label: str, n: int = 12) -> str:

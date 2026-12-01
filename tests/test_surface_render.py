@@ -195,6 +195,7 @@ def test_colour_scale_symmetric_for_signed_and_from_the_cut_for_thresholded():
     assert s.lo == 3.0 and s.name == "overlay+"
     s = fig.colour_scale(np.linspace(0, 1, 101))  # a probability, shown whole
     assert s.name == "viridis" and s.lo == pytest.approx(0.01)
+    assert fig.colour_scale(np.ones(50)).name == "single"  # a mask: one colour, no bar
     s = fig.colour_scale(np.array([1.0]), value_range=[2.0])
     assert (s.lo, s.hi) == (-2.0, 2.0)
 
@@ -276,3 +277,32 @@ def test_cli_flat_view_refuses_without_a_flattened_patch(tmp_path):
     subj, _ = _subject(tmp_path)
     with pytest.raises(SystemExit, match="flattened patch"):
         main(["-fs_subj", str(subj), "-views", "flat", "-prefix", str(tmp_path / "f.png")])
+
+
+def test_cli_qc_mode_names_figures_and_keeps_other_checks_in_the_record(tmp_path):
+    import json
+
+    from fastfuncstuff.cli.util_surfplot import main
+
+    subj, n = _subject(tmp_path)
+    for h in ("lh", "rh"):
+        g = nib.gifti.GiftiImage()
+        for name, arr, code in (("beta", np.linspace(-1, 1, n), None),
+                                ("tstat", np.linspace(-5, 5, n), "3")):  # fmt: skip
+            da = nib.gifti.GiftiDataArray(arr.astype(np.float32), intent=0)
+            da.meta["Name"] = name
+            if code:
+                da.meta["StatCode"], da.meta["StatParams"] = code, "40"
+            g.add_gifti_data_array(da)
+        nib.save(g, str(tmp_path / f"b.{h}.func.gii"))
+    qc = tmp_path / "qc"
+    common = ["-input", str(tmp_path / "b.lh.func.gii"), "-fs_subj", str(subj), "-width", "300",
+              "-views", "lateral", "-qc", str(qc), "-qc_label", "task-x.native"]  # fmt: skip
+    assert main([*common, "-brick", "auto", "-pthr", "0.01", "-qc_check", "stats"]) == 0
+    assert main([*common, "-qc_check", "beta", "-qc_step", "2"]) == 0
+    assert (qc / "65.surface.01-stats.task-x.native.png").is_file()
+    assert (qc / "65.surface.02-beta.task-x.native.png").is_file()
+    rec = json.loads((qc / "records" / "65.surface.task-x.native.json").read_text())
+    assert [f["check"] for f in rec["figures"]] == ["stats", "beta"]
+    assert 0 < rec["metrics"]["stats.drawn_frac"]["value"] < 1
+    assert rec["metrics"]["beta.drawn_frac"]["value"] == 1.0  # no threshold: all drawn

@@ -25,6 +25,7 @@ import numpy as np
 
 __all__ = [
     "HemiData",
+    "auto_brick",
     "build_scenes",
     "colour_scale",
     "find_flat_patch",
@@ -161,6 +162,15 @@ def find_flat_patch(subject_dir: str | os.PathLike, hemi: str, given: str | None
     )
 
 
+def auto_brick(data: HemiData) -> int:
+    """The first t, else z, else F statistic -- what a viewer opens a bucket on -- else 0."""
+    for code in (3, 5, 4):
+        for k in sorted(data.stat):
+            if data.stat[k][0] == code:
+                return k
+    return 0
+
+
 def pick_brick(data: HemiData, selector: str | int) -> int:
     """A sub-brick by index or by label (exact, then unique prefix)."""
     s = str(selector)
@@ -286,6 +296,7 @@ def colour_scale(
 ) -> ColourScale:
     """The table and window for the drawn values.
 
+    One value everywhere drawn (a mask): a single colour, ``name`` "single".
     Signed values: a symmetric window and the overlay table with a step in hue at
     zero (red-yellow up, blue-cyan down), so sign reads from hue. Non-negative:
     thresholded on the same brick, the positive half from the cut up (the weakest
@@ -296,6 +307,12 @@ def colour_scale(
 
     v = np.asarray(shown, np.float64)
     v = v[np.isfinite(v)]
+    if v.size and v.min() == v.max() and not cmap and not value_range:
+        # A mask (every drawn vertex the same value): one colour, nothing to scale.
+        from fastfuncstuff.qc import style
+
+        flat = np.tile(np.asarray(style.hex_rgb(style.BLUE), np.uint8), (256, 1))
+        return ColourScale(flat, float(v[0]) - 0.5, float(v[0]) + 0.5, "single")
     signed = v.size > 0 and v.min() < 0
     if value_range:
         lo, hi = (
