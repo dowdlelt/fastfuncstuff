@@ -17,8 +17,8 @@ Surface data (.gii) work the same way: clusters follow mesh edges and are
 measured in mm^2 -- for data on a template mesh (onavg, fsaverage) connected on
 the template's midthickness and measured in the subjects' mean area per vertex, on
 the subject's own mesh for native-mesh data, or on -surf_geom.  -etac_blur is a
-heat-kernel FWHM along the surface, and ClustSim tables go into each GIfTI's
-metadata where ffs_viewer reads them.
+heat-kernel FWHM along the surface (the subjects' mm on a template), and ClustSim
+tables go into each GIfTI's metadata where ffs_viewer reads them.
 
 Sets come in 3dttest++'s two forms: the long form (``-setA LABEL subj dset
 subj dset ...``) names every subject, which ``-covariates`` matches on; the
@@ -115,7 +115,8 @@ def build_parser() -> FfsArgumentParser:
         "cortex); for native-mesh data the mesh its 'geometry' metadata names.  "
         "Clusters are "
         "then connected over mesh edges and measured in mm^2, and -etac_blur is a "
-        "heat-kernel FWHM along the surface.",
+        "heat-kernel FWHM along the surface (in mm of the subjects' cortex on a "
+        "template mesh).",
     )
 
     test = p.add_argument_group("Test")
@@ -599,6 +600,14 @@ def run(args) -> None:
         )
     geom = _geometry(args, surface, dsets_a[0][0], ref_img, mask, pairing,
                      group=[grp[0] for grp in dsets_a + dsets_b])  # fmt: skip
+    if (
+        args.verb
+        and any(b > 0 for b in args.etac_blur or ())
+        and getattr(geom, "areas", None) is not None
+    ):
+        print(f"[ffs_group] -etac_blur in mm of the subjects' cortex: the template mesh is "
+              f"{1 / geom.length_scale():.2f}x their size, blurred at FWHM x that",
+              file=sys.stderr)  # fmt: skip
 
     # MEMA's REML wants float64 (on MPS that means the CPU: linalg_device).
     from fastfuncstuff.utils import linalg_device

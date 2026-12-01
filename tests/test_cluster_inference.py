@@ -83,3 +83,24 @@ def test_cuda_null_matches_cpu_numba():
     b = accumulate_cluster_null(t, mask, 25, fast=True, device=torch.device("cuda"), **kw)
     for k in a.max_extent:
         np.testing.assert_array_equal(a.max_extent[k], b.max_extent[k])
+
+
+def test_surface_blur_is_in_the_millimetres_of_the_given_areas():
+    """A template mesh is shrunken; given the subjects' areas, a blur FWHM means mm of
+    their cortex -- the same as blurring the template scaled up to that size."""
+    from fastfuncstuff.stats.cluster_inference import SurfaceGeometry
+    from fastfuncstuff.surface.mesh import vertex_areas
+    from tests.test_surface_ribbon import _icosphere
+
+    d, f = _icosphere(3)
+    v = 30 * d
+    mask = d[:, 2] > -0.7
+    x = torch.as_tensor(np.random.default_rng(0).standard_normal((2, int(mask.sum()))),
+                        dtype=torch.float32)  # fmt: skip
+    cpu = torch.device("cpu")
+    small = SurfaceGeometry(v, f, mask, areas=4 * vertex_areas(v, f))
+    big = SurfaceGeometry(2 * v, f, mask)
+    assert small.length_scale() == pytest.approx(2.0)
+    got = small.smoother(8.0, cpu)(x)
+    torch.testing.assert_close(got, big.smoother(8.0, cpu)(x), rtol=1e-4, atol=1e-5)
+    assert not torch.allclose(got, SurfaceGeometry(v, f, mask).smoother(8.0, cpu)(x), atol=1e-3)
