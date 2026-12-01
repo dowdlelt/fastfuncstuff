@@ -201,3 +201,45 @@ def test_voxel_chunked_float64_matches_single_chunk(monkeypatch):
     chunked, mask_chunked, _ = noise_std_map(x, signal_rank=5)
     torch.testing.assert_close(chunked, whole, rtol=1e-6, atol=1e-7)
     assert torch.equal(mask_chunked, mask_whole)
+
+
+def _threshold_reference(x_vt: np.ndarray, rank: int, keep_z: float) -> np.ndarray:
+    """Independent NumPy statement of the thresholded estimator (SVD route)."""
+    x = x_vt.T - x_vt.T.mean(axis=0)  # (T, V), temporally demeaned
+    u, s, vt = np.linalg.svd(x, full_matrices=False)
+    z = vt[:rank]
+    keep = np.abs(z / z.std(axis=1, keepdims=True)) > keep_z
+    resid = x - (u[:, :rank] * s[:rank]) @ np.where(keep, z, 0.0)
+    return resid.std(axis=0, ddof=1)
+
+
+def test_thresholded_estimator_matches_an_independent_reference():
+    # A few "vessel" voxels carry a strong shared signal on top of noise: the estimator
+    # must remove it there and only there.
+    rng = np.random.default_rng(7)
+    n_vox, n_time = 3000, 90
+    x = rng.standard_normal((n_vox, n_time))
+    ts = rng.standard_normal((3, n_time))
+    load = np.zeros((n_vox, 3))
+    load[:60] = 8.0 * rng.standard_normal((60, 3))
+    x += load @ ts
+    got, const, _ = noise_std_map(torch.tensor(x, device=CPU), 10, keep_z=2.3)
+    want = _threshold_reference(x, 10, 2.3)
+    np.testing.assert_allclose(got.numpy(), want, rtol=1e-6)
+    assert not const.any()
+
+
+def test_thresholded_estimator_leaves_weak_voxels_at_total_sd():
+    # The defining behaviour: a voxel with no strong loading keeps its total SD exactly,
+    # while the strongly loaded voxels are divided by much less than their total SD.
+    rng = np.random.default_rng(11)
+    n_vox, n_time = 4000, 120
+    x = rng.standard_normal((n_vox, n_time))
+    ts = rng.standard_normal((2, n_time))
+    x[:50] += 10.0 * np.sign(rng.standard_normal((50, 2))) @ ts  # every one strongly loaded
+    xt = torch.tensor(x, device=CPU)
+    got = noise_std_map(xt, 30, keep_z=2.3)[0].numpy()
+    total = x.std(axis=1, ddof=1)
+    ratio = got / total
+    assert np.median(ratio[50:]) == pytest.approx(1.0, abs=1e-12)
+    assert np.all(ratio[:50] < 0.3)

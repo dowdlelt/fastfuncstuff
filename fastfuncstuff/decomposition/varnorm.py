@@ -66,6 +66,8 @@ from fastfuncstuff.utils import widest_float_dtype
 
 __all__ = [
     "DEFAULT_SIGNAL_RANK",
+    "THRESHOLD_KEEP_Z",
+    "THRESHOLD_SIGNAL_RANK",
     "apply_noise_std_map",
     "noise_std_map",
     "variance_normalize",
@@ -124,6 +126,21 @@ See ``../fmri_wiki/concepts/ICA noise normalisation.md``.
 """
 
 
+THRESHOLD_SIGNAL_RANK = 30
+"""Rank of the signal subspace for the thresholded (``keep_z``) estimator."""
+
+THRESHOLD_KEEP_Z = 2.3
+"""``|z|`` a voxel's coefficient on a signal component must exceed to count as signal.
+
+Together with :data:`THRESHOLD_SIGNAL_RANK` this reproduces the divisor FSL MELODIC 3.15
+applies, measured from its outputs alone (``--debug`` writes the normalised data, so the
+divisor is exact per voxel): on 9 runs (T 118-818, 21k-52k voxels) rank 30 / |z| 2.3 was the
+best grid point on every run, mean |log error| 0.8-2.1% against 9-14% for total SD, and
+ffs_ica on that normalisation matched MELODIC's maps as closely as MELODIC matches itself.
+See ``../fmri_wiki/concepts/MELODIC recipe from outputs.md``.
+"""
+
+
 def _signal_rank(n_time: int, requested: int | None) -> int:
     r = DEFAULT_SIGNAL_RANK if requested is None else int(requested)
     # Leave at least a few degrees of freedom in the residual.
@@ -136,8 +153,18 @@ def noise_std_map(
     signal_rank: int | None = None,
     *,
     const_threshold: float = 1e-6,
+    keep_z: float | None = None,
 ) -> tuple[Tensor, Tensor, int]:
     """Per-voxel noise standard deviation, from the residual of a low-rank fit.
+
+    ``keep_z`` switches to the thresholded estimator: each voxel loses only the signal
+    components it loads on strongly. A voxel's coefficients on the ``r`` components form
+    ``r`` spatial maps; each map is scaled by its spread over voxels, and only coefficients
+    beyond ``|keep_z|`` are removed before the residual is measured. Most voxels then keep
+    their total SD exactly, and only voxels dominated by structured signal (vessels, edges,
+    CSF) are divided by a smaller, noise-only spread. No DoF correction is applied: the
+    number of components removed differs per voxel, and the reference this reproduces
+    applies none (:data:`THRESHOLD_KEEP_Z`).
 
     Returns ``(noise_std, const_mask, n_constant)``. ``noise_std`` is bias-corrected for
     the degrees of freedom spent on the signal subspace. ``const_mask`` marks voxels with
@@ -192,6 +219,33 @@ def noise_std_map(
     basis = evecs[:, order][:, :r]  # (T, r), orthonormal
     del evals, evecs
 
+    if keep_z is not None:
+        # Pass 1: spread of each component's coefficient map over voxels (population SD
+        # about the mean, as the maps are scaled before thresholding). Pass 2: remove only
+        # the coefficients beyond keep_z * spread and take the residual's sample SD.
+        s1 = torch.zeros(r, dtype=work_dtype, device=x_t.device)
+        s2 = torch.zeros(r, dtype=work_dtype, device=x_t.device)
+        for v0 in range(0, n_vox, chunk):
+            coef = basis.T @ _centred(v0, min(v0 + chunk, n_vox))  # (r, chunk)
+            s1 += coef.sum(dim=1)
+            s2 += coef.pow(2).sum(dim=1)
+            del coef
+        mean_c = s1 / n_vox
+        spread = torch.sqrt(torch.clamp(s2 / n_vox - mean_c**2, min=0.0)).clamp_min(1e-30)
+        noise_var = torch.empty(n_vox, dtype=work_dtype, device=x_t.device)
+        for v0 in range(0, n_vox, chunk):
+            v1 = min(v0 + chunk, n_vox)
+            resid = _centred(v0, v1)
+            coef = basis.T @ resid
+            coef = torch.where(coef.abs() > keep_z * spread[:, None], coef, 0.0)
+            resid -= basis @ coef
+            noise_var[v0:v1] = resid.pow_(2).sum(dim=0) / float(max(1, n_time - 1))
+            del resid, coef
+        del basis
+        noise_std = torch.sqrt(torch.clamp(noise_var, min=0.0)).to(total_std.dtype)
+        const_mask = (total_std < const_threshold) | (noise_std < const_threshold)
+        return noise_std, const_mask, int(const_mask.sum().item())
+
     # Residual after projecting each voxel's time series onto the signal subspace.
     # (I - B Bt) x, computed as x - B (Bt x) so nothing (T, T) is materialised.
     # Plain std would divide by (T - 1); the residual actually carries (T - r - 1)
@@ -234,10 +288,12 @@ def apply_noise_std_map(
 def variance_normalize(
     data_vox_t: Tensor,
     signal_rank: int | None = None,
+    *,
+    keep_z: float | None = None,
 ) -> tuple[Tensor, int]:
     """Estimate the noise std map and apply it. Returns ``(normalized, n_constant)``.
 
     ``data_vox_t`` is ``(n_vox, n_time)``; the result has the same shape.
     """
-    noise_std, const_mask, n_const = noise_std_map(data_vox_t, signal_rank)
+    noise_std, const_mask, n_const = noise_std_map(data_vox_t, signal_rank, keep_z=keep_z)
     return apply_noise_std_map(data_vox_t, noise_std, const_mask), n_const

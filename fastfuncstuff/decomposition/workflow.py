@@ -73,6 +73,7 @@ def apply_voxel_variance_normalization(
     n_vox_masked: int,
     trace_dir: Path | None = None,
     signal_rank: int | None = None,
+    keep_z: float | None = None,
 ) -> tuple[torch.Tensor, str, torch.Tensor]:
     """Apply voxel variance normalisation and return the divisor used.
 
@@ -80,13 +81,17 @@ def apply_voxel_variance_normalization(
     ``signal_rank`` explicitly selects residual-noise normalisation: a rank-``signal_rank``
     temporal fit is removed before measuring each voxel's noise standard deviation.
 
+    ``keep_z`` (with ``signal_rank``) removes only each voxel's strong loadings on the
+    signal components (:func:`~fastfuncstuff.decomposition.varnorm.noise_std_map`).
+
     Model-order mode does not change preprocessing implicitly.
     """
     if signal_rank is not None:
-        norm_std, const_mask, n_const = noise_std_map(data_vox_t, signal_rank)
+        norm_std, const_mask, n_const = noise_std_map(data_vox_t, signal_rank, keep_z=keep_z)
         data_vox_t = apply_noise_std_map(data_vox_t, norm_std, const_mask)
+        how = f"rank {signal_rank}" + (f", |z| > {keep_z:g}" if keep_z is not None else "")
         norm_msg = (
-            f"Voxel-norm: residual-noise varnorm (rank {signal_rank}) over "
+            f"Voxel-norm: residual-noise varnorm ({how}) over "
             f"{n_vox_masked:,} voxels "
             f"({n_const} constant voxels zeroed)"
         )
