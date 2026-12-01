@@ -306,3 +306,75 @@ def test_cli_qc_mode_names_figures_and_keeps_other_checks_in_the_record(tmp_path
     assert [f["check"] for f in rec["figures"]] == ["stats", "beta"]
     assert 0 < rec["metrics"]["stats.drawn_frac"]["value"] < 1
     assert rec["metrics"]["beta.drawn_frac"]["value"] == 1.0  # no threshold: all drawn
+
+
+def test_borders_draw_where_the_label_changes_in_the_region_colour():
+    from fastfuncstuff.surface.render import Borders
+
+    pos, faces = _ellipsoid(n=8000)
+    labels = np.where(pos[:, 1] > 0, 1, 0)  # anterior half is region 1
+    scene = HemiScene(
+        "lh", {"lateral": pos}, {"lateral": faces}, np.zeros(len(pos), np.float32),
+        underlay_mode="off", closed={"lateral": True},
+        borders=Borders(labels, {1: (0, 255, 0)}, names={1: "front"}, show_names=True),
+    )  # fmt: skip
+    anchors: list = []
+    img = render_panel(scene, "lateral", px_per_mm=2.0, background=(0, 0, 0), anchors=anchors)
+    green = (img[..., 1] > 150) & (img[..., 0] < 100) & (img[..., 2] < 100)
+    # lh lateral: anterior on the left, so the y = 0 boundary runs down the middle of
+    # the panel -- a thin line (vertex labels zig-zag it by a triangle at most).
+    cols = np.flatnonzero(green.any(axis=0))
+    assert green.any() and abs(cols.mean() - img.shape[1] / 2) < 4
+    assert cols.max() - cols.min() < 0.1 * img.shape[1]
+    assert green.sum() < 4 * img.shape[0]  # a line, not a filled region
+    ((x, _, name),) = anchors
+    assert name == "front" and x < img.shape[1] / 2  # named inside its own half
+    scene.borders = None
+    plain = render_panel(scene, "lateral", px_per_mm=2.0, background=(0, 0, 0))
+    assert not ((plain[..., 1] > 150) & (plain[..., 0] < 100)).any()
+
+
+def test_roi_files_find_freesurfer_names_and_one_hemisphere_files_partner(tmp_path):
+    from fastfuncstuff.surface.labels import roi_files
+
+    label = tmp_path / "subj" / "label"
+    label.mkdir(parents=True)
+    for f in ("lh.aparc.annot", "rh.aparc.annot", "lh.V1_exvivo.label", "rh.V1_exvivo.label",
+              "lh.only.label"):  # fmt: skip
+        (label / f).write_text("")
+    mine = tmp_path / "mine.lh.label"
+    mine.write_text("")
+    subj = tmp_path / "subj"
+    assert roi_files(["aparc", "V1_exvivo"], "rh", subj) == [
+        str(label / "rh.aparc.annot"), str(label / "rh.V1_exvivo.label")]  # fmt: skip
+    # a file given for lh: rh's partner is looked for by swapping the name, and a
+    # hemisphere without one simply gets no outline from it
+    assert roi_files([str(mine)], "lh", subj) == [str(mine)]
+    assert roi_files([str(mine)], "rh", subj) == []
+    assert roi_files(["only"], "rh", subj) == []  # exists for lh only
+    with pytest.raises(ValueError, match="not found"):
+        roi_files(["nope"], "lh", subj)
+
+
+def test_cli_rois_outline_a_label_given_for_one_hemisphere(tmp_path):
+    from PIL import Image
+
+    from fastfuncstuff.cli.util_surfplot import main
+
+    subj, n = _subject(tmp_path)
+    (subj / "label").mkdir()
+    white, _ = nfs.read_geometry(str(subj / "surf" / "lh.white"))
+    ids = np.flatnonzero(white[:, 1] > 0)
+    rows = "".join(f"{v} 0 0 0 0\n" for v in ids)
+    (subj / "label" / "lh.front.label").write_text(f"#!ascii\n{len(ids)}\n{rows}")
+    out = tmp_path / "roi.png"
+    assert main(["-fs_subj", str(subj), "-rois", str(subj / "label" / "lh.front.label"),
+                 "-roi_color", "#00ff00", "-views", "lateral", "-width", "400", "-plain",
+                 "-prefix", str(out)]) == 0  # fmt: skip
+    img = np.asarray(Image.open(out).convert("RGB"))
+    green = (img[..., 1] > 150) & (img[..., 0] < 100) & (img[..., 2] < 100)
+    left, right = green[:, : img.shape[1] // 2], green[:, img.shape[1] // 2 :]
+    assert left.any() and not right.any()  # lh outlined, rh has no partner file
+    with pytest.raises(SystemExit, match="no label 'X'"):
+        main(["-fs_subj", str(subj), "-rois", "front", "-roi_labels", "X",
+              "-prefix", str(tmp_path / "x.png")])  # fmt: skip

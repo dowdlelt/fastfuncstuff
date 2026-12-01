@@ -7,6 +7,7 @@ Usage:
         -pthr 0.001 -clust_alpha 0.05 -prefix face.png
     ffs_util_surfplot -input gm_prob.nii.gz -fs_subj /fs/sub-01 -depth 1.0 -prefix gm_pial.png
     ffs_util_surfplot -fs_subj /fs/sub-01 -surf pial -views lateral medial -prefix anat.png
+    ffs_util_surfplot -fs_subj /fs/sub-01 -rois aparc -roi_names -prefix aparc.png
 """
 
 from __future__ import annotations
@@ -59,6 +60,13 @@ bar. -cmap (a matplotlib name) and -range override.
 Views (-views, rows in the order given): lateral medial ventral dorsal anterior
 posterior flat. flat needs a flattened patch (?h.*flat*.patch.3d or ?h.*.patch.flat
 in the subject's surf/, or -flat_patch) on the subject's own mesh.
+
+ROI borders (off by default): -rois takes FreeSurfer names from the subject's
+label/ (aparc, aparc.a2009s, aparc.DKTatlas, BA_exvivo.thresh, V1_exvivo, ...) and
+label files of your own -- give one hemisphere's (lh.myroi.label) and the other's
+is found by swapping lh/rh in the name. -roi_labels picks regions by name,
+-roi_names prints them. Outlines take the annotation's colours on the bare folding
+and go white over data (-roi_color to choose).
 
 Underlay (-underlay): binary (default; FreeSurfer's two-tone gyri/sulci, cleanest
 on the inflated surface), curv, sulc, off.
@@ -136,6 +144,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     data.add_argument("-show_medial_wall", action="store_true",
                       help="Colour the medial wall too (outside ?h.cortex.label).")  # fmt: skip
 
+    roi = p.add_argument_group("ROI borders (off unless -rois)")
+    roi.add_argument("-rois", nargs="+", default=None, metavar="ROI",
+                     help="Outline regions. Each is a FreeSurfer name looked up in the "
+                     "subject's label/ (aparc, aparc.a2009s, aparc.DKTatlas, BA_exvivo, "
+                     "BA_exvivo.thresh, V1_exvivo, HCPMMP1 ...: ?h.NAME[.annot|.label]) or "
+                     "a file for one hemisphere (.annot, .label, .gii, .mgz); its partner "
+                     "is the same name with lh/rh swapped, and a hemisphere without one "
+                     "gets no outline. Labels on the subject's mesh are carried onto a "
+                     "template mesh through ?h.sphere.reg.")  # fmt: skip
+    roi.add_argument("-roi_labels", nargs="+", default=None, metavar="NAME",
+                     help="Only these regions of -rois, by name (V1 matches V1_exvivo) or "
+                     "value.")  # fmt: skip
+    roi.add_argument("-roi_color", default="auto", metavar="COLOUR",
+                     help="auto: the annotation's own colours on the bare folding, white "
+                     "over data; annot; white; black; or #rrggbb.")  # fmt: skip
+    roi.add_argument("-roi_width", type=float, default=1.0, metavar="PX",
+                     help="Outline width in output pixels.")  # fmt: skip
+    roi.add_argument("-roi_names", action="store_true",
+                     help="Name each region where enough of it shows, in every panel.")  # fmt: skip
+
     look = p.add_argument_group("appearance")
     look.add_argument("-views", nargs="+", default=["lateral", "medial", "ventral"],
                       choices=list(VIEWS), help="Rows of the figure, top to bottom.")  # fmt: skip
@@ -187,9 +215,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         _background(args.bg)
     except ValueError:
         p.error(f"-bg {args.bg!r}: dark, black, white, transparent or #rrggbb")
+    if args.roi_color.lower() not in ("auto", "annot") and _roi_rgb(args.roi_color) is None:
+        p.error(f"-roi_color {args.roi_color!r}: auto, annot, white, black or #rrggbb")
+    if args.roi_width <= 0:
+        p.error("-roi_width must be > 0")
     if args.supersample < 1 or args.width < 200:
         p.error("-supersample >= 1 and -width >= 200")
     return args
+
+
+def _roi_rgb(spec: str) -> tuple[int, int, int] | None:
+    """A fixed outline colour, or None for auto / annot / not a colour."""
+    named = {"white": (255, 255, 255), "black": (0, 0, 0)}
+    if spec.lower() in named:
+        return named[spec.lower()]
+    if re.fullmatch(r"#?[0-9A-Fa-f]{6}", spec):
+        h = spec.lstrip("#")
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return None
 
 
 def _safe(label: str) -> str:
@@ -244,6 +287,12 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"ffs_util_surfplot: {e}") from None
 
     bg = _background(args.bg)
+    roi_sets = {}
+    if args.rois:
+        try:
+            roi_sets = fig.load_borders(args.rois, hemispheres, subject, mesh, args.roi_labels)
+        except (ValueError, FileNotFoundError) as e:
+            raise SystemExit(f"ffs_util_surfplot: {e}") from None
     thr = fig.Threshold(args.thr, args.pthr, args.thr_sided, args.clust_alpha, args.clust_area)
     any_thr = args.thr is not None or args.pthr is not None
     bricks = args.brick if data else [None]
@@ -287,9 +336,10 @@ def main(argv: list[str] | None = None) -> int:
                     nearest=args.interp == "nearest",
                     outline=args.outline,
                 )
+        borders = _borders(roi_sets, args, has_data=bool(overlays))
         scenes = fig.build_scenes(
             hemispheres, args.views, args.surf, args.underlay, args.underlay_contrast,
-            overlays, flat,
+            overlays, flat, borders,
         )  # fmt: skip
         body = render_figure(scenes, args.views, width=args.width,
                              supersample=args.supersample, background=bg)  # fmt: skip
@@ -349,6 +399,27 @@ def main(argv: list[str] | None = None) -> int:
     print(f"ffs_util_surfplot: wrote {', '.join(map(str, written))} "
           f"({time.perf_counter() - t0:.1f} s)")  # fmt: skip
     return 0
+
+
+def _borders(roi_sets: dict, args, has_data: bool) -> dict:
+    """Per-hemisphere :class:`surface.render.Borders` from the loaded label sets."""
+    from fastfuncstuff.surface.render import Borders
+
+    fixed = _roi_rgb(args.roi_color)
+    use_annot = args.roi_color.lower() == "annot" or (
+        args.roi_color.lower() == "auto" and not has_data
+    )
+    out = {}
+    for h, (labels, names, colours) in roi_sets.items():
+        out[h] = Borders(
+            labels,
+            colours if use_annot else {},
+            default=fixed or (255, 255, 255),
+            names=names,
+            show_names=args.roi_names,
+            width=args.roi_width,
+        )
+    return out
 
 
 def _merge_record(rec) -> None:

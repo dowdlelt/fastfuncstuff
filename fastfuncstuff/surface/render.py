@@ -25,6 +25,7 @@ from .rasterize import Raster, rasterize
 
 __all__ = [
     "VIEWS",
+    "Borders",
     "HemiScene",
     "Overlay",
     "render_figure",
@@ -105,6 +106,25 @@ class Overlay:
 
 
 @dataclass
+class Borders:
+    """ROI outlines: a label per vertex (0 = none), drawn where the label changes."""
+
+    labels: np.ndarray  # (V,) int
+    colours: dict[int, tuple[int, int, int]] = field(default_factory=dict)
+    default: tuple[int, int, int] = (255, 255, 255)  # labels without a colour
+    names: dict[int, str] = field(default_factory=dict)
+    show_names: bool = False
+    width: float = 1.0  # line width, output pixels
+
+    def lut(self) -> np.ndarray:
+        n = int(max(self.labels.max(initial=0), max(self.colours, default=0))) + 1
+        out = np.tile(np.asarray(self.default, np.float64), (n, 1))
+        for k, c in self.colours.items():
+            out[k] = c
+        return out
+
+
+@dataclass
 class HemiScene:
     """One hemisphere as drawn: a shape, its folding, optional data."""
 
@@ -115,6 +135,7 @@ class HemiScene:
     underlay_mode: str = "binary"
     contrast: float = 1.0
     overlay: Overlay | None = None
+    borders: Borders | None = None
     #: Faces wound outward (FreeSurfer surfaces): back faces can be skipped.
     #: Never for a flat patch, whose layout may be a reflection.
     closed: dict[str, bool] = field(default_factory=dict)
@@ -174,11 +195,13 @@ def render_panel(
     supersample: int = 2,
     background: tuple[int, int, int] | None = (0, 0, 0),
     extent: tuple[float, float, float, float] | None = None,
+    anchors: list | None = None,
 ) -> np.ndarray:
     """``(H, W, 4)`` uint8 RGBA image of one hemisphere from ``view``.
 
     ``background`` None leaves it transparent (alpha = the drawn share of each
-    pixel); a colour is composited in and alpha is 255.
+    pixel); a colour is composited in and alpha is 255. ``anchors``, when given, is
+    extended with ``(x, y, name)`` where each named ROI should be labelled.
 
     The panel spans ``extent`` (screen mm, :func:`panel_extent` by default) at
     ``px_per_mm``, drawn ``supersample`` times larger and box-filtered down, which is
@@ -234,6 +257,9 @@ def render_panel(
         pad = np.pad(k, 1, mode="edge")
         interior = pad[:-2, 1:-1] & pad[2:, 1:-1] & pad[1:-1, :-2] & pad[1:-1, 2:]
         img[k & ~interior] = 20.0
+    names = []
+    if scene.borders is not None and scene.borders.labels.any():
+        names = _draw_borders(img, r, scene.borders, ss)
     # Box filter: colour averaged over the drawn subpixels only, and the drawn share
     # as alpha, so an edge pixel is the surface's colour at partial cover -- right
     # over any background, including none.
@@ -244,7 +270,57 @@ def render_panel(
         rgb = rgb * cover[..., None] + np.asarray(background, np.float64) * (1.0 - cover[..., None])
         cover = np.ones_like(cover)
     out = np.concatenate([rgb, cover[..., None] * 255.0], axis=-1)
-    return np.clip(np.round(out), 0, 255).astype(np.uint8)
+    out = np.clip(np.round(out), 0, 255).astype(np.uint8)
+    if anchors is not None:
+        anchors.extend(names)
+    return out
+
+
+def _draw_borders(img: np.ndarray, r: Raster, b: Borders, ss: int) -> list:
+    """Paint ROI borders into the supersampled ``img`` in place; return name anchors.
+
+    A pixel is on a border when a pixel within the line's half-width carries another
+    label (both drawn; the edge of the surface is not a border). It takes its own
+    label's colour, or its neighbour's where it has none, so a region's outline is in
+    its colour all the way round. Labels per pixel are the heaviest corner's, never
+    a blend.
+    """
+    h, w = img.shape[:2]
+    lab = np.full(h * w, -1, np.int64)
+    lab[r.inside] = r.at_inside(b.labels.astype(np.float64), nearest=True).astype(np.int64)
+    lab = lab.reshape(h, w)
+    rad = max(1, int(round(b.width * ss / 2)))
+    pad = np.pad(lab, rad, constant_values=-1)
+    edge = np.zeros((h, w), bool)
+    colour_of = np.where(lab > 0, lab, 0)
+    for dy in range(-rad, rad + 1):
+        for dx in range(-rad, rad + 1):
+            if (dy, dx) == (0, 0) or abs(dy) + abs(dx) > rad:
+                continue
+            nb = pad[rad + dy : rad + dy + h, rad + dx : rad + dx + w]
+            hit = (lab >= 0) & (nb >= 0) & (nb != lab)
+            edge |= hit
+            colour_of = np.where(hit & (colour_of == 0) & (nb > 0), nb, colour_of)
+    edge &= colour_of > 0
+    img[edge] = b.lut()[colour_of[edge]]
+    if not (b.show_names and b.names):
+        return []
+    from scipy.ndimage import distance_transform_edt
+
+    # Each region named once, at its pixel deepest inside (a ring's centre -- V2
+    # around V1 -- lies in its neighbour), if it shows enough of itself here.
+    small = lab[::ss, ::ss]
+    out = []
+    for k, name in b.names.items():
+        m = small == k
+        if m.sum() < 60:
+            continue
+        ys, xs = np.nonzero(m)
+        y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+        d = distance_transform_edt(np.pad(m[y0:y1, x0:x1], 1))[1:-1, 1:-1]
+        iy, ix = np.unravel_index(int(np.argmax(d)), d.shape)
+        out.append((int(x0 + ix), int(y0 + iy), name))
+    return out
 
 
 def render_figure(
@@ -299,8 +375,11 @@ def render_figure(
     rows = []
     for view in views:
         px_per_mm = scale[view]
+        marks: dict[str, list] = {h: [] for h in hemis}
         tiles = {
-            h: render_panel(scenes[h], view, px_per_mm, supersample, background, ext[(view, h)])
+            h: render_panel(
+                scenes[h], view, px_per_mm, supersample, background, ext[(view, h)], marks[h]
+            )
             for h in hemis
         }
         # Panels of a row share a vertical extent so the hemispheres sit level.
@@ -312,6 +391,16 @@ def render_figure(
             y = gap_px + int(round((top - ext[(view, h)][3]) * px_per_mm))
             x = seam - gap_px // 2 - tile.shape[1] if h == "lh" else seam + gap_px // 2
             canvas.alpha_composite(Image.fromarray(tile, "RGBA"), (x, y))
+            if marks[h]:
+                draw = ImageDraw.Draw(canvas)
+                font = style.pil_font(11, True)
+                for mx, my, name in marks[h]:
+                    # Kept whole inside the figure: a region at a panel's edge would
+                    # otherwise lose the start or end of its name.
+                    half = draw.textlength(name, font=font) / 2 + 3
+                    cx = min(max(x + mx, half), width - half)
+                    draw.text((cx, y + my), name, font=font, fill=(255, 255, 255),
+                              anchor="mm", stroke_width=2, stroke_fill=(0, 0, 0))  # fmt: skip
         if row_labels:
             draw = ImageDraw.Draw(canvas)
             draw.text((margin, 6), view, font=style.pil_font(13, False), fill=label_color)

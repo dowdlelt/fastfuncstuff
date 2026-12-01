@@ -30,6 +30,7 @@ __all__ = [
     "colour_scale",
     "find_flat_patch",
     "keep_mask",
+    "load_borders",
     "load_hemispheres",
     "load_inputs",
     "pick_brick",
@@ -338,6 +339,35 @@ def colour_scale(
     return ColourScale(lut("viridis"), float(lo), float(hi), "viridis")
 
 
+def load_borders(
+    rois: list[str],
+    hemispheres: dict,
+    subject: str,
+    mesh: str,
+    keep: list[str] | None = None,
+) -> dict[str, tuple[np.ndarray, dict[int, str], dict[int, tuple[int, int, int]]]]:
+    """``{hemi: (labels, names, colours)}`` on the drawn mesh, for every hemisphere
+    that has ROIs (an lh-only label leaves rh without)."""
+    from fastfuncstuff.io.freesurfer import read_surface
+    from fastfuncstuff.processing.surface_projection import resolve_mesh, resolve_subject
+    from fastfuncstuff.surface.labels import load_rois, roi_files
+
+    sdir = resolve_subject(subject)
+    folder = resolve_mesh(mesh, sdir)
+    out = {}
+    for h, hemi in hemispheres.items():
+        files = roi_files(rois, h, sdir)
+        if not files:
+            continue
+        target = None
+        if folder is not None:
+            target = read_surface(folder / "surf" / f"{h}.sphere.reg").vertices
+        out[h] = load_rois(files, h, hemi.n_vertices, sdir, target, keep)
+    if not out:
+        raise ValueError(f"-rois {' '.join(rois)}: nothing found for {', '.join(hemispheres)}")
+    return out
+
+
 def shape_for(hemi, surf: str) -> np.ndarray:
     """Positions of ``surf`` (inflated, pial, white, mid, smoothwm, sphere ...)."""
     from fastfuncstuff.viewer.surface3d import shape_positions
@@ -356,6 +386,7 @@ def build_scenes(
     contrast: float,
     overlays: dict,
     flat_patches: dict[str, Path] | None = None,
+    borders: dict | None = None,
 ) -> dict:
     """:class:`surface.render.HemiScene` per hemisphere, one shape per view."""
     from fastfuncstuff.io.freesurfer import FlatPatch, read_patch
@@ -390,6 +421,7 @@ def build_scenes(
             underlay_mode=underlay,
             contrast=contrast,
             overlay=overlays.get(h),
+            borders=(borders or {}).get(h),
             closed=closed,
         )
     return scenes
