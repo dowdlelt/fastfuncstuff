@@ -283,13 +283,13 @@ class Check:
                 out.update(rule.get("set") or {})
         return out
 
-    def trim_noise(
-        self, image: Path, work: Path, log: Path, res: UnitResult, also: tuple[Path, ...] = ()
-    ) -> tuple[Path, tuple[Path, ...]]:
-        """Drop trailing noise volumes (RF-off scans some private protocols append: HiHiFaces
-        3, at ~8% of the run's mean) from ``image`` and the same count from ``also`` (its
-        phase). A curated count wins; otherwise trailing volumes under NOISE_FRAC of the
-        median volume mean are taken as noise. Both tools then get the trimmed copy."""
+    def noise_count(self, image: Path, res: UnitResult) -> tuple[int, int]:
+        """``(trailing noise volumes, volumes)`` of ``image``, recorded in the provenance.
+
+        A curated count wins; otherwise trailing volumes under NOISE_FRAC of the median
+        volume mean are taken as noise. For a caller that can read a sub-brick selector
+        (``image[0..n-k-1]``) instead of writing a trimmed copy with :meth:`trim_noise`.
+        """
         curated = self.curation.get("noise_volumes")
         means = volume_means(image)
         detected = trailing_noise_count(means)
@@ -298,15 +298,24 @@ class Check:
             "dropped": k, "detected": detected, "curated": curated, "n_volumes": len(means),
             "rule": f"trailing volume mean < {NOISE_FRAC} x median (when not curated)",
         }  # fmt: skip
+        if k > 0 and k >= len(means) - 2:
+            raise ValueError(f"{k} noise volumes of {len(means)}: nothing left to compare")
+        return max(k, 0), len(means)
+
+    def trim_noise(
+        self, image: Path, work: Path, log: Path, res: UnitResult, also: tuple[Path, ...] = ()
+    ) -> tuple[Path, tuple[Path, ...]]:
+        """Drop trailing noise volumes (RF-off scans some private protocols append: HiHiFaces
+        3, at ~8% of the run's mean) from ``image`` and the same count from ``also`` (its
+        phase). Both tools then get the trimmed copy."""
+        k, n = self.noise_count(image, res)
         if k <= 0:
             return image, also
-        if k >= len(means) - 2:
-            raise ValueError(f"{k} noise volumes of {len(means)}: nothing left to compare")
         out = []
         for i, src in enumerate((image, *also)):
             dst = work / f"input{i}_trim{k}.nii.gz"
             timed(["3dTcat", "-overwrite", "-prefix", str(dst),
-                   f"{src}[0..{len(means) - k - 1}]"], work, log)  # fmt: skip
+                   f"{src}[0..{n - k - 1}]"], work, log)  # fmt: skip
             res.artifacts.append((dst, "regenerable"))
             out.append(dst)
         return out[0], tuple(out[1:])

@@ -36,11 +36,19 @@ def prepare_residuals(
     *,
     curation: dict | None = None,
 ) -> tuple[Path, Path, str]:
-    """Produce frozen ``(resid, mask, resid_kind)`` inside ``work``.
+    """Produce frozen ``(resid, mask, resid_kind)`` inside ``work``, in one ffs pass.
 
-    Uses task GLM ``3dDeconvolve -errts`` when usable events + valid TR exist, else
-    ``3dDeconvolve -polort A -num_stimts 0 -errts`` for resting-state or unmodelled runs.
+    ``ffs_util_tproject`` reads the run once (trailing noise volumes dropped by a
+    sub-brick selector), automasks it (3dAutomask, bit for
+    bit), scales to percent change and projects out the model: the task design that
+    ``3dDeconvolve -x1D_stop`` builds when usable events and a TR exist, else
+    ``-polort A`` alone. That is the OLS ``3dDeconvolve -errts`` series (max |diff|
+    2e-4 at sd 12 on HiHiFaces) for ~9 s instead of ~200 s of 3dTcat + 3dTstat +
+    3dAutomask + 3dcalc + 3dDeconvolve + 3dTcat. Both sides of the check read it, so
+    the residual route is not part of the comparison.
     """
+    import sys
+
     import nibabel as nib
 
     image = next(p for rel, p in inputs.items() if rel.endswith((".nii", ".nii.gz")))
@@ -50,48 +58,46 @@ def prepare_residuals(
     if meta.get("MRAcquisitionType") == "3D" and isinstance(tr, (int, float)) and tr < 0.3:
         raise NotApplicableError(f"3D run with shot TR={tr} s")
 
-    image, _ = check.trim_noise(image, work, log, res)
-    nt = int(nib.Nifti1Image.from_filename(str(image)).shape[3])
-    if nt < MIN_VOLUMES:
-        raise NotApplicableError(f"only {nt} volumes (< {MIN_VOLUMES})")
+    k, nt = check.noise_count(image, res)
+    n_use = nt - k
+    if n_use < MIN_VOLUMES:
+        raise NotApplicableError(f"only {n_use} volumes (< {MIN_VOLUMES})")
+    if not isinstance(tr, (int, float)) or tr <= 0:
+        tr = float(nib.Nifti1Image.from_filename(str(image)).header.get_zooms()[3])
 
-    mean, mask, scaled = work / "mean.nii.gz", work / "mask.nii.gz", work / "scaled.nii.gz"
-    resid = work / "resid.nii.gz"
-    timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(mean), str(image)], work, log)
-    timed(["3dAutomask", "-overwrite", "-prefix", str(mask), str(mean)], work, log)
-    timed(
-        [
-            "3dcalc", "-overwrite", "-a", str(image), "-b", str(mean), "-c", str(mask),
-            "-expr", "c*step(b)*min(200,a/b*100)", "-float", "-prefix", str(scaled),
-        ],
-        work, log,
-    )  # fmt: skip
-
+    mask, resid = work / "mask.nii.gz", work / "resid.nii.gz"
     cur = curation if curation is not None else check.curation
     cols = cur.get("events_columns") or {}
     model = cur.get("stimulus_model")
     conds = _conditions(events, cols) if (events is not None and not model) else {}
-    tdir = work / "timing"
-    tdir.mkdir(exist_ok=True)
-    tr_args = ["-force_TR", f"{float(tr):g}"] if isinstance(tr, (int, float)) else []
+    design: list[str] = []
     if conds:
-        stim = _stim_args(conds, tdir)
+        tdir = work / "timing"
+        tdir.mkdir(exist_ok=True)
+        xmat = work / "X.xmat.1D"
+        timed(
+            ["3dDeconvolve", "-nodata", str(n_use), f"{float(tr):g}", "-polort", "A",
+             *_stim_args(conds, tdir), "-x1D", str(xmat), "-x1D_stop"],
+            work, log, timeout_s=600,
+        )  # fmt: skip
+        design = ["-ortvec", str(xmat), "design"]
+        res.artifacts += [(p, "keep") for p in sorted(tdir.glob("*.1D"))]
+        res.artifacts.append((xmat, "keep"))
         resid_kind = "task_errts"
     else:
-        stim = ["-num_stimts", "0"]
         resid_kind = "rest_polort"
     timed(
-        [
-            "3dDeconvolve", "-overwrite", *tr_args,
-            "-input", str(scaled), "-mask", str(mask), "-polort", "A",
-            "-float", *stim, "-errts", str(resid), "-nobucket",
-        ],
+        [sys.executable, "-m", "fastfuncstuff.cli.util_tproject",
+         "-input", f"{image}[0..{n_use - 1}]", "-tr", f"{float(tr):g}",
+         "-automask", "-save_mask", str(mask), "-scale", "-polort", "auto", *design,
+         "-device", "cpu", "-prefix", str(resid), "-quiet"],
         work, log, timeout_s=600,
     )  # fmt: skip
-    if conds:
-        res.artifacts += [(p, "keep") for p in sorted(tdir.glob("*.1D"))]
-    res.artifacts += [(mean, "regenerable"), (scaled, "regenerable"), (resid, "regenerable")]
-    res.artifacts.append((mask, "keep"))
+    res.provenance["residuals"] = {
+        "tool": "ffs_util_tproject", "kind": resid_kind, "volumes": n_use,
+        "model": "3dDeconvolve -x1D_stop design + polort A" if conds else "polort A",
+    }  # fmt: skip
+    res.artifacts += [(resid, "regenerable"), (mask, "keep")]
     return resid, mask, resid_kind
 
 
