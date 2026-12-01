@@ -183,6 +183,24 @@ def _cluster_alpha(table: dict, pthr: float | None, area: float) -> float | None
     return float(np.exp(np.interp(np.log(max(area, 1e-9)), np.log(need[ao]), np.log(a[ao]))))
 
 
+def _result_areas(data, n_vertices: int) -> np.ndarray | None:
+    """The area per vertex a result's tables were built with (its ``vertex_area``
+    map: ffs_group on a template mesh measures in the subjects' mean area), or None
+    to measure on the displayed mesh."""
+    name = (data.meta or {}).get("vertex_area")
+    if not name:
+        return None
+    from fastfuncstuff.io.gifti import load_gifti_data
+
+    p = Path(name) if Path(name).is_absolute() else Path(data.path).parent / name
+    try:
+        area, _ = load_gifti_data(p)
+    except (OSError, ValueError):
+        return None
+    area = np.asarray(area, np.float64).reshape(-1)
+    return area if area.size == n_vertices else None
+
+
 def surface_clusterize(layer, sld: SurfaceLayerData, hemis_geometry, *, min_voxels: int = 1,
                        pthr: float | None = None, alpha: float | None = None):  # fmt: skip
     """Cluster a surface layer at its own threshold, on the mesh; a volume ClusterTable.
@@ -219,7 +237,9 @@ def surface_clusterize(layer, sld: SurfaceLayerData, hemis_geometry, *, min_voxe
     for hemi, data in sld.parts.items():
         white, pial, faces = hemis_geometry[hemi]
         mid = 0.5 * (np.asarray(white, np.float64) + np.asarray(pial, np.float64))
-        area = vertex_areas(mid, faces)
+        area = _result_areas(data, len(mid))
+        if area is None:
+            area = vertex_areas(mid, faces)
         vals = data.values[:, layer.volume_index]
         stat = data.values[:, layer.threshold_brick]
         if layer.sign_mode is SignMode.NEG:

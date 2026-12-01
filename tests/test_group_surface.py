@@ -8,6 +8,8 @@ weighting together.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
@@ -195,9 +197,11 @@ def _template_subjects(tmp_path, mesh, n, *, hemis=("lh",), effect=0.0, midthick
     return paths
 
 
-def test_template_mesh_measures_areas_on_the_template(tmp_path, mesh):
-    """Not on the first subject's resampled cortex: clusters would then be sized by
-    input order. The outputs point at the mesh the tables were built on."""
+def test_template_mesh_measures_areas_in_the_subjects_mean(tmp_path, mesh):
+    """Adjacency on the template mesh, area per vertex the subjects' mean: an
+    averaged template is shrunken (onavg-ico64 holds ~60% of real cortex), and one
+    subject's cortex would size clusters by input order. The outputs point at both,
+    so the viewer measures the same way."""
     from fastfuncstuff.io.gifti import load_gifti_data, load_gifti_surface
 
     v, f = mesh
@@ -211,11 +215,43 @@ def test_template_mesh_measures_areas_on_the_template(tmp_path, mesh):
     _, meta = load_gifti_data(tmp_path / "grp.func.gii")
     assert (tmp_path / meta["geometry"]).resolve() == geo.resolve()
     assert "subject" not in meta and "white_sha1" not in meta
-    # The cluster areas are template areas (subject spheres are >= 16/9 the area).
+    # subject i is the template scaled by 4/3 + 0.01 i, so its areas by that squared
+    scale = np.mean([(4 / 3 + 0.01 * i) ** 2 for i in range(8)])
+    area, am = load_gifti_data(meta["vertex_area"])
+    np.testing.assert_allclose(area, scale * vertex_areas(v, f), rtol=1e-5)
+    assert am["n_subjects"] == "8"
     rows = [r.split("\t") for r in (tmp_path / "grp.ETAC.clusters.tsv").read_text().splitlines()]
-    n_vert, area = int(rows[1][3]), float(rows[1][4])
+    n_vert, a_mm2 = int(rows[1][3]), float(rows[1][4])
     mean_area = vertex_areas(v, f).sum() / len(v)
-    assert 0.5 < area / (n_vert * mean_area) < 1.5
+    assert 0.8 * scale < a_mm2 / (n_vert * mean_area) < 1.2 * scale
+
+
+def test_subject_area_counts_each_cortex_once_and_falls_back(tmp_path, mesh, capsys):
+    """A paired design lists every subject twice; its cortex counts once. Inputs
+    whose cortex cannot be read are left out, and with none the template stands."""
+    from fastfuncstuff.io.gifti import load_gifti_data
+
+    v, f = mesh
+    import shutil
+
+    paths = _template_subjects(tmp_path, mesh, 4)["lh"]
+    second = [tmp_path / f"b{i}.tpl.lh.func.gii" for i in range(2)]  # same subjects' cortex
+    for src, dst in zip(paths, second, strict=False):
+        shutil.copy(src, dst)
+    main(["-setA", str(paths[0]), str(paths[1]), "-setB", *map(str, second),
+          "-paired", "-prefix", str(tmp_path / "p"), "-device", "cpu", "-verb", "0"])  # fmt: skip
+    _, meta = load_gifti_data(tmp_path / "p.func.gii")
+    area, am = load_gifti_data(meta["vertex_area"])
+    want = np.mean([(4 / 3 + 0.01 * i) ** 2 for i in range(2)]) * vertex_areas(v, f)
+    np.testing.assert_allclose(area, want, rtol=1e-5)
+    assert am["n_subjects"] == "2"
+    for i in range(4):
+        (tmp_path / f"s{i:02d}.tpl.lh.midthickness.surf.gii").unlink()
+    main(["-setA", *map(str, paths), "-prefix", str(tmp_path / "g"), "-device", "cpu",
+          "-verb", "1"])  # fmt: skip
+    _, meta = load_gifti_data(tmp_path / "g.func.gii")
+    assert "vertex_area" not in meta
+    assert "using the template's own" in capsys.readouterr().err
 
 
 def test_template_without_midthickness_averages_white_and_pial(tmp_path, mesh):
@@ -266,6 +302,7 @@ def test_paired_hemispheres_share_one_null_and_split_outputs(tmp_path, mesh):
         _, meta = load_gifti_data(tmp_path / f"both.{h}.func.gii")
         assert meta["hemisphere"] == h and meta["inference_scope"] == "lh+rh"
         assert (tmp_path / meta["geometry"]).name == f"both.{h}.midthickness.surf.gii"
+        assert Path(meta["vertex_area"]).name == f"both.{h}.vertex_area.shape.gii"
         assert (tmp_path / f"both.ETAC.{h}.func.gii").exists()
     peaks = [r.split("\t")[6] for r in (tmp_path / "both.ETAC.clusters.tsv").read_text().splitlines()[1:]]  # fmt: skip
     assert peaks and all(p.split(":")[0] in ("lh", "rh") for p in peaks)

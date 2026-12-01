@@ -134,6 +134,36 @@ def test_paired_result_sizes_both_hemispheres_from_one_table(group, session):
     assert len(table) >= 2
 
 
+def test_cluster_areas_come_from_the_results_vertex_area_map(group, session, tmp_path):
+    """ffs_group on a template mesh measures in the subjects' mean area per vertex
+    (``vertex_area``), not the displayed mesh's; the viewer must size clusters the
+    same way its tables were built."""
+    from fastfuncstuff.io.gifti import load_gifti_data
+    from fastfuncstuff.surface.mesh import vertex_areas
+
+    tmp, _ = group
+    for h in ("lh", "rh"):
+        img = nib.load(str(tmp / f"grp.{h}.func.gii"))
+        mid, faces = (
+            np.asarray(a.data) for a in nib.load(str(tmp / f"{h}.midthickness.surf.gii")).darrays
+        )
+        save_gifti_data(
+            tmp_path / f"{h}.area.shape.gii", 3 * vertex_areas(mid.astype(float), faces)
+        )
+        img.meta["vertex_area"] = f"{h}.area.shape.gii"  # relative to the result
+        img.meta["geometry"] = str(tmp / f"{h}.midthickness.surf.gii")
+        nib.save(img, str(tmp_path / f"grp.{h}.func.gii"))
+    assert load_gifti_data(tmp_path / "grp.lh.func.gii")[1]["vertex_area"]
+    sizes = []
+    for folder in (tmp, tmp_path):
+        key = session.load(str(folder / "grp.lh.func.gii"))
+        _threshold(session, key, 0.002)
+        _, table = session.clusterize(key, min_voxels=1)
+        sizes.append(sorted(c.area_mm2 for c in table))
+    assert len(sizes[0]) == len(sizes[1]) >= 2
+    np.testing.assert_allclose(sizes[1], 3 * np.asarray(sizes[0]), rtol=1e-4)
+
+
 def test_etac_mask_and_per_test_files_open_as_surface_layers(group, session):
     tmp, _ = group
     m = session.state.layers.get(
