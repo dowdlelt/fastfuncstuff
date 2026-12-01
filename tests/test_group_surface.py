@@ -160,3 +160,81 @@ def test_cli_surface_mema_finds_tstat_in_gifti_buckets(tmp_path, mesh):
     data = load_surface_data(tmp_path / "m.func.gii")
     assert data.labels[:2] == ["SetA:b", "SetA:t"]
     assert "bi-sided" in data.tables
+
+
+def _template_subjects(tmp_path, mesh, n, *, hemis=("lh",), effect=0.0, midthickness=True):
+    """Per-subject files on template ``tpl`` (FreeSurfer layout: fs/tpl beside fs/subj).
+
+    Each file's ``geometry`` points at its own subject's cortex on the template's
+    vertices -- here a sphere 4/3 the template's size -- as ffs_nwarp -surf writes.
+    """
+    import nibabel.freesurfer as nfs
+
+    v, f = mesh
+    fs = tmp_path / "fs"
+    (fs / "tpl" / "surf").mkdir(parents=True)
+    (fs / "subj" / "surf").mkdir(parents=True)
+    for hemi in hemis:
+        if midthickness:
+            nfs.write_geometry(str(fs / "tpl" / "surf" / f"{hemi}.midthickness"), v, f)
+        else:
+            nfs.write_geometry(str(fs / "tpl" / "surf" / f"{hemi}.white"), 0.9 * v, f)
+            nfs.write_geometry(str(fs / "tpl" / "surf" / f"{hemi}.pial"), 1.1 * v, f)
+    blob = np.exp(-np.sum((v - v[0]) ** 2, 1) / (2 * 12.0**2))
+    paths = {h: [] for h in hemis}
+    for i, x in enumerate(_smooth_fields(mesh, n, 0)):
+        for k, hemi in enumerate(hemis):
+            geo = tmp_path / f"s{i:02d}.tpl.{hemi}.midthickness.surf.gii"
+            save_gifti_surface(geo, v * (4 / 3 + 0.01 * i), f)
+            meta = {"mesh_fingerprint": mesh_fingerprint(f, len(v)), "geometry": geo.name,
+                    "mesh": "tpl", "subject": str(fs / "subj"), "white_sha1": f"w{i}"}  # fmt: skip
+            p = tmp_path / f"s{i:02d}.tpl.{hemi}.func.gii"
+            y = x if k == 0 else np.roll(x, 7)
+            save_gifti_data(p, (y + effect * blob).astype(np.float32), meta)
+            paths[hemi].append(p)
+    return paths
+
+
+def test_template_mesh_measures_areas_on_the_template(tmp_path, mesh):
+    """Not on the first subject's resampled cortex: clusters would then be sized by
+    input order. The outputs point at the mesh the tables were built on."""
+    from fastfuncstuff.io.gifti import load_gifti_data, load_gifti_surface
+
+    v, f = mesh
+    paths = _template_subjects(tmp_path, mesh, 8, effect=1.5)["lh"]
+    out = tmp_path / "grp"
+    main(["-setA", *map(str, paths), "-prefix", str(out), "-device", "cpu", "-verb", "0",
+          "-etac", "-etac_pthr", "0.01", "-niter", "60"])  # fmt: skip
+    geo = tmp_path / "grp.lh.midthickness.surf.gii"
+    gv, gf, _ = load_gifti_surface(geo)
+    np.testing.assert_allclose(gv, v, atol=1e-4)
+    _, meta = load_gifti_data(tmp_path / "grp.func.gii")
+    assert (tmp_path / meta["geometry"]).resolve() == geo.resolve()
+    assert "subject" not in meta and "white_sha1" not in meta
+    # The cluster areas are template areas (subject spheres are >= 16/9 the area).
+    rows = [r.split("\t") for r in (tmp_path / "grp.ETAC.clusters.tsv").read_text().splitlines()]
+    n_vert, area = int(rows[1][3]), float(rows[1][4])
+    mean_area = vertex_areas(v, f).sum() / len(v)
+    assert 0.5 < area / (n_vert * mean_area) < 1.5
+
+
+def test_template_without_midthickness_averages_white_and_pial(tmp_path, mesh):
+    from fastfuncstuff.processing.surface_projection import template_midthickness
+
+    v, f = mesh
+    _template_subjects(tmp_path, mesh, 1, midthickness=False)
+    got, faces, src = template_midthickness("tpl", tmp_path / "fs" / "subj", "lh")
+    np.testing.assert_allclose(got, v, atol=1e-4)
+    assert np.array_equal(faces, f) and src.name == "lh.white+pial"
+
+
+def test_template_with_a_different_mesh_is_refused(tmp_path, mesh, capsys):
+    import nibabel.freesurfer as nfs
+
+    v, f = mesh
+    paths = _template_subjects(tmp_path, mesh, 4)["lh"]
+    nfs.write_geometry(str(tmp_path / "fs" / "tpl" / "surf" / "lh.midthickness"), v, f[:, ::-1])
+    with pytest.raises(SystemExit):
+        main(["-setA", *map(str, paths), "-clustsim", "-niter", "20", "-prefix",
+              str(tmp_path / "x"), "-device", "cpu", "-verb", "0"])  # fmt: skip
+    assert "not the tpl mesh" in capsys.readouterr().err

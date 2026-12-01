@@ -13,9 +13,9 @@ an AFNI workflow unchanged::
     ffs_group -setA ctl/*.nii.gz -setB pat/*.nii.gz -labelA ctl -labelB pat \\
               -covariates covs.txt -center SAME -prefix ctl_vs_pat
 
-Surface data (.gii) work the same way: the mesh comes from the data's own
-geometry metadata (or -surf_geom), clusters follow mesh edges and are measured
-in mm^2, -etac_blur is a heat-kernel FWHM along the surface, and ClustSim
+Surface data (.gii) work the same way: clusters follow mesh edges and are
+measured in mm^2 -- on a template's own midthickness for data on a template mesh
+(onavg, fsaverage), on the subject's for native-mesh data, or on -surf_geom -- -etac_blur is a heat-kernel FWHM along the surface, and ClustSim
 tables go into each GIfTI's metadata where ffs_viewer reads them.
 
 Sets come in 3dttest++'s two forms: the long form (``-setA LABEL subj dset
@@ -32,9 +32,14 @@ from __future__ import annotations
 
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter, add_device_arg
+
+if TYPE_CHECKING:
+    import numpy as np
 
 _NIFTI_SUFFIXES = (".nii.gz", ".nii.zst", ".nii", ".HEAD", ".BRIK", ".BRIK.gz", ".mgz")
 
@@ -84,9 +89,11 @@ def build_parser() -> FfsArgumentParser:
     inp.add_argument(
         "-surf_geom",
         metavar="MESH",
-        help="Surface input (.gii): the mesh the data live on, ideally the "
-        "midthickness (?h.midthickness.surf.gii).  Default: the data's own "
-        "'geometry' metadata, checked against its mesh fingerprint.  Clusters are "
+        help="Surface input (.gii): the mesh cluster areas and blur distances are "
+        "measured on, ideally a midthickness (?h.midthickness.surf.gii).  Default: "
+        "for data on a template mesh (fsaverage, onavg-ico64; named in the files' "
+        "metadata) the template's own midthickness, written beside the output; for "
+        "native-mesh data the mesh its 'geometry' metadata names.  Clusters are "
         "then connected over mesh edges and measured in mm^2, and -etac_blur is a "
         "heat-kernel FWHM along the surface.",
     )
@@ -649,12 +656,81 @@ def _geometry(args, surface, spec, ref_img, mask):
         if args.surf_geom:
             raise ValueError("-surf_geom is for surface (.gii) input")
         return VolumeGeometry(mask, ref_img.header.get_zooms()[:3])
-    from fastfuncstuff.io.gifti import data_geometry, surface_meta
+    from fastfuncstuff.io.gifti import set_surface_meta, surface_meta
+
+    mesh = _surface_mesh(args, spec, surface_meta(ref_img.header) or {}, mask.size)
+    set_surface_meta(ref_img.header, mesh.out_meta)
+    return SurfaceGeometry(mesh.vertices, mesh.faces, mask.reshape(-1))
+
+
+#: Metadata that describes the one subject whose file a surface output's header was
+#: copied from -- wrong on a group result that lives on a template mesh.
+_SUBJECT_META = ("subject", "white_sha1", "pial_sha1", "source")
+
+
+@dataclass
+class _SurfMesh:
+    vertices: np.ndarray
+    faces: np.ndarray
+    out_meta: dict  # the outputs' GIfTI metadata, its geometry pointing at this mesh
+    hemi: str | None
+
+
+def _surface_mesh(args, spec: str, meta: dict, n_vertices: int) -> _SurfMesh:
+    """The mesh a surface input's cluster areas and blur distances are measured on.
+
+    -surf_geom when given. Otherwise data on a template mesh (``mesh`` in its
+    metadata, e.g. onavg-ico64) use the template's own midthickness: the
+    ``geometry`` a per-subject file points at is that subject's cortex resampled
+    onto the template's vertices, so taking it would size every cluster on
+    whichever subject came first. That midthickness is written beside the output
+    (PREFIX.<hemi>.midthickness.surf.gii) and the outputs point at it, so the viewer
+    measures clusters on the same mesh the tables were built on. Native-mesh data
+    (sessions of one subject) keep the subject's own mesh from ``geometry``.
+    """
+    from fastfuncstuff.io.gifti import data_geometry, mesh_fingerprint, save_gifti_surface
+    from fastfuncstuff.processing.ribbon_sample import hemisphere_of
 
     path = _split_selector(spec)[0]
-    vertices, faces = data_geometry(path, surface_meta(ref_img.header), mask.size,
-                                    args.surf_geom)  # fmt: skip
-    return SurfaceGeometry(vertices, faces, mask.reshape(-1))
+    found = hemisphere_of(path)
+    hemi = meta.get("hemisphere") or (found[0] if found else None)
+    out_meta = dict(meta)
+    template = meta.get("mesh") not in (None, "", "native") and not args.surf_geom
+    if template and hemi and meta.get("subject"):
+        from fastfuncstuff.processing.surface_projection import template_midthickness
+
+        try:
+            vertices, faces, source = template_midthickness(meta["mesh"], meta["subject"], hemi)
+        except FileNotFoundError as err:
+            template = False
+            if args.verb:
+                print(f"[ffs_group] note: {err}; measuring areas on the mesh {path} "
+                      "points at instead", file=sys.stderr)  # fmt: skip
+        else:
+            want = meta.get("mesh_fingerprint")
+            if len(vertices) != n_vertices or (
+                want and want != mesh_fingerprint(faces, len(vertices))
+            ):
+                raise ValueError(f"{source} is not the {meta['mesh']} mesh {path} was sampled on")
+            geom_file = Path(f"{args.prefix_stem}.{hemi}.midthickness.surf.gii").absolute()
+            save_gifti_surface(geom_file, vertices, faces,
+                               {"surface": "midthickness", "mesh": meta["mesh"],
+                                "source": str(source)})  # fmt: skip
+            for key in _SUBJECT_META:
+                out_meta.pop(key, None)
+            out_meta["geometry"] = str(geom_file)
+            if args.verb:
+                print(f"[ffs_group] {hemi}: areas on the {meta['mesh']} template "
+                      f"({source})", file=sys.stderr)  # fmt: skip
+            return _SurfMesh(vertices, faces, out_meta, hemi)
+    elif template and args.verb:
+        print(f"[ffs_group] note: {path} is on {meta['mesh']} but names no hemisphere "
+              "or subject to find the template by; using the mesh it points at",
+              file=sys.stderr)  # fmt: skip
+    vertices, faces = data_geometry(path, meta, n_vertices, args.surf_geom)
+    if args.surf_geom:
+        out_meta["geometry"] = str(Path(args.surf_geom).absolute())
+    return _SurfMesh(vertices, faces, out_meta, hemi)
 
 
 def _clustsim(args, design, ya, yb, model_kw, mask, geom, bricks, out_path, prefix,
