@@ -27,6 +27,15 @@ Judges: Hungarian matching on |spatial r| of the mixture-model z maps (melodic_I
 ffs's ica_zmaps). Matched r is reported as mean and median, plus the share of MELODIC's
 components that ffs finds at |r| >= 0.5 and >= 0.7, each with the MELODIC-vs-MELODIC
 value beside it.
+
+Kept outputs: every side's maps go into one ``maps.npz`` (in-mask voxels, float16, the
+mask kept beside it), about a tenth of the 4D NIfTIs that used to come back (~160 MB a
+unit, 20 GB for 126 EPYC units) and enough to rescore any side later; ``maps_from_npz``
+reads it back. The NIfTIs stay on the host.
+
+When MELODIC itself cannot run (``inv(): matrix is singular`` on the 10.5 T ds006206
+rest runs, exit 0 and no output), the unit is scored ffs-only: ffs_ica's own order and
+run time, no reference metrics, and the failure in the provenance.
 """
 
 from __future__ import annotations
@@ -70,6 +79,12 @@ def match_components(a: np.ndarray, b: np.ndarray) -> dict[str, float]:
         "coverage_0.5": float((matched >= 0.5).mean()),
         "coverage_0.7": float((matched >= 0.7).mean()),
     }
+
+
+def maps_from_npz(path: Path, side: str) -> np.ndarray:
+    """One side's ``(n_comp, n_vox)`` maps from a unit's ``maps.npz`` (float64)."""
+    with np.load(path) as z:
+        return z[side].astype(np.float64)
 
 
 def _maps(path: Path, mask: np.ndarray) -> np.ndarray:
@@ -159,14 +174,24 @@ class MelodicCheck(Check):
             return t
 
         ref, rep = work / "ref.ica", work / "ref_repeat.ica"
-        res.timings.append(("ref", "cpu", melodic(ref, []), threads))
-        ic_ref = _maps(ref / "melodic_IC.nii.gz", mask)
-        n = ic_ref.shape[0]
-        melodic(rep, ["-d", str(n)])  # the ceiling, not a timing side
+        ref_failed = None
+        try:
+            res.timings.append(("ref", "cpu", melodic(ref, []), threads))
+        except RuntimeError as exc:
+            # MELODIC's own failure (exit 0, no output); anything else is ours and raises.
+            if "matrix is singular" not in str(exc):
+                raise
+            ref_failed = "inv(): matrix is singular"
+        if ref_failed is None:
+            ic_ref = _maps(ref / "melodic_IC.nii.gz", mask)
+            n = ic_ref.shape[0]
+            melodic(rep, ["-d", str(n)])  # the ceiling, not a timing side
 
         # -- ffs_ica, at MELODIC's N and on its own defaults ---------------------------------
         dev = device.split(",")[0]
-        sides = {"ffs": ["-num_comps", str(n), "-voxel_norm"], "ffs_default": []}
+        sides = {"ffs_default": []}
+        if ref_failed is None:
+            sides = {"ffs": ["-num_comps", str(n), "-voxel_norm"], **sides}
         zmaps = {}
         for side, extra in sides.items():
             d = work / side
@@ -180,35 +205,40 @@ class MelodicCheck(Check):
                 raise FileNotFoundError(f"ffs_ica wrote no *_ica_zmaps.nii.gz under {d}")
             zmaps[side] = found[0]
 
-        scores = {tag: match_components(ic_ref, _maps(path, mask))
-                  for tag, path in (("ffs", zmaps["ffs"]),
-                                    ("ref_repeat", rep / "melodic_IC.nii.gz"))}  # fmt: skip
-        # ffs beside the MELODIC ceiling, metric by metric: the run log shows the first few
-        m: dict[str, float | None] = {
-            f"{k}_{tag}": scores[tag][k] for k in scores["ffs"] for tag in scores
-        }
-        n_ffs = _maps(zmaps["ffs_default"], mask).shape[0]
-        res.metrics["reference"] = m
-        res.metrics["intrinsic"] = {
-            "n_comp_ref": float(n), "n_comp_ffs_default": float(n_ffs),
-            "n_comp_ratio": n_ffs / n, "n_volumes": float(len(means) - start),
-            "mask_voxels": float(mask.sum()),
-        }  # fmt: skip
+        side_maps = {side: _maps(path, mask) for side, path in zmaps.items()}
+        n_ffs = side_maps["ffs_default"].shape[0]
+        intrinsic = {"n_comp_ffs_default": float(n_ffs), "n_volumes": float(len(means) - start),
+                     "mask_voxels": float(mask.sum())}  # fmt: skip
+        if ref_failed is None:
+            side_maps["ref"] = ic_ref
+            side_maps["ref_repeat"] = _maps(rep / "melodic_IC.nii.gz", mask)
+            scores = {
+                tag: match_components(ic_ref, side_maps[tag]) for tag in ("ffs", "ref_repeat")
+            }
+            # ffs beside the MELODIC ceiling, metric by metric: the run log shows the first few
+            res.metrics["reference"] = {
+                f"{k}_{tag}": scores[tag][k] for k in scores["ffs"] for tag in scores
+            }
+            intrinsic |= {"n_comp_ref": float(n), "n_comp_ratio": n_ffs / n}
+        res.metrics["intrinsic"] = intrinsic
 
+        # Every side's maps, in-mask and float16: rescoring needs these and the mask only.
+        maps_npz = work / "maps.npz"
+        np.savez_compressed(maps_npz, **{k: v.astype(np.float16) for k, v in side_maps.items()})
         res.artifacts += [(p, "regenerable") for p in (block, smooth)]
-        res.artifacts += [(mean, "keep"), (mask_p, "keep"), (log, "keep")]
+        res.artifacts += [(maps_npz, "keep"), (mean, "keep"), (mask_p, "keep"), (log, "keep")]
         for d in (ref, rep):
-            res.artifacts += [(p, "keep") for p in (d / "melodic_IC.nii.gz", d / "melodic_mix")]
-            res.artifacts += [(p, "regenerable") for p in d.rglob("*") if p.is_file()
-                              and p.name not in ("melodic_IC.nii.gz", "melodic_mix")]  # fmt: skip
+            res.artifacts += [(p, "keep") for p in (d / "melodic_mix",) if p.is_file()]
+            res.artifacts += [(p, "regenerable") for p in d.rglob("*")
+                              if p.is_file() and p.name != "melodic_mix"]  # fmt: skip
         for side in sides:
-            res.artifacts += [(zmaps[side], "keep")]
-            res.artifacts += [(p, "regenerable") for p in (work / side).rglob("*.nii.gz")
-                              if p != zmaps[side]]  # fmt: skip
+            res.artifacts += [(p, "regenerable") for p in (work / side).rglob("*.nii.gz")]
         res.provenance["prep"] = {"first_volume": start, "smooth_fwhm_mm": SMOOTH_FWHM,
                                   "blur": "3dBlurInMask", "mask": "3dAutomask of the mean"}  # fmt: skip
         res.provenance["ref"] = {"tool": "melodic", "args": ["--nobet", "--Oall", "-m mask"],
                                  "version": _melodic_version()}  # fmt: skip
+        if ref_failed:
+            res.provenance["ref"]["failed"] = ref_failed
         res.provenance["ffs"] = {"tool": "ffs_ica", **ffs_version(), "sides": json.dumps(sides)}
         return res
 

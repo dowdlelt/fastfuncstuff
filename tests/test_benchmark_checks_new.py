@@ -687,3 +687,93 @@ def test_segment_runs_ffs_only_without_matlab(tmp_path, monkeypatch):
     res = chk.run({}, {"anat/t1.nii.gz": t1}, tmp_path / "w", "cpu")
     assert calls == ["ffs_segment"] and chk.with_reference is False
     assert [t[0] for t in res.timings] == ["ffs"] and "reference" not in res.metrics
+
+
+def _melodic_fake(monkeypatch, *, singular: bool):
+    """Fake the AFNI prep, MELODIC and ffs_ica calls of the melodic check; log the calls."""
+    from pathlib import Path
+
+    import nibabel as nib
+
+    from fastfuncstuff.benchmark.checks import melodic as mel
+
+    calls: list[list[str]] = []
+    rng = np.random.default_rng(1)
+
+    def arg(cmd, flag):
+        return cmd[cmd.index(flag) + 1]
+
+    def fake_timed(cmd, cwd, log, **kw):
+        cmd = [str(c) for c in cmd]
+        calls.append(cmd)
+        shape = (8, 8, 6)
+        if cmd[0] in ("3dTcat", "3dTstat", "3dAutomask", "3dBlurInMask"):
+            n_t = 120 if cmd[0] in ("3dTcat", "3dBlurInMask") else 1
+            data = (np.ones(shape) if cmd[0] == "3dAutomask" else
+                    1000 + rng.normal(0, 5, (*shape, n_t)))  # fmt: skip
+            nib.Nifti1Image(data.astype(np.float32), np.eye(4)).to_filename(arg(cmd, "-prefix"))
+        elif cmd[0] == "melodic":
+            out = Path(arg(cmd, "-o"))
+            if singular:
+                with open(log, "a") as f:
+                    f.write("\ninv(): matrix is singular\n")
+                return 1.0
+            out.mkdir(parents=True, exist_ok=True)
+            k = int(arg(cmd, "-d")) if "-d" in cmd else 5
+            ic = rng.normal(size=(*shape, k)).astype(np.float32)
+            nib.Nifti1Image(ic, np.eye(4)).to_filename(out / "melodic_IC.nii.gz")
+            np.savetxt(out / "melodic_mix", rng.normal(size=(120, k)))
+        else:  # ffs_ica
+            d = Path(arg(cmd, "-prefix")).parent / "ica.ica" / "ffs_outputs"
+            d.mkdir(parents=True, exist_ok=True)
+            k = int(arg(cmd, "-num_comps")) if "-num_comps" in cmd else 4
+            z = rng.normal(size=(*shape, k)).astype(np.float32)
+            nib.Nifti1Image(z, np.eye(4)).to_filename(d / "ica_run01_ica_zmaps.nii.gz")
+        return 1.0
+
+    monkeypatch.setattr(mel, "timed", fake_timed)
+    monkeypatch.setattr(mel, "_melodic_version", lambda: "test")
+    return calls
+
+
+def _melodic_input(tmp_path):
+    import nibabel as nib
+
+    img = tmp_path / "sub-01_task-rest_bold.nii.gz"
+    data = (1000 + np.random.default_rng(0).normal(0, 5, (8, 8, 6, 120))).astype(np.float32)
+    nib.Nifti1Image(data, np.eye(4)).to_filename(img)
+    return {img.name: img}
+
+
+def test_melodic_keeps_every_side_compactly(tmp_path, monkeypatch):
+    from fastfuncstuff.benchmark.checks.melodic import MelodicCheck, maps_from_npz
+
+    _melodic_fake(monkeypatch, singular=False)
+    chk = MelodicCheck()
+    chk.curation = {}
+    res = chk.run({}, _melodic_input(tmp_path), tmp_path / "w", "cpu")
+    keep = [p for p, r in res.artifacts if r == "keep"]
+    # No 4D NIfTI comes back; the npz holds every side, enough to rescore.
+    assert not [p for p in keep if p.name in ("melodic_IC.nii.gz", "ica_run01_ica_zmaps.nii.gz")]
+    npz = next(p for p in keep if p.name == "maps.npz")
+    assert maps_from_npz(npz, "ref").shape == (5, 8 * 8 * 6)
+    assert maps_from_npz(npz, "ref_repeat").shape == (5, 8 * 8 * 6)
+    assert maps_from_npz(npz, "ffs").shape == (5, 8 * 8 * 6)
+    assert maps_from_npz(npz, "ffs_default").shape == (4, 8 * 8 * 6)
+    assert "matched_r_median_ffs" in res.metrics["reference"]
+
+
+def test_melodic_singular_reference_scores_ffs_alone(tmp_path, monkeypatch):
+    from fastfuncstuff.benchmark.checks.melodic import MelodicCheck
+
+    calls = _melodic_fake(monkeypatch, singular=True)
+    chk = MelodicCheck()
+    chk.curation = {}
+    res = chk.run({}, _melodic_input(tmp_path), tmp_path / "w", "cpu")
+    assert sum(c[0] == "melodic" for c in calls) == 1  # no repeat after a failed first run
+    ffs_calls = [c for c in calls if "fastfuncstuff" in " ".join(c) or c[0] == "ffs_ica"]
+    assert len(ffs_calls) == 1 and "-num_comps" not in ffs_calls[0]
+    assert "reference" not in res.metrics
+    assert res.metrics["intrinsic"]["n_comp_ffs_default"] == 4
+    assert res.provenance["ref"]["failed"] == "inv(): matrix is singular"
+    assert [t[0] for t in res.timings] == ["ffs_default"]
