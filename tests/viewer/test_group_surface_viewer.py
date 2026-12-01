@@ -100,6 +100,9 @@ def test_alpha_rule_sizes_each_hemisphere_from_its_own_group_table(group, sessio
     _threshold(session, key, 0.002)
     _, table = session.clusterize(key, min_voxels=1, alpha=0.05)
     assert "lh ≥" in table.size_rule and "rh ≥" in table.size_rule
+    # The rule asked for, in both hemispheres: a per-cluster alpha once overwrote it
+    # after the first hemisphere, so rh was sized at lh's last cluster's alpha.
+    assert table.size_rule.startswith("α 0.05 →")
     from fastfuncstuff.stats.clustsim import clustsim_min_size
     from fastfuncstuff.surface.statmap import load_surface_data
 

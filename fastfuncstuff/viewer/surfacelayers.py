@@ -252,15 +252,16 @@ def surface_clusterize(layer, sld: SurfaceLayerData, hemis_geometry, *, min_voxe
             peak_v = ids[np.argmax(np.abs(vals[ids]))]
             w = np.abs(vals[ids])
             com = (mid[ids] * w[:, None]).sum(0) / max(w.sum(), 1e-12)
-            alpha = _cluster_alpha(table, pthr, a_mm2)
-            if alpha is not None:
-                alphas_seen.append(alpha)
-            found.append((nvox, hemi, ids, a_mm2, peak_v, mid[peak_v], com, alpha,
+            # Not ``alpha``: that is the requested rule, still needed by the next hemisphere.
+            c_alpha = _cluster_alpha(table, pthr, a_mm2)
+            if c_alpha is not None:
+                alphas_seen.append(c_alpha)
+            found.append((nvox, hemi, ids, a_mm2, peak_v, mid[peak_v], com, c_alpha,
                           float(vals[peak_v]), float(vals[ids].mean())))  # fmt: skip
         dropped.reshape(-1)[rm.voxels_of(vdropped)] = True
         sld.clusters[hemi] = (lab, vdropped)
     clusters = []
-    for i, (nvox, hemi, ids, a_mm2, _pv, peak_xyz, com, alpha, peak, mean) in enumerate(
+    for i, (nvox, hemi, ids, a_mm2, _pv, peak_xyz, com, c_alpha, peak, mean) in enumerate(
         sorted(found, key=lambda x: -x[3]), start=1
     ):
         labels.reshape(-1)[sld.maps[hemi].voxels_of(ids)] = i
@@ -277,7 +278,7 @@ def surface_clusterize(layer, sld: SurfaceLayerData, hemis_geometry, *, min_voxe
                 cm,
                 tuple(float(x) for x in com),
                 mean,
-                alpha,
+                c_alpha,
                 area_mm2=a_mm2,
             )  # fmt: skip
         )
