@@ -20,11 +20,14 @@ __all__ = ["combine_run_masks"]
 
 
 def combine_run_masks(
-    masks: list[np.ndarray], means: list[np.ndarray] | None = None, clfrac: float = 0.5
+    masks: list[np.ndarray], means: list[np.ndarray] | None = None, clfrac: float = 0.0
 ) -> tuple[np.ndarray, np.ndarray | None, float]:
     """``(mask, meanall, clip)``: runs' masks intersected, then clipped on the mean.
 
-    ``clfrac`` 0 skips the clip (coverage AND cortex only); ``clip`` is the level used.
+    ``clfrac`` 0 (the default) skips the clip: a vertex with data in every run is in,
+    and a weak one is left to the statistics -- on real 7T-style slabs the clip cut
+    dark-but-usable cortex (tSNR ~38 against 69 kept), half of ventral temporal
+    cortex once intersected over a group. ``clip`` is the level used.
     """
     stack = np.stack([np.asarray(m).reshape(-1) > 0 for m in masks])
     mask: np.ndarray = np.asarray(stack.all(axis=0))

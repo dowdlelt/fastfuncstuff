@@ -450,8 +450,8 @@ def project_to_surface(
       with ``"none"``;
     * ``.coverage.shape.gii`` -- the smallest share of the footprint inside the EPI in
       any frame and depth; ``.mask.shape.gii`` -- cortex label (when the mesh has one)
-      AND full coverage; ``.mean.shape.gii`` -- the temporal mean (what a cross-run
-      mask clips on);
+      AND some depth read in every frame (data, however partial); ``.mean.shape.gii``
+      -- the temporal mean;
     * ``.white/.pial/.midthickness.surf.gii`` -- the target's vertices placed in THIS
       subject (scanner mm): the geometry smoothing, cluster areas and display need.
 
@@ -543,7 +543,11 @@ def project_to_surface(
                 save_gifti_data(path, values[k], {**meta, "depth": f"{f:g}"})
                 written.append(path)
         cover = cov.min(axis=0)  # (K, V) is already the min over frames
-        mask = cover > 0.99
+        # Any data is data: a vertex is in when some depth read inside the EPI in
+        # every frame, so its series has no holes. A weak or partly covered vertex
+        # is left to the statistics (the fold already averages only the reads
+        # that landed); dropping it here would only make group masks smaller.
+        mask = cov.max(axis=0) > 0
         if t.cortex is not None:
             mask &= t.cortex
         shapes = (

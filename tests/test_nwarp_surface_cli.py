@@ -183,7 +183,7 @@ def test_several_targets_in_one_pass_ship_their_geometry_and_mask(world, tmp_pat
     mask, _ = load_gifti_data(f"{prefix}.tpl-test.lh.mask.shape.gii")
     keep = np.zeros(len(mask), bool)
     keep[world["keep"]] = True
-    np.testing.assert_array_equal(mask > 0, keep)  # cortex label AND (full) coverage
+    np.testing.assert_array_equal(mask > 0, keep)  # cortex label AND data
 
 
 def test_subject_and_template_found_by_name_in_subjects_dir(world, tmp_path, monkeypatch):
@@ -221,7 +221,8 @@ def _half_fov(world, tmp_path, value=100.0):
 
 def test_partly_covered_vertices_keep_their_level_and_leave_the_mask(world, tmp_path):
     """A footprint poking out of the slab is the mean of the reads INSIDE it, not that
-    mean diluted by the zeros nwarp returns outside; the mask still drops it."""
+    mean diluted by the zeros nwarp returns outside -- and it is data, so it stays in
+    the mask; only a vertex nothing read leaves it."""
     world["src"] = _half_fov(world, tmp_path)
     prefix = _run(world, tmp_path)
     data, _ = load_gifti_data(f"{prefix}.native.lh.func.gii")
@@ -233,7 +234,12 @@ def test_partly_covered_vertices_keep_their_level_and_leave_the_mask(world, tmp_
     assert np.abs(data[part] - 100.0).max() < 0.5
     assert np.abs(data[cover == 1] - 100.0).max() < 1e-3
     assert (cover[(data == 0).all(axis=1)] == 0).all()  # nothing read: 0, not a stray value
-    assert not mask[part].any() and mask[cover == 1].all()
+    # In the mask exactly where something was read (coverage is the worst depth's
+    # share, so a vertex can read 0 there and still have data from its other depths).
+    read = (data != 0).any(axis=1)
+    assert mask[part].all() and mask[cover == 1].all()
+    np.testing.assert_array_equal(mask > 0, read)
+    assert (~read).sum() > 10
 
 
 def test_default_output_is_the_equal_weight_mean_of_five_depths(world, tmp_path):
