@@ -189,6 +189,7 @@ ffs_util_resample = "fastfuncstuff.cli.util_resample:main"
 ffs_util_shiftcorr = "fastfuncstuff.cli.util_shiftcorr:main"
 ffs_util_spikehunt = "fastfuncstuff.cli.util_spikehunt:main"
 ffs_util_tcorr = "fastfuncstuff.cli.util_tcorr:main"
+ffs_util_tproject = "fastfuncstuff.cli.util_tproject:main"
 ffs_util_updatedof = "fastfuncstuff.cli.util_updatedof:main"
 # Stats / utility tools
 ffs_spatial_xcorr = "fastfuncstuff.cli.spatial_xcorr:main"

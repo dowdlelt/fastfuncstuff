@@ -85,22 +85,10 @@ class LocalAcfCheck(Check):
             raise NotApplicableError(
                 f"{nt} residual volumes < {MIN_TIMEPOINTS} (3dLocalACF minimum)"
             )
-        if nt > MAX_TIMEPOINTS:
-            resid_sub = work / f"resid_{MAX_TIMEPOINTS}.nii.gz"
-            timed(
-                [
-                    "3dTcat",
-                    "-overwrite",
-                    "-prefix",
-                    str(resid_sub),
-                    f"{resid}[0..{MAX_TIMEPOINTS - 1}]",
-                ],
-                work,
-                log,
-            )
-            res.artifacts.append((resid_sub, "regenerable"))
-            resid = resid_sub
-
+        # The model is fitted on the whole run; both tools read only its first
+        # MAX_TIMEPOINTS residual volumes, through a selector rather than a 3dTcat copy.
+        resid_in = f"{resid}[0..{MAX_TIMEPOINTS - 1}]" if nt > MAX_TIMEPOINTS else str(resid)
+        nt = min(nt, MAX_TIMEPOINTS)
         threads = cpu_threads()
         ref_dir, ffs_dir = work / "ref", work / "ffs"
         ref_dir.mkdir(exist_ok=True)
@@ -109,7 +97,7 @@ class LocalAcfCheck(Check):
 
         if self.with_reference:
             t_ref = timed_cached(
-                ["3dLocalACF", "-nbhd", NBHD, "-mask", str(mask), "-input", str(resid), "-prefix", str(ref_out)],
+                ["3dLocalACF", "-nbhd", NBHD, "-mask", str(mask), "-input", resid_in, "-prefix", str(ref_out)],
                 ref_dir / "fit.timing.json", [ref_out], work, log,
                 timeout_s=self.timeout_s, env={"OMP_NUM_THREADS": str(threads)},
             )  # fmt: skip
@@ -123,7 +111,7 @@ class LocalAcfCheck(Check):
 
         t_ffs = timed(
             ["ffs_util_localstat", "-stat", "ACF", "-nbhd", NBHD, "-mask", str(mask),
-             "-input", str(resid), "-prefix", str(ffs_out), "-device", device],
+             "-input", resid_in, "-prefix", str(ffs_out), "-device", device],
             work, log, timeout_s=self.timeout_s,
         )  # fmt: skip
         res.timings.append(("ffs", device.split(",")[0], t_ffs, ffs_threads(device)))

@@ -6,7 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from fastfuncstuff.benchmark.workers import core_slots, cpu_cores, default_workers, thread_env
+from fastfuncstuff.benchmark.workers import (
+    core_slots,
+    cpu_cores,
+    default_workers,
+    ram_workers,
+    thread_env,
+)
 from fastfuncstuff.benchmark.worklist import Worklist
 
 
@@ -410,3 +416,11 @@ def test_slots_stay_inside_one_l3_domain(tmp_path):
     # Wider than any domain: plain core count, no crash.
     assert default_workers(cores, 12, None, domains) == 1
     assert l3_domains(cores, str(tmp_path / "nowhere")) == [cores]
+
+
+def test_ram_workers_fits_the_pool_to_memory(monkeypatch):
+    monkeypatch.delenv("FFS_BENCH_GB_PER_WORKER", raising=False)
+    assert ram_workers(128 * 7 / 8) == 11  # the 128 GB pod: 14 workers x 4 OOM'd
+    assert ram_workers(5.0) == 1
+    monkeypatch.setenv("FFS_BENCH_GB_PER_WORKER", "8")
+    assert ram_workers(112.0) == 14

@@ -26,6 +26,7 @@ from .qwarp import QwarpCheck
 from .reml import RemlCheck
 from .segment import SegmentCheck
 from .slicetime import SlicetimeCheck
+from .tproject import TprojectCheck
 from .warp_mni import WarpMniCheck
 from .warp_pair import WarpPairCheck
 
@@ -53,6 +54,7 @@ CHECKS: dict[str, type[Check]] = {
         BbrCheck,
         DeconvolveCheck,
         GroupCheck,
+        TprojectCheck,
     )
 }
 

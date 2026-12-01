@@ -760,6 +760,91 @@ def cgroup_cpu_quota(
     return None
 
 
+def cgroup_memory_headroom(
+    proc_cgroup: str = "/proc/self/cgroup", root: str = "/sys/fs/cgroup"
+) -> int | None:
+    """Bytes this process's container can still allocate, or ``None`` if unlimited.
+
+    A pod's memory limit is invisible to ``psutil.virtual_memory()``, which reports
+    the whole node: on a 64-CPU EPYC pod every bench worker sized its chunks from the
+    node's RAM and the pod was OOM-killed. Reads cgroup v2 ``memory.max`` minus
+    ``memory.current`` at every level up to the root (the tightest binds), counting
+    inactive page cache as free, since the kernel reclaims it before an OOM kill.
+    """
+    try:
+        with open(proc_cgroup) as fh:
+            lines = [ln.strip().split(":", 2) for ln in fh if ln.count(":") >= 2]
+    except OSError:
+        return None
+
+    def _read(path: str) -> str | None:
+        try:
+            with open(path) as fh:
+                return fh.read()
+        except OSError:
+            return None
+
+    def _headroom(d: str, limit_f: str, usage_f: str) -> int | None:
+        lim, use = _read(os.path.join(d, limit_f)), _read(os.path.join(d, usage_f))
+        if lim is None or use is None or lim.strip() == "max":
+            return None
+        try:
+            limit, usage = int(lim), int(use)
+        except ValueError:
+            return None
+        if limit >= 1 << 60:  # v1 spells "unlimited" as a huge page-aligned number
+            return None
+        cache = 0
+        for ln in (_read(os.path.join(d, "memory.stat")) or "").splitlines():
+            key, _, val = ln.partition(" ")
+            if key in ("inactive_file", "total_inactive_file"):
+                cache = int(val)
+        return max(0, limit - usage + cache)
+
+    def _walk(base: str, rel: str, limit_f: str, usage_f: str) -> int | None:
+        best: int | None = None
+        parts = [seg for seg in rel.split("/") if seg]
+        for depth in range(len(parts), -1, -1):
+            h = _headroom(os.path.join(base, *parts[:depth]), limit_f, usage_f)
+            if h is not None and (best is None or h < best):
+                best = h
+        return best
+
+    for hier, controllers, rel in lines:
+        if hier == "0" and controllers == "":
+            return _walk(root, rel, "memory.max", "memory.current")
+    for _hier, controllers, rel in lines:
+        if "memory" in controllers.split(","):
+            base = os.path.join(root, "memory")
+            if os.path.isdir(base):
+                return _walk(base, rel, "memory.limit_in_bytes", "memory.usage_in_bytes")
+    return None
+
+
+def host_memory_available() -> int:
+    """Bytes of host RAM this process may use: the least of what the OS reports free,
+    the container's headroom (:func:`cgroup_memory_headroom`) and ``FFS_MAX_RAM_GB``.
+
+    ``FFS_MAX_RAM_GB`` is a per-process budget for jobs sharing one machine (the bench
+    hands each parallel worker its share). It bounds new allocations; it does not
+    subtract what this process already holds.
+    """
+    try:
+        import psutil
+
+        avail = int(psutil.virtual_memory().available)
+    except ImportError:
+        avail = 128 * 1024**3
+    if (headroom := cgroup_memory_headroom()) is not None:
+        avail = min(avail, headroom)
+    if cap := os.environ.get("FFS_MAX_RAM_GB"):
+        try:
+            avail = min(avail, int(float(cap) * 1024**3))
+        except ValueError:
+            pass
+    return avail
+
+
 # Ceiling on the automatic thread count. Our CPU work is many short parallel steps on
 # volumes of ~1e6 voxels, which stop scaling long before a big server runs out of
 # cores: on an EPYC 9555 pod (64-CPU quota) blipflip took 26.8 / 19.8 / 17.5 / 18.2 /

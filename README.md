@@ -212,6 +212,7 @@ Tools marked *(beta)* are working but less tested; *(experimental)* means explor
 | `ffs_bsds` | Bayesian switching dynamical systems on ROI time series (dynamic brain states; Taghia 2018 / Cai 2024). |
 | `ffs_spatial_xcorr` | Spatial cross-correlation matrix between two 4D volumes within a mask, with optimal matching and consistency metrics. |
 | `ffs_util_tcorr` | Voxel-to-voxel temporal correlation between datasets on one grid (`3dTcorrelate` for N inputs, one r-map per pair). |
+| `ffs_util_tproject` | Nuisance projection in one pass (`3dTproject`, plus automask, percent-signal scaling and run concatenation): per-run polort, regressors, passband, censoring; a design matrix as the nuisance gives GLM residuals (`3dDeconvolve -errts`). |
 
 ### Viewing and inspection
 

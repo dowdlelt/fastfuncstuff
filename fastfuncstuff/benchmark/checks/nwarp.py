@@ -192,6 +192,13 @@ class NwarpCheck(Check):
                    "-affine", "-cost", "lpa", "-source_automask", "-prefix", str(t1_mni_aff),
                    "-1Dmatrix_save", str(t12mni), "-device", device], work, log)  # fmt: skip
         if not (mni_warp.exists() and mni_warpinv.exists()):
+            if not t1_mni_aff.exists():
+                # A finished unit prunes the image but keeps the matrix, so a rerun gets
+                # here without it. Rebuild from the saved matrix instead of refitting
+                # (ffs_allineate is not bit-reproducible and t12mni is part of the chain).
+                timed(["3dAllineate", "-overwrite", "-source", str(t1_2mm), "-master", str(mni_2mm),
+                       "-1Dmatrix_apply", str(t12mni), "-final", "wsinc5",
+                       "-prefix", str(t1_mni_aff)], work, log)  # fmt: skip
             timed(["3dQwarp", "-overwrite", "-base", str(mni_2mm), "-source", str(t1_mni_aff),
                    "-minpatch", "35", "-maxlev", "1", "-iwarp", "-prefix", str(mni_pref)], work, log)  # fmt: skip
 
