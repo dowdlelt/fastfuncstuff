@@ -101,12 +101,9 @@ def default_max_reads(device=None, host: bool = True) -> int:
     dev = device or torch.device("cpu")
     n = get_available_memory(dev, empty_cache=False) // BYTES_PER_READ
     if host:
-        try:
-            import psutil
+        from ..utils import host_memory_available
 
-            n = min(n, int(0.5 * psutil.virtual_memory().available) // HOST_BYTES_PER_CELL)
-        except ImportError:  # pragma: no cover - psutil is a dependency of the toolbox
-            pass
+        n = min(n, int(0.5 * host_memory_available()) // HOST_BYTES_PER_CELL)
     return int(np.clip(n, 200_000, 60_000_000))
 
 

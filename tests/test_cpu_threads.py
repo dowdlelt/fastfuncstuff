@@ -18,7 +18,9 @@ from fastfuncstuff import utils
 from fastfuncstuff.cli_utils import setup_device
 from fastfuncstuff.utils import (
     cgroup_cpu_quota,
+    cgroup_memory_headroom,
     configure_torch_backends,
+    host_memory_available,
     resolve_cpu_threads,
 )
 
@@ -122,6 +124,51 @@ def test_cgroup_unlimited_or_absent_is_none(tmp_path):
     proc, root = _fake_cgroup_v2(tmp_path, "/a", {"/a": "max 100000\n"})
     assert cgroup_cpu_quota(proc, root) is None
     assert cgroup_cpu_quota(str(tmp_path / "missing"), root) is None
+
+
+def _fake_memcg_v2(tmp_path, rel, files):
+    """A cgroup v2 tree: ``files`` maps a path under the root to {filename: text}."""
+    root = tmp_path / "cg"
+    (root / rel.strip("/")).mkdir(parents=True)
+    for sub, entries in files.items():
+        for name, text in entries.items():
+            (root / sub.strip("/") / name).write_text(text)
+    proc = tmp_path / "proc_cgroup"
+    proc.write_text(f"0::{rel}\n")
+    return str(proc), str(root)
+
+
+def test_cgroup_memory_headroom_counts_inactive_cache_as_free(tmp_path):
+    gib = 1024**3
+    proc, root = _fake_memcg_v2(tmp_path, "/kube/pod", {
+        "/kube/pod": {"memory.max": f"{128 * gib}\n", "memory.current": f"{100 * gib}\n",
+                      "memory.stat": f"anon 1\ninactive_file {20 * gib}\n"},
+    })  # fmt: skip
+    assert cgroup_memory_headroom(proc, root) == 48 * gib
+
+
+def test_cgroup_memory_tightest_ancestor_binds(tmp_path):
+    gib = 1024**3
+    proc, root = _fake_memcg_v2(tmp_path, "/kube/pod", {
+        "/kube/pod": {"memory.max": "max\n", "memory.current": f"{gib}\n"},
+        "/kube": {"memory.max": f"{16 * gib}\n", "memory.current": f"{10 * gib}\n"},
+    })  # fmt: skip
+    assert cgroup_memory_headroom(proc, root) == 6 * gib
+
+
+def test_cgroup_memory_unlimited_or_absent_is_none(tmp_path):
+    proc, root = _fake_memcg_v2(tmp_path, "/a", {"/a": {"memory.max": "max\n",
+                                                        "memory.current": "5\n"}})  # fmt: skip
+    assert cgroup_memory_headroom(proc, root) is None
+    assert cgroup_memory_headroom(str(tmp_path / "missing"), root) is None
+
+
+def test_host_memory_available_honours_ffs_max_ram_gb(monkeypatch):
+    monkeypatch.setattr(utils, "cgroup_memory_headroom", lambda: None)
+    monkeypatch.setenv("FFS_MAX_RAM_GB", "0.5")
+    assert host_memory_available() <= 1024**3 // 2
+    monkeypatch.setattr(utils, "cgroup_memory_headroom", lambda: 1000)
+    assert host_memory_available() == 1000
 
 
 def test_cgroup_v1_quota_is_read(tmp_path):

@@ -29,6 +29,28 @@ THREAD_VARS = (
     "ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS",  # ANTs
 )
 
+# RAM per parallel worker. Reference tools (AFNI, FSL, 3dQwarp) take what they need
+# regardless of any budget, so the worker count itself has to fit the machine: 14 workers
+# on a 128 GB EPYC pod were OOM-killed (2026-12-01). Override with FFS_BENCH_GB_PER_WORKER.
+GB_PER_WORKER = 10.0
+RAM_SHARE = 7 / 8  # leave the rest for the parent, page cache and the OS
+
+
+def ram_budget_gb() -> float:
+    """Host RAM the whole pool may use: ``FFS_BENCH_RAM_GB`` if set (a pod whose limit
+    the cgroup files do not show), else what ``utils.host_memory_available`` sees now."""
+    if gb := os.environ.get("FFS_BENCH_RAM_GB"):
+        return float(gb) * RAM_SHARE
+    from ..utils import host_memory_available
+
+    return host_memory_available() / 1024**3 * RAM_SHARE
+
+
+def ram_workers(ram_gb: float, gb_per_worker: float | None = None) -> int:
+    """How many workers ``ram_gb`` holds at ``gb_per_worker`` each (at least one)."""
+    per = gb_per_worker or float(os.environ.get("FFS_BENCH_GB_PER_WORKER") or GB_PER_WORKER)
+    return max(1, int(ram_gb // per))
+
 
 def allowed_cpus() -> set[int]:
     """Logical CPUs this process may run on. macOS has no affinity mask (and Apple Silicon
@@ -196,7 +218,8 @@ def launch(argv: list[str], workers: int | None, threads: int, device: str, max_
     cores = full_cpu_cores()
     quota = cgroup_cpu_quota()
     domains = l3_domains(cores)
-    n = workers or default_workers(cores, threads, quota, domains)
+    ram_gb = ram_budget_gb()
+    n = workers or min(default_workers(cores, threads, quota, domains), ram_workers(ram_gb))
     if quota is not None and n * threads > quota:
         raise SystemExit(f"{n} x {threads} threads exceeds the CPU quota of {quota:g}")
     slots = core_slots(cores, n, threads, domains)
@@ -208,11 +231,13 @@ def launch(argv: list[str], workers: int | None, threads: int, device: str, max_
             flush=True,
         )
     share = math.ceil(max_units / n) if max_units < 10**9 else max_units
-    # The MATLAB memory guard is per process; split the host's budget between workers.
-    matlab_gb = float(os.environ.get("FFS_MATLAB_MAX_GB") or 160) / n
+    # The MATLAB guard and ffs's chunk sizing (FFS_MAX_RAM_GB) are per process; split the
+    # pool's RAM between workers so n of them cannot together outgrow the machine.
+    worker_gb = ram_gb / n
+    matlab_gb = min(float(os.environ.get("FFS_MATLAB_MAX_GB") or 160) / n, worker_gb)
     print(
-        f"{n} workers x {threads} threads (quota {quota or 'none'}, {len(cores)} cores in "
-        f"{len(domains)} L3 domains)",
+        f"{n} workers x {threads} threads, {worker_gb:.1f} GB each (quota {quota or 'none'}, "
+        f"{len(cores)} cores in {len(domains)} L3 domains, {ram_gb:.0f} GB for the pool)",
         flush=True,
     )
 
@@ -222,6 +247,7 @@ def launch(argv: list[str], workers: int | None, threads: int, device: str, max_
             **os.environ,
             **thread_env(threads),
             "FFS_MATLAB_MAX_GB": f"{matlab_gb:g}",
+            "FFS_MAX_RAM_GB": f"{worker_gb:.1f}",
             "FFS_BENCH_WORKER": f"{i}/{n}",
             "FFS_BENCH_CPUS": ",".join(map(str, cpus)),
             "PYTHONUNBUFFERED": "1",

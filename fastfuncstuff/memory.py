@@ -242,8 +242,8 @@ def get_available_memory(
     - For GPU: free memory as the *driver* reports it (so memory held by other
       processes on the card is excluded), plus this process's cached-but-
       unallocated blocks, times gpu_safety_factor (default 50%)
-    - For CPU: Queries actual system RAM via psutil, uses cpu_safety_factor (default 75%)
-    - For MPS: Uses unified memory estimate based on system RAM
+    - For CPU and MPS: host RAM from ``utils.host_memory_available`` (psutil, capped by
+      a container memory limit and ``FFS_MAX_RAM_GB``), times cpu_safety_factor (75%)
     """
     config = get_memory_config()
 
@@ -267,27 +267,14 @@ def get_available_memory(
             return int(free * safety_factor)
         except Exception:
             return 2 * 1024**3
-    elif device.type == "mps":
-        if safety_factor is None:
-            safety_factor = config.cpu_safety_factor
-        try:
-            import psutil
-
-            available_gb = psutil.virtual_memory().available / (1024**3)
-            return int(available_gb * 1024**3 * safety_factor)
-        except ImportError:
-            return int(8 * 1024**3 * safety_factor)
     else:
+        # CPU and MPS (unified memory) both draw on host RAM; the helper also honours
+        # a container's memory limit and the per-process FFS_MAX_RAM_GB budget.
+        from .utils import host_memory_available
+
         if safety_factor is None:
             safety_factor = config.cpu_safety_factor
-        try:
-            import psutil
-
-            mem = psutil.virtual_memory()
-            available_bytes = mem.available
-            return int(available_bytes * safety_factor)
-        except ImportError:
-            return int(128 * 1024**3 * safety_factor)
+        return int(host_memory_available() * safety_factor)
 
 
 # --- host huge pages ---------------------------------------------------------
