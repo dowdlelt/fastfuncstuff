@@ -84,7 +84,10 @@ def build_parser() -> FfsArgumentParser:
     )
     inp.add_argument(
         "-mask",
-        help="Analysis mask.  Default: every voxel nonzero in at least one input.",
+        help="Analysis mask.  Default: every voxel (or vertex) with data in every "
+        "input, i.e. nonzero and finite in all of them.  A 0 is where a subject has "
+        "no data (outside its brain mask or slab), and testing it as a value would "
+        "pull the group mean toward zero.  Note that 3dttest++ uses the union.",
     )
     inp.add_argument(
         "-surf_geom",
@@ -543,13 +546,33 @@ def run(args) -> None:
         if mask_vol.shape != shape:
             raise ValueError(f"mask grid {mask_vol.shape} differs from the data {shape}")
         mask = mask_vol != 0
-    else:
-        mask = np.zeros(shape, dtype=bool)
-        for vols in vols_a + vols_b:
-            mask |= vols[0][0] != 0
+    # Where an input is 0 (or not finite) it has no data -- outside that subject's
+    # brain mask, slab or surface coverage -- and a 0 entered as data pulls the mean
+    # toward zero there. So the default is the intersection, not 3dttest++'s union.
+    covered = np.ones(shape, dtype=bool)
+    for vols in vols_a + vols_b:
+        for v, _ in vols:
+            covered &= (v != 0) & np.isfinite(v)
+    unit = "vertices" if surface else "voxels"
+    if not args.mask:
+        mask = covered
+        if args.verb:
+            union = np.zeros(shape, dtype=bool)
+            for vols in vols_a + vols_b:
+                union |= vols[0][0] != 0
+            print(f"[ffs_group] mask: {int(mask.sum())} {unit} with data in every input "
+                  f"({int(union.sum())} in any)", file=sys.stderr)  # fmt: skip
+    elif args.verb and (gaps := int((mask & ~covered).sum())):
+        print(f"[ffs_group] note: {gaps} {unit} in -mask lack data (0 or not finite) "
+              "in at least one input; those zeros enter the test as values",
+              file=sys.stderr)  # fmt: skip
     n_vox = int(mask.sum())
     if n_vox == 0:
-        raise ValueError("empty mask")
+        raise ValueError(
+            "empty mask"
+            if args.mask
+            else f"no {unit} have data in every input (pass -mask to choose the region)"
+        )
     geom = _geometry(args, surface, dsets_a[0][0], ref_img, mask)
 
     # MEMA's REML wants float64 (on MPS that means the CPU: linalg_device).

@@ -320,3 +320,35 @@ def test_mema_refuses_etac_blur(tmp_path, capsys):
         main(["-model", "mema", "-setA", *map(str, paths), "-brick", "0", "-etac",
               "-etac_blur", "0", "4", "-prefix", str(tmp_path / "x"), "-device", "cpu"])  # fmt: skip
     assert "OLS-only" in capsys.readouterr().err
+
+
+def test_default_mask_is_where_every_input_has_data(tmp_path, capsys):
+    """A subject with no data in a region (0 there: its slab missed it) must not
+    enter the test there as a value of 0 -- the union mask once let it pull the
+    group mean toward zero. With -mask the region is the user's, and they are told."""
+    rng = np.random.default_rng(1)
+    shape = (6, 5, 4)
+    paths = []
+    for i in range(6):
+        vol = rng.standard_normal(shape) + 2.0
+        if i == 0:
+            vol[0] = 0.0  # this subject's slab ends before the first slice
+        if i == 1:
+            vol[1, 0, 0] = np.nan
+        p = tmp_path / f"s{i}.nii.gz"
+        save_nifti(vol.astype(np.float32), p, affine=np.eye(4))
+        paths.append(p)
+    out = tmp_path / "m.nii.gz"
+    main(["-setA", *map(str, paths), "-prefix", str(out), "-device", "cpu", "-verb", "1"])
+    res = np.asarray(nib.load(out).dataobj)
+    assert np.all(res[0] == 0) and np.all(res[1, 0, 0] == 0)
+    assert np.all(res[2:, ..., 0] != 0)
+    assert np.all(np.isfinite(res))
+    n_in = res[..., 0].size - shape[1] * shape[2] - 1
+    assert f"mask: {n_in} voxels with data in every input" in capsys.readouterr().err
+
+    full = tmp_path / "full.nii.gz"
+    save_nifti(np.ones(shape, np.float32), full, affine=np.eye(4))
+    main(["-setA", *map(str, paths), "-mask", str(full), "-prefix", str(tmp_path / "k"),
+          "-device", "cpu", "-verb", "1"])  # fmt: skip
+    assert f"{shape[1] * shape[2] + 1} voxels in -mask lack data" in capsys.readouterr().err
