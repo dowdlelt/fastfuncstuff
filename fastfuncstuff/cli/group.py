@@ -648,7 +648,7 @@ def run(args) -> None:
         print(
             f"[ffs_group] {args.model} {kind}: {la} n={design.n_a}"
             + (f", {lb} n={design.n_b}" if design.two_sets else "")
-            + f", {n_vox} voxels{cov}",
+            + f", {n_vox} {unit}{cov}",
             file=sys.stderr,
         )
 
@@ -668,7 +668,7 @@ def run(args) -> None:
             bricks = to_z_bricks(bricks)
         if args.verb and args.mema_reml != "never":
             n_bad = int((~fit.converged).sum())
-            msg = f"[ffs_group] REML on {int(fit.reml.sum())}/{n_vox} voxels"
+            msg = f"[ffs_group] REML on {int(fit.reml.sum())}/{n_vox} {unit}"
             if n_bad:
                 msg += f"; {n_bad} did not converge in 200 iterations and keep the moments tau^2"
             print(msg, file=sys.stderr)
