@@ -34,6 +34,8 @@ from fastfuncstuff.laminar.devein import (
 from fastfuncstuff.laminar.experiment import (
     bayesian_parameter_average,
     depth_inclusion_probabilities,
+    drive_model_names,
+    drive_model_targets,
     drive_priors,
     faes_priors,
     fit_independent,
@@ -95,6 +97,8 @@ __all__ = [
     "depth_inclusion_probabilities",
     "depth_bin_centres",
     "estimate_depth_psf",
+    "drive_model_names",
+    "drive_model_targets",
     "drive_priors",
     "faes_priors",
     "fit_independent",

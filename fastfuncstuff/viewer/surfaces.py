@@ -627,8 +627,10 @@ class SurfaceStore:
 
     def save_roi(self, stem: str | Path, grid=None) -> list[Path]:
         """Write the highlight as an ROI: ``STEM.?h.label`` per hemisphere, plus
-        ``STEM.nii.gz`` -- the cortex it spans, white to pial -- when a ``(affine,
-        shape)`` grid is given.
+        ``STEM.?h.nii.gz`` -- the cortex it spans, white to pial -- when a ``(affine,
+        shape)`` grid is given. Each volume carries its hemisphere like its label, so
+        either file says where it was drawn; a bilateral highlight writes a pair per
+        hemisphere.
 
         FreeSurfer labels -- zero-based vertex ids, coordinates on white in
         tkregister space, as ``mri_label2label`` writes them -- so FreeSurfer,
@@ -659,10 +661,12 @@ class SurfaceStore:
             from fastfuncstuff.io.afni import save_nifti
 
             affine, shape = grid
-            vol = self.highlight_mask(affine, shape)
-            path = Path(f"{stem}.nii.gz")
-            save_nifti(vol.astype(np.int16), path, affine=np.asarray(affine, np.float64))
-            written.append(path)
+            for label in list(written):
+                hemi = label.name.removesuffix(".label").rsplit(".", 1)[-1]
+                vol = self.highlight_mask(affine, shape, hemis=(hemi,))
+                path = Path(f"{stem}.{hemi}.nii.gz")
+                save_nifti(vol.astype(np.int16), path, affine=np.asarray(affine, np.float64))
+                written.append(path)
         return written
 
     def load_roi(self, path: str | Path, mode: str = "add") -> str:
@@ -748,8 +752,11 @@ class SurfaceStore:
         )
         return res
 
-    def highlight_mask(self, affine: np.ndarray, shape: tuple[int, int, int]) -> np.ndarray:
-        """Voxels of a grid that the highlighted cortex fills, white to pial.
+    def highlight_mask(
+        self, affine: np.ndarray, shape: tuple[int, int, int], hemis: tuple[str, ...] | None = None
+    ) -> np.ndarray:
+        """Voxels of a grid that the highlighted cortex fills, white to pial (``hemis``:
+        only those hemispheres' highlight; default all).
 
         On a closed mesh (any FreeSurfer surface) these are the ribbon voxels the
         highlighted vertices *own* (surface.ribbon) -- the projection's own
@@ -764,7 +771,7 @@ class SurfaceStore:
         open_hemis = {}
         for hemi, mask in self.highlight.items():
             h = self.hemis.get(hemi)
-            if h is None or not mask.any():
+            if h is None or not mask.any() or (hemis is not None and hemi not in hemis):
                 continue
             if "pial" in h.states and is_closed(h.faces):
                 rm = self.ribbon_map(hemi, shape, affine)

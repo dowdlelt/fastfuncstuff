@@ -158,6 +158,25 @@ def test_multiecho_mean_and_params(tmp_path):
     assert params.shape == (echo1.shape[0], 6)
 
 
+
+def test_save_median_ignores_a_spike_volume_the_mean_does_not(tmp_path):
+    """-save_median (autoproc's -xrun_ref median lane): one bright volume moves the
+    mean, not the median."""
+    base = _blob()
+    series = base.expand(5, *base.shape).clone()
+    series[2] *= 4.0
+    src = tmp_path / "in.nii.gz"
+    _write(src, series)
+    med, mean = tmp_path / "med.nii.gz", tmp_path / "mean.nii.gz"
+    main(["-input", str(src), "-save_median", str(med), "-save_mean", str(mean),
+          "-device", "cpu", "-verb", "0"])  # fmt: skip
+    m, _ = load_image(str(med))
+    a, _ = load_image(str(mean))
+    peak = float(base.max())
+    assert abs(float(m.max()) - peak) < 0.05 * peak
+    assert float(a.max()) > 1.4 * peak
+
+
 def test_multiecho_requires_reg_echo(tmp_path):
     """Multiple inputs without -reg_echo is an error."""
     import pytest

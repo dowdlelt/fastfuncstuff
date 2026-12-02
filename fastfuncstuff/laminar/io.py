@@ -229,6 +229,114 @@ def _duration_pair(duration: float | Sequence[float]) -> tuple[float, float]:
     return pair
 
 
+def _check_curves(c: DepthCurves, min_coverage: float) -> None:
+    if c.coverage is not None and (c.coverage < min_coverage).any():
+        raise ValueError(
+            f"ROI {c.name}: some depths were read only {100 * c.coverage.min():.0f}% "
+            "inside the EPI; a cut depth profile cannot be fitted"
+        )
+    if np.abs(c.values).mean() > 10:
+        raise ValueError(
+            f"ROI {c.name}: curves look like data units, not percent change "
+            "(rerun ffs_deconvolve without -dont_scale)"
+        )
+
+
+def _spec_for(k, tr, starts, *, n_neuronal, TE, B0, p0, dtype) -> ModelSpec:
+    base_p0 = p0 if p0 is not None else P0()
+    if abs(B0 - 7.0) > 1e-6 and (base_p0.R2s_t, base_p0.R2s_v, base_p0.R2s_d, base_p0.r0v, base_p0.r0d) == (
+        _P0_7T.R2s_t, _P0_7T.R2s_v, _P0_7T.R2s_d, _P0_7T.r0v, _P0_7T.r0d
+    ):  # fmt: skip
+        import warnings
+
+        warnings.warn(
+            f"B0 = {B0:g} T scales only the susceptibility term of the BOLD equation; the "
+            "relaxation rates (R2s_t/v/d) and the intravascular slopes (r0v/r0d) are still "
+            "the 7 T values of Havlicek & Uludag (2020). Pass a P0 with that field's values.",
+            stacklevel=3,
+        )
+    return ModelSpec(
+        N=n_neuronal, K=k, n_inputs=2, n_mod=1, TE=TE, B0=B0, TR=tr, dtype=dtype,
+        dt=_microtime_step(tr, starts),
+        p0=base_p0,  # e.g. pipeline.reference_p0(): the driver's baselines
+    )  # fmt: skip
+
+
+def one_condition_data(
+    curves: DepthCurves,
+    *,
+    duration: float,
+    n_neuronal: int = 3,
+    delay_seconds: float | None = 0.0,
+    TE: float = 0.028,
+    B0: float = 7.0,
+    min_coverage: float = 0.99,
+    p0=None,
+    dtype: torch.dtype = torch.float64,
+) -> LaminarData:
+    """One condition's curves of one ROI, for the single-event (drive) model space.
+
+    The same layout as one block of :func:`two_condition_data`: a zero baseline row,
+    masked, then the response, with the event ``start`` seconds before the first sample.
+    There is no padding, because there is no second response to relax towards, and the
+    modulatory input column is kept but all zero, so the parameter structure is the
+    published one and every downstream function reads it unchanged.
+    """
+    _check_curves(curves, min_coverage)
+    data = one_condition_batch(
+        curves.values[None], curves.times, duration=duration, n_neuronal=n_neuronal,
+        delay_seconds=delay_seconds, TE=TE, B0=B0, p0=p0, dtype=dtype,
+    )  # fmt: skip
+    data.y = data.y[0]
+    data.meta.update({"roi": curves.name, "hemi": curves.hemi})
+    return data
+
+
+def one_condition_batch(
+    values: np.ndarray,
+    times: np.ndarray,
+    *,
+    duration: float,
+    n_neuronal: int = 3,
+    delay_seconds: float | None = 0.0,
+    TE: float = 0.028,
+    B0: float = 7.0,
+    p0=None,
+    dtype: torch.dtype = torch.float64,
+) -> LaminarData:
+    """:func:`one_condition_data` for many regions sharing one design, ``values``
+    ``(B, n_times, K)`` with depth 1 (deepest) first."""
+    t = np.asarray(times, float)
+    tr, (start, _) = _scan_interval(t, t)
+    if values.shape[1] != len(t):
+        raise ValueError(
+            f"curves of {values.shape[1]} samples do not match a time grid of {len(t)}"
+        )
+    dur = float(duration)
+    if dur <= 0:
+        raise ValueError(f"the event duration must be positive, got {dur:g}")
+    n_b, _, k = values.shape
+    y = np.concatenate([np.zeros((n_b, 1, k)), values[:, :, ::-1]], axis=1)
+    rows = np.ones(y.shape[1], bool)
+    rows[0] = False
+    spec = _spec_for(k, tr, (start,), n_neuronal=n_neuronal, TE=TE, B0=B0, p0=p0, dtype=dtype)
+    from fastfuncstuff.laminar.integrate import build_input
+
+    n_micro = int(round(y.shape[1] * tr / spec.dt))
+    # The modulatory column stays empty: one condition has nothing to modulate.
+    u = build_input(spec, [[], [tr - start]], [[], [dur]], n_micro)
+    kwargs = {} if delay_seconds is None else {"delay_seconds": float(delay_seconds)}
+    return LaminarData(
+        y=torch.as_tensor(y, dtype=dtype),
+        rows=torch.as_tensor(rows),
+        u=u,
+        spec=spec,
+        integrate_kwargs=kwargs,
+        meta={"TR": tr, "K": k, "block": y.shape[1], "gap": 0, "start": (start,),
+              "n_conditions": 1},
+    )  # fmt: skip
+
+
 def two_condition_data(
     first: DepthCurves,
     second: DepthCurves,
@@ -258,16 +366,7 @@ def two_condition_data(
     for c in (first, second):
         if c.values.shape[1] != first.values.shape[1]:
             raise ValueError("the two conditions have different numbers of depths")
-        if c.coverage is not None and (c.coverage < min_coverage).any():
-            raise ValueError(
-                f"ROI {c.name}: some depths were read only {100 * c.coverage.min():.0f}% "
-                "inside the EPI; a cut depth profile cannot be fitted"
-            )
-        if np.abs(c.values).mean() > 10:
-            raise ValueError(
-                f"ROI {c.name}: curves look like data units, not percent change "
-                "(rerun ffs_deconvolve without -dont_scale)"
-            )
+        _check_curves(c, min_coverage)
     # The two may be sampled over different WINDOWS (a 3 s and a 10 s stimulus need
     # different lengths of response); the spacing and the start are checked downstream.
     data = two_condition_batch(
@@ -366,23 +465,9 @@ def two_condition_batch(
     rows[1:block] = True
     rows[block + gap + 1 :] = True  # the rest is the second response, whatever its length
 
-    base_p0 = p0 if p0 is not None else P0()
-    if abs(B0 - 7.0) > 1e-6 and (base_p0.R2s_t, base_p0.R2s_v, base_p0.R2s_d, base_p0.r0v, base_p0.r0d) == (
-        _P0_7T.R2s_t, _P0_7T.R2s_v, _P0_7T.R2s_d, _P0_7T.r0v, _P0_7T.r0d
-    ):  # fmt: skip
-        import warnings
-
-        warnings.warn(
-            f"B0 = {B0:g} T scales only the susceptibility term of the BOLD equation; the "
-            "relaxation rates (R2s_t/v/d) and the intravascular slopes (r0v/r0d) are still "
-            "the 7 T values of Havlicek & Uludag (2020). Pass a P0 with that field's values.",
-            stacklevel=2,
-        )
-    spec = ModelSpec(
-        N=n_neuronal, K=k, n_inputs=2, n_mod=1, TE=TE, B0=B0, TR=tr, dtype=dtype,
-        dt=_microtime_step(tr, (start_a, start_b)),
-        p0=base_p0,  # e.g. pipeline.reference_p0(): the driver's baselines
-    )  # fmt: skip
+    spec = _spec_for(
+        k, tr, (start_a, start_b), n_neuronal=n_neuronal, TE=TE, B0=B0, p0=p0, dtype=dtype
+    )
     from fastfuncstuff.laminar.integrate import build_input
 
     # Row i is read at i * tr. The first response sample is row 1 (after the zero
@@ -415,7 +500,14 @@ def two_condition_batch(
         u=u,
         spec=spec,
         integrate_kwargs=kwargs,
-        meta={"TR": tr, "K": k, "block": block, "gap": gap, "start": (start_a, start_b)},
+        meta={
+            "TR": tr,
+            "K": k,
+            "block": block,
+            "gap": gap,
+            "start": (start_a, start_b),
+            "n_conditions": 2,
+        },
     )
 
 
@@ -451,6 +543,8 @@ __all__ = [
     "DepthCurves",
     "LaminarData",
     "model_kernel",
+    "one_condition_batch",
+    "one_condition_data",
     "pick_roi",
     "read_depth_psf",
     "read_iresp_by_k",

@@ -251,6 +251,10 @@ class Options:
     # time) or "moco" (each anchor's runs registered as one short series with
     # ffs_moco -stack; aligned ds004539's thin slabs better). Same matrices out.
     xrun_method: str = "allineate"
+    # The image that estimates cross-run and cross-session alignment (the
+    # "primary lane"): "auto" = the SBRef when every run's is the moco base, else
+    # the post-moco max; or a fixed sbref / mean / max / min / median.
+    xrun_ref: str = "auto"
     xrun_nonlin: bool = False
     xfmap_nonlin: bool = False
     xses_nonlin: bool = False
@@ -470,6 +474,11 @@ class PlanRun:
     # The DISTORTED forward image of this run's fmap group (its blip_up input) —
     # the xrun base, since blip_half undistorts *after* xrun in the chain.
     fmap_forward: str | None = None
+    # The run fmap_forward was borrowed from, when that is its raw 4D BOLD (no
+    # SBRef). The emitter then uses this run's post-moco image instead, so the
+    # field, the xrun base and the run's own moco all share one frame (raw volume 0
+    # or a median of the uncorrected series do not).
+    fmap_forward_donor: PlanRun | None = field(default=None, repr=False, compare=False)
     # The session's reference fmap id — the common (undistorted) grid that the
     # cross-fmap alignment and the per-run premeans land on. Set for EVERY run of
     # a session that has fieldmaps, including one with no fieldmap of its own:
@@ -786,8 +795,8 @@ def _fmap_for_run(
     return None, False
 
 
-def _borrowed_forward(fg: FmapGroup, bold_runs: list[BoldRun]) -> str | None:
-    """The run rep that stands in as this fieldmap's forward (blip-up) image.
+def _borrowed_forward(fg: FmapGroup, bold_runs: list[BoldRun]) -> BoldRun | None:
+    """The run whose image stands in as this fieldmap's forward (blip-up) image.
 
     The one it was acquired NEXT TO in time — the nearest run at-or-after the
     fieldmap (a fieldmap is normally run just before the block it covers, the
@@ -812,8 +821,8 @@ def _borrowed_forward(fg: FmapGroup, bold_runs: list[BoldRun]) -> str | None:
     if ft is not None and timed:
         following = [b for b in timed if b.acq_time >= ft]  # type: ignore[operator]
         pool = following or timed
-        return str(min(pool, key=lambda b: abs(b.acq_time - ft)).rep)  # type: ignore[operator]
-    return str(mine[0].rep)
+        return min(pool, key=lambda b: abs(b.acq_time - ft))  # type: ignore[operator]
+    return mine[0]
 
 
 def build_warp_chain(pr: PlanRun, opt: Options, multi_session: bool) -> list[str]:
@@ -926,6 +935,7 @@ def build_plan(subject: Subject, opt: Options) -> Plan:
         # fieldmap, since a GRE acquisition is not an EPI and has no distorted
         # mate at all.
         forward_by_fmap: dict[str, str] = {}
+        donor_by_fmap: dict[str, BoldRun] = {}
         if has_fmaps:
             for fg in sess.fmaps:
                 if fg.forward_path is not None:
@@ -933,8 +943,11 @@ def build_plan(subject: Subject, opt: Options) -> Plan:
                     continue
                 borrowed = _borrowed_forward(fg, sess.bold_runs)
                 if borrowed is not None:
-                    forward_by_fmap[fg.fmap_id] = borrowed
+                    forward_by_fmap[fg.fmap_id] = str(borrowed.rep)
+                    if borrowed.sbref_path is None:
+                        donor_by_fmap[fg.fmap_id] = borrowed
         ref_fmap_id = ref_fmap.fmap_id if ref_fmap is not None else None
+        session_runs: list[PlanRun] = []
         for bold in sess.bold_runs:
             fmap, inherited = (
                 _fmap_for_run(bold, sess.fmaps, ref_fmap) if has_fmaps else (None, False)
@@ -963,8 +976,18 @@ def build_plan(subject: Subject, opt: Options) -> Plan:
                 ),
             )
             pr.warp_chain = build_warp_chain(pr, opt, multi_session)
-            runs.append(pr)
+            session_runs.append(pr)
+        by_bold = {id(pr.bold): pr for pr in session_runs}
+        for pr in session_runs:
+            donor = donor_by_fmap.get(pr.fmap.fmap_id) if pr.fmap is not None else None
+            pr.fmap_forward_donor = by_bold[id(donor)] if donor is not None else None
+        runs += session_runs
 
+    if opt.xrun_ref == "sbref" and not (runs and all(pr.use_sbref for pr in runs)):
+        raise ValueError(
+            "-xrun_ref sbref needs an SBRef for every run, used as the moco base "
+            "(-moco_ref sbref, no -medic); pick mean, median, max or min instead."
+        )
     families = detect_families([pr.bold for pr in runs], opt.family_overrides)
     label_of = {m: fam.label for fam in families for m in fam.members}
     for pr in runs:

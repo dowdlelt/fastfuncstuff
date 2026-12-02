@@ -400,7 +400,9 @@ def test_chain_files_are_produced_in_script():
 def test_paired_fmap_supplies_its_own_forward_image():
     """A self-contained AP/PA pair corrects itself: blipflip gets BOTH inputs from
     fmap/, and that forward image (not a data run's rep) is the xrun base — the
-    distorted space the field was estimated in."""
+    distorted space the field was estimated in. The base is blipflip's
+    _padphase[0], the forward exactly as estimated: often a short 4D series, which
+    nothing can align to (ffs_moco -stack refused it outright)."""
     fmap = FmapGroup(
         "SM",
         "run01",
@@ -416,8 +418,14 @@ def test_paired_fmap_supplies_its_own_forward_image():
     assert "-blip_down /bids/fmap/dir-PA_epi.nii.gz" in s
     # Every run's xrun base is the fmap's forward image, not its own rep.
     bases = set(re.findall(r'XRUNBASE\[[^\]]+\]="([^"]*)"', s))
-    assert bases == {"/bids/fmap/dir-AP_epi.nii.gz"}
-    assert "/bids/fmap/dir-AP_epi.nii.gz" in s.split("stage04")[0]  # preflight-checked
+    assert bases == {"stage04.blip.ses-SM.fmap-run01_padphase.nii$FMT[0]"}
+    # written by stage04, before stage06 reads it
+    assert "-save_pad_phase" in _stage04(s)
+    assert s.index("# ============================ stage04") < s.index(
+        "# ============================ stage06"
+    )
+    preflight = s[: s.index("# ============================ stage0")]
+    assert "/bids/fmap/dir-AP_epi.nii.gz" in preflight  # preflight-checked
 
 
 def test_fieldmap_jacobian_rides_every_application_of_the_blip_warp():
@@ -1828,8 +1836,16 @@ def test_borrowed_forward_is_the_run_acquired_next_to_the_fieldmap():
 
     # ...and stage04 pairs blipflip with THAT image, not with the group's first
     # run in scan order (the emitter used to re-derive it and disagree).
-    st4 = _stage04(write_script(plan, "wd", bids_root="/bids"))
-    assert "-blip_up /bids/sub-X/ses-01/func/sub-X_ses-01_task-fncloc_run-1_bold.nii.gz" in st4
+    # These runs have no SBRef, so it is that run's post-moco mean, not its raw 4D.
+    script = write_script(plan, "wd", bids_root="/bids")
+    st4 = _stage04(script)
+    assert '-blip_up \\"stage02.moco.ses-01.task-fncloc.run-1_mean.nii$FMT\\"' in st4
+    assert "_bold.nii.gz" not in st4
+
+    # The xrun base is the same run's post-moco (max-lane) image: same frame as the
+    # field, and a 3D image -- -xrun_method moco's -stack refused the raw 4D BOLD.
+    bases = {ln for ln in script.splitlines() if ln.startswith("XRUNBASE[")}
+    assert bases and all('="stage02.moco.ses-01.task-fncloc.run-1_max.nii$FMT"' in b for b in bases)
 
     # No AcquisitionTime anywhere: fall back to the first intended run.
     for r in runs:
@@ -3467,8 +3483,13 @@ def test_stage04_writes_a_before_after_distortion_stack(tmp_path):
     subj = Subject("X", [Session("01", [_b0_run("01", "foo", "1")], [fmap])])
     s = write_script(build_plan(subj, Options()), "wd", bids_root="/bids")
     st4 = _stage04(s)
-    assert "stage04.identity.aff12.1D" in st4
-    assert 'qc_tcat "stage04.QC.blip.ses-01.fmap-b0.nii.gz" "uncorrected corrected"' in st4
+    # No SBRef: the anchor is the run's post-moco mean, 3D and on the corrected grid,
+    # so it is its own "before" (no identity resample of a raw 4D series).
+    assert "identity.aff12" not in st4
+    assert (
+        'qc_tcat "stage04.QC.blip.ses-01.fmap-b0.nii.gz" "uncorrected corrected" '
+        '"stage02.moco.ses-01.task-foo.run-1_mean.nii$FMT"'
+    ) in st4
     assert '"stage04.blip.ses-01.fmap-b0_mean.nii$FMT"' in st4
     assert (
         subprocess.run(  # noqa: S603
@@ -4325,6 +4346,36 @@ def test_xrun_method_moco_stacks_each_anchors_runs_into_one_call():
     assert "-stack_matrices" not in default and "ffs_allineate -batch" in default
     if shutil.which("bash"):
         assert subprocess.run(["bash", "-n"], input=s, text=True).returncode == 0
+
+
+def test_xrun_ref_picks_the_lane_that_estimates_cross_run_alignment():
+    """-xrun_ref fixes the estimating lane: source AND (no-fmap / borrowed-fmap)
+    base, so both sides are the same post-moco reduction."""
+    runs = [_run("01", "foo", str(i)) for i in (1, 2)]
+    subj = Subject("X", [Session("01", runs)])
+    for ref, want in (("auto", "max"), ("mean", "mean"), ("min", "min"), ("median", "median")):
+        s = write_script(build_plan(subj, Options(xrun_ref=ref)), "wd", bids_root="/bids")
+        assert 'XRUNBASE[01:foo:2]="stage02.moco.ses-01.task-foo.run-1_' + want in s
+        stage = s[s.index("== stage06: cross-run") : s.index("== QC: cross-run")]
+        assert f'-source \\"${{MOCO_{want.upper()}[$k]}}\\"' in stage
+    # median is a lane of its own: moco writes it and the session mean takes its median
+    s = write_script(build_plan(subj, Options(xrun_ref="median")), "wd", bids_root="/bids")
+    assert '-save_median \\"${mstem}_median.nii$FMT\\"' in s
+    assert "stage07.sesmean.ses-01.src-median" in s and "-median" in s
+    plain = write_script(build_plan(subj, Options()), "wd", bids_root="/bids")
+    assert "-save_median" not in plain and "src-median" not in plain
+    if shutil.which("bash"):
+        assert subprocess.run(["bash", "-n"], input=s, text=True).returncode == 0
+    # fieldmap borrowed from a run without an SBRef: the base follows the lane too
+    timed = [_timed_run("foo", "1", "13:48:59"), _timed_run("foo", "2", "13:58:00")]
+    fmap = _fmap("01", "LR", [(r.task, r.run) for r in timed], pe="i-")
+    plan = build_plan(Subject("X", [Session("01", timed, [fmap])]), Options(xrun_ref="mean"))
+    s = write_script(plan, "wd", bids_root="/bids")
+    bases = [ln for ln in s.splitlines() if ln.startswith("XRUNBASE[")]
+    assert bases and all(b.endswith('run-1_mean.nii$FMT"') for b in bases)
+    # an SBRef that is not there cannot lead
+    with pytest.raises(ValueError, match="-xrun_ref sbref"):
+        build_plan(subj, Options(xrun_ref="sbref"))
 
 
 def test_glm_qc_gets_the_tissue_classes_this_pipeline_built():

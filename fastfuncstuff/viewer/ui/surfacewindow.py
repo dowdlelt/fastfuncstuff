@@ -1572,11 +1572,11 @@ class SurfaceWindow(QtWidgets.QWidget):
             self.depth_label.setText("nothing is highlighted")
             return
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save the highlight as an ROI (STEM.?h.label + STEM.nii.gz)", "roi"
+            self, "Save the highlight as an ROI (STEM.?h.label + STEM.?h.nii.gz)", "roi"
         )
         if path:
             self._dispatch(SaveSurfaceRoi(path))
-            self.depth_label.setText(f"saved {Path(path).name}.?h.label + .nii.gz")
+            self.depth_label.setText(f"saved {Path(path).name}.?h.label + .?h.nii.gz")
 
     def _load_roi(self) -> None:
         from fastfuncstuff.viewer.vocab import LoadSurfaceRoi

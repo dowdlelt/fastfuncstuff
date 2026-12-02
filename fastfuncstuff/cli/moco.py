@@ -93,6 +93,7 @@ _TEMPORAL_REDUCTIONS: tuple[tuple[str, str], ...] = (
     ("save_mean", "mean"),
     ("save_max", "max"),
     ("save_min", "min"),
+    ("save_median", "median"),
 )
 
 # Sentinel for `-save_weight` given with no value: derive the paths from -prefix.
@@ -756,6 +757,17 @@ def parse_args(
         help="Save the temporal MIN of the corrected series (min_{prefix} with no "
         "value): 0 wherever ANY volume lost the voxel, so >0 is exactly the region "
         "with complete data for every timepoint.",
+    )
+    out_group.add_argument(
+        "-save_median",
+        dest="save_median",
+        nargs="?",
+        const=_MEAN_FROM_PREFIX,
+        default=None,
+        metavar="PREFIX",
+        help="Save the temporal MEDIAN of the corrected series (median_{prefix} "
+        "with no value): like the mean, but a few spiking or badly corrected "
+        "volumes do not move it.",
     )
     # --- MotSim nuisance regressors ---
     ms_group = parser.add_argument_group("MotSim regressors (Patriat et al. 2017)")
@@ -1505,6 +1517,10 @@ def _reduce_time(series: torch.Tensor, which: str) -> torch.Tensor:
         return series.amax(dim=0)
     if which == "min":
         return series.amin(dim=0)
+    if which == "median":
+        from fastfuncstuff.processing.censor import afni_median
+
+        return afni_median(series, dim=0)
     return series.mean(dim=0)
 
 
@@ -1541,6 +1557,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
             "save_mean",
             "save_max",
             "save_min",
+            "save_median",
             "1Dfile",
             "1Dmatrix_save",
             "dfile",
@@ -1561,7 +1578,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     if not _any_output:
         print(
             "Error: no outputs requested. Give at least one of -prefix, "
-            "-save_mean, -save_max, -save_min, -1Dfile, -1Dmatrix_save, -dfile, "
+            "-save_mean, -save_max, -save_min, -save_median, -1Dfile, -1Dmatrix_save, -dfile, "
             "-maxdisp1D, -iterfile, -enorm, -fd, -outcount, -censor, -qc.",
             file=sys.stderr,
         )
