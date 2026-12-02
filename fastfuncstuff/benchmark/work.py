@@ -101,6 +101,10 @@ def gpu_busy(device: str, min_free_gb: float = 6.0, util_pct: float = 20.0) -> s
 
     if not device.startswith("cuda"):
         return None
+    if os.environ.get("FFS_BENCH_SHARE_GPU"):
+        # Parallel lanes of one study share the card on purpose: the other lane's unit is
+        # not someone else's fit (a melodic lane would otherwise wait out a physio lane).
+        return None
     idx = device.split(",")[1] if "," in device else "0"
     q = ["nvidia-smi", f"--id={idx}", "--query-gpu=utilization.gpu,memory.used,memory.total",
          "--format=csv,noheader,nounits"]  # fmt: skip
