@@ -1828,8 +1828,16 @@ def test_borrowed_forward_is_the_run_acquired_next_to_the_fieldmap():
 
     # ...and stage04 pairs blipflip with THAT image, not with the group's first
     # run in scan order (the emitter used to re-derive it and disagree).
-    st4 = _stage04(write_script(plan, "wd", bids_root="/bids"))
-    assert "-blip_up /bids/sub-X/ses-01/func/sub-X_ses-01_task-fncloc_run-1_bold.nii.gz" in st4
+    # These runs have no SBRef, so it is that run's post-moco mean, not its raw 4D.
+    script = write_script(plan, "wd", bids_root="/bids")
+    st4 = _stage04(script)
+    assert '-blip_up \\"stage02.moco.ses-01.task-fncloc.run-1_mean.nii$FMT\\"' in st4
+    assert "_bold.nii.gz" not in st4
+
+    # The xrun base is the same run's post-moco (max-lane) image: same frame as the
+    # field, and a 3D image -- -xrun_method moco's -stack refused the raw 4D BOLD.
+    bases = {ln for ln in script.splitlines() if ln.startswith("XRUNBASE[")}
+    assert bases and all('="stage02.moco.ses-01.task-fncloc.run-1_max.nii$FMT"' in b for b in bases)
 
     # No AcquisitionTime anywhere: fall back to the first intended run.
     for r in runs:
@@ -3467,8 +3475,13 @@ def test_stage04_writes_a_before_after_distortion_stack(tmp_path):
     subj = Subject("X", [Session("01", [_b0_run("01", "foo", "1")], [fmap])])
     s = write_script(build_plan(subj, Options()), "wd", bids_root="/bids")
     st4 = _stage04(s)
-    assert "stage04.identity.aff12.1D" in st4
-    assert 'qc_tcat "stage04.QC.blip.ses-01.fmap-b0.nii.gz" "uncorrected corrected"' in st4
+    # No SBRef: the anchor is the run's post-moco mean, 3D and on the corrected grid,
+    # so it is its own "before" (no identity resample of a raw 4D series).
+    assert "identity.aff12" not in st4
+    assert (
+        'qc_tcat "stage04.QC.blip.ses-01.fmap-b0.nii.gz" "uncorrected corrected" '
+        '"stage02.moco.ses-01.task-foo.run-1_mean.nii$FMT"'
+    ) in st4
     assert '"stage04.blip.ses-01.fmap-b0_mean.nii$FMT"' in st4
     assert (
         subprocess.run(  # noqa: S603

@@ -898,14 +898,33 @@ def _moco_mean(pr: PlanRun) -> str:
     return _moco_reduction(pr, LANE_MEAN)
 
 
+def _fmap_forward_image(pr: PlanRun, lane: str = LANE_MEAN) -> str:
+    """The DISTORTED forward image of this run's fmap group: the fmap's own mate,
+    a borrowed SBRef, or -- when the borrowed run has no SBRef -- that run's
+    post-moco ``lane`` image (may hold ``$FMT``). Never a raw 4D BOLD: tools
+    collapse that differently (blipflip a median, allineate volume 0), so the
+    field and the xrun base would sit in different frames."""
+    donor = pr.fmap_forward_donor
+    if donor is not None:
+        return _moco_reduction(donor, lane)
+    if pr.fmap_forward is not None:
+        return pr.fmap_forward
+    # No intended run in this plan to borrow from: this run stands in itself.
+    return str(pr.bold.sbref_path) if pr.bold.sbref_path else _moco_reduction(pr, lane)
+
+
+def _sh_path(path: str) -> str:
+    """A path as one shell word; our own ``$FMT`` names must still expand."""
+    return f'"{path}"' if "$" in path else shlex.quote(path)
+
+
 def _xrun_base(pr: PlanRun, session_first: PlanRun, lane: str = LANE_MEAN) -> str | None:
     """Base image for this run's xrun alignment, or None if it needs no xrun.
 
     Fieldmap-anchored: the group's DISTORTED forward (blip_up) — blip_half
     undistorts *after* xrun in the chain, so xrun stays in distorted space. That
-    forward image is already ``BoldRun.rep``, i.e. the SBRef when one exists, so
-    the fieldmap path has always had an SBRef base; what the lane changes is the
-    *source* it is matched against.
+    forward image is the SBRef when one exists; borrowed from a run without one,
+    it is that run's post-moco ``lane`` image (:func:`_fmap_forward_image`).
     Fieldmap session, run with no usable fieldmap (PE direction rules the
     reference field out): the reference group's UNdistorted forward image. Its chain has no
     blip_half, so this is the one base that still lands it on the session's common
@@ -916,7 +935,7 @@ def _xrun_base(pr: PlanRun, session_first: PlanRun, lane: str = LANE_MEAN) -> st
     if "wxrun_lin" not in pr.warp_chain:
         return None
     if pr.fmap is not None:
-        return pr.fmap_forward
+        return _fmap_forward_image(pr, lane)
     if pr.ref_fmap_id is not None:
         return _ref_blip_forward(pr)
     return _run_level(session_first, lane)  # first-run anchor
@@ -2384,10 +2403,10 @@ def _stage_blip(plan: Plan, script_stem: str) -> str:
         # else the borrowed rep the plan picked for the group (the run acquired
         # next to the fieldmap — NOT this loop's representative run, which is
         # whichever one the group dict happened to see first).
-        up = pr.fmap_forward or pr.bold.rep
+        up = _fmap_forward_image(pr)
         blip_jobs.append(
             [
-                f"-blip_up {shlex.quote(str(up))}",
+                f"-blip_up {_sh_path(up)}",
                 f"-blip_down {shlex.quote(str(pr.fmap.reverse_path))}",
                 f"-pe_dir {pe}",
                 ro,
@@ -2413,12 +2432,8 @@ def _qc_distortion(prs: list[PlanRun]) -> str:
     fitted (``_inputs``); its corrected counterpart is blipflip's own
     ``_unwarped``. A GRE fieldmap gets a before/after stack of the EPI it
     corrected, on the same grid: a field with the wrong sign or scale shows as
-    the brain stretching instead of settling.
-
-    The "before" image is the anchor through an identity matrix with -save_mean,
-    the same ffs_nwarp read that makes the corrected one, so the pair differs only
-    by the warp. A 3-D anchor is its own before image."""
-    lines: list[str] = []
+    the brain stretching instead of settling. The anchor is 3D on the corrected
+    image's grid, so it is its own before image."""
     calls = []
     for pr in prs:
         assert pr.fmap is not None
@@ -2434,25 +2449,11 @@ def _qc_distortion(prs: list[PlanRun]) -> str:
                 _qc_call(qc + "_inputs", [(f"{pair}[0]", "blip_up"), (f"{pair}[1]", "blip_down")])
             )
             continue
-        src = str(pr.fmap_forward or pr.bold.rep)  # what stage04 corrected, either lane
-        before = f"{st}_before.nii$FMT"
-        if _n_volumes(src) > 1:
-            tmp = f"{st}_before_tmp.nii$FMT"
-            if not lines:
-                lines += [
-                    'ident="stage04.identity.aff12.1D"',
-                    '[ -f "$ident" ] || printf \'1 0 0 0 0 1 0 0 0 0 1 0\\n\' > "$ident"',
-                ]
-            lines.append(
-                f'[ -f "{before}" ] || {{ ffs_nwarp -source {shlex.quote(src)} '
-                f'-master {shlex.quote(src)} -nwarp "$ident" -save_mean "{before}" '
-                f'-prefix "{tmp}" -device "$DEVICE" && rm -f "{tmp}"; }}'
-            )
-        else:
-            before = src
+        # The 3D image stage04 corrected (see _fmap_forward_image), already on
+        # the corrected image's grid.
+        before = _fmap_forward_image(pr)
         calls.append(_qc_call(qc, [(before, "uncorrected"), (_fmap_forward(pr), "corrected")]))
-    head = "\n".join(lines) + "\n" if lines else ""
-    return head + _qc_block("distortion", calls)
+    return _qc_block("distortion", calls)
 
 
 def _blip_b0(pr: PlanRun, st: str) -> str:
@@ -2480,7 +2481,7 @@ def _blip_b0(pr: PlanRun, st: str) -> str:
     assert fmap is not None
     pe = _fmap_pe(pr)
     axis = "".join(c for c in pe if c.isalpha()) or "j"
-    epi = pr.fmap_forward or str(pr.bold.rep)
+    epi = _fmap_forward_image(pr)  # 3D: an SBRef or a post-moco mean
     readout = fmap.readout if fmap.readout is not None else pr.bold.json.get("TotalReadoutTime")
     if readout is None:
         return (
@@ -2501,7 +2502,7 @@ def _blip_b0(pr: PlanRun, st: str) -> str:
         [
             *src,
             f"-magnitude {mags}" if mags else "",
-            f"-epi {shlex.quote(epi)}",
+            f"-epi {_sh_path(epi)}",
             f"-pe_dir {pe}",
             f"-readout {readout}",
             "-te " + " ".join(f"{t:g}" for t in fmap.te_ms) if fmap.te_ms else "",
@@ -2510,55 +2511,21 @@ def _blip_b0(pr: PlanRun, st: str) -> str:
             '-device "$DEVICE"',
         ],
     )
-    # A static warp is applied identically to every volume, so collapsing before
-    # or after it gives the same image — but only ffs_nwarp can collapse, so a 4-D
-    # anchor pays for a full warped timeseries it then throws away. A 3-D anchor
-    # (the SBRef case, and most fieldmap datasets have one) warps straight to the
-    # mean with no intermediate at all.
-    if _n_volumes(epi) > 1:
-        tmp = f"{st}_unwarped.nii$FMT"
-        mean = _ffs(
-            "ffs_nwarp",
-            [
-                f"-source {shlex.quote(epi)}",
-                f"-master {shlex.quote(epi)}",
-                f'-nwarp "{st}_warp.nii$FMT"',
-                f"-jac {axis}",
-                f'-save_mean "{st}_mean.nii$FMT"',
-                f'-prefix "{tmp}"',
-                '-device "$DEVICE"',
-            ],
-        )
-        mean += f'\n  rm -f "{tmp}"'
-    else:
-        mean = _ffs(
-            "ffs_nwarp",
-            [
-                f"-source {shlex.quote(epi)}",
-                f"-master {shlex.quote(epi)}",
-                f'-nwarp "{st}_warp.nii$FMT"',
-                f"-jac {axis}",
-                f'-prefix "{st}_mean.nii$FMT"',
-                '-device "$DEVICE"',
-            ],
-        )
+    mean = _ffs(
+        "ffs_nwarp",
+        [
+            f"-source {_sh_path(epi)}",
+            f"-master {_sh_path(epi)}",
+            f'-nwarp "{st}_warp.nii$FMT"',
+            f"-jac {axis}",
+            f'-prefix "{st}_mean.nii$FMT"',
+            '-device "$DEVICE"',
+        ],
+    )
     return (
         f'if [ "$skip_blip" -ne 1 ] || [ ! -f "{st}_warp.nii$FMT" ]; then\n{cmd}\nfi\n'
         f'if [ "$skip_blip" -ne 1 ] || [ ! -f "{st}_mean.nii$FMT" ]; then\n{mean}\nfi'
     )
-
-
-def _n_volumes(path: str) -> int:
-    """Volume count of an input, read from its header at emit time (the file is on
-    disk — the scanner just read its sidecar). Unreadable → 2, i.e. take the branch
-    that is correct for both cases."""
-    try:
-        import nibabel as nib
-
-        shape: tuple[int, ...] = tuple(getattr(nib.load(path), "shape", ()))
-    except Exception:
-        return 2
-    return int(shape[3]) if len(shape) > 3 else 1
 
 
 def _stage_xfmap(plan: Plan, script_stem: str) -> str:
