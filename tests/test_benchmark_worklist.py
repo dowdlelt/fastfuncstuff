@@ -451,3 +451,50 @@ def test_rerun_drops_scores_it_did_not_record(tmp_path):
         ("truth", "aligned_ffs"): 0.0,  # the new score
     }
     assert wl.drop_metrics_before(u["id"], time.time() + 1) == 3  # a complete run keeps nothing old
+
+
+def _serve(data: bytes, ranges: bool):
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            if ranges:
+                self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+
+        def do_GET(self):
+            rng = self.headers.get("Range")
+            if ranges and rng:
+                a, b = (int(x) for x in rng.split("=")[1].split("-"))
+                body = data[a : b + 1]
+                self.send_response(206)
+            else:
+                body = data
+                self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/f"
+
+
+def test_download_in_ranges_reassembles_the_file(tmp_path, monkeypatch):
+    from fastfuncstuff.benchmark import fetch as F
+
+    monkeypatch.setattr(F, "RANGE_MIN_BYTES", 1)
+    data = np.random.default_rng(0).bytes(1_000_003)  # not a multiple of the part count
+    for ranges in (True, False):
+        srv, url = _serve(data, ranges)
+        try:
+            F.download(url, tmp_path / "out.bin", parts=8)
+            assert (tmp_path / "out.bin").read_bytes() == data
+        finally:
+            srv.shutdown()
