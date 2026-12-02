@@ -1249,24 +1249,10 @@ def fit_combinatorial_denoising(
         train_runs = [r for r in range(n_runs) if r != held_out_idx]
 
         # ----------------------------------------------------------------
-        # Step 1: Fit OLS betas on N-1 training runs
+        # Step 1: Slice training runs (and fit OLS betas when within_run uses them)
         # ----------------------------------------------------------------
         train_local_starts = _compute_local_run_starts(train_runs, run_starts, n_timepoints)
         train_nuisance = [nuisance_per_run[i] for i in train_runs]
-        betas_all = torch.zeros(n_voxels, n_conds, device=torch.device("cpu"))
-        chunk_size = estimate_chunk_size(
-            n_voxels=n_voxels,
-            n_timepoints=sum(
-                (run_starts[r + 1] if r < n_runs - 1 else n_timepoints) - run_starts[r]
-                for r in train_runs
-            ),
-            n_regressors=n_conds,
-            device=device,
-            operation="glm",
-            # The fold-boundary flush above already ran; planning per fold must
-            # not add a second.
-            empty_cache=False,
-        )
 
         if per_hrf_mode:
             assert designs_by_hrf is not None and hrf_indices is not None
@@ -1279,66 +1265,88 @@ def fit_combinatorial_denoising(
 
             # Slice train data (all voxels, train timepoints only)
             train_data = data[:, train_time_indices]
+        else:
+            assert design is not None
+            train_data, train_design, _ = slice_by_runs(data, design, run_starts, train_runs)
 
-            # Per-HRF OLS: loop over HRF groups
-            for hrf_idx in unique_hrf_indices_list:
-                voxel_mask_hrf = hrf_indices == hrf_idx
-                group_data = train_data[voxel_mask_hrf, :]
+        if criterion != "cross_run":
+            betas_all = torch.zeros(n_voxels, n_conds, device=torch.device("cpu"))
+            chunk_size = estimate_chunk_size(
+                n_voxels=n_voxels,
+                n_timepoints=sum(
+                    (run_starts[r + 1] if r < n_runs - 1 else n_timepoints) - run_starts[r]
+                    for r in train_runs
+                ),
+                n_regressors=n_conds,
+                device=device,
+                operation="glm",
+                # The fold-boundary flush above already ran; planning per fold must
+                # not add a second.
+                empty_cache=False,
+            )
 
-                # Slice this HRF's design to training timepoints
-                group_design = designs_by_hrf[hrf_idx][train_time_indices, :]
+            if per_hrf_mode:
+                assert designs_by_hrf is not None and hrf_indices is not None
+                # Per-HRF OLS: loop over HRF groups
+                for hrf_idx in unique_hrf_indices_list:
+                    voxel_mask_hrf = hrf_indices == hrf_idx
+                    group_data = train_data[voxel_mask_hrf, :]
 
+                    # Slice this HRF's design to training timepoints
+                    group_design = designs_by_hrf[hrf_idx][train_time_indices, :]
+
+                    # Project nuisance from both data and design
+                    group_data_clean, group_design_clean = project_out_nuisance_per_run(
+                        data=group_data,
+                        design=group_design,
+                        nuisance_per_run=train_nuisance,
+                        run_starts=train_local_starts,
+                        device=device,
+                    )
+
+                    # OLS fit for this HRF group
+                    X = group_design_clean.to(device)
+                    XtX = X.T @ X + 1e-6 * torch.eye(n_conds, device=device)
+                    pinv = plinalg.inv(XtX) @ X.T
+
+                    group_indices = torch.where(voxel_mask_hrf)[0]
+                    n_group = group_data.shape[0]
+                    for vs in range(0, n_group, chunk_size):
+                        ve = min(vs + chunk_size, n_group)
+                        data_chunk = group_data_clean[vs:ve, :].to(device)
+                        betas_chunk = (pinv @ data_chunk.T).T
+                        betas_all[group_indices[vs:ve]] = betas_chunk.cpu()
+
+                    del X, XtX, pinv, group_data_clean, group_design_clean
+            else:
                 # Project nuisance from both data and design
-                group_data_clean, group_design_clean = project_out_nuisance_per_run(
-                    data=group_data,
-                    design=group_design,
+                train_data_clean, train_design_clean = project_out_nuisance_per_run(
+                    data=train_data,
+                    design=train_design,
                     nuisance_per_run=train_nuisance,
                     run_starts=train_local_starts,
                     device=device,
                 )
 
-                # OLS fit for this HRF group
-                X = group_design_clean.to(device)
-                XtX = X.T @ X + 1e-6 * torch.eye(n_conds, device=device)
-                pinv = plinalg.inv(XtX) @ X.T
+                # OLS: betas = (X'X)^-1 X'Y
+                X = train_design_clean.to(device)
+                XtX = X.T @ X
+                XtX_reg = XtX + 1e-6 * torch.eye(XtX.shape[0], device=device)
+                XtX_inv = plinalg.inv(XtX_reg)
+                pinv = XtX_inv @ X.T
 
-                group_indices = torch.where(voxel_mask_hrf)[0]
-                n_group = group_data.shape[0]
-                for vs in range(0, n_group, chunk_size):
-                    ve = min(vs + chunk_size, n_group)
-                    data_chunk = group_data_clean[vs:ve, :].to(device)
+                for vs in range(0, n_voxels, chunk_size):
+                    ve = min(vs + chunk_size, n_voxels)
+                    data_chunk = train_data_clean[vs:ve, :].to(device)
                     betas_chunk = (pinv @ data_chunk.T).T
-                    betas_all[group_indices[vs:ve]] = betas_chunk.cpu()
+                    betas_all[vs:ve] = betas_chunk.cpu()
 
-                del X, XtX, pinv, group_data_clean, group_design_clean
+                del train_data_clean, train_design_clean, X, XtX, XtX_reg, XtX_inv, pinv
+
+            if verbose:
+                print(f"  Fitted OLS betas: {betas_all.shape}")
         else:
-            assert design is not None
-            train_data, train_design, _ = slice_by_runs(data, design, run_starts, train_runs)
-
-            # Project nuisance from both data and design
-            train_data_clean, train_design_clean = project_out_nuisance_per_run(
-                data=train_data,
-                design=train_design,
-                nuisance_per_run=train_nuisance,
-                run_starts=train_local_starts,
-                device=device,
-            )
-
-            # OLS: betas = (X'X)^-1 X'Y
-            X = train_design_clean.to(device)
-            XtX = X.T @ X
-            XtX_reg = XtX + 1e-6 * torch.eye(XtX.shape[0], device=device)
-            XtX_inv = plinalg.inv(XtX_reg)
-            pinv = XtX_inv @ X.T
-
-            for vs in range(0, n_voxels, chunk_size):
-                ve = min(vs + chunk_size, n_voxels)
-                data_chunk = train_data_clean[vs:ve, :].to(device)
-                betas_chunk = (pinv @ data_chunk.T).T
-                betas_all[vs:ve] = betas_chunk.cpu()
-
-        if verbose:
-            print(f"  Fitted OLS betas: {betas_all.shape}")
+            betas_all = None
 
         # ----------------------------------------------------------------
         # Step 2: Inner LORO CV on N-1 training runs -> criteria pool
@@ -1450,7 +1458,7 @@ def fit_combinatorial_denoising(
         # Step 4: Evaluate all 2^k combinations
         # ----------------------------------------------------------------
         held_data_criteria = held_data[criteria_mask, :]
-        betas_criteria = betas_all[criteria_mask, :]
+        betas_criteria = betas_all[criteria_mask, :] if betas_all is not None else None
 
         if verbose:
             print(f"  Evaluating {n_combos} combinations...")
@@ -1459,8 +1467,7 @@ def fit_combinatorial_denoising(
         if per_hrf_mode:
             del train_data
         else:
-            del train_data, train_design, train_data_clean, train_design_clean
-            del X, XtX, XtX_reg, XtX_inv, pinv
+            del train_data, train_design
         torch.cuda.empty_cache()
 
         # One scoring path, so the null surrogates are evaluated exactly the way

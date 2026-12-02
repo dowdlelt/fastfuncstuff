@@ -1135,7 +1135,7 @@ def make_csplin_design(
     if n_basis is None:
         n_basis = round((top - bot) / tr) + 1
 
-    if n_basis < 4 if zero_edges else n_basis < 4:
+    if n_basis < 4:
         raise ValueError(f"n_basis must be >= 4 for cubic splines, got {n_basis}")
 
     # Calculate knot spacing

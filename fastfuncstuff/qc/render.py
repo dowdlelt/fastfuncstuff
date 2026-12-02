@@ -454,7 +454,7 @@ def compose(
     canvas.paste(body, (0, style.HEADER_H))
     y = style.HEADER_H + body.height + style.FOOTER_PAD
     for i, ln in enumerate(cap_lines):
-        _text(draw, (24, y + 18 * i), ln, 13, style.INK2 if i else style.INK2)
+        _text(draw, (24, y + 18 * i), ln, 13, style.INK2)
     return canvas
 
 

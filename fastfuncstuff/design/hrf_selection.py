@@ -1478,7 +1478,7 @@ def fit_glm_hrf_library_with_xval(
         xval_r2_canonical = r2_all[:, n_hrfs].to(device)
 
         # Diagnostic: verify batched evaluation matches compute_xval_r2 (LORO only)
-        if verbose and is_loro:
+        if debug and is_loro:
             # Path A: compute_xval_r2 on our QR-projected data+design
             canonical_check = compute_xval_r2(
                 data=projected_data,

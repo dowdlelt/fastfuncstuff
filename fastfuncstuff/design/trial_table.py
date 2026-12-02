@@ -352,14 +352,6 @@ def write_single_trial_event_table(
             print(f"  NOTE: could not write single-trial events table: {exc}")
         return None
 
-    if not any(parse_path_entities(f) for f in event_files):
-        if verbose:
-            print(
-                "  NOTE: events filenames carry no BIDS entities (sub/ses/task/run); "
-                "skipping the single-trial events table."
-            )
-        return None
-
     from fastfuncstuff.cli_utils import parse_prefix
 
     stem = parse_prefix(str(output_prefix)).stem

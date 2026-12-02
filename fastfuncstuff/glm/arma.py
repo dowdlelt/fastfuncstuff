@@ -5163,65 +5163,6 @@ def fit_glm_arma11(
                         fstats_batch = quad_batch / (sigma2_batch * n_regressors + 1e-10)
                         del quad_batch
 
-                    # GLT CONTRASTS (QR path): Compute in-loop
-                    if glt_contrasts_tensor is not None:
-                        t_glt_start = time.time()
-                        contrast_betas_batch_qr = torch.mm(betas_batch, glt_contrasts_tensor.T)
-
-                        if legacy_contrasts:
-                            # LEGACY: Loop-based computation (slow, for validation only)
-                            contrast_vars_batch_qr = torch.zeros(
-                                batch_voxels, n_contrasts, device=device, dtype=dtype
-                            )
-                            for c_idx in range(n_contrasts):
-                                c = glt_contrasts_tensor[c_idx]
-                                c_var = torch.bmm(
-                                    c.unsqueeze(0).unsqueeze(1).expand(batch_voxels, 1, -1),
-                                    var_beta_batch,
-                                )
-                                contrast_vars_batch_qr[:, c_idx] = torch.bmm(
-                                    c_var,
-                                    c.unsqueeze(0).unsqueeze(2).expand(batch_voxels, -1, 1),
-                                ).squeeze()
-                        else:
-                            # OPTIMIZED: Vectorized einsum (10-50x faster!)
-                            # Compute Var(c'β) = c' Var(β) c for all contrasts at once
-                            # glt_contrasts_tensor: (n_contrasts, n_regressors)
-                            # var_beta_batch: (batch_voxels, n_regressors, n_regressors)
-                            # Result: (batch_voxels, n_contrasts)
-                            contrast_vars_batch_qr = torch.einsum(
-                                "cr,brs,cs->bc",
-                                glt_contrasts_tensor,  # (n_contrasts, n_regressors)
-                                var_beta_batch,  # (batch_voxels, n_regressors, n_regressors)
-                                glt_contrasts_tensor,  # (n_contrasts, n_regressors)
-                            )
-
-                        contrast_se_batch_qr = torch.sqrt(
-                            torch.clamp(contrast_vars_batch_qr, min=0.0)
-                        )
-                        contrast_tstats_batch_qr = contrast_betas_batch_qr / (
-                            contrast_se_batch_qr + 1e-10
-                        )
-
-                        # Compute partial R² for contrasts if requested
-                        if want_r2_partial:
-                            df = results.dof
-                            contrast_t_squared = contrast_tstats_batch_qr**2
-                            contrast_r2_partial_batch = contrast_t_squared / (
-                                contrast_t_squared + df
-                            )
-
-                        # Store immediately for QR path
-                        results.contrast_betas[sub_voxel_indices] = contrast_betas_batch_qr.cpu()
-                        results.contrast_tstats[sub_voxel_indices] = contrast_tstats_batch_qr.cpu()
-                        if want_r2_partial:
-                            results.contrast_r2_partial[sub_voxel_indices] = (
-                                contrast_r2_partial_batch.cpu()
-                            )
-                        if device.type == "cuda":
-                            torch.cuda.synchronize()
-                        t_glt_total += time.time() - t_glt_start
-
                 else:
                     # OPTIMIZED X'X PATH: Use precomputed group-level X'X inverse
                     # X'X is constant for all voxels in group → only compute X'y per batch!

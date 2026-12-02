@@ -4956,26 +4956,27 @@ def main():
             print(
                 "      To get nuisance parameters, fit the full model without StimBots/StimTops filtering"
             )
-        elif stim_indices:
-            all_indices = list(range(len(full_labels)))
-            nuisance_indices = [i for i in all_indices if i not in stim_indices]
-            nuisance_results = slice_glm_results(results, nuisance_indices)
-            nuisance_names = (
-                [design_info["column_labels"][i] for i in nuisance_indices]
-                if "column_labels" in design_info
-                else None
-            )
         else:
-            # No stimulus indices specified, use all regressors
-            nuisance_results = results
-            nuisance_names = design_info.get("column_labels")
+            if stim_indices:
+                all_indices = list(range(len(full_labels)))
+                nuisance_indices = [i for i in all_indices if i not in stim_indices]
+                nuisance_results = slice_glm_results(results, nuisance_indices)
+                nuisance_names = (
+                    [design_info["column_labels"][i] for i in nuisance_indices]
+                    if "column_labels" in design_info
+                    else None
+                )
+            else:
+                # No stimulus indices specified, use all regressors
+                nuisance_results = results
+                nuisance_names = design_info.get("column_labels")
 
-        write_glm_bucket_as_nifti(
-            nuisance_results,
-            args.Rnuisance,
-            condition_names=nuisance_names,
-            add_fdr=args.add_fdr,
-        )
+            write_glm_bucket_as_nifti(
+                nuisance_results,
+                args.Rnuisance,
+                condition_names=nuisance_names,
+                add_fdr=args.add_fdr,
+            )
 
     if args.nuisance_summary:
         _write_nuisance_summary(args.nuisance_summary, results)
