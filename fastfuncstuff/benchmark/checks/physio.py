@@ -201,7 +201,7 @@ class PhysioCheck(Check):
             Metric("truth.resp_plv", "Respiratory phase locking with the recording", better="higher"),
         ),
         code=("fastfuncstuff.cli.physio", "fastfuncstuff.benchmark.checks.physio"),
-        since="b5490685",  # the judge scores the most regular cardiac recording
+        since="ed25d640",  # the judge: most regular cardiac recording, irregular ones unscored
     )  # fmt: skip
 
     def unit_inputs(self, files, index):
