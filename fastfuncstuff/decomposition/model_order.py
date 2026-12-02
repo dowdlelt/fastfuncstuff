@@ -464,6 +464,9 @@ def select_model_order(
     )
 
 
+MELODIC_SEARCH_SHARE = 0.98  # cumulative variance share that ends MELODIC's order search
+
+
 def select_model_order_pica(
     evals: np.ndarray,
     n_samples: int,
@@ -525,6 +528,16 @@ def select_model_order_pica(
     hi_mp = max(1, k_mp)
     capped_by_mp = hi_mp < hi
     hi = min(hi, hi_mp)
+    # MELODIC's search range: candidates up to (not including) the component at which the
+    # spectrum's cumulative share reaches 98% -- its tmpPPCA has exactly that many rows on
+    # 9 of 10 dumped runs (16 of 818 on ds000224, where the evidence otherwise ran to the
+    # MP cap at 122 against MELODIC's 11-15). When that leaves under two candidates (one
+    # component holding 93%, ds003469) MELODIC searched T/2 - 1 instead.
+    share = np.cumsum(ev) / float(ev.sum())
+    hi_98 = int(np.searchsorted(share, MELODIC_SEARCH_SHARE))
+    if hi_98 < 2:
+        hi_98 = max(1, int(n_time) // 2 - 1)
+    hi = min(hi, hi_98)
     lo = max(1, min(int(k_min), hi))
     curve = laplace_evidence_curve(adj, int(n_time), lo, hi)
     if curve.size == 0 or not np.isfinite(curve).any():

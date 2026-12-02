@@ -272,3 +272,19 @@ def test_thresholded_divisor_takes_components_from_volume_demeaned_data():
 
     got = noise_std_map(torch.from_numpy(x), r, keep_z=z)[0].numpy()
     np.testing.assert_allclose(got, want, rtol=1e-6)
+
+
+def test_pica_order_search_stops_at_98_percent_of_the_spectrum():
+    """MELODIC searches orders below the component at which the spectrum's cumulative
+    share reaches 98%; a spectrum dominated by a few components cannot pick past that."""
+    import numpy as np
+
+    from fastfuncstuff.decomposition.model_order import select_model_order_pica
+
+    rng = np.random.default_rng(2)
+    T = 400
+    ev = np.r_[np.array([400.0, 200, 100, 50, 25, 12]), 0.05 + 0.01 * rng.random(T - 6)]
+    share = np.cumsum(np.sort(ev)[::-1][: T - 2]) / np.sort(ev)[::-1][: T - 2].sum()
+    limit = int(np.searchsorted(share, 0.98))
+    res = select_model_order_pica(ev, n_samples=20000, n_time=T)
+    assert res.k <= limit
