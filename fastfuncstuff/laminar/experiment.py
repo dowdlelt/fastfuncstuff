@@ -45,6 +45,21 @@ def layer_model_names(N: int = 3) -> list[str]:
     return names
 
 
+def drive_model_names(N: int = 3) -> list[str]:
+    """The single-event model space: every non-empty set of driven depths.
+
+    The empty set is left out on purpose. With no drive anywhere the model predicts a flat
+    line, so against any real response it loses by hundreds of nats; it would win nothing
+    and only inflate every Bayes factor quoted against it.
+    """
+    return layer_model_names(N)[1:]
+
+
+def drive_model_targets(N: int = 3) -> list[tuple[int, ...]]:
+    """Driven-depth patterns aligned with :func:`drive_model_names`."""
+    return layer_model_targets(N)[1:]
+
+
 def layer_model_targets(N: int = 3) -> list[tuple[int, ...]]:
     """Binary modulation-target patterns, aligned with :func:`layer_model_names`."""
     out = []
@@ -116,6 +131,7 @@ def drive_priors(
     target: tuple[int, ...] | list[int],
     *,
     c_variance: float = 1.0,
+    free: Sequence[str] = (),
 ) -> Priors:
     """Priors for a **single-condition** model space, on the drive ``C``.
 
@@ -144,7 +160,12 @@ def drive_priors(
     :func:`~fastfuncstuff.laminar.devein.laminar_impulse_response` at the weak
     condition's amplitude and apply it. That spends none of the weak condition's
     SNR on estimating physiology.
+
+    ``free`` releases the same parameters :func:`faes_priors` can.
     """
+    unknown = sorted(set(free) - set(FREEABLE_PARAMS))
+    if unknown:
+        raise ValueError(f"cannot free {unknown}; choose from {sorted(FREEABLE_PARAMS)}")
     N = spec.N
     t = torch.as_tensor(list(target), dtype=spec.dtype, device=spec.device)
 
@@ -166,7 +187,16 @@ def drive_priors(
     pC["sigma"] = torch.tensor(math.exp(-2), dtype=spec.dtype, device=spec.device)
     pC["al_d"] = torch.tensor(math.exp(-5), dtype=spec.dtype, device=spec.device)
     pC["s_d"] = torch.tensor(math.exp(-1), dtype=spec.dtype, device=spec.device)
+    for name in free:
+        pC[FREEABLE_PARAMS[name]] = torch.tensor(
+            FREE_PARAM_VARIANCE, dtype=spec.dtype, device=spec.device
+        )
     return Priors(pE=pE, pC=pC)
+
+
+#: The model spaces by what they ask: which depths the second condition MODULATES (two
+#: conditions, the published analysis) or which depths are DRIVEN (one condition).
+PRIORS_BY_EFFECT = {"modulation": faes_priors, "drive": drive_priors}
 
 
 @dataclass
@@ -372,17 +402,20 @@ def model_space_jobs(
     rows: torch.Tensor | None = None,
     targets: list[tuple[int, ...]],
     free: Sequence[str] = (),
+    effect: str = "modulation",
     **vl_kwargs,
 ) -> list[tuple]:
     """One picklable task per inversion, model first then K, for :func:`invert_job`.
 
     The fits are independent, so a caller with spare cores can run them in any order
-    and hand the results back in this order to :func:`average_model_space`.
+    and hand the results back in this order to :func:`average_model_space`. ``effect``
+    picks the model space (:data:`PRIORS_BY_EFFECT`).
     """
+    priors_fn = PRIORS_BY_EFFECT[effect]
     return [
         (
             spec_for_k[k],
-            faes_priors(spec_for_k[k], target, free=free),
+            priors_fn(spec_for_k[k], target, free=free),
             u_for_k[k],
             data_for_k[k],
             rows,

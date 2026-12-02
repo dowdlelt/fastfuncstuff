@@ -20,7 +20,13 @@ from pathlib import Path
 
 import numpy as np
 
-from fastfuncstuff.laminar.pipeline import RoiFit, curve_pair, depth_names, profile_pair
+from fastfuncstuff.laminar.pipeline import (
+    EFFECT_WORDS,
+    RoiFit,
+    curve_pair,
+    depth_names,
+    profile_pair,
+)
 
 BEST = "#c44e52"
 OTHER = "#4c72b0"
@@ -54,12 +60,24 @@ def _depth_colours(k: int):
 
 def _blocks(fit: RoiFit) -> list[slice]:
     # From the fitted rows: the two conditions' windows may differ in length.
-    if fit.rows is not None:
-        from fastfuncstuff.laminar.pipeline import condition_blocks
+    from fastfuncstuff.laminar.pipeline import _condition_slices
 
-        return [slice(a, b) for a, b in condition_blocks(fit.rows)]
-    block, gap = int(fit.meta["block"]), int(fit.meta["gap"])
-    return [slice(1, block), slice(block + gap + 1, block + gap + block)]
+    return _condition_slices(fit.meta, fit.rows)
+
+
+def _conds(fit: RoiFit, conditions) -> tuple[str, ...]:
+    """One label per fitted condition: a single-event fit drawn with the two-condition
+    default labels keeps only the first."""
+    n = len(_blocks(fit))
+    given = tuple(conditions)[:n]
+    return given + tuple(f"cond {i + 1}" for i in range(len(given), n))
+
+
+def _effect_title(fit: RoiFit, conditions) -> str:
+    c = _conds(fit, conditions)
+    if fit.effect == "drive":
+        return f"P(depth driven: {c[0]})"
+    return f"P(depth modulated: {c[1]} vs {c[0]})"
 
 
 def _ends(ax, axis: str = "y") -> None:
@@ -72,14 +90,15 @@ def _ends(ax, axis: str = "y") -> None:
 
 
 def panel_input(ax, fit: RoiFit) -> None:
-    """What the model was given: both responses, the padding between, and what was masked."""
+    """What the model was given: the response(s), any padding between, and what was masked."""
     y = _req(fit.y_obs, "data")
     t = np.arange(len(y))
     for k, c in enumerate(_depth_colours(y.shape[1])):
         ax.plot(t, y[:, k], color=c, lw=1.2)
     ax.fill_between(t, np.nanmin(y) - 0.2, np.nanmax(y) + 0.2, where=~_req(fit.rows, "row mask"), color="0.85",
                     zorder=0, label="masked out of the fit")  # fmt: skip
-    ax.set(xlabel="sample (concatenated)", ylabel="signal change (%)", title="Model input")
+    xlabel = "sample (concatenated)" if len(_blocks(fit)) > 1 else "sample"
+    ax.set(xlabel=xlabel, ylabel="signal change (%)", title="Model input")
     ax.legend(fontsize=7, loc="upper right")
 
 
@@ -102,23 +121,33 @@ def panel_model_probability(ax, fit: RoiFit) -> None:
 
 
 def panel_modulation(ax, fit: RoiFit) -> None:
-    """The best model's B per neuronal depth with 90% credible intervals, and the
-    probability each depth is modulated at all (marginalised over the model space)."""
+    """The best model's effect per neuronal depth with 90% credible intervals, and the
+    probability each depth carries it at all (marginalised over the model space): the
+    modulation B for two conditions, the drive C for one."""
     names = depth_names(len(fit.B_mean))
     x = np.arange(len(names))
     ax.bar(x, fit.B_mean, yerr=1.6448536 * fit.B_sd, capsize=4, color=GOOD, alpha=0.85)
     ax.axhline(0, color="0.4", lw=0.8)
     ax.set_xticks(x, [f"{n}\nP={p:.2f}" for n, p in zip(names, fit.p_depth, strict=True)])
-    ax.set(ylabel="B (log change in excitability)",
-           title=f"Modulation, '{fit.models[fit.best]}' (P = P(depth modulated), all models)")  # fmt: skip
+    verb = EFFECT_WORDS[fit.effect]["verb"]
+    if fit.effect == "drive":
+        ylabel, what = "C (gain on the driving input)", "Drive"
+    else:
+        ylabel, what = "B (log change in excitability)", "Modulation"
+    ax.set(ylabel=ylabel,
+           title=f"{what}, '{fit.models[fit.best]}' (P = P(depth {verb}), all models)")  # fmt: skip
 
 
-def panel_fit(ax, fit: RoiFit, conditions: tuple[str, str]) -> None:
-    """Data (dotted) against the model (solid) at every depth, both conditions."""
+#: The per-depth effect panel, by its general name; ``panel_modulation`` draws either.
+panel_effect = panel_modulation
+
+
+def panel_fit(ax, fit: RoiFit, conditions: tuple[str, ...]) -> None:
+    """Data (dotted) against the model (solid) at every depth, every condition."""
     y_obs, y_hat = _req(fit.y_obs, "data"), _req(fit.y_hat, "fit")
     cols = _depth_colours(y_obs.shape[1])
     offset = 0
-    for name, sl in zip(conditions, _blocks(fit), strict=True):
+    for name, sl in zip(_conds(fit, conditions), _blocks(fit), strict=True):
         x = np.arange(sl.stop - sl.start) + offset
         for k, c in enumerate(cols):
             ax.plot(x, y_obs[sl, k], ":o", color=c, ms=3, lw=1, alpha=0.8)
@@ -131,30 +160,34 @@ def panel_fit(ax, fit: RoiFit, conditions: tuple[str, str]) -> None:
 
 
 def _era(fit: RoiFit, which: int) -> tuple[np.ndarray, slice]:
-    sl = _blocks(fit)[which]
-    t0 = float(fit.meta.get("start", (0.0, 0.0))[which])
+    blocks = _blocks(fit)
+    which = which % len(blocks)
+    sl = blocks[which]
+    t0 = float(fit.meta.get("start", (0.0,) * len(blocks))[which])
     return t0 + np.arange(sl.stop - sl.start) * float(fit.meta["TR"]), sl
 
 
-def panel_measured(ax, fit: RoiFit, conditions: tuple[str, str]) -> None:
-    t, sl = _era(fit, 1)
+def panel_measured(ax, fit: RoiFit, conditions: tuple[str, ...]) -> None:
+    """The measured BOLD of the condition the effect is read from: the second of two,
+    or the only one."""
+    t, sl = _era(fit, -1)
     y = _req(fit.y_obs, "data")
     for k, c in enumerate(_depth_colours(y.shape[1])):
         ax.plot(t, y[sl, k], color=c, lw=1.8)
     ax.axhline(0, color="0.7", lw=0.8)
     ax.set(xlabel="time (s)", ylabel="signal change (%)",
-           title=f"Measured BOLD, {conditions[1]}")  # fmt: skip
+           title=f"Measured BOLD, {_conds(fit, conditions)[-1]}")  # fmt: skip
 
 
-def panel_neuronal(ax, fit: RoiFit, conditions: tuple[str, str]) -> None:
+def panel_neuronal(ax, fit: RoiFit, conditions: tuple[str, ...]) -> None:
     """The deveined result: the model's neuronal states at each neuronal depth."""
-    t, sl = _era(fit, 1)
+    t, sl = _era(fit, -1)
     for i, name in enumerate(depth_names(fit.neuronal.shape[1])):
         ax.plot(t, fit.neuronal[sl, i], lw=2, label=name)
     ax.axhline(0, color="0.7", lw=0.8)
     ax.legend(fontsize=7)
     ax.set(xlabel="time (s)", ylabel="excitatory activity (a.u.)",
-           title=f"Deveined neuronal response, {conditions[1]}")  # fmt: skip
+           title=f"Deveined neuronal response, {_conds(fit, conditions)[-1]}")  # fmt: skip
 
 
 def _pial_deep(profile: np.ndarray) -> float:
@@ -162,7 +195,7 @@ def _pial_deep(profile: np.ndarray) -> float:
     return float("nan") if abs(profile[-1]) < 1e-12 else float(profile[0] / profile[-1])
 
 
-def panel_profiles(ax, fit: RoiFit, conditions: tuple[str, str] = ("cond 1", "cond 2")) -> None:
+def panel_profiles(ax, fit: RoiFit, conditions: tuple[str, ...] = ("cond 1", "cond 2")) -> None:
     """Peak response by depth, measured and deveined, BOTH in percent on one axis.
 
     The measured profile ramps toward the pial surface. Two estimates of what each depth's
@@ -171,7 +204,9 @@ def panel_profiles(ax, fit: RoiFit, conditions: tuple[str, str] = ("cond 1", "co
     least-squares inverse. "model" is the fitted model with the other depths' input zeroed,
     which also uses the time courses; it can sit below measured because the fit misses peaks.
     """
-    for which, (label, style) in enumerate(zip(conditions, ("--", "-"), strict=True)):
+    labels = _conds(fit, conditions)
+    styles = ("--", "-")[-len(labels) :]  # the condition the effect is read from is solid
+    for which, (label, style) in enumerate(zip(labels, styles, strict=True)):
         meas, dev = profile_pair(fit, which)
         x = np.linspace(1, 0, len(meas))  # index 0 is superficial -> plot pial at x=1
         ax.plot(x, meas, style, color=BEST, lw=2.2, marker="o", ms=4,
@@ -263,14 +298,15 @@ def _label(f: RoiFit) -> str:
 
 
 def plot_summary(
-    fits: list[RoiFit], path: str | Path, conditions: tuple[str, str] = ("cond 1", "cond 2")
+    fits: list[RoiFit], path: str | Path, conditions: tuple[str, ...] = ("cond 1", "cond 2")
 ) -> str:
     """Where the effect is, across ROIs: one row per ROI, one column per neuronal depth.
 
-    Left, the probability each depth is modulated (marginalised over the whole model
-    space -- prefer it to the winning model); middle, the best model's B, starred where its
-    90% interval excludes zero; right, the winner and how sure the model comparison is.
-    ROIs whose fit stalled or contradicts nesting are marked '!' -- look at their pages.
+    Left, the probability each depth is modulated -- or, for a single condition, driven --
+    marginalised over the whole model space (prefer it to the winning model); middle, the
+    best model's B (or drive C), starred where its 90% interval excludes zero; right, the
+    winner and how sure the model comparison is. ROIs whose fit stalled or contradicts
+    nesting are marked '!' -- look at their pages.
     """
     plt = _plt()
     n = len(fits)
@@ -292,7 +328,7 @@ def plot_summary(
             ax.text(j, i, f"{p[i, j]:.2f}", ha="center", va="center", fontsize=7,
                     color="white" if p[i, j] < 0.6 else "black")  # fmt: skip
     ax.grid(False)
-    ax.set_title(f"P(depth modulated: {conditions[1]} vs {conditions[0]})")
+    ax.set_title(_effect_title(fits[0], conditions))
     fig.colorbar(im, ax=ax, fraction=0.046)
 
     ax = axes[1]
@@ -305,7 +341,8 @@ def plot_summary(
             if sd[i, j] > 0 and abs(b[i, j]) > 1.6448536 * sd[i, j]:
                 ax.text(j, i, "*", ha="center", va="center", fontsize=14)
     ax.grid(False)
-    ax.set_title("B of the best model (* = 90% interval excludes 0)")
+    param = EFFECT_WORDS[fits[0].effect]["param"]
+    ax.set_title(f"{param} of the best model (* = 90% interval excludes 0)")
     fig.colorbar(im, ax=ax, fraction=0.046)
 
     ax = axes[2]
@@ -326,9 +363,10 @@ def plot_summary(
 
 
 def plot_roi(
-    fit: RoiFit, path: str | Path, conditions: tuple[str, str] = ("cond 1", "cond 2")
+    fit: RoiFit, path: str | Path, conditions: tuple[str, ...] = ("cond 1", "cond 2")
 ) -> str:
-    """One page for one ROI: input, evidence, modulation, fit, deveining. Returns the path."""
+    """One page for one ROI: input, evidence, modulation (or drive), fit, deveining.
+    Returns the path."""
     plt = _plt()
     fig, axes = plt.subplots(4, 3, figsize=(16, 15))
     a = axes.ravel()
@@ -344,8 +382,10 @@ def plot_roi(
     panel_drainage(a[9], fit)
     panel_transit(a[10], fit)
     panel_psf(a[11], fit)
+    what = (f"single event '{_conds(fit, conditions)[0]}', which depths are driven"
+            if fit.effect == "drive" else "which depths are modulated")  # fmt: skip
     fig.suptitle(
-        f"{fit.name} ({fit.hemi}):  best model '{fit.models[fit.best]}' "
+        f"{fit.name} ({fit.hemi}), {what}:  best model '{fit.models[fit.best]}' "
         f"(p = {fit.p_model[fit.best]:.3f}),  K = {fit.k_values}"
         + ("   [WARNING: stalled or inconsistent fit -- see the table]" if fit.warnings else ""),
         y=0.995, fontsize=12,
@@ -358,7 +398,7 @@ def plot_roi(
 
 
 def plot_curves(
-    fit: RoiFit, path: str | Path, conditions: tuple[str, str] = ("cond 1", "cond 2")
+    fit: RoiFit, path: str | Path, conditions: tuple[str, ...] = ("cond 1", "cond 2")
 ) -> str:
     """Before and after deveining, one page per ROI, at the finest K: each condition's
     curves measured and deveined, beside the peak depth profile. Returns the path.
@@ -368,11 +408,13 @@ def plot_curves(
     """
     plt = _plt()
     d = _req(fit.detail, "curves (fit_roi(detail=True))")
-    fig = plt.figure(figsize=(16, 8.5))
-    grid = fig.add_gridspec(2, 3, width_ratios=[1, 1, 1.15])
+    labels = _conds(fit, conditions)
+    n_rows = len(labels)
+    fig = plt.figure(figsize=(16, 4.6 + 3.9 * (n_rows - 1)))
+    grid = fig.add_gridspec(n_rows, 3, width_ratios=[1, 1, 1.15])
     first = fig.add_subplot(grid[0, 0])
     colours = _depth_colours(d.k)
-    for which, label in enumerate(conditions):
+    for which, label in enumerate(labels):
         c = curve_pair(fit, which)
         columns = (
             ("measured", "fit", "measured"),
@@ -398,10 +440,11 @@ def plot_curves(
     panel_profiles(
         fig.add_subplot(grid[:, 2]),
         dataclasses.replace(fit, y_obs=d.y_obs, W=d.W, W_inv=d.W_inv, model_local=d.model_local),
-        conditions,
+        labels,
     )
     fig.suptitle(
-        f"{fit.name} ({fit.hemi}):  best model '{fit.models[fit.best]}',  K = {d.k}"
+        f"{fit.name} ({fit.hemi}):  best model '{fit.models[fit.best]}'"
+        + (" driven" if fit.effect == "drive" else "") + f",  K = {d.k}"
         + ("   [WARNING: this fit stalled]" if d.stalled else "")
         + "\ndots = data, lines = fit; deveining corrects amplitude at each time point, "
         "transit delay stays in the curves",
@@ -416,6 +459,7 @@ def plot_curves(
 
 __all__ = [
     "panel_drainage",
+    "panel_effect",
     "panel_fit",
     "panel_free_energy",
     "panel_input",

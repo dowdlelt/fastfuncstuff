@@ -1,4 +1,4 @@
-"""One ROI, two conditions, the model space at several vascular resolutions.
+"""One ROI, one or two conditions, the model space at several vascular resolutions.
 
 The pipeline of ``notebooks/laminar_dcm_predictive_tones.ipynb`` (Faes et al.'s
 analysis, [[Faes 2026]]) as a function: invert every member of the layer-hypothesis
@@ -15,6 +15,12 @@ Two choices differ from the notebook, both on purpose:
   depths, before the PSF);
 * the model space can be a subset (``targets``), for a hypothesis-driven study or a
   quick look.
+
+A single condition (:func:`~fastfuncstuff.laminar.io.one_condition_data`) switches the
+model space from MODULATION to DRIVE: which neuronal depths receive input at all
+(:func:`~fastfuncstuff.laminar.experiment.drive_priors`). The design says which, through
+``meta["n_conditions"]``; everything downstream -- deveining, profiles, curves -- is per fit
+and runs unchanged.
 
 Nothing here reads or writes files except :func:`write_results`.
 """
@@ -34,6 +40,7 @@ from fastfuncstuff.laminar.experiment import (
     DEPTH_NAMES,
     average_model_space,
     depth_inclusion_probabilities,
+    drive_model_targets,
     invert_job,
     layer_model_names,
     layer_model_targets,
@@ -54,6 +61,18 @@ def reference_p0() -> P0:
 
 def depth_names(n: int) -> list[str]:
     return list(DEPTH_NAMES) if n == 3 else [f"depth{i}" for i in range(n)]
+
+
+def effect_of(data: LaminarData) -> str:
+    """'modulation' for the two-condition design, 'drive' for a single condition."""
+    return "drive" if int(data.meta.get("n_conditions", 2)) == 1 else "modulation"
+
+
+#: How each model space names its per-depth effect, in tables and figures.
+EFFECT_WORDS = {
+    "modulation": {"p": "p_modulated", "param": "B", "verb": "modulated"},
+    "drive": {"p": "p_driven", "param": "C", "verb": "driven"},
+}
 
 
 #: How finely the fitted curves are drawn. The data have one sample per knot (one TR);
@@ -88,11 +107,15 @@ class RoiFit:
     F: np.ndarray  # (n_models,) of the averaged models
     per_k_F: np.ndarray  # noqa: N815 (n_models, n_K); the name BPAResult carries
     p_model: np.ndarray  # (n_models,)
-    p_depth: np.ndarray  # (N,) P(depth modulated), marginalised over the models
+    # (N,) P(depth modulated) -- or P(depth driven) when effect == "drive" --
+    # marginalised over the models
+    p_depth: np.ndarray
     best: int
-    B_mean: np.ndarray  # (N,) the best model's averaged posterior
+    # (N,) the best model's averaged posterior of the effect parameter: the modulation B
+    # (its diagonal), or with effect == "drive" the drive C on the driving input
+    B_mean: np.ndarray
     B_sd: np.ndarray
-    B_p: np.ndarray  # P(B differs from 0)
+    B_p: np.ndarray  # P(effect differs from 0)
     r2: np.ndarray  # (n_models,) variance explained on the fitted rows, first K
     neuronal: np.ndarray  # (n_scans, N) deveined, best model, first K
     W: np.ndarray  # (K0, N) forward mixing, model order (superficial first)
@@ -112,12 +135,19 @@ class RoiFit:
     # (2, K0) percent per condition: BOLD at each depth from that depth's own neurons,
     # read from the fitted model rather than through the static operator.
     model_local: np.ndarray | None = None
+    effect: str = "modulation"
+
+    @property
+    def n_conditions(self) -> int:
+        return len(_condition_slices(self.meta, self.rows))
 
 
 def _condition_slices(meta: dict, rows: np.ndarray | None = None) -> list[slice]:
     if rows is not None:
         return [slice(start, stop) for start, stop in condition_blocks(rows)]
     block, gap = int(meta["block"]), int(meta["gap"])
+    if int(meta.get("n_conditions", 2)) == 1:
+        return [slice(1, block)]
     return [slice(1, block), slice(block + gap + 1, block + gap + block)]
 
 
@@ -176,9 +206,9 @@ def _time_constants(spec, Ep: dict[str, torch.Tensor]) -> dict[str, float]:
     }
 
 
-def _model_space(n: int, targets, names) -> tuple[list, list[str]]:
+def _model_space(n: int, targets, names, effect: str = "modulation") -> tuple[list, list[str]]:
     if targets is None:
-        targets = layer_model_targets(n)
+        targets = drive_model_targets(n) if effect == "drive" else layer_model_targets(n)
     if names is None:
         all_names = layer_model_names(n)
         all_targets = layer_model_targets(n)
@@ -203,7 +233,11 @@ def roi_inversion_jobs(
     for k in ks[1:]:
         if not torch.equal(data_for_k[k].rows, first.rows):
             raise ValueError("every K must share the design (the same rows and time points)")
-    targets, _ = _model_space(first.spec.N, targets, names)
+    effect = effect_of(first)
+    targets, _ = _model_space(first.spec.N, targets, names, effect)
+    if effect == "drive" and any(not any(t) for t in targets):
+        raise ValueError("a single condition has no 'null' model: with no depth driven the "
+                         "model predicts a flat line")  # fmt: skip
     kernels = kernel_for_k or {k: None for k in ks}
     return model_space_jobs(
         {k: data_for_k[k].spec for k in ks},
@@ -213,6 +247,7 @@ def roi_inversion_jobs(
         rows=first.rows,
         targets=targets,
         free=free,
+        effect=effect,
         max_iter=max_iter,
         hyper_from_rows=hyper_from_rows,
         rescue=rescue,
@@ -244,7 +279,8 @@ def summarise_roi(
     ks = sorted(data_for_k)
     first = data_for_k[ks[0]]
     n = first.spec.N
-    targets, names = _model_space(n, targets, names)
+    effect = effect_of(first)
+    targets, names = _model_space(n, targets, names, effect)
     kernels = kernel_for_k or {k: None for k in ks}
     ikw = dict(first.integrate_kwargs)
     averaged, per_k = average_model_space(runs, first.spec, len(ks), free_energy)
@@ -253,9 +289,14 @@ def summarise_roi(
     p_depth = depth_inclusion_probabilities(F, list(targets), n).numpy()
     best = int(np.argmax(F))
     bpa = averaged[best]
-    b_mean = torch.diagonal(bpa.Ep["B"][0]).numpy().copy()
-    b_sd = torch.diagonal(bpa.Vp["B"][0]).clamp(min=0).sqrt().numpy().copy()
-    b_p = torch.diagonal(bpa.Pp["B"][0]).numpy().copy()
+    if effect == "drive":  # the gain on the driving input, the last column of C
+        b_mean = bpa.Ep["C"][:, -1].numpy().copy()
+        b_sd = bpa.Vp["C"][:, -1].clamp(min=0).sqrt().numpy().copy()
+        b_p = bpa.Pp["C"][:, -1].numpy().copy()
+    else:
+        b_mean = torch.diagonal(bpa.Ep["B"][0]).numpy().copy()
+        b_sd = torch.diagonal(bpa.Vp["B"][0]).clamp(min=0).sqrt().numpy().copy()
+        b_p = torch.diagonal(bpa.Pp["B"][0]).numpy().copy()
 
     rows = first.rows.numpy()
     y0 = first.y.numpy()[rows]
@@ -286,13 +327,15 @@ def summarise_roi(
         p_model=p_model, p_depth=p_depth, best=best, B_mean=b_mean, B_sd=b_sd, B_p=b_p,
         r2=r2, neuronal=dev.neuronal.numpy(), W=W.numpy(), W_inv=W_inv.numpy(),
         meta={"TR": first.meta.get("TR"), "block": first.meta.get("block"),
-              "gap": first.meta.get("gap"), "start": first.meta.get("start", (0.0, 0.0)), "converged": [bool(r[0].converged) for r in per_k],
+              "gap": first.meta.get("gap"), "start": first.meta.get("start", (0.0, 0.0)),
+              "n_conditions": int(first.meta.get("n_conditions", 2)),
+              "converged": [bool(r[0].converged) for r in per_k],
               "posterior": _time_constants(spec0, res0.Ep)},
         y_obs=first.y.numpy().copy(), y_hat=res0.y_pred.numpy().copy(), rows=rows.copy(),
         impulse=ir.numpy().copy(), drainage_shift=fid["drainage_shift"].numpy().copy(),
         kernels={k: (None if (kk := kernels.get(k)) is None else kk.numpy().copy()) for k in ks},
         stalled=stalled, warnings=warnings, detail=curves,
-        model_local=_model_local(first, res0, k0, ikw),
+        model_local=_model_local(first, res0, k0, ikw), effect=effect,
     )  # fmt: skip
 
 
@@ -312,7 +355,8 @@ def fit_roi(
     name: str = "",
     hemi: str = "",
 ) -> RoiFit:
-    """Invert, average across K, compare and devein one ROI's two-condition data."""
+    """Invert, average across K, compare and devein one ROI's data: two conditions (which
+    depths are modulated) or one (which depths are driven)."""
     jobs = roi_inversion_jobs(
         data_for_k, kernel_for_k, targets=targets, names=names, max_iter=max_iter,
         hyper_from_rows=hyper_from_rows, rescue=rescue, free=free,
@@ -478,7 +522,8 @@ def write_results(prefix: str, fits: list[RoiFit], provenance: dict | None = Non
       every K, variance explained;
     * ``{prefix}_laminar_depths.tsv`` -- per neuronal depth: P(modulated) over the whole
       model space (prefer it to the winner, see ``depth_inclusion_probabilities``), and
-      the best model's B with a 90% credible interval;
+      the best model's B with a 90% credible interval; for a single condition P(driven)
+      and the drive C instead, under those column names;
     * ``{prefix}_laminar_devein.tsv`` -- the static deveining operator, neuronal depth x
       measured depth, **depth 1 deepest** like every other table here: apply it to
       measured amplitudes (betas, FIR peaks, areas) of matching units;
@@ -513,9 +558,11 @@ def write_results(prefix: str, fits: list[RoiFit], provenance: dict | None = Non
                     + "\t".join(f"{v:.6g}" for v in f.per_k_F[m]) + "\n"
                 )  # fmt: skip
     with open(paths[1], "w") as fh:
-        fh.write(
-            "roi\tname\themi\tneuronal_depth\tp_modulated\tbest_model\tB\tB_sd\tB_lo90\tB_hi90\tP_B_nonzero\n"
-        )
+        # One run is one design, so one model space: the columns say which effect it is.
+        w = EFFECT_WORDS[fits[0].effect if fits else "modulation"]
+        p, b = w["p"], w["param"]
+        fh.write(f"roi\tname\themi\tneuronal_depth\t{p}\tbest_model\t{b}\t{b}_sd\t{b}_lo90\t"
+                 f"{b}_hi90\tP_{b}_nonzero\n")  # fmt: skip
         for f in fits:
             for i, d in enumerate(depth_names(len(f.B_mean))):
                 lo, hi = f.B_mean[i] - z90 * f.B_sd[i], f.B_mean[i] + z90 * f.B_sd[i]
@@ -555,7 +602,7 @@ def write_results(prefix: str, fits: list[RoiFit], provenance: dict | None = Non
         for f in fits:
             if f.y_obs is None:
                 continue
-            for which in (0, 1):
+            for which in range(f.n_conditions):
                 meas, dev = profile_pair(f, which)
                 k = len(meas)
                 fitted = _peak(f.y_hat[_condition_slices(f.meta, f.rows)[which]])
@@ -575,7 +622,7 @@ def write_results(prefix: str, fits: list[RoiFit], provenance: dict | None = Non
                 if f.detail is None:
                     continue
                 k = f.detail.k
-                for which in (0, 1):
+                for which in range(f.n_conditions):
                     c = curve_pair(f, which)
                     for t, row, dev in zip(c["t_fine"], c["fit"], c["fit_deveined"], strict=True):
                         for i in range(k):  # array index 0 is superficial; depth K is pial
@@ -586,6 +633,7 @@ def write_results(prefix: str, fits: list[RoiFit], provenance: dict | None = Non
 
     doc = {
         "tool": "ffs_laminar",
+        "effect": fits[0].effect if fits else "modulation",
         "rois": [
             {
                 "roi": f.roi,
@@ -611,6 +659,7 @@ __all__ = [
     "condition_blocks",
     "curve_pair",
     "depth_names",
+    "effect_of",
     "fit_roi",
     "profile_pair",
     "reference_p0",

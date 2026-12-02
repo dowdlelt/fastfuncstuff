@@ -12,6 +12,8 @@ Usage:
         -duration 1.6 -psf_matrix k7_depth_psf.tsv k9_depth_psf.tsv -prefix lam/sub01
     ffs_laminar -cond1 a_iresp_c1.tsv -cond2 a_iresp_c3.tsv -duration 1.6 -roi V1 -hemi lh \
         -psf_kernel shipped_kernel.1D -models null superficial -prefix quick
+    # a single event: which depths are driven, and its deveined curves
+    ffs_laminar -fit_prefix fit/sub01 -conds flash -duration 2 -plots -prefix lam/flash
 """
 
 from __future__ import annotations
@@ -33,6 +35,10 @@ tool): two conditions of one ROI are concatenated with masked white-noise paddin
 every layer hypothesis -- which neuronal depths the second condition modulates -- is
 inverted at each vascular resolution K, each model's posteriors are averaged across K,
 and the averaged models are compared by free energy.
+
+Give ONE condition (-cond1 alone, or -conds NAME) and the question changes from
+"which depths are modulated" to "which depths are DRIVEN": see SINGLE EVENT below.
+The deveining output is the same either way.
 
 Inputs are the tidy curve tables ffs_deconvolve (or ffs_reml) writes in ROI x depth
 mode, {prefix}_iresp_<condition>.tsv, in PERCENT signal change (deconvolve's default;
@@ -58,7 +64,8 @@ The depth point-spread function, one of:
 
 Writes {prefix}_laminar_models.tsv (F, model and per-K evidence), _depths.tsv
 (P(depth modulated) marginalised over the model space -- prefer it to the winner --
-and the best model's B with 90% credible intervals), _devein.tsv (the static
+and the best model's B with 90% credible intervals; for a single event p_driven and
+the drive C under those names), _devein.tsv (the static
 deveining operator, neuronal depth x measured depth, depth 1 deepest), _neuronal.tsv
 (deveined neuronal time courses), _profiles.tsv (peak depth profiles; see READING THE
 OUTPUT) and _laminar.json.
@@ -125,6 +132,41 @@ Read the tables in this order; each step decides whether the next one means anyt
    while the modulation is on, which the published example ROI's fit has
    (sigma 0.13 Hz, B 2-5 Hz).  P(depth modulated) ignores the sign, so a
    comparison is non-directional however its two sides are ordered.
+
+SINGLE EVENT (one condition)
+
+  With one condition there is nothing to be modulated relative to, so B is not
+  defined.  The answerable question is the same shape moved onto the drive C: WHICH
+  NEURONAL DEPTHS RECEIVE INPUT AT ALL.  The model space is every non-empty set of
+  driven depths (7 at N=3).  There is no 'null': with no depth driven the model
+  predicts a flat line and loses to any response, so it would only inflate the
+  evidence quoted against it.  The curve is fitted on its own -- one zero baseline row,
+  then the response, no padding.
+
+  For deveining this is often the question you want.  'superficial' not driven means
+  the pial BOLD is explained by drainage from below; driven means it has its own
+  neurons on top of the drainage.  _depths.tsv carries p_driven and the best model's C;
+  the profiles, curves, neuronal time courses and the operator come out exactly as
+  for two conditions, for the one.
+
+  READING THE OUTPUT steps 3-5 read differently.  There is no null to beat, so step 3
+  becomes: for each depth, the best model that drives it against the best that does
+  not (both rows are in _models.tsv), which p_driven already summarises.  C is a gain
+  on the input, mean 1 a priori where a depth is driven; a C near 0 with p_driven near
+  1 is the "cannot separate" case below, not a driven depth.
+
+  Read it knowing that:
+    * there is no contrast for vascular error to cancel in, so the depth assignment
+      rests on the fitted vein slope s_d being right (see WHAT NOT TO BELIEVE).
+    * at weak drive p_driven is sensitive but not specific.  Simulated at the
+      published ROI's noise: strong drive recovered the true depth 9/9 with the
+      others at 0.01-0.13; weak drive still found it 9/9, but some draws put two or
+      three depths above 0.99.  Several depths at P ~ 1 means "cannot separate",
+      not "all driven".
+    * the operator is calibrated at this event's own amplitude, which is right for
+      deveining this event and wrong for one of a different size.
+    * there is no permutation null (no labels to permute): -modulation, -transfer,
+      -pad_rows and the -null_* options do not apply, and -duration takes one value.
 
 TRANSFER (-transfer)
 
@@ -218,17 +260,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="The first (baseline) condition's curve table(s): one per K, or one "
                    "table holding several K (-depths 7 9 11).")  # fmt: skip
     g.add_argument("-cond2", nargs="+", default=None, metavar="TSV",
-                   help="The second condition's, the one the modulatory input marks.")  # fmt: skip
+                   help="The second condition's, the one the modulatory input marks.  Leave "
+                   "it out to fit -cond1 as a single event (which depths are driven; see "
+                   "SINGLE EVENT).")  # fmt: skip
     g.add_argument("-fit_prefix", default=None, metavar="PREFIX",
                    help="Instead of -cond1/-cond2/-psf_matrix: the -prefix of an ffs_deconvolve "
                    "or ffs_reml ROI x depth run; with -conds, finds PREFIX_iresp_<cond>.tsv and "
                    "PREFIX_depth_psf.tsv (the measured PSF, used unless another PSF is chosen).")  # fmt: skip
-    g.add_argument("-conds", nargs=2, default=None, metavar=("COND1", "COND2"),
-                   help="With -fit_prefix: the two conditions' names, baseline first.")  # fmt: skip
+    g.add_argument("-conds", nargs="+", default=None, metavar="COND",
+                   help="With -fit_prefix: the two conditions' names, baseline first, or one "
+                   "name for a single event.")  # fmt: skip
     g.add_argument("-duration", type=float, required=True, nargs="+", metavar="SEC",
                    help="Duration of the events the curves respond to (s): one value, or "
                    "two (BASELINE TEST) when the two conditions' events differ in length. "
-                   "With -modulation event the modulatory input follows the TEST event.")  # fmt: skip
+                   "With -modulation event the modulatory input follows the TEST event.  One "
+                   "value for a single event.")  # fmt: skip
     g.add_argument("-roi", nargs="+", default=None, metavar="ROI",
                    help="ROIs to fit, by id or name (default: every ROI in every table).")  # fmt: skip
     g.add_argument("-hemi", default=None, choices=("lh", "rh"),
@@ -272,7 +318,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     m = p.add_argument_group("Model")
     m.add_argument("-models", nargs="+", default=None, metavar="NAME",
                    help="Subset of the model space by name (null, superficial, middle, deep, "
-                   "superficial+middle, ...). Default: all 2^N.")  # fmt: skip
+                   "superficial+middle, ...). Default: all 2^N; for a single event the 2^N - 1 "
+                   "with at least one depth driven (no 'null').")  # fmt: skip
     m.add_argument("-N", type=int, default=3, help="Neuronal depths.")
     m.add_argument("-free_params", nargs="+", default=[], metavar="NAME",
                    choices=("mu", "lam", "tau_v", "tau_d"),
@@ -348,7 +395,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     o.add_argument("-plots", action="store_true",
                    help="Also write one figure per ROI, {prefix}_laminar_<roi>_<hemi>.png: the "
                    "model input and what was masked, free energy per model and K, model and "
-                   "depth probabilities, the modulation B with credible intervals, data against "
+                   "depth probabilities, the modulation B (for a single event the drive C) with "
+                   "credible intervals, data against "
                    "fit, measured against deveined time courses and depth profiles, the deveining "
                    "operator, the vein-attributable shift, transit delay and the depth PSF.  With several "
                    "ROIs also {prefix}_laminar_summary.png: per ROI and neuronal depth, where the "
@@ -403,23 +451,39 @@ def _resolve_fit_prefix(args) -> None:
     """Fill -cond1 / -cond2 / -psf_matrix from a fit's output prefix."""
     from pathlib import Path
 
+    if args.conds is not None and len(args.conds) > 2:
+        raise ValueError(f"-conds takes one or two names, got {len(args.conds)}")
     if args.fit_prefix:
         if not args.conds:
-            raise ValueError("-fit_prefix needs -conds COND1 COND2")
+            raise ValueError("-fit_prefix needs -conds COND1 [COND2]")
         if args.cond1 or args.cond2:
             raise ValueError("give -fit_prefix or -cond1/-cond2, not both")
         found = [f"{args.fit_prefix}_iresp_{c}.tsv" for c in args.conds]
         for path in found:
             if not Path(path).exists():
                 raise ValueError(f"{path}: not found (-fit_prefix {args.fit_prefix}, -conds)")
-        args.cond1, args.cond2 = [found[0]], [found[1]]
+        args.cond1, args.cond2 = [found[0]], (found[1:] or None)
         psf = Path(f"{args.fit_prefix}_depth_psf.tsv")
         if psf.exists() and not (
             args.psf_matrix or args.psf_kernel or args.psf_variance is not None
         ):
             args.psf_matrix = [str(psf)]
-    if not args.cond1 or not args.cond2:
-        raise ValueError("give -cond1 and -cond2 (or -fit_prefix and -conds)")
+    if not args.cond1:
+        raise ValueError("give -cond1 [-cond2] (or -fit_prefix and -conds)")
+
+
+def _single_event_clashes(args) -> list[str]:
+    """Options that mean nothing without a second condition."""
+    return [
+        flag for flag, on in (
+            ("-transfer", args.transfer),
+            ("-modulation", args.modulation != ["event"]),
+            ("-pad_rows", args.pad_rows is not None),
+            ("-null_fit_prefix", bool(args.null_fit_prefix)),
+            ("-null_cond1", bool(args.null_cond1 or args.null_cond2)),
+            ("-duration with two values", len(args.duration) > 1),
+        ) if on
+    ]  # fmt: skip
 
 
 def _null_tables(args, ks):
@@ -635,23 +699,39 @@ def _cpu_threads_only() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from fastfuncstuff.laminar.experiment import layer_model_names, layer_model_targets
-    from fastfuncstuff.laminar.io import pick_roi, two_condition_data
+    from fastfuncstuff.laminar.experiment import (
+        drive_model_names,
+        drive_model_targets,
+        layer_model_names,
+        layer_model_targets,
+    )
+    from fastfuncstuff.laminar.io import one_condition_data, pick_roi, two_condition_data
     from fastfuncstuff.laminar.pipeline import reference_p0, write_results
 
     args = parse_args(argv)
     t0 = time.time()
     try:
         _resolve_fit_prefix(args)
-        one, two = _by_k(args.cond1, "-cond1"), _by_k(args.cond2, "-cond2")
+        single = not args.cond2
+        if single and (clash := _single_event_clashes(args)):
+            raise ValueError(
+                f"a single event has no second condition, so {', '.join(clash)} "
+                "do not apply to it (see SINGLE EVENT in -help)"
+            )
+        one = _by_k(args.cond1, "-cond1")
+        two = one if single else _by_k(args.cond2, "-cond2")
         if sorted(one) != sorted(two):
             raise ValueError(f"-cond1 has K = {sorted(one)} but -cond2 has K = {sorted(two)}")
         ks = sorted(one)
-        all_names, all_targets = layer_model_names(args.N), layer_model_targets(args.N)
+        if single:
+            all_names, all_targets = drive_model_names(args.N), drive_model_targets(args.N)
+        else:
+            all_names, all_targets = layer_model_names(args.N), layer_model_targets(args.N)
         if args.models:
             bad = [m for m in args.models if m not in all_names]
             if bad:
-                raise ValueError(f"unknown model(s) {bad}; the space is {all_names}")
+                why = " (a single event has no 'null')" if single and "null" in bad else ""
+                raise ValueError(f"unknown model(s) {bad}{why}; the space is {all_names}")
             names = list(args.models)
             targets = [all_targets[all_names.index(m)] for m in names]
         else:
@@ -672,7 +752,17 @@ def main(argv: list[str] | None = None) -> int:
             built = []
             for rid, name, hemi in keys:
                 data_for_k = {
-                    k: two_condition_data(
+                    k: one_condition_data(
+                        pick_roi(one_tables[k], rid, hemi),
+                        duration=args.duration[0],
+                        n_neuronal=args.N,
+                        delay_seconds=delay,
+                        TE=args.TE,
+                        B0=args.B0,
+                        p0=reference_p0(),
+                    )
+                    if single
+                    else two_condition_data(
                         pick_roi(one_tables[k], rid, hemi),
                         pick_roi(two_tables[k], rid, hemi),
                         duration=args.duration,
@@ -731,8 +821,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.verb >= 1:
         extra = (f" + {len(null_pairs)} permutation(s) of the same ROIs"
                  if null_pairs else "")  # fmt: skip
+        mode = "single event, which depths are driven" if single else "which depths are modulated"
         print(f"ffs_laminar: {n_real} ROI(s){extra} x {len(names)} model(s) x K = {ks} "
-              f"({len(jobs) * len(names) * len(ks)} inversions), PSF: {psf}")  # fmt: skip
+              f"({len(jobs) * len(names) * len(ks)} inversions), PSF: {psf}; {mode}")  # fmt: skip
         if null_pairs and len(null_pairs) < 19:
             print(f"  NOTE: {len(null_pairs)} permutation(s) cannot express a p below "
                   f"{1 / (1 + len(null_pairs)):.3g}; 19 is the fewest that reaches 0.05",
@@ -752,10 +843,15 @@ def main(argv: list[str] | None = None) -> int:
                     "K": ks, "psf": psf, "psf_matrix": args.psf_matrix,
                     "psf_kernel": args.psf_kernel, "psf_variance": args.psf_variance,
                     "psf_raw": args.psf_raw, "models": names,
-                    "padding": {"rows": fits[0].meta.get("gap") if fits else args.pad_rows, "sd": args.pad_sd, "seed": args.pad_seed,
-                                "hyperprior": args.hyperprior}, "free_energy": args.free_energy,
+                    # A single event has no padding; the key keeps the schema.
+                    "padding": {"rows": 0, "hyperprior": args.hyperprior} if single else {
+                        "rows": fits[0].meta.get("gap") if fits else args.pad_rows,
+                        "sd": args.pad_sd, "seed": args.pad_seed,
+                        "hyperprior": args.hyperprior},
+                    "free_energy": args.free_energy,
                     "delay_seconds": "TR/2" if delay is None else delay, "TE": args.TE,
-                    "modulation": modulation, "free_params": args.free_params,
+                    "modulation": None if single else modulation,
+                    "free_params": args.free_params,
                     "null_fit_prefix": args.null_fit_prefix,
                     "null_replicates": len(null_pairs),
                     "B0": args.B0, "p0": "reference driver (V0t 3, nr 3, al_v 0.35, w_v 0.5)"},
@@ -767,7 +863,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.plots:
         from fastfuncstuff.laminar.plots import plot_curves, plot_roi, plot_summary
 
-        conds = tuple(args.conds) if args.conds else ("cond 1", "cond 2")
+        conds = tuple(args.conds) if args.conds else ("cond 1",) if single else ("cond 1", "cond 2")
         for f in fits:
             tag = f"{f.name}_{f.hemi}".replace("/", "-").replace(" ", "_")
             written.append(plot_roi(f, f"{args.prefix}_laminar_{tag}.png", conds))
@@ -784,8 +880,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ffs_laminar: WARNING {f.name} ({f.hemi}): {w}", file=sys.stderr)
     if args.verb >= 1:
         for f in fits:
+            verb = "driven" if single else "modulated"
             print(f"  {f.name} ({f.hemi}): best '{f.models[f.best]}' "
-                  f"p={f.p_model[f.best]:.3f}; P(modulated) "
+                  f"p={f.p_model[f.best]:.3f}; P({verb}) "
                   + ", ".join(f"{d} {p:.2f}" for d, p in zip(_names(args.N), f.p_depth, strict=True)))  # fmt: skip
             if nulls_by_roi.get((f.roi, f.hemi)):
                 from fastfuncstuff.laminar.pipeline import null_statistics
