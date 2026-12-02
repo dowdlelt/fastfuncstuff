@@ -300,60 +300,55 @@ def _label(f: RoiFit) -> str:
 def plot_summary(
     fits: list[RoiFit], path: str | Path, conditions: tuple[str, ...] = ("cond 1", "cond 2")
 ) -> str:
-    """Where the effect is, across ROIs: one row per ROI, one column per neuronal depth.
+    """Where the effect is, across ROIs: grouped bars, one group per ROI, one bar per
+    neuronal depth (coloured as on every other page, superficial bright to deep dark).
 
-    Left, the probability each depth is modulated -- or, for a single condition, driven --
-    marginalised over the whole model space (prefer it to the winning model); middle, the
-    best model's B (or drive C), starred where its 90% interval excludes zero; right, the
-    winner and how sure the model comparison is. ROIs whose fit stalled or contradicts
-    nesting are marked '!' -- look at their pages.
+    Top, the probability each depth is modulated -- or, for a single condition, driven --
+    marginalised over the whole model space (prefer it to the winning model). Bottom, how
+    much: the best model's B (or drive C) with its 90% credible interval, so heights are
+    compared directly and an interval crossing zero is visible rather than starred. A depth
+    the best model leaves out has no estimate and is marked 'out'. The winner and its
+    probability sit under each ROI; ROIs whose fit stalled or contradicts nesting are
+    marked '!' -- look at their pages.
     """
     plt = _plt()
     n = len(fits)
-    names = depth_names(len(fits[0].B_mean))
-    labels = [_label(f) for f in fits]
+    n_d = len(fits[0].B_mean)
+    names = depth_names(n_d)
+    colours = _depth_colours(n_d)
     p = np.array([f.p_depth for f in fits])
     b = np.array([f.B_mean for f in fits])
     sd = np.array([f.B_sd for f in fits])
-    fig, axes = plt.subplots(
-        1, 3, figsize=(15, max(3.5, 0.45 * n + 2.5)), gridspec_kw={"width_ratios": [1, 1, 1.15]}
+    words = EFFECT_WORDS[fits[0].effect]
+    fig, (ax_p, ax_b) = plt.subplots(
+        2, 1, figsize=(max(7.0, 1.6 * n * n_d / 3 + 3), 8.5), sharex=True,
+        gridspec_kw={"height_ratios": [1, 1.4]},
     )  # fmt: skip
-
-    ax = axes[0]
-    im = ax.imshow(p, vmin=0, vmax=1, cmap="magma", aspect="auto")
-    ax.set_xticks(range(len(names)), names, rotation=20, ha="right")
-    ax.set_yticks(range(n), labels)
-    for i in range(n):
-        for j in range(len(names)):
-            ax.text(j, i, f"{p[i, j]:.2f}", ha="center", va="center", fontsize=7,
-                    color="white" if p[i, j] < 0.6 else "black")  # fmt: skip
-    ax.grid(False)
-    ax.set_title(_effect_title(fits[0], conditions))
-    fig.colorbar(im, ax=ax, fraction=0.046)
-
-    ax = axes[1]
-    lim = max(float(np.nanmax(np.abs(b))), 1e-6)
-    im = ax.imshow(b, vmin=-lim, vmax=lim, cmap="RdBu_r", aspect="auto")
-    ax.set_xticks(range(len(names)), names, rotation=20, ha="right")
-    ax.set_yticks(range(n), [""] * n)
-    for i in range(n):
-        for j in range(len(names)):
-            if sd[i, j] > 0 and abs(b[i, j]) > 1.6448536 * sd[i, j]:
-                ax.text(j, i, "*", ha="center", va="center", fontsize=14)
-    ax.grid(False)
-    param = EFFECT_WORDS[fits[0].effect]["param"]
-    ax.set_title(f"{param} of the best model (* = 90% interval excludes 0)")
-    fig.colorbar(im, ax=ax, fraction=0.046)
-
-    ax = axes[2]
-    pm = np.array([f.p_model[f.best] for f in fits])
-    ax.barh(range(n), pm, color=[BEST if f.warnings else OTHER for f in fits])
-    ax.set_yticks(range(n), [""] * n)
-    ax.invert_yaxis()
-    for i, f in enumerate(fits):
-        ax.text(min(pm[i], 0.98) + 0.01, i, f.models[f.best], va="center", fontsize=8)
-    ax.set(xlim=(0, 1.5), xlabel="posterior probability of the winner",
-           title="Winning model per ROI")  # fmt: skip
+    width = 0.8 / n_d
+    x = np.arange(n)
+    for j, (name, colour) in enumerate(zip(names, colours, strict=True)):
+        xj = x + (j - (n_d - 1) / 2) * width
+        ax_p.bar(xj, p[:, j], width, color=colour, edgecolor="0.3", lw=0.5, label=name)
+        fitted = sd[:, j] > 0
+        ax_b.bar(xj[fitted], b[fitted, j], width, yerr=1.6448536 * sd[fitted, j], capsize=3,
+                 color=colour, edgecolor="0.3", lw=0.5, error_kw={"lw": 1})  # fmt: skip
+        for xi in xj[~fitted]:
+            ax_b.text(xi, 0, "out", ha="center", va="bottom", fontsize=6, color="0.4")
+    ax_p.axhline(0.5, color="0.6", lw=0.8, ls=":")
+    ax_p.set(ylim=(0, 1.05), ylabel=f"P(depth {words['verb']})",
+             title=_effect_title(fits[0], conditions) + ", all models")  # fmt: skip
+    ax_p.legend(fontsize=7, ncol=n_d, loc="lower right", framealpha=0.9)
+    ax_b.axhline(0, color="0.4", lw=0.8)
+    if fits[0].effect == "drive":
+        ylabel = "C, gain on the driving input"
+    else:
+        ylabel = "B, change in excitability"
+    ax_b.set(ylabel=ylabel,
+             title=f"How much: {words['param']} of the best model, bars = 90% interval")  # fmt: skip
+    ax_b.set_xticks(
+        x, [f"{_label(f)}\nbest: {f.models[f.best]}\np = {f.p_model[f.best]:.2f}" for f in fits],
+        fontsize=7,
+    )  # fmt: skip
     fig.suptitle(f"Laminar model, {n} ROI(s): where the effect is", y=0.995)
     fig.tight_layout()
     Path(path).parent.mkdir(parents=True, exist_ok=True)

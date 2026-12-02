@@ -160,7 +160,7 @@ def test_single_event_figures_render_with_one_condition(tmp_path, monkeypatch):
     plot_summary([f, f], tmp_path / "s.png", ("flash",))
     assert n_axes[str(tmp_path / "c.png")] == 3
     assert any(t.startswith("Drive,") and "P(depth driven)" in t for t in titles)
-    assert "P(depth driven: flash)" in titles
+    assert any(t.startswith("P(depth driven: flash)") for t in titles)
     assert not any("modulat" in t for t in titles)
 
 
