@@ -591,3 +591,17 @@ def test_entry_scope_ignores_imported_modules():
     entries = ("fastfuncstuff.cli.util_tproject",)
     assert entry_files(entries) == ("fastfuncstuff/cli/util_tproject.py",)
     assert len(code_files(entries)) > 1
+
+
+def test_headline_is_the_pair_where_the_time_is():
+    """group: the 1 s t-test must not headline over the 850 s -clustsim."""
+    import pandas as pd
+
+    from fastfuncstuff.benchmark.report import headline_pairs
+
+    sp = pd.DataFrame({
+        "check": ["group"] * 4 + ["moco"] * 2,
+        "pair": ["t", "t", "clustsim", "clustsim", "m", "m"],
+        "ref_s": [1.3, 1.4, 850.0, 900.0, 10.0, 12.0],
+    })  # fmt: skip
+    assert list(headline_pairs(sp)) == [False, False, True, True, True, True]

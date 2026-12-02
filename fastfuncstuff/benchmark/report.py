@@ -965,13 +965,23 @@ def fig_speedup(sp: pd.DataFrame, out: Path, stem: str) -> str | None:
     return _save(fig, out, stem, sp.drop(columns=["row", "_k"]))
 
 
+def headline_pairs(sp_all: pd.DataFrame) -> pd.Series:
+    """Rows of each check's headline comparison: the pair whose reference takes longest
+    (median seconds). A speed-up only matters where the time is; group's plain t-test
+    (1 s) had headlined over its -clustsim (850 s), reading 0.7x for a 10x win."""
+    longest = sp_all.groupby(["check", "pair"]).ref_s.median().reset_index()
+    longest = longest.loc[longest.groupby("check").ref_s.idxmax(), ["check", "pair"]]
+    key = sp_all.check + "\0" + sp_all.pair
+    return key.isin(set(longest.check + "\0" + longest.pair))
+
+
 def fig_overview(sp_all: pd.DataFrame, out: Path, stem: str) -> str | None:
     import matplotlib.pyplot as plt
     import seaborn as sns
 
     if sp_all.empty:
         return None
-    first = sp_all.groupby("check").pair.transform("first") == sp_all.pair
+    first = headline_pairs(sp_all)
     est = sp_all.get("estimated", pd.Series(False, index=sp_all.index)).fillna(False).astype(bool)
 
     def med_of(sel):
@@ -1002,10 +1012,10 @@ def fig_overview_dashboard(
     if not sections:
         return None
 
-    # Headline speed-up stats per (check, ffs_arch, estimated) on each check's first pair
+    # Headline speed-up stats per (check, ffs_arch, estimated) on each check's longest pair
     sp_stats = pd.DataFrame()
     if not sp_all.empty:
-        first = sp_all.groupby("check").pair.transform("first") == sp_all.pair
+        first = headline_pairs(sp_all)
         est = (
             sp_all.get("estimated", pd.Series(False, index=sp_all.index)).fillna(False).astype(bool)
         )
@@ -2004,7 +2014,7 @@ td,th{border-bottom:1px solid var(--line);padding:2px 8px;text-align:right}td:fi
 <a href="{{ datasets_fig }}.pdf">pdf</a> · <a href="{{ datasets_fig }}.csv">csv</a></figcaption></figure>{% endif %}
 {% if overview %}<details><summary class="mut">Speed-up matrix (legacy heatmap)</summary><figure><img src="{{ overview }}.svg" alt="speed-up overview">
 <figcaption><b>Speed-up overview.</b> Median reference time / ffs time per unit, for each check's
-first comparison, by the architecture ffs ran on (the reference runs on that host's CPU).
+comparison whose reference takes longest, by the architecture ffs ran on (the reference runs on that host's CPU).
 "~" marks a cell estimated from calibration units: that machine ran ffs but not the reference.
 <a href="{{ overview }}.pdf">pdf</a> · <a href="{{ overview }}.csv">csv</a></figcaption></figure></details>{% endif %}
 {{ summary_table }}
