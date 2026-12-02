@@ -415,6 +415,16 @@ def test_gpu_busy_returns_at_once_on_an_idle_card(monkeypatch):
     calls.clear()
     monkeypatch.setattr(subprocess, "run", smi(95, 900))
     assert "sustained" in work.gpu_busy("cuda") and len(calls) == 5
+    calls.clear()
+    seq = iter([(60, 900), (3, 900)])  # our unit's tail, then idle
+
+    def smi_seq(*a, **kw):
+        calls.append(1)
+        u, used = next(seq)
+        return subprocess.CompletedProcess(a, 0, stdout=f"{u}, {used}, 16000\n")
+
+    monkeypatch.setattr(subprocess, "run", smi_seq)
+    assert work.gpu_busy("cuda") is None and len(calls) == 2
 
 
 def test_rerun_only_skips_never_run_units(tmp_path):
