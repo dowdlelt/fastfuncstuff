@@ -400,7 +400,9 @@ def test_chain_files_are_produced_in_script():
 def test_paired_fmap_supplies_its_own_forward_image():
     """A self-contained AP/PA pair corrects itself: blipflip gets BOTH inputs from
     fmap/, and that forward image (not a data run's rep) is the xrun base — the
-    distorted space the field was estimated in."""
+    distorted space the field was estimated in. The base is blipflip's
+    _padphase[0], the forward exactly as estimated: often a short 4D series, which
+    nothing can align to (ffs_moco -stack refused it outright)."""
     fmap = FmapGroup(
         "SM",
         "run01",
@@ -416,8 +418,14 @@ def test_paired_fmap_supplies_its_own_forward_image():
     assert "-blip_down /bids/fmap/dir-PA_epi.nii.gz" in s
     # Every run's xrun base is the fmap's forward image, not its own rep.
     bases = set(re.findall(r'XRUNBASE\[[^\]]+\]="([^"]*)"', s))
-    assert bases == {"/bids/fmap/dir-AP_epi.nii.gz"}
-    assert "/bids/fmap/dir-AP_epi.nii.gz" in s.split("stage04")[0]  # preflight-checked
+    assert bases == {"stage04.blip.ses-SM.fmap-run01_padphase.nii$FMT[0]"}
+    # written by stage04, before stage06 reads it
+    assert "-save_pad_phase" in _stage04(s)
+    assert s.index("# ============================ stage04") < s.index(
+        "# ============================ stage06"
+    )
+    preflight = s[: s.index("# ============================ stage0")]
+    assert "/bids/fmap/dir-AP_epi.nii.gz" in preflight  # preflight-checked
 
 
 def test_fieldmap_jacobian_rides_every_application_of_the_blip_warp():
@@ -4338,7 +4346,6 @@ def test_xrun_method_moco_stacks_each_anchors_runs_into_one_call():
     assert "-stack_matrices" not in default and "ffs_allineate -batch" in default
     if shutil.which("bash"):
         assert subprocess.run(["bash", "-n"], input=s, text=True).returncode == 0
-
 
 
 def test_xrun_ref_picks_the_lane_that_estimates_cross_run_alignment():

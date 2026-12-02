@@ -935,7 +935,10 @@ def _xrun_base(pr: PlanRun, session_first: PlanRun, lane: str = LANE_MEAN) -> st
     Fieldmap-anchored: the group's DISTORTED forward (blip_up) — blip_half
     undistorts *after* xrun in the chain, so xrun stays in distorted space. That
     forward image is the SBRef when one exists; borrowed from a run without one,
-    it is that run's post-moco ``lane`` image (:func:`_fmap_forward_image`).
+    it is that run's post-moco ``lane`` image (:func:`_fmap_forward_image`). The
+    fmap's OWN forward image may be a short 4D series, and nothing aligns to a 4D
+    base, so its base is blipflip's ``_padphase[0]``: that image exactly as the
+    field was estimated on it (collapsed, 3D, and in the field's frame).
     Fieldmap session, run with no usable fieldmap (PE direction rules the
     reference field out): the reference group's UNdistorted forward image. Its chain has no
     blip_half, so this is the one base that still lands it on the session's common
@@ -946,6 +949,8 @@ def _xrun_base(pr: PlanRun, session_first: PlanRun, lane: str = LANE_MEAN) -> st
     if "wxrun_lin" not in pr.warp_chain:
         return None
     if pr.fmap is not None:
+        if pr.fmap.forward_path is not None:
+            return f"{_fmap_stem(pr, 'blip')}_padphase.nii$FMT[0]"
         return _fmap_forward_image(pr, lane)
     if pr.ref_fmap_id is not None:
         return _ref_blip_forward(pr)
