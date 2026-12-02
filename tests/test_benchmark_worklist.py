@@ -582,3 +582,12 @@ def test_reference_metric_names():
     assert ref("aligned_ref", refs) and ref("brain_coverage_ref", refs) and ref("dice_affine", refs)
     assert not ref("mi_ffs_minus_ref", refs) and not ref("ffs_affine", refs)
     assert not ref("aligned_ffs", refs) and not ref("motion_min_r", refs)
+
+
+def test_entry_scope_ignores_imported_modules():
+    """-stale_scope entry: only the tool's own modules age a run, not shared ones it imports."""
+    from fastfuncstuff.benchmark.report import code_files, entry_files
+
+    entries = ("fastfuncstuff.cli.util_tproject",)
+    assert entry_files(entries) == ("fastfuncstuff/cli/util_tproject.py",)
+    assert len(code_files(entries)) > 1

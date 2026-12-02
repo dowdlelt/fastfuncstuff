@@ -180,6 +180,13 @@ def code_files(entries: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(sorted(str(p.relative_to(REPO)) for p in seen))
 
 
+def entry_files(entries: tuple[str, ...]) -> tuple[str, ...]:
+    """Only the files of the entry modules themselves: the tool's CLI and core modules
+    named in ``ReportSpec.code``, none of what they import."""
+    files = (_module_file(m) for m in entries)
+    return tuple(sorted(str(f.relative_to(REPO)) for f in files if f is not None))
+
+
 @cache
 def commit_time(sha: str) -> float:
     """Commit date, so the newest code wins, not the last run to finish (hosts lag)."""
@@ -246,6 +253,7 @@ def load_check(
     include_stale: bool = False,
     ref_tools: tuple[str, ...] = (),
     since: str | None = None,
+    stale_scope: str = "imports",
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """(all runs wide, one row per unit (latest run), timings long over the runs kept).
 
@@ -258,6 +266,11 @@ def load_check(
     references) carry over: an ffs-only run (``-sides ffs``) takes its reference columns
     (``*_<ref>``) from the unit's latest complete run, and reference-side timings of
     stale runs stay. Pair metrics (ffs against the reference) come from fresh runs only.
+
+    ``stale_scope``: ``imports`` (default, the record) ages a run when any file its tool
+    imports changed; ``entry`` only when the tool's own modules did. A one-line cleanup in
+    a shared module (design/matrices.py, qc/render.py) otherwise ages nine checks at once,
+    which hides how much of the bench has really been run (12-02).
 
     ``since`` (``ReportSpec.since``) also ages runs on commits without it, for changes to
     the check's own arguments, which the tool-code comparison cannot see."""
@@ -279,7 +292,12 @@ def load_check(
     last = allruns.groupby("ffs.ffs_sha").finished_at.max()
     head = max(shas, key=lambda s: (commit_time(s), last[s])) if shas else None
     tool_entries = tool_code(tuple(code))
-    files = code_files(tool_entries) if tool_entries else ()
+    if not tool_entries:
+        files: tuple[str, ...] = ()
+    elif stale_scope == "entry":
+        files = entry_files(tool_entries)
+    else:
+        files = code_files(tool_entries)
     allruns["stale"] = [
         code_changed(s if isinstance(s, str) else None, head, files) if files else s != head
         for s in allruns["ffs.ffs_sha"]
@@ -2059,10 +2077,15 @@ def _headline_summary(df: pd.DataFrame, spec: ReportSpec) -> dict[str, str]:
 
 
 def build_section(
-    root: Path, check: str, spec: ReportSpec, out: Path, include_stale: bool = False
+    root: Path,
+    check: str,
+    spec: ReportSpec,
+    out: Path,
+    include_stale: bool = False,
+    stale_scope: str = "imports",
 ) -> dict | None:
     allruns, df, tim = load_check(
-        root, check, spec.code, include_stale, tuple(spec.references), spec.since
+        root, check, spec.code, include_stale, tuple(spec.references), spec.since, stale_scope
     )
     if df.empty:
         return None
@@ -2165,7 +2188,11 @@ def build_section(
 
 
 def build_report(
-    root: Path, out: Path, checks: list[str] | None = None, include_stale: bool = False
+    root: Path,
+    out: Path,
+    checks: list[str] | None = None,
+    include_stale: bool = False,
+    stale_scope: str = "imports",
 ) -> Path:
     import jinja2
 
@@ -2185,7 +2212,7 @@ def build_report(
         if spec is None:
             print(f"{n}: no report spec, skipped")
             continue
-        s = build_section(root, n, spec, out, include_stale)
+        s = build_section(root, n, spec, out, include_stale, stale_scope)
         if s is None:
             print(f"{n}: no finished units")
             continue

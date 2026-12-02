@@ -455,6 +455,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Write the accuracy and timing report (index.html, SVG/PDF figures, CSVs) to DIR, "
         "from this worklist and every ingested host set; -checks limits it.",
     )
+    p.add_argument(
+        "-stale_scope",
+        choices=("imports", "entry"),
+        default="imports",
+        help="-report: what ages a run. imports (default) = any file the tool imports "
+        "changed; entry = only the tool's own modules (the spec's code), for reading "
+        "coverage gaps without utility edits wiping out whole checks.",
+    )
     act.add_argument(
         "-export_hostset",
         metavar="DIR",
@@ -671,7 +679,15 @@ def main(argv: list[str] | None = None) -> int:
     elif args.report:
         from .report import build_report
 
-        print(build_report(args.root, Path(args.report), args.checks or None, args.include_stale))
+        print(
+            build_report(
+                args.root,
+                Path(args.report),
+                args.checks or None,
+                args.include_stale,
+                args.stale_scope,
+            )
+        )
     elif args.results:
         from .hostset import hostsets
 
