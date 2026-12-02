@@ -498,3 +498,47 @@ def test_download_in_ranges_reassembles_the_file(tmp_path, monkeypatch):
             assert (tmp_path / "out.bin").read_bytes() == data
         finally:
             srv.shutdown()
+
+
+def test_downloaded_inputs_run_first_and_stay_while_needed(tmp_path):
+    """One download serves every check of a run: units whose inputs are cached go next,
+    and pruning keeps an input a pending unit still reads, until the size cap."""
+    import os
+
+    from fastfuncstuff.benchmark import work
+
+    wl = Worklist(tmp_path / "w.sqlite")
+    subs = [({"sub": s}, [f"s{s}.nii.gz"]) for s in "012"]
+    wl.add_units("moco", "dsA", subs)
+    wl.add_units("reml", "dsA", subs)
+    for u in iter(wl.claim_next, None):
+        wl.finish(u["id"])
+    # -redo; sub 0 (each check's first unit, which always jumps the queue) stays done
+    wl.db.execute("UPDATE units SET status='pending' WHERE unit_key NOT LIKE '%\"0\"%'")
+    cache = tmp_path / "cache"
+    (cache / "dsA").mkdir(parents=True)
+    f2 = cache / "dsA" / "s2.nii.gz"
+    f2.write_bytes(b"x" * 100)
+    pref = work.cached_units(wl, cache)
+    rows = wl.db.execute(f"SELECT check_name, inputs FROM units WHERE id IN ({','.join(map(str, pref))})")  # fmt: skip
+    assert sorted((r[0], r[1]) for r in rows) == [("moco", '["s2.nii.gz"]'), ("reml", '["s2.nii.gz"]')]  # fmt: skip
+    u = wl.claim_next(prefer=pref)
+    assert json.loads(u["inputs"]) == ["s2.nii.gz"]
+
+    wl.record_artifact(u["id"], f2, "regenerable")
+    wl.finish(u["id"])
+    assert wl.prune(u["id"], keep_pending_inputs=True) == 0 and f2.exists()  # reml still needs it
+    v = wl.claim_next(prefer=work.cached_units(wl, cache))
+    assert json.loads(v["inputs"]) == ["s2.nii.gz"] and v["check_name"] != u["check_name"]
+    wl.record_artifact(v["id"], f2, "regenerable")
+    wl.finish(v["id"])
+    assert wl.prune(v["id"], keep_pending_inputs=True) == 100 and not f2.exists()
+
+    # The cap: a file nobody needs goes before an older one that is still needed.
+    old, spare = cache / "dsA" / "s1.nii.gz", cache / "dsA" / "spare.nii.gz"
+    old.write_bytes(b"x" * 100)
+    spare.write_bytes(b"x" * 100)
+    os.utime(old, (1, 1))
+    assert work.trim_cache(cache, 150, wl.inputs_of()) == 100
+    assert old.exists() and not spare.exists()
+    assert work.trim_cache(cache, 0, wl.inputs_of()) == 100 and not old.exists()

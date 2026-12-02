@@ -155,6 +155,7 @@ class Worklist:
         dataset: str | None = None,
         known_checks: Iterable[str] | None = None,
         rerun_only: bool = False,
+        prefer: Iterable[int] = (),
     ) -> sqlite3.Row | None:
         """Atomically take the next pending unit (optionally of one check / dataset).
 
@@ -163,7 +164,9 @@ class Worklist:
         check instead of finishing one and never reaching the rest. ``known_checks`` leaves
         units of checks this runner cannot load (planned by newer code) pending. ``rerun_only``
         takes only units that finished before (sent back by ``-redo`` or ``-retry_failed``),
-        leaving never-run ones, such as those exported to other hosts, for later."""
+        leaving never-run ones, such as those exported to other hosts, for later.
+        ``prefer`` (unit ids: those whose inputs are already downloaded) go before the rest,
+        after a new check's first unit: one download then serves every check of that run."""
         where, args = ["status = 'pending'"], []
         if check:
             where.append("check_name = ?")
@@ -178,6 +181,9 @@ class Worklist:
             where.append(f"check_name IN ({','.join('?' * len(names))})")
             args += names
         with self._tx():
+            self.db.execute("CREATE TEMP TABLE IF NOT EXISTS prefer (id INTEGER PRIMARY KEY)")
+            self.db.execute("DELETE FROM prefer")
+            self.db.executemany("INSERT OR IGNORE INTO prefer VALUES (?)", [(i,) for i in prefer])
             row = self.db.execute(
                 # Rank over all of a pair's units, not just the pending ones, or the rank
                 # restarts at 1 after every claim and the order collapses back to by-id.
@@ -186,7 +192,8 @@ class Worklist:
                 "SELECT * FROM (SELECT *,"
                 " ROW_NUMBER() OVER (PARTITION BY check_name, dataset ORDER BY id) AS rr,"
                 " ROW_NUMBER() OVER (PARTITION BY check_name ORDER BY id) AS cr FROM units)"
-                f" WHERE {' AND '.join(where)} ORDER BY cr > 1, rr, id LIMIT 1",
+                f" WHERE {' AND '.join(where)}"
+                " ORDER BY cr > 1, id NOT IN (SELECT id FROM prefer), rr, id LIMIT 1",
                 args,
             ).fetchone()
             if row is None:
@@ -274,10 +281,25 @@ class Worklist:
             (unit_id, str(p), size, retention),
         )
 
-    def prune(self, unit_id: int | None = None, under: Path | None = None) -> int:
+    def inputs_of(self, statuses: tuple[str, ...] = ("pending", "running")) -> set:
+        """``(dataset, input)`` of every unit in ``statuses``."""
+        q = f"SELECT dataset, inputs FROM units WHERE status IN ({','.join('?' * len(statuses))})"
+        return {
+            (u["dataset"], rel)
+            for u in self.db.execute(q, statuses)
+            for rel in json.loads(u["inputs"])
+        }
+
+    def prune(
+        self,
+        unit_id: int | None = None,
+        under: Path | None = None,
+        keep_pending_inputs: bool = False,
+    ) -> int:
         """Delete regenerable files (rows stay, stamped), only those below ``under`` if
         given (a host set keeps its outputs and drops just the input cache). Returns bytes
-        freed."""
+        freed. ``keep_pending_inputs`` also keeps an input a pending unit will read (another
+        check of the same run): the size cap is :func:`work.trim_cache`'s job."""
         q = "SELECT unit_id, path, bytes FROM artifacts WHERE retention='regenerable' AND pruned_at IS NULL"
         args: list[Any] = []
         if unit_id is not None:
@@ -293,6 +315,8 @@ class Worklist:
             )
             for rel in json.loads(u["inputs"])
         }
+        if keep_pending_inputs:
+            busy |= self.inputs_of(("pending",))
         freed = 0
         for row in self.db.execute(q, args).fetchall():
             p = Path(row["path"])

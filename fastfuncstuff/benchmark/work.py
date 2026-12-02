@@ -13,6 +13,7 @@ score -> record -> prune regenerable outputs and downloaded inputs. ``-keep`` sk
 from __future__ import annotations
 
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -158,6 +159,60 @@ def _load_checks(previous: dict) -> dict:
         return previous
 
 
+CACHE_CAP_GB = 150.0  # FFS_BENCH_CACHE_GB; atlas01 had 749 GB free on 2026-12-02
+
+
+def cached_inputs(cache: Path) -> set[tuple[str, str]]:
+    """``(dataset, input)`` of every complete download under ``cache`` (``<ds>/<rel>``)."""
+    out = set()
+    for dirpath, _, names in os.walk(cache):
+        for n in names:
+            if ".part" not in n:
+                rel = (Path(dirpath) / n).relative_to(cache).as_posix()
+                ds, _, rest = rel.partition("/")
+                out.add((ds, rest))
+    return out
+
+
+def cached_units(wl, cache: Path) -> list[int]:
+    """Pending units whose every input is already downloaded."""
+    have = cached_inputs(cache)
+    if not have:
+        return []
+    rows = wl.db.execute("SELECT id, dataset, inputs FROM units WHERE status='pending'")
+    return [
+        u["id"]
+        for u in rows
+        if (rels := json.loads(u["inputs"])) and all((u["dataset"], r) in have for r in rels)
+    ]
+
+
+def trim_cache(cache: Path, cap_bytes: float, needed: set[tuple[str, str]]) -> int:
+    """Delete downloads until ``cache`` is under ``cap_bytes``: first those no unit still
+    needs, then the least recently used. Returns bytes freed."""
+    files = []
+    for dirpath, _, names in os.walk(cache):
+        for n in names:
+            p = Path(dirpath) / n
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            ds, _, rel = p.relative_to(cache).as_posix().partition("/")
+            files.append(((ds, rel) in needed, st.st_atime, st.st_size, p))
+    total = sum(f[2] for f in files)
+    freed = 0
+    for _, _, size, p in sorted(files, key=lambda f: (f[0], f[1])):
+        if total - freed <= cap_bytes:
+            break
+        try:
+            p.unlink()
+            freed += size
+        except OSError:
+            pass
+    return freed
+
+
 def run(
     wl,
     root: Path,
@@ -187,7 +242,10 @@ def run(
             print(f"GPU in use by someone else ({busy}); waiting {gpu_wait_s:.0f} s", flush=True)
             time.sleep(gpu_wait_s)
             continue
-        u = wl.claim_next(check=check, known_checks=checks, rerun_only=rerun_only)
+        cache = root / "cache"
+        u = wl.claim_next(
+            check=check, known_checks=checks, rerun_only=rerun_only, prefer=cached_units(wl, cache)
+        )
         if u is None:
             break
         started = time.time()
@@ -266,7 +324,9 @@ def run(
             # A host set prunes like this machine (regenerable outputs go once scored) unless
             # exported with -keep_outputs; keep and host files always stay.
             keep_out = wl.meta("hostset") and wl.meta("prune_outputs") == "no"
-            freed = wl.prune(u["id"], under=root / "cache" if keep_out else None)
+            freed = wl.prune(u["id"], under=cache if keep_out else None, keep_pending_inputs=True)
+            cap = float(os.environ.get("FFS_BENCH_CACHE_GB") or CACHE_CAP_GB) * 1e9
+            freed += trim_cache(cache, cap, wl.inputs_of()) if cache.is_dir() else 0
             if freed:
                 print(f"    pruned {freed / 1e6:.0f} MB", flush=True)
         n_done += 1
