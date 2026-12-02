@@ -325,9 +325,16 @@ def estimate_fwhmx_run(
         if unif:
             mad = resid_2d.abs().median(dim=1, keepdim=True).values
             resid_2d = resid_2d / torch.where(mad > 0, mad, torch.ones_like(mad))
-    s0, s1, s2 = (int(s) for s in volume_shape)
-    v0, v1, v2 = (abs(float(v)) for v in voxdims)  # widths aligned to axes 0,1,2
     mask = voxel_mask.reshape(volume_shape).to(device).to(torch.bool)
+    # Work in the mask's bounding box: every pass is dense over the box, and outside the
+    # mask is zeros. Cropping keeps the row-major order of the mask voxels, so the residual
+    # rows are unchanged. Half the work on a 1.1 mm run (box = 48% of the grid, 2026-12-02).
+    nz = mask.nonzero()
+    if nz.numel():
+        lo, hi = nz.min(0).values.tolist(), (nz.max(0).values + 1).tolist()
+        mask = mask[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]]
+    s0, s1, s2 = (int(s) for s in mask.shape)
+    v0, v1, v2 = (abs(float(v)) for v in voxdims)  # widths aligned to axes 0,1,2
     n_time = int(resid_2d.shape[1])
 
     # Timepoint chunk sized to fit a handful of float32 working volumes (vol,
