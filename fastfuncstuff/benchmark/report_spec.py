@@ -48,3 +48,13 @@ class ReportSpec:
     # commits that do not contain it are stale too. Check modules are outside ``code``.
     since: str | None = None
     extra: dict[str, str] = field(default_factory=dict)  # free notes for the section
+
+
+def is_reference_metric(name: str, references: tuple[str, ...]) -> bool:
+    """Whether a metric scores a reference tool alone (``<metric>_<reference>``), so it does
+    not age with our code. A name with an ``ffs`` token depends on ffs even when it ends in a
+    reference suffix: ``mi_ffs_minus_ref`` is ffs's cost minus the reference's, and
+    ``ffs_affine`` is ffs's own result."""
+    if "ffs" in name.split("_"):
+        return False
+    return any(name.endswith(f"_{r}") for r in references)

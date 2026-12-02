@@ -242,7 +242,8 @@ class Worklist:
         self, unit_id: int, since: float, keep_suffixes: tuple[str, ...] = ()
     ) -> int:
         """Delete the unit's scores recorded before ``since`` (the run that just finished did
-        not re-record them), except metrics ending in ``_<suffix>`` for ``keep_suffixes``.
+        not re-record them), except reference-only metrics (``report_spec.is_reference_metric``
+        with ``keep_suffixes``).
 
         A rerun overwrites only what it scores again. An ffs-only run (``-sides ffs``) skips
         the reference, and so every comparison against it; without this, the old comparison
@@ -252,10 +253,12 @@ class Worklist:
         rows = self.db.execute(
             "SELECT judge, metric FROM metrics WHERE unit_id=? AND recorded_at<?", (unit_id, since)
         ).fetchall()
+        from .report_spec import is_reference_metric
+
         drop = [
             (r["judge"], r["metric"])
             for r in rows
-            if not any(r["metric"].endswith(f"_{s}") for s in keep_suffixes)
+            if not is_reference_metric(r["metric"], keep_suffixes)
         ]
         with self._tx():
             for judge, metric in drop:

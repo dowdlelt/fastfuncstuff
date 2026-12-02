@@ -450,10 +450,11 @@ def test_rerun_drops_scores_it_did_not_record(tmp_path):
     u = wl.claim_next()
     wl.record_metrics(u["id"], "reference", {"motion_min_r": 0.99, "brain_coverage_ref": 0.9})
     wl.record_metrics(u["id"], "truth", {"aligned_ffs": 1.0, "aligned_ref": 1.0})
+    wl.record_metrics(u["id"], "yardstick", {"mi_ffs_minus_ref": 0.1})  # depends on ffs
     wl.db.execute("UPDATE metrics SET recorded_at=recorded_at-10")  # the earlier run
     started = time.time() - 5
     wl.record_metrics(u["id"], "truth", {"aligned_ffs": 0.0})  # what the rerun scored
-    assert wl.drop_metrics_before(u["id"], started, keep_suffixes=("ref",)) == 1
+    assert wl.drop_metrics_before(u["id"], started, keep_suffixes=("ref",)) == 2
     left = {(r["judge"], r["metric"]): r["value"] for r in wl.db.execute("SELECT * FROM metrics")}
     assert left == {
         ("reference", "brain_coverage_ref"): 0.9,  # reference side: does not age with our code
@@ -572,3 +573,12 @@ def test_volume_means_reads_a_file_once(tmp_path, monkeypatch):
     assert base.volume_means(img) == [1.5, 2.5] == base.volume_means(img) and len(calls) == 1
     img.write_bytes(b"xy")  # a new file at the same path is read again
     assert base.volume_means(img) == [1.5, 2.5] and len(calls) == 2
+
+
+def test_reference_metric_names():
+    from fastfuncstuff.benchmark.report_spec import is_reference_metric as ref
+
+    refs = ("ref", "affine", "3dqwarp")
+    assert ref("aligned_ref", refs) and ref("brain_coverage_ref", refs) and ref("dice_affine", refs)
+    assert not ref("mi_ffs_minus_ref", refs) and not ref("ffs_affine", refs)
+    assert not ref("aligned_ffs", refs) and not ref("motion_min_r", refs)

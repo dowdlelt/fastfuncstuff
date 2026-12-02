@@ -328,7 +328,12 @@ def _fill_reference_columns(
     latest: pd.DataFrame, everything: pd.DataFrame, ref_tools: tuple[str, ...]
 ) -> pd.DataFrame:
     """Reference-tool columns of ffs-only rows, from each unit's latest complete run."""
-    cols = [c for c in everything.columns if any(c.endswith(f"_{r}") for r in ref_tools)]
+    from .report_spec import is_reference_metric
+
+    cols = [
+        c for c in everything.columns
+        if "." in c and is_reference_metric(c.split(".", 1)[1], ref_tools)
+    ]  # fmt: skip
     ffs_only = latest["run.sides"].eq("ffs")
     if not cols or not ffs_only.any():
         return latest
