@@ -86,13 +86,20 @@ def prepare_residuals(
         resid_kind = "task_errts"
     else:
         resid_kind = "rest_polort"
-    timed(
-        [sys.executable, "-m", "fastfuncstuff.cli.util_tproject",
-         "-input", f"{image}[0..{n_use - 1}]", "-tr", f"{float(tr):g}",
-         "-automask", "-save_mask", str(mask), "-scale", "-polort", "auto", *design,
-         "-device", "cpu", "-prefix", str(resid), "-quiet"],
-        work, log, timeout_s=600,
-    )  # fmt: skip
+    try:
+        timed(
+            [sys.executable, "-m", "fastfuncstuff.cli.util_tproject",
+             "-input", f"{image}[0..{n_use - 1}]", "-tr", f"{float(tr):g}",
+             "-automask", "-save_mask", str(mask), "-scale", "-polort", "auto", *design,
+             "-device", "cpu", "-prefix", str(resid), "-quiet"],
+            work, log, timeout_s=600,
+        )  # fmt: skip
+    except RuntimeError as e:
+        # A derived series (VASO CBV, ds004539) has no signal baseline: automask and percent
+        # scaling assume raw EPI, and smoothness of such a series is not what is benchmarked.
+        if "no positive baseline" in str(e):
+            raise NotApplicableError("input has no positive baseline (a derived series)") from e
+        raise
     res.provenance["residuals"] = {
         "tool": "ffs_util_tproject", "kind": resid_kind, "volumes": n_use,
         "model": "3dDeconvolve -x1D_stop design + polort A" if conds else "polort A",

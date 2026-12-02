@@ -102,7 +102,7 @@ class MelodicCheck(Check):
     needs = [["rest"]]
     sampling = "breadth"
     reference = "FSL MELODIC (Laplace dimensionality)"
-    timeout_s = 2 * 3600.0
+    timeout_s = 4 * 3600.0  # MELODIC on ds003357 (T=1250, order ~480) ran past 2 h on EPYC
     report = ReportSpec(
         summary=f"Single-run spatial ICA on the run blurred {SMOOTH_FWHM:g} mm in its "
         "automask: ffs_ica at MELODIC's component count against MELODIC, with MELODIC "

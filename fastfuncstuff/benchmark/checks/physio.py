@@ -20,7 +20,7 @@ import json
 import numpy as np
 
 from ..report_spec import Metric, ReportSpec
-from .base import Check, UnitResult, ffs_threads, ffs_version, timed
+from .base import Check, NotApplicableError, UnitResult, ffs_threads, ffs_version, timed
 
 PLV_RIGHT = 0.5
 
@@ -244,7 +244,7 @@ class PhysioCheck(Check):
                 for kind, v in _recording(cols, pm, t0).items():
                     rec.setdefault(kind, v)
         if "cardiac" not in rec:
-            raise ValueError("no cardiac column in the recordings")
+            raise NotApplicableError("no cardiac column in the recordings")
         cmd = ["ffs_physio", "-input", str(mag_p)]
         if phase:
             cmd += ["-phase", str(ph[0])]

@@ -123,7 +123,9 @@ class BbrCheck(Check):
         init_dir = work / "init"
         init_dir.mkdir(exist_ok=True)
         init_img, init_aff = init_dir / "al.nii.gz", init_dir / "al.aff12.1D"
-        if not init_aff.exists():
+        # The matrix is kept but the image is regenerable: a rerun after a prune has only
+        # the matrix (every epyc7 -sides ffs bbr unit failed on the missing image, 12-02).
+        if not (init_aff.exists() and init_img.exists()):
             timed(
                 ["ffs_allineate", "-base", str(brain), "-source", str(mean),
                  "-prefix", str(init_img), "-1Dmatrix_save", str(init_aff),
