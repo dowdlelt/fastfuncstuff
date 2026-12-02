@@ -18,7 +18,7 @@ def test_wave2_checks_registered_with_valid_specs():
     assert expected <= set(CHECKS)
     for name in expected:
         cls = CHECKS[name]
-        assert cls.ffs_only_ok is True
+        assert cls.ffs_only_ok is (name not in {"fwhm", "nwarp", "deconvolve"})
         spec = cls.report
         assert spec is not None and spec.code
         for mod in spec.code:

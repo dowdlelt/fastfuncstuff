@@ -352,15 +352,12 @@ def test_ffs_only_flag_reaches_only_checks_that_can_skip_their_reference():
         "warp_mni",
         "warp_pair",
         "locomoco",
-        "moco",
-        "slicetime",
-        "fc",
-        "reml",
         "blipflip",
         "allineate",
         "segment",
     } <= can
-    assert "melodic" not in can
+    # A reference of about a minute or less is cheaper than the refetch -sides ffs saves.
+    assert not can & {"melodic", "moco", "slicetime", "fc", "reml", "fwhm", "deconvolve", "nwarp"}
 
 
 def test_blipflip_detects_mislabelled_phase_images():
@@ -501,11 +498,12 @@ def test_core_checks_support_ffs_only(tmp_path, monkeypatch):
     from fastfuncstuff.benchmark.checks.blipflip import BlipflipCheck
     from fastfuncstuff.benchmark.checks.fc import FcCheck
     from fastfuncstuff.benchmark.checks.moco import MocoCheck
-    from fastfuncstuff.benchmark.checks.reml import RemlCheck
     from fastfuncstuff.benchmark.checks.slicetime import SlicetimeCheck
 
-    for cls in (SlicetimeCheck, FcCheck, MocoCheck, RemlCheck, BlipflipCheck, AllineateCheck):
+    for cls in (BlipflipCheck, AllineateCheck):
         assert cls.ffs_only_ok is True
+    # Slicetime, fc, moco and reml run whole under -sides ffs now; their ffs-only paths,
+    # tested below, stay working for a host without the reference tool.
 
     # 1. SlicetimeCheck with_reference=False
     from fastfuncstuff.benchmark.checks import slicetime as st_mod
