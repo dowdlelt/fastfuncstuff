@@ -158,7 +158,7 @@ class FwhmCheck(Check):
     needs = [["epi_2d"], ["epi_3d"]]
     sampling = "breadth"
     reference = "AFNI 3dFWHMx"
-    ffs_only_ok = True
+    ffs_only_ok = False  # reference ~1 min or less: -sides ffs runs it whole
     report = ReportSpec(
         summary="Overall mixed-ACF and Forman smoothness on frozen BOLD residuals: "
         "ffs_util_fwhm against AFNI 3dFWHMx.",

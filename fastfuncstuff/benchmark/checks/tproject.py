@@ -75,7 +75,7 @@ class TprojectCheck(Check):
     needs = [["epi_2d"], ["epi_3d"]]
     sampling = "breadth"
     reference = "AFNI 3dTproject"
-    ffs_only_ok = True
+    ffs_only_ok = False  # reference ~1 min or less: -sides ffs runs it whole
     timeout_s = 3600.0
     report = ReportSpec(
         summary="Per-run drift (polort A) and a 0.01-0.1 Hz passband projected out of a "

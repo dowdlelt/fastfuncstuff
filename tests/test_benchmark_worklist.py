@@ -428,3 +428,26 @@ def test_rerun_only_skips_never_run_units(tmp_path):
     assert wl.claim_next(rerun_only=True)["id"] == u["id"]
     assert wl.claim_next(rerun_only=True) is None
     assert wl.claim_next() is not None
+
+
+def test_rerun_drops_scores_it_did_not_record(tmp_path):
+    """An ffs-only rerun skips the reference comparison; the old comparison must not stay on
+    a unit now marked as run on current code (12-02: moco kept 12-01 scores as current)."""
+    import time
+
+    wl = Worklist(tmp_path / "w.sqlite")
+    wl.add_units("moco", "dsX", [({"sub": "01"}, [])])
+    u = wl.claim_next()
+    wl.record_metrics(u["id"], "reference", {"motion_min_r": 0.99, "brain_coverage_ref": 0.9})
+    wl.record_metrics(u["id"], "truth", {"aligned_ffs": 1.0, "aligned_ref": 1.0})
+    wl.db.execute("UPDATE metrics SET recorded_at=recorded_at-10")  # the earlier run
+    started = time.time() - 5
+    wl.record_metrics(u["id"], "truth", {"aligned_ffs": 0.0})  # what the rerun scored
+    assert wl.drop_metrics_before(u["id"], started, keep_suffixes=("ref",)) == 1
+    left = {(r["judge"], r["metric"]): r["value"] for r in wl.db.execute("SELECT * FROM metrics")}
+    assert left == {
+        ("reference", "brain_coverage_ref"): 0.9,  # reference side: does not age with our code
+        ("truth", "aligned_ref"): 1.0,
+        ("truth", "aligned_ffs"): 0.0,  # the new score
+    }
+    assert wl.drop_metrics_before(u["id"], time.time() + 1) == 3  # a complete run keeps nothing old

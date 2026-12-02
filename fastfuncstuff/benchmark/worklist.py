@@ -231,6 +231,33 @@ class Worklist:
                     (unit_id, judge, k, None if v is None else float(v), now),
                 )
 
+    def drop_metrics_before(
+        self, unit_id: int, since: float, keep_suffixes: tuple[str, ...] = ()
+    ) -> int:
+        """Delete the unit's scores recorded before ``since`` (the run that just finished did
+        not re-record them), except metrics ending in ``_<suffix>`` for ``keep_suffixes``.
+
+        A rerun overwrites only what it scores again. An ffs-only run (``-sides ffs``) skips
+        the reference, and so every comparison against it; without this, the old comparison
+        stayed on a unit now marked as run on current code, and the report showed the old
+        score as current (moco, slicetime, reml on 2026-12-02). Reference-side scores
+        (``keep_suffixes`` = the spec's references) do not age with our code and stay."""
+        rows = self.db.execute(
+            "SELECT judge, metric FROM metrics WHERE unit_id=? AND recorded_at<?", (unit_id, since)
+        ).fetchall()
+        drop = [
+            (r["judge"], r["metric"])
+            for r in rows
+            if not any(r["metric"].endswith(f"_{s}") for s in keep_suffixes)
+        ]
+        with self._tx():
+            for judge, metric in drop:
+                self.db.execute(
+                    "DELETE FROM metrics WHERE unit_id=? AND judge=? AND metric=?",
+                    (unit_id, judge, metric),
+                )
+        return len(drop)
+
     def record_timing(
         self, unit_id: int, side: str, device: str, seconds: float, threads: int | None = None
     ) -> None:

@@ -190,6 +190,7 @@ def run(
         u = wl.claim_next(check=check, known_checks=checks, rerun_only=rerun_only)
         if u is None:
             break
+        started = time.time()
         key = json.loads(u["unit_key"])
         label = f"[{u['id']}] {u['check_name']} {u['dataset']} {' '.join(f'{k}-{v}' for k, v in key.items())}"
         print(label, flush=True)
@@ -222,6 +223,11 @@ def run(
             res = chk.run(key, paths, work, device)
             for judge, vals in res.metrics.items():
                 wl.record_metrics(u["id"], judge, vals)
+            spec = getattr(chk, "report", None)
+            refs = tuple(spec.references) if spec is not None and not chk.with_reference else ()
+            n_old = wl.drop_metrics_before(u["id"], started, keep_suffixes=refs)
+            if n_old:
+                print(f"    dropped {n_old} scores this run did not re-record", flush=True)
             for side, dev, sec, thr in res.timings:
                 wl.record_timing(u["id"], side, dev, sec, thr)
             for path, retention in res.artifacts:

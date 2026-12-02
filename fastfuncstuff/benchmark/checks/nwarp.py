@@ -82,7 +82,7 @@ class NwarpCheck(Check):
     needs = [["epi_2d", "@ds:anat_t1"], ["epi_3d", "@ds:anat_t1"]]
     sampling = "breadth"
     reference = "AFNI 3dNwarpApply"
-    ffs_only_ok = True
+    ffs_only_ok = False  # reference ~1 min or less: -sides ffs runs it whole
     report = ReportSpec(
         summary="Applying and composing the exact same nonlinear warp + affine chain across "
         "cross-grid/oblique 4D BOLD and integer labels: ffs_nwarp against 3dNwarpApply.",

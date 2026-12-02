@@ -72,7 +72,7 @@ class FcCheck(Check):
     needs = [["rest"]]
     sampling = "breadth"
     reference = "AFNI 3dNetCorr"
-    ffs_only_ok = True
+    ffs_only_ok = False  # reference ~1 min or less: -sides ffs runs it whole
     report = ReportSpec(
         summary="ROI correlation matrices: ffs_fc (parity) against 3dNetCorr on the same ROIs; "
         "_default is ffs's own cleaning, compared with parity.",

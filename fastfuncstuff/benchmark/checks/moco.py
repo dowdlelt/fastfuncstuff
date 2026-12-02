@@ -115,7 +115,7 @@ class MocoCheck(Check):
     needs = [[]]  # any functional run
     sampling = "breadth"
     reference = "AFNI 3dvolreg"
-    ffs_only_ok = True
+    ffs_only_ok = False  # reference ~1 min or less: -sides ffs runs it whole
     report = ReportSpec(
         summary="Raw run, registered to its first steady-state volume: ffs_moco against 3dvolreg, "
         "both heptic.",

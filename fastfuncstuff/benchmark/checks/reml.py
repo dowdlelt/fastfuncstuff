@@ -150,7 +150,7 @@ class RemlCheck(Check):
     needs = [["events"]]
     sampling = "breadth"
     reference = "AFNI 3dREMLfit"
-    ffs_only_ok = True
+    ffs_only_ok = False  # reference ~1 min or less: -sides ffs runs it whole
     report = ReportSpec(
         summary="GLM with ARMA(1,1) noise on a task run: ffs_reml against 3dREMLfit, same "
         "design matrix (parity settings; _default is ffs's own defaults).",

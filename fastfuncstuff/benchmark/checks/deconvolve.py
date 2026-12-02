@@ -94,7 +94,7 @@ class DeconvolveCheck(Check):
     needs = [["events", "epi_2d"], ["events", "epi_3d"]]
     sampling = "breadth"
     reference = "AFNI 3dDeconvolve"
-    ffs_only_ok = True
+    ffs_only_ok = False  # reference ~1 min or less: -sides ffs runs it whole
     report = ReportSpec(
         summary="Impulse-response estimation on event-related BOLD runs: ffs_deconvolve against "
         "3dDeconvolve with identical TENT(0, W, K) basis and polort.",

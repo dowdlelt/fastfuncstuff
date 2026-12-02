@@ -20,7 +20,7 @@ class SlicetimeCheck(Check):
     needs = [["slice_timing", "epi_2d"]]
     sampling = "breadth"
     reference = "AFNI 3dTshift"
-    ffs_only_ok = True
+    ffs_only_ok = False  # reference ~1 min or less: -sides ffs runs it whole
     report = ReportSpec(
         summary="Slice timing on the raw run: ffs_slicetime against 3dTshift, same pattern file.",
         tools={},
