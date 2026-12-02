@@ -2188,3 +2188,38 @@ def _cg_pair(bvec, max_iter, tol, taps_s, taps_w, a, b, cc, td, t1, t2, a1, a2, 
         p[:] = r + beta * p
         rs = rs_new
     return x, max_iter
+
+
+@njit(parallel=True, cache=True)
+def acf_offset_sums(vd, w, offs):  # pragma: no cover - compiled
+    """Spatial ACF sums for 3dFWHMx: ``out[o] = sum_t w[t] * sum_v vd[t,v] * vd[t,v+offs[o]]``.
+
+    ``vd`` (T, s0, s1, s2) float32, demeaned and zero outside the mask; ``w`` (T,) float64.
+    The torch form multiplies the whole box per offset into a temporary and is memory-
+    bound; here each offset runs along the contiguous axis of its overlap box (SIMD), with
+    no temporaries, parallel over offsets. 4x the torch loop on 4 CPU threads, on a full
+    box with nothing to skip (2026-12-02). Rows sum in float32, the run in float64.
+    """
+    T, s0, s1, s2 = vd.shape
+    n = offs.shape[0]
+    out = np.zeros(n)
+    for o in prange(n):
+        o0, o1, o2 = offs[o, 0], offs[o, 1], offs[o, 2]
+        a0, a1 = max(0, -o0), s0 - max(0, o0)
+        b0, b1 = max(0, -o1), s1 - max(0, o1)
+        c0, c1 = max(0, -o2), s2 - max(0, o2)
+        tot = 0.0
+        for t in range(T):
+            wt = w[t]
+            if wt == 0.0:
+                continue
+            s = 0.0
+            for i in range(a0, a1):
+                for j in range(b0, b1):
+                    acc = _F0
+                    for k in range(c0, c1):
+                        acc += vd[t, i, j, k] * vd[t, i + o0, j + o1, k + o2]
+                    s += acc
+            tot += wt * s
+        out[o] = tot
+    return out

@@ -400,6 +400,28 @@ def estimate_fwhmx_run(
         valid_t = fvar > 0
         inv_fvar = torch.where(valid_t, 1.0 / fvar.clamp_min(1e-30), torch.zeros_like(fvar))
         nout += int(valid_t.sum().item())
+        if device.type == "cpu":
+            # The fused kernel: the torch loop below is memory-bound on the CPU (4x slower).
+            from fastfuncstuff.processing.numba_kernels import acf_offset_sums, numba_threads
+
+            with numba_threads():
+                s_acc += torch.from_numpy(
+                    acf_offset_sums(
+                        vd.contiguous().numpy(), inv_fvar.numpy(), offsets.cpu().numpy()
+                    )
+                )
+            if first:
+                for oi, (o0, o1, o2) in enumerate(offs_list):
+                    a0, a1 = max(0, -o0), s0 - max(0, o0)
+                    b0, b1 = max(0, -o1), s1 - max(0, o1)
+                    c0, c1 = max(0, -o2), s2 - max(0, o2)
+                    mc = mask[a0:a1, b0:b1, c0:c1]
+                    ms = mask[a0 + o0 : a1 + o0, b0 + o1 : b1 + o1, c0 + o2 : c1 + o2]
+                    nacf[oi] = (mc & ms).sum()
+            bar2.update(n_off)
+            first = False
+            del vd
+            continue
         for oi, (o0, o1, o2) in enumerate(offs_list):
             a0, a1 = max(0, -o0), s0 - max(0, o0)
             b0, b1 = max(0, -o1), s1 - max(0, o1)

@@ -173,3 +173,25 @@ def test_sd_unif_is_unbiased_on_a_short_run_where_mad_reads_rough():
     sd = estimate_fwhmx_run(r, mask, shape, (2.0, 2.0, 2.0), unif_scale="sd", **kw)
     assert sd.classic_combined == pytest.approx(truth, rel=0.02)
     assert mad < 0.95 * truth
+
+
+def test_numba_acf_sums_match_the_dense_products():
+    """The CPU kernel equals the per-offset dense products the torch path takes."""
+    import numpy as np
+
+    from fastfuncstuff.processing.numba_kernels import acf_offset_sums
+
+    rng = np.random.default_rng(1)
+    vd = rng.standard_normal((3, 9, 8, 7)).astype(np.float32)
+    vd[:, :2] = 0.0  # outside a mask
+    w = np.array([0.5, 0.0, 2.0])  # a zero-variance volume is skipped
+    offs = np.array([[0, 0, 0], [1, 0, 0], [0, -2, 1], [-1, 1, -3]], dtype=np.int64)
+    s0, s1, s2 = vd.shape[1:]
+    want = []
+    for o0, o1, o2 in offs:
+        a = vd[:, max(0, -o0) : s0 - max(0, o0), max(0, -o1) : s1 - max(0, o1),
+               max(0, -o2) : s2 - max(0, o2)]  # fmt: skip
+        b = vd[:, max(0, o0) : s0 + min(0, o0), max(0, o1) : s1 + min(0, o1),
+               max(0, o2) : s2 + min(0, o2)]  # fmt: skip
+        want.append(float((w * (a.astype(np.float64) * b).sum(axis=(1, 2, 3))).sum()))
+    np.testing.assert_allclose(acf_offset_sums(vd, w, offs), want, rtol=1e-6)
