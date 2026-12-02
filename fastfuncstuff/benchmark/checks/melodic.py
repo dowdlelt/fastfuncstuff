@@ -163,9 +163,13 @@ class MelodicCheck(Check):
         threads = cpu_threads()
         env = {**os.environ, "FSLOUTPUTTYPE": "NIFTI_GZ"}
 
+        # FFS_BENCH_MELODIC_DEBUG=1: the first MELODIC run also writes its debug dumps
+        # (pcaD, AdjEV, tmpPPCA, concat_data) for studying its dimensionality from outputs.
+        debug = ["-v", "--debug"] if os.environ.get("FFS_BENCH_MELODIC_DEBUG") else []
+
         def melodic(out: Path, dim: list[str]) -> float:
             t = timed(["melodic", "-i", str(smooth), "-o", str(out), "-m", str(mask_p),
-                       "--nobet", f"--tr={tr:g}", *dim, "--Oall"],
+                       "--nobet", f"--tr={tr:g}", *dim, "--Oall", *(debug if not dim else [])],
                       work, log, timeout_s=self.timeout_s, env=env)  # fmt: skip
             # MELODIC can report an error and still exit 0; say what it printed
             if not (out / "melodic_IC.nii.gz").exists():
