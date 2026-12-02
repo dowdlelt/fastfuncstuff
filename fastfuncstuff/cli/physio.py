@@ -785,6 +785,7 @@ def main(argv: list[str] | None = None) -> int:
             "testable": bool(refined.testable),
             "slice_resolvability": refined.resolvability,
             "method": refined.method,
+            "direct_coupling": refined.direct,
             "rule": (
                 f"constant-modulus starts: found = slice alignment of the phase plus of its second "
                 f"harmonic beats {physio.SLICE_PERMUTATIONS} slice-time derangements per start "
@@ -792,6 +793,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"the harmonic beats its alignment at all {len(physio.HARMONIC_CONTROLS)} "
                 f"non-harmonic multiples"
                 if refined.method == "constant_modulus"
+                else "unaliased (TR below the cardiac Nyquist): found = the brain-mean trace locks "
+                "to the phase at its fundamental and second harmonic above every non-harmonic "
+                f"multiple ({len(physio.HARMONIC_CONTROLS)}); the slice test has no power here"
+                if refined.method == "direct_harmonic"
                 else f"found = slice alignment beats all {physio.SLICE_PERMUTATIONS} slice-time "
                 f"shuffles of each of up to {physio.PERMUTED_ANSWERS} distinct answers, and its "
                 f"second harmonic beats its alignment at all {len(physio.HARMONIC_CONTROLS)} non-harmonic multiples"

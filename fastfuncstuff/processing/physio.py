@@ -829,6 +829,36 @@ class CardiacRefinement:
     phase: np.ndarray | None = None  # (nt, G) phase to use as is (constant_modulus only)
     # multi-echo: each echo's share of the summed squared weight (diagnostic)
     echo_share: tuple[float, ...] = ()
+    # unaliased runs (TR < 1 / (2 * CARDIAC_BAND[1])): direct_harmonic_coupling of the
+    # brain-mean trace with the kept phase, (fundamental, second harmonic, control max)
+    direct: tuple[float, float, float] | None = None
+
+
+def direct_harmonic_coupling(
+    times: np.ndarray, trace: np.ndarray, phase: np.ndarray
+) -> tuple[float, float, float]:
+    """(fundamental, second harmonic, best non-harmonic control) coupling of a trace with a
+    cycle phase, each ``|mean(x exp(-i m phase))| sqrt(n)`` on the trace high-passed at
+    ~0.5 Hz and scaled to unit SD; controls at :data:`HARMONIC_CONTROLS`.
+
+    When the volume rate samples the cardiac band directly (TR below ~0.25 s) the
+    slice-time test has no power: the excitations span a fraction of a beat and the
+    shuffles hit as often as the truth. A heartbeat's waveform still shows itself: the
+    trace locks to the phase at m = 1 AND m = 2, far above any non-harmonic multiple.
+    ds004645 (TR 0.227 s): 18/18 runs pass, all with the slice test failing; the same
+    phase stretched 3% (a wrong rate) fails on every run tested (2026-12-02)."""
+    t = np.asarray(times, float).ravel()
+    o = np.argsort(t, kind="stable")
+    t, x, p = t[o], np.asarray(trace, float).ravel()[o], np.unwrap(np.asarray(phase).ravel()[o])
+    w = max(3, int(round(2.0 / max(np.median(np.diff(t)), 1e-6))))
+    x = x - np.convolve(x, np.ones(w) / w, mode="same")
+    x = x / max(float(x.std()), 1e-12)
+    n = np.sqrt(x.size)
+
+    def amp(m: float) -> float:
+        return float(abs(np.mean(x * np.exp(-1j * m * p))) * n)
+
+    return amp(1.0), amp(2.0), max(amp(m) for m in HARMONIC_CONTROLS)
 
 
 def cardiac_avoid(
@@ -1626,6 +1656,11 @@ def _refine_cardiac(
     else:
         kept, floor, ok = max(answers, key=lambda a: a[4]), float("nan"), False
     label, phase, full, ratio, score, rate, _, _, harm, harm_null = kept
+    method, direct = "refine", None
+    if 1.0 / (2.0 * tr) > CARDIAC_BAND[1]:
+        direct = direct_harmonic_coupling(traces.times, traces.magnitude, phase)
+        if not ok and direct[0] > direct[2] and direct[1] > direct[2]:
+            ok, method = True, "direct_harmonic"
     # diagnostics for the kept answer only: two brain halves fitted from it, and the
     # brain-mean trace's coherence with it
     hm = _refine_pass(Ys, times, [_Member(halves[0], phase), _Member(halves[1], phase)],
@@ -1668,6 +1703,8 @@ def _refine_cardiac(
         harmonic_null=float(harm_null),
         testable=G >= 2,
         resolvability=slice_resolvability(slice_times, tr),
+        method=method,
+        direct=direct,
     )
 
 

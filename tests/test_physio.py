@@ -998,3 +998,26 @@ def test_refine_cardiac_on_metal_matches_cpu():
     assert mps.found and cpu.found
     assert abs(mps.heart_rate_per_min - cpu.heart_rate_per_min) < 0.1
     assert abs(mps.split_half - cpu.split_half) < 0.01
+
+
+def test_direct_harmonic_coupling_needs_the_true_rate():
+    """Unaliased sampling (TR 0.227 s): a pulse-shaped trace locks to its own phase at the
+    fundamental and second harmonic above every non-harmonic control; the same trace with
+    a phase 3% fast, or pure noise, does not."""
+    import numpy as np
+
+    from fastfuncstuff.processing.physio import direct_harmonic_coupling
+
+    rng = np.random.default_rng(5)
+    tr, G, nt = 0.227, 5, 1100
+    times = np.arange(nt)[:, None] * tr + (np.arange(G) * tr / G)[None, :]
+    f = 0.9 + 0.03 * np.sin(2 * np.pi * times / 60)  # a heart rate that drifts
+    phase = 2 * np.pi * np.cumsum(np.r_[0, np.diff(times.ravel())] * f.ravel()).reshape(times.shape)
+    pulse = np.cos(phase) + 0.5 * np.cos(2 * phase + 0.7)
+    trace = pulse + 3.0 * rng.standard_normal(times.shape)
+    a1, a2, ctrl = direct_harmonic_coupling(times, trace, phase)
+    assert a1 > ctrl and a2 > ctrl
+    a1, a2, ctrl = direct_harmonic_coupling(times, trace, phase * 1.03)
+    assert not (a1 > ctrl and a2 > ctrl)
+    a1, a2, ctrl = direct_harmonic_coupling(times, rng.standard_normal(times.shape), phase)
+    assert not (a1 > ctrl and a2 > ctrl)
