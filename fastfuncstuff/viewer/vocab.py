@@ -838,7 +838,7 @@ class HighlightToRoi(Command):
 @dataclass(frozen=True)
 class SaveSurfaceRoi(Command):
     """Write the highlight as an ROI: ``PATH.?h.label`` per hemisphere, and with
-    ``volume`` the cortex it spans, white to pial, as ``PATH.nii.gz`` on the base grid."""
+    ``volume`` the cortex it spans, white to pial, as ``PATH.?h.nii.gz`` on the base grid."""
 
     name = "SAVE_SURFACE_ROI"
     aspects = Aspect.NOTHING

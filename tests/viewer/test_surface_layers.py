@@ -177,7 +177,9 @@ def test_an_roi_saves_as_labels_and_the_cortex_it_spans_and_loads_back(world, tm
     s.do(SaveSurfaceRoi(str(tmp_path / "roi")))
     lab = nib.freesurfer.read_label(str(tmp_path / "roi.lh.label"))
     np.testing.assert_array_equal(np.sort(lab), north)
-    vol = np.asarray(nib.load(str(tmp_path / "roi.nii.gz")).dataobj) > 0
+    # the volume carries its hemisphere like the label does
+    assert not (tmp_path / "roi.nii.gz").exists()
+    vol = np.asarray(nib.load(str(tmp_path / "roi.lh.nii.gz")).dataobj) > 0
     # The volume is the ribbon voxels those vertices own, white to pial.
     base = s.state.layers.base
     rm = s.surfaces.ribbon_map("lh", base.shape, base.affine)
