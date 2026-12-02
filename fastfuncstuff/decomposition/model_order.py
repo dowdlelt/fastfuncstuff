@@ -464,6 +464,61 @@ def select_model_order(
     )
 
 
+MELODIC_PARAM_WEIGHT = 1.363  # weight on the PPCA parameter count m in MELODIC's evidence
+
+
+def melodic_evidence_curve(spec: np.ndarray, n_samples: float) -> np.ndarray:
+    """MELODIC's Laplace order evidence for ranks ``1 .. d-1`` on a spectrum of length d.
+
+    Reconstructed from MELODIC's ``tmpPPCA`` dumps on 80 runs (no FSL source; see the wiki
+    note MELODIC recipe from outputs). ``spec`` is the adjusted spectrum cut at the search
+    limit, so ``d`` is that limit. Terms, with v_k the mean of the eigenvalues after k:
+
+    - ``N * L(k)``, the PPCA log-likelihood, L = -1/2 [sum_{j<=k} log l_j + (d-k) log v_k];
+    - the Laplace pair term sum_{i<=k, j>i} log[(l_i - l_j)(1/lhat_j - 1/lhat_i)]
+      (lhat_j = v_k past k) at weight **+1**, not Minka's -1/2;
+    - Minka's Stiefel-volume term, and ``MELODIC_PARAM_WEIGHT * m``, m = dk - k(k+1)/2.
+
+    The pair, Stiefel and m weights are fitted, not derived: they pick MELODIC's order
+    exactly on about half the runs and within 10% on all 80 (R up to 863), while the curve
+    itself matches to ~1e-3. The likelihood part (and MELODIC's BIC column) match to 1e-9.
+    """
+    from scipy.special import gammaln  # local: keeps module import cheap
+
+    s = np.asarray(spec, dtype=np.float64)
+    d = s.size
+    eps = 1e-300
+    ks = np.arange(1, d)
+    kf = ks.astype(np.float64)
+    suffix = np.concatenate([np.cumsum(s[::-1])[::-1], [0.0]])
+    v = suffix[ks] / (d - ks)
+    loglik = -(np.cumsum(np.log(np.maximum(s, eps)))[ks - 1] + (d - ks) * np.log(v)) / 2
+    idx = np.arange(1, d + 1)
+    stiefel = (
+        -kf * np.log(2.0)
+        + np.cumsum(gammaln((d - idx + 1) / 2.0) - np.log(np.pi) * (d - idx + 1) / 2.0)[ks - 1]
+    )
+    upper = np.triu(np.ones((d, d), dtype=bool), 1)
+    # Pair term in O(d^2): the gap factor never involves v; the inverse factor splits into
+    # signal-signal pairs (cumulative over the later index) and signal-noise pairs.
+    gaps = np.where(upper, np.log(np.maximum(s[:, None] - s[None, :], eps)), 0.0)
+    pair_gap = np.cumsum(gaps.sum(1))[ks - 1]
+    inv = 1.0 / np.maximum(s, eps)
+    inv_ss = np.where(upper, np.log(np.maximum(inv[None, :] - inv[:, None], eps)), 0.0)
+    pair_inv_ss = np.cumsum(inv_ss.sum(0))[ks - 1]
+    inv_sn = np.log(np.maximum(1.0 / v[:, None] - inv[None, :], eps))
+    pair_inv_sn = (d - ks) * np.where(np.arange(d)[None, :] < ks[:, None], inv_sn, 0.0).sum(1)
+    m = d * kf - kf * (kf + 1) / 2
+    return (
+        float(n_samples) * loglik
+        + pair_gap
+        + pair_inv_ss
+        + pair_inv_sn
+        + stiefel
+        + MELODIC_PARAM_WEIGHT * m
+    )
+
+
 MELODIC_SEARCH_SHARE = 0.98  # cumulative variance share that ends MELODIC's order search
 
 
@@ -487,16 +542,14 @@ def select_model_order_pica(
        adjusted spectrum to 1e-6..2.5e-4 on all 18 runs; without the sort the fit fails
        on long runs. ``n_samples`` is the smoothness-corrected sample size; MELODIC's
        implied value sits close to ffs's ACF estimate (median ratio ~1.0, 0.55-2.8x).
-    2. **Evidence**: Minka's Laplace evidence on that [0, 1] spectrum with ``N = n_time``.
-       This is an empirical match, not the paper's ``N``: it tracks MELODIC's evidence
-       curve to 0.02-0.07 on typical runs; the paper's ``N = n_samples`` runs away.
-    3. **Choose** the global maximum within ``[k_min, k_max]``.
+    2. **Evidence**: :func:`melodic_evidence_curve` on the UNRESCALED adjusted spectrum cut
+       at the search limit R (98% cumulative share; d = R). Picks MELODIC's order within
+       10% on all 80 dumped runs, exactly on ~half, including 300-1900 volume runs.
+    3. **Choose** the global maximum within ``[k_min, min(k_max, R-1)]``. No
+       Marchenko-Pastur ceiling: it cut the long runs 2-10x short; ``k_mp`` is reported only.
 
-    Known gaps (future work, see the wiki note): runs where MELODIC picks a very large
-    order (0.2-0.4 x T on 300-1250 volume runs) come out 2-4x lower here, and MELODIC
-    bounds its search by a rule not yet identified (it decides ds000224, where MELODIC stops
-    at 16). ``k_mp`` reports the Marchenko-Pastur count of the unadjusted spectrum for
-    reference; it is not applied as a ceiling.
+    ``n_samples`` must be MELODIC's effective sample size for an exact match; a 40% error
+    moves k by ~15-20%. How close ffs's resel-based estimate is remains to be measured.
     """
     ev = np.asarray(evals, dtype=np.float64)
     if ev.ndim != 1 or ev.size < 4:
@@ -512,34 +565,21 @@ def select_model_order_pica(
     k_mp, sigma2, lambda_plus = mp_signal_count(ev, n_samples)
 
     expected = mp_expected_eigenvalues(p, max(int(n_samples), p), offset=0.0)
-    adj = np.sort(ev / np.maximum(expected, 1e-12))[::-1]
-    span = float(adj[0] - adj[-1])
-    if span <= 0:
-        return ModelOrderResult(k=1, k_mp=k_mp, sigma2=sigma2, lambda_plus=lambda_plus,
-                                n_samples=int(n_samples), k_min=1)  # fmt: skip
-    adj = ((adj - adj[-1]) / span)[:-1]  # the rescaled minimum is exactly 0: not a rank
+    adj = np.sort(ev / np.maximum(expected, 1e-12))[::-1]  # unrescaled: AdjEV is a [0,1] copy
 
-    hi_spectrum = adj.size - 1
-    hi = hi_spectrum if k_max is None else max(1, min(int(k_max), hi_spectrum))
-    # Safety ceiling: the evidence form above was matched on smoothed real data, and on
-    # white (unsmoothed) data it runs away -- 99 components on pure noise, where MELODIC
-    # picks 1. The Marchenko-Pastur count of the unadjusted spectrum (0 on that noise)
-    # stops it, and on the 18 real runs it sat above the selected order.
-    hi_mp = max(1, k_mp)
-    capped_by_mp = hi_mp < hi
-    hi = min(hi, hi_mp)
-    # MELODIC's search range: candidates up to (not including) the component at which the
-    # spectrum's cumulative share reaches 98% -- its tmpPPCA has exactly that many rows on
-    # 9 of 10 dumped runs (16 of 818 on ds000224, where the evidence otherwise ran to the
-    # MP cap at 122 against MELODIC's 11-15). When that leaves under two candidates (one
-    # component holding 93%, ds003469) MELODIC searched T/2 - 1 instead.
+    # MELODIC's search range and evidence dimension: the components before the one at
+    # which the spectrum's cumulative share reaches 98% (exact on 81 dumped runs; T/2 - 1
+    # when that leaves under two, ds003469). Its criteria see only those eigenvalues.
     share = np.cumsum(ev) / float(ev.sum())
-    hi_98 = int(np.searchsorted(share, MELODIC_SEARCH_SHARE))
-    if hi_98 < 2:
-        hi_98 = max(1, int(n_time) // 2 - 1)
-    hi = min(hi, hi_98)
+    limit = int(np.searchsorted(share, MELODIC_SEARCH_SHARE))
+    if limit < 2:
+        limit = max(2, int(n_time) // 2 - 1)
+    limit = min(limit, p)
+    hi_spectrum = limit - 1
+    hi = hi_spectrum if k_max is None else max(1, min(int(k_max), hi_spectrum))
+    capped_by_mp = False
     lo = max(1, min(int(k_min), hi))
-    curve = laplace_evidence_curve(adj, int(n_time), lo, hi)
+    curve = melodic_evidence_curve(adj[:limit], n_samples)[lo - 1 : hi]
     if curve.size == 0 or not np.isfinite(curve).any():
         k = int(max(1, min(k_mp if k_mp > 0 else 1, hi)))
         return ModelOrderResult(k=k, k_mp=k_mp, sigma2=sigma2, lambda_plus=lambda_plus,

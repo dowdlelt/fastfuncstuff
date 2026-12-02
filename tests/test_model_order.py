@@ -15,6 +15,7 @@ from fastfuncstuff.decomposition.model_order import (
     effective_sample_size,
     effective_sample_size_from_resels,
     laplace_evidence_curve,
+    melodic_evidence_curve,
     mp_expected_eigenvalues,
     mp_noise_level,
     mp_signal_count,
@@ -267,3 +268,66 @@ def test_pica_order_models_the_top_t_minus_2():
     b = select_model_order_pica(np.concatenate([ev[:98], [0.0, 0.0]]), n_samples=3000, n_time=100)
     assert a.k == b.k
     assert a.log_evidence.size <= 97
+
+
+def _melodic_curve_loop(s, n):
+    """Direct O(d^3) MELODIC evidence: N*L + pair term (+1) + Stiefel + 1.363*m."""
+    from scipy.special import gammaln
+
+    d = s.size
+    out = []
+    for k in range(1, d):
+        v = s[k:].sum() / (d - k)
+        loglik = -(np.log(s[:k]).sum() + (d - k) * np.log(v)) / 2
+        lhat = s.copy()
+        lhat[k:] = v
+        pa = sum(np.log((s[i] - s[j]) * (1 / lhat[j] - 1 / lhat[i]))
+                 for i in range(k) for j in range(i + 1, d))  # fmt: skip
+        i_ = np.arange(1, k + 1)
+        pu = -k * np.log(2) + np.sum(gammaln((d - i_ + 1) / 2) - np.log(np.pi) * (d - i_ + 1) / 2)
+        out.append(n * loglik + pa + pu + 1.363 * (d * k - k * (k + 1) / 2))
+    return np.array(out)
+
+
+def test_melodic_evidence_curve_equals_the_loop():
+    rng = np.random.default_rng(11)
+    s = np.sort(np.r_[[9.0, 5.0, 3.0], 1 + 0.3 * rng.random(17)])[::-1]
+    np.testing.assert_allclose(melodic_evidence_curve(s, 800.0), _melodic_curve_loop(s, 800.0),
+                               rtol=1e-10)  # fmt: skip
+
+
+# pcaD of two synthetic runs fed to MELODIC 3.15 (T=40, 80), with the sample size its BIC
+# column implies; MELODIC kept 5 and 7 components.
+_MELODIC_S40 = [24.2831, 11.6982, 6.85281, 3.76935, 1.98262, 0.263471, 0.253788, 0.249394,
+                0.242337, 0.237256, 0.235008, 0.23254, 0.229592, 0.225277, 0.224782, 0.219453,
+                0.21473, 0.211033, 0.209946, 0.206348, 0.20416, 0.200626, 0.198696, 0.195393,
+                0.193928, 0.1923, 0.186409, 0.183474, 0.178185, 0.17638, 0.173625, 0.171954,
+                0.167905, 0.164701, 0.160025, 0.156257, 0.150563, 0.146509, 0.142268, 0.0]  # fmt: skip
+_MELODIC_A80 = [44.6736, 23.3719, 13.0243, 6.59341, 3.60687, 1.9581, 1.35973, 0.272574,
+                0.264623, 0.256552, 0.254156, 0.251804, 0.249132, 0.245869, 0.240056, 0.23716,
+                0.23646, 0.235365, 0.23152, 0.229443, 0.224223, 0.223481, 0.21953, 0.215321,
+                0.214465, 0.213061, 0.211801, 0.20987, 0.207804, 0.206142, 0.203284, 0.20063,
+                0.199165, 0.197376, 0.192828, 0.188802, 0.18859, 0.186407, 0.185574, 0.183989,
+                0.182197, 0.18002, 0.179437, 0.177753, 0.176328, 0.174952, 0.173762, 0.171901,
+                0.168911, 0.168184, 0.166481, 0.16481, 0.162812, 0.160303, 0.160066, 0.158168,
+                0.156651, 0.154871, 0.154372, 0.152026, 0.148718, 0.147592, 0.147106, 0.145801,
+                0.145151, 0.141678, 0.139993, 0.139367, 0.138671, 0.137226, 0.134306, 0.132476,
+                0.130816, 0.128862, 0.125062, 0.122701, 0.120665, 0.115631, 0.11197, 0.0]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "ev,n,t,k_melodic", [(_MELODIC_S40, 4986, 40, 5), (_MELODIC_A80, 5106, 80, 7)]
+)
+def test_pica_order_reproduces_melodic_on_its_own_runs(ev, n, t, k_melodic):
+    assert select_model_order_pica(np.array(ev), n_samples=n, n_time=t).k == k_melodic
+
+
+def test_pica_order_on_white_noise_is_tiny():
+    # No Marchenko-Pastur ceiling any more: the evidence itself must stop on pure noise
+    # (MELODIC keeps 1 on white synthetic runs).
+    rng = np.random.default_rng(4)
+    x = rng.standard_normal((60, 4000))
+    x -= x.mean(0)
+    x -= x.mean(1, keepdims=True)
+    ev = np.linalg.eigvalsh(x @ x.T / x.shape[1])[::-1]
+    assert select_model_order_pica(ev, n_samples=4000, n_time=60).k <= 2
