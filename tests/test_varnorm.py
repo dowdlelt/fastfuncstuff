@@ -204,12 +204,14 @@ def test_voxel_chunked_float64_matches_single_chunk(monkeypatch):
 
 
 def _threshold_reference(x_vt: np.ndarray, rank: int, keep_z: float) -> np.ndarray:
-    """Independent NumPy statement of the thresholded estimator (SVD route)."""
+    """Independent NumPy statement of the thresholded estimator (SVD route): temporal
+    components from the series with each volume's spatial mean also removed, coefficients
+    and residual from the temporally demeaned series."""
     x = x_vt.T - x_vt.T.mean(axis=0)  # (T, V), temporally demeaned
-    u, s, vt = np.linalg.svd(x, full_matrices=False)
-    z = vt[:rank]
-    keep = np.abs(z / z.std(axis=1, keepdims=True)) > keep_z
-    resid = x - (u[:, :rank] * s[:rank]) @ np.where(keep, z, 0.0)
+    u = np.linalg.svd(x - x.mean(axis=1, keepdims=True), full_matrices=False)[0][:, :rank]
+    c = u.T @ x  # (rank, V) coefficient maps
+    keep = np.abs(c / c.std(axis=1, keepdims=True)) > keep_z
+    resid = x - u @ np.where(keep, c, 0.0)
     return resid.std(axis=0, ddof=1)
 
 
@@ -243,3 +245,30 @@ def test_thresholded_estimator_leaves_weak_voxels_at_total_sd():
     ratio = got / total
     assert np.median(ratio[50:]) == pytest.approx(1.0, abs=1e-12)
     assert np.all(ratio[:50] < 0.3)
+
+
+def test_thresholded_divisor_takes_components_from_volume_demeaned_data():
+    """The keep_z divisor reproduces MELODIC's rule: components from the series with each
+    volume's spatial mean removed, coefficients and residual SD (ddof 1) from the plainly
+    demeaned series. A dominant global component (ds003469's end-of-run ramp) is where
+    components of the plain covariance went wrong on a fifth of the voxels."""
+    import numpy as np
+    import torch
+
+    from fastfuncstuff.decomposition.varnorm import noise_std_map
+
+    rng = np.random.default_rng(3)
+    V, T, r, z = 400, 60, 8, 2.3
+    x = rng.standard_normal((V, T))
+    ramp = np.r_[np.zeros(T - 6), np.linspace(1, 4, 6)]
+    x += (5 + rng.standard_normal(V))[:, None] * ramp[None, :]  # one dominant global component
+    x[:40] += 3 * rng.standard_normal((40, 1)) * np.sin(np.arange(T) / 3)[None, :]
+
+    xd = x - x.mean(1, keepdims=True)
+    vt = np.linalg.svd(xd - xd.mean(0, keepdims=True), full_matrices=False)[2][:r]
+    c = xd @ vt.T
+    keep = np.abs(c / c.std(0)) > z
+    want = (xd - np.where(keep, c, 0) @ vt).std(1, ddof=1)
+
+    got = noise_std_map(torch.from_numpy(x), r, keep_z=z)[0].numpy()
+    np.testing.assert_allclose(got, want, rtol=1e-6)

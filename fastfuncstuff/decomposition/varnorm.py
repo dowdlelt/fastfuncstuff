@@ -208,10 +208,21 @@ def noise_std_map(
         return xc - xc.mean(dim=0, keepdim=True)
 
     cov_t = torch.zeros((n_time, n_time), dtype=work_dtype, device=x_t.device)
+    vol_sum = torch.zeros(n_time, dtype=work_dtype, device=x_t.device)
     for v0 in range(0, n_vox, chunk):
         xc = _centred(v0, min(v0 + chunk, n_vox))
         cov_t += xc @ xc.T
+        vol_sum += xc.sum(dim=1)
         del xc
+    if keep_z is not None:
+        # The thresholded estimator takes its components from the series with each
+        # volume's spatial mean removed too (a rank-1 correction of the covariance), while
+        # coefficients and residuals stay on the temporally demeaned series. That is what
+        # reproduces MELODIC's divisor to numerical precision on 9 bench runs; components
+        # of the plain covariance missed it on runs with one dominant global component
+        # (ds003469: an end-of-run ramp with 90% of the variance, 21% of voxels >10% off,
+        # maps matched r .52 -> .97 on MELODIC's normalised data, 2026-12-02).
+        cov_t -= torch.outer(vol_sum, vol_sum) / float(n_vox)
     cov_t /= float(n_vox)  # (T, T)
     evals, evecs = plinalg.eigh(cov_t)
     del cov_t
