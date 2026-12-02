@@ -27,8 +27,9 @@ possible between back-to-back scans.
     #    sub_dc_jac.nii.gz      (Jacobian modulation map)
     #
     # -readout is optional (the warp is insensitive to a common factor); omit it and the
-    # Hz field map is simply not written. Precision tiers: default 9-level standard, or
-    # -workhard (12 levels) or -superhard (14 levels): unsmoothed, knots down to 2 voxels.
+    # Hz field map is simply not written. Precision tiers: default -workhard (12 levels,
+    # unsmoothed, knots down to 2 voxels), -superhard (14 levels), or -fast (9 levels,
+    # topup b02b0's smoothness; ~2x quicker).
 
     # apply to the matching timeseries in one resample:
     ffs_nwarp -source epi.nii.gz -master epi.nii.gz \\
@@ -167,16 +168,24 @@ def create_parser() -> argparse.ArgumentParser:
     sched = parser.add_argument_group("Schedule")
     sched.add_argument(
         "-config",
-        choices=("standard", "quick", "workhard", "superhard"),
-        default="standard",
-        help="Preset schedule: 'quick' (3 levels), 'standard' (9 levels, default; smoothness "
-        "on FSL topup b02b0's effective scale), "
-        "'workhard' (12 levels) and 'superhard' (14 levels, more iterations, lower final "
-        "lambda): a 1e7x lower penalty than standard, no data smoothing, and knots from 30 mm "
-        "down to two voxels, so the ladder follows the data's resolution -- sharper in "
-        "well-imaged cortex, rougher where the data are weak. Higher tiers are slower. Each "
-        "tier's per-level lists are printed "
-        "under SCHEDULE PRESETS at the end of -help, ready to copy.",
+        choices=("quick", "fast", "workhard", "superhard", "standard"),
+        default="workhard",
+        help="Preset schedule: 'workhard' (12 levels, default) and 'superhard' (14 levels, "
+        "more iterations, lower final lambda): a 1e7x lower penalty than fast, no data "
+        "smoothing, and knots from 30 mm down to two voxels, so the ladder follows the "
+        "data's resolution -- sharper in well-imaged cortex, rougher where the data are weak. "
+        "'fast' (9 levels; smoothness on FSL topup b02b0's effective scale; 'standard' is its "
+        "old name) and 'quick' (3 levels) trade accuracy for time. On the bench (158 pairs, 11 "
+        "datasets) corrected up/down agreement was r .961 workhard, .943 topup, .917 fast. "
+        "Each tier's per-level lists are printed under SCHEDULE PRESETS at the end of -help, "
+        "ready to copy.",
+    )
+    sched.add_argument(
+        "-fast",
+        action="store_const",
+        const="fast",
+        dest="config",
+        help="Shortcut for -config fast (9 levels, topup b02b0's smoothness, ~2x quicker on CPU).",
     )
     sched.add_argument(
         "-workhard",
@@ -304,7 +313,7 @@ def create_parser() -> argparse.ArgumentParser:
         "(degenerate with the field) is excluded, so the pair cannot slide along PE. "
         "Reuses ffs_moco's GPU rigid registration on the field-corrected images; voxels "
         "a moved scan never imaged are left out of the cost and shown empty. On by default "
-        "with -workhard / -superhard, off with standard / quick.",
+        "with -workhard / -superhard (the default), off with -fast / quick.",
     )
     mot.add_argument(
         "-no_estmov",
@@ -579,8 +588,10 @@ def _voxel_sizes_zyx(affine: np.ndarray) -> tuple[float, float, float]:
 # start, a finer final knot spacing and a lower final regularisation buy a more precise
 # field at increasing cost. See the ladder docstring for what each knob means.
 _PRESETS: dict[str, dict] = {
-    # Default. Whole-head down to 4 mm knots with two refinement levels.
-    "standard": dict(n_levels=9),
+    # fast (the default until 2026-12-02, then named standard). Whole-head down to 4 mm
+    # knots with two refinement levels; topup b02b0's smoothness. Below workhard and topup
+    # on the bench, so workhard became the default.
+    "fast": dict(n_levels=9),
     # Three levels, stopping at 8 mm knots: enough for a smooth whole-head field,
     # not enough to resolve frontal/temporal detail. For a quick look.
     "quick": dict(n_levels=3, res_final=8.0, n_refine=0, lam_final=0.1, miter_final=10),
@@ -600,7 +611,8 @@ _PRESETS: dict[str, dict] = {
     # run -- on 2 mm 3T no better than no correction, while 2-voxel knots were the best
     # held-out on both 1.6 mm 7T and 2 mm 3T. A fixed 2 mm floor was 1 voxel there.
     # (FSL's b02b0_7T blurs *more*, which is safe only under its ~1e6 stronger lambda.)
-    # workhard: 12 levels, twice the standard iterations.
+    # workhard: 12 levels, twice the fast tier's iterations. Bench median 17 s on EPYC CPU and
+    # 11 s on the GPU, against 9 and 7.5 s for fast.
     "workhard": dict(
         n_levels=12,
         res_start=30.0,
@@ -623,6 +635,9 @@ _PRESETS: dict[str, dict] = {
         miter_scale=2,
     ),
 }
+
+
+_PRESET_ALIASES = {"standard": "fast"}  # the old name of fast
 
 
 def _fmt_list(vals, kind: str) -> str:
@@ -653,7 +668,7 @@ def _schedule_epilog() -> str:
     ]
     for name in _PRESETS:
         cfg = _build_config(name)
-        tag = "default, " if name == "standard" else ""
+        tag = "default, " if name == "workhard" else ""
         lines += [
             "",
             f"  -config {name}  ({tag}{cfg.n_levels()} levels)",
@@ -669,7 +684,7 @@ def _build_config(name: str, voxel_mm: float = 1.0):
     spacing stated in voxels rather than mm."""
     from fastfuncstuff.processing.blipflip import BlipflipConfig, make_ladder
 
-    kw = dict(_PRESETS.get(name, _PRESETS["standard"]))
+    kw = dict(_PRESETS[_PRESET_ALIASES.get(name, name)])
     if "res_final_vox" in kw:
         kw["res_final"] = kw.pop("res_final_vox") * voxel_mm
     lad = make_ladder(**kw)
@@ -688,7 +703,7 @@ def _estmov_for(config: str, flag: bool | None) -> bool:
     The blips are often separate series: the HiHiFaces ses-fast and 3T
     ImaginationStimulation pairs moved 1.5-2.7 deg between them, and without movement the
     fine tiers fit that rotation as distortion (held-out run-2 pair r 0.808 -> 0.845 and
-    0.712 -> 0.775 with it, level with or above topup). standard keeps it off, as before.
+    0.712 -> 0.775 with it, level with or above topup). fast and quick keep it off.
     """
     return flag if flag is not None else config in ("workhard", "superhard")
 

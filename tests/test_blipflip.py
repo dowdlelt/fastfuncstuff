@@ -1052,7 +1052,9 @@ def test_fine_tiers_estimate_movement_unless_told_not_to():
     for argv, want in (
         (["-superhard"], True),
         (["-workhard"], True),
-        ([], False),
+        ([], True),  # workhard is the default (2026-12-02)
+        (["-fast"], False),
+        (["-config", "standard"], False),  # the old name of fast
         (["-superhard", "-no_estmov"], False),
         (["-estmov"], True),
     ):
