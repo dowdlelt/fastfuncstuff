@@ -837,7 +837,7 @@ def test_me_3depi_writes_echo1_reductions_under_single_echo_names(tmp_path):
         ["-input", *paths, "-prefix", stem, "-pe_dir2", "IS", "-backend", "flow", "-me_3depi",
          "-echo_times", *[str(t) for t in tes], "-is_3dacq", "-me_fixed_scaling", "-device", "cpu",
          "-no_warp", "-no_movie", "-no_corrected", "-no_flow", "-levels", "2", "-iters", "2",
-         "-refine", "0", "-save_mean", "-save_max", "-save_min"]
+         "-refine", "0", "-save_mean", "-save_max", "-save_min", "-save_median"]
     )  # fmt: skip
     assert rc == 0
     mean = np.asarray(nib.load(str(tmp_path / "out_locomoco_mean.nii.gz")).dataobj)
@@ -846,6 +846,7 @@ def test_me_3depi_writes_echo1_reductions_under_single_echo_names(tmp_path):
     assert abs(float(mean.mean()) - float(datas[0].mean())) < 0.2 * float(datas[0].mean())
     assert (tmp_path / "out_locomoco_max.nii.gz").exists()
     assert (tmp_path / "out_locomoco_min.nii.gz").exists()
+    assert (tmp_path / "out_locomoco_median.nii.gz").exists()
 
 
 def test_polish_single_pass_is_sharper_than_double_resample():

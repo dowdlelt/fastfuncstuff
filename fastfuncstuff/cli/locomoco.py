@@ -147,6 +147,9 @@ READING THE OUTPUTS  (3D = one value/voxel, 4D = a time series)
       union of every voxel ever imaged (edges the mean dims because motion took them
       out of the FoV), min is 0 wherever any single volume lost the voxel.
 
+  _locomoco_median.nii.gz  [-save_median]  Temporal median: the mean's target, but a
+      few spiking or badly corrected volumes do not move it.
+
  the transform —
 
   _warp / _warp.nii.gz     The SAME correction as a per-frame DICOM-mm displacement
@@ -1808,6 +1811,14 @@ def create_parser() -> argparse.ArgumentParser:
         "exactly the region with complete data at every timepoint.",
     )
     out.add_argument(
+        "-save_median",
+        dest="save_median",
+        action="store_true",
+        help="Also write the temporal MEDIAN of the corrected series "
+        "({prefix}_locomoco_median): like the mean, but a few spiking or badly "
+        "corrected volumes do not move it.",
+    )
+    out.add_argument(
         "-save_first_last",
         "-save-first-last",
         dest="save_first_last",
@@ -1910,7 +1921,7 @@ def create_parser() -> argparse.ArgumentParser:
         tool="ffs_locomoco",
         what="residual-motion estimates",
         example="-input run1.nii.gz -prefix nlmoco_run1.nii.gz -pe_dir y",
-        skip_note="-prefix (its _warp and any -save_mean/-save_max/-save_min images)",
+        skip_note="-prefix (its _warp and any -save_mean/-save_max/-save_min/-save_median images)",
     )
     return p
 
@@ -4177,6 +4188,7 @@ def _estimator_wants_corrected(args) -> bool:
         or args.save_mean
         or args.save_max
         or args.save_min
+        or args.save_median
         or (_want_qc(args) and _want_corrected_qc(args))
         or getattr(args, "_task_after", None) is not None
         or args.want_pcs is not None
@@ -4952,7 +4964,7 @@ def _run_multiecho(
             or getattr(args, "_task_after", None) is not None
             or args.want_pcs is not None
             or args.save_echo_corr
-            or (j == 0 and (args.save_mean or args.save_max or args.save_min))
+            or (j == 0 and (args.save_mean or args.save_max or args.save_min or args.save_median))
         )
         corrected_series = res.corrected_series() if want_corrected else None
         if corrected_series is not None and args.jacobian:
@@ -4979,10 +4991,13 @@ def _run_multiecho(
         if j == 0 and corrected_series is not None:
             # Echo 1's reductions under the single-echo names: it is the echo the rest
             # of a pipeline registers from (ffs_autoproc aligns from _locomoco_mean).
+            from fastfuncstuff.processing.censor import afni_median
+
             for want, which, reduce in (
                 (args.save_mean, "mean", lambda s: s.mean(dim=-1)),
                 (args.save_max, "max", lambda s: s.amax(dim=-1)),
                 (args.save_min, "min", lambda s: s.amin(dim=-1)),
+                (args.save_median, "median", lambda s: afni_median(s, dim=-1)),
             ):
                 if want:
                     out_path = f"{stem}_locomoco_{which}{ext}"
@@ -5116,7 +5131,7 @@ def _expected_outputs(args: argparse.Namespace) -> list[str]:
         outs = [entity_stem(stem, echo=j + 1) + f"_warp{ext}" for j in range(len(inputs))]
     else:
         outs = [f"{stem}_warp{ext}"]
-    for which in ("mean", "max", "min"):
+    for which in ("mean", "max", "min", "median"):
         if getattr(args, f"save_{which}", False):
             outs.append(f"{stem}_locomoco_{which}{ext}")
     return outs
@@ -6024,6 +6039,7 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device | None) -> int:
         or args.save_mean
         or args.save_max
         or args.save_min
+        or args.save_median
         or (_want_qc(args) and _want_corrected_qc(args))
         # The task-fit "after" measures the corrected DATA, so it needs the series even
         # under -no_corrected. One warp, and it is what answers whether the correction
@@ -6072,10 +6088,13 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device | None) -> int:
 
     # Temporal reductions of the corrected series ((nx, ny, nz, T) -> over T).
     # max/min are coverage images, not contrast images — see the -save_max help.
+    from fastfuncstuff.processing.censor import afni_median
+
     for want, which, reduce in (
         (args.save_mean, "mean", lambda s: s.mean(dim=-1)),
         (args.save_max, "max", lambda s: s.amax(dim=-1)),
         (args.save_min, "min", lambda s: s.amin(dim=-1)),
+        (args.save_median, "median", lambda s: afni_median(s, dim=-1)),
     ):
         if not want:
             continue
