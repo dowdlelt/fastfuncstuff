@@ -908,6 +908,18 @@ def build_parser() -> argparse.ArgumentParser:
         "Both write the same matrices, so the rest of the chain is unchanged",
     )
     g.add_argument(
+        "-xrun_ref",
+        choices=("auto", "sbref", "mean", "max", "min"),
+        default=None,
+        help="the image cross-run (and cross-session) alignment is estimated from; "
+        "every other lane rides the same transforms. auto (default): the SBRef when "
+        "every run has one as its moco base, else the post-moco temporal max (edges "
+        "motion carried out of the FoV stay in). mean: the post-moco mean (most SNR, "
+        "rim voxels a run lost are dimmed). min: the post-moco min (only voxels "
+        "every frame saw). With a fieldmap the base is the group's forward image: its "
+        "SBRef, or with none the borrowed run's image of this lane",
+    )
+    g.add_argument(
         "-xrun_nonlin",
         "-xrun-nonlin",
         action="store_const",
@@ -3182,6 +3194,7 @@ def main(argv: list[str] | None = None) -> int:
         locomoco_task_qc=args.locomoco_task_qc,
         locomoco_detask=args.locomoco_detask,
         xrun_method=eff(args.xrun_method, "xrun_method", "allineate"),
+        xrun_ref=eff(args.xrun_ref, "xrun_ref", "auto"),
         xrun_nonlin=eff(args.xrun_nonlin, "xrun_nonlin"),
         xfmap_nonlin=eff(args.xfmap_nonlin, "xfmap_nonlin"),
         xfam_nonlin=eff(args.xfam_nonlin, "xfam_nonlin"),

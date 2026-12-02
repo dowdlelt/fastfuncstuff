@@ -532,7 +532,10 @@ def _primary_lane(plan: Plan) -> str:
     loss LANE_MAX repairs never happened to it, and it is sharper besides. With no
     SBRef the max leads — same geometry as the mean, but with the moving edges
     still in it, which is exactly what the cost function needs at the FoV rim.
+    ``-xrun_ref`` fixes it to any lane instead (build_plan refuses an unusable sbref).
     """
+    if plan.options.xrun_ref != "auto":
+        return plan.options.xrun_ref
     return LANE_SBREF if plan.use_sbref else LANE_MAX
 
 
@@ -1214,9 +1217,14 @@ def _sbref_header_note(plan: Plan) -> str:
     """What the SBRef lane is doing in this script, for the header block."""
     if not plan.use_sbref:
         return "  (no SBRef for every run, or -moco_ref is not sbref)"
+    estimate = (
+        "estimate the cross-run/cross-session alignment"
+        if _primary_lane(plan) == LANE_SBREF
+        else f"ride the transforms -xrun_ref {_primary_lane(plan)} estimates"
+    )
     return (
         "\n#     SBRefs are the moco base, so they need no within-run transform and\n"
-        "#     estimate the cross-run/cross-session alignment. `ls *src-sbref*` is\n"
+        f"#     {estimate}. `ls *src-sbref*` is\n"
         "#     the whole lane; the same files without that tag are the BOLD-mean\n"
         "#     lane, resampled by the SAME transforms — compare them as a check.\n"
         "#     They also feed the anat step: -anat_source auto (the default) aligns\n"
@@ -2873,6 +2881,8 @@ def _stage_xses(plan: Plan, script_stem: str) -> str:
             LANE_SBREF: "SBRef session means (sharper, single-band contrast)",
             LANE_MAX: "session MAX images (every voxel any frame of any run saw, "
             "so a run that lost an edge to motion does not drag the alignment)",
+            LANE_MEAN: "session MEAN images (-xrun_ref mean)",
+            LANE_MIN: "session MIN images (-xrun_ref min)",
         }.get(primary)
         if note:
             out.append(

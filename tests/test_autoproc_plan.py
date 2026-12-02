@@ -4340,6 +4340,29 @@ def test_xrun_method_moco_stacks_each_anchors_runs_into_one_call():
         assert subprocess.run(["bash", "-n"], input=s, text=True).returncode == 0
 
 
+
+def test_xrun_ref_picks_the_lane_that_estimates_cross_run_alignment():
+    """-xrun_ref fixes the estimating lane: source AND (no-fmap / borrowed-fmap)
+    base, so both sides are the same post-moco reduction."""
+    runs = [_run("01", "foo", str(i)) for i in (1, 2)]
+    subj = Subject("X", [Session("01", runs)])
+    for ref, want in (("auto", "max"), ("mean", "mean"), ("min", "min")):
+        s = write_script(build_plan(subj, Options(xrun_ref=ref)), "wd", bids_root="/bids")
+        assert 'XRUNBASE[01:foo:2]="stage02.moco.ses-01.task-foo.run-1_' + want in s
+        stage = s[s.index("== stage06: cross-run") : s.index("== QC: cross-run")]
+        assert f'-source \\"${{MOCO_{want.upper()}[$k]}}\\"' in stage
+    # fieldmap borrowed from a run without an SBRef: the base follows the lane too
+    timed = [_timed_run("foo", "1", "13:48:59"), _timed_run("foo", "2", "13:58:00")]
+    fmap = _fmap("01", "LR", [(r.task, r.run) for r in timed], pe="i-")
+    plan = build_plan(Subject("X", [Session("01", timed, [fmap])]), Options(xrun_ref="mean"))
+    s = write_script(plan, "wd", bids_root="/bids")
+    bases = [ln for ln in s.splitlines() if ln.startswith("XRUNBASE[")]
+    assert bases and all(b.endswith('run-1_mean.nii$FMT"') for b in bases)
+    # an SBRef that is not there cannot lead
+    with pytest.raises(ValueError, match="-xrun_ref sbref"):
+        build_plan(subj, Options(xrun_ref="sbref"))
+
+
 def test_glm_qc_gets_the_tissue_classes_this_pipeline_built():
     """The model carpet is banded by tissue only from a TPM autoproc made itself, on
     the anat, with the final grid in the anat's space. MNI output or a TPM of
