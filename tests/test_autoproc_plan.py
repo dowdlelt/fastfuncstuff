@@ -4346,11 +4346,19 @@ def test_xrun_ref_picks_the_lane_that_estimates_cross_run_alignment():
     base, so both sides are the same post-moco reduction."""
     runs = [_run("01", "foo", str(i)) for i in (1, 2)]
     subj = Subject("X", [Session("01", runs)])
-    for ref, want in (("auto", "max"), ("mean", "mean"), ("min", "min")):
+    for ref, want in (("auto", "max"), ("mean", "mean"), ("min", "min"), ("median", "median")):
         s = write_script(build_plan(subj, Options(xrun_ref=ref)), "wd", bids_root="/bids")
         assert 'XRUNBASE[01:foo:2]="stage02.moco.ses-01.task-foo.run-1_' + want in s
         stage = s[s.index("== stage06: cross-run") : s.index("== QC: cross-run")]
         assert f'-source \\"${{MOCO_{want.upper()}[$k]}}\\"' in stage
+    # median is a lane of its own: moco writes it and the session mean takes its median
+    s = write_script(build_plan(subj, Options(xrun_ref="median")), "wd", bids_root="/bids")
+    assert '-save_median \\"${mstem}_median.nii$FMT\\"' in s
+    assert "stage07.sesmean.ses-01.src-median" in s and "-median" in s
+    plain = write_script(build_plan(subj, Options()), "wd", bids_root="/bids")
+    assert "-save_median" not in plain and "src-median" not in plain
+    if shutil.which("bash"):
+        assert subprocess.run(["bash", "-n"], input=s, text=True).returncode == 0
     # fieldmap borrowed from a run without an SBRef: the base follows the lane too
     timed = [_timed_run("foo", "1", "13:48:59"), _timed_run("foo", "2", "13:58:00")]
     fmap = _fmap("01", "LR", [(r.task, r.run) for r in timed], pe="i-")

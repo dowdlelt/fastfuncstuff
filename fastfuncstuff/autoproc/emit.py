@@ -507,10 +507,17 @@ LANE_MEAN = "mean"
 LANE_SBREF = "sbref"
 LANE_MAX = "max"
 LANE_MIN = "min"
+LANE_MEDIAN = "median"  # built only for -xrun_ref median
 
 # How each lane composites when several of its images are combined into the level
 # above (the ffs_util_3dmath reduction flag).
-_LANE_REDUCE = {LANE_MEAN: "-mean", LANE_SBREF: "-mean", LANE_MAX: "-max", LANE_MIN: "-min"}
+_LANE_REDUCE = {
+    LANE_MEAN: "-mean",
+    LANE_SBREF: "-mean",
+    LANE_MAX: "-max",
+    LANE_MIN: "-min",
+    LANE_MEDIAN: "-median",
+}
 
 
 def _src(lane: str) -> str | None:
@@ -522,7 +529,8 @@ def _src(lane: str) -> str | None:
 def _lanes(plan: Plan) -> tuple[str, ...]:
     """Lanes to build, primary first."""
     coverage = (LANE_MAX, LANE_MIN)
-    return ((LANE_SBREF,) if plan.use_sbref else ()) + coverage + (LANE_MEAN,)
+    median = (LANE_MEDIAN,) if plan.options.xrun_ref == LANE_MEDIAN else ()
+    return ((LANE_SBREF,) if plan.use_sbref else ()) + median + coverage + (LANE_MEAN,)
 
 
 def _primary_lane(plan: Plan) -> str:
@@ -2011,13 +2019,19 @@ done
 """
 
 
-def _moco_reduction_flags() -> str:
+def _moco_reduction_flags(plan: Plan) -> str:
     """``-save_mean/-save_max/-save_min`` for the stage02 manifest line (escaped for
     the printf that writes it). One resample, three images: the mean the pipeline
-    always used, plus the coverage pair the max/min lanes are built from."""
+    always used, plus the coverage pair the max/min lanes are built from -- and the
+    median when -xrun_ref asks for that lane."""
     return " ".join(
-        f'-save_{which} \\"${{mstem}}_{which}.nii$FMT\\"' for which in ("mean", "max", "min")
+        f'-save_{which} \\"${{mstem}}_{which}.nii$FMT\\"' for which in _bold_lanes(plan)
     )
+
+
+def _bold_lanes(plan: Plan) -> list[str]:
+    """The lanes that are temporal reductions of the corrected BOLD (not the SBRef)."""
+    return [ln for ln in _lanes(plan) if ln != LANE_SBREF]
 
 
 def _censoring_on(opt) -> bool:
@@ -2115,7 +2129,7 @@ for k in "${{RUN_KEYS[@]}}"; do
     *)     base_str="-base \\"$MOCO_REF\\"" ;;   # integer volume index
   esac
 {_medic_moco_source(plan)}  ins="\\"$raw\\""; me_args=""; mpfx="${{mstem}}${{E1[$k]:-}}"
-{me3d_block}  printf '%s\\n' "-input $ins $base_str {moco_flags}{ts_arg} {_moco_reduction_flags()} -1Dmatrix_save \\"${{mstem}}.aff12.1D\\" -1Dfile \\"${{mstem}}.motion.1D\\"{motsim_arg}{censor_arg}{_tool_qc_flags(plan)}$me_args" >> "$mocobatch"
+{me3d_block}  printf '%s\\n' "-input $ins $base_str {moco_flags}{ts_arg} {_moco_reduction_flags(plan)} -1Dmatrix_save \\"${{mstem}}.aff12.1D\\" -1Dfile \\"${{mstem}}.motion.1D\\"{motsim_arg}{censor_arg}{_tool_qc_flags(plan)}$me_args" >> "$mocobatch"
 done
 batch_skip=(); [ "$skip_moco" -eq 1 ] && batch_skip=(-batch_skip)
 ffs_moco -batch "$mocobatch" "${{batch_skip[@]}}" -device "$DEVICE"
@@ -2292,9 +2306,7 @@ def _stage_locomoco(plan: Plan, script_stem: str) -> str:
         # events would take the whole batch down with it.
         *([f"${{ev:+-detask {detask}}}"] if detask else []),
         "-warp_format 5d",
-        "-save_mean",
-        "-save_max",
-        "-save_min",
+        *(f"-save_{which}" for which in _bold_lanes(plan)),
     ]
     return f"""
 # ============================ stage03: locomoco (residual NL motion) ========
@@ -2883,6 +2895,7 @@ def _stage_xses(plan: Plan, script_stem: str) -> str:
             "so a run that lost an edge to motion does not drag the alignment)",
             LANE_MEAN: "session MEAN images (-xrun_ref mean)",
             LANE_MIN: "session MIN images (-xrun_ref min)",
+            LANE_MEDIAN: "session MEDIAN images (-xrun_ref median)",
         }.get(primary)
         if note:
             out.append(

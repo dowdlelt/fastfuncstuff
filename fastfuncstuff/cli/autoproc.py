@@ -909,13 +909,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g.add_argument(
         "-xrun_ref",
-        choices=("auto", "sbref", "mean", "max", "min"),
+        choices=("auto", "sbref", "mean", "median", "max", "min"),
         default=None,
         help="the image cross-run (and cross-session) alignment is estimated from; "
         "every other lane rides the same transforms. auto (default): the SBRef when "
         "every run has one as its moco base, else the post-moco temporal max (edges "
         "motion carried out of the FoV stay in). mean: the post-moco mean (most SNR, "
-        "rim voxels a run lost are dimmed). min: the post-moco min (only voxels "
+        "rim voxels a run lost are dimmed). median: like mean, but a few spiking or "
+        "badly corrected volumes do not move it (one more image per run). min: the post-moco min (only voxels "
         "every frame saw). With a fieldmap the base is the group's forward image: its "
         "SBRef, or with none the borrowed run's image of this lane",
     )

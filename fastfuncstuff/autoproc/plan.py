@@ -253,7 +253,7 @@ class Options:
     xrun_method: str = "allineate"
     # The image that estimates cross-run and cross-session alignment (the
     # "primary lane"): "auto" = the SBRef when every run's is the moco base, else
-    # the post-moco max; or a fixed sbref / mean / max / min.
+    # the post-moco max; or a fixed sbref / mean / max / min / median.
     xrun_ref: str = "auto"
     xrun_nonlin: bool = False
     xfmap_nonlin: bool = False
@@ -986,7 +986,7 @@ def build_plan(subject: Subject, opt: Options) -> Plan:
     if opt.xrun_ref == "sbref" and not (runs and all(pr.use_sbref for pr in runs)):
         raise ValueError(
             "-xrun_ref sbref needs an SBRef for every run, used as the moco base "
-            "(-moco_ref sbref, no -medic); pick mean, max or min instead."
+            "(-moco_ref sbref, no -medic); pick mean, median, max or min instead."
         )
     families = detect_families([pr.bold for pr in runs], opt.family_overrides)
     label_of = {m: fam.label for fam in families for m in fam.members}
