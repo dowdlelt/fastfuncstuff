@@ -542,3 +542,23 @@ def test_downloaded_inputs_run_first_and_stay_while_needed(tmp_path):
     assert work.trim_cache(cache, 150, wl.inputs_of()) == 100
     assert old.exists() and not spare.exists()
     assert work.trim_cache(cache, 0, wl.inputs_of()) == 100 and not old.exists()
+
+
+def test_volume_means_reads_a_file_once(tmp_path, monkeypatch):
+    import subprocess
+
+    from fastfuncstuff.benchmark.checks import base
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    img = tmp_path / "run.nii"
+    img.write_bytes(b"x")
+    calls = []
+
+    def fake(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="1.5\n2.5\n")
+
+    monkeypatch.setattr(base.subprocess, "run", fake)
+    assert base.volume_means(img) == [1.5, 2.5] == base.volume_means(img) and len(calls) == 1
+    img.write_bytes(b"xy")  # a new file at the same path is read again
+    assert base.volume_means(img) == [1.5, 2.5] and len(calls) == 2

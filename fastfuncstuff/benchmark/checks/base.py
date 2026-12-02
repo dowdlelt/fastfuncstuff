@@ -134,11 +134,45 @@ def timed_cached(
 NOISE_FRAC = 0.25
 
 
+def _means_cache(image: Path) -> Path | None:
+    try:
+        st = Path(image).stat()
+    except OSError:
+        return None
+    key = f"{Path(image).resolve()}|{st.st_size}|{st.st_mtime_ns}"
+    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return (
+        base
+        / "fastfuncstuff"
+        / "bench_volume_means"
+        / f"{hashlib.sha1(key.encode()).hexdigest()}.json"
+    )
+
+
 def volume_means(image: Path) -> list[float]:
-    """Whole-volume mean of every volume (3dmaskave streams it: ~4 s for 353 volumes)."""
+    """Whole-volume mean of every volume (3dmaskave streams it: ~4 s for 353 volumes).
+
+    Remembered per file (path, size, mtime): a unit asked twice (noise trim, then the base
+    volume) and every check of the same run asked again, ~8 s each on a 723 MB run."""
+
+    memo = _means_cache(image)
+    if memo is not None and memo.is_file():
+        try:
+            return [float(v) for v in json.loads(memo.read_text())]
+        except (OSError, ValueError):
+            pass
     out = subprocess.run(["3dmaskave", "-quiet", str(image)], capture_output=True, text=True,
                          check=True, timeout=1800).stdout  # fmt: skip
-    return [float(ln.split()[0]) for ln in out.splitlines() if ln.strip()]
+    means = [float(ln.split()[0]) for ln in out.splitlines() if ln.strip()]
+    if memo is not None:
+        try:
+            memo.parent.mkdir(parents=True, exist_ok=True)
+            tmp = memo.with_name(f"{memo.name}.{os.getpid()}")
+            tmp.write_text(json.dumps(means))
+            tmp.replace(memo)
+        except OSError:
+            pass
+    return means
 
 
 def trailing_noise_count(means: list[float], frac: float = NOISE_FRAC) -> int:
