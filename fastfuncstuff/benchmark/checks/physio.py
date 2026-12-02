@@ -23,6 +23,7 @@ from ..report_spec import Metric, ReportSpec
 from .base import Check, NotApplicableError, UnitResult, ffs_threads, ffs_version, timed
 
 PLV_RIGHT = 0.5
+REC_IBI_CV_MAX = 0.12  # beat-interval CV above which a recording is too irregular to judge
 
 
 def recording_start(meta: dict, n_samples: int, scan_s: float, tr: float) -> tuple[float, str]:
@@ -317,9 +318,14 @@ class PhysioCheck(Check):
         if m.get("card_rate_rec_per_min") and hr_ffs:
             m["card_rate_abs_err_per_min"] = abs(float(hr_ffs) - m["card_rate_rec_per_min"])
         p = m.get("card_plv")
-        m["card_right"] = float(found and p is not None and p > PLV_RIGHT)
-        m["card_wrong"] = float(found and p is not None and p <= PLV_RIGHT)
-        m["card_unscored"] = float(p is None)  # a recording we cannot read is not an ffs miss
+        # A recording whose beats are too irregular for a resting heart is not truth:
+        # ds004645's "wrong" runs had beat CV .13-.38 (clean runs .03-.08), and on one the
+        # recording's own spectrum agreed with ffs while its beat count read half.
+        cv = m.get("card_ibi_cv_rec")
+        trusted = p is not None and cv is not None and cv <= REC_IBI_CV_MAX
+        m["card_right"] = float(found and trusted and p > PLV_RIGHT)
+        m["card_wrong"] = float(found and trusted and p <= PLV_RIGHT)
+        m["card_unscored"] = float(not trusted)  # an unreadable recording is not an ffs miss
         res.metrics["truth"] = m
 
         for f in sorted((work / "ffs").glob("run.*")):
