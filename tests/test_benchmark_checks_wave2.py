@@ -566,3 +566,27 @@ def test_group_parse_clustsim_1d_and_fallback(tmp_path):
     cmp = compare_clustsim_tables(tabs, ffs_tab)
     assert cmp["nn1_bisided_rel_diff_med"] is not None
     assert cmp["p001_a05_nn1_bisided_abs_diff"] == pytest.approx(3.3)
+
+
+def test_physio_judge_takes_the_most_regular_ecg_series():
+    """A raw ECG whose dominant upright wave wanders in latency reads as an irregular beat
+    series; inverted, its sharp deflection is a regular train. The judge keeps the regular
+    one (ds006947: CV .2 upright, .04 inverted)."""
+    import numpy as np
+
+    from fastfuncstuff.benchmark.checks.physio import regular_beats
+    from fastfuncstuff.processing.physio import CARDIAC_BAND
+
+    fs, rate = 400.0, 1.2
+    t = np.arange(0, 120, 1 / fs)
+    beats = np.arange(0.5, 119, 1 / rate)
+    rng = np.random.default_rng(0)
+    x = np.zeros_like(t)
+    for b in beats:
+        x -= 3.0 * np.exp(-0.5 * ((t - b) / 0.06) ** 2)  # the regular deflection
+        x += 1.2 * np.exp(-0.5 * ((t - b - 0.3 - rng.uniform(-0.2, 0.2)) / 0.06) ** 2)
+    upright = regular_beats([("PULSE", t, x)], CARDIAC_BAND, 0, 120)  # one polarity only
+    peaks, used, cv = regular_beats([("ECG1", t, x)], CARDIAC_BAND, 0, 120)
+    assert used == "ECG1 (inverted)"
+    assert cv < 0.06 < upright[2]  # measured .040 against .106
+    assert abs(len(peaks) - len(beats)) <= 1

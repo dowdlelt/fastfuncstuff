@@ -37,25 +37,52 @@ def recording_start(meta: dict, n_samples: int, scan_s: float, tr: float) -> tup
     return t0, "sidecar StartTime"
 
 
-def _recording(
-    tsv: dict, meta: dict, t0: float | None = None
-) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """kind -> (times from volume 0, samples) for each cardiac / respiratory column."""
+_CARDIAC_KEYS = ("cardiac", "pulse", "ppg", "ecg", "ekg", "puls")
+
+
+def _recording(tsv: dict, meta: dict, t0: float | None = None, every: bool = False) -> dict:
+    """kind -> (times from volume 0, samples) for the first cardiac / respiratory column;
+    ``every``: kind -> [(name, times, samples), ...] for all of them."""
     fs = float(meta["SamplingFrequency"])
     t0 = float(meta.get("StartTime", 0.0)) if t0 is None else t0
-    out = {}
+    out: dict = {}
     for name, col in tsv.items():
         low = name.lower()
         kind = (
             "cardiac"
-            if any(k in low for k in ("cardiac", "pulse", "ppg", "ecg", "ekg", "puls"))
+            if any(k in low for k in _CARDIAC_KEYS)
             else "respiratory"
             if "resp" in low or "belt" in low  # ds004499: belt, EKG
             else None
         )
-        if kind and kind not in out:
+        if kind and every:
+            out.setdefault(kind, []).append((name, t0 + np.arange(col.size) / fs, col))
+        elif kind and kind not in out:
             out[kind] = (t0 + np.arange(col.size) / fs, col)
     return out
+
+
+def regular_beats(cands: list, band: tuple[float, float], lo: float, hi: float):
+    """(beat times, label) from the most regular of the cardiac candidates: the lowest
+    inter-beat-interval CV over channels and, for ECG, both polarities. Judged on the
+    recording alone. A pulse-wave peak finder on raw in-scanner ECG picks R and T waves
+    inconsistently on some channels (ds006947: CV .2 on ECG1 against .04 flipped), which
+    scored ffs confidently wrong on 78% of runs; the most regular series halved that."""
+    from ...processing.physio import find_beats
+
+    best = None
+    for name, t, x in cands:
+        keep = (t >= lo) & (t <= hi)
+        signs = (1, -1) if any(k in name.lower() for k in ("ecg", "ekg")) else (1,)
+        for sg in signs:
+            pk = find_beats(t[keep], sg * x[keep], band)
+            if pk.size < 4:
+                continue
+            ibi = np.diff(pk)
+            cv = float(ibi.std() / ibi.mean())
+            if best is None or cv < best[0]:
+                best = (cv, pk, f"{name}{'' if sg > 0 else ' (inverted)'}")
+    return (best[1], best[2], best[0]) if best else (np.zeros(0), None, None)
 
 
 def _is_numeric_token(tok: str) -> bool:
@@ -231,6 +258,7 @@ class PhysioCheck(Check):
         # the recording spans every volume the scanner kept, trailing noise volumes included
         scan_s = res.provenance["noise_volumes"]["n_volumes"] * tr
         rec: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        card_cands: list = []
         starts = {}
         for r, p in inputs.items():
             if r.endswith("_physio.tsv.gz"):
@@ -243,6 +271,7 @@ class PhysioCheck(Check):
                 starts[r] = {"start_s": t0, "rule": how}
                 for kind, v in _recording(cols, pm, t0).items():
                     rec.setdefault(kind, v)
+                card_cands += _recording(cols, pm, t0, every=True).get("cardiac", [])
         if "cardiac" not in rec:
             raise NotApplicableError("no cardiac column in the recordings")
         cmd = ["ffs_physio", "-input", str(mag_p)]
@@ -258,6 +287,7 @@ class PhysioCheck(Check):
         cw = summary.get("cardiac_weighted") or summary.get("cardiac") or {}
         found = bool(cw.get("found", False))
         m: dict[str, float | None] = {"card_found": float(found)}
+        card_used = None
         for kind, band, short in (("cardiac", CARDIAC_BAND, "card"), ("respiratory", RESP_BAND, "resp")):  # fmt: skip
             if kind not in rec:  # respiration scored from magnitude too: docs call it unreliable
                 continue
@@ -266,7 +296,14 @@ class PhysioCheck(Check):
             times = np.arange(nt)[:, None] * tr + st[None, : phi_ffs.shape[1]]
             t_rec, x_rec = rec[kind]
             keep = (t_rec >= times.min() - 10) & (t_rec <= times.max() + 10)
-            peaks = find_beats(t_rec[keep], x_rec[keep], band)
+            if kind == "cardiac":
+                peaks, used, cv = regular_beats(
+                    card_cands, band, times.min() - 10, times.max() + 10
+                )
+                m["card_ibi_cv_rec"] = cv
+                card_used = used
+            else:
+                peaks = find_beats(t_rec[keep], x_rec[keep], band)
             if peaks.size < 4:
                 m[f"{short}_plv"] = None
                 continue
@@ -292,6 +329,7 @@ class PhysioCheck(Check):
                                  "sources": summary.get("sources")}  # fmt: skip
         res.provenance["truth"] = {
             "recordings": sorted(rec),
+            "cardiac_column": card_used,
             "start": starts,
             "scoring": "PLV of slibase c1/s1 phase vs beat_phase(find_beats(recording))",
         }
