@@ -35,6 +35,13 @@ def recording_start(meta: dict, n_samples: int, scan_s: float, tr: float) -> tup
     rec_s = n_samples / float(meta["SamplingFrequency"])
     if t0 == 0.0 and rec_s > scan_s + tr:
         return scan_s - rec_s, "end-aligned (StartTime 0/absent, recording longer than scan)"
+    # A recording as long as the scan cannot also start well before or after it: then the
+    # declared StartTime contradicts the duration and the log spans the scan. ds004787
+    # declares -192 / -19 / -17 s on 600 s logs of 600 s scans; scored from 0 ffs locked
+    # at PLV .96-.99 (from the sidecar .09-.26, with a 1/min 'rate error' that was only
+    # the wrong stretch of the log).
+    if abs(rec_s - scan_s) <= tr and (t0 + rec_s < scan_s - tr or t0 > tr):
+        return 0.0, "scan-spanning (StartTime contradicts a scan-length recording)"
     return t0, "sidecar StartTime"
 
 

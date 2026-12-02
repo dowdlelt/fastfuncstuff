@@ -590,3 +590,14 @@ def test_physio_judge_takes_the_most_regular_ecg_series():
     assert used == "ECG1 (inverted)"
     assert cv < 0.06 < upright[2]  # measured .040 against .106
     assert abs(len(peaks) - len(beats)) <= 1
+
+
+def test_physio_start_contradicting_a_scan_length_recording_is_ignored():
+    from fastfuncstuff.benchmark.checks.physio import recording_start
+
+    meta = {"SamplingFrequency": 50.0, "StartTime": -192.0}
+    assert recording_start(meta, 30000, 600.0, 2.5)[0] == 0.0  # 600 s log, 600 s scan
+    meta["StartTime"] = -1.0  # a small lead on a slightly longer log stays as declared
+    assert recording_start(meta, 30050, 600.0, 2.5)[0] == -1.0
+    meta["StartTime"] = -192.0  # a log long enough to cover the scan from -192 s stays
+    assert recording_start(meta, 39600, 600.0, 2.5)[0] == -192.0
