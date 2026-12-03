@@ -369,6 +369,24 @@ def _run_single_ica(
             f"User smoothness: {args.smoothness_fwhm:.1f} mm = {fwhm_vox:.2f} voxels "
             f"(voxel size={mean_vox:.2f} mm), resels={resels:.1f}",
         )
+    elif getattr(args, "recipe", "melodic") == "melodic":
+        # MELODIC's sample size: V / (2.5 * RESELS), RESELS from the correlation of
+        # neighbouring voxels' demeaned time series (FSL smoothest's estimator, matched on
+        # 17 runs to 0.6% of MELODIC's N). Folding the 2.5 into resels keeps n_eff = V/resels.
+        from fastfuncstuff.stats.residual_smoothness import (
+            MELODIC_RESEL_FACTOR,
+            neighbour_correlation_fwhm,
+        )
+
+        fwhm_xyz, resels_raw = neighbour_correlation_fwhm(data, mask3d)
+        resels = MELODIC_RESEL_FACTOR * resels_raw
+        fwhm_geo = float(resels_raw ** (1.0 / 3.0))
+        _vprint(
+            args.verb >= 1,
+            "Residual smoothness (MELODIC): FWHM "
+            + " x ".join(f"{f:.2f}" for f in fwhm_xyz)
+            + f" voxels, resels={resels_raw:.2f} (x{MELODIC_RESEL_FACTOR:g})",
+        )
     else:
         # Estimate from data (must happen before data is freed)
         resels, fwhm_geo, _smooth_diag = _estimate_smoothness_resels_acf(
