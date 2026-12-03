@@ -40,11 +40,11 @@ All of these are spelled out under `../fmri_wiki/principles/`. Don't re-derive t
 
 ## Testing
 
-**Three tiers, by how often they run.** The suite is 7811 non-GPU tests and ~10–12 min end to end, which is far too slow to sit in an edit loop — so most testing is deliberately *not* the whole suite:
+**Three tiers, by how often they run.** The suite is ~9,700 non-GPU tests and ~10–12 min end to end, which is far too slow to sit in an edit loop — so most testing is deliberately *not* the whole suite:
 
 ```bash
 make test-file F=tests/test_foo.py   # ~5 s   — during iterative work
-make test-fast                       # ~5.5 min — once a change is finished
+make test-fast                       # ~5.5 min (6-core Linux), ~2.6 min (14-core Mac) — once a change is finished
 make test                            # 10–12 min — two or three times a week
 ```
 
@@ -52,11 +52,11 @@ make test                            # 10–12 min — two or three times a week
 2. **Change finished: `make test-fast`** (`-m "not slow and not gpu"`), ~5.5 min.
 3. **The full set, a couple of times a week:** plain `make test`. Not optional — the `slow` set rots when nothing exercises it, and that has already happened once: three stale tests surfaced the day it started running again, one of them failing because the code under test had *improved* past a tripwire.
 
-Where the time actually goes, measured at `-n auto` (3594 core-seconds total): 67 tests (0.9%) hold 43% of it, while ~7000 tests under 0.2 s plus worker startup are 555 core-seconds — **a floor of ~1.6 min that no amount of marking can remove.** That is why the `slow` cut is at 10 s: it captures nearly all of the removable weight, and the next thresholds down pay 111 more marks for another 0.9 min.
+Where the time actually goes, measured at `-n auto` (3594 core-seconds total): 67 tests (0.9%) hold 43% of it, while ~7000 tests under 0.2 s plus worker startup are 555 core-seconds — **a floor of ~1.6 min that no amount of marking can remove.** That is why the `slow` cut is at 10 s: it captures nearly all of the removable weight, and the next thresholds down pay 111 more marks for another 0.9 min. Re-measured 2026-12-03 on a 14-core Mac: 1453 core-s, 158 s wall, and 8335 tests under 0.2 s cost 165 core-s between them — deleting cheap tests is for clarity, never for speed.
 
-**Marking criterion for `slow`: over ~10 s measured in the tier it will actually run in.** Put the cost in a comment next to the mark (`@pytest.mark.slow  # 27s`), and **re-measure after marking**, because the numbers move: much of the cost in the heavy files is a one-time per-process warm-up (compiled kernels, the session disk cache), charged to whichever test runs first. Marking that test hands its bill to its neighbour rather than deleting it — `test_laminar_cli`'s psf test is 1.3 s with its siblings and 42 s without them. Deselecting still won real time there (154 s → 51 s), but never trust a single test's duration across tiers.
+**Marking criterion for `slow`: over ~10 s measured in the tier it will actually run in.** Put the cost in a comment next to the mark (`@pytest.mark.slow  # 27s`), and **re-measure after marking**, because the numbers move: much of the cost in the heavy files is a one-time per-process warm-up (compiled kernels, the session disk cache), charged to whichever test runs first. Marking that test hands its bill to its neighbour rather than deleting it — `test_laminar_cli`'s psf test is 1.3 s with its siblings and 42 s without them. Deselecting still won real time there (154 s → 51 s), but never trust a single test's duration across tiers. The laminar warm-up is ~15 s of `torch.compile` per process: the Taylor step's `torch.func.jvp` makes AOTAutograd bypass its cache, so every process re-traces it. Two fixes that do **not** work, both measured: pinning the laminar files to one xdist worker (`xdist_group` + `--dist loadgroup`) — the compile is slow from CPU contention, not repetition, and the group became the critical path (171 s → 192 s); and `TORCHINDUCTOR_COMPILE_THREADS=1` in the conftest, which serialised every compile (171 s → 206 s).
 
-Per-module tests are colocated under `tests/`. Add a test for any new primitive — synthetic data is fine; we're verifying correctness, not benchmarking. The bar is "the test would have caught a real bug we hit", not coverage for its own sake.
+Per-module tests are colocated under `tests/`. Add a test for any new primitive — synthetic data is fine; we're verifying correctness, not benchmarking. The bar is "the test would have caught a real bug we hit", not coverage for its own sake. Tests that cannot fail usefully were pruned in 2026-12 and shouldn't come back: an output shape that only restates the input's, a dataclass whose fields read back what was assigned, and a formula or default copied from the implementation into the assertion (a change detector — it fails only on a deliberate edit). Test the property callers rely on instead: monotonicity, a known answer, a recovered parameter.
 
 **Tests do not touch the GPU by default.** A `pytest -m gpu` marker is deselected via `addopts`, because test problems are tiny but still fall through `get_device()` onto CUDA — a routine test run then competes with whatever real fit is on the card. Mark any new test that lets a device default happen; pass `device=torch.device("cpu")` explicitly where the test doesn't need a GPU, which is most of the time. On a Mac the set runs on Metal and tests that spell out `.cuda()` skip, so it is the first check after touching device code. Run the GPU set deliberately with `pytest -m gpu`, and **ask before doing so** — someone is usually fitting.
 
