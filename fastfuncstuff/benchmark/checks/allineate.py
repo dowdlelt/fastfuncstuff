@@ -50,6 +50,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..refstore import timed_ref
 from ..report_spec import Metric, ReportSpec
 from .base import (
     Check,
@@ -59,7 +60,6 @@ from .base import (
     ffs_threads,
     ffs_version,
     timed,
-    timed_cached,
 )
 
 # Rigid (6 DoF) for both tools: an EPI and a T1 of one head differ by pose, not by scale or
@@ -294,23 +294,27 @@ class AllineateCheck(Check):
             aea_args = [*AEA_ARGS, *partial_flag(axes)]
             # align_epi_anat names its outputs after the inputs' prefixes, in -output_dir.
             # Cached (minutes per unit), so `work -redo allineate -tools ffs` refits ffs alone.
-            t = timed_cached(
+            # Through the reference store (minutes per unit): `work -redo allineate -tools
+            # ffs` and other hosts reuse the fit while its inputs are byte-identical.
+            ver = afni_version("3dAllineate")
+            store = res.provenance.setdefault("ref_store", {})
+            t = timed_ref(
                 ["align_epi_anat.py", "-overwrite", "-anat", str(brain), "-epi", str(mean),
                  "-output_dir", str(out["ref"]), *aea_args],
-                out["ref"] / "fit.timing.json", [out["ref"] / "epi_mean_al_mat.aff12.1D"],
-                work, log, timeout_s=self.timeout_s,
+                [out["ref"] / "epi_mean_al_mat.aff12.1D"], work, log, version=ver,
+                threads=threads, provenance=store, timeout_s=self.timeout_s,
             )  # fmt: skip
             shutil.copy(out["ref"] / "epi_mean_al_mat.aff12.1D", out["ref"] / "al.aff12.1D")
-            t += timed(
+            t_apply = timed_ref(
                 ["3dAllineate", "-overwrite", "-base", str(brain), "-source", str(mean),
                  "-1Dmatrix_apply", str(out["ref"] / "al.aff12.1D"), "-master", str(brain),
                  "-final", "wsinc5", "-prefix", str(out["ref"] / "al.nii.gz")],
-                work, log, timeout_s=self.timeout_s,
+                [out["ref"] / "al.nii.gz"], work, log, version=ver, threads=threads,
+                provenance=store, timeout_s=self.timeout_s,
             )  # fmt: skip
-            res.timings.append(("ref", "cpu", t, threads))
-            res.artifacts += [
-                (out["ref"] / f, "keep") for f in ("epi_mean_al_mat.aff12.1D", "fit.timing.json")
-            ]
+            if t is not None and t_apply is not None:
+                res.timings.append(("ref", "cpu", t + t_apply, threads))
+            res.artifacts.append((out["ref"] / "epi_mean_al_mat.aff12.1D", "keep"))
             res.provenance["ref"] = {
                 "tool": "align_epi_anat.py", "version": afni_version("3dAllineate"),
                 "args": aea_args, "apply": "3dAllineate -1Dmatrix_apply -final wsinc5",

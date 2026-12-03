@@ -6,6 +6,7 @@ The frozen input is the raw first-echo magnitude and the SliceTiming its sidecar
 
 from __future__ import annotations
 
+from ..refstore import timed_ref
 from ..report_spec import Metric, ReportSpec
 from ..validation import compare_timeseries_4d
 from .base import Check, UnitResult, afni_version, cpu_threads, ffs_threads, ffs_version, timed
@@ -57,11 +58,13 @@ class SlicetimeCheck(Check):
 
         threads = cpu_threads()
         if self.with_reference:
-            t_ref = timed(
+            t_ref = timed_ref(
                 ["3dTshift", "-overwrite", "-prefix", str(ref_out), *REF_ARGS, "-tpattern", f"@{tp}", str(image)],
-                work, log, timeout_s=self.timeout_s,
+                [ref_out], work, log, version=afni_version("3dTshift"), threads=threads,
+                provenance=res.provenance.setdefault("ref_store", {}), timeout_s=self.timeout_s,
             )  # fmt: skip
-            res.timings.append(("ref", "cpu", t_ref, threads))
+            if t_ref is not None:
+                res.timings.append(("ref", "cpu", t_ref, threads))
         t_ffs = timed(
             ["ffs_slicetime", "-input", str(image), *FFS_ARGS, "-tpattern", str(tp), "-prefix", str(ffs_out), "-device", device],
             work, log, timeout_s=self.timeout_s,

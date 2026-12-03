@@ -414,6 +414,9 @@ def test_moco_cbv_unit_uses_vaso_and_never_no_vaso(tmp_path, monkeypatch):
 
     monkeypatch.setattr(moco_chk, "timed", fake_timed)
     monkeypatch.setattr(
+        moco_chk, "timed_ref", lambda cmd, outputs, cwd, log, **kw: fake_timed(cmd, cwd, log)
+    )
+    monkeypatch.setattr(
         moco_chk,
         "_score_moco_pair",
         lambda *a, **kw: {

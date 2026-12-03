@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ..refstore import timed_ref
 from ..report_spec import Metric, ReportSpec
 from ..validation import compare_1d_params, compare_aff12_series, compare_moco_ssd, compare_volumes
 from .base import (
@@ -179,20 +180,25 @@ class MocoCheck(Check):
         threads = cpu_threads()
         ref_in = {"nulled": ref / "nulled_in.nii", "bold": ref / "bold_in.nii"}
         if self.with_reference:
-            t_ref = 0.0
+            t_ref: float | None = 0.0
             save_image(split.nulled.contiguous(), str(ref_in["nulled"]), header_info=header_info)
             save_image(split.bold.contiguous(), str(ref_in["bold"]), header_info=header_info)
             for name in ("nulled", "bold"):
-                t_ref += timed(
+                outs = [
+                    ref / f"{name}_moco.nii",
+                    ref / f"{name}_motion.1D",
+                    ref / f"{name}_moco.aff12.1D",
+                ]
+                t = timed_ref(
                     [
                         "3dvolreg", "-overwrite", *REF_ARGS, "-base", str(base),
-                        "-prefix", str(ref / f"{name}_moco.nii"),
-                        "-1Dfile", str(ref / f"{name}_motion.1D"),
-                        "-1Dmatrix_save", str(ref / f"{name}_moco.aff12.1D"),
-                        str(ref_in[name]),
+                        "-prefix", str(outs[0]), "-1Dfile", str(outs[1]),
+                        "-1Dmatrix_save", str(outs[2]), str(ref_in[name]),
                     ],
-                    work, log, timeout_s=self.timeout_s,
+                    outs, work, log, version=afni_version(), threads=threads,
+                    provenance=res.provenance.setdefault("ref_store", {}), timeout_s=self.timeout_s,
                 )  # fmt: skip
+                t_ref = None if t is None or t_ref is None else t_ref + t
                 timed(
                     [
                         "3dTstat",
@@ -204,7 +210,8 @@ class MocoCheck(Check):
                     work,
                     log,
                 )
-            res.timings.append(("ref", "cpu", t_ref, threads))
+            if t_ref is not None:
+                res.timings.append(("ref", "cpu", t_ref, threads))
 
         ffs_cmd = _vaso_ffs_cmd(src, ffs / "moco.nii", first, trim, pair_tr, base, device)
         t_ffs = timed(ffs_cmd, work, log, timeout_s=self.timeout_s)
@@ -338,20 +345,22 @@ class MocoCheck(Check):
 
         threads = cpu_threads()
         if self.with_reference:
-            t_ref = timed(
+            outs = [ref / "moco.nii", ref / "motion.1D", ref / "moco.aff12.1D"]
+            t_ref = timed_ref(
                 [
-                    "3dvolreg", "-overwrite", *REF_ARGS, "-base", str(base), "-prefix", str(ref / "moco.nii"),
-                    "-1Dfile", str(ref / "motion.1D"), "-1Dmatrix_save", str(ref / "moco.aff12.1D"),
-                    str(src),
+                    "3dvolreg", "-overwrite", *REF_ARGS, "-base", str(base), "-prefix", str(outs[0]),
+                    "-1Dfile", str(outs[1]), "-1Dmatrix_save", str(outs[2]), str(src),
                 ],
-                work, log, timeout_s=self.timeout_s,
+                outs, work, log, version=afni_version(), threads=threads,
+                provenance=res.provenance.setdefault("ref_store", {}), timeout_s=self.timeout_s,
             )  # fmt: skip
             timed(
                 ["3dTstat", "-overwrite", "-prefix", str(ref / "mean.nii"), str(ref / "moco.nii")],
                 work,
                 log,
             )
-            res.timings.append(("ref", "cpu", t_ref, threads))
+            if t_ref is not None:
+                res.timings.append(("ref", "cpu", t_ref, threads))
 
         t_ffs = timed(
             [
