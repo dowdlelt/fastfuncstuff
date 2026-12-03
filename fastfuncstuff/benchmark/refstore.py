@@ -65,22 +65,57 @@ def _hash_memo_path(p: Path) -> Path:
     st = p.stat()
     k = f"{p}|{st.st_size}|{st.st_mtime_ns}"
     base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    return base / "fastfuncstuff" / "bench_file_sha256" / hashlib.sha1(k.encode()).hexdigest()
+    return base / "fastfuncstuff" / "bench_content_sha256" / hashlib.sha1(k.encode()).hexdigest()
+
+
+def _nifti_digest(p: Path) -> str | None:
+    """sha256 of what a NIfTI image is: shape, dtype, affine, scaling and the voxel bytes.
+
+    Not the file's bytes: an image regenerated identically (3dTstat's mean, ffs_segment's
+    stripped T1) differs there by the gzip header's timestamp and AFNI's history extension,
+    and every reference fed from such an input would miss the store."""
+    import gzip
+
+    import nibabel as nib
+    import numpy as np
+
+    try:
+        img = nib.load(str(p))
+        hdr = img.header
+        shape = tuple(int(n) for n in img.shape)
+        dtype = np.dtype(hdr.get_data_dtype())
+        slope, inter = hdr.get_slope_inter()
+        h = hashlib.sha256()
+        h.update(repr((shape, dtype.str, slope, inter)).encode())
+        h.update(np.round(np.asarray(img.affine, dtype=np.float64), 6).tobytes())
+        left = int(np.prod(shape)) * dtype.itemsize
+        opener = gzip.open if p.name.endswith(".gz") else open
+        with opener(p, "rb") as f:
+            f.read(int(getattr(img.dataobj, "offset", hdr.get_data_offset())))
+            while left > 0 and (b := f.read(min(1 << 22, left))):
+                h.update(b)
+                left -= len(b)
+        return None if left else h.hexdigest()
+    except Exception:  # not readable as NIfTI: fall back to the file's bytes
+        return None
 
 
 def file_sha256(p: Path) -> str:
-    """sha256 of a file, remembered per (path, size, mtime): bench inputs are re-hashed often."""
+    """Content hash of a file, remembered per (path, size, mtime): bench inputs are
+    re-hashed often. NIfTI images are hashed by content (see _nifti_digest)."""
     p = Path(p).resolve()
     memo = _hash_memo_path(p)
     try:
         return memo.read_text().strip()
     except OSError:
         pass
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        while b := f.read(1 << 22):
-            h.update(b)
-    digest = h.hexdigest()
+    digest = _nifti_digest(p) if p.name.endswith((".nii", ".nii.gz")) else None
+    if digest is None:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            while b := f.read(1 << 22):
+                h.update(b)
+        digest = h.hexdigest()
     try:
         memo.parent.mkdir(parents=True, exist_ok=True)
         tmp = memo.with_name(f"{memo.name}.{os.getpid()}")

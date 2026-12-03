@@ -50,6 +50,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..arms import NIIMATH, available
 from ..refstore import timed_ref
 from ..report_spec import Metric, ReportSpec
 from .base import (
@@ -106,6 +107,26 @@ def read_aff12(path) -> np.ndarray:
     m = np.eye(4)
     m[:3, :] = np.asarray(rows[-1][:12], dtype=float).reshape(3, 4)
     return m
+
+
+def write_aff12(path, m: np.ndarray) -> None:
+    Path(path).write_text(" ".join(f"{v:.8g}" for v in m[:3].ravel()) + "\n")
+
+
+def niimath_json_to_aff12(path, base_affine: np.ndarray, source_affine: np.ndarray) -> np.ndarray:
+    """niimath -allineate -savemat (fixed world -> moving world, true NIfTI RAS mm) as AFNI's
+    base -> source aff12: the same direction, but AFNI works in each dataset's cardinal
+    (de-obliqued) frame and in DICOM RAI. On an oblique EPI the two differ by the obliquity
+    (37 degrees on ds000030 sub-50056), so a plain axis flip is not enough."""
+    import json
+
+    from ...processing.nwarpforge import compute_cardinal_affine
+
+    m = np.asarray(json.loads(Path(path).read_text())["fixed_to_moving"], dtype=float)
+    cb, cs = compute_cardinal_affine(base_affine), compute_cardinal_affine(source_affine)
+    ras = cs @ np.linalg.inv(source_affine) @ m @ base_affine @ np.linalg.inv(cb)
+    flip = np.diag([-1.0, -1.0, 1.0, 1.0])
+    return flip @ ras @ flip
 
 
 def epi_in_brain(epi: np.ndarray, brain: np.ndarray, vox_mm, dilate_mm: float = 3.0) -> float:
@@ -213,9 +234,9 @@ class AllineateCheck(Check):
         summary="Mean EPI to the subject's stripped T1w, rigid: ffs_allineate -rigid against "
         "align_epi_anat.py -rigid_body (lpc+ZZ -giant_move, -partial_* where the EPI covers part "
         "of the brain).",
-        tools={"ref": "align_epi_anat.py", "ffs": "ffs_allineate"},
-        timing={"ref": "align_epi_anat.py", "ffs": "ffs_allineate"},
-        references=("ref",),
+        tools={"ref": "align_epi_anat.py", "niimath": "niimath -allineate", "ffs": "ffs_allineate"},
+        timing={"ref": "align_epi_anat.py", "ref_niimath": "niimath -allineate", "ffs": "ffs_allineate"},
+        references=("ref", "niimath", "ref_niimath"),
         metrics=(
             Metric("truth.aligned_{tool}", "Aligned (tissue judge)", better="higher", kind="rate",
                    note=f"EPI's bright voxels inside the brain (> {IN_BRAIN_MIN:g}) and GM brighter "
@@ -235,11 +256,39 @@ class AllineateCheck(Check):
                    better="none", log=True,
                    note="Context only: RMS distance across all units including ref failures."),
         ),
-        speedup=(("ffs", "ref"),),
+        speedup=(("ffs", "ref"), ("ffs", "ref_niimath")),
         difficulty=("data.epi_extent_min_mm", "EPI extent along its thinnest axis (mm)"),
         code=("fastfuncstuff.cli.allineate", "fastfuncstuff.benchmark.checks.allineate"),
         since="233a9541",  # -cost lpc+ZZ back to lpc
     )  # fmt: skip
+
+    def _run_arms(self, brain, mean, work, log, res, threads) -> dict[str, Path]:
+        """Extra references this host has, rigid like the others and otherwise at their
+        defaults (niimath: -cost fast, cubic output), writing plain NIfTI so gzip stays out
+        of the timing. Each leaves al.nii on the T1 grid and al.aff12.1D (RAI, base->source)."""
+        import nibabel as nib
+
+        sides: dict[str, Path] = {}
+        for arm in available(NIIMATH):
+            d = work / arm.name
+            d.mkdir(exist_ok=True)
+            outs = [d / "al.nii", d / "al.json"]
+            cmd = [str(arm.path()), str(mean), "-gz", "0", "-p", str(threads), "-allineate",
+                   str(brain), "-warp", "shr", "-savemat", str(outs[1]), str(outs[0])]  # fmt: skip
+            t = timed_ref(
+                cmd, outs, work, log, version=arm.version(), threads=threads,
+                provenance=res.provenance.setdefault(f"ref_store_{arm.name}", {}),
+                timeout_s=self.timeout_s,
+            )  # fmt: skip
+            if t is not None:
+                res.timings.append((f"ref_{arm.name}", "cpu", t, threads))
+            write_aff12(d / "al.aff12.1D", niimath_json_to_aff12(
+                outs[1], nib.load(str(brain)).affine, nib.load(str(mean)).affine))  # fmt: skip
+            res.provenance[f"ref_{arm.name}"] = {"tool": arm.name, "version": arm.version(),
+                                                 "args": cmd[1:]}  # fmt: skip
+            res.artifacts.append((outs[1], "keep"))
+            sides[arm.name] = d
+        return sides
 
     def unit_inputs(self, files, index):
         mags = [f for f in files if f.ent.get("part") != "phase" and f.suffix != "phase"]
@@ -304,7 +353,9 @@ class AllineateCheck(Check):
                 [out["ref"] / "epi_mean_al_mat.aff12.1D"], work, log, version=ver,
                 threads=threads, provenance=store, timeout_s=self.timeout_s,
             )  # fmt: skip
-            shutil.copy(out["ref"] / "epi_mean_al_mat.aff12.1D", out["ref"] / "al.aff12.1D")
+            # copyfile, not copy: the stored matrix is read-only and copy() would carry that over
+            (out["ref"] / "al.aff12.1D").unlink(missing_ok=True)
+            shutil.copyfile(out["ref"] / "epi_mean_al_mat.aff12.1D", out["ref"] / "al.aff12.1D")
             t_apply = timed_ref(
                 ["3dAllineate", "-overwrite", "-base", str(brain), "-source", str(mean),
                  "-1Dmatrix_apply", str(out["ref"] / "al.aff12.1D"), "-master", str(brain),
@@ -327,12 +378,18 @@ class AllineateCheck(Check):
         )  # fmt: skip
         res.timings.append(("ffs", device.split(",")[0], t, ffs_threads(device)))
 
-        sides = ("ref", "ffs") if self.with_reference else ("ffs",)
+        al = {s: out[s] / "al.nii.gz" for s in ("ref", "ffs")}
+        arm_sides = (
+            self._run_arms(brain, mean, work, log, res, threads) if self.with_reference else {}
+        )
+        for s, d in arm_sides.items():
+            out[s], al[s] = d, d / "al.nii"
+        sides = ("ref", "ffs", *arm_sides) if self.with_reference else ("ffs",)
         ijk = np.argwhere(mask)[:: max(1, int(mask.sum() // 200000))]
         ras = apply_affine(b.affine, ijk)
         rai = ras * np.array([-1.0, -1.0, 1.0])
         mats = {s: read_aff12(out[s] / "al.aff12.1D") for s in sides}
-        imgs = {s: np.asarray(nib.Nifti1Image.from_filename(str(out[s] / "al.nii.gz")).dataobj)
+        imgs = {s: np.asarray(nib.Nifti1Image.from_filename(str(al[s])).dataobj)
                 for s in sides}  # fmt: skip
         m_ffs = mats["ffs"]
         c = imgs["ffs"]
@@ -354,6 +411,9 @@ class AllineateCheck(Check):
                     "scale_ref": float(abs(np.linalg.det(m_ref[:3, :3])) ** (1 / 3)),
                 }
             )
+            for s in arm_sides:
+                ref_metrics[f"affine_rms_vs_ref_{s}"] = rms_displacement(m_ref, mats[s], rai)
+                ref_metrics[f"affine_rms_vs_ffs_{s}"] = rms_displacement(m_ffs, mats[s], rai)
         res.metrics["reference"] = ref_metrics
         # How much of the problem the EPI poses: a thin slab or partial field of view is the
         # hard case for both tools, so failures are read against coverage.
@@ -373,7 +433,7 @@ class AllineateCheck(Check):
         yard: dict[str, float | None] = {}
         for s in sides:
             ylog = out[s] / "allcost.txt"
-            timed(["3dAllineate", "-base", str(brain), "-source", str(out[s] / "al.nii.gz"),
+            timed(["3dAllineate", "-base", str(brain), "-source", str(al[s]),
                    "-cost", "lpc", "-nocmass", "-allcostX"], out[s], ylog)  # fmt: skip
             for k, v in parse_allcost(ylog.read_text()).items():
                 yard[f"{k}_{s}"] = v
@@ -404,7 +464,7 @@ class AllineateCheck(Check):
                 else float("nan")
             )
         res.artifacts += [(out[s] / "allcost.txt", "keep") for s in sides]
-        res.artifacts += [(out[s] / "al.nii.gz", "regenerable") for s in sides]
+        res.artifacts += [(al[s], "regenerable") for s in sides]
         res.artifacts += [(out[s] / "al.aff12.1D", "keep") for s in sides]
         res.artifacts += [(mean, "keep"), (log, "keep")]
         res.artifacts += [(f, "regenerable") for f in sorted(seg.parent.glob("*.nii.gz"))]

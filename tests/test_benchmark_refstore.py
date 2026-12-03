@@ -174,3 +174,52 @@ def test_arm_tool_is_found_by_env_var_before_path(tmp_path, monkeypatch):
     monkeypatch.setenv(NIIMATH.env_var, str(exe))
     assert available(NIIMATH) == [NIIMATH]
     assert NIIMATH.version() == "v1.2.3"
+
+
+def test_nifti_inputs_are_keyed_by_content_not_file_bytes(tmp_path, monkeypatch):
+    import gzip
+    import time
+
+    import nibabel as nib
+    import numpy as np
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    x = np.arange(24, dtype=np.int16).reshape(2, 3, 4)
+    a, b = tmp_path / "a.nii.gz", tmp_path / "b.nii.gz"
+    nib.save(nib.Nifti1Image(x, np.eye(4)), a)
+    time.sleep(1.1)  # the gzip header's mtime differs
+    img = nib.Nifti1Image(x, np.eye(4))
+    img.header.extensions.append(nib.nifti1.Nifti1Extension(6, b"history: today"))
+    nib.save(img, b)
+    assert gzip.open(a).read() != gzip.open(b).read() or a.read_bytes() != b.read_bytes()
+    assert refstore.file_sha256(a) == refstore.file_sha256(b)
+    c = tmp_path / "c.nii.gz"
+    nib.save(nib.Nifti1Image(x + 1, np.eye(4)), c)
+    d = tmp_path / "d.nii.gz"
+    nib.save(nib.Nifti1Image(x, np.diag([2.0, 1, 1, 1])), d)
+    assert len({refstore.file_sha256(p) for p in (a, c, d)}) == 3
+
+
+def test_niimath_matrix_goes_through_afnis_cardinal_frame(tmp_path):
+    import json
+
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    from fastfuncstuff.benchmark.checks.allineate import niimath_json_to_aff12
+
+    m = np.eye(4)
+    m[:3, :3] = Rotation.from_euler("x", 3, degrees=True).as_matrix()
+    m[:3, 3] = [1.0, -2.0, 4.0]
+    f = tmp_path / "al.json"
+    f.write_text(json.dumps({"fixed_to_moving": m.tolist()}))
+    flip = np.diag([-1.0, -1.0, 1.0, 1.0])
+    card = np.diag([2.0, 2.0, 3.0, 1.0])
+    np.testing.assert_allclose(
+        niimath_json_to_aff12(f, np.eye(4), card), flip @ m @ flip, atol=1e-12
+    )
+    # an oblique EPI header (ds000030 sub-50056 was 37 degrees): AFNI's frame drops the tilt
+    obl = card.copy()
+    obl[:3, :3] = Rotation.from_euler("x", 37, degrees=True).as_matrix() @ card[:3, :3]
+    got = niimath_json_to_aff12(f, np.eye(4), obl)
+    assert np.abs(got[:3, :3] - (flip @ m @ flip)[:3, :3]).max() > 0.3
