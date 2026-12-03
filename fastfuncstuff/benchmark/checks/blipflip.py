@@ -34,8 +34,9 @@ from .base import (
 
 TOPUP_CONFIG = "b02b0.cnf"
 FFS_ARGS = ["-config", "standard", "-estmov"]  # b02b0 estimates movement at coarse levels
-# The precision tier, scored alongside the default: standard regularises far harder than
-# b02b0's numbers suggest, so the self-consistency judge needs both to be fair to ffs.
+# Two arms. "ffs_workhard" is the tool's default since 415812a5 and headlines the report;
+# "ffs" is the -fast tier ("standard" is its old name), kept because its smoothness sits on
+# topup b02b0's scale. The metric keys keep their old names so stored units still count.
 FFS_VARIANTS = {"ffs": FFS_ARGS, "ffs_workhard": ["-config", "workhard", "-estmov"]}
 
 
@@ -101,20 +102,26 @@ class BlipflipCheck(Check):
     reference = "FSL topup"
     ffs_only_ok = True
     report = ReportSpec(
-        summary="Field from a blip-up/blip-down pair: ffs_blipflip (standard, workhard) against "
+        summary="Field from a blip-up/blip-down pair: ffs_blipflip (default, -fast) against "
         "topup b02b0; judged by how well the corrected pair agrees and by the field itself.",
-        tools={"raw": "uncorrected", "topup": "topup", "ffs": "ffs_blipflip",
-               "ffs_workhard": "ffs_blipflip workhard"},
-        timing={"ref": "topup", "ffs": "ffs_blipflip", "ffs_workhard": "ffs_blipflip workhard"},
+        tools={"raw": "uncorrected", "topup": "topup",
+               "ffs_workhard": "ffs_blipflip (default)", "ffs": "ffs_blipflip -fast"},
+        timing={"ref": "topup", "ffs_workhard": "ffs_blipflip (default)",
+                "ffs": "ffs_blipflip -fast"},
         references=("raw", "topup", "ref"),
         metrics=(
             Metric("consistency.updown_r_{tool}", "Corrected up vs down, r", better="higher",
                    note="The two corrected images should be one image; raw shows the start."),
             Metric("consistency.updown_nrms_{tool}", "Corrected up vs down, normalised RMS"),
-            Metric("reference.field_r", "Field, r with topup's", better="higher"),
-            Metric("reference.field_median_abs_diff_hz", "Field, median |difference| (Hz)"),
+            Metric("reference.field_r_workhard", "Field, r with topup's (default)",
+                   better="higher"),
+            Metric("reference.field_median_abs_diff_hz_workhard",
+                   "Field, median |difference| from topup (Hz, default)"),
+            Metric("reference.field_r", "Field, r with topup's (-fast)", better="higher"),
+            Metric("reference.field_median_abs_diff_hz",
+                   "Field, median |difference| from topup (Hz, -fast)"),
         ),
-        speedup=(("ffs", "ref"), ("ffs_workhard", "ref")),
+        speedup=(("ffs_workhard", "ref"), ("ffs", "ref")),
         code=("fastfuncstuff.cli.blipflip", "fastfuncstuff.benchmark.checks.blipflip"),
     )  # fmt: skip
 
