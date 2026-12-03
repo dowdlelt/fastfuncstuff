@@ -739,3 +739,54 @@ def compare_prob_maps(
         "ffs_n": k_ffs,
         "n_matched": len(corrs),
     }
+
+
+def motion_locked_variance(
+    series: dict[str, str | Path],
+    motion: np.ndarray,
+    tr: float,
+    mask: np.ndarray,
+    *,
+    chunk: int = 20000,
+) -> dict[str, float | None]:
+    """How much variance each corrected series still shares with head motion.
+
+    One regressor set for every tool (``motion``: T x k, e.g. a reference's six parameters
+    and their first differences), so the judge favours no tool's own estimate. Per voxel in
+    ``mask``: partial R^2 of the motion columns beyond Legendre drift (AFNI's polort rule
+    for the run length). Returns ``motion_r2_<name>`` (median over voxels) and
+    ``fwhm_<name>`` (geometric-mean neighbour-correlation FWHM in voxels, because
+    interpolation smoothing lowers residual variance too: compare at matched smoothness).
+    """
+    from ..design.builder import legendre_polynomials
+    from ..design.polort import auto_polort
+    from ..stats.residual_smoothness import neighbour_correlation_fwhm
+
+    n_t = motion.shape[0]
+    drift = legendre_polynomials(n_t, auto_polort(n_t * tr), normalize=True)
+    qd, _ = np.linalg.qr(drift)
+    m = motion - qd @ (qd.T @ motion)
+    qm, sv, _ = np.linalg.svd(m, full_matrices=False)
+    qm = qm[:, sv > sv.max() * 1e-8]
+    idx = np.flatnonzero(mask.reshape(-1, order="F"))
+    out: dict[str, float] = {}
+    for name, path in series.items():
+        img = nib.load(str(path))
+        data = np.asarray(img.dataobj, dtype=np.float32).reshape(-1, img.shape[-1], order="F")
+        if data.shape[1] != n_t:
+            raise ValueError(f"{name}: {data.shape[1]} volumes, motion has {n_t}")
+        r2 = []
+        for i in range(0, idx.size, chunk):
+            y = data[idx[i : i + chunk]].astype(np.float64).T
+            y -= qd @ (qd.T @ y)
+            tot = (y * y).sum(0)
+            keep = tot > 0
+            r2.append(((qm.T @ y[:, keep]) ** 2).sum(0) / tot[keep])
+        out[f"motion_r2_{name}"] = float(np.median(np.concatenate(r2)))
+        try:
+            (fx, fy, fz), _ = neighbour_correlation_fwhm(img.dataobj, mask)
+            out[f"fwhm_{name}"] = float((fx * fy * fz) ** (1 / 3))
+        except ValueError:  # no positive neighbour correlation: smoothness undefined
+            out[f"fwhm_{name}"] = None
+        del data
+    return out

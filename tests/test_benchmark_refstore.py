@@ -134,3 +134,43 @@ def test_key_ignores_where_the_unit_lives_but_not_the_version(tmp_path, monkeypa
     assert keys[0][0] == keys[1][0] != keys[2][0]
     assert keys[0][1][2] == "<out0>" and keys[0][1][4].startswith("@<in:")
     assert keys[0][1][5].endswith("[2..$]")
+
+
+def test_motion_locked_variance_ranks_a_series_with_motion_left_in_it(tmp_path):
+    import nibabel as nib
+    import numpy as np
+
+    from fastfuncstuff.benchmark.validation import motion_locked_variance
+
+    rng = np.random.default_rng(0)
+    n_t = 120
+    motion = np.cumsum(rng.standard_normal((n_t, 6)), 0) * 0.05
+    regs = np.c_[motion, np.r_[np.zeros((1, 6)), np.diff(motion, axis=0)]]
+    shape = (12, 12, 10)
+    from scipy.ndimage import gaussian_filter
+
+    clean = 100 + gaussian_filter(rng.standard_normal((*shape, n_t)), (1, 1, 1, 0))
+    dirty = clean + 3.0 * motion[:, 0]  # every voxel keeps a motion-locked component
+    paths = {}
+    for name, x in (("clean", clean), ("dirty", dirty)):
+        paths[name] = tmp_path / f"{name}.nii"
+        nib.save(nib.Nifti1Image(x.astype(np.float32), np.eye(4)), paths[name])
+    mask = np.zeros(shape, bool)
+    mask[2:-2, 2:-2, 2:-2] = True
+    out = motion_locked_variance(paths, regs, 2.0, mask)
+    assert out["motion_r2_dirty"] > 3 * out["motion_r2_clean"]
+    assert set(out) == {"motion_r2_clean", "motion_r2_dirty", "fwhm_clean", "fwhm_dirty"}
+
+
+def test_arm_tool_is_found_by_env_var_before_path(tmp_path, monkeypatch):
+    from fastfuncstuff.benchmark.arms import NIIMATH, available
+
+    exe = tmp_path / "niimath"
+    exe.write_text('#!/bin/sh\necho "Chris Rorden\'s niimath version v1.2.3 test"\n')
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", "/nonexistent")
+    monkeypatch.delenv(NIIMATH.env_var, raising=False)
+    assert available(NIIMATH) == []
+    monkeypatch.setenv(NIIMATH.env_var, str(exe))
+    assert available(NIIMATH) == [NIIMATH]
+    assert NIIMATH.version() == "v1.2.3"

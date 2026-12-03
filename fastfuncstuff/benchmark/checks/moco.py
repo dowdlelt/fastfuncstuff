@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ..arms import MCFLIRT, NIIMATH, available
 from ..refstore import timed_ref
 from ..report_spec import Metric, ReportSpec
 from ..validation import compare_1d_params, compare_aff12_series, compare_moco_ssd, compare_volumes
@@ -46,6 +47,24 @@ def _is_cbv_path(src) -> bool:
     from ...cli_utils import parse_prefix
 
     return parse_prefix(str(src)).stem.endswith("_cbv")
+
+
+def _score_realdata(src, series: dict[str, Path], motion_1d: Path) -> dict[str, float | None]:
+    """motion_locked_variance on the brain of the raw mean, eroded 2 voxels so the tools'
+    different edge fill (zeros, nearest, clipped) stays out of the score."""
+    import nibabel as nib
+    import numpy as np
+    from scipy.ndimage import binary_erosion
+
+    from ..validation import motion_locked_variance
+
+    img = nib.load(str(src))
+    mean = np.asarray(img.dataobj, dtype=np.float32).mean(-1)
+    mask = binary_erosion(mean > 0.1 * np.quantile(mean, 0.98), iterations=2)
+    mp = np.loadtxt(motion_1d, comments="#").reshape(-1, 6)
+    regs = np.c_[mp, np.r_[np.zeros((1, 6)), np.diff(mp, axis=0)]]
+    tr = float(img.header.get_zooms()[3]) if len(img.header.get_zooms()) > 3 else 2.0
+    return motion_locked_variance(series, regs, tr or 2.0, mask)
 
 
 def _score_moco_pair(
@@ -120,9 +139,10 @@ class MocoCheck(Check):
     report = ReportSpec(
         summary="Raw run, registered to its first steady-state volume: ffs_moco against 3dvolreg, "
         "both heptic.",
-        tools={},
-        timing={"ref": "3dvolreg", "ffs": "ffs_moco"},
-        references=("ref",),
+        tools={"volreg": "3dvolreg", "niimath": "niimath -moco", "mcflirt": "mcflirt", "ffs": "ffs_moco"},
+        timing={"ref": "3dvolreg", "ref_niimath": "niimath -moco", "ref_mcflirt": "mcflirt",
+                "ffs": "ffs_moco"},
+        references=("ref", "volreg", "niimath", "mcflirt", "ref_niimath", "ref_mcflirt"),
         metrics=(
             Metric("reference.aff12_max_trans_mm", "Largest translation difference (mm)",
                    line=0.5, line_label="gate", log=True,
@@ -134,8 +154,13 @@ class MocoCheck(Check):
                    better="higher", line=0.98, line_label="gate"),
             Metric("reference.motion_min_r", "Motion parameters, lowest r over the six",
                    better="higher"),
+            Metric("realdata.motion_r2_{tool}", "Motion-locked variance left (median partial R²)",
+                   note="One regressor set for every tool (3dvolreg's six parameters and their "
+                   "differences) beyond drift; lower is better at matched smoothness."),
+            Metric("realdata.fwhm_{tool}", "Smoothness of the corrected series (FWHM, voxels)",
+                   better="none", note="Interpolation smoothing also lowers motion R²."),
         ),
-        speedup=(("ffs", "ref"),),
+        speedup=(("ffs", "ref"), ("ffs", "ref_niimath"), ("ffs", "ref_mcflirt")),
         code=("fastfuncstuff.cli.moco", "fastfuncstuff.benchmark.checks.moco"),
     )  # fmt: skip
 
@@ -327,6 +352,46 @@ class MocoCheck(Check):
         }  # fmt: skip
         return res
 
+    def _run_arms(self, src, base, work, log, res, threads) -> dict[str, Path]:
+        """The extra references this host has (niimath, mcflirt), each at its defaults,
+        writing uncompressed NIfTI like the others so gzip stays out of the timings."""
+        series = {}
+        for arm in available(NIIMATH, MCFLIRT):
+            d = work / arm.name
+            d.mkdir(exist_ok=True)
+            exe = str(arm.path())
+            if arm is NIIMATH:
+                outs = [d / "moco.nii", d / "motion.1D"]
+                cmd = [exe, str(src), "-gz", "0", "-p", str(threads), "-moco", "-ref", str(base),
+                       "-1Dfile", str(outs[1]), str(outs[0])]  # fmt: skip
+                env, n_thr = None, threads
+            else:
+                outs = [d / "moco.nii", d / "moco.par"]
+                cmd = [
+                    exe,
+                    "-in",
+                    str(src),
+                    "-out",
+                    str(d / "moco"),
+                    "-refvol",
+                    str(base),
+                    "-plots",
+                ]
+                env, n_thr = {"FSLOUTPUTTYPE": "NIFTI"}, 1
+            t = timed_ref(
+                cmd, outs, work, log, version=arm.version(), threads=n_thr, env=env,
+                provenance=res.provenance.setdefault(f"ref_store_{arm.name}", {}),
+                timeout_s=self.timeout_s,
+            )  # fmt: skip
+            if t is not None:
+                res.timings.append((f"ref_{arm.name}", "cpu", t, n_thr))
+            res.provenance[f"ref_{arm.name}"] = {"tool": arm.name, "version": arm.version(),
+                                                 "args": cmd[1:]}  # fmt: skip
+            res.artifacts.append((outs[0], "regenerable"))
+            res.artifacts.append((outs[1], "keep"))
+            series[arm.name] = outs[0]
+        return series
+
     def run(self, key, inputs, work, device):
         (src,) = inputs.values()
         if _is_cbv_path(src):
@@ -374,6 +439,9 @@ class MocoCheck(Check):
         res.timings.append(("ffs", device.split(",")[0], t_ffs, ffs_threads(device)))
 
         if self.with_reference:
+            series = {"volreg": ref / "moco.nii", "ffs": ffs / "moco.nii"}
+            series |= self._run_arms(src, base, work, log, res, threads)
+            res.metrics["realdata"] = _score_realdata(src, series, ref / "motion.1D")
             res.metrics["reference"] = _score_moco_pair(
                 ref / "motion.1D",
                 ref / "moco.aff12.1D",
