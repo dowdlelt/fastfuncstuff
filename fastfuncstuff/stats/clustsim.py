@@ -49,7 +49,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-from scipy.stats import norm
+from scipy.special import ndtri
 from tqdm.auto import tqdm
 
 from fastfuncstuff.stats.cluster import (
@@ -505,7 +505,8 @@ def zthresholds(
     out: dict[str, np.ndarray] = {}
     for s in sideds:
         p = np.asarray(pthr, dtype=np.float64)
-        out[s] = norm.isf(p if s == "1-sided" else p / 2.0)
+        # N(0,1) isf(q) == -ndtri(q); scipy.special, because scipy.stats costs ~0.5 s to import
+        out[s] = -ndtri(p if s == "1-sided" else p / 2.0)
     return out
 
 

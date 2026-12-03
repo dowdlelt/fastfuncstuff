@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 import cc3d
 import numpy as np
 import torch
-from scipy.stats import t as student_t
+from scipy.special import stdtrit
 from tqdm.auto import tqdm
 
 # AFNI NN → cc3d connectivity
@@ -84,9 +84,9 @@ def _t_critical(pthr: float, dof: int, sidedness: str) -> float:
     critical value.
     """
     if sidedness == "1-sided":
-        return float(student_t.isf(pthr, dof))
+        return float(-stdtrit(dof, pthr))
     if sidedness in ("2-sided", "bi-sided"):
-        return float(student_t.isf(pthr / 2.0, dof))
+        return float(-stdtrit(dof, pthr / 2.0))
     raise ValueError(f"unknown sidedness: {sidedness}")
 
 
@@ -354,8 +354,8 @@ def p_to_t(p: np.ndarray, dof: int, sidedness: str) -> np.ndarray:
     """
     p = np.clip(p, 1e-30, 1.0)
     if sidedness == "1-sided":
-        return student_t.isf(p, dof).astype(np.float32)
-    return student_t.isf(p / 2.0, dof).astype(np.float32)
+        return (-stdtrit(dof, p)).astype(np.float32)
+    return (-stdtrit(dof, p / 2.0)).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
