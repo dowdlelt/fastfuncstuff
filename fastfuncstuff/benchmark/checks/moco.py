@@ -352,11 +352,13 @@ class MocoCheck(Check):
         }  # fmt: skip
         return res
 
-    def _run_arms(self, src, base, work, log, res, threads) -> dict[str, Path]:
+    def _run_arms(
+        self, src, base, work, log, res, threads, arms=(NIIMATH, MCFLIRT)
+    ) -> dict[str, Path]:
         """The extra references this host has (niimath, mcflirt), each at its defaults,
         writing uncompressed NIfTI like the others so gzip stays out of the timings."""
         series = {}
-        for arm in available(NIIMATH, MCFLIRT):
+        for arm in available(*arms):
             d = work / arm.name
             d.mkdir(exist_ok=True)
             exe = str(arm.path())
@@ -392,6 +394,24 @@ class MocoCheck(Check):
             series[arm.name] = outs[0]
         return series
 
+    def _run_volreg(self, src, base, ref, work, log, res, threads) -> None:
+        outs = [ref / "moco.nii", ref / "motion.1D", ref / "moco.aff12.1D"]
+        t_ref = timed_ref(
+            [
+                "3dvolreg", "-overwrite", *REF_ARGS, "-base", str(base), "-prefix", str(outs[0]),
+                "-1Dfile", str(outs[1]), "-1Dmatrix_save", str(outs[2]), str(src),
+            ],
+            outs, work, log, version=afni_version(), threads=threads,
+            provenance=res.provenance.setdefault("ref_store", {}), timeout_s=self.timeout_s,
+        )  # fmt: skip
+        timed(
+            ["3dTstat", "-overwrite", "-prefix", str(ref / "mean.nii"), str(ref / "moco.nii")],
+            work,
+            log,
+        )
+        if t_ref is not None:
+            res.timings.append(("ref", "cpu", t_ref, threads))
+
     def run(self, key, inputs, work, device):
         (src,) = inputs.values()
         if _is_cbv_path(src):
@@ -409,23 +429,23 @@ class MocoCheck(Check):
         }
 
         threads = cpu_threads()
+        from concurrent.futures import ThreadPoolExecutor
+
+        # 3dvolreg and mcflirt are single-threaded: run them side by side on separate cores
+        # (~67 + 48 s a unit, 12-03). mcflirt keeps its own log so the $/# wall pairs in
+        # commands.log stay in order for the reference store's adoption. ffs and niimath
+        # (multi-threaded) still run alone, after both, so their timings stay clean.
+        side = None
         if self.with_reference:
-            outs = [ref / "moco.nii", ref / "motion.1D", ref / "moco.aff12.1D"]
-            t_ref = timed_ref(
-                [
-                    "3dvolreg", "-overwrite", *REF_ARGS, "-base", str(base), "-prefix", str(outs[0]),
-                    "-1Dfile", str(outs[1]), "-1Dmatrix_save", str(outs[2]), str(src),
-                ],
-                outs, work, log, version=afni_version(), threads=threads,
-                provenance=res.provenance.setdefault("ref_store", {}), timeout_s=self.timeout_s,
-            )  # fmt: skip
-            timed(
-                ["3dTstat", "-overwrite", "-prefix", str(ref / "mean.nii"), str(ref / "moco.nii")],
-                work,
-                log,
-            )
-            if t_ref is not None:
-                res.timings.append(("ref", "cpu", t_ref, threads))
+            mc_log = work / "commands.mcflirt.log"
+            with ThreadPoolExecutor(1) as pool:
+                side = pool.submit(
+                    self._run_arms, src, base, work, mc_log, res, threads, (MCFLIRT,)
+                )
+                self._run_volreg(src, base, ref, work, log, res, threads)
+            if mc_log.is_file():
+                res.artifacts.append((mc_log, "keep"))
+        side_series = side.result() if side is not None else {}
 
         t_ffs = timed(
             [
@@ -440,7 +460,8 @@ class MocoCheck(Check):
 
         if self.with_reference:
             series = {"volreg": ref / "moco.nii", "ffs": ffs / "moco.nii"}
-            series |= self._run_arms(src, base, work, log, res, threads)
+            series |= self._run_arms(src, base, work, log, res, threads, (NIIMATH,))
+            series |= side_series
             res.metrics["realdata"] = _score_realdata(src, series, ref / "motion.1D")
             res.metrics["reference"] = _score_moco_pair(
                 ref / "motion.1D",
