@@ -1044,6 +1044,7 @@ SHEAR_MODE_ID = {"nn": 0, "linear": 1, "cubic": 2, "quintic": 4, "heptic": 5, "w
 
 
 _f32 = np.float32
+_ROW_PAD = 16  # zeros either side of a gathered row (see _shift_row)
 
 
 @njit(inline="always")
@@ -1099,10 +1100,12 @@ def _shear_row_weights(x, mode, w):
 
 @njit(inline="always")
 def _shift_row(src, dst, n, af, mode, w):
-    """dst[p] = src[p - af] along one contiguous row, zero outside [0, n).
+    """dst[p] = row[p - af], zero outside [0, n), where row = src[_ROW_PAD:_ROW_PAD + n].
 
-    The shift is constant along the row, so the weights are evaluated once and the
-    interior, where every tap is in range, runs without bounds checks.
+    ``src`` carries _ROW_PAD zeros on each side of the row, so the taps of nearly
+    every output land in the buffer and run without bounds checks (EPI rows are
+    short: 34 along z, where unpadded edges were a quarter of the outputs). The
+    shift is constant along the row, so the weights are evaluated once.
     """
     nsh = -af
     fl = math.floor(nsh)
@@ -1115,17 +1118,18 @@ def _shift_row(src, dst, n, af, mode, w):
     if x == 0.0:  # integer shift: move, don't interpolate
         for p in range(n):
             q = p + ia
-            dst[p] = src[q] if 0 <= q < n else 0.0
+            dst[p] = src[_ROW_PAD + q] if 0 <= q < n else 0.0
         return
     klo, nt = _shear_row_weights(x, mode, w)
-    off = ia + klo
+    off = ia + klo + _ROW_PAD  # buffer index of output 0's first tap
+    m = n + 2 * _ROW_PAD
     p0 = min(n, max(0, -off))
-    p1 = max(p0, min(n, n - off - nt + 1))
+    p1 = max(p0, min(n, m - off - nt + 1))
     for p in range(p0):
         acc = 0.0
         for t in range(nt):
             q = p + off + t
-            if 0 <= q < n:
+            if 0 <= q < m:
                 acc += w[t] * src[q]
         dst[p] = acc
     # Interior. A literal tap count with the weights in float32 locals lets LLVM
@@ -1161,7 +1165,7 @@ def _shift_row(src, dst, n, af, mode, w):
         acc = 0.0
         for t in range(nt):
             q = p + off + t
-            if 0 <= q < n:
+            if 0 <= q < m:
                 acc += w[t] * src[q]
         dst[p] = acc
 
@@ -1173,26 +1177,29 @@ def _shear_plane(v, ax, a, b, s, mode, outer, rin, rout, w):
 
     ``outer`` is z for x- and y-shears and y for z-shears, so consecutive rows
     are x-neighbours and a strided row's reads share cache lines. One call site
-    for the inlined row shift: three (one per axis) ran ~10% faster but took the
-    two kernels' cold compile from 7 s to 46 s, which every fresh install pays.
+    for the inlined row shift: three (one per axis) took the two kernels' cold
+    compile from 7 s to 46 s, which every fresh install pays, and with the padded
+    row buffer this one is as fast.
     """
     nz, ny, nx = v.shape
     cx, cy, cz = 0.5 * (nx - 1), 0.5 * (ny - 1), 0.5 * (nz - 1)
     nrow = ny if ax == 0 else nx
     n = nx if ax == 0 else (ny if ax == 1 else nz)
+    for t in range(_ROW_PAD + n, 2 * _ROW_PAD + n):
+        rin[t] = 0.0  # a longer row from an earlier step may have left data here
     for r in range(nrow):
         if ax == 0:  # rows (outer=k, j)
             af = a * (r - cy) + b * (outer - cz) + s
             for t in range(n):
-                rin[t] = v[outer, r, t]
+                rin[_ROW_PAD + t] = v[outer, r, t]
         elif ax == 1:  # rows (outer=k, i)
             af = a * (r - cx) + b * (outer - cz) + s
             for t in range(n):
-                rin[t] = v[outer, t, r]
+                rin[_ROW_PAD + t] = v[outer, t, r]
         else:  # rows (outer=j, i)
             af = a * (r - cx) + b * (outer - cy) + s
             for t in range(n):
-                rin[t] = v[t, outer, r]
+                rin[_ROW_PAD + t] = v[t, outer, r]
         _shift_row(rin, rout, n, af, mode, w)
         if ax == 0:
             for t in range(n):
@@ -1210,7 +1217,7 @@ def _shear4_volume(v, ax, a, b, s, mode, bi):
     """The four steps of plan ``bi`` applied to ``v`` in place."""
     nz, ny, nx = v.shape
     nmax = max(nx, ny, nz)
-    rin = np.empty(nmax, dtype=v.dtype)
+    rin = np.zeros(nmax + 2 * _ROW_PAD, dtype=v.dtype)
     rout = np.empty(nmax, dtype=v.dtype)
     w = np.empty(10, dtype=np.float64)
     for step in range(4):
@@ -1273,7 +1280,7 @@ def _shear_step_rows(out, ax, a, b, s, mode, valid, step):
         axs = ax[bi, step]
         if not valid[bi] or o >= (ny if axs == 2 else nz):
             continue
-        rin = np.empty(nmax, dtype=out.dtype)
+        rin = np.zeros(nmax + 2 * _ROW_PAD, dtype=out.dtype)
         rout = np.empty(nmax, dtype=out.dtype)
         w = np.empty(10, dtype=np.float64)
         _shear_plane(out[bi], axs, a[bi, step], b[bi, step], s[bi, step], mode, o, rin, rout, w)
