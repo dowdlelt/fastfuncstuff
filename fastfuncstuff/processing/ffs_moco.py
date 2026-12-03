@@ -35,7 +35,6 @@ from .affine import (  # noqa: E402
     apply_affine_interp_batched,
     apply_affine_wsinc5,
     identity_params,
-    matrix_to_params,
     params_to_matrix,
     params_to_matrix_batched,
     resample_affine_fast,
@@ -966,8 +965,8 @@ def compute_max_displacement(
     matrix_vox: Tensor,
     shape: tuple[int, int, int],
     voxel_sizes: np.ndarray,
-) -> float:
-    """Compute maximum voxel displacement from a rigid transform.
+) -> float | np.ndarray:
+    """Compute maximum voxel displacement from a rigid transform (or a stack of them).
 
     Evaluates displacement at the 8 corners of the volume.
 
@@ -999,19 +998,21 @@ def compute_max_displacement(
         dtype=dtype,
     ).T  # (4, 8)
 
-    # Transformed corners
-    transformed = matrix_vox @ corners  # (4, 8)
+    # Transformed corners; a (B, 4, 4) stack gives one value per matrix
+    transformed = matrix_vox @ corners  # (..., 4, 8)
 
     # Displacement in voxel units
-    disp_vox = transformed[:3] - corners[:3]  # (3, 8)
+    disp_vox = transformed[..., :3, :] - corners[:3]  # (..., 3, 8)
 
     # Convert to mm
     vs = torch.tensor(voxel_sizes, device=device, dtype=dtype).reshape(3, 1)
     disp_mm = disp_vox * vs
 
     # Euclidean distance per corner
-    dist = (disp_mm**2).sum(dim=0).sqrt()  # (8,)
-    return float(dist.max().item())
+    dist = (disp_mm**2).sum(dim=-2).sqrt()  # (..., 8)
+    if dist.dim() == 1:
+        return float(dist.max().item())
+    return dist.amax(dim=-1).double().cpu().numpy()
 
 
 def _get_voxel_sizes(affine: np.ndarray) -> np.ndarray:
@@ -1038,14 +1039,38 @@ def afni_motion_params(
     Returned negated, in solver order, so ``to_afni_motion`` stays the one
     place that flips signs and reorders columns.
     """
+    return afni_motion_params_batched(M_dicom[None], affine, vol_shape)[0]
+
+
+def afni_motion_params_batched(
+    M_dicom: Tensor | np.ndarray, affine: np.ndarray, vol_shape: tuple[int, int, int]
+) -> np.ndarray:
+    """(B, 6) :func:`afni_motion_params` for a (B, 4, 4) stack, in one float64 pass.
+
+    Per-volume calls cost ~1 ms each in tiny torch ops (SVD, det, inverse, the
+    cardinal affine recomputed three times), ~0.15 s for a 152-volume run --
+    a quarter of a warm CUDA run. Rotations come from the polar factor exactly
+    as ``matrix_to_params`` takes them (R = U Vh, reflection-corrected, angles
+    in its Rz Rx Ry order).
+    """
+    M = np.asarray(
+        M_dicom.detach().cpu().double().numpy() if isinstance(M_dicom, Tensor) else M_dicom,
+        dtype=np.float64,
+    )
     c = _cardinal_centre_dicom(affine, vol_shape)
-    M = M_dicom.detach().cpu().double().numpy()
-    Ai = np.linalg.inv(M[:3, :3])
-    t_inv = -Ai @ M[:3, 3]
-    t_c = t_inv + Ai @ c - c
-    params = matrix_to_params(M_dicom)[:6].double().numpy().copy()
-    params[:3] = -t_c
-    return params
+    A = M[:, :3, :3]
+    Ai = np.linalg.inv(A)
+    t_c = -np.einsum("bij,bj->bi", Ai, M[:, :3, 3]) + Ai @ c - c
+    U, _, Vh = np.linalg.svd(A)
+    flip = np.linalg.det(U @ Vh) < 0
+    U[flip, :, -1] *= -1
+    R = U @ Vh
+    r2d = 180.0 / math.pi
+    rx = np.arcsin(np.clip(R[:, 2, 1], -1.0, 1.0))
+    ok = np.abs(np.cos(rx)) > 1e-6
+    rz = np.where(ok, np.arctan2(-R[:, 0, 1], R[:, 1, 1]), np.arctan2(R[:, 1, 0], R[:, 0, 0]))
+    ry = np.where(ok, np.arctan2(-R[:, 2, 0], R[:, 2, 2]), 0.0)
+    return np.concatenate([-t_c, np.stack([rz, rx, ry], axis=1) * r2d], axis=1)
 
 
 def _cardinal_centre_dicom(affine: np.ndarray, vol_shape: tuple[int, int, int]) -> np.ndarray:
@@ -2267,17 +2292,10 @@ def moco(
     params_dicom = np.zeros((nt, 6), dtype=np.float64)
     max_disp = np.zeros(nt, dtype=np.float64)
 
-    for t in range(nt):
-        M_vox = matrices_vox[t]
-
-        # Convert voxel-space matrix to DICOM-space
-        M_dicom = voxel_matrix_to_dicom(M_vox, affine, affine)
-        matrices_dicom_np[t] = M_dicom.numpy()
-
-        params_dicom[t] = afni_motion_params(M_dicom, affine, vol_shape)
-
-        # Max displacement
-        max_disp[t] = compute_max_displacement(M_vox, vol_shape, voxel_sizes)
+    M_dicom_all = voxel_matrix_to_dicom(matrices_vox, affine, affine)  # (nt, 4, 4)
+    matrices_dicom_np[:] = M_dicom_all.numpy()
+    params_dicom[:] = afni_motion_params_batched(M_dicom_all, affine, vol_shape)
+    max_disp[:] = compute_max_displacement(matrices_vox, vol_shape, voxel_sizes)
 
     if reweight_out is not None:
         weight_orig, weight_refined, patch_labels, applied = reweight_out
@@ -2539,12 +2557,10 @@ def moco_spacetime(
     matrices_dicom_np = np.zeros((nt, 4, 4), dtype=np.float64)
     params_dicom = np.zeros((nt, 6), dtype=np.float64)
     max_disp = np.zeros(nt, dtype=np.float64)
-    for t in range(nt):
-        M_vox = poses[t]
-        M_dicom = voxel_matrix_to_dicom(M_vox, affine, affine)
-        matrices_dicom_np[t] = M_dicom.numpy()
-        params_dicom[t] = afni_motion_params(M_dicom, affine, vol_shape)
-        max_disp[t] = compute_max_displacement(M_vox, vol_shape, voxel_sizes)
+    M_dicom_all = voxel_matrix_to_dicom(poses, affine, affine)  # (nt, 4, 4)
+    matrices_dicom_np[:] = M_dicom_all.numpy()
+    params_dicom[:] = afni_motion_params_batched(M_dicom_all, affine, vol_shape)
+    max_disp[:] = compute_max_displacement(poses, vol_shape, voxel_sizes)
 
     assert result is not None
     return MocoResult(

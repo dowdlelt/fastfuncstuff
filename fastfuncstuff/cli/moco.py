@@ -42,7 +42,7 @@ from fastfuncstuff.processing.affine import (
 from fastfuncstuff.processing.ffs_moco import (
     MocoConfig,
     _blur_volume,
-    afni_motion_params,
+    afni_motion_params_batched,
     moco,
     moco_spacetime,
     resample_timeseries,
@@ -1876,9 +1876,7 @@ def _save_shiftcorr_params(
     affine = header_info["affine"] if header_info else np.eye(4)
     for i in range(est.applied.shape[1]):
         mats = _fold_partition(result.matrices_vox, est, i, axis)
-        dicom = np.stack(
-            [voxel_matrix_to_dicom(mats[t], affine, affine).numpy() for t in range(mats.shape[0])]
-        )
+        dicom = voxel_matrix_to_dicom(mats, affine, affine).numpy()
         if args.onedmatrix_shiftcorr is not None:
             path = entity_path(args.onedmatrix_shiftcorr, echo=i + 1)
             save_matrix_1D(
@@ -1890,12 +1888,7 @@ def _save_shiftcorr_params(
             if verb >= 1:
                 print(f"Saved echo {i + 1} matrices: {path}")
         if args.onedfile_shiftcorr is not None:
-            params = np.stack(
-                [
-                    afni_motion_params(torch.from_numpy(dicom[t]), affine, vol_shape)
-                    for t in range(len(dicom))
-                ]
-            )
+            params = afni_motion_params_batched(dicom, affine, vol_shape)
             path = entity_path(args.onedfile_shiftcorr, echo=i + 1)
             save_moco_1D(params, path)
             if verb >= 1:

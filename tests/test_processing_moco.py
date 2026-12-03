@@ -801,3 +801,38 @@ def test_moco_rotates_in_mm_on_anisotropic_voxels():
     # matrices_vox is the correcting pull, so it undoes the motion: Rmm ~ R^-1.
     err = np.degrees(np.arccos(np.clip((np.trace(Rmm @ R) - 1) / 2, -1, 1)))
     assert err < 0.05, err
+
+
+def test_afni_motion_params_batched_matches_per_matrix():
+    """The batched (float64 numpy) motion-parameter readout equals the
+    per-matrix torch route (matrix_to_params rotations, cardinal-centre
+    translations) on oblique, anisotropic geometry."""
+    import numpy as np
+
+    from fastfuncstuff.processing.affine import matrix_to_params, params_to_matrix
+    from fastfuncstuff.processing.ffs_moco import (
+        _cardinal_centre_dicom,
+        afni_motion_params_batched,
+    )
+
+    g = torch.Generator().manual_seed(0)
+    affine = np.array(
+        [[-2.9, 0.3, 0.1, 90.0], [0.2, 2.95, -0.4, -110.0], [0.05, 0.3, 3.9, -40.0], [0, 0, 0, 1]]
+    )
+    shape = (30, 40, 36)
+    mats = []
+    for _ in range(9):
+        p = torch.zeros(12, dtype=torch.float64)
+        p[:6] = torch.randn(6, generator=g, dtype=torch.float64) * 2
+        p[6:9] = 1.0
+        mats.append(params_to_matrix(p))
+    M = torch.stack(mats)
+    got = afni_motion_params_batched(M, affine, shape)
+    c = _cardinal_centre_dicom(affine, shape)
+    for b in range(M.shape[0]):
+        Mb = M[b].numpy()
+        Ai = np.linalg.inv(Mb[:3, :3])
+        t_c = -Ai @ Mb[:3, 3] + Ai @ c - c
+        ref = matrix_to_params(M[b])[:6].numpy().copy()
+        ref[:3] = -t_c
+        np.testing.assert_allclose(got[b], ref, atol=1e-9)
