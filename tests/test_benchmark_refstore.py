@@ -223,3 +223,50 @@ def test_niimath_matrix_goes_through_afnis_cardinal_frame(tmp_path):
     obl[:3, :3] = Rotation.from_euler("x", 37, degrees=True).as_matrix() @ card[:3, :3]
     got = niimath_json_to_aff12(f, np.eye(4), obl)
     assert np.abs(got[:3, :3] - (flip @ m @ flip)[:3, :3]).max() > 0.3
+
+
+def test_harvest_files_an_old_run_so_a_new_unit_reuses_it(tmp_path, monkeypatch):
+    """A unit run before the store existed is harvested from its commands.log; a later unit
+    with the same input then gets the fit without running the tool."""
+    monkeypatch.delenv(refstore.ENV, raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    counter = tmp_path / "runs"
+    monkeypatch.setenv("REFSTORE_TEST_COUNTER", str(counter))
+    tool = tmp_path / "bin" / "3dTshift"  # outputs_of knows 3dTshift by name: -prefix
+    tool.parent.mkdir()
+    tool.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys, pathlib\n"
+        "a = sys.argv[1:]\n"
+        "dst = pathlib.Path(a[a.index('-prefix') + 1])\n"
+        "dst.write_text(pathlib.Path(a[-1]).read_text()[::-1])\n"
+        "c = pathlib.Path(os.environ['REFSTORE_TEST_COUNTER'])\n"
+        "c.write_text(str(int(c.read_text()) + 1) if c.exists() else '1')\n"
+    )
+    tool.chmod(0o755)
+    monkeypatch.setattr(refstore, "version_of", lambda cmd: "v-test")
+    src = tmp_path / "in.txt"
+    src.write_text("abc")
+    root = tmp_path / "bench"
+    old = root / "units" / "slicetime" / "ds" / "unit000001"
+    old.mkdir(parents=True)
+    cmd = [str(tool), "-overwrite", "-prefix", str(old / "ref.txt"), str(src)]
+    timed(cmd, old, old / "commands.log")  # the pre-store run
+    store = root / "refstore"
+    assert refstore.harvest([root / "units"], store, threads=4) == {
+        "stored": 1,
+        "present": 0,
+        "skipped": 0,
+    }
+    assert refstore.harvest([root / "units"], store, threads=4)["present"] == 1
+    new = root / "units" / "slicetime" / "ds" / "unit000002"
+    new.mkdir()
+    out = new / "ref.txt"
+    cmd2 = [str(tool), "-overwrite", "-prefix", str(out), str(src)]
+    prov: dict = {}
+    t = refstore.timed_ref(
+        cmd2, refstore.outputs_of(cmd2), new, new / "commands.log",
+        version="v-test", threads=4, provenance=prov,
+    )  # fmt: skip
+    assert prov["store"] == "hit" and int(counter.read_text()) == 1
+    assert out.read_text() == "cba" and t is not None

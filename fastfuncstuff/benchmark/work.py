@@ -478,6 +478,15 @@ def main(argv: list[str] | None = None) -> int:
         "-ingest", metavar="DIR", type=Path, help="Register a synced host set (re-ingest replaces)."
     )
     act.add_argument(
+        "-harvest_refstore",
+        metavar="DIR",
+        type=Path,
+        nargs="+",
+        help="File the finished reference fits under DIRs (bench roots, host sets) into the "
+        "reference store (FFS_BENCH_REFSTORE, else ROOT/refstore), so later runs reuse them. "
+        "Run it where the fits were made.",
+    )
+    act.add_argument(
         "-submit",
         metavar="DIR",
         type=Path,
@@ -578,6 +587,17 @@ def main(argv: list[str] | None = None) -> int:
         p.error("-root is required (or set FFS_BENCH_ROOT / FFS_BENCHMARK_DATA_DIR)")
     if args.manifests is None:
         args.manifests = args.root / "manifests"
+
+    if args.harvest_refstore:  # needs no worklist: it only reads unit dirs
+        import os
+
+        from .checks.base import cpu_threads
+        from .refstore import ENV, harvest
+
+        store = Path(os.environ[ENV]) if os.environ.get(ENV) else args.root / "refstore"
+        counts = harvest(args.harvest_refstore, store, threads=cpu_threads())
+        print(f"reference store {store}: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
+        return 0
 
     from .worklist import Worklist
 

@@ -313,6 +313,10 @@ def timed_ref(
                 p.unlink()
         sec = timed(cmd, cwd, log, env=env, timeout_s=timeout_s)
         how = "miss"
+        if not all(Path(o).is_file() for o in outputs):
+            # exited 0 without its outputs (MELODIC's singular-matrix failure): the caller
+            # reports it; nothing is stored, so the next run tries again
+            return sec
     put(root, key, outputs, {
         "cmd": norm, "version": version, "host": socket.gethostname(),
         "created": time.time(), "timings": {cls: sec},
@@ -320,3 +324,107 @@ def timed_ref(
     if provenance is not None:
         provenance.update(store=how, store_key=key)
     return sec
+
+
+# -- what each reference writes, and harvesting old runs ----------------------------------
+
+
+def _arg(cmd: list[str], flag: str) -> str:
+    return cmd[cmd.index(flag) + 1]
+
+
+def outputs_of(cmd: list[str]) -> list[Path] | None:
+    """The outputs a reference command writes that its check reads back, in the order its
+    check passes them to timed_ref. One definition for the checks and for ``harvest``, so a
+    harvested key is the key a live run computes. ``None``: not a stored reference."""
+    tool = Path(cmd[0]).name
+    try:
+        if tool == "3dvolreg":
+            return [Path(_arg(cmd, f)) for f in ("-prefix", "-1Dfile", "-1Dmatrix_save")]
+        if tool == "3dTshift":
+            return [Path(_arg(cmd, "-prefix"))]
+        if tool == "melodic":
+            out = Path(_arg(cmd, "-o"))
+            return [out / "melodic_IC.nii.gz", out / "melodic_mix"]
+        if tool == "align_epi_anat.py":
+            return [Path(_arg(cmd, "-output_dir")) / "epi_mean_al_mat.aff12.1D"]
+        if tool == "3dAllineate" and "-1Dmatrix_apply" in cmd:
+            return [Path(_arg(cmd, "-prefix"))]
+    except (ValueError, IndexError):
+        return None
+    return None
+
+
+def env_of(cmd: list[str]) -> dict[str, str] | None:
+    """The extra environment its check gives a reference command (part of the key)."""
+    return {"FSLOUTPUTTYPE": "NIFTI_GZ"} if Path(cmd[0]).name == "melodic" else None
+
+
+def version_of(cmd: list[str]) -> str:
+    """The version string its check passes for a reference command."""
+    from .checks.base import afni_version
+
+    tool = Path(cmd[0]).name
+    if tool == "melodic":
+        from .checks.melodic import _melodic_version
+
+        return _melodic_version()
+    if tool == "3dTshift":
+        return afni_version("3dTshift")
+    if tool in ("align_epi_anat.py", "3dAllineate"):
+        return afni_version("3dAllineate")
+    return afni_version()
+
+
+def _logged_runs(log: Path) -> list[tuple[list[str], float]]:
+    runs, last = [], None
+    for line in open(log, errors="replace"):
+        if line.startswith("$ ") and not line.startswith("$ ("):
+            last = line[2:].strip()
+        elif line.startswith("# wall") and last is not None:
+            try:
+                runs.append((shlex.split(last), float(line.split()[2])))
+            except ValueError:
+                pass
+            last = None
+    return runs
+
+
+def harvest(roots: list[Path], store: Path, threads: int | None = None) -> dict[str, int]:
+    """File every finished reference fit found under ``roots`` (bench roots or host-set
+    dirs: any tree of unit dirs with a commands.log) into ``store``.
+
+    For each unit, the latest logged run of each output set is taken when its outputs still
+    exist and are newer than its inputs; the key is computed from the files as they are now,
+    exactly as a live run would. Run it where the fits were made (the same installed tool
+    versions, the same paths). The logged time is stored for this machine's class at
+    ``threads``, the bench's per-unit thread count there."""
+    counts = {"stored": 0, "present": 0, "skipped": 0}
+    cls = machine_class(threads)
+    for root in roots:
+        for log in sorted(Path(root).rglob("commands.log")):
+            work = log.parent
+            latest: dict[tuple, tuple[list[str], float]] = {}
+            for cmd, wall in _logged_runs(log):
+                outs = outputs_of(cmd)
+                if outs:
+                    latest[tuple(str(o) for o in outs)] = (cmd, wall)
+            for cmd, wall in latest.values():
+                outs = outputs_of(cmd) or []
+                if not all(o.is_file() for o in outs):
+                    counts["skipped"] += 1
+                    continue
+                oldest = min(o.stat().st_mtime for o in outs)
+                if any(i.stat().st_mtime > oldest for i in _input_files(cmd, outs, work)):
+                    counts["skipped"] += 1
+                    continue
+                key, norm = ref_key(cmd, outs, work, version_of(cmd), work, env_of(cmd))
+                if lookup(store, key) is not None:
+                    counts["present"] += 1
+                    continue
+                put(store, key, outs, {
+                    "cmd": norm, "version": version_of(cmd), "host": socket.gethostname(),
+                    "created": time.time(), "timings": {cls: wall}, "harvested_from": str(work),
+                })  # fmt: skip
+                counts["stored"] += 1
+    return counts

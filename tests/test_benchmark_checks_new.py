@@ -574,6 +574,9 @@ def test_core_checks_support_ffs_only(tmp_path, monkeypatch):
         return 0.3
 
     monkeypatch.setattr(moco_mod, "timed", fake_moco_timed)
+    monkeypatch.setattr(
+        moco_mod, "timed_ref", lambda cmd, outputs, cwd, log, **kw: fake_moco_timed(cmd, cwd, log)
+    )
     monkeypatch.setattr(moco_mod, "volume_means", lambda p: np.ones(8))
     monkeypatch.setattr(moco_mod, "first_steady_volume", lambda m: 0)
     chk_mc = MocoCheck()
@@ -733,6 +736,9 @@ def _melodic_fake(monkeypatch, *, singular: bool):
         return 1.0
 
     monkeypatch.setattr(mel, "timed", fake_timed)
+    monkeypatch.setattr(
+        mel, "timed_ref", lambda cmd, outputs, cwd, log, **kw: fake_timed(cmd, cwd, log)
+    )
     monkeypatch.setattr(mel, "_melodic_version", lambda: "test")
     return calls
 

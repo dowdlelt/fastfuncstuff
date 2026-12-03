@@ -46,6 +46,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..refstore import env_of, outputs_of, timed_ref
 from ..report_spec import Metric, ReportSpec
 from .base import (
     Check,
@@ -161,16 +162,21 @@ class MelodicCheck(Check):
 
         # -- MELODIC, twice ----------------------------------------------------------------
         threads = cpu_threads()
-        env = {**os.environ, "FSLOUTPUTTYPE": "NIFTI_GZ"}
 
         # FFS_BENCH_MELODIC_DEBUG=1: the first MELODIC run also writes its debug dumps
         # (pcaD, AdjEV, tmpPPCA, concat_data) for studying its dimensionality from outputs.
         debug = ["-v", "--debug"] if os.environ.get("FFS_BENCH_MELODIC_DEBUG") else []
 
-        def melodic(out: Path, dim: list[str]) -> float:
-            t = timed(["melodic", "-i", str(smooth), "-o", str(out), "-m", str(mask_p),
-                       "--nobet", f"--tr={tr:g}", *dim, "--Oall", *(debug if not dim else [])],
-                      work, log, timeout_s=self.timeout_s, env=env)  # fmt: skip
+        store_prov = res.provenance.setdefault("ref_store", {})
+
+        def melodic(out: Path, dim: list[str]) -> float | None:
+            cmd = ["melodic", "-i", str(smooth), "-o", str(out), "-m", str(mask_p),
+                   "--nobet", f"--tr={tr:g}", *dim, "--Oall", *(debug if not dim else [])]  # fmt: skip
+            # through the reference store: an identical input (AFNI's prep is deterministic)
+            # reuses the fit, here, on another host, or harvested from an old host set
+            t = timed_ref(cmd, outputs_of(cmd) or [], work, log, version=_melodic_version(),
+                          threads=threads, env=env_of(cmd), provenance=store_prov,
+                          timeout_s=self.timeout_s)  # fmt: skip
             # MELODIC can report an error and still exit 0; say what it printed
             if not (out / "melodic_IC.nii.gz").exists():
                 tail = "".join(log.read_text(errors="replace").splitlines(keepends=True)[-25:])
@@ -180,7 +186,9 @@ class MelodicCheck(Check):
         ref, rep = work / "ref.ica", work / "ref_repeat.ica"
         ref_failed = None
         try:
-            res.timings.append(("ref", "cpu", melodic(ref, []), threads))
+            t_ref = melodic(ref, [])
+            if t_ref is not None:
+                res.timings.append(("ref", "cpu", t_ref, threads))
         except RuntimeError as exc:
             # MELODIC's own failure (exit 0, no output); anything else is ours and raises.
             if "matrix is singular" not in str(exc):
