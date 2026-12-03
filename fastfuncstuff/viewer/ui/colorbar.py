@@ -257,7 +257,7 @@ class PValueSpin(QtWidgets.QDoubleSpinBox):
         except ValueError:
             return self.value()
 
-    def validate(self, text: str, pos: int) -> object:
+    def validate(self, text: str, pos: int) -> object:  # ty: ignore[incompatible-method-override]
         # Anything a float could become while being typed: "1e", "1e-", "0.".
         if re.fullmatch(r"[0-9]*\.?[0-9]*([eE][-+]?[0-9]*)?", text.strip()):
             return (

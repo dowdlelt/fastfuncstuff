@@ -2281,7 +2281,7 @@ def nwarpforge(
     # (its affine is needed now to convert affine matrices into voxel space).
     if use_warp_master:
         output_shape, output_affine, warp_hdr = _first_nonlinear_warp_grid(nwarp_specs)
-        real = warp_hdr.get_best_affine()  # ty: ignore[unresolved-attribute]
+        real = warp_hdr.get_best_affine()  # ty: ignore[missing-attribute]
         obliquity = np.asarray(real, dtype=np.float64) @ np.linalg.inv(output_affine)
         master_hdr_obj = warp_hdr
         master_space_info = get_afni_space_info(warp_hdr)
@@ -2972,7 +2972,7 @@ def nwarpforge(
             if hdr_candidate is None:
                 continue
             try:
-                for ext in hdr_candidate.extensions:  # ty: ignore[unresolved-attribute]
+                for ext in hdr_candidate.extensions:  # ty: ignore[missing-attribute]
                     if ext.get_code() == 4:
                         out_hdr.extensions.append(ext)
                         afni_ext_copied = True

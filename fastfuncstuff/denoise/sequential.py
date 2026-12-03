@@ -3336,9 +3336,10 @@ def fit_denoising_model(
     pc_task_overlap: dict | None = None
     if compute_task_overlap:
         try:
-            overlap_design = (
-                design_matrix if not per_hrf_mode else next(iter(designs_by_hrf.values()))  # type: ignore[union-attr]
-            )
+            if designs_by_hrf is not None:
+                overlap_design = next(iter(designs_by_hrf.values()))
+            else:
+                overlap_design = design_matrix
             pc_task_overlap = compute_pc_task_overlap(
                 noise_pcs=noise_pcs,
                 design_matrix=overlap_design,

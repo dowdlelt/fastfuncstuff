@@ -577,7 +577,7 @@ class SurfaceStore:
         Mid-thickness, so a point anywhere in the ribbon finds the column it
         belongs to; cortex only, because the medial wall names nothing.
         """
-        from scipy.spatial import cKDTree
+        from scipy.spatial import KDTree
 
         best: tuple[str, int, float] | None = None
         for hemi, h in self.hemis.items():
@@ -597,9 +597,9 @@ class SurfaceStore:
             else:
                 _, tree, ids = cached
                 if isinstance(tree, np.ndarray):
-                    tree = cKDTree(tree)
+                    tree = KDTree(tree)
                     self._trees[hemi] = (version, tree, ids)
-                d, k = tree.query(q)  # type: ignore[attr-defined]
+                d, k = tree.query(q)  # ty: ignore[missing-union-attribute]
             if d <= max_mm and (best is None or d < best[2]):
                 best = (hemi, int(ids[k]), float(d))
         return best

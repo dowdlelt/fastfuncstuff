@@ -195,7 +195,8 @@ class SurfaceCanvas(QtWidgets.QRhiWidget):
         self.morph = 1.0
         #: Left-drag paints the highlight instead of turning the view.
         self.paint_mode = False
-        self.depth: tuple[float, float] = (0.5, 0.5)
+        # Shadows QPaintDevice.depth(); Qt reaches that through C++ metric(), not here.
+        self.depth: tuple[float, float] = (0.5, 0.5)  # ty: ignore[incompatible-attribute-override]
         self.samples = 1
         #: Folding shade strength under the overlays.
         self.fold_contrast = 0.16

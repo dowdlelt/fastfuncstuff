@@ -10,7 +10,7 @@ import functools
 import os
 import threading
 import warnings
-from collections.abc import Generator, Iterator
+from collections.abc import Generator
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -33,7 +33,7 @@ def io_progress_suppressed() -> bool:
 
 
 @contextlib.contextmanager
-def suppress_io_progress() -> Iterator[None]:
+def suppress_io_progress() -> Generator[None]:
     """Silence low-level write/read progress messages inside the block."""
     global _io_progress_depth
     with _io_progress_lock:

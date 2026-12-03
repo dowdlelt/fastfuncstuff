@@ -3693,7 +3693,7 @@ def main():
             # extract_noise_{pcs,ics}_per_run's return type is a bool-flag-dependent
             # union (list vs. tuple) that ty can't resolve through the branches above.
             pcs_np = pcs.cpu().numpy() if torch.is_tensor(pcs) else pcs
-            n_selected = min(optimal_pcs, pcs_np.shape[1])  # ty: ignore[unresolved-attribute]
+            n_selected = min(optimal_pcs, pcs_np.shape[1])  # ty: ignore[missing-union-attribute]
             selected_pcs = pcs_np[:, :n_selected]
             pc_txt_path = f"{args.prefix}_run{run_idx + 1:02d}_selected_PCs.txt"
             with open(pc_txt_path, "w") as f:
@@ -3870,7 +3870,7 @@ def main():
                     # Convert PC tensors to CPU for plotting.
                     # extract_noise_{pcs,ics}_per_run's return type is a bool-flag-dependent
                     # union (list vs. tuple) that ty can't resolve through the branches above.
-                    pcs_cpu = [pc.cpu() for pc in noise_pcs_per_run]  # ty: ignore[unresolved-attribute]
+                    pcs_cpu = [pc.cpu() for pc in noise_pcs_per_run]  # ty: ignore[missing-union-attribute]
                     print(
                         f"  Component diagnostics: method={args.noise.upper()}, map_space={args.component_map_space}"
                     )

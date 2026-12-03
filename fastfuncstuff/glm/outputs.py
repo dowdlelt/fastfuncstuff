@@ -1118,8 +1118,8 @@ def _bucket_subbricks(
         subbricks,
         labels,
         list(condition_names),
-        contrast_names,
-        n_regressors,
+        list(contrast_names) if contrast_names is not None else None,
+        int(n_regressors),
         has_tstats,
         stat_kinds,
     )

@@ -677,7 +677,7 @@ class ImageWindow(QtWidgets.QWidget):
         # Row by row: full labels where they fit, the keys alone where not.
         # The slice readout goes before the labels do.
         for row in (self._view_row, self._tools_row):
-            buttons = [w for i in range(row.count()) if (w := row.itemAt(i).widget()) in labels]
+            buttons = [w for i in range(row.count()) if (w := row.itemAt(i).widget()) in labels]  # ty: ignore[missing-union-attribute]
             for b in buttons:
                 b.setText(labels[b][0])
             if row is self._view_row and not compact and not fits(row):

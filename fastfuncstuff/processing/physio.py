@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 import torch
@@ -1238,9 +1239,10 @@ def slice_alignments(
         ph = torch.from_numpy(np.stack(phases[a : a + step])).to(dt).to(device)  # (p, nt, G)
         p_ = ph.shape[0]
         for g, Y in enumerate(Ys):
-            if moments[g] is None:
+            mom = moments[g]
+            if mom is None:
                 continue
-            mean, ssc = moments[g]
+            mean, ssc = mom
             n = Y.shape[0]
             k = min(n, max(10, int(np.ceil(top * n))))
             q = ph[:, :, g].T  # (nt, p)
@@ -1582,7 +1584,9 @@ def _refine_cardiac(
     starts = [("mean", start_mean)] + (
         list(_ica_starts(Ys, times, tr, avoid, device)) if ica else []
     )
-    answers = []  # [label, phase, member, alias ratio, alignment, rate, shuffles, alias offsets, harmonic, its null]
+    answers: list[
+        list[Any]
+    ] = []  # [label, phase, member, alias ratio, alignment, rate, shuffles, alias offsets, harmonic, its null]
     for label, start in starts:
         phase, mem, ratio, _, _ = judge(start)
         if phase is None:

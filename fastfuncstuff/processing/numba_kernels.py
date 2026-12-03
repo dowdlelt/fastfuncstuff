@@ -2519,7 +2519,7 @@ def acf_offset_sums(vd, w, offs):  # pragma: no cover - compiled
     T, s0, s1, s2 = vd.shape
     n = offs.shape[0]
     out = np.zeros(n)
-    for o in prange(n):
+    for o in prange(n):  # ty: ignore[not-iterable]  # numba prange
         o0, o1, o2 = offs[o, 0], offs[o, 1], offs[o, 2]
         a0, a1 = max(0, -o0), s0 - max(0, o0)
         b0, b1 = max(0, -o1), s1 - max(0, o1)
@@ -2559,7 +2559,7 @@ def local_acf_bins(xv, nrm, msk, offs, bin_id, zo0, slab, n_bins):  # pragma: no
     n_off = offs.shape[0]
     bsum = np.zeros((n_bins, slab, ny, nx), np.float32)
     bcnt = np.zeros((n_bins, slab, ny, nx), np.float32)
-    for zy in prange(slab * ny):
+    for zy in prange(slab * ny):  # ty: ignore[not-iterable]  # numba prange
         tz = zy // ny
         y = zy - tz * ny
         z = zo0 + tz
@@ -2619,7 +2619,7 @@ def acf_lm_fit(r, y, w, b0, c0, starts, n_iter):  # pragma: no cover - compiled
     nv, nk = y.shape
     out = np.zeros((nv, 4))
     m = np.empty((nv, 3, 4))
-    for v in prange(nv):
+    for v in prange(nv):  # ty: ignore[not-iterable]  # numba prange
         yv = y[v]
         wv = w[v]
         blo, bhi = 0.05 * b0[v], 5.55 * b0[v]
@@ -2792,7 +2792,7 @@ def _separable_resample_kernel(
     nch, nz, ny, nx = src.shape
     npt = xs.shape[0]
     blk = 1024  # scratch per block of points: an allocation per point costs more than its taps
-    for bi in prange((npt + blk - 1) // blk):
+    for bi in prange((npt + blk - 1) // blk):  # ty: ignore[not-iterable]  # numba prange
         wx = np.empty(42)
         wy = np.empty(42)
         wz = np.empty(42)

@@ -2266,7 +2266,7 @@ def estimate_residual_flow(
     # How the flow backend's inner iterations converged on the most recent sweep, read
     # back by the line each refine pass prints. The xcorr/phase backends leave it empty
     # (single-shot and whole-field respectively) and nothing is printed.
-    conv_note = {"txt": ""}
+    conv_note: dict[str, str] = {"txt": ""}
 
     def _conv_acc() -> list[torch.Tensor] | None:
         return [] if backend == "flow" else None
@@ -2315,7 +2315,7 @@ def estimate_residual_flow(
             conv_out=conv_acc,
         )
     _note_from(conv_acc)
-    if verbose and conv_note["txt"]:
+    if verbose and conv_note.get("txt"):
         print(f"   initial estimate:  {conv_note['txt']}")
     if progressive:
         u_all, v_all, corrected = _gate(u_all, v_all, corrected)
@@ -4686,7 +4686,7 @@ def _run_3dacq_plain(
     # How the flow backend's inner iterations converged, refreshed by every _estimate and
     # read back by the line each pass prints. A dict rather than a nonlocal because
     # _estimate is called through _refine_loop, which has no idea this exists.
-    conv_note = {"txt": ""}
+    conv_note: dict[str, str] = {"txt": ""}
     # -save_refine_templates. Index 0 is the RAW series: without a before, "the mean got
     # sharper" is not a statement anyone can check.
     templates: list[dict[str, torch.Tensor]] | None = None
@@ -4866,7 +4866,7 @@ def _run_3dacq_plain(
     disp, corrected = _estimate_gated(_initial_ref())
     if templates is not None or fwhms is not None:
         _observe(corrected)
-    if verbose and conv_note["txt"]:
+    if verbose and conv_note.get("txt"):
         print(f"   initial estimate:  {conv_note['txt']}")
     # Reference-refinement (the -refine / -workhard / -superhard knob, in 3-D) via the
     # shared engine: rebuild the reference from the corrected series and re-register.
@@ -6013,7 +6013,7 @@ def estimate_residual_flow_multiecho(
     sep_field = torch.zeros(nx, ny, nz, nt) if (dual and backend == "flow") else None
     # How the flow backend's inner iterations converged on the most recent sweep; the
     # xcorr paths leave it empty and print nothing.
-    conv_note = {"txt": ""}
+    conv_note: dict[str, str] = {"txt": ""}
     curve_frame = None if save_corr_curve is None else max(0, min(int(save_corr_curve), nt - 1))
     corr_curve: torch.Tensor | None = None
     corr_offsets: torch.Tensor | None = None
@@ -6209,7 +6209,7 @@ def estimate_residual_flow_multiecho(
         return fields
 
     w = _gate_me(w)
-    if verbose and conv_note["txt"]:
+    if verbose and conv_note.get("txt"):
         print(f"   initial estimate:  {conv_note['txt']}")
 
     # Phase 2: reference-refinement (the -refine knob; applies to BOTH backends — it is

@@ -400,7 +400,7 @@ def speedups(tim: pd.DataFrame, spec: ReportSpec) -> pd.DataFrame:
     rows = []
     for ffs_sides, ref_sides in spec.speedup:
         fs, rs = ffs_sides.split("+"), ref_sides.split("+")
-        for (host, uid), g in tim.groupby(["host", "unit_id"]):
+        for (host, uid), g in tim.groupby(["host", "unit_id"]):  # ty: ignore[not-iterable]
             ref = g[g.side.isin(rs)]
             if set(ref.side) != set(rs):
                 continue

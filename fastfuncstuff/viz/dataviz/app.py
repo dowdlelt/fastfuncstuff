@@ -467,8 +467,9 @@ class Controls(QtWidgets.QScrollArea):
         """One row per family: its colour, its noise flags, a mute box."""
         while self.fam_layout.count():
             item = self.fam_layout.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.deleteLater()
         vis = self.viz.vis
         f = vis.f
         flags = f.extras.get("family_flags", [])

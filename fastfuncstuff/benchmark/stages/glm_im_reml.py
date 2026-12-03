@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from ..runner import BenchmarkContext, run_timed
 from ..validation import compare_im_bucket
@@ -25,7 +26,7 @@ _DEFAULT_STIM_LABELS = ["faces", "bodies", "objects", "scenes", "scrambled"]
 # are excellent, so we gate on those and keep F as a reported diagnostic with a
 # loose floor that still catches catastrophic breakage (e.g. the global-argmin
 # regression that scored ≈0.70).
-THRESHOLDS = {
+THRESHOLDS: dict[str, Any] = {
     "min_r": 0.9,
     "temporal_min_median_r": 0.9,
     "fstat_floor_r": 0.75,

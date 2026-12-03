@@ -689,7 +689,7 @@ def _payload_stream(path: Path, zstd_threads: int | None) -> Generator[Any]:
         return
     if sp.endswith(".gz"):
         try:
-            import rapidgzip  # ty: ignore[unresolved-import]  # compiled, no stubs
+            import rapidgzip  # ty: ignore[import-not-found]  # compiled, no stubs
         except ImportError:
             import gzip
 

@@ -61,7 +61,7 @@ class _TieredGzip(io.RawIOBase):
             if self._shallow is None:
                 self._shallow = self._shallow_open(self.name)
             return self._shallow
-        import rapidgzip  # ty: ignore[unresolved-import]  # compiled, no stubs
+        import rapidgzip  # ty: ignore[import-not-found]  # compiled, no stubs
 
         self._deep = rapidgzip.open(self.name, parallelization=self._threads)
         if self._shallow is not None:
@@ -129,7 +129,7 @@ def install(threads: int) -> bool:
     """
     global _installed_threads
     try:
-        import rapidgzip  # noqa: F401  # ty: ignore[unresolved-import]
+        import rapidgzip  # noqa: F401  # ty: ignore[import-not-found]
     except ImportError:
         return False
     from nibabel import _compression, openers, volumeutils

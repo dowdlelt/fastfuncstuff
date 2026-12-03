@@ -1310,6 +1310,7 @@ def main() -> int:
     stacked = np.zeros((*vol_shape, len(maps)), dtype=np.float32)
 
     if roi_ids is not None:
+        assert roi_set is not None
         # The table is the quantitative output -- one row per ROI, no invented resolution.
         out_tsv = f"{stem}_roi.tsv"
         with open(out_tsv, "w", newline="") as fh:

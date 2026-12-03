@@ -266,9 +266,9 @@ python-version = "3.12"
 [tool.ty.rules]
 # Real bugs — keep as errors
 unresolved-reference = "error"
-unresolved-import = "error"
+import-not-found = "error"
 missing-argument = "error"
-call-non-callable = "error"
+not-callable = "error"
 not-iterable = "error"
 invalid-raise = "error"
 invalid-exception-caught = "error"
@@ -287,9 +287,14 @@ possibly-missing-attribute = "ignore"
 redundant-cast = "ignore"
 
 # Useful but noisy — warn only
-unresolved-attribute = "warn"
-invalid-return-type = "warn"
+missing-attribute = "warn"
+invalid-explicit-return = "warn"
 unknown-argument = "warn"
+
+[tool.ty.analysis]
+# Optional backends absent from the Mac dev env: triton is CUDA-only, the rest are
+# imported lazily by the one feature that needs them.
+allowed-unresolved-imports = ["triton", "triton.**", "seaborn", "nilearn.**", "fireants.**", "isal.**"]
 
 [tool.ty.src]
 include = ["fastfuncstuff"]
@@ -299,7 +304,7 @@ include = ["fastfuncstuff"]
 include = ["fastfuncstuff/cli/reml.py", "fastfuncstuff/memory.py", "fastfuncstuff/glm/arma.py", "fastfuncstuff/benchmark/arch.py"]
 
 [tool.ty.overrides.rules]
-unresolved-import = "warn"
+import-not-found = "warn"
 
 # division-by-zero in benchmark code is guarded at runtime (if ffs > 0 and ref > 0)
 [[tool.ty.overrides]]
@@ -332,6 +337,7 @@ ignore = [
     "N811",  # constant imported as non-constant (numpy/torch aliases)
     "N812",  # lowercase imported as non-lowercase (numpy/torch aliases)
     "E741",  # ambiguous variable name (l, O, I — common in math/LA code)
+    "UP038", # X | Y in isinstance: deprecated by ruff itself (slower, misleading)
 ]
 
 [tool.ruff.lint.per-file-ignores]

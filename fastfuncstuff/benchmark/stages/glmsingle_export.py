@@ -52,7 +52,7 @@ def export_glmsingle_niftis(
     # Load template for affine and header. nibabel ships without type stubs,
     # so ty infers the loose base FileBasedImage type here.
     template = nib.load(str(template_nifti))
-    affine = template.affine  # ty: ignore[unresolved-attribute]
+    affine = template.affine  # ty: ignore[missing-attribute]
 
     # Load .mat file
     with h5py.File(str(mat_file), "r") as f:

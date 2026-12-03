@@ -474,7 +474,7 @@ def native_depth_matrices_multi(
             sp.vstack([d.operator for d in dps]).tocsr(), own, None, shape3, interp, None, n_vox
         )
 
-        def voxel_mm3(touched, every_ijk=every_ijk, dp=dp):
+        def voxel_mm3(touched, every_ijk=every_ijk, cells=dp.all_cells):
             # One cell inside each touched voxel stands for it: the chain is smooth
             # on the scale of a voxel.
             ijk = np.rint(every_ijk)
@@ -489,7 +489,7 @@ def native_depth_matrices_multi(
             vol = np.full(touched.size, np.prod(zooms))
             reps = [(i, first[int(t)]) for i, t in enumerate(touched) if int(t) in first]
             if reps:
-                at = dp.all_cells.centre[[c for _, c in reps]]
+                at = cells.centre[[c for _, c in reps]]
                 steps = [s * h * np.eye(3)[a] for a in range(3) for s in (1.0, -1.0)]
                 got = native(np.concatenate([at + d for d in steps]))
                 blocks = np.split(got, 6)

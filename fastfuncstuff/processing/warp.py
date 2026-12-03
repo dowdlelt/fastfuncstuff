@@ -25,7 +25,7 @@ from __future__ import annotations
 import math
 import os
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -133,7 +133,7 @@ def _maybe_compile(
 
 
 @contextmanager
-def _tf32_matmul(enable: bool) -> Iterator[None]:
+def _tf32_matmul(enable: bool) -> Generator[None]:
     """Temporarily allow TF32 tensor-core float32 matmul, restoring on exit.
 
     Scoped -- never a process-global default -- so the qwarp fast path can use tensor

@@ -228,7 +228,7 @@ class ControlPanel(QtWidgets.QWidget):
             self._widgets[spec.name] = body
             self._cells[spec.name] = cell
             self._row_members[-1][1].append(spec.name)
-            row.layout().addWidget(cell, span)
+            row.layout().addWidget(cell, span)  # ty: ignore[missing-union-attribute, too-many-positional-arguments]  # a QHBoxLayout
             used += span
         self._close_row(row, used)
 

@@ -195,9 +195,9 @@ class ViewerWindow(QtWidgets.QMainWindow):
         super().__init__()
         install_combo_pickers(QtWidgets.QApplication.instance())
         self.setAcceptDrops(True)
-        QtWidgets.QApplication.instance().installEventFilter(
-            FileDropFilter(self._takes_drops, self._on_files_dropped, self)
-        )
+        app = QtWidgets.QApplication.instance()
+        assert app is not None
+        app.installEventFilter(FileDropFilter(self._takes_drops, self._on_files_dropped, self))
         self.setWindowTitle("nexus")
         self.setStyleSheet(stylesheet())
         # Wide enough that the panel never scrolls sideways. The layer form

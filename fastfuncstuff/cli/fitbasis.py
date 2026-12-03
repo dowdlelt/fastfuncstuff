@@ -1624,7 +1624,7 @@ def _fit_shape_groups(
     tr: float,
     n_tp_per_run: list[int],
     fit_one,
-) -> tuple[object, np.ndarray, list[np.ndarray], dict[int, list[np.ndarray]]]:
+) -> tuple[FLOBSFitResult, np.ndarray, list[np.ndarray], dict[int, list[np.ndarray]]]:
     """Fit voxels in groups, one per distinct per-voxel HRF.
 
     A per-voxel response shape means a per-voxel design, which sounds

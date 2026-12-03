@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from ..runner import BenchmarkContext, run_timed
 from ..validation import compare_im_bucket
@@ -12,7 +13,7 @@ description = "IM model OLS (3dDeconvolve -stim_times_IM vs ffs_reml -Obuck)"
 
 _DEFAULT_STIM_LABELS = ["faces", "bodies", "objects", "scenes", "scrambled"]
 
-THRESHOLDS = {
+THRESHOLDS: dict[str, Any] = {
     # Spatial r per sub-brick (betas, t-stats, F-stat)
     "min_r": 0.95,
     # Voxelwise "temporal" r across the beta / t-stat stack
