@@ -47,6 +47,7 @@ def test_smoothing_and_its_adjoint_match_the_torch_path(shape, kernel, torch_rou
     torch.testing.assert_close(g_new, g_old, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.slow  # 11s
 def test_smoothing_backward_is_the_exact_adjoint():
     vol = torch.randn(1, 2, 9, 4, 11, dtype=torch.float64, requires_grad=True)
     assert torch.autograd.gradcheck(lambda x: _separable_smooth_3d(x, 4.0, "gauss"), (vol,))

@@ -10,6 +10,7 @@ import sys
 
 import nibabel as nib
 import numpy as np
+import pytest
 
 from fastfuncstuff.cli import nwarp
 from fastfuncstuff.io.headers import read_brick_labels
@@ -41,6 +42,7 @@ def _reml(tmp, bold, prefix, *extra):
     return res
 
 
+@pytest.mark.slow  # 15s
 def test_reml_adopts_the_series_and_matches_the_plain_volume_fit(brain):  # noqa: F811
     tmp = brain
     ser = _series(tmp)

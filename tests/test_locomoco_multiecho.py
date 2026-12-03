@@ -11,6 +11,7 @@ import inspect
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from fastfuncstuff.processing.locomoco import (
@@ -458,6 +459,7 @@ def test_interecho_flow_matches_contrast_and_clamps_step():
     assert err_m.mean() < err_r.mean(), (err_m, err_r)
 
 
+@pytest.mark.slow  # 47s
 def test_interecho_temporal_refine_recovers_the_echo1_anchor_offset():
     """The refine pass must recover the leftover the inter-echo anchor leaves behind.
 

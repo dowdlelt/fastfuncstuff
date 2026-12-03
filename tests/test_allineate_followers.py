@@ -143,6 +143,7 @@ def test_matrix_apply_preserves_every_4d_source_volume(tmp_path):
     assert result.shape == source.shape
 
 
+@pytest.mark.slow  # 12s (cpu case)
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def test_4d_resample_builds_the_output_on_the_host(device):
     """A 4D apply resampled every volume on the device and stacked them there: a

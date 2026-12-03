@@ -144,6 +144,7 @@ def test_inversion_step_reports_whether_the_fixed_point_converged():
     assert float(steep_long) > 0.5 * float(steep_step)
 
 
+@pytest.mark.slow  # 16s
 def test_formwarp_recovers_known_shift():
     """SyN reduces the fixed/moving mismatch by a large factor."""
     nz, ny, nx = 24, 28, 30

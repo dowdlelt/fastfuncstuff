@@ -1887,6 +1887,7 @@ def test_afni_sweep_axis_stretches_and_pulls_back_like_3dqwarp():
     assert _afni_sweep_axis(0, 0, 1, 1, False) == [(0, 0, False)]  # 2-D: one slice
 
 
+@pytest.mark.slow  # 13s
 def test_afni_sweep_phases_never_overlap_beyond_a_seam():
     """The point of the AFNI sweep: patches solved in one batch must not overlap by more
     than the voxel where same-parity neighbours abut, or the later write erases the

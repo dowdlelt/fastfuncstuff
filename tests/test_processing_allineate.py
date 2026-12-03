@@ -1321,6 +1321,7 @@ class TestSubsampling:
         assert bs.n_populated >= 1
         assert int((bs.index >= 0).sum()) > 0
 
+    @pytest.mark.slow  # 37s
     def test_allineate_subsampled_recovers_shift(self):
         """Forcing subsampling (small -nmatch) still recovers a small shift (lpa)."""
         base = _sphere_volume((28, 28, 28), center=(14, 14, 14), radius=9)
