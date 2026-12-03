@@ -448,8 +448,8 @@ def estimate_ica_component_count(
         return res.k, diagnostics, {"mode": "laplace_mp", **res.as_dict()}
 
     if mode == "pica":
-        # MELODIC-style reading of the spectrum (sorted adjusted spectrum, Laplace at
-        # N = n_time); see model_order.select_model_order_pica for what is matched.
+        # MELODIC's reading of the spectrum (adjusted, cut at its 98% search limit, its
+        # Laplace form); see model_order.select_model_order_pica for what is matched.
         res = select_model_order_pica(
             ev,
             n_samples=n_samples_minka,
@@ -475,8 +475,8 @@ def estimate_ica_component_count(
             }
         if verbose:
             print(
-                f"    Model order (pica): k={res.k} (n_samples={res.n_samples:,} for the "
-                f"adjustment, N={n_time} for the evidence; MP count {res.k_mp})"
+                f"    Model order (pica): k={res.k} (n_samples={res.n_samples:,}; "
+                f"MP count {res.k_mp}, not applied)"
             )
         return res.k, diagnostics, {"mode": "pica", **res.as_dict()}
 
