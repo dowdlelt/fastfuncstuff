@@ -439,7 +439,6 @@ class LocalCorrelationCPU(torch.autograd.Function):
         kernel_type: str,
         mode: str,
     ) -> Tensor:
-
         from .numba_kernels import local_corr_cpu, moments5_cpu
 
         a_np, b_np, w_np = (t.detach().contiguous().numpy() for t in (a, b, weight))

@@ -132,7 +132,6 @@ def _resolve_polort(spec: str, n_t: int, tr: float | None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-
     from fastfuncstuff.io.afni import load_nifti, save_nifti
     from fastfuncstuff.stats.paired_correlation import pair_list, paired_voxel_correlation
 
