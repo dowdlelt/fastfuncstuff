@@ -2539,3 +2539,167 @@ def acf_offset_sums(vd, w, offs):  # pragma: no cover - compiled
             tot += wt * s
         out[o] = tot
     return out
+
+
+@njit(parallel=True, cache=True, fastmath={"reassoc"})
+def local_acf_bins(xv, nrm, msk, offs, bin_id, zo0, slab, n_bins):  # pragma: no cover - compiled
+    """Radius-binned local correlation curves for 3dLocalACF, one output z-slab.
+
+    ``xv`` (nz_sub, ny, nx, T) float32, time innermost so each pair's dot is contiguous;
+    ``nrm`` its per-voxel time norms; ``msk`` the sub-volume mask; output planes are the
+    sub-volume's ``[zo0, zo0 + slab)``. A pair counts when both voxels are in the mask with
+    a nonzero norm and the shifted voxel lies inside the sub-volume (which carries the
+    whole halo, or stops at the volume edge). Same sums as the torch offset loop, which
+    multiplies whole shifted boxes into temporaries (memory-bound) and visits voxels
+    outside the mask; here a centre outside the mask costs nothing. Offsets run in the
+    torch order, so each bin adds the same terms in the same order; only each dot's
+    float32 summation order differs.
+    """
+    nzs, ny, nx, nt = xv.shape
+    n_off = offs.shape[0]
+    bsum = np.zeros((n_bins, slab, ny, nx), np.float32)
+    bcnt = np.zeros((n_bins, slab, ny, nx), np.float32)
+    for zy in prange(slab * ny):
+        tz = zy // ny
+        y = zy - tz * ny
+        z = zo0 + tz
+        for x in range(nx):
+            if not msk[z, y, x]:
+                continue
+            nc = nrm[z, y, x]
+            if nc <= _F0:
+                continue
+            for o in range(n_off):
+                zz = z + offs[o, 0]
+                yy = y + offs[o, 1]
+                xx = x + offs[o, 2]
+                if zz < 0 or zz >= nzs or yy < 0 or yy >= ny or xx < 0 or xx >= nx:
+                    continue
+                if not msk[zz, yy, xx]:
+                    continue
+                ns = nrm[zz, yy, xx]
+                if ns <= _F0:
+                    continue
+                acc = _F0
+                for t in range(nt):
+                    acc += xv[z, y, x, t] * xv[zz, yy, xx, t]
+                b = bin_id[o]
+                bsum[b, tz, y, x] += acc / max(nc * ns, np.float32(1e-20))
+                bcnt[b, tz, y, x] += _F1
+    return bsum, bcnt
+
+
+@njit(inline="always")
+def _acf_clip(v, lo, hi):  # pragma: no cover - compiled
+    return max(min(v, hi), lo)
+
+
+@njit(inline="always")
+def _acf_cost(r, yv, wv, a, b, c):  # pragma: no cover - compiled
+    s = 0.0
+    for k in range(r.shape[0]):
+        rk = r[k]
+        res = (a * math.exp(-0.5 * rk * rk / (b * b)) + (1.0 - a) * math.exp(-rk / c) - yv[k]) * wv[
+            k
+        ]
+        s += res * res
+    return s
+
+
+@njit(parallel=True, cache=True)
+def acf_lm_fit(r, y, w, b0, c0, starts, n_iter):  # pragma: no cover - compiled
+    """Bounded multi-start Levenberg-Marquardt fit of a exp(-r^2/2b^2) + (1-a) exp(-r/c),
+    one voxel per lane: ``stats/localstat.py:fit_acf_batched``'s torch descent, step for
+    step (same bounds, damping schedule, strict-improvement acceptance and lowest-cost
+    start), without its dozen (V, K) temporaries per iteration. The 3x3 damped normal
+    equations are solved by partial-pivot elimination; an exactly singular system takes
+    no step (torch re-solves the whole batch by least squares there). Returns (V, 4):
+    a, b, c, cost.
+    """
+    nv, nk = y.shape
+    out = np.zeros((nv, 4))
+    m = np.empty((nv, 3, 4))
+    for v in prange(nv):
+        yv = y[v]
+        wv = w[v]
+        blo, bhi = 0.05 * b0[v], 5.55 * b0[v]
+        clo, chi = 0.05 * c0[v], 5.55 * c0[v]
+        best = 0.0
+        for s in range(starts.shape[0]):
+            a = _acf_clip(starts[s, 0], 0.006, 0.994)
+            b = _acf_clip(b0[v] * starts[s, 1], blo, bhi)
+            c = _acf_clip(c0[v] * starts[s, 2], clo, chi)
+            cur = _acf_cost(r, yv, wv, a, b, c)
+            lam = 1e-3
+            for _ in range(n_iter):
+                saa = sbb = scc = sab = sac = sbc = ga = gb = gc = 0.0
+                b3 = b**3
+                cc2 = c * c
+                for k in range(nk):
+                    rk = r[k]
+                    wk = wv[k]
+                    ex = math.exp(-0.5 * rk * rk / (b * b))
+                    fx = math.exp(-rk / c)
+                    res = (a * ex + (1.0 - a) * fx - yv[k]) * wk
+                    ja = (ex - fx) * wk
+                    jb = (a * ex * (rk * rk) / b3) * wk
+                    jc = ((1.0 - a) * fx * rk / cc2) * wk
+                    saa += ja * ja
+                    sbb += jb * jb
+                    scc += jc * jc
+                    sab += ja * jb
+                    sac += ja * jc
+                    sbc += jb * jc
+                    ga += ja * res
+                    gb += jb * res
+                    gc += jc * res
+                mv = m[v]
+                mv[0, 0] = saa + lam * max(saa, 1e-12)
+                mv[1, 1] = sbb + lam * max(sbb, 1e-12)
+                mv[2, 2] = scc + lam * max(scc, 1e-12)
+                mv[0, 1] = mv[1, 0] = sab
+                mv[0, 2] = mv[2, 0] = sac
+                mv[1, 2] = mv[2, 1] = sbc
+                mv[0, 3] = -ga
+                mv[1, 3] = -gb
+                mv[2, 3] = -gc
+                singular = False
+                for col in range(3):
+                    piv = col
+                    for row in range(col + 1, 3):
+                        if abs(mv[row, col]) > abs(mv[piv, col]):
+                            piv = row
+                    if mv[piv, col] == 0.0:
+                        singular = True
+                        break
+                    if piv != col:
+                        for j in range(4):
+                            tmp = mv[col, j]
+                            mv[col, j] = mv[piv, j]
+                            mv[piv, j] = tmp
+                    for row in range(col + 1, 3):
+                        f = mv[row, col] / mv[col, col]
+                        for j in range(col, 4):
+                            mv[row, j] -= f * mv[col, j]
+                if singular:
+                    lam = min(lam * 2.5, 1e9)
+                    continue
+                dc = mv[2, 3] / mv[2, 2]
+                db = (mv[1, 3] - mv[1, 2] * dc) / mv[1, 1]
+                da = (mv[0, 3] - mv[0, 1] * db - mv[0, 2] * dc) / mv[0, 0]
+                na = _acf_clip(a + da, 0.006, 0.994)
+                nb = _acf_clip(b + db, blo, bhi)
+                nc = _acf_clip(c + dc, clo, chi)
+                new = _acf_cost(r, yv, wv, na, nb, nc)
+                if new < cur:
+                    a, b, c, cur = na, nb, nc, new
+                    lam = max(lam * 0.4, 1e-9)
+                else:
+                    lam = min(lam * 2.5, 1e9)
+            if s == 0 or cur < best:
+                best = cur
+                out[v, 0] = a
+                out[v, 1] = b
+                out[v, 2] = c
+                out[v, 3] = cur
+    return out

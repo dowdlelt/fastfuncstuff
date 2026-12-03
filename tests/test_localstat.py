@@ -110,6 +110,59 @@ def test_fit_recovers_known_params():
     assert torch.allclose(fwhm, fwhm_true, atol=0.05)
 
 
+def test_fit_recovers_distinct_params_with_missing_bins():
+    """Each voxel its own (a, b, c), some bins absent (w = 0): the CPU fit runs one voxel
+    per lane, so a lane mixing up voxels or ignoring w shows up here."""
+    truth = torch.tensor(
+        [[0.6, 3.0, 5.0], [0.3, 2.0, 8.0], [0.8, 4.0, 3.0], [0.5, 2.5, 6.0]], dtype=torch.float64
+    )
+    radii = torch.linspace(0, 18, 40, dtype=torch.float64)
+    a_t, b_t, c_t = (truth[:, i : i + 1] for i in range(3))
+    y = a_t * torch.exp(-0.5 * radii**2 / b_t**2) + (1 - a_t) * torch.exp(-radii / c_t)
+    w = torch.ones_like(y)
+    w[1, 5:9] = 0.0
+    w[3, ::3] = 0.0
+    y = torch.where(w > 0, y, torch.full_like(y, 0.9))  # absent bins carry junk
+    a, b, c, ok = fit_acf_batched(radii, y, w, n_iter=80)
+    assert bool(ok.all())
+    fwhm = acf_fwhm_batched(a, b, c, 0.5)
+    fwhm_true = acf_fwhm_batched(truth[:, 0], truth[:, 1], truth[:, 2], 0.5)
+    assert torch.allclose(fwhm, fwhm_true, atol=0.05)
+
+
+def test_accumulate_bins_matches_brute_force():
+    """The binned local correlation curves, against a per-voxel loop: masked-out voxels,
+    a zero-norm voxel and the volume edge all drop their pairs."""
+    from fastfuncstuff.stats.localstat import _accumulate_bins
+
+    rng = np.random.default_rng(3)
+    nt, shape = 12, (6, 7, 8)
+    x = rng.standard_normal((nt, *shape)).astype(np.float32)
+    x[:, 2, 3, 4] = 0.0
+    mask = rng.random(shape) > 0.2
+    nb = build_neighborhood("SPHERE(2)", (1.0, 1.0, 1.0))
+    k = int(nb.bin_radius.shape[0])
+    xt = torch.from_numpy(x)
+    nrm = torch.sqrt((xt * xt).sum(0))
+    bs, bc = _accumulate_bins(xt, nrm, torch.from_numpy(mask), nb, 0, 0, shape[0], k, None)
+
+    want_s, want_c = np.zeros((k, *shape)), np.zeros((k, *shape))
+    n = np.sqrt((x.astype(np.float64) ** 2).sum(0))
+    for (oz, oy, ox), b in zip(nb.offsets.tolist(), nb.bin_id.tolist(), strict=True):
+        for z, y, xx in np.ndindex(shape):
+            zz, yy, x2 = z + oz, y + oy, xx + ox
+            if not (0 <= zz < shape[0] and 0 <= yy < shape[1] and 0 <= x2 < shape[2]):
+                continue
+            if not (mask[z, y, xx] and mask[zz, yy, x2]) or n[z, y, xx] * n[zz, yy, x2] == 0:
+                continue
+            want_s[b, z, y, xx] += (x[:, z, y, xx] @ x[:, zz, yy, x2]) / (
+                n[z, y, xx] * n[zz, yy, x2]
+            )
+            want_c[b, z, y, xx] += 1
+    np.testing.assert_array_equal(bc.numpy(), want_c)
+    np.testing.assert_allclose(bs.numpy(), want_s, atol=1e-5)
+
+
 # --------------------------------------------------------------------------
 # End-to-end: smoother data -> larger measured ACF FWHM
 # --------------------------------------------------------------------------

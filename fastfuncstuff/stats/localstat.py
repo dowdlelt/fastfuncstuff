@@ -288,6 +288,22 @@ def _accumulate_bins(
     slab = out_z_hi - out_z_lo
     device = x_sub.device
 
+    if device.type == "cpu":
+        # The fused kernel: the offset loop below is memory-bound on the CPU and visits
+        # every voxel outside the mask.
+        from fastfuncstuff.processing.numba_kernels import local_acf_bins, numba_threads
+
+        xv = x_sub.to(torch.float32).permute(1, 2, 3, 0).contiguous().numpy()
+        with numba_threads():
+            bsum, bcnt = local_acf_bins(
+                xv, nrm_sub.to(torch.float32).contiguous().numpy(),
+                mask_sub.contiguous().numpy(), nbhd.offsets.to(torch.int64).numpy(),
+                nbhd.bin_id.to(torch.int64).numpy(), out_z_lo - z_sub_lo, slab, n_bins,
+            )  # fmt: skip
+        if progress is not None:
+            progress.update(int(nbhd.offsets.shape[0]))
+        return torch.from_numpy(bsum), torch.from_numpy(bcnt)
+
     bin_sum = torch.zeros((n_bins, slab, ny, nx), dtype=torch.float32, device=device)
     bin_cnt = torch.zeros((n_bins, slab, ny, nx), dtype=torch.float32, device=device)
 
@@ -417,6 +433,20 @@ def fit_acf_batched(
     c_lo, c_hi = (0.05 * c0).view(-1, 1), (5.55 * c0).view(-1, 1)
     b0c = b0.view(-1, 1)
     c0c = c0.view(-1, 1)
+
+    if device.type == "cpu" and y.dtype == torch.float64:
+        # One voxel per lane: the torch descent below makes a dozen (V, K) passes per
+        # iteration, memory-bound on the CPU. Same steps, same bounds, same pick.
+        from fastfuncstuff.processing.numba_kernels import acf_lm_fit, numba_threads
+
+        with numba_threads():
+            fit = acf_lm_fit(
+                radii.to(torch.float64).contiguous().numpy(), y.contiguous().numpy(),
+                w.to(torch.float64).contiguous().numpy(), b0.contiguous().numpy(),
+                c0.contiguous().numpy(), np.asarray(_LM_STARTS, dtype=np.float64), n_iter,
+            )  # fmt: skip
+        fit_t = torch.from_numpy(fit)
+        return fit_t[:, 0], fit_t[:, 1], fit_t[:, 2], has_cross
 
     def clamp(a_, b_, c_):
         return (
