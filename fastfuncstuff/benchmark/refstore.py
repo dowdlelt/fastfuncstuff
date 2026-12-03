@@ -1,0 +1,287 @@
+"""Reference store: a reference fit runs once per (tool version, command, input bytes), ever.
+
+References (AFNI, FSL, ANTs, niimath, MATLAB) do not change between ffs commits, so a
+unit rerun for an ffs change should not pay for them again, and neither should another
+host given the same unit. ``timed_ref`` looks the fit up by a key made of
+
+- the tool's version string,
+- the command with every path normalised: a listed output becomes ``<outN>``, an existing
+  file becomes ``<in:sha256>`` (so a changed input, an upstream ffs step included, misses),
+  a path inside the unit's work dir becomes ``<work>/rel``,
+- the extra environment the command is given;
+
+and on a hit hard-links (or copies) the stored outputs into place. Stored files are
+read-only, and outputs are unlinked before a fresh fit, so a tool rewriting a path in
+place can never reach into the store.
+
+Timing: a stored wall time is reused only on the machine class that measured it (CPU
+model and thread count), since a speed-up computed against another machine's reference
+time is not a speed-up. On any other class the hit returns ``None`` for the time and the
+unit records accuracy without a reference timing.
+
+Adopting old runs: on a miss whose outputs already exist, the unit's own commands.log
+is read. When the same command (after normalisation) finished there, newer than every
+input, those outputs are taken into the store with the logged time instead of fitting
+again, so switching to the store costs no refits.
+
+Location: ``FFS_BENCH_REFSTORE`` (a path, or ``off``), else ``<bench root>/refstore`` for
+work dirs under ``<bench root>/units``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import time
+from pathlib import Path
+
+ENV = "FFS_BENCH_REFSTORE"
+_SELECTOR = re.compile(r"(\[[^\]]*\]|\{[^}]*\}|<[^>]*>)+$")  # AFNI sub-brick/row selectors
+
+
+def store_root(work: Path) -> Path | None:
+    env = os.environ.get(ENV, "").strip()
+    if env:
+        return None if env.lower() == "off" else Path(env)
+    w = Path(work).resolve()
+    for p in (w, *w.parents):
+        if p.name == "units":
+            return p.parent / "refstore"
+    return None
+
+
+def machine_class(threads: int | None) -> str:
+    from .arch import _get_cpu_model
+
+    return f"{_get_cpu_model()} x{threads or 0}"
+
+
+def _hash_memo_path(p: Path) -> Path:
+    st = p.stat()
+    k = f"{p}|{st.st_size}|{st.st_mtime_ns}"
+    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return base / "fastfuncstuff" / "bench_file_sha256" / hashlib.sha1(k.encode()).hexdigest()
+
+
+def file_sha256(p: Path) -> str:
+    """sha256 of a file, remembered per (path, size, mtime): bench inputs are re-hashed often."""
+    p = Path(p).resolve()
+    memo = _hash_memo_path(p)
+    try:
+        return memo.read_text().strip()
+    except OSError:
+        pass
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        while b := f.read(1 << 22):
+            h.update(b)
+    digest = h.hexdigest()
+    try:
+        memo.parent.mkdir(parents=True, exist_ok=True)
+        tmp = memo.with_name(f"{memo.name}.{os.getpid()}")
+        tmp.write_text(digest)
+        tmp.replace(memo)
+    except OSError:
+        pass
+    return digest
+
+
+def _norm_token(tok: str, outs: dict[Path, int], work: Path, cwd: Path) -> str:
+    lead = ""
+    body = tok
+    if body.startswith("@"):  # 3dTshift -tpattern @file
+        lead, body = "@", body[1:]
+    sel = ""
+    m = _SELECTOR.search(body)
+    if m and m.start() > 0:
+        body, sel = body[: m.start()], body[m.start() :]
+    if not body or body.startswith("-") or ("/" not in body and "." not in body):
+        return tok
+    p = Path(body)
+    rp = (p if p.is_absolute() else cwd / p).resolve()
+    if rp in outs:
+        return f"{lead}<out{outs[rp]}>{sel}"
+    if rp.is_file():
+        return f"{lead}<in:{file_sha256(rp)}>{sel}"
+    if rp == work or work in rp.parents:
+        return f"{lead}<work>/{rp.relative_to(work)}{sel}"
+    return tok
+
+
+def ref_key(
+    cmd: list[str],
+    outputs: list[Path],
+    work: Path,
+    version: str,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[str, list[str]]:
+    """(key, normalised command). Every output the command writes must be listed: an
+    unlisted one that exists from an earlier run would be hashed as an input."""
+    work = Path(work).resolve()
+    outs = {Path(o).resolve(): i for i, o in enumerate(outputs)}
+    norm = [_norm_token(t, outs, work, Path(cwd or work).resolve()) for t in cmd]
+    payload = json.dumps({"version": version, "cmd": norm, "env": sorted((env or {}).items())})
+    return hashlib.sha256(payload.encode()).hexdigest(), norm
+
+
+def _place(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _entry(root: Path, key: str) -> Path:
+    return root / key[:2] / key
+
+
+def lookup(root: Path, key: str) -> dict | None:
+    d = _entry(root, key)
+    try:
+        meta = json.loads((d / "meta.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not all((d / f).is_file() for f in meta["files"]):
+        return None
+    return meta
+
+
+def restore(root: Path, key: str, meta: dict, outputs: list[Path]) -> None:
+    d = _entry(root, key)
+    for f, o in zip(meta["files"], outputs, strict=True):
+        _place(d / f, Path(o))
+
+
+def put(
+    root: Path,
+    key: str,
+    outputs: list[Path],
+    meta: dict,
+) -> None:
+    """Store ``outputs`` under ``key`` (atomic; a concurrent writer that wins is kept)."""
+    d = _entry(root, key)
+    if (d / "meta.json").exists():
+        old = json.loads((d / "meta.json").read_text())
+        old["timings"] = {**meta.get("timings", {}), **old.get("timings", {})}
+        tmp = d / f"meta.json.{os.getpid()}"
+        tmp.write_text(json.dumps(old, indent=1))
+        tmp.replace(d / "meta.json")
+        return
+    tmp = d.with_name(f"{key}.tmp{os.getpid()}")
+    tmp.mkdir(parents=True, exist_ok=True)
+    files = []
+    for i, o in enumerate(outputs):
+        name = f"out{i}_{Path(o).name}"
+        _place(Path(o), tmp / name)
+        os.chmod(tmp / name, 0o444)
+        files.append(name)
+    (tmp / "meta.json").write_text(json.dumps({**meta, "files": files}, indent=1))
+    try:
+        tmp.rename(d)
+    except OSError:  # another worker stored it first
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _input_files(cmd: list[str], outputs, cwd: Path) -> list[Path]:
+    outs = {Path(o).resolve() for o in outputs}
+    found = []
+    for tok in cmd:
+        body = tok[1:] if tok.startswith("@") else tok
+        m = _SELECTOR.search(body)
+        if m and m.start() > 0:
+            body = body[: m.start()]
+        if not body or body.startswith("-"):
+            continue
+        rp = (Path(body) if Path(body).is_absolute() else cwd / body).resolve()
+        if rp not in outs and rp.is_file():
+            found.append(rp)
+    return found
+
+
+def _adoptable_seconds(log: Path, cmd, norm, outputs, work, version, cwd, env) -> float | None:
+    """Wall time of an earlier identical run in this unit's log whose outputs still stand:
+    the same normalised command finished there, and every output is newer than every input."""
+    if not log.is_file() or not all(Path(o).is_file() for o in outputs):
+        return None
+    oldest_out = min(Path(o).stat().st_mtime for o in outputs)
+    if any(p.stat().st_mtime > oldest_out for p in _input_files(cmd, outputs, Path(cwd))):
+        return None
+    last, found = None, None
+    for line in open(log, errors="replace"):
+        if line.startswith("$ "):
+            last = line[2:].strip()
+        elif line.startswith("# wall") and last is not None:
+            try:
+                past = shlex.split(last)
+            except ValueError:
+                past = []
+            if (
+                len(past) == len(norm)
+                and ref_key(past, outputs, work, version, cwd, env)[1] == norm
+            ):
+                found = float(line.split()[2])
+            last = None
+    return found
+
+
+def timed_ref(
+    cmd: list[str],
+    outputs: list[Path],
+    cwd: Path,
+    log: Path,
+    *,
+    version: str,
+    threads: int | None,
+    provenance: dict | None = None,
+    timeout_s: float = 3600.0,
+    env: dict[str, str] | None = None,
+) -> float | None:
+    """Run a reference command through the store; returns wall seconds, or ``None`` when
+    the fit came from the store but was timed on another machine class."""
+    from .checks.base import timed
+
+    work = Path(cwd)
+    root = store_root(work)
+    cls = machine_class(threads)
+    if root is None:
+        return timed(cmd, cwd, log, env=env, timeout_s=timeout_s)
+    key, norm = ref_key(cmd, outputs, work, version, cwd, env)
+    meta = lookup(root, key)
+    if meta is not None:
+        restore(root, key, meta, outputs)
+        sec = meta.get("timings", {}).get(cls)
+        with open(log, "a") as f:
+            when = f"{sec:.1f} s here" if sec is not None else "timed on another machine"
+            f.write(f"$ (reference store {key[:12]}, {when}) {shlex.join(cmd)}\n")
+        if provenance is not None:
+            provenance.update(store="hit", store_key=key, store_host=meta.get("host"))
+        return sec
+    adopted = _adoptable_seconds(Path(log), cmd, norm, outputs, work, version, cwd, env)
+    if adopted is not None:
+        sec = adopted
+        with open(log, "a") as f:
+            f.write(f"$ (adopted earlier run into reference store {key[:12]}) {shlex.join(cmd)}\n")
+        how = "adopted"
+    else:
+        for o in outputs:
+            p = Path(o)
+            if p.exists() or p.is_symlink():
+                p.unlink()
+        sec = timed(cmd, cwd, log, env=env, timeout_s=timeout_s)
+        how = "miss"
+    put(root, key, outputs, {
+        "cmd": norm, "version": version, "host": socket.gethostname(),
+        "created": time.time(), "timings": {cls: sec},
+    })  # fmt: skip
+    if provenance is not None:
+        provenance.update(store=how, store_key=key)
+    return sec
