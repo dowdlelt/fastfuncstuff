@@ -1,0 +1,93 @@
+[
+ {
+  "run": "fov208 2\u00b73x5z3",
+  "cell_rate_hz": 9.37,
+  "cells_per_vol": 16,
+  "boundary_jump_ratio": 1.77,
+  "direction": "descending",
+  "resp_peak_per_min": 19.5,
+  "independent_2d_per_min": 19.6,
+  "resp_peak_over_median": 66.0,
+  "field_sd_hz": 0.403,
+  "cardiac_band_peak_per_min": 76.5,
+  "cardiac_peak_over_median": 96.3
+ },
+ {
+  "run": "A01D 1\u00b74x3z1",
+  "cell_rate_hz": 12.94,
+  "cells_per_vol": 22,
+  "boundary_jump_ratio": 3.86,
+  "direction": "descending",
+  "resp_peak_per_min": 14.0,
+  "independent_2d_per_min": 16.8,
+  "resp_peak_over_median": 123.3,
+  "field_sd_hz": 0.921,
+  "cardiac_band_peak_per_min": 49.0,
+  "cardiac_peak_over_median": 28.5
+ },
+ {
+  "run": "B20R1 2\u00b72x6z3",
+  "cell_rate_hz": 6.96,
+  "cells_per_vol": 12,
+  "boundary_jump_ratio": 1.69,
+  "direction": "descending",
+  "resp_peak_per_min": 20.5,
+  "independent_2d_per_min": null,
+  "resp_peak_over_median": 127.9,
+  "field_sd_hz": 0.785,
+  "cardiac_band_peak_per_min": 72.1,
+  "cardiac_peak_over_median": 54.9
+ },
+ {
+  "run": "A02Dz 1\u00b74x3z1",
+  "cell_rate_hz": 23.64,
+  "cells_per_vol": 26,
+  "boundary_jump_ratio": 5.45,
+  "direction": "descending",
+  "resp_peak_per_min": 19.0,
+  "independent_2d_per_min": 18.8,
+  "resp_peak_over_median": 275.7,
+  "field_sd_hz": 0.528,
+  "cardiac_band_peak_per_min": 80.5,
+  "cardiac_peak_over_median": 62.2
+ },
+ {
+  "run": "E01Rb 4\u00b72x6z",
+  "cell_rate_hz": 7.17,
+  "cells_per_vol": 19,
+  "boundary_jump_ratio": 3.66,
+  "direction": "descending",
+  "resp_peak_per_min": 26.0,
+  "independent_2d_per_min": null,
+  "resp_peak_over_median": 408.9,
+  "field_sd_hz": 0.442,
+  "cardiac_band_peak_per_min": 52.0,
+  "cardiac_peak_over_median": 19.7
+ },
+ {
+  "run": "E02Da run1 4\u00b72x6z3",
+  "cell_rate_hz": 5.43,
+  "cells_per_vol": 19,
+  "boundary_jump_ratio": 3.33,
+  "direction": "descending",
+  "resp_peak_per_min": 13.0,
+  "independent_2d_per_min": null,
+  "resp_peak_over_median": 30.2,
+  "field_sd_hz": 0.969,
+  "cardiac_band_peak_per_min": 64.5,
+  "cardiac_peak_over_median": 5.4
+ },
+ {
+  "run": "E02Da run2 4\u00b72x6z3",
+  "cell_rate_hz": 5.43,
+  "cells_per_vol": 19,
+  "boundary_jump_ratio": 2.06,
+  "direction": "descending",
+  "resp_peak_per_min": 17.0,
+  "independent_2d_per_min": null,
+  "resp_peak_over_median": 137.7,
+  "field_sd_hz": 1.186,
+  "cardiac_band_peak_per_min": 60.5,
+  "cardiac_peak_over_median": 7.1
+ }
+]
