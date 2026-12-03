@@ -1133,34 +1133,36 @@ def _shift_row(src, dst, n, af, mode, w):
                 acc += w[t] * src[q]
         dst[p] = acc
     # Interior. A literal tap count with the weights in float32 locals lets LLVM
-    # unroll and vectorise across p: 3.8x over the generic loop (8.8 -> 2.3 ns per
-    # output, heptic). Heptic (the default) and wsinc5 get their own loops.
+    # unroll and vectorise across p, but only through VIEWS indexed from 0: with
+    # ``src[p + off + t]`` it cannot prove the index non-negative, and numba's
+    # negative-index wraparound select blocks vectorisation (2.6 -> 0.5 ns per
+    # output; the generic loop was 8.8). Heptic (the default) and wsinc5 get
+    # their own loops.
+    d = dst[p0:p1]
+    sv = src[p0 + off : p1 + off + nt - 1]
     if nt == 8:
         w0, w1, w2, w3 = _f32(w[0]), _f32(w[1]), _f32(w[2]), _f32(w[3])
         w4, w5, w6, w7 = _f32(w[4]), _f32(w[5]), _f32(w[6]), _f32(w[7])
-        for p in range(p0, p1):
-            q = p + off
-            dst[p] = (
-                w0 * src[q] + w1 * src[q + 1] + w2 * src[q + 2] + w3 * src[q + 3]
-                + w4 * src[q + 4] + w5 * src[q + 5] + w6 * src[q + 6] + w7 * src[q + 7]
+        for k in range(d.shape[0]):
+            d[k] = (
+                w0 * sv[k] + w1 * sv[k + 1] + w2 * sv[k + 2] + w3 * sv[k + 3]
+                + w4 * sv[k + 4] + w5 * sv[k + 5] + w6 * sv[k + 6] + w7 * sv[k + 7]
             )  # fmt: skip
     elif nt == 10:
         w0, w1, w2, w3, w4 = _f32(w[0]), _f32(w[1]), _f32(w[2]), _f32(w[3]), _f32(w[4])
         w5, w6, w7, w8, w9 = _f32(w[5]), _f32(w[6]), _f32(w[7]), _f32(w[8]), _f32(w[9])
-        for p in range(p0, p1):
-            q = p + off
-            dst[p] = (
-                w0 * src[q] + w1 * src[q + 1] + w2 * src[q + 2] + w3 * src[q + 3]
-                + w4 * src[q + 4] + w5 * src[q + 5] + w6 * src[q + 6] + w7 * src[q + 7]
-                + w8 * src[q + 8] + w9 * src[q + 9]
+        for k in range(d.shape[0]):
+            d[k] = (
+                w0 * sv[k] + w1 * sv[k + 1] + w2 * sv[k + 2] + w3 * sv[k + 3]
+                + w4 * sv[k + 4] + w5 * sv[k + 5] + w6 * sv[k + 6] + w7 * sv[k + 7]
+                + w8 * sv[k + 8] + w9 * sv[k + 9]
             )  # fmt: skip
     else:
-        for p in range(p0, p1):
+        for k in range(d.shape[0]):
             acc = 0.0
-            q = p + off
             for t in range(nt):
-                acc += w[t] * src[q + t]
-            dst[p] = acc
+                acc += w[t] * sv[k + t]
+            d[k] = acc
     for p in range(p1, n):
         acc = 0.0
         for t in range(nt):
