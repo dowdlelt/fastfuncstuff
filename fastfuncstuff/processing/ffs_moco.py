@@ -1012,7 +1012,7 @@ def compute_max_displacement(
     dist = (disp_mm**2).sum(dim=-2).sqrt()  # (..., 8)
     if dist.dim() == 1:
         return float(dist.max().item())
-    return dist.amax(dim=-1).double().cpu().numpy()
+    return dist.amax(dim=-1).cpu().double().numpy()
 
 
 def _get_voxel_sizes(affine: np.ndarray) -> np.ndarray:
@@ -1593,7 +1593,7 @@ def resample_timeseries(
         if base_est is not None:
             diff = aligned_batch - base_est[None]
             rms_after[resample_indices] = (
-                diff.square().mean(dim=(1, 2, 3)).sqrt().double().cpu().numpy()
+                diff.square().mean(dim=(1, 2, 3)).sqrt().cpu().double().numpy()
             )
 
     _resample_dbg.__exit__(None, None, None)
