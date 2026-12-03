@@ -331,3 +331,15 @@ def test_pica_order_on_white_noise_is_tiny():
     x -= x.mean(1, keepdims=True)
     ev = np.linalg.eigvalsh(x @ x.T / x.shape[1])[::-1]
     assert select_model_order_pica(ev, n_samples=4000, n_time=60).k <= 2
+
+
+def test_pica_order_leaves_the_spectrum_unadjusted_below_its_length():
+    # MELODIC skips the Marchenko-Pastur adjustment when n_samples <= p (gamma >= 1):
+    # its criteria then fit raw pcaD exactly (ds004645, ds003469).
+    rng = np.random.default_rng(8)
+    ev = np.sort(np.r_[[30.0, 12.0, 6.0, 3.0], 0.5 + 0.2 * rng.random(96)])[::-1]
+    t = ev.size + 2
+    share = np.cumsum(ev) / ev.sum()
+    limit = int(np.searchsorted(share, 0.98))
+    want = int(np.argmax(melodic_evidence_curve(ev[:limit], 60))) + 1
+    assert select_model_order_pica(ev, n_samples=60, n_time=t).k == want

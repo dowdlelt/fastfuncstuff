@@ -564,8 +564,14 @@ def select_model_order_pica(
         raise ValueError(f"need at least 4 non-zero eigenvalues, got {p}")
     k_mp, sigma2, lambda_plus = mp_signal_count(ev, n_samples)
 
-    expected = mp_expected_eigenvalues(p, max(int(n_samples), p), offset=0.0)
-    adj = np.sort(ev / np.maximum(expected, 1e-12))[::-1]  # unrescaled: AdjEV is a [0,1] copy
+    if n_samples > p:
+        expected = mp_expected_eigenvalues(p, int(n_samples), offset=0.0)
+        adj = np.sort(ev / np.maximum(expected, 1e-12))[::-1]  # unrescaled: AdjEV is a [0,1] copy
+    else:
+        # MELODIC leaves the spectrum unadjusted when its sample size is below the spectrum
+        # length (gamma > 1): BIC exact on raw pcaD for ds004645 (N ~ 420-640, p ~ 2235) and
+        # ds003469 (N 82, p 298), where no adjusted spectrum fits.
+        adj = ev.copy()
 
     # MELODIC's search range and evidence dimension: the components before the one at
     # which the spectrum's cumulative share reaches 98% (exact on 81 dumped runs; T/2 - 1
