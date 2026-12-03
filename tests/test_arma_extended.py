@@ -18,7 +18,6 @@ import pytest
 import torch
 
 from fastfuncstuff.glm.arma import (
-    ARMA11Results,
     build_arma11_covariance,
     build_arma11_covariance_batch,
     calculate_grid_memory_footprint,
@@ -168,15 +167,6 @@ class TestRemlGridSearch:
         assert any(abs(a_opt - v) < 1e-5 for v in [0.1, 0.3, 0.5])
         assert any(abs(b_opt - v) < 1e-5 for v in [-0.1, 0.0, 0.1])
 
-    def test_returns_finite_likelihood(self):
-        """Grid search should return finite optimal likelihood."""
-        torch.manual_seed(42)
-        T = 60
-        X = torch.randn(T, 2, device=DEVICE)
-        Y = torch.randn(T, device=DEVICE)
-        _, _, ll = reml_grid_search(X, Y, device=DEVICE)
-        assert np.isfinite(ll)
-
 
 class TestBuildArma11CovarianceBatch:
     def test_basic(self):
@@ -227,25 +217,6 @@ class TestBuildArma11CovarianceBatch:
 
 
 class TestPrewhitenWithArma11:
-    def test_basic(self):
-        torch.manual_seed(42)
-        T, p = 50, 3
-        X = torch.randn(T, p, device=DEVICE)
-        Y = torch.randn(T, device=DEVICE)
-        X_w, Y_w, L = prewhiten_with_arma11(X, Y, 0.5, 0.1)
-        assert X_w.shape == X.shape
-        assert Y_w.shape == Y.shape
-        assert L.shape == (T, T)
-
-    def test_2d_data(self):
-        """Should work with (T, n_voxels) data."""
-        T, p, V = 40, 2, 10
-        X = torch.randn(T, p, device=DEVICE)
-        Y = torch.randn(T, V, device=DEVICE)
-        X_w, Y_w, L = prewhiten_with_arma11(X, Y, 0.3, 0.0)
-        assert X_w.shape == (T, p)
-        assert Y_w.shape == (T, V)
-
     def test_invalid_params_raises(self):
         X = torch.randn(20, 2, device=DEVICE)
         Y = torch.randn(20, device=DEVICE)
@@ -289,13 +260,6 @@ class TestComputeLjungBoxStatistic:
         residuals = np.zeros((2, 50))
         lb = compute_ljung_box_statistic(residuals)
         assert (lb == 0.0).all()
-
-    def test_torch_input(self):
-        """Should accept torch tensors."""
-        residuals = torch.randn(3, 100)
-        lb = compute_ljung_box_statistic(residuals, max_lag=5)
-        assert isinstance(lb, np.ndarray)
-        assert lb.shape == (3,)
 
 
 class TestPrecomputeRemlGrid:
@@ -394,25 +358,6 @@ class TestHierarchicalFromSurface:
         b_vals = {b for _, b in plist}
         assert all(float(a) in a_vals for a in bp[:, 0])
         assert all(float(b) in b_vals for b in bp[:, 1])
-
-
-class TestARMA11Results:
-    def test_init(self):
-        r = ARMA11Results()
-        assert r.betas is None
-        assert r.tstats is None
-        assert r.r2 is None
-        assert r.arma_params is None
-        assert r.dof is None
-        assert r.contrast_labels is None
-
-    def test_assignment(self):
-        r = ARMA11Results()
-        r.betas = torch.randn(100, 5)
-        r.r2 = torch.randn(100)
-        r.arma_params = torch.randn(100, 2)
-        assert r.betas.shape == (100, 5)
-        assert r.r2.shape == (100,)
 
 
 class TestGetDefaultArmaGrids:

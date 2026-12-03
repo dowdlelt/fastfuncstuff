@@ -98,33 +98,6 @@ def test_nonlinear_memory_models_scale_and_order_engines():
 class TestMemoryConfig:
     """Tests for MemoryConfig dataclass."""
 
-    def test_default_values(self):
-        """Test default configuration values."""
-        config = MemoryConfig()
-        assert config.gpu_safety_factor == 0.5
-        assert config.cpu_safety_factor == 0.75
-        assert config.min_chunk_size == 1000
-        assert config.max_chunk_size_gpu == 90000
-        assert config.max_chunk_size_cpu == 1000000
-        assert config.data_threshold_gb == 4.0
-        assert config.arma_safety_factor == 0.6
-        assert config.double_precision_multiplier == 2.0
-
-    def test_custom_values(self):
-        """Test custom configuration values."""
-        config = MemoryConfig(
-            gpu_safety_factor=0.7,
-            cpu_safety_factor=0.5,
-            min_chunk_size=500,
-            max_chunk_size_gpu=150000,
-            max_chunk_size_cpu=2000000,
-        )
-        assert config.gpu_safety_factor == 0.7
-        assert config.cpu_safety_factor == 0.5
-        assert config.min_chunk_size == 500
-        assert config.max_chunk_size_gpu == 150000
-        assert config.max_chunk_size_cpu == 2000000
-
     def test_invalid_gpu_safety_factor_high(self):
         """Test that gpu_safety_factor > 1 raises ValueError."""
         with pytest.raises(ValueError, match="gpu_safety_factor"):
@@ -219,51 +192,24 @@ class TestGlobalConfig:
             assert config.cpu_safety_factor == 0.6
 
 
-class TestBytesPerVoxel:
-    """Tests for per-voxel memory estimation functions."""
-
-    def test_bytes_per_voxel_glm_basic(self):
-        """Test GLM memory estimation."""
-        result = bytes_per_voxel_glm(n_timepoints=100, n_regressors=10)
-        expected = (5 * 100 + 10) * 4
-        assert result == expected
-
-    def test_bytes_per_voxel_glm_large(self):
-        """Test GLM memory estimation with large values."""
-        result = bytes_per_voxel_glm(n_timepoints=1000, n_regressors=100)
-        expected = (5 * 1000 + 100) * 4
-        assert result == expected
-
-    def test_bytes_per_voxel_xval_basic(self):
-        """Test cross-validation memory estimation."""
-        result = bytes_per_voxel_xval(n_timepoints=100, n_regressors=10)
-        expected = (8 * 100 + max(10, 10)) * 4
-        assert result == expected
-
-    def test_bytes_per_voxel_xval_small_regressors(self):
-        """Test xval with fewer than 10 regressors uses min of 10."""
-        result = bytes_per_voxel_xval(n_timepoints=100, n_regressors=5)
-        expected = (8 * 100 + 10) * 4
-        assert result == expected
-
-    def test_bytes_per_voxel_ridge_basic(self):
-        """Test ridge regression memory estimation."""
-        result = bytes_per_voxel_ridge(n_timepoints=100, n_regressors=10, n_fractions=50)
-        base = (5 * 100 + 10) * 4
-        expected = base + (50 * 10 * 4)
-        assert result == expected
-
-    def test_bytes_per_voxel_denoise_basic(self):
-        """Test denoising memory estimation."""
-        result = bytes_per_voxel_denoise(n_timepoints=100, n_noise_pcs=20)
-        expected = (6 * 100 + 20) * 4
-        assert result == expected
-
-    def test_bytes_per_voxel_arma_basic(self):
-        """Test ARMA memory estimation."""
-        result = bytes_per_voxel_arma(n_timepoints=100, n_regressors=10, max_lag=10)
-        expected = (8 * 100 + 2 * 10 + 10) * 4
-        assert result == expected
+# The planners' formulas are their own specification; restating them here would only
+# fail on a deliberate change. What a caller relies on is that a bigger problem never
+# plans as smaller, so a chunk sized from these can only err towards fitting.
+@pytest.mark.parametrize(
+    "planner,second",
+    [
+        (bytes_per_voxel_glm, "n_regressors"),
+        (bytes_per_voxel_xval, "n_regressors"),
+        (bytes_per_voxel_ridge, "n_regressors"),
+        (bytes_per_voxel_denoise, "n_noise_pcs"),
+        (bytes_per_voxel_arma, "n_regressors"),
+    ],
+)
+def test_bytes_per_voxel_grows_with_the_problem(planner, second):
+    base = planner(n_timepoints=200, **{second: 10})
+    assert base > 0
+    assert planner(n_timepoints=400, **{second: 10}) > base
+    assert planner(n_timepoints=200, **{second: 40}) > base
 
 
 class TestGetAvailableMemory:

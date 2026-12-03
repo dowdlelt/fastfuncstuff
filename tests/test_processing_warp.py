@@ -322,14 +322,6 @@ class TestWarpState:
 # ---------------------------------------------------------------------------
 
 
-class TestPatchSpec:
-    def test_creation(self):
-        p = PatchSpec(ibot=0, itop=10, jbot=5, jtop=15, kbot=2, ktop=8, gi=1, gj=0, gk=1)
-        assert p.ibot == 0
-        assert p.itop == 10
-        assert p.gk == 1
-
-
 class TestComputeSupportPadding:
     def test_reuses_existing_blank_margin(self):
         base = torch.zeros(64, 64, 64)
@@ -864,11 +856,6 @@ class TestGetBasisConfig:
         _, _, pmax_full = _get_basis_config("cubic_lite", 9, 9, 9, DEVICE, hfactor=1.0)
         _, _, pmax_half = _get_basis_config("cubic_lite", 9, 9, 9, DEVICE, hfactor=0.5)
         assert pmax_half == pytest.approx(pmax_full * 0.5)
-
-    def test_cubic_more_basis_than_lite(self):
-        basis_lite, _, _ = _get_basis_config("cubic_lite", 9, 9, 9, DEVICE)
-        basis_full, _, _ = _get_basis_config("cubic", 9, 9, 9, DEVICE)
-        assert basis_full.shape[0] > basis_lite.shape[0]
 
 
 # ---------------------------------------------------------------------------

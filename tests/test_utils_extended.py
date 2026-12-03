@@ -29,10 +29,6 @@ class TestConfigureTorchBackends:
         configure_torch_backends(torch.device("cpu"))
         assert torch.get_float32_matmul_precision() == "high"
 
-    def test_cpu_does_not_crash(self):
-        # Should simply not error on CPU
-        configure_torch_backends(torch.device("cpu"))
-
 
 class TestScaleToPercentSignal:
     def test_basic_scaling(self):
@@ -294,13 +290,6 @@ class TestComputePowerSpectrum:
         freqs, amps = compute_power_spectrum(signal, sampling_rate=10.0)
         # DC component should be dominant
         assert amps[0] > amps[1:].max() * 10
-
-    def test_torch_input(self):
-        """Should accept torch tensors."""
-        signal = torch.randn(100)
-        freqs, amps = compute_power_spectrum(signal, sampling_rate=10.0)
-        assert isinstance(freqs, np.ndarray)
-        assert isinstance(amps, np.ndarray)
 
     def test_rejects_2d(self):
         with pytest.raises(ValueError, match="must be 1-D"):

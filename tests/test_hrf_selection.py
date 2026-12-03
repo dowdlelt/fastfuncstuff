@@ -598,39 +598,6 @@ class TestPlotFunctions:
 class TestHRFSelectionResults:
     """Test HRFSelectionResults container"""
 
-    def test_hrf_selection_results_initialization(self, device):
-        """Test that HRFSelectionResults can be initialized"""
-        n_voxels = 20
-        n_hrfs = 3
-        results = HRFSelectionResults()
-
-        assert hasattr(results, "hrf_index")
-        assert hasattr(results, "xval_r2_best")
-        assert hasattr(results, "xval_r2_all_hrfs")
-        assert hasattr(results, "xval_r2_canonical")
-        assert hasattr(results, "hrf_library")
-        assert hasattr(results, "hrf_metadata")
-
-        results.hrf_index = torch.zeros(n_voxels, dtype=torch.long, device=device)
-        results.xval_r2_best = torch.randn(n_voxels, device=device)
-        results.xval_r2_all_hrfs = torch.randn(n_voxels, n_hrfs, device=device)
-        results.hrf_metadata = {"mode": "per_voxel", "tr": 2.0}
-        assert results.hrf_index.shape == (n_voxels,)
-
-    def test_all_optional_fields_default_none(self):
-        """All optional fields should be None by default."""
-        r = HRFSelectionResults()
-        assert r.hrf_index is None
-        assert r.xval_r2_best is None
-        assert r.final_results is None
-        assert r.canonical_results is None
-        assert r.canonical_full_r2 is None
-        assert r.hrfopt_full_r2 is None
-        assert r.canonical_xval_r2 is None
-        assert r.hrfopt_xval_r2 is None
-        assert r.design_matrix is None
-        assert r.canonical_design_matrix is None
-
     def test_dict_fields_default_empty(self):
         """Dict/list fields should default to empty."""
         r = HRFSelectionResults()

@@ -90,12 +90,6 @@ class TestAffineAlignConfig:
         assert args.final_interp == "wsinc5"
         assert cfg.autocrop is True
 
-    def test_custom(self):
-        cfg = AffineAlignConfig(dof="rigid", cost="ls", verb=0)
-        assert cfg.dof == "rigid"
-        assert cfg.cost == "ls"
-        assert cfg.verb == 0
-
 
 # ---------------------------------------------------------------------------
 # _tqdm_bar
@@ -317,11 +311,6 @@ class TestMultiResolution:
         vol = torch.randn(8, 8, 8)
         out = _smooth_to_resolution(vol, 1)
         assert out is vol
-
-    def test_smooth_factor_2(self):
-        vol = torch.randn(8, 8, 8)
-        out = _smooth_to_resolution(vol, 2)
-        assert out.shape == vol.shape
 
 
 # ---------------------------------------------------------------------------

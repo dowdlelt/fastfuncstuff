@@ -43,14 +43,6 @@ class TestGenerateEventSequence:
             assert np.sum(seq == c) == 10
 
 
-class TestISIConstraints:
-    def test_basic_creation(self):
-        c = ISIConstraints(min_isi=2.0, max_isi=8.0, mean_isi=4.0, tr=1.0)
-        assert c.min_isi == 2.0
-        assert c.max_isi == 8.0
-        assert c.mean_isi == 4.0
-
-
 class TestGenerateISISequence:
     def test_exponential_distribution(self):
         constraints = ISIConstraints(min_isi=2.0, max_isi=10.0, mean_isi=4.0, tr=1.0)

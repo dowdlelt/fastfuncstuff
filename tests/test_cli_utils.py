@@ -296,24 +296,10 @@ class TestCliUtilsIntegration:
         assert len(result) == 2
         assert all(Path(f).exists() for f in result)
 
-    @pytest.mark.skip(reason="TODO: Implement nuisance building test")
-    def test_build_nuisance_per_run_integration(self):
-        """Test building nuisance regressors per run."""
-        pass
-
 
 # ============================================================================
 # Layer 3: Large Tests - E2E tests
 # ============================================================================
-
-
-class TestCliUtilsE2E:
-    """Test end-to-end CLI utility scenarios."""
-
-    @pytest.mark.skip(reason="TODO: Implement full CLI workflow test")
-    def test_full_preprocessing_workflow(self):
-        """Test complete preprocessing workflow using cli_utils functions."""
-        pass
 
 
 def test_save_4d_nifti_brick_labels_round_trip(tmp_path):
