@@ -1063,6 +1063,72 @@ def hugepage_empty(shape: tuple[int, ...], dtype: torch.dtype = torch.float32) -
     return torch.frombuffer(mm, dtype=dtype).reshape(shape)
 
 
+class ParallelNormalCPU:
+    """Standard-normal float32 draws on the CPU, filled across threads.
+
+    torch's CPU ``randn`` runs on one thread whatever ``torch.get_num_threads``
+    says: 1.76 ms per 256k-sample field on an M4 Max at 1 thread and at 10,
+    which was the whole cost of ``ffs_clustsim -device cpu`` (24 s of 25 s, the
+    clustering workers idling). numpy's ziggurat is ~3x faster per sample and
+    releases the GIL, so a thread pool scales it: 0.066 ms per field at 10.
+
+    The output is split into a fixed ``n_streams`` contiguous blocks, each with
+    its own SFC64 stream spawned from one seed, so a seeded draw depends only on
+    the seed and the request sizes -- never on the thread count.
+    """
+
+    def __init__(self, seed: int | None = None, n_streams: int = 64) -> None:
+        children = np.random.SeedSequence(seed).spawn(n_streams)
+        self._rngs = [np.random.Generator(np.random.SFC64(s)) for s in children]
+
+    def randn(self, shape: tuple[int, ...]) -> torch.Tensor:
+        out = np.empty(int(np.prod(shape)), dtype=np.float32)
+        blocks = np.array_split(out, len(self._rngs))
+        n_threads = max(1, min(torch.get_num_threads(), len(blocks)))
+
+        def fill(i: int) -> None:
+            self._rngs[i].standard_normal(out=blocks[i], dtype=np.float32)
+
+        if n_threads == 1 or out.size < (1 << 16):
+            for i in range(len(blocks)):
+                fill(i)
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            # Short-lived on purpose: callers fork worker processes afterwards
+            # (clustsim's clustering pool), and idle pool threads at fork time
+            # are a hazard we don't need for a ~1 ms startup.
+            with ThreadPoolExecutor(max_workers=n_threads) as pool:
+                list(pool.map(fill, range(len(blocks))))
+        return torch.from_numpy(out).reshape(shape)
+
+
+def batched_ifftn(x: torch.Tensor, dim: tuple[int, ...]) -> torch.Tensor:
+    """``torch.fft.ifftn`` over ``dim``, threaded across dim 0 on a non-MKL CPU.
+
+    Without MKL (macOS arm64 wheels use pocketfft) a CPU transform runs on one
+    thread: a batch of 80x80x40 inverse FFTs took 0.47 ms per volume on an M4
+    Max at 1 thread and at 10, and 0.085 ms split over 10 threads. MKL builds
+    already thread internally, so they take the plain call.
+    """
+    n_threads = torch.get_num_threads()
+    if (
+        x.device.type != "cpu"
+        or torch.backends.mkl.is_available()
+        or n_threads <= 1
+        or x.shape[0] < 2
+        or 0 in dim
+    ):
+        return torch.fft.ifftn(x, dim=dim)
+    from concurrent.futures import ThreadPoolExecutor
+
+    out = torch.empty(x.shape, dtype=torch.result_type(x, 1j), device=x.device)
+    srcs, dsts = x.chunk(n_threads), out.chunk(n_threads)
+    with ThreadPoolExecutor(max_workers=len(srcs)) as pool:
+        list(pool.map(lambda i: torch.fft.ifftn(srcs[i], dim=dim, out=dsts[i]), range(len(srcs))))
+    return out
+
+
 def calc_memory_usage(shape: tuple, dtype: torch.dtype = torch.float32) -> float:
     """
     Calculate memory usage in GB for a tensor of given shape

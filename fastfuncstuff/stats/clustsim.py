@@ -59,7 +59,7 @@ from fastfuncstuff.stats.cluster import (
     _null_worker_chunk,
     _null_worker_init,
 )
-from fastfuncstuff.utils import linalg_device
+from fastfuncstuff.utils import ParallelNormalCPU, batched_ifftn, linalg_device
 
 # 3dClustSim's own defaults (pthr_init / athr_init in 3dClustSim.c).
 DEFAULT_CS_PTHR = (0.05, 0.02, 0.01, 0.005, 0.002, 0.001, 0.0005, 0.0002, 0.0001)
@@ -302,6 +302,8 @@ class NullFieldSimulator:
         self.gen = torch.Generator(device=self.device)
         if seed is not None:
             self.gen.manual_seed(int(seed))
+        # torch's CPU randn is single-threaded and was 70% of a CPU run.
+        self._cpu_normal = ParallelNormalCPU(seed) if self.device.type == "cpu" else None
 
     @property
     def fwhm(self) -> float:
@@ -319,12 +321,15 @@ class NullFieldSimulator:
         px, py, pz = self.pad
         sx, sy, sz = self.shape
         n_pair = (n + 1) // 2
-        noise = torch.randn(
-            (n_pair, gx, gy, gz, 2), generator=self.gen, device=self.device, dtype=torch.float32
-        )
+        if self._cpu_normal is not None:
+            noise = self._cpu_normal.randn((n_pair, gx, gy, gz, 2))
+        else:
+            noise = torch.randn(
+                (n_pair, gx, gy, gz, 2), generator=self.gen, device=self.device, dtype=torch.float32
+            )
         spec = torch.view_as_complex(noise) * self.weight
         del noise
-        vol = torch.fft.ifftn(spec, dim=(1, 2, 3))
+        vol = batched_ifftn(spec, dim=(1, 2, 3))
         del spec
         # Real and imaginary parts are two independent fields with this ACF.
         pair = torch.stack((vol.real, vol.imag), dim=1).reshape(2 * n_pair, gx, gy, gz)

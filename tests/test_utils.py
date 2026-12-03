@@ -713,3 +713,30 @@ class TestZeroNonFinite:
         clean = torch.ones(5, 3)
         assert zero_non_finite_(clean) == 0
         assert torch.equal(clean, torch.ones(5, 3))
+
+
+class TestParallelCpuHelpers:
+    def test_seeded_normals_do_not_depend_on_thread_count(self, monkeypatch):
+        from fastfuncstuff.utils import ParallelNormalCPU
+
+        shape = (3, 64, 64, 32)  # past the size that takes the thread pool
+        monkeypatch.setattr(torch, "get_num_threads", lambda: 1)
+        a = ParallelNormalCPU(seed=7).randn(shape)
+        monkeypatch.setattr(torch, "get_num_threads", lambda: 8)
+        b = ParallelNormalCPU(seed=7).randn(shape)
+        assert torch.equal(a, b)
+        assert abs(float(a.mean())) < 0.01
+        assert float(a.std()) == pytest.approx(1.0, abs=0.01)
+        # Blocks come from distinct streams, not one stream repeated.
+        flat = a.ravel()
+        assert not torch.equal(flat[:1000], flat[flat.numel() // 2 : flat.numel() // 2 + 1000])
+
+    def test_threaded_ifftn_matches_plain(self, monkeypatch):
+        from fastfuncstuff.utils import batched_ifftn
+
+        monkeypatch.setattr(torch.backends.mkl, "is_available", lambda: False)
+        monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
+        x = torch.randn(7, 12, 10, 6, dtype=torch.complex64)
+        torch.testing.assert_close(
+            batched_ifftn(x, dim=(1, 2, 3)), torch.fft.ifftn(x, dim=(1, 2, 3))
+        )
