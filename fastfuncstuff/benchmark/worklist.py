@@ -304,11 +304,13 @@ class Worklist:
         unit_id: int | None = None,
         under: Path | None = None,
         keep_pending_inputs: bool = False,
+        skip_under: Path | None = None,
     ) -> int:
         """Delete regenerable files (rows stay, stamped), only those below ``under`` if
         given (a host set keeps its outputs and drops just the input cache). Returns bytes
         freed. ``keep_pending_inputs`` also keeps an input a pending unit will read (another
-        check of the same run): the size cap is :func:`work.trim_cache`'s job."""
+        check of the same run): the size cap is :func:`work.trim_cache`'s job.
+        ``skip_under`` leaves files below it alone (the input cache, which the cap bounds)."""
         q = "SELECT unit_id, path, bytes FROM artifacts WHERE retention='regenerable' AND pruned_at IS NULL"
         args: list[Any] = []
         if unit_id is not None:
@@ -332,6 +334,8 @@ class Worklist:
             if any(p.as_posix().endswith(f"/{ds}/{rel}") for ds, rel in busy):
                 continue
             if under is not None and Path(under) not in p.parents:
+                continue
+            if skip_under is not None and Path(skip_under) in p.parents:
                 continue
             if p.is_file():
                 p.unlink()

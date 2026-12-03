@@ -661,3 +661,39 @@ def test_trim_cache_spares_downloads_in_progress(tmp_path):
     (tmp_path / "ds" / "b.nii.gz").write_bytes(b"x" * 100)
     assert trim_cache(tmp_path, 0, set()) == 100
     assert (tmp_path / "ds" / "a.nii.gz.part123").exists()
+
+
+def test_prune_leaves_the_input_cache_to_the_cap(tmp_path):
+    """Inputs outlive their unit (the next check, a -redo, the next night); outputs go."""
+    wl = Worklist(tmp_path / "w.sqlite")
+    wl.add_units("moco", "dsA", [({"sub": "0"}, ["a.nii.gz"])])
+    u = wl.claim_next()
+    cache, out = tmp_path / "cache", tmp_path / "units"
+    (cache / "dsA").mkdir(parents=True)
+    out.mkdir()
+    (cache / "dsA" / "a.nii.gz").write_bytes(b"x")
+    (out / "moco.nii").write_bytes(b"x")
+    wl.record_artifact(u["id"], cache / "dsA" / "a.nii.gz", "regenerable")
+    wl.record_artifact(u["id"], out / "moco.nii", "regenerable")
+    wl.finish(u["id"])
+    wl.prune(u["id"], skip_under=cache)
+    assert (cache / "dsA" / "a.nii.gz").exists() and not (out / "moco.nii").exists()
+
+
+def test_disk_reserve_shrinks_the_cache_cap_and_stops_the_run(tmp_path, monkeypatch):
+    import shutil
+    from collections import namedtuple
+
+    from fastfuncstuff.benchmark import work as W
+
+    Usage = namedtuple("Usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(1000, 900, 100))
+    (tmp_path / "ds").mkdir()
+    for n in ("a", "b", "c"):
+        (tmp_path / "ds" / n).write_bytes(b"x" * 50)
+    # cap 1e9 would keep all 150 bytes; a 200-byte reserve with 100 free allows 50
+    assert W.trim_cache(tmp_path, 1e9, set(), reserve_bytes=200) == 100
+    monkeypatch.setenv("FFS_BENCH_DISK_RESERVE_GB", str(150 / 1e9))
+    assert W.disk_low(tmp_path) is not None
+    monkeypatch.setenv("FFS_BENCH_DISK_RESERVE_GB", str(50 / 1e9))
+    assert W.disk_low(tmp_path) is None

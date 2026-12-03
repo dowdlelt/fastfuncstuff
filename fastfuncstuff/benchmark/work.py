@@ -167,6 +167,27 @@ def _load_checks(previous: dict) -> dict:
 CACHE_CAP_GB = 150.0  # FFS_BENCH_CACHE_GB; atlas01 had 749 GB free on 2026-12-02
 
 
+def disk_reserve_bytes(path: Path) -> float:
+    """Free space a run leaves on the filesystem: FFS_BENCH_DISK_RESERVE_GB, else the larger
+    of 50 GB and 5% of the disk (a policy, not a measurement: the 12-03 EPYC run filled its
+    1.5 TB disk and died in sqlite mid-write; a run should pause well before that)."""
+    import shutil
+
+    if env := os.environ.get("FFS_BENCH_DISK_RESERVE_GB"):
+        return float(env) * 1e9
+    return max(50e9, 0.05 * shutil.disk_usage(path).total)
+
+
+def disk_low(path: Path) -> str | None:
+    """Why the run should stop for disk space, or None."""
+    import shutil
+
+    free, reserve = shutil.disk_usage(path).free, disk_reserve_bytes(path)
+    if free < reserve:
+        return f"{free / 1e9:.0f} GB free, under the {reserve / 1e9:.0f} GB reserve"
+    return None
+
+
 def cached_inputs(cache: Path) -> set[tuple[str, str]]:
     """``(dataset, input)`` of every complete download under ``cache`` (``<ds>/<rel>``)."""
     out = set()
@@ -192,9 +213,12 @@ def cached_units(wl, cache: Path) -> list[int]:
     ]
 
 
-def trim_cache(cache: Path, cap_bytes: float, needed: set[tuple[str, str]]) -> int:
+def trim_cache(
+    cache: Path, cap_bytes: float, needed: set[tuple[str, str]], reserve_bytes: float = 0.0
+) -> int:
     """Delete downloads until ``cache`` is under ``cap_bytes``: first those no unit still
-    needs, then the least recently used. Returns bytes freed."""
+    needs, then the least recently used. Returns bytes freed. With ``reserve_bytes`` the cap
+    also shrinks so the filesystem keeps that much free (other files grow on the same disk)."""
     files = []
     for dirpath, _, names in os.walk(cache):
         for n in names:
@@ -208,6 +232,10 @@ def trim_cache(cache: Path, cap_bytes: float, needed: set[tuple[str, str]]) -> i
             ds, _, rel = p.relative_to(cache).as_posix().partition("/")
             files.append(((ds, rel) in needed, st.st_atime, st.st_size, p))
     total = sum(f[2] for f in files)
+    if reserve_bytes:
+        import shutil
+
+        cap_bytes = min(cap_bytes, total + shutil.disk_usage(cache).free - reserve_bytes)
     freed = 0
     for _, _, size, p in sorted(files, key=lambda f: (f[0], f[1])):
         if total - freed <= cap_bytes:
@@ -285,6 +313,9 @@ def run(
             prefetch.join()
             prefetch = None
         checks = _load_checks(checks)
+        if low := disk_low(root):
+            print(f"disk low ({low}); leaving the rest pending", flush=True)
+            break
         if until is not None and time.time() >= until:
             print("stop time reached; leaving the rest pending", flush=True)
             break
@@ -379,10 +410,13 @@ def run(
         if not keep:
             # A host set prunes like this machine (regenerable outputs go once scored) unless
             # exported with -keep_outputs; keep and host files always stay.
+            # Downloaded inputs stay for the next check, a -redo or the next night: the cap
+            # (and the disk reserve) bounds them, evicting unneeded then least recently used.
             keep_out = wl.meta("hostset") and wl.meta("prune_outputs") == "no"
-            freed = wl.prune(u["id"], under=cache if keep_out else None, keep_pending_inputs=True)
+            freed = 0 if keep_out else wl.prune(u["id"], skip_under=cache)
             cap = float(os.environ.get("FFS_BENCH_CACHE_GB") or CACHE_CAP_GB) * 1e9
-            freed += trim_cache(cache, cap, wl.inputs_of()) if cache.is_dir() else 0
+            if cache.is_dir():
+                freed += trim_cache(cache, cap, wl.inputs_of(), disk_reserve_bytes(cache))
             if freed:
                 print(f"    pruned {freed / 1e6:.0f} MB", flush=True)
         n_done += 1
