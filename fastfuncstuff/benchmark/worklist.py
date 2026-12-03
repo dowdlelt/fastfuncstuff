@@ -156,6 +156,7 @@ class Worklist:
         known_checks: Iterable[str] | None = None,
         rerun_only: bool = False,
         prefer: Iterable[int] = (),
+        datasets: Iterable[str] = (),
     ) -> sqlite3.Row | None:
         """Atomically take the next pending unit (optionally of one check / dataset).
 
@@ -174,6 +175,9 @@ class Worklist:
         if dataset:
             where.append("dataset = ?")
             args.append(dataset)
+        if names_ds := list(datasets):  # e.g. the local-only datasets no other host has
+            where.append(f"dataset IN ({','.join('?' * len(names_ds))})")
+            args += names_ds
         if rerun_only:
             where.append("finished_at IS NOT NULL")
         if known_checks is not None:

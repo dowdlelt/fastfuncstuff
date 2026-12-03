@@ -47,6 +47,17 @@ def test_claims_round_robin_over_check_and_dataset(tmp_path):
     assert wl.claim_next(known_checks=["moco", "newcheck"])["check_name"] == "newcheck"
 
 
+def test_claims_can_be_limited_to_datasets(tmp_path):
+    """A host that alone has some datasets (Chronos: the local-only ones) runs just those,
+    leaving units other hosts take or have taken."""
+    wl = Worklist(tmp_path / "w.sqlite")
+    for ds in ("pub", "localA", "localB"):
+        wl.add_units("fwhm", ds, [({"sub": f"{i}"}, []) for i in range(2)])
+    got = [u["dataset"] for u in iter(lambda: wl.claim_next(datasets=["localA", "localB"]), None)]
+    assert sorted(got) == ["localA", "localA", "localB", "localB"]
+    assert wl.claim_next()["dataset"] == "pub"
+
+
 def test_new_check_first_unit_jumps_the_queue(tmp_path):
     wl = Worklist(tmp_path / "w.sqlite")
     for ds in ("dsA", "dsB", "dsC"):

@@ -230,6 +230,7 @@ def run(
     gpu_wait_s: float = 300.0,
     ffs_only: bool = False,
     rerun_only: bool = False,
+    datasets: tuple[str, ...] = (),
 ) -> int:
     import time
 
@@ -249,7 +250,11 @@ def run(
             continue
         cache = root / "cache"
         u = wl.claim_next(
-            check=check, known_checks=checks, rerun_only=rerun_only, prefer=cached_units(wl, cache)
+            check=check,
+            known_checks=checks,
+            rerun_only=rerun_only,
+            prefer=cached_units(wl, cache),
+            datasets=datasets,
         )
         if u is None:
             break
@@ -506,7 +511,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Score a cohort check across its finished units (warp_mni: pairwise label Dice "
         "in template space) for each of -datasets; writes cohort_*.json beside the units.",
     )
-    p.add_argument("-datasets", nargs="+", default=[], help="Dataset ids (with -plan).")
+    p.add_argument(
+        "-datasets",
+        nargs="+",
+        default=[],
+        help="Dataset ids: what -plan adds units for; with -run, only units of these.",
+    )
     p.add_argument(
         "-n",
         type=int,
@@ -682,6 +692,7 @@ def main(argv: list[str] | None = None) -> int:
             until=deadline_from(args.until),
             ffs_only=args.sides == "ffs",
             rerun_only=args.rerun_only,
+            datasets=tuple(args.datasets),
         )
     elif args.status:
         for r in wl.status():
