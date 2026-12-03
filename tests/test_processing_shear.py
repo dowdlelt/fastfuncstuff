@@ -545,3 +545,38 @@ def test_plan_reproduces_mm_rotation_on_anisotropic_voxels():
     Lt, bt = _reconstruct_pull(ax.long(), scl.double(), sft.double(), shape)
     torch.testing.assert_close(Lt[0], M[:3, :3], rtol=0, atol=1e-9)
     torch.testing.assert_close(bt[0], M[:3, 3], rtol=0, atol=1e-9)
+
+
+@pytest.mark.parametrize("mode", ["nn", "linear", "cubic", "quintic", "heptic", "wsinc5"])
+@pytest.mark.parametrize("nvol", [2, 12])
+def test_batched_cpu_shear_matches_per_volume(mode, nvol, monkeypatch):
+    """The CPU batched shear (Numba, one volume per thread, unrolled interior)
+    equals the per-volume shear for every mode, on both the per-volume kernel
+    and the small-batch row kernel; a degenerate lane comes back unmodified.
+    Measured at ~4e-7 relative (float32 accumulation vs the float64 row FIR)."""
+    import numba
+
+    from fastfuncstuff.processing import shear as S
+
+    monkeypatch.setattr(numba, "get_num_threads", lambda: 4)  # nvol=2 -> row kernel
+    nz, ny, nx = 18, 26, 22
+    g = torch.Generator().manual_seed(11)
+    src = torch.stack([_make_volume(nz, ny, nx, seed=s) for s in range(nvol)])
+    mats = []
+    for _ in range(nvol):
+        r = torch.randn(6, generator=g)
+        mats.append(_rigid_matrix(*(r[:3] * 0.7).tolist(), *(r[3:] * 1.5).tolist()))
+    M = torch.stack(mats)
+    out, valid = S.shear_resample_batched(src, M, (nz, ny, nx), mode)
+    assert bool(valid.all())
+    ref = torch.stack([S.shear_resample(src[i], M[i], (nz, ny, nx), mode) for i in range(nvol)])
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+
+    ax, scl, sft, _ = S.rigid_matrix_to_shears(M.double(), (nz, ny, nx))
+    a4, b4 = S.unpack_shear_ab(ax, scl)
+    from fastfuncstuff.processing.numba_kernels import shear4_batched_cpu
+
+    bad = torch.zeros(nvol, dtype=torch.bool)
+    bad[0] = True
+    kept = shear4_batched_cpu(src, ax, a4, b4, sft, ~bad, mode)
+    assert torch.equal(kept[0], src[0])

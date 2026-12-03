@@ -21,7 +21,12 @@ from torch import Tensor
 
 from fastfuncstuff.triton_key import install_triton_key_cache
 
-from .shear import fft_shear_rows_batched, rigid_matrix_to_shears, split_fourier_mode
+from .shear import (
+    fft_shear_rows_batched,
+    rigid_matrix_to_shears,
+    split_fourier_mode,
+    unpack_shear_ab,
+)
 
 # Triton hashes its whole installation on the first kernel launch of every
 # process (~1s).  Do this before any @triton.jit function can be launched.
@@ -157,11 +162,7 @@ def _shear_step_kernel(
     tl.store(outp + voff + idx, acc, mask=m)
 
 
-def _unpack_ab(ax: Tensor, scl: Tensor) -> tuple[Tensor, Tensor]:
-    """Vectorized fr_gpu_unpack: (ax,scl) -> per-step (a,b). ax (B,4), scl (B,4,3)."""
-    a = torch.where(ax == 0, scl[..., 1], scl[..., 0])  # x:scl1 else scl0
-    b = torch.where(ax == 0, scl[..., 2], torch.where(ax == 1, scl[..., 2], scl[..., 1]))
-    return a, b
+_unpack_ab = unpack_shear_ab
 
 
 @triton.jit

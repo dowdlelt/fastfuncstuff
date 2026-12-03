@@ -971,6 +971,47 @@ def _single_axis_plan(matrix: Tensor, shape: tuple[int, int, int]):
     return None
 
 
+def unpack_shear_ab(ax: Tensor, scl: Tensor) -> tuple[Tensor, Tensor]:
+    """Vectorized fr_gpu_unpack: (ax,scl) -> per-step (a,b). ax (B,4), scl (B,4,3)."""
+    a = torch.where(ax == 0, scl[..., 1], scl[..., 0])  # x:scl1 else scl0
+    b = torch.where(ax == 0, scl[..., 2], torch.where(ax == 1, scl[..., 2], scl[..., 1]))
+    return a, b
+
+
+def batched_shear_available(device: torch.device, mode: str) -> bool:
+    """Whether :func:`shear_resample_batched` runs ``mode`` on ``device``."""
+    if device.type == "cuda":
+        try:
+            from .shear_triton import shear_resample_triton  # noqa: F401
+        except Exception:
+            return False
+        return True
+    return device.type == "cpu" and not split_fourier_mode(mode)[0]
+
+
+def shear_resample_batched(
+    sources: Tensor, matrices: Tensor, shape: tuple[int, int, int], mode: str
+) -> tuple[Tensor, Tensor]:
+    """Batched rigid resample by 4 shears: fused Triton on CUDA, Numba on the CPU.
+
+    sources: (B,nz,ny,nx). matrices: (B,4,4) voxel-index pull matrices. Returns
+    (out, valid (B,)); volumes with a degenerate decomposition come back
+    unmodified for the caller to resample another way. The CPU path runs each
+    volume's four shears on one thread (see numba_kernels._shear4_per_volume).
+    """
+    if sources.device.type == "cuda":
+        from .shear_triton import shear_resample_triton
+
+        return shear_resample_triton(sources, matrices, shape, mode)
+    from .numba_kernels import shear4_batched_cpu
+
+    # float64 plan: the decomposition is float64 anyway, so keep its digits.
+    ax, scl, sft, valid = rigid_matrix_to_shears(matrices.to(torch.float64), shape)
+    a4, b4 = unpack_shear_ab(ax, scl)
+    out = shear4_batched_cpu(sources, ax, a4, b4, sft, valid, mode)
+    return out.to(sources.dtype), valid
+
+
 def shear_resample(
     source: Tensor, matrix: Tensor, shape: tuple[int, int, int], mode: str
 ) -> Tensor | None:

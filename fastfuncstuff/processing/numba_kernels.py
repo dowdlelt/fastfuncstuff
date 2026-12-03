@@ -1036,6 +1036,234 @@ def shear_1d_cpu(vol: Tensor, dim: int, shifts: Tensor, weights: Tensor) -> Tens
     return torch.from_numpy(out)
 
 
+# ---------------------------------------------------------------------------
+# Batched 4-shear rigid resample (the CPU twin of shear_triton)
+# ---------------------------------------------------------------------------
+# Mode ids match shear_triton._MODE_ID; 0 is nearest (floor) for completeness.
+SHEAR_MODE_ID = {"nn": 0, "linear": 1, "cubic": 2, "quintic": 4, "heptic": 5, "wsinc5": 72}
+
+
+_f32 = np.float32
+
+
+@njit(inline="always")
+def _shear_row_weights(x, mode, w):
+    """AFNI floor-kernel weights at fraction ``x`` in [0, 1) into ``w``; returns the
+    first tap offset and the tap count. Same polynomials as shear_triton."""
+    x2m1 = x * x - 1.0
+    x2m4 = x * x - 4.0
+    x2m9 = x * x - 9.0
+    if mode == 5:
+        w[0] = x * x2m1 * x2m4 * (x - 3.0) * (4.0 - x) * 0.0001984126984
+        w[1] = x * x2m1 * (x - 2.0) * x2m9 * (x - 4.0) * 0.001388888889
+        w[2] = x * (x - 1.0) * x2m4 * x2m9 * (4.0 - x) * 0.004166666667
+        w[3] = x2m1 * x2m4 * x2m9 * (x - 4.0) * 0.006944444444
+        w[4] = x * (x + 1.0) * x2m4 * x2m9 * (4.0 - x) * 0.006944444444
+        w[5] = x * x2m1 * (x + 2.0) * x2m9 * (x - 4.0) * 0.004166666667
+        w[6] = x * x2m1 * x2m4 * (x + 3.0) * (4.0 - x) * 0.001388888889
+        w[7] = x * x2m1 * x2m4 * x2m9 * 0.0001984126984
+        return -3, 8
+    if mode == 4:
+        w[0] = x * x2m1 * (2.0 - x) * (x - 3.0) * 0.008333333
+        w[1] = x * x2m4 * (x - 1.0) * (x - 3.0) * 0.041666667
+        w[2] = x2m4 * x2m1 * (3.0 - x) * 0.083333333
+        w[3] = x * x2m4 * (x + 1.0) * (x - 3.0) * 0.083333333
+        w[4] = x * x2m1 * (x + 2.0) * (3.0 - x) * 0.041666667
+        w[5] = x * x2m1 * x2m4 * 0.008333333
+        return -2, 6
+    if mode == 2:
+        w[0] = -x * (x - 1.0) * (x - 2.0) * 0.16666666666
+        w[1] = 3.0 * (x + 1.0) * (x - 1.0) * (x - 2.0) * 0.16666666666
+        w[2] = -3.0 * x * (x + 1.0) * (x - 2.0) * 0.16666666666
+        w[3] = x * (x + 1.0) * (x - 1.0) * 0.16666666666
+        return -1, 4
+    if mode == 1:
+        w[0] = 1.0 - x
+        w[1] = x
+        return 0, 2
+    if mode == 0:
+        w[0] = 1.0
+        return 0, 1
+    for t in range(10):  # wsinc5, raw, taps -4..5
+        d = abs(x - (t - 4))
+        pd = math.pi * d
+        sc = math.sin(pd) / pd if d > 0.01 else 1.0 - 1.6449341 * d * d
+        mx = 0.19999 * d
+        w[t] = sc * (
+            0.4243801
+            + 0.4973406 * math.cos(math.pi * mx)
+            + 0.0782793 * math.cos(2.0 * math.pi * mx)
+        )
+    return -4, 10
+
+
+@njit(inline="always")
+def _shift_row(src, dst, n, af, mode, w):
+    """dst[p] = src[p - af] along one contiguous row, zero outside [0, n).
+
+    The shift is constant along the row, so the weights are evaluated once and the
+    interior, where every tap is in range, runs without bounds checks.
+    """
+    nsh = -af
+    fl = math.floor(nsh)
+    x = nsh - fl
+    if not (abs(fl) < n + 16):  # wholly outside (or non-finite): AFNI's zero-fill
+        for p in range(n):
+            dst[p] = 0.0
+        return
+    ia = int(fl)
+    if x == 0.0:  # integer shift: move, don't interpolate
+        for p in range(n):
+            q = p + ia
+            dst[p] = src[q] if 0 <= q < n else 0.0
+        return
+    klo, nt = _shear_row_weights(x, mode, w)
+    off = ia + klo
+    p0 = min(n, max(0, -off))
+    p1 = max(p0, min(n, n - off - nt + 1))
+    for p in range(p0):
+        acc = 0.0
+        for t in range(nt):
+            q = p + off + t
+            if 0 <= q < n:
+                acc += w[t] * src[q]
+        dst[p] = acc
+    # Interior. A literal tap count with the weights in float32 locals lets LLVM
+    # unroll and vectorise across p: 3.8x over the generic loop (8.8 -> 2.3 ns per
+    # output, heptic). Heptic (the default) and wsinc5 get their own loops.
+    if nt == 8:
+        w0, w1, w2, w3 = _f32(w[0]), _f32(w[1]), _f32(w[2]), _f32(w[3])
+        w4, w5, w6, w7 = _f32(w[4]), _f32(w[5]), _f32(w[6]), _f32(w[7])
+        for p in range(p0, p1):
+            q = p + off
+            dst[p] = (
+                w0 * src[q] + w1 * src[q + 1] + w2 * src[q + 2] + w3 * src[q + 3]
+                + w4 * src[q + 4] + w5 * src[q + 5] + w6 * src[q + 6] + w7 * src[q + 7]
+            )  # fmt: skip
+    elif nt == 10:
+        w0, w1, w2, w3, w4 = _f32(w[0]), _f32(w[1]), _f32(w[2]), _f32(w[3]), _f32(w[4])
+        w5, w6, w7, w8, w9 = _f32(w[5]), _f32(w[6]), _f32(w[7]), _f32(w[8]), _f32(w[9])
+        for p in range(p0, p1):
+            q = p + off
+            dst[p] = (
+                w0 * src[q] + w1 * src[q + 1] + w2 * src[q + 2] + w3 * src[q + 3]
+                + w4 * src[q + 4] + w5 * src[q + 5] + w6 * src[q + 6] + w7 * src[q + 7]
+                + w8 * src[q + 8] + w9 * src[q + 9]
+            )  # fmt: skip
+    else:
+        for p in range(p0, p1):
+            acc = 0.0
+            q = p + off
+            for t in range(nt):
+                acc += w[t] * src[q + t]
+            dst[p] = acc
+    for p in range(p1, n):
+        acc = 0.0
+        for t in range(nt):
+            q = p + off + t
+            if 0 <= q < n:
+                acc += w[t] * src[q]
+        dst[p] = acc
+
+
+@njit(inline="always")
+def _shear_plane(v, ax, a, b, s, mode, outer, rin, rout, w):
+    """One shear step on the rows of ``v`` that share outer index ``outer``.
+
+    ``outer`` is z for x- and y-shears and y for z-shears, so the inner loops walk
+    the contiguous x axis and a strided row's neighbours share cache lines.
+    """
+    nz, ny, nx = v.shape
+    cx, cy, cz = 0.5 * (nx - 1), 0.5 * (ny - 1), 0.5 * (nz - 1)
+    if ax == 0:
+        k = outer
+        for j in range(ny):
+            _shift_row(v[k, j], rout, nx, a * (j - cy) + b * (k - cz) + s, mode, w)
+            for i in range(nx):
+                v[k, j, i] = rout[i]
+    elif ax == 1:
+        k = outer
+        for i in range(nx):
+            for j in range(ny):
+                rin[j] = v[k, j, i]
+            _shift_row(rin, rout, ny, a * (i - cx) + b * (k - cz) + s, mode, w)
+            for j in range(ny):
+                v[k, j, i] = rout[j]
+    else:
+        j = outer
+        for i in range(nx):
+            for k in range(nz):
+                rin[k] = v[k, j, i]
+            _shift_row(rin, rout, nz, a * (i - cx) + b * (j - cy) + s, mode, w)
+            for k in range(nz):
+                v[k, j, i] = rout[k]
+
+
+@njit(parallel=True, cache=True)
+def _shear4_per_volume(out, ax, a, b, s, mode, valid):
+    """All four steps of each volume on one thread: the volume stays in cache
+    between steps, and a thread never waits on another (niimath's -moco layout)."""
+    B, nz, ny, nx = out.shape
+    nmax = max(nx, ny, nz)
+    for bi in prange(B):  # ty: ignore[not-iterable]
+        if not valid[bi]:
+            continue
+        rin = np.empty(nmax, dtype=out.dtype)
+        rout = np.empty(nmax, dtype=out.dtype)
+        w = np.empty(10, dtype=np.float64)
+        v = out[bi]
+        for step in range(4):
+            axs = ax[bi, step]
+            nouter = ny if axs == 2 else nz
+            for o in range(nouter):
+                _shear_plane(v, axs, a[bi, step], b[bi, step], s[bi, step], mode, o, rin, rout, w)
+
+
+@njit(parallel=True, cache=True)
+def _shear_step_rows(out, ax, a, b, s, mode, valid, step):
+    """One step across every (volume, plane): for batches too small to fill the
+    threads one volume each."""
+    B, nz, ny, nx = out.shape
+    nmax = max(nx, ny, nz)
+    nouter = max(ny, nz)
+    for task in prange(B * nouter):  # ty: ignore[not-iterable]
+        bi = task // nouter
+        o = task - bi * nouter
+        axs = ax[bi, step]
+        if not valid[bi] or o >= (ny if axs == 2 else nz):
+            continue
+        rin = np.empty(nmax, dtype=out.dtype)
+        rout = np.empty(nmax, dtype=out.dtype)
+        w = np.empty(10, dtype=np.float64)
+        _shear_plane(out[bi], axs, a[bi, step], b[bi, step], s[bi, step], mode, o, rin, rout, w)
+
+
+def shear4_batched_cpu(
+    sources: Tensor, ax: Tensor, a: Tensor, b: Tensor, s: Tensor, valid: Tensor, mode: str
+) -> Tensor:
+    """Apply per-volume 4-shear plans to ``sources`` (B, nz, ny, nx) on the CPU.
+
+    ``ax``/``a``/``b``/``s`` are (B, 4) as shear_triton unpacks them. Volumes with
+    ``valid`` False come back unmodified, as from the Triton kernel's caller.
+    """
+    out = sources.detach().contiguous().numpy().copy()
+    args = (
+        ax.to(torch.int64).contiguous().numpy(),
+        a.to(torch.float64).contiguous().numpy(),
+        b.to(torch.float64).contiguous().numpy(),
+        s.to(torch.float64).contiguous().numpy(),
+        SHEAR_MODE_ID[mode],
+        valid.contiguous().numpy(),
+    )
+    with numba_threads():
+        if out.shape[0] >= numba.get_num_threads():
+            _shear4_per_volume(out, *args)
+        else:
+            for step in range(4):
+                _shear_step_rows(out, *args, step)
+    return torch.from_numpy(out)
+
+
 @njit(inline="always")
 def _hex_cell_energy_and_scatter(xd, yd, zd, b, k, j, i, nz, ny, nx, cut, gx, gy, gz):
     """Evaluate one hexahedron cell; if it exceeds ``cut``, scatter 0.5*dE/dF to corners."""

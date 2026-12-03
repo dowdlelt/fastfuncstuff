@@ -43,7 +43,13 @@ from .affine import (  # noqa: E402
 )
 from .cost import _separable_smooth_3d, lpa_correlation  # noqa: E402
 from .interp import _separable_resample_3d, no_gather_compile, warp_image  # noqa: E402
-from .shear import FOURIER_POLY, shear_resample, split_fourier_mode  # noqa: E402
+from .shear import (  # noqa: E402
+    FOURIER_POLY,
+    batched_shear_available,
+    shear_resample,
+    shear_resample_batched,
+    split_fourier_mode,
+)
 
 try:  # Triton kernel is CUDA-only; absence must not break CPU/MPS installs
     from .shear_triton import shear_resample_triton
@@ -746,16 +752,17 @@ def batched_gn_estimate(
     p2m_batched_fn=params_to_matrix_batched,
     support_corners: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Gauss-Newton WLS for a whole batch of volumes at once (Triton shears).
+    """Gauss-Newton WLS for a whole batch of volumes at once (batched shears).
 
     Identical normal-equation math to ``gauss_newton_rigid`` — only the resample
-    is the fused shear kernel, applied to all volumes per iteration. Volumes
+    is the batched shear (Triton on CUDA, Numba on the CPU), applied to the
+    still-active volumes each iteration. Volumes
     start from identity (or ``init_params`` for a coarse-to-fine refine pass) and
     converge independently: once a volume's step is below threshold its update is
     frozen, and the loop ends when all have converged.
 
     Args:
-        sources: (B, nz, ny, nx) source volumes on the (CUDA) device.
+        sources: (B, nz, ny, nx) source volumes.
         base_flat: (N,) flattened base. weight_flat_1d: (N,) weights.
         WJ: (6, N) weighted Jacobian. JtWJ: (6, 6) full normal matrix.
         init_params: optional (B,12) starting params (default: identity).
@@ -765,7 +772,7 @@ def batched_gn_estimate(
         (params (B,12), n_iters (B,), invalid (B,)) — ``invalid`` flags volumes
         whose shear decomposition was ever degenerate (caller re-runs those).
     """
-    assert shear_resample_triton is not None, "batched estimation needs the Triton shear"
+    assert batched_shear_available(sources.device, interp), "no batched shear here"
     B = sources.shape[0]
     device, dtype = sources.device, sources.dtype
     N = base_flat.numel()
@@ -784,7 +791,7 @@ def batched_gn_estimate(
     def support_weights(mats: Tensor) -> tuple[Tensor, dict[int, Tensor]]:
         """(B, N) weights with unsupported voxels removed, and each affected
         volume's own normal matrix (index -> 6x6)."""
-        w = weight_flat_1d[None].expand(B, N)
+        w = weight_flat_1d[None].expand(mats.shape[0], N)
         own: dict[int, Tensor] = {}
         if support_corners is None:
             return w, own
@@ -793,7 +800,7 @@ def batched_gn_estimate(
             return w, own
         rows = leave.nonzero(as_tuple=True)[0]
         ones = torch.ones((rows.numel(), *shape), device=device, dtype=dtype)
-        sup, _ = shear_resample_triton(ones, mats[rows], shape, "linear")
+        sup, _ = shear_resample_batched(ones, mats[rows], shape, "linear")
         w = w.clone()
         for r, sv in zip(rows.tolist(), _supported(sup.reshape(rows.numel(), N)), strict=True):
             w_r, JtWJ_r = _support_restricted(weight_flat_1d, WJ, JtWJ, sv)
@@ -802,18 +809,26 @@ def batched_gn_estimate(
                 own[r] = JtWJ_r
         return w, own
 
+    all_rows = torch.arange(B, device=device)
     for it in range(max_iter):
-        mats = p2m_batched_fn(params)  # (B,4,4)
-        warped, valid = shear_resample_triton(sources, mats, shape, interp)
+        # Converged volumes are frozen, so resample only the active ones: late
+        # iterations carry a handful of stragglers, not the whole batch.
+        rows = all_rows if bool(active.all()) else active.nonzero(as_tuple=True)[0]
+        mats = p2m_batched_fn(params[rows])  # (A,4,4)
+        warped, valid_a = shear_resample_batched(sources[rows], mats, shape, interp)
+        valid = torch.ones(B, dtype=torch.bool, device=device)
+        valid[rows] = valid_a
         invalid = invalid | ~valid
-        w_b, own = support_weights(mats)
-        residual = w_b * (base_flat[None] - warped.reshape(B, N))
-        JtWr = residual @ WJ.t()  # (B,6)
-        dp = _normal_solve(normal_solve, JtWr.t()).t().to(dtype)  # (B,6)
+        w_a, own = support_weights(mats)
+        residual = w_a * (base_flat[None] - warped.reshape(rows.numel(), N))
+        JtWr = residual @ WJ.t()  # (A,6)
+        dp_a = _normal_solve(normal_solve, JtWr.t()).t().to(dtype)  # (A,6)
         for r, JtWJ_r in own.items():
-            dp[r] = _trust_step(
+            dp_a[r] = _trust_step(
                 _normal_solve(_prepare_normal_solve(JtWJ_r, device, dtype), JtWr[r]).to(dtype)
             )
+        dp = torch.zeros(B, 6, device=device, dtype=dtype)
+        dp[rows] = dp_a
 
         # only update active, validly-decomposed volumes
         upd = (active & valid).unsqueeze(1).to(dtype)
@@ -833,10 +848,10 @@ def batched_gn_estimate(
         # A supplied initializer is a fitted result from the previous stage. Retain
         # it volume by volume where the attempted fine solve finishes worse. The
         # ordinary one-pass path avoids these two extra resamples entirely.
-        incumbent_warped, incumbent_valid = shear_resample_triton(
+        incumbent_warped, incumbent_valid = shear_resample_batched(
             sources, p2m_batched_fn(incumbent), shape, interp
         )
-        candidate_warped, candidate_valid = shear_resample_triton(
+        candidate_warped, candidate_valid = shear_resample_batched(
             sources, p2m_batched_fn(params), shape, interp
         )
         w_inc, _ = support_weights(p2m_batched_fn(incumbent))
@@ -1440,19 +1455,18 @@ def resample_timeseries(
         # det still 1).
         det = plinalg.det(matrices_batch[:, :3, :3].cpu().double())
         rigid = (det - 1).abs() < 1e-6
-        use_triton = (
-            config.use_shear and device.type == "cuda" and shear_resample_triton is not None
+        use_batched_shear = config.use_shear and batched_shear_available(
+            device, config.final_interp
         )
         if config.use_shear and not bool(rigid.all()):
             aligned_batch = apply_affine_interp_batched(
                 sources_batch, matrices_batch, poly_final, vol_shape, zero_outside=True
             )
-        elif use_triton:
-            # Fused Triton shears (AFNI THD_rota_vol), batched over the whole
-            # chunk — ~250x the general resampler. Volumes with a degenerate
-            # decomposition (valid=False, essentially never) get the general
-            # resampler instead.
-            aligned_batch, valid = shear_resample_triton(
+        elif use_batched_shear:
+            # Batched shears (AFNI THD_rota_vol): fused Triton on CUDA, one volume
+            # per thread on the CPU. Volumes with a degenerate decomposition
+            # (valid=False, essentially never) get the general resampler instead.
+            aligned_batch, valid = shear_resample_batched(
                 sources_batch, matrices_batch, vol_shape, config.final_interp
             )
             if not bool(valid.all()):
@@ -1474,7 +1488,7 @@ def resample_timeseries(
                         )
                     aligned_batch[j] = w
         elif config.use_shear:
-            # CPU/MPS shear path (no Triton): per-volume gather shears.
+            # MPS / Fourier shear path: per-volume shears.
             outs = []
             for j in range(len(resample_indices)):
                 w = shear_resample(
@@ -1725,15 +1739,14 @@ def moco(
     homo_coords = _build_homo_coords(vol_shape, device, dtype)
     N = homo_coords.shape[1]
 
-    # Whole-batch GN via the fused Triton shear: every volume independent
-    # (chain_init off), plain WLS, CUDA + Triton available. Falls back to the
-    # per-volume loop for masked/twopass/lpa/quad/CPU/warm-start cases.
+    # Whole-batch GN via the batched shear (Triton on CUDA, Numba on the CPU):
+    # every volume independent (chain_init off), plain WLS. Falls back to the
+    # per-volume loop for lpa/quad/warm-start/MPS/CPU-Fourier cases.
     batched_eligible = (
         config.cost == "wls"
         and config.use_shear
         and not config.chain_init
-        and device.type == "cuda"
-        and shear_resample_triton is not None
+        and batched_shear_available(device, config.interp)
     )
 
     # Compute mask for efficient resampling (skip zero-weight voxels).
