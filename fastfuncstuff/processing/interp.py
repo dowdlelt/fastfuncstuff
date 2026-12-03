@@ -1394,6 +1394,15 @@ def _separable_resample_3d(
     # bounded (and makes the kernel affordable on MPS/CPU and auto-padded grids).
     # The channel count scales the slab, so shrink the chunk to match.
     chunk = max(1, _resample_chunk_size(M, ntaps, device) // n_ch)
+    if device.type == "cpu" and dtype == torch.float32 and not needs_grad and use_floor:
+        # The fused kernel: weights, taps and contraction per point; no tables, no
+        # planes, no compile warm-up (so no gate to feed).
+        from .numba_kernels import separable_resample_cpu
+
+        result[..., idx] = separable_resample_cpu(
+            source, xin, yin, zin, kernel_name, _wsinc5_params()
+        )
+        return result.reshape((n_ch, *out_shape) if batched else out_shape)
     gather_contract = _get_gather_contract(device)  # compiled once eager time pays for it
     # On the CPU one call can be the whole job: ffs_allineate's final wsinc5 is a
     # single 21 s eager call in a fresh process, so a gate checked once per call

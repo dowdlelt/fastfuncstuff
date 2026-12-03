@@ -2703,3 +2703,159 @@ def acf_lm_fit(r, y, w, b0, c0, starts, n_iter):  # pragma: no cover - compiled
                 out[v, 2] = c
                 out[v, 3] = cur
     return out
+
+
+# kernel ids for separable_resample_cpu (the names interp._KERNELS uses)
+SEPARABLE_KERNEL_IDS = {"wsinc5": 0, "cubic": 1, "quintic": 2, "heptic": 3}
+
+
+@njit(inline="always")
+def _separable_taps(fx, kid, irad, wrad, wcut, hamming, ck, sk, w):  # pragma: no cover - compiled
+    """One axis's tap weights at fraction ``fx`` in [0, 1), into ``w``: interp's
+    _wsinc5_taps / _cubic_kernel / _quintic_kernel / _heptic_kernel, in float64.
+
+    wsinc5 without a taper cut takes three trig calls per axis, not three per tap: with
+    k the tap offset, sin(pi (fx - k)) = (-1)^k sin(pi fx), and the window's
+    cos(pi (fx - k) / wrad) is angle addition on ``ck``/``sk`` = cos/sin(pi k / wrad)."""
+    if kid == 0:
+        nt = 2 * irad
+        tot = 0.0
+        fast = wcut == 0.0
+        spf = math.sin(math.pi * fx) if fast else 0.0
+        ca = math.cos(math.pi * fx / wrad) if fast else 0.0
+        sa = math.sin(math.pi * fx / wrad) if fast else 0.0
+        for j in range(nt):
+            k = j - (irad - 1)
+            u = fx - k
+            d = abs(u)
+            if fast:
+                if d < 1e-7:
+                    w[j] = 1.0
+                else:
+                    sinc = (-spf if k & 1 else spf) / (math.pi * u)
+                    c = ca * ck[j] + sa * sk[j]  # cos(pi d / wrad); d > 0, so the window applies
+                    if hamming:
+                        w[j] = sinc * (0.53836 + 0.46164 * c)
+                    else:
+                        w[j] = sinc * (0.4243801 + 0.4973406 * c + 0.0782793 * (2.0 * c * c - 1.0))
+                tot += w[j]
+                continue
+            sinc = 1.0 if d < 1e-7 else math.sin(math.pi * d) / (math.pi * d)
+            xw = d / wrad
+            win = 1.0
+            if xw > wcut:
+                arg = math.pi * (xw - wcut) / (1.0 - wcut)
+                if hamming:
+                    win = 0.53836 + 0.46164 * math.cos(arg)
+                else:
+                    win = 0.4243801 + 0.4973406 * math.cos(arg) + 0.0782793 * math.cos(2.0 * arg)
+            w[j] = sinc * win
+            tot += w[j]
+        tot = max(tot, 1e-10)
+        for j in range(nt):
+            w[j] /= tot
+        return nt
+    x = fx
+    if kid == 1:
+        w[0] = -x * (x - 1) * (x - 2) / 6.0
+        w[1] = 3 * (x + 1) * (x - 1) * (x - 2) / 6.0
+        w[2] = -3 * x * (x + 1) * (x - 2) / 6.0
+        w[3] = x * (x + 1) * (x - 1) / 6.0
+        return 4
+    x2 = x * x
+    x2m1 = x2 - 1.0
+    x2m4 = x2 - 4.0
+    if kid == 2:
+        w[0] = x * x2m1 * (2.0 - x) * (x - 3.0) * 0.008333333
+        w[1] = x * x2m4 * (x - 1.0) * (x - 3.0) * 0.041666667
+        w[2] = x2m4 * x2m1 * (3.0 - x) * 0.083333333
+        w[3] = x * x2m4 * (x + 1.0) * (x - 3.0) * 0.083333333
+        w[4] = x * x2m1 * (x + 2.0) * (3.0 - x) * 0.041666667
+        w[5] = x * x2m1 * x2m4 * 0.008333333
+        return 6
+    x2m9 = x2 - 9.0
+    w[0] = x * x2m1 * x2m4 * (x - 3.0) * (4.0 - x) * 0.0001984126984
+    w[1] = x * x2m1 * (x - 2.0) * x2m9 * (x - 4.0) * 0.001388888889
+    w[2] = x * (x - 1.0) * x2m4 * x2m9 * (4.0 - x) * 0.004166666667
+    w[3] = x2m1 * x2m4 * x2m9 * (x - 4.0) * 0.006944444444
+    w[4] = x * (x + 1.0) * x2m4 * x2m9 * (4.0 - x) * 0.006944444444
+    w[5] = x * x2m1 * (x + 2.0) * x2m9 * (x - 4.0) * 0.004166666667
+    w[6] = x * x2m1 * x2m4 * (x + 3.0) * (4.0 - x) * 0.001388888889
+    w[7] = x * x2m1 * x2m4 * x2m9 * 0.0001984126984
+    return 8
+
+
+@njit(parallel=True, cache=True)
+def _separable_resample_kernel(
+    src, xs, ys, zs, kid, irad, wrad, wcut, hamming, ck, sk, out
+):  # pragma: no cover
+    nch, nz, ny, nx = src.shape
+    npt = xs.shape[0]
+    blk = 1024  # scratch per block of points: an allocation per point costs more than its taps
+    for bi in prange((npt + blk - 1) // blk):
+        wx = np.empty(42)
+        wy = np.empty(42)
+        wz = np.empty(42)
+        ix = np.empty(42, np.int64)
+        for p in range(bi * blk, min(npt, (bi + 1) * blk)):
+            _separable_point(
+                src, xs, ys, zs, p, kid, irad, wrad, wcut, hamming, ck, sk, wx, wy, wz, ix, out
+            )
+
+
+@njit(inline="always")
+def _separable_point(
+    src, xs, ys, zs, p, kid, irad, wrad, wcut, hamming, ck, sk, wx, wy, wz, ix, out
+):  # pragma: no cover
+    nch, nz, ny, nx = src.shape
+    xb = math.floor(xs[p])
+    yb = math.floor(ys[p])
+    zb = math.floor(zs[p])
+    nt = _separable_taps(xs[p] - xb, kid, irad, wrad, wcut, hamming, ck, sk, wx)
+    _separable_taps(ys[p] - yb, kid, irad, wrad, wcut, hamming, ck, sk, wy)
+    _separable_taps(zs[p] - zb, kid, irad, wrad, wcut, hamming, ck, sk, wz)
+    lo = 1 - nt // 2  # first tap offset from the floor: -(H - 1)
+    for j in range(nt):
+        ix[j] = min(max(int(xb) + lo + j, 0), nx - 1)
+    for ch in range(nch):
+        acc = 0.0
+        for t in range(nt):
+            zz = min(max(int(zb) + lo + t, 0), nz - 1)
+            sxy = 0.0
+            for u in range(nt):
+                yy = min(max(int(yb) + lo + u, 0), ny - 1)
+                sx = 0.0
+                for v in range(nt):
+                    sx += src[ch, zz, yy, ix[v]] * wx[v]
+                sxy += sx * wy[u]
+            acc += sxy * wz[t]
+        out[ch, p] = acc
+
+
+def separable_resample_cpu(
+    source: Tensor, xs: Tensor, ys: Tensor, zs: Tensor, kernel_name: str,
+    wsinc5: tuple[int, float, float, bool],
+) -> Tensor:  # fmt: skip
+    """``interp._separable_resample_3d``'s gather on the CPU without autograd, in one
+    pass per point: floor, tap weights, clamped taps and the three-pass contraction
+    (X, then Y, then accumulate Z, AFNI's wsinc5p order). The torch route builds
+    (points, ntaps) weight and index tables and either materialises an (ntaps, ntaps)
+    plane per z-tap (eager) or pays seconds of compile warm-up per process; this does
+    neither. Weights and sums in float64, so it differs from the float32 torch route
+    at the 1e-6 relative level. ``wsinc5`` is interp's (irad, wrad, wcut, hamming).
+    ``source`` (nz, ny, nx) or (C, nz, ny, nx); returns (M,) or (C, M)."""
+    batched = source.dim() == 4
+    src = source.detach().contiguous().numpy()
+    if not batched:
+        src = src[None]
+    out = np.empty((src.shape[0], xs.shape[0]), dtype=src.dtype)
+    irad, wrad, wcut, hamming = wsinc5
+    angle = np.pi * np.arange(-(int(irad) - 1), int(irad) + 1) / float(wrad)
+    _with_threads(
+        _separable_resample_kernel, src,
+        *(t.detach().contiguous().numpy() for t in (xs, ys, zs)),
+        SEPARABLE_KERNEL_IDS[kernel_name], int(irad), float(wrad), float(wcut), bool(hamming),
+        np.cos(angle), np.sin(angle), out,
+    )  # fmt: skip
+    res = torch.from_numpy(out)
+    return res if batched else res[0]

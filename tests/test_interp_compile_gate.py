@@ -52,10 +52,11 @@ def _is_compiled(fn) -> bool:
 
 
 def _resample(nx: int = 24) -> None:
-    """One wsinc5 resample of an nx^3 volume, through the gather path."""
-    src = torch.randn(nx, nx, nx)
+    """One wsinc5 resample of an nx^3 volume, through the gather path (float64: the
+    CPU float32 forward resample is a numba kernel and never meets the gate)."""
+    src = torch.randn(nx, nx, nx, dtype=torch.float64)
     zz, yy, xx = torch.meshgrid(
-        *(torch.arange(nx, dtype=torch.float32) + 0.3 for _ in range(3)), indexing="ij"
+        *(torch.arange(nx, dtype=torch.float64) + 0.3 for _ in range(3)), indexing="ij"
     )
     interp._separable_resample_3d(src, xx, yy, zz, "wsinc5")
 
@@ -253,9 +254,9 @@ class TestRegateWithinOneCall:
         and switching mid-call must not change the result."""
         monkeypatch.setattr(interp, "_REGATE_MIN_POINTS", 1000)
         nx = 24
-        src = torch.randn(nx, nx, nx)
+        src = torch.randn(nx, nx, nx, dtype=torch.float64)  # float32 takes the numba kernel
         zz, yy, xx = torch.meshgrid(
-            *(torch.arange(nx, dtype=torch.float32) + 0.3 for _ in range(3)), indexing="ij"
+            *(torch.arange(nx, dtype=torch.float64) + 0.3 for _ in range(3)), indexing="ij"
         )
         monkeypatch.setenv("FFS_NWARP_NO_COMPILE", "1")
         eager = interp._separable_resample_3d(src, xx, yy, zz, "wsinc5")
