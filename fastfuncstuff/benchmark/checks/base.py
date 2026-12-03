@@ -347,7 +347,9 @@ class Check:
             return image, also
         out = []
         for i, src in enumerate((image, *also)):
-            dst = work / f"input{i}_trim{k}.nii.gz"
+            # Uncompressed: gzip was the whole cost (HiHiFaces run, 12-03: 117 s as .nii.gz,
+            # 4.8 s as .nii); the copy is regenerable and pruned once scored.
+            dst = work / f"input{i}_trim{k}.nii"
             timed(["3dTcat", "-overwrite", "-prefix", str(dst),
                    f"{src}[0..{n - k - 1}]"], work, log)  # fmt: skip
             res.artifacts.append((dst, "regenerable"))
