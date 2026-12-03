@@ -270,3 +270,16 @@ def test_harvest_files_an_old_run_so_a_new_unit_reuses_it(tmp_path, monkeypatch)
     )  # fmt: skip
     assert prov["store"] == "hit" and int(counter.read_text()) == 1
     assert out.read_text() == "cba" and t is not None
+
+
+def test_harvest_skips_a_run_whose_input_was_pruned(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(refstore, "version_of", lambda cmd: "v-test")
+    work = tmp_path / "units" / "slicetime" / "ds" / "unit000001"
+    work.mkdir(parents=True)
+    (work / "ref.txt").write_text("x")
+    (work / "commands.log").write_text(
+        f"$ 3dTshift -prefix {work / 'ref.txt'} /gone/cache/in.nii.gz\n# wall 2.0 s\n"
+    )
+    got = refstore.harvest([tmp_path / "units"], tmp_path / "store", threads=1)
+    assert got == {"stored": 0, "present": 0, "skipped": 1}

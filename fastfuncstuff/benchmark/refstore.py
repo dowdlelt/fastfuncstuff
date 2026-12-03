@@ -419,6 +419,11 @@ def harvest(roots: list[Path], store: Path, threads: int | None = None) -> dict[
                     counts["skipped"] += 1
                     continue
                 key, norm = ref_key(cmd, outs, work, version_of(cmd), work, env_of(cmd))
+                if any(t.startswith("/") for t in norm[1:]):
+                    # an input that is gone (a pruned download) would key on its bare path,
+                    # which no live run produces
+                    counts["skipped"] += 1
+                    continue
                 if lookup(store, key) is not None:
                     counts["present"] += 1
                     continue
