@@ -1166,37 +1166,43 @@ def _shift_row(src, dst, n, af, mode, w):
         dst[p] = acc
 
 
-@njit(inline="always")
+@njit(cache=True)
 def _shear_plane(v, ax, a, b, s, mode, outer, rin, rout, w):
-    """One shear step on the rows of ``v`` that share outer index ``outer``.
+    """One shear step on the rows of ``v`` (a contiguous volume) that share outer
+    index ``outer``.
 
-    ``outer`` is z for x- and y-shears and y for z-shears, so the inner loops walk
-    the contiguous x axis and a strided row's neighbours share cache lines.
+    ``outer`` is z for x- and y-shears and y for z-shears, so consecutive rows
+    are x-neighbours and a strided row's reads share cache lines. One call site
+    for the inlined row shift: three (one per axis) ran ~10% faster but took the
+    two kernels' cold compile from 7 s to 46 s, which every fresh install pays.
     """
     nz, ny, nx = v.shape
     cx, cy, cz = 0.5 * (nx - 1), 0.5 * (ny - 1), 0.5 * (nz - 1)
-    if ax == 0:
-        k = outer
-        for j in range(ny):
-            _shift_row(v[k, j], rout, nx, a * (j - cy) + b * (k - cz) + s, mode, w)
-            for i in range(nx):
-                v[k, j, i] = rout[i]
-    elif ax == 1:
-        k = outer
-        for i in range(nx):
-            for j in range(ny):
-                rin[j] = v[k, j, i]
-            _shift_row(rin, rout, ny, a * (i - cx) + b * (k - cz) + s, mode, w)
-            for j in range(ny):
-                v[k, j, i] = rout[j]
-    else:
-        j = outer
-        for i in range(nx):
-            for k in range(nz):
-                rin[k] = v[k, j, i]
-            _shift_row(rin, rout, nz, a * (i - cx) + b * (j - cy) + s, mode, w)
-            for k in range(nz):
-                v[k, j, i] = rout[k]
+    nrow = ny if ax == 0 else nx
+    n = nx if ax == 0 else (ny if ax == 1 else nz)
+    for r in range(nrow):
+        if ax == 0:  # rows (outer=k, j)
+            af = a * (r - cy) + b * (outer - cz) + s
+            for t in range(n):
+                rin[t] = v[outer, r, t]
+        elif ax == 1:  # rows (outer=k, i)
+            af = a * (r - cx) + b * (outer - cz) + s
+            for t in range(n):
+                rin[t] = v[outer, t, r]
+        else:  # rows (outer=j, i)
+            af = a * (r - cx) + b * (outer - cy) + s
+            for t in range(n):
+                rin[t] = v[t, outer, r]
+        _shift_row(rin, rout, n, af, mode, w)
+        if ax == 0:
+            for t in range(n):
+                v[outer, r, t] = rout[t]
+        elif ax == 1:
+            for t in range(n):
+                v[outer, t, r] = rout[t]
+        else:
+            for t in range(n):
+                v[t, outer, r] = rout[t]
 
 
 @njit(parallel=True, cache=True)
