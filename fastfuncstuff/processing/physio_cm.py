@@ -227,15 +227,18 @@ def _derange(G: int, rng) -> np.ndarray:
 
 def _null(Ys, times, start, tr, device, band, n, rng) -> np.ndarray:
     """Best alias statistic after each of ``n`` derangements of the excitation times,
-    all scored in one batched pass. A derangement keeps the run's mean rate, so every
-    deranged clock has the same alias set as ``start``."""
+    all scored in one batched pass. Permuting each alias phase's columns keeps the
+    derangement independent of the arbitrary ``mid`` reference in :func:`excitation_phase`
+    and preserves exact invariance for volume-locked signals."""
     G = times.shape[1]
-    A = len(complete_aliases(times, start, tr, band))
+    base = _alias_phases(times, start, tr, band)
+    A = len(base)
     if n == 0 or A == 0:
         return np.zeros(1)
     phases = []
     for _ in range(n):
-        q = _alias_phases(times, start[:, _derange(G, rng)], tr, band)
+        perm = _derange(G, rng)
+        q = [x[:, perm] for x in base]
         phases += q + [2 * x for x in q]
     a = _alignments(Ys, phases, device).reshape(n, 2, A)
     return (a[:, 0] + a[:, 1]).max(1)
@@ -285,8 +288,19 @@ def detect(
     if not answers:
         return ConstantModulusDetection(False, None, "none", float("nan"), 0.0, 0.0, 0.0, 0.0,
                                         float("nan"))  # fmt: skip
-    pulsed = [a for a in answers if a["a2"] > a["hnull"]] or answers
-    kept = max(pulsed, key=lambda a: a["stat"] - a["null"].max())
+    pulsed = [a for a in answers if a["a2"] > a["hnull"]]
+    if pulsed:
+        # Rank candidates that pass the harmonic control by the dimensionless product of
+        # their two signal-to-null ratios (slice-time and second-harmonic), so both tests
+        # are on the same scale regardless of G or TR: a slow/respiratory impostor that
+        # barely clears hnull cannot override a true heartbeat with a strong 2nd harmonic.
+        kept = max(
+            pulsed,
+            key=lambda a: (a["stat"] / max(float(a["null"].max()), 1e-12))
+            * (a["a2"] / max(a["hnull"], 1e-12)),
+        )
+    else:
+        kept = max(answers, key=lambda a: a["stat"] - a["null"].max())
     # Bonferroni over the starts tried: more derangements of the KEPT start, not the
     # other starts' nulls -- a start that is no heartbeat (drift the same in every
     # slice) survives derangement, and its high null rejected correct picks (69 of 171 runs).

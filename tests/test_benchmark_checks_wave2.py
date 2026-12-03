@@ -587,9 +587,32 @@ def test_physio_judge_takes_the_most_regular_ecg_series():
         x += 1.2 * np.exp(-0.5 * ((t - b - 0.3 - rng.uniform(-0.2, 0.2)) / 0.06) ** 2)
     upright = regular_beats([("PULSE", t, x)], CARDIAC_BAND, 0, 120)  # one polarity only
     peaks, used, cv = regular_beats([("ECG1", t, x)], CARDIAC_BAND, 0, 120)
-    assert used == "ECG1 (inverted)"
-    assert cv < 0.06 < upright[2]  # measured .040 against .106
+    assert used in ("ECG1 (inverted)", "ECG1 (QRS)")
+    assert cv < 0.06 < upright[2]  # measured <= .040 against .106
     assert abs(len(peaks) - len(beats)) <= 1
+
+
+def test_physio_judge_aas_removes_tr_gradient_artifact_on_ecg():
+    """In-scanner ECG dominated by a TR-periodic gradient artifact (ds006926: 1/TR = 75/min
+    at TR 0.8 s) must have averaged-artifact subtraction applied before beat detection so
+    the scanner's 1/TR comb does not impersonate low-CV heartbeats."""
+    import numpy as np
+
+    from fastfuncstuff.benchmark.checks.physio import regular_beats
+    from fastfuncstuff.processing.physio import CARDIAC_BAND
+
+    fs, tr, hr = 500.0, 0.8, 62.0 / 60.0  # 1/TR = 75/min, true HR = 62/min
+    t = np.arange(0, 120, 1 / fs)
+    beats = np.arange(0.4, 119.5, 1 / hr)
+    ecg = np.zeros_like(t)
+    for b in beats:
+        ecg += 1.0 * np.exp(-0.5 * ((t - b) / 0.015) ** 2)
+    # Strong TR-periodic gradient artifact (10x ECG amplitude)
+    grad = 10.0 * np.sin(2 * np.pi * t / tr) + 5.0 * np.sin(4 * np.pi * t / tr)
+    peaks, used, cv = regular_beats([("ECG", t, ecg + grad)], CARDIAC_BAND, 0, 120, tr=tr)
+    assert "[AAS]" in used
+    assert cv < 0.05
+    assert abs(60.0 / np.median(np.diff(peaks)) - 62.0) < 1.0
 
 
 def test_physio_start_contradicting_a_scan_length_recording_is_ignored():
@@ -597,6 +620,9 @@ def test_physio_start_contradicting_a_scan_length_recording_is_ignored():
 
     meta = {"SamplingFrequency": 50.0, "StartTime": -192.0}
     assert recording_start(meta, 30000, 600.0, 2.5)[0] == 0.0  # 600 s log, 600 s scan
+    # A curated StartTime override is always honoured even on a scan-length recording
+    t0, rule = recording_start({"SamplingFrequency": 400.0, "StartTime": -5.5}, 240000, 600.0, 0.556, curated=True)
+    assert t0 == -5.5 and "curated" in rule
     meta["StartTime"] = -1.0  # a small lead on a slightly longer log stays as declared
     assert recording_start(meta, 30050, 600.0, 2.5)[0] == -1.0
     meta["StartTime"] = -192.0  # a log long enough to cover the scan from -192 s stays

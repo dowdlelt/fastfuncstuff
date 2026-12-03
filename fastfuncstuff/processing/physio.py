@@ -1303,12 +1303,13 @@ def _shuffled_alignment(Ys, times, phase, offsets, tr, device, n: int, rng) -> n
     G = phase.shape[1]
     if n == 0 or not offsets:
         return np.zeros(n)
+    base = [sgn * phase + 2 * np.pi * k * times / tr for sgn, k in offsets.values()]
     phases = []
     for _ in range(n):
         perm = rng.permutation(G)
         while np.any(perm == np.arange(G)):
             perm = rng.permutation(G)
-        phases += [sgn * phase[:, perm] + 2 * np.pi * k * times / tr for sgn, k in offsets.values()]
+        phases += [x[:, perm] for x in base]
     return slice_alignments(Ys, phases, device).reshape(n, len(offsets)).max(1)
 
 
@@ -1507,8 +1508,14 @@ def _refine_cardiac(
     t_r, x_r = traces.series(resp_from, uniform=True)
     t_r, x_r, resp_avoid = _resp_input(resp_from, t_r, x_r, tr)
     _, rf, _ = peak_rate(t_r, x_r, RESP_BAND, avoid=resp_avoid)
-    phi_r = cycle_phase(t_r, x_r, rf)
-    resp_phase = np.interp(times.ravel(), t_r, phi_r).reshape(times.shape)
+    # Only project out respiratory phase when read from a phase image: magnitude-only
+    # respiration is unreliable at long TR and can lock onto the aliased heartbeat
+    # (HR - k/TR inside RESP_BAND), projecting the heartbeat itself out of _cardiac_voxels.
+    if resp_from == "phase":
+        phi_r = cycle_phase(t_r, x_r, rf)
+        resp_phase = np.interp(times.ravel(), t_r, phi_r).reshape(times.shape)
+    else:
+        resp_phase = None
     avoid = cardiac_avoid(tr, float(np.median(rf)))
     host, idx = _cardiac_voxels(
         magnitude[..., :nt], slice_times, tr, mask, resp_phase, REFINE_HIGHPASS_HZ
@@ -1533,9 +1540,16 @@ def _refine_cardiac(
                     band=CARDIAC_BAND, shuffles=SLICE_PERMUTATIONS,
                     controls=HARMONIC_CONTROLS, gram=half_grams[0] + half_grams[1])  # fmt: skip
         cm_tried, cm_phases = list(cm.tried), list(cm.tried_phase)
-        if not cm.found:
+        cm_found, cm_method, cm_direct = cm.found, "constant_modulus", None
+        if not cm_found and cm.phase is not None and 1.0 / (2.0 * tr) > CARDIAC_BAND[1]:
+            # Unaliased across the full cardiac band (TR < 0.25 s, e.g. ds004645): check
+            # direct harmonic coupling on cm.phase before paying for the fallback ICA path.
+            cm_direct = direct_harmonic_coupling(traces.times, traces.magnitude, cm.phase)
+            if cm_direct[0] > cm_direct[2] and cm_direct[1] > cm_direct[2]:
+                cm_found, cm_method = True, "direct_harmonic"
+        if not cm_found:
             del half_grams
-        if cm.found and cm.phase is not None:
+        if cm_found and cm.phase is not None:
             fits = _voxel_fits(Ys, cm.phase, device)
             n_vox = int(sum(Y.shape[0] for Y in Ys))
             Ys = halves = []
@@ -1553,7 +1567,7 @@ def _refine_cardiac(
                 tried_phase=cm_phases, alignment=cm.statistic, alignment_null=cm.floor,
                 harmonic=cm.harmonic, harmonic_null=cm.harmonic_null, testable=True,
                 resolvability=slice_resolvability(slice_times, tr),
-                method="constant_modulus", phase=cm.phase,
+                method=cm_method, phase=cm.phase, direct=cm_direct,
             )  # fmt: skip
 
     def judge(start: np.ndarray):
