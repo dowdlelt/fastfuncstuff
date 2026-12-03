@@ -169,13 +169,13 @@ CACHE_CAP_GB = 150.0  # FFS_BENCH_CACHE_GB; atlas01 had 749 GB free on 2026-12-0
 
 def disk_reserve_bytes(path: Path) -> float:
     """Free space a run leaves on the filesystem: FFS_BENCH_DISK_RESERVE_GB, else the larger
-    of 50 GB and 5% of the disk (a policy, not a measurement: the 12-03 EPYC run filled its
-    1.5 TB disk and died in sqlite mid-write; a run should pause well before that)."""
+    of 10 GB and 2% of the disk (a policy, not a measurement: the 12-03 EPYC run filled its
+    1.5 TB disk and died in sqlite mid-write; 50 GB / 5% stopped a Mac with 23 GB free)."""
     import shutil
 
     if env := os.environ.get("FFS_BENCH_DISK_RESERVE_GB"):
         return float(env) * 1e9
-    return max(50e9, 0.05 * shutil.disk_usage(path).total)
+    return max(10e9, 0.02 * shutil.disk_usage(path).total)
 
 
 def disk_low(path: Path) -> str | None:
