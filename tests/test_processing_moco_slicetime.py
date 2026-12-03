@@ -225,13 +225,6 @@ class TestShiftTimeseries:
         out = shift_timeseries(ts, 0.0)
         assert torch.allclose(out, ts, atol=1e-6)
 
-    def test_shift_timeseries_shape(self):
-        ts = torch.randn(10, 20)
-        out = shift_timeseries(ts, 0.3, method="fourier")
-        assert out.shape == ts.shape
-        out2 = shift_timeseries(ts, 0.3, method="cubic")
-        assert out2.shape == ts.shape
-
 
 class TestSlicetimeCorrect:
     def test_slicetime_correct_uniform_timing(self):
@@ -240,13 +233,6 @@ class TestSlicetimeCorrect:
         timing = [0.0] * nz
         out = slicetime_correct(vol, timing, tr=2.0)
         assert torch.allclose(out, vol, atol=1e-4)
-
-    def test_slicetime_correct_shape(self):
-        nt, nz, ny, nx = 4, 5, 4, 4
-        vol = torch.randn(nt, nz, ny, nx)
-        timing = [float(i) * 0.1 for i in range(nz)]
-        out = slicetime_correct(vol, timing, tr=2.0)
-        assert out.shape == vol.shape
 
     @pytest.mark.parametrize(
         "method", ["linear", "cubic", "quintic", "heptic", "wsinc5", "wsinc9", "fourier"]

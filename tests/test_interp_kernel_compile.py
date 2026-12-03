@@ -56,6 +56,7 @@ def test_gate_is_shut_until_the_gather_compiles():
     assert _get_kernel_fn(_cubic_kernel, CPU) is _cubic_kernel
 
 
+@pytest.mark.slow  # 19s; shares the compiled_gather warm-up
 def test_an_eager_sentinel_is_not_mistaken_for_a_compile(compiled_gather):
     """A failed compile stores the eager function; presence alone must not open
     the gate, or the weights would compile on a build where compile is broken."""
@@ -63,12 +64,14 @@ def test_an_eager_sentinel_is_not_mistaken_for_a_compile(compiled_gather):
     assert _get_kernel_fn(_cubic_kernel, CPU) is _cubic_kernel
 
 
+@pytest.mark.slow  # 58s compile, charged to whichever compiled_gather test runs first
 @pytest.mark.parametrize("kernel", [_cubic_kernel, _quintic_kernel, _heptic_kernel])
 def test_polynomial_kernels_are_bit_identical(kernel, compiled_gather):
     frac = torch.rand(50_000)
     assert torch.equal(_axis_weights(kernel, frac), kernel(frac))
 
 
+@pytest.mark.slow  # ~0s here, but pays the compiled_gather warm-up when first
 def test_wsinc5_matches_eager_to_float32_rounding(compiled_gather):
     """Not bit-identical: inductor reassociates the sinc/window chain. ~2 ulp."""
     frac = torch.rand(50_000)
@@ -77,6 +80,7 @@ def test_wsinc5_matches_eager_to_float32_rounding(compiled_gather):
     assert float((got - expected).abs().max()) < 1e-6
 
 
+@pytest.mark.slow  # ~0s here, but pays the compiled_gather warm-up when first
 @pytest.mark.parametrize("radius,taps", [("3", 6), ("9", 18), ("5", 10)])
 def test_wsinc5_radius_env_is_honoured_after_compiling(
     radius, taps, compiled_gather, clean_wsinc5_env
@@ -97,6 +101,7 @@ def test_wsinc5_radius_env_is_honoured_after_compiling(
     assert float((got - expected).abs().max()) < 1e-6
 
 
+@pytest.mark.slow  # ~0s here, but pays the compiled_gather warm-up when first
 def test_differentiable_weights_stay_eager(compiled_gather):
     frac = torch.rand(4096, requires_grad=True)
     out = _axis_weights(_cubic_kernel, frac)

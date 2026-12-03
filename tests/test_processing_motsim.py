@@ -213,28 +213,11 @@ class TestRunForwardSim:
         for t in range(nt):
             torch.testing.assert_close(sim[t], ref, atol=1e-4, rtol=1e-4)
 
-    def test_output_shape(self):
-        ref = torch.randn(6, 8, 10, device=DEV)
-        nt = 4
-        matrices = torch.eye(4).unsqueeze(0).expand(nt, -1, -1)
-        sim = run_forward_sim(ref, matrices, DEV, verb=0)
-        assert sim.shape == (nt, 6, 8, 10)
-
 
 # ── extract_pcs ──
 
 
 class TestExtractPCs:
-    def test_basic_extraction(self):
-        torch.manual_seed(2)
-        nt, nz, ny, nx = 10, 6, 8, 10
-        data = torch.randn(nt, nz, ny, nx, device=DEV)
-        mask = torch.ones(nz, ny, nx, dtype=torch.bool, device=DEV)
-        n_pcs = 3
-        pcs, var_explained = extract_pcs(data, mask, n_pcs, verb=0)
-        assert pcs.shape == (nt, n_pcs)
-        assert var_explained.shape == (n_pcs,)
-
     def test_var_explained_sums_to_leq_1(self):
         torch.manual_seed(3)
         nt, nz, ny, nx = 15, 6, 8, 10

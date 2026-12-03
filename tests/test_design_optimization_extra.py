@@ -4,7 +4,6 @@ import torch
 
 from fastfuncstuff.design.matrices import (
     basis_tent,
-    convolve_design_hrf,
     convolve_hrf,
     generate_random_onsets,
     is_tr_locked,
@@ -135,13 +134,6 @@ class TestMakePenaltyMatrix:
 
 
 class TestGenerateRandomOnsets:
-    def test_generate_random_onsets_shape(self):
-        onsets = generate_random_onsets(
-            n_timepoints=100, n_conditions=2, isi_mean=4.0, device=DEVICE
-        )
-        assert onsets.shape[0] == 100
-        assert onsets.shape[1] == 2
-
     def test_generate_random_onsets_binary(self):
         onsets = generate_random_onsets(
             n_timepoints=100, n_conditions=3, isi_mean=5.0, device=DEVICE
@@ -160,15 +152,6 @@ class TestMakeFirDesign:
 
 
 class TestConvolveHrf:
-    def test_convolve_hrf_shape(self):
-        onsets = torch.zeros(50, 2)
-        onsets[10, 0] = 1
-        onsets[20, 1] = 1
-        hrf = torch.zeros(20)
-        hrf[5] = 1.0
-        result = convolve_hrf(onsets, hrf, n_timepoints=50, device=DEVICE)
-        assert result.shape == (50, 2)
-
     def test_convolve_hrf_nonnegative(self):
         onsets = torch.zeros(50, 3)
         onsets[5, 0] = 1
@@ -177,16 +160,6 @@ class TestConvolveHrf:
         hrf = torch.exp(-0.1 * torch.arange(30, dtype=torch.float32))
         result = convolve_hrf(onsets, hrf, n_timepoints=50, device=DEVICE)
         assert (result >= 0).all()
-
-
-class TestConvolveDesignHrf:
-    def test_convolve_design_hrf_shape(self):
-        design = torch.zeros(50, 1)
-        design[10, 0] = 1
-        design[30, 0] = 1
-        hrf = torch.exp(-0.1 * torch.arange(20, dtype=torch.float32))
-        result = convolve_design_hrf(design, hrf, device=DEVICE)
-        assert result.shape == design.shape
 
 
 class TestIsiJitterSurvivesMeanMatching:

@@ -146,7 +146,9 @@ def test_a_non_finite_step_stops_only_that_voxel(monkeypatch):
     assert calls[1] == V  # the NaN really went in
     assert torch.isfinite(got).all()
     others = [v for v in range(V) if v != 3]
-    np.testing.assert_allclose(got[:, others], want[:, others], rtol=0, atol=0)
+    # Not bit-equal: once voxel 3 drops out the others solve as a batch of V-1,
+    # which reorders the BLAS reductions. Measured 4.4e-16 at worst (float64 ULPs).
+    np.testing.assert_allclose(got[:, others], want[:, others], rtol=0, atol=1e-12)
     obj_got, obj_want = got[:, 3].abs().sum(), want[:, 3].abs().sum()
     assert obj_want <= obj_got <= obj_want * 1.05
 

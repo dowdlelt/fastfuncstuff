@@ -41,6 +41,7 @@ def _make_synthetic(nz=20, ny=32, nx=32, readout=0.5, device="cpu"):
     return true, field, [up, down]
 
 
+@pytest.mark.slow  # 18s
 def test_field_recovery():
     true, field, scans = _make_synthetic()
     cfg = T.BlipflipConfig(
@@ -578,6 +579,7 @@ def test_unwrap_pe_moves_the_slab_and_zero_fills():
     assert still == [0, 1, 2, 3, 4, 5, 6, 0, 0]
 
 
+@pytest.mark.slow  # 12s
 def test_unwrap_recovers_the_field_where_only_one_blip_aliased():
     """Only blip_up's edge tissue left the FOV; saying so should beat guessing symmetric."""
     nz, big, nx, ro, lo = 16, 40, 28, 0.5, 4

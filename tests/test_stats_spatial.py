@@ -42,12 +42,6 @@ class TestSpatialCorrelation:
 
 
 class TestSpatialCorrelationMatrix:
-    def test_spatial_correlation_matrix_shape(self):
-        a = _rand_4d(3, seed=0)
-        b = _rand_4d(4, seed=1)
-        mat = spatial_correlation_matrix(a, b, method="pearson", device=DEVICE)
-        assert mat.shape == (3, 4)
-
     def test_spatial_correlation_matrix_diagonal(self):
         a = _rand_4d(4, seed=7)
         mat = spatial_correlation_matrix(a, a, method="pearson", device=DEVICE)

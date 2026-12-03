@@ -115,6 +115,7 @@ class TestOptiwarpFoldGuard:
         r = _opti(pair, total_sigma=0.0, fold_guard=0.0, fold_aware_best=False)
         assert int((r.jacobian <= 0).sum()) > 0
 
+    @pytest.mark.slow  # 13s
     def test_guard_removes_the_folding(self, pair):
         r = _opti(pair, total_sigma=0.0)
         assert int((r.jacobian <= 0).sum()) == 0
@@ -140,6 +141,7 @@ class TestOptiwarpFoldGuard:
         assert int((low.jacobian <= 0).sum()) == 0
         assert low.cost < safe.cost, "guarded low regularization should fit better"
 
+    @pytest.mark.slow  # 13s
     def test_records_that_it_intervened(self, pair):
         assert _opti(pair, total_sigma=0.0).levels[0].damped_iters > 0
 

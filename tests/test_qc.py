@@ -422,6 +422,7 @@ def test_column_roles_without_groups():
     assert checks.column_roles(info) == ["drift", "task", "nuisance"]
 
 
+@pytest.mark.slow  # 44s
 def test_blipflip_cli_writes_distortion_qc(tmp_path):
     """ffs_blipflip -qc: an animated pair (raw vs corrected) and the field map, with
     correction bringing the blips together on a pair with a known field."""

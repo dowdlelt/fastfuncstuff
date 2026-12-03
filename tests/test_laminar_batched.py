@@ -97,6 +97,7 @@ def _oracle_problem():
     return spec, y, u, rows, kernel
 
 
+@pytest.mark.slow  # 76s
 def test_width_rows_pads_instead_of_compiling_a_second_width():
     """A subset re-inversion must be able to reuse the full batch's compiled width.
 

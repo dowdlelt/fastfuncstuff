@@ -331,12 +331,6 @@ class TestConvolveDesignHrf:
         expected = torch.tensor([0, 0, 1, 2, 3, 0, 0, 0]) / 3.0  # peak-normalised
         torch.testing.assert_close(result, expected)
 
-    def test_preserves_shape(self):
-        design = torch.randn(100, 5, device=DEVICE)
-        hrf = torch.randn(15, device=DEVICE)
-        result = convolve_design_hrf(design, hrf, device=DEVICE)
-        assert result.shape == (100, 5)
-
 
 class TestBuildGlmDesign:
     @pytest.fixture

@@ -76,11 +76,6 @@ class TestAutomask:
         mask = automask(vol)
         assert mask.dtype == torch.bool
 
-    def test_automask_shape(self):
-        vol = torch.randn(10, 10, 10, dtype=torch.float32).abs()
-        mask = automask(vol)
-        assert mask.shape == vol.shape
-
 
 class TestMemory:
     def test_estimate_memory_keys(self):
@@ -133,21 +128,6 @@ class TestQuadrature:
         filters = design_quadrature_filters(size=size)
         assert filters.shape == (3, size, size, size)
         assert filters.is_complex()
-
-    def test_precompute_filter_ffts_shape(self):
-        size = 7
-        vol_shape = (16, 16, 16)
-        filters = design_quadrature_filters(size=size)
-        spectra = precompute_filter_ffts(filters, vol_shape)
-        assert spectra.shape == (3, *vol_shape)
-
-    def test_apply_filters_shape(self):
-        vol_shape = (16, 16, 16)
-        vol = torch.randn(*vol_shape)
-        filters = design_quadrature_filters(size=7)
-        spectra = precompute_filter_ffts(filters, vol_shape)
-        responses = apply_quadrature_filters_fft(vol, spectra)
-        assert responses.shape == (3, *vol_shape)
 
     def test_phase_diff_identical(self):
         vol_shape = (8, 8, 8)

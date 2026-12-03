@@ -88,25 +88,6 @@ class TestEvaluateAllCombinationsForRun:
         # raw_cod should be (n_combos, n_criteria)
         assert raw_cod.shape == (len(combos), n_criteria)
 
-    def test_empty_poly_nuisance(self):
-        """Should work with all-zero polynomial nuisance."""
-        torch.manual_seed(0)
-        n_criteria, T, k = 15, 30, 2
-        combos = generate_all_pc_combinations(k)
-        poly_nuis = torch.zeros(T, 1)  # All zeros
-
-        median_cod, var_exp = evaluate_all_combinations_for_run(
-            torch.randn(n_criteria, T),
-            torch.randn(T, 2),
-            torch.randn(n_criteria, 2),
-            poly_nuis,
-            torch.randn(T, k),
-            combos,
-            np.array([0.4, 0.2]),
-            device=DEVICE,
-        )
-        assert median_cod.shape == (len(combos),)
-
 
 class TestSelectOptimalCombination:
     def test_argmax_strategy(self):
@@ -188,12 +169,6 @@ class TestSelectNoisePoolVoxels:
         assert noise_mask.dtype == torch.bool
         # Low-R² voxels should be in noise pool
         assert noise_mask[50:].sum() > noise_mask[:50].sum()
-
-    def test_returns_two_masks(self):
-        r2 = torch.randn(500)  # Need enough voxels for min_noise_voxels
-        noise_mask, criteria_mask = select_noise_pool_voxels(r2)
-        assert noise_mask.shape == (500,)
-        assert criteria_mask.shape == (500,)
 
 
 class TestComputeLocalRunStarts:

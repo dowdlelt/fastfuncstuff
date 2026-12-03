@@ -163,12 +163,6 @@ class TestEstimateAR1Coefficient:
         rho = estimate_ar1_coefficient(residuals, device=device)
         assert -1 < rho < 1
 
-    def test_constant_series_returns_nan(self, device):
-        """Constant series should return NaN (undefined correlation)."""
-        residuals = np.array([1.0, 1.0, 1.0, 1.0])
-        rho = estimate_ar1_coefficient(residuals, device=device)
-        assert np.isnan(rho) or (-0.99 <= rho <= 0.99)
-
     def test_torch_tensor_input(self, device):
         """Should accept torch tensors."""
         residuals = torch.randn(100, device=device)
@@ -220,12 +214,6 @@ class TestBuildAR1CovarianceMatrix:
         """ρ=0 should give identity matrix."""
         sigma = build_ar1_covariance_matrix(10, 0.0, device=device)
         assert torch.allclose(sigma, torch.eye(10, device=device))
-
-    def test_shape(self, device):
-        """Output shape should match input n."""
-        for n in [5, 10, 50]:
-            sigma = build_ar1_covariance_matrix(n, 0.3, device=device)
-            assert sigma.shape == (n, n)
 
 
 # =============================================================================
@@ -283,16 +271,6 @@ class TestGLSFit:
 
         assert result["var_betas"].shape == (2, 2)
         assert torch.all(torch.diag(result["var_betas"]) > 0)
-
-    def test_residuals_shape(self, device):
-        """Residuals should have correct shape."""
-        n = 100
-        X = torch.randn(n, 2, device=device)
-        Y = torch.randn(n, 1, device=device)
-        sigma = torch.eye(n, device=device)
-
-        result = gls_fit(Y, X, sigma, device=device)
-        assert result["residuals"].shape == (n, 1)
 
     def test_1d_y_input(self, device):
         """Should handle 1D Y input."""

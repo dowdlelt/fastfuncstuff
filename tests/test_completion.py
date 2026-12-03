@@ -308,6 +308,7 @@ def test_zsh_escapes_the_characters_that_end_a_spec():
     assert "(lpa lpc)" in line
 
 
+@pytest.mark.slow  # 12s
 @pytest.mark.skipif(not shutil.which("zsh"), reason="zsh not available")
 def test_generated_zsh_loads_and_completes(tmp_path):
     parser = load_parser("fastfuncstuff.cli.deconvolve")

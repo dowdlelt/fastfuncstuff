@@ -306,6 +306,7 @@ def test_nodec_rounds_up_before_the_table_is_read():
     assert np.all(rounded == np.round(rounded))
 
 
+@pytest.mark.slow  # 23s
 def test_reml_clustsim_attaches_tables_and_survives_adjust_dof(tmp_path):
     """`ffs_reml -clustsim` puts AFNI-readable cluster tables in its own bucket.
 

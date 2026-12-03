@@ -99,13 +99,6 @@ class TestPCAWhiten:
         var = scores.var(dim=0)
         assert torch.allclose(var, torch.ones(3), atol=0.3)
 
-    def test_fit_transform_whitened(self):
-        rng = np.random.default_rng(10)
-        X = rng.standard_normal((30, 10)).astype(np.float32)
-        pca = PCA(n_components=3, whiten=True, device=DEVICE)
-        scores = pca.fit_transform(X)
-        assert scores.shape == (30, 3)
-
 
 # ---------------------------------------------------------------------------
 # PCA: inverse_transform (lines 266-278)

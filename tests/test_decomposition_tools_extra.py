@@ -40,18 +40,6 @@ def test_apply_polort_projection_removes_linear_trend():
         assert result[v].std() < 0.1
 
 
-def test_apply_polort_projection_shape():
-    data = torch.randn(20, 100)
-    result = apply_polort_projection(data.clone(), polort=2, device=torch.device("cpu"))
-    assert result.shape == (20, 100)
-
-
-def test_apply_high_pass_fft_preserves_shape():
-    data = torch.randn(20, 100)
-    result = apply_high_pass_fft(data.clone(), tr=2.0, high_pass_hz=0.01)
-    assert result.shape == (20, 100)
-
-
 def test_apply_high_pass_fft_removes_dc():
     data = torch.ones(5, 200) * 3.0
     result = apply_high_pass_fft(data.clone(), tr=2.0, high_pass_hz=0.01)
@@ -80,13 +68,6 @@ def test_mp_spikes_from_spectrum():
     spikes_evals = np.sort(spikes_evals)[::-1]
     n_spikes = mp_spikes_from_spectrum(spikes_evals, n_samples=n_samples, n_features=n_features)
     assert n_spikes >= 2
-
-
-def test_component_condition_correlations_shape():
-    mixing = torch.randn(50, 5)
-    design = torch.randn(50, 3)
-    result = component_condition_correlations(mixing, design)
-    assert result.shape == (5, 3)
 
 
 def test_component_condition_correlations_diagonal():

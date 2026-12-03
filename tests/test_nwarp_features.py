@@ -204,6 +204,7 @@ def test_gather_contract_dispatch_gating(monkeypatch):
         assert I._get_gather_contract(cpu) is I._gather_contract
 
 
+@pytest.mark.slow  # 51s
 def test_compiled_resample_matches_eager():
     """The torch.compile CPU path must produce the same values as eager."""
     try:

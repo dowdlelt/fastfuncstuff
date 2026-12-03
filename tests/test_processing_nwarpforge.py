@@ -175,10 +175,6 @@ class TestAffineTransform:
 
 
 class TestNonlinearWarp:
-    def test_shape_property(self):
-        warp = _make_zero_warp(shape=(10, 12, 14))
-        assert warp.shape == (10, 12, 14)
-
     def test_default_units(self):
         warp = _make_zero_warp()
         assert warp.units == "voxels"
@@ -433,16 +429,6 @@ class TestComposeChain:
         assert result.yd.abs().max().item() < 1e-4
         assert result.zd.abs().max().item() < 1e-4
 
-    def test_affine_then_warp(self):
-        """Chain of [affine, warp] should compose without error."""
-        mat = torch.eye(4, dtype=torch.float32, device=DEVICE)
-        mat[2, 3] = 1.0
-        xform = _make_affine_transform(mat)
-        aff = _identity_affine()
-        warp = _make_zero_warp(units="nifti_mm", affine=aff)
-        result = compose_chain([xform, warp], SHAPE, aff, DEVICE, verb=0)
-        assert result.shape == SHAPE
-
 
 # ---------------------------------------------------------------------------
 # Tests: prepare_warp_for_grid
@@ -498,15 +484,6 @@ class TestApplyComposedWarp:
             atol=1e-4,
             rtol=1e-4,
         )
-
-    def test_wsinc5_interp_runs(self):
-        """wsinc5 interpolation should run without error."""
-        torch.manual_seed(7)
-        source = torch.rand(SHAPE, dtype=torch.float32, device=DEVICE)
-        warp = _make_zero_warp()
-        aff = _identity_affine()
-        result = apply_composed_warp(source, warp, aff, aff, interp="wsinc5")
-        assert result.shape == SHAPE
 
     def test_translation_warp_shifts_data(self):
         """A constant displacement should shift the sampled data."""

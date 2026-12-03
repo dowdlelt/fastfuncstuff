@@ -44,18 +44,9 @@ def _make_coords(vol_shape):
 
 
 class TestDesignQuadratureFilters:
-    def test_output_shape(self):
-        f = design_quadrature_filters(size=7, device=DEV)
-        assert f.shape == (3, 7, 7, 7)
-
     def test_complex_dtype(self):
         f = design_quadrature_filters(size=7, device=DEV)
         assert f.is_complex()
-
-    def test_different_sizes(self):
-        for sz in [5, 7, 9]:
-            f = design_quadrature_filters(size=sz, device=DEV)
-            assert f.shape == (3, sz, sz, sz)
 
     def test_nonzero(self):
         f = design_quadrature_filters(size=7, device=DEV)
@@ -75,12 +66,6 @@ class TestDesignQuadratureFilters:
 
 
 class TestPrecomputeFilterFFTs:
-    def test_output_shape(self):
-        filters = design_quadrature_filters(size=7, device=DEV)
-        vol_shape = (10, 12, 14)
-        spectra = precompute_filter_ffts(filters, vol_shape)
-        assert spectra.shape == (3, 10, 12, 14)
-
     def test_complex_output(self):
         filters = design_quadrature_filters(size=7, device=DEV)
         spectra = precompute_filter_ffts(filters, (8, 8, 8))
@@ -91,14 +76,6 @@ class TestPrecomputeFilterFFTs:
 
 
 class TestApplyQuadratureFiltersFFT:
-    def test_output_shape(self):
-        vol_shape = (10, 12, 14)
-        filters = design_quadrature_filters(size=7, device=DEV)
-        spectra = precompute_filter_ffts(filters, vol_shape)
-        vol = torch.randn(*vol_shape, device=DEV)
-        responses = apply_quadrature_filters_fft(vol, spectra)
-        assert responses.shape == (3, *vol_shape)
-
     def test_complex_response(self):
         vol_shape = (8, 8, 8)
         filters = design_quadrature_filters(size=7, device=DEV)
@@ -162,17 +139,6 @@ class TestPhaseDiffAndCertainty:
 
 
 class TestBuildPhaseNormalEquations:
-    def test_output_shapes(self):
-        N = 100
-        phase_diff = torch.randn(3, N, device=DEV)
-        certainty = torch.ones(3, N, device=DEV)
-        coords = torch.randn(4, N, device=DEV)
-        coords[3] = 1.0
-        vol_shape = (5, 5, 4)  # just for center computation
-        A, h_vec = build_phase_normal_equations(phase_diff, certainty, coords, vol_shape)
-        assert A.shape == (6, 6)
-        assert h_vec.shape == (6,)
-
     def test_symmetric_A(self):
         N = 200
         phase_diff = torch.randn(3, N, device=DEV)

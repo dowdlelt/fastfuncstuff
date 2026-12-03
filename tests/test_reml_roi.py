@@ -116,6 +116,7 @@ def test_voxel_only_options_are_refused(study):
     assert "-clustsim" in res.stderr
 
 
+@pytest.mark.slow  # 13s
 def test_single_trials_per_roi_match_the_roi_mean_series(study):
     tmp_path, arr = study
     _reml(tmp_path, tmp_path / "run.nii.gz", "-atlas", str(tmp_path / "atlas.nii.gz"),
@@ -134,6 +135,7 @@ def test_single_trials_per_roi_match_the_roi_mean_series(study):
     np.testing.assert_allclose(got, want, rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.slow  # 14s
 def test_surface_data_with_a_surface_roi(tmp_path):
     from fastfuncstuff.io.freesurfer import write_label
     from fastfuncstuff.io.gifti import load_gifti_data, save_gifti_data
@@ -210,6 +212,7 @@ def test_xval_r2_lands_in_the_roi_table_and_matches_the_mean_series(two_runs):
     np.testing.assert_allclose(r2[0], want, rtol=1e-3, atol=1e-4)
 
 
+@pytest.mark.slow  # 11s
 def test_beta_cv_per_roi_matches_the_mean_series(two_runs):
     tmp_path, arrs = two_runs
     _two(tmp_path, "-atlas", str(tmp_path / "atlas.nii.gz"), "-Rbuck", str(tmp_path / "out"),

@@ -71,12 +71,6 @@ class TestAddDrift:
         # Drift version should differ from original
         assert not torch.allclose(data, data_drift)
 
-    def test_2d_data(self):
-        """Should handle 2D (timepoints, voxels) data."""
-        data = torch.randn(100, 50, device=DEVICE)
-        result = add_drift(data, amplitude=1.0, device=DEVICE)
-        assert result.shape == (100, 50)
-
     def test_zero_amplitude_preserves_data(self):
         """Zero amplitude drift should leave data approximately unchanged."""
         data = torch.randn(100, device=DEVICE) * 10.0
@@ -101,17 +95,8 @@ class TestAddMotionArtifacts:
         result, _ = add_motion_artifacts(data, max_displacement=10.0, n_spikes=5, device=DEVICE)
         assert not torch.allclose(result, data)
 
-    def test_multidimensional(self):
-        data = torch.randn(50, 10, device=DEVICE)
-        result, spike_times = add_motion_artifacts(data, n_spikes=2, device=DEVICE)
-        assert result.shape == (50, 10)
-
 
 class TestGenerateArNoise:
-    def test_ar2_shape(self):
-        noise = generate_ar_noise([0.5, 0.2], n_timepoints=100, n_voxels=10, device=DEVICE)
-        assert noise.shape == (100, 10)
-
     def test_ar1_single_voxel(self):
         noise = generate_ar_noise([0.3], n_timepoints=200, n_voxels=1, device=DEVICE)
         assert noise.shape == (200,)

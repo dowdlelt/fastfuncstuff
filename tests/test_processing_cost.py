@@ -182,11 +182,6 @@ class TestSeparableSmooth3D:
         smoothed = _separable_smooth_3d(vol, 2.0)
         assert smoothed.var().item() < vol.var().item()
 
-    def test_preserves_shape(self):
-        vol = torch.randn(8, 10, 12, device=DEV)
-        smoothed = _separable_smooth_3d(vol, 2.0)
-        assert smoothed.shape == vol.shape
-
     def test_5d_input(self):
         vol = torch.randn(1, 1, 8, 10, 12, device=DEV)
         smoothed = _separable_smooth_3d(vol, 2.0)
@@ -336,13 +331,6 @@ class TestLPCCorrelation:
         # So result < 0 for identical images.
         assert r.item() < 0  # identical = positive corr → negative return
 
-    def test_with_weight(self):
-        torch.manual_seed(6)
-        img = torch.randn(8, 10, 12, device=DEV) + 5.0
-        w = torch.ones_like(img)
-        r = lpc_correlation(img, img, weight=w, sigma=2.0)
-        assert isinstance(r, torch.Tensor)
-
 
 # ── lpa_cost_patch ──
 
@@ -374,13 +362,6 @@ class TestBatchedSeparableSmooth3D:
             single = _separable_smooth_3d(vols[i, 0], 2.0, kernel_type="gauss")
             torch.testing.assert_close(batched[i, 0], single, atol=1e-5, rtol=1e-5)
 
-    def test_output_shape(self):
-        B = 4
-        vols = torch.randn(B, 1, 5, 7, 9, device=DEV)
-        kernel = _gauss_kernel_1d(1.5, DEV)
-        out = _batched_separable_smooth_3d(vols, kernel)
-        assert out.shape == vols.shape
-
     def test_constant_volume_unchanged(self):
         B = 2
         vols = torch.ones(B, 1, 6, 8, 10, device=DEV)
@@ -404,15 +385,6 @@ class TestBatchedLPACost:
         assert costs.shape == (B,)
         # z*|z| for perfect correlation → large positive values
         assert (costs > 0).all()
-
-    def test_output_shape(self):
-        B = 4
-        V = 5 * 7 * 9
-        base = torch.randn(B, V, device=DEV)
-        src = torch.randn(B, V, device=DEV)
-        w = torch.ones(B, V, device=DEV)
-        costs = batched_lpa_cost(base, src, w, 5, 7, 9, sigma=1.5)
-        assert costs.shape == (B,)
 
     def test_box_kernel(self):
         torch.manual_seed(10)

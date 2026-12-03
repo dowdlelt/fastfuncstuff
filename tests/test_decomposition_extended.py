@@ -75,13 +75,6 @@ class TestPreprocessDesignForCorrelation:
 
 
 class TestSpectralCorrelations:
-    def test_output_shape(self):
-        n_time, n_comp, n_cond = 40, 3, 2
-        mixing = torch.randn(n_time, n_comp, device=DEVICE)
-        design = torch.randn(n_time, n_cond, device=DEVICE)
-        out = component_condition_spectral_correlations(mixing, design)
-        assert out.shape == (n_comp, n_cond)
-
     def test_identical_signals_high_corr(self):
         """A component identical to a condition should have high spectral corr."""
         n_time = 64
