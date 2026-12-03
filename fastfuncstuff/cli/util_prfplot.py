@@ -201,7 +201,7 @@ def _load_per_vertex(path: str, n_vertices: int) -> np.ndarray:
         values = np.asarray(load_gifti_data(path)[0])
         values = values[:, 0] if values.ndim == 2 else values
     elif lower.endswith((".mgz", ".mgh", ".nii", ".nii.gz")):
-        values = np.asarray(nib.load(path).dataobj).reshape(-1)  # ty: ignore[unresolved-attribute]
+        values = np.asarray(nib.load(path).dataobj).reshape(-1)  # ty: ignore[missing-attribute]
     elif lower.endswith(".annot"):
         values = nib.freesurfer.read_annot(path)[0]
         values = np.where(values < 0, 0, values + 1)  # unlabelled -> 0

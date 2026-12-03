@@ -576,7 +576,7 @@ def _design_builder(args, timing, files, n_t, tr, verbose):
         )
         return list(x.split(n_t, 0))
 
-    design_for.microtime_dt = dt  # ty: ignore[unresolved-attribute]
+    design_for.microtime_dt = dt  # ty: ignore[missing-attribute]
     return design_for
 
 

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-from scipy.spatial import cKDTree
+from scipy.spatial import KDTree
 
 try:
     from fastfuncstuff.surface.distance_triton import BrickIndex, brick_nearest
@@ -225,7 +225,7 @@ class MeshDistance:
         self.vertices = np.asarray(vertices, np.float64)
         self.faces = np.asarray(faces, np.int64)
         self.k = int(min(k, self.faces.shape[0]))
-        self.tree = cKDTree(self.vertices[self.faces].mean(1))
+        self.tree = KDTree(self.vertices[self.faces].mean(1))
 
     def __call__(
         self,

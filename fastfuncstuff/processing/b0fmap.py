@@ -51,9 +51,9 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from .blipflip import _NIFTI_AXIS_TO_TDIM
 from .cost import _separable_smooth_3d
 from .medic import PE_AXIS_MAP, field_to_displacement_pe, invert_displacement_pe
-from .blipflip import _NIFTI_AXIS_TO_TDIM
 
 __all__ = [
     "B0FieldResult",

@@ -2124,7 +2124,7 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
             bytes_per_point=batched_sample_bytes_per_point(ctx.interp, grad=True),
         )
 
-    fn.grad_batch_limit = grad_batch_limit  # ty: ignore[unresolved-attribute]
+    fn.grad_batch_limit = grad_batch_limit  # ty: ignore[missing-attribute]
     return fn
 
 

@@ -1343,7 +1343,7 @@ def _peek_run_length(run_file: str | Path) -> int | None:
             n_arrays = gifti_header(path).n_arrays
             return n_arrays if n_arrays > 1 else 1
         else:
-            shape = nib.load(str(path)).shape  # ty: ignore[unresolved-attribute]  # stub gap: FileBasedImage
+            shape = nib.load(str(path)).shape  # ty: ignore[missing-attribute]  # stub gap: FileBasedImage
         return int(shape[3]) if len(shape) > 3 else 1
     except Exception:
         return None
@@ -2665,7 +2665,7 @@ def _isal_gzip_writer(dst: Path):
     if os.environ.get("FFS_GZIP_LEVEL", "").strip():
         return None
     try:
-        from isal import igzip_threaded  # ty: ignore[unresolved-import]  # only present if installed
+        from isal import igzip_threaded  # only present if installed
     except ImportError:
         return None
     n_threads = max(1, resolve_cpu_threads()[0])

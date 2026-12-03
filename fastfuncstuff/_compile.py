@@ -129,7 +129,7 @@ def safe_compile(fn: Callable | None = None, **compile_kwargs: Any) -> Callable:
                 )
             return fn(*args, **kwargs)
 
-    wrapper._ffs_eager = fn  # ty: ignore[unresolved-attribute]  # escape hatch for tests
+    wrapper._ffs_eager = fn  # ty: ignore[missing-attribute]  # escape hatch for tests
     return wrapper
 
 
@@ -209,6 +209,6 @@ def compile_after_eager_time(
         state["eager_seconds"] += time.perf_counter() - start
         return result
 
-    wrapper._ffs_eager = fn  # ty: ignore[unresolved-attribute]
-    wrapper._ffs_compile_state = state  # ty: ignore[unresolved-attribute]
+    wrapper._ffs_eager = fn  # ty: ignore[missing-attribute]
+    wrapper._ffs_compile_state = state  # ty: ignore[missing-attribute]
     return wrapper

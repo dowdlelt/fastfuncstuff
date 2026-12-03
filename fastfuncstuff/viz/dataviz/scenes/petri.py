@@ -302,7 +302,7 @@ def _shade_cpu(chans, under, over, haze, dish, out, gamma, norm, filmk, tint, el
     dens, red, green, blue = chans[0], chans[1], chans[2], chans[3]
     films, nucs, flashes, opacities = chans[4], chans[5], chans[6], chans[7]
     lut = gamma.shape[0] - 1
-    for y in numba.prange(h):
+    for y in numba.prange(h):  # ty: ignore[not-iterable]  # numba prange
         sy = min(max((y + 0.5) * 0.5 - 0.5, 0.0), bh - 1.001)
         y0 = int(sy)
         fy = sy - y0

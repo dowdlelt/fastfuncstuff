@@ -23,7 +23,7 @@ wide ``(V, T)`` matrix; see the wiki's *Wide-matrix decompositions* principle.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -87,7 +87,7 @@ class Decomposition:
 
 
 @contextlib.contextmanager
-def _no_tf32() -> Iterator[None]:
+def _no_tf32() -> Generator[None]:
     """A Gram is a sum of ~10^6 products; TF32's 10-bit mantissa is not enough."""
     saved = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False

@@ -62,8 +62,8 @@ def _fit_bsds_backend(sessions, n_states, **kwargs) -> DynamicStatesResult:
 def _fit_osl_backend(sessions, n_states, model_kind: str, **kwargs) -> DynamicStatesResult:
     """Best-effort adapter for osl-dynamics HMM / DyNeMo (lazy import)."""
     try:
-        from osl_dynamics.data import Data  # ty: ignore[unresolved-import]
-        from osl_dynamics.inference import modes  # ty: ignore[unresolved-import]
+        from osl_dynamics.data import Data  # ty: ignore[import-not-found]
+        from osl_dynamics.inference import modes  # ty: ignore[import-not-found]
     except ImportError as exc:  # pragma: no cover - depends on optional install
         raise ImportError(
             "osl backends need osl-dynamics: `pip install osl-dynamics` "
@@ -75,7 +75,7 @@ def _fit_osl_backend(sessions, n_states, model_kind: str, **kwargs) -> DynamicSt
     n_channels = time_major[0].shape[1]
 
     if model_kind == "hmm":
-        from osl_dynamics.models.hmm import Config, Model  # ty: ignore[unresolved-import]
+        from osl_dynamics.models.hmm import Config, Model  # ty: ignore[import-not-found]
 
         config = Config(
             n_states=n_states,
@@ -88,7 +88,7 @@ def _fit_osl_backend(sessions, n_states, model_kind: str, **kwargs) -> DynamicSt
             n_epochs=kwargs.get("n_epochs", 20),
         )
     else:  # dynemo
-        from osl_dynamics.models.dynemo import Config, Model  # ty: ignore[unresolved-import]
+        from osl_dynamics.models.dynemo import Config, Model  # ty: ignore[import-not-found]
 
         config = Config(
             n_modes=n_states,

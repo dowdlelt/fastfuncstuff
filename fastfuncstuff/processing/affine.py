@@ -18,6 +18,7 @@ Coordinate conventions:
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
@@ -1082,7 +1083,7 @@ def _trilinear_points_batched(
     return (c0 * (1 - fz) + c1 * fz).masked_fill(oob, 0.0)
 
 
-_fused_point_sampler: dict[str, object] = {}
+_fused_point_sampler: dict[str, Callable | None] = {}
 
 
 def _get_fused_point_sampler():
@@ -1121,9 +1122,7 @@ def _get_fused_point_sampler():
             # Always without grad: dynamo guards on grad mode, and the callers that
             # get here never need it -- a mismatch recompiled once per call site.
             with torch.no_grad():
-                out = compiled(  # type: ignore[operator]
-                    source.contiguous().reshape(-1), nz, ny, nx, matrices, homog
-                )
+                out = compiled(source.contiguous().reshape(-1), nz, ny, nx, matrices, homog)
             return out[:b]
         except Exception as exc:
             if not _is_compile_failure(exc):

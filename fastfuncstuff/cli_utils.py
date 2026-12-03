@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -62,7 +62,7 @@ def spinner(
     *,
     enabled: bool = True,
     leave: bool = True,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Show a braille spinner next to ``message`` while the ``with`` block runs.
 
     For opaque single-shot work a progress bar can't measure — reading one big

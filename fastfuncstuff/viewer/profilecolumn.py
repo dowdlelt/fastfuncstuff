@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import torch
-from scipy.spatial import cKDTree
+from scipy.spatial import KDTree
 
 from fastfuncstuff.surface.profiles import (
     Profiles,
@@ -46,16 +46,16 @@ class ProfileColumn:
     #: White/pial the profiles were sampled from, per hemisphere, so an edit
     #: can be found and only its vertices recomputed.
     sampled: dict[str, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
-    _tree: cKDTree | None = None
+    _tree: KDTree | None = None
     _row_of: dict[str, np.ndarray] = field(default_factory=dict)
 
     @property
     def n_rows(self) -> int:
         return int(self.row_vertex.shape[0])
 
-    def tree(self) -> cKDTree:
+    def tree(self) -> KDTree:
         if self._tree is None:
-            self._tree = cKDTree(self.mid)
+            self._tree = KDTree(self.mid)
         return self._tree
 
     def row_of(self, hemi: str, vertices: np.ndarray) -> np.ndarray:

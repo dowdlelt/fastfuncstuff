@@ -202,7 +202,7 @@ def master_grid(path: str | Path) -> tuple[np.ndarray, tuple[int, int, int]]:
         import nibabel as nib
 
         img = nib.load(path)
-        affine, shape = img.affine, img.shape  # ty: ignore[unresolved-attribute]
+        affine, shape = img.affine, img.shape  # ty: ignore[missing-attribute]
     else:
         from fastfuncstuff.io.headers import read_nifti_header
 

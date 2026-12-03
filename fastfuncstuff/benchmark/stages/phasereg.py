@@ -290,14 +290,14 @@ def _load_vol(path: Path) -> np.ndarray:
     # type from its untyped source, but nib.load() always returns a concrete
     # image with a real .dataobj.
     img = nib.load(str(path))
-    return np.asarray(img.dataobj, dtype=np.float32)  # ty: ignore[unresolved-attribute]
+    return np.asarray(img.dataobj, dtype=np.float32)  # ty: ignore[missing-attribute]
 
 
 def _load_4d(path: Path) -> np.ndarray:
     import nibabel as nib
 
     img = nib.load(str(path))
-    return np.asarray(img.dataobj, dtype=np.float32)  # ty: ignore[unresolved-attribute]
+    return np.asarray(img.dataobj, dtype=np.float32)  # ty: ignore[missing-attribute]
 
 
 def _ts_corr_median(a4d: np.ndarray, b4d: np.ndarray, mask3d: np.ndarray) -> float:

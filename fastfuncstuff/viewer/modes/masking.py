@@ -99,12 +99,12 @@ class RunMaskMixin:
 
     def mask_stroke(self, cmd: Command) -> bool:
         """Whether ``cmd`` painted the ROI that is the mask."""
-        return self.roi_stroke(cmd, self._roi_key())  # ty: ignore[unresolved-attribute]
+        return self.roi_stroke(cmd, self._roi_key())  # ty: ignore[missing-attribute]
 
     def on_command(self, cmd: Command, dirty: Aspect) -> Aspect:
         # A stroke on the ROI that is the mask changes the voxels read.
         if self.mask_stroke(cmd):
-            return self.stale()  # ty: ignore[unresolved-attribute]
+            return self.stale()  # ty: ignore[missing-attribute]
         return Aspect.NOTHING
 
 
