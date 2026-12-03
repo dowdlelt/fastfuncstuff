@@ -1005,11 +1005,32 @@ def shear_resample_batched(
         return shear_resample_triton(sources, matrices, shape, mode)
     from .numba_kernels import shear4_batched_cpu
 
-    # float64 plan: the decomposition is float64 anyway, so keep its digits.
-    ax, scl, sft, valid = rigid_matrix_to_shears(matrices.to(torch.float64), shape)
-    a4, b4 = unpack_shear_ab(ax, scl)
+    ax, a4, b4, sft, valid = _cpu_shear_plans(matrices, shape)
     out = shear4_batched_cpu(sources, ax, a4, b4, sft, valid, mode)
     return out.to(sources.dtype), valid
+
+
+def _cpu_shear_plans(matrices: Tensor, shape: tuple[int, int, int]):
+    """Per-volume (ax, a, b, s) step plans (B, 4) for the CPU kernels, float64.
+
+    The 4-shear factorization is NaN for an exact single-axis rotation -- moco's
+    rotation derivative images are exactly that -- so those lanes take the Paeth
+    plan of :func:`_single_axis_plan` padded with identity steps (which the kernel
+    skips) instead of being handed back invalid.
+    """
+    ax, scl, sft, valid = rigid_matrix_to_shears(matrices.to(torch.float64), shape)
+    a4, b4 = unpack_shear_ab(ax, scl)
+    if not bool(valid.all()):
+        ax, a4, b4, sft, valid = ax.clone(), a4.clone(), b4.clone(), sft.clone(), valid.clone()
+        for i in (~valid).nonzero(as_tuple=True)[0].tolist():
+            plan = _single_axis_plan(matrices[i], shape)
+            if plan is None or len(plan) > 4:
+                continue
+            plan = plan + [(0, 0.0, 0.0, 0.0)] * (4 - len(plan))
+            for st, (axis, a, b, sh) in enumerate(plan):
+                ax[i, st], a4[i, st], b4[i, st], sft[i, st] = axis, a, b, sh
+            valid[i] = True
+    return ax, a4, b4, sft, valid
 
 
 def shear_gn_rhs_cpu(
@@ -1030,8 +1051,7 @@ def shear_gn_rhs_cpu(
     """
     from .numba_kernels import shear4_gn_rhs_cpu
 
-    ax, scl, sft, valid = rigid_matrix_to_shears(matrices.to(torch.float64), shape)
-    a4, b4 = unpack_shear_ab(ax, scl)
+    ax, a4, b4, sft, valid = _cpu_shear_plans(matrices, shape)
     rhs = shear4_gn_rhs_cpu(sources, sel, ax, a4, b4, sft, valid, mode, base_flat, weight_flat, WJ)
     return rhs, valid
 

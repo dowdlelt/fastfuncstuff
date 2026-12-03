@@ -299,6 +299,17 @@ def compute_derivative_images(
 
     derivs = torch.zeros(6, nz * ny * nx, device=device, dtype=dtype)
 
+    if use_shear and batched_shear_available(device, "wsinc5") and device.type == "cpu":
+        # All twelve in one batched call (one volume per thread); the rotation
+        # lanes are single-axis and take padded three-shear plans there.
+        res, valid = shear_resample_batched(
+            base[None].expand(12, nz, ny, nx), matrices, base.shape, "wsinc5"
+        )
+        for i in (~valid).nonzero(as_tuple=True)[0].tolist():  # essentially never
+            res[i] = apply_affine_wsinc5(base, matrices[i], base.shape)
+        derivs = (res[0::2] - res[1::2]).reshape(6, -1)
+        return derivs / (2.0 * deltas[:, None])
+
     def _accumulate() -> None:
         for i in range(12):
             if use_shear:

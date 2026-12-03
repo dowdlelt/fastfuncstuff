@@ -605,3 +605,26 @@ def test_fused_gn_rhs_matches_explicit_residual():
     warped, _ = S.shear_resample_batched(src[sel], M[sel], (nz, ny, nx), "heptic")
     ref = (w * (base - warped.reshape(3, N))).double() @ WJ.double().t()
     torch.testing.assert_close(rhs, ref, rtol=1e-5, atol=1e-4)
+
+
+def test_batched_cpu_shear_single_axis_rotation():
+    """Exact single-axis rotations (moco's rotation derivative images) have no
+    4-shear factorization; the CPU batched path gives them padded three-shear
+    plans and must equal shear_resample's own single-axis route."""
+    from fastfuncstuff.processing import shear as S
+
+    nz, ny, nx = 16, 22, 20
+    vol = _make_volume(nz, ny, nx, seed=2)
+    M = torch.stack(
+        [
+            _rigid_matrix(0, 0, 0, 1.3, 0, 0),
+            _rigid_matrix(0.4, -0.2, 0.3, 0, -0.9, 0),
+            _rigid_matrix(0, 0, 0, 0, 0, 0.7),
+        ]
+    )
+    out, valid = S.shear_resample_batched(
+        vol[None].expand(3, nz, ny, nx), M, (nz, ny, nx), "wsinc5"
+    )
+    assert bool(valid.all())
+    ref = torch.stack([S.shear_resample(vol, M[i], (nz, ny, nx), "wsinc5") for i in range(3)])
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)

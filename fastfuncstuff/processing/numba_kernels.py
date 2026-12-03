@@ -1214,6 +1214,8 @@ def _shear4_volume(v, ax, a, b, s, mode, bi):
     rout = np.empty(nmax, dtype=v.dtype)
     w = np.empty(10, dtype=np.float64)
     for step in range(4):
+        if a[bi, step] == 0.0 and b[bi, step] == 0.0 and s[bi, step] == 0.0:
+            continue  # identity step (a padded 3-shear plan)
         axs = ax[bi, step]
         nouter = ny if axs == 2 else nz
         for o in range(nouter):
