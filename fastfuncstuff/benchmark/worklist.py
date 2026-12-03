@@ -157,6 +157,7 @@ class Worklist:
         rerun_only: bool = False,
         prefer: Iterable[int] = (),
         datasets: Iterable[str] = (),
+        peek: bool = False,
     ) -> sqlite3.Row | None:
         """Atomically take the next pending unit (optionally of one check / dataset).
 
@@ -167,7 +168,8 @@ class Worklist:
         takes only units that finished before (sent back by ``-redo`` or ``-retry_failed``),
         leaving never-run ones, such as those exported to other hosts, for later.
         ``prefer`` (unit ids: those whose inputs are already downloaded) go before the rest,
-        after a new check's first unit: one download then serves every check of that run."""
+        after a new check's first unit: one download then serves every check of that run.
+        ``peek`` returns the unit that would be taken without taking it (to prefetch it)."""
         where, args = ["status = 'pending'"], []
         if check:
             where.append("check_name = ?")
@@ -200,8 +202,8 @@ class Worklist:
                 " ORDER BY cr > 1, id NOT IN (SELECT id FROM prefer), rr, id LIMIT 1",
                 args,
             ).fetchone()
-            if row is None:
-                return None
+            if row is None or peek:
+                return row
             self.db.execute(
                 "UPDATE units SET status='running', claimed_by=?, claimed_at=?, error=NULL"
                 " WHERE id=?",

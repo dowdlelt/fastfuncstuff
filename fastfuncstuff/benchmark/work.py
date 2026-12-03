@@ -198,6 +198,8 @@ def trim_cache(cache: Path, cap_bytes: float, needed: set[tuple[str, str]]) -> i
     files = []
     for dirpath, _, names in os.walk(cache):
         for n in names:
+            if ".part" in n:  # a download in progress (the prefetch thread's)
+                continue
             p = Path(dirpath) / n
             try:
                 st = p.stat()
@@ -216,6 +218,45 @@ def trim_cache(cache: Path, cap_bytes: float, needed: set[tuple[str, str]]) -> i
         except OSError:
             pass
     return freed
+
+
+def _start_prefetch(wl, manifests, cache: Path, check, checks, rerun_only, datasets):
+    """Download the next unit's inputs in a thread while this one computes.
+
+    The runner otherwise alternates download and compute: tonight's physio step spent 59 of
+    180 min in the tools (12-03). The peeked unit stays pending, so pruning keeps its files
+    and the next claim prefers it as cached. Returns the thread, or None."""
+    import threading
+
+    from .fetch import fetch
+
+    nxt = wl.claim_next(
+        check=check,
+        known_checks=checks,
+        rerun_only=rerun_only,
+        prefer=cached_units(wl, cache),
+        datasets=datasets,
+        peek=True,
+    )
+    if nxt is None:
+        return None
+    try:
+        m = _manifest(manifests, nxt["dataset"])
+    except Exception:
+        return None
+    if m["source"]["kind"] != "s3":
+        return None
+    rels = json.loads(nxt["inputs"])
+
+    def go() -> None:
+        try:
+            fetch(m, rels, cache)
+        except Exception as e:  # the claim fetches again and reports a real failure
+            print(f"    prefetch of unit {nxt['id']} failed: {type(e).__name__}: {e}", flush=True)
+
+    t = threading.Thread(target=go, name=f"prefetch-{nxt['id']}", daemon=True)
+    t.start()
+    return t
 
 
 def run(
@@ -238,7 +279,11 @@ def run(
 
     checks: dict = {}
     n_done = 0
+    prefetch = None
     while n_done < max_units:
+        if prefetch is not None:  # never two fetches of one file in this process
+            prefetch.join()
+            prefetch = None
         checks = _load_checks(checks)
         if until is not None and time.time() >= until:
             print("stop time reached; leaving the rest pending", flush=True)
@@ -258,6 +303,7 @@ def run(
         )
         if u is None:
             break
+        prefetch = _start_prefetch(wl, manifests, cache, check, checks, rerun_only, datasets)
         started = time.time()
         key = json.loads(u["unit_key"])
         label = f"[{u['id']}] {u['check_name']} {u['dataset']} {' '.join(f'{k}-{v}' for k, v in key.items())}"
@@ -340,6 +386,8 @@ def run(
             if freed:
                 print(f"    pruned {freed / 1e6:.0f} MB", flush=True)
         n_done += 1
+    if prefetch is not None:  # a daemon thread killed at exit would leave a .part file
+        prefetch.join()
     return n_done
 
 

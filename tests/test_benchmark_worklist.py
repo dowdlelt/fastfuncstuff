@@ -616,3 +616,48 @@ def test_headline_is_the_pair_where_the_time_is():
         "ref_s": [1.3, 1.4, 850.0, 900.0, 10.0, 12.0],
     })  # fmt: skip
     assert list(headline_pairs(sp)) == [False, False, True, True, True, True]
+
+
+def test_prefetch_fetches_the_unit_the_next_claim_takes(tmp_path, monkeypatch):
+    """The prefetch must download what the runner claims next and leave it pending, or the
+    download it overlaps is wasted and the unit's inputs get pruned before it runs."""
+    from fastfuncstuff.benchmark import fetch as F
+    from fastfuncstuff.benchmark import work as W
+
+    wl = Worklist(tmp_path / "w.sqlite")
+    wl.add_units("moco", "dsA", [({"sub": f"{i}"}, [f"sub-{i}.nii.gz"]) for i in range(3)])
+    wl.add_units("moco", "dsB", [({"sub": "0"}, ["sub-0.nii.gz"])])
+    cache = tmp_path / "cache"
+    fetched = []
+
+    def fake_fetch(m, rels, cache_dir):
+        for r in rels:
+            p = cache_dir / m["dataset_id"] / r
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"x")
+        fetched.append((m["dataset_id"], rels))
+        return {}, []
+
+    monkeypatch.setattr(F, "fetch", fake_fetch)
+    monkeypatch.setattr(
+        W,
+        "_manifest",
+        lambda _m, ds: {"dataset_id": ds, "source": {"kind": "s3", "uri": "s3://b/x"}},
+    )
+    first = wl.claim_next()
+    peeked = wl.claim_next(peek=True)
+    assert peeked["status"] == "pending" and peeked["id"] != first["id"]
+    t = W._start_prefetch(wl, tmp_path, cache, None, None, False, ())
+    t.join()
+    assert fetched == [(peeked["dataset"], json.loads(peeked["inputs"]))]
+    assert wl.claim_next(prefer=W.cached_units(wl, cache))["id"] == peeked["id"]
+
+
+def test_trim_cache_spares_downloads_in_progress(tmp_path):
+    from fastfuncstuff.benchmark.work import trim_cache
+
+    (tmp_path / "ds").mkdir()
+    (tmp_path / "ds" / "a.nii.gz.part123").write_bytes(b"x" * 100)
+    (tmp_path / "ds" / "b.nii.gz").write_bytes(b"x" * 100)
+    assert trim_cache(tmp_path, 0, set()) == 100
+    assert (tmp_path / "ds" / "a.nii.gz.part123").exists()
