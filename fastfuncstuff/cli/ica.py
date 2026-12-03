@@ -69,6 +69,7 @@ try:
     from fastfuncstuff.decomposition.icasso import icasso
     from fastfuncstuff.decomposition.mixture import batch_mixture_zscores
     from fastfuncstuff.decomposition.model_order import effective_sample_size_from_resels
+    from fastfuncstuff.decomposition.recipes import DEFAULT_RECIPE, RECIPE_NAMES, get_recipe
     from fastfuncstuff.decomposition.tools import (
         apply_high_pass_fft,
         apply_polort_projection,
@@ -131,20 +132,14 @@ def _prune_constant_runs(
 
 
 def _resolve_single_run_recipe(args: argparse.Namespace) -> tuple[int | None, float | None]:
-    """Voxel normalisation for single-run ICA: ``(signal_rank, keep_z)``.
-
-    ``-recipe melodic`` (default) divides by the thresholded noise SD (rank 30, |z| > 2.3),
-    the divisor MELODIC applies, measured from its outputs; ``-recipe ffs`` keeps total SD.
-    An explicit ``-varnorm_rank`` overrides either: 0 is total SD, R > 0 the plain
-    rank-R residual estimator.
+    """Voxel normalisation for single-run ICA: ``(signal_rank, keep_z)``, from the recipe
+    (:mod:`fastfuncstuff.decomposition.recipes`). An explicit ``-varnorm_rank`` overrides
+    it: 0 is total SD, R > 0 the plain rank-R residual estimator.
     """
-    from fastfuncstuff.decomposition.varnorm import THRESHOLD_KEEP_Z, THRESHOLD_SIGNAL_RANK
-
     if args.varnorm_rank is not None:
         return _resolve_varnorm_rank(args, concatenated=False), None
-    if getattr(args, "recipe", "melodic") == "melodic":
-        return THRESHOLD_SIGNAL_RANK, THRESHOLD_KEEP_Z
-    return None, None
+    recipe = get_recipe(getattr(args, "recipe", None))
+    return recipe.varnorm_rank, recipe.varnorm_keep_z
 
 
 def _resolve_varnorm_rank(args: argparse.Namespace, *, concatenated: bool) -> int | None:
@@ -369,7 +364,7 @@ def _run_single_ica(
             f"User smoothness: {args.smoothness_fwhm:.1f} mm = {fwhm_vox:.2f} voxels "
             f"(voxel size={mean_vox:.2f} mm), resels={resels:.1f}",
         )
-    elif getattr(args, "recipe", "melodic") == "melodic":
+    elif get_recipe(getattr(args, "recipe", None)).sample_size == "resels":
         # MELODIC's sample size: V / (2.5 * RESELS), RESELS from the correlation of
         # neighbouring voxels' demeaned time series (FSL smoothest's estimator, matched on
         # 17 runs to 0.6% of MELODIC's N). Folding the 2.5 into resels keeps n_eff = V/resels.
@@ -473,8 +468,8 @@ def _run_single_ica(
     # Parse component mode before voxel normalization so we can
     # choose the exact preprocessing path for MELODIC-like estimation.
     num_spec = parse_num_comps_spec(args.num_comps)
-    if num_spec == "auto" and getattr(args, "recipe", "melodic") == "melodic":
-        num_spec = "pica"
+    if num_spec == "auto":
+        num_spec = get_recipe(getattr(args, "recipe", None)).order
 
     # --- Voxel-wise variance normalization ---
     # MELODIC's "variance normalize timecourses": divide each voxel's
@@ -3788,19 +3783,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     proc.add_argument(
         "-recipe",
-        choices=["melodic", "ffs"],
-        default="melodic",
-        help="Settings bundle for single-run ICA.\n"
-        "melodic: MELODIC's voxel normalisation (each voxel divided by its SD after removing "
-        "only its strong loadings, |z| > 2.3, on the top 30 components) and its reading of "
-        "the eigenspectrum for -num_comps auto (mode 'pica'). Reconstructed from MELODIC's "
-        "outputs; maps at a matched order agree with MELODIC as well as MELODIC agrees with "
-        "itself. Given MELODIC's sample size the order lands within 10%% of MELODIC's on "
-        "80 runs (T 40-2238); with ffs's own smoothness estimate, within 20%% on most.\n"
-        "ffs: total-SD normalisation and Laplace evidence under a Marchenko-Pastur ceiling "
-        "(the earlier default).\n"
-        "-varnorm_rank and an explicit -num_comps mode override the recipe. Concatenated "
-        "and tensorial ICA are not affected.",
+        choices=list(RECIPE_NAMES),
+        default=DEFAULT_RECIPE,
+        help="Settings bundle for single-run ICA: voxel normalisation, effective sample size "
+        "and the -num_comps auto order rule (decomposition/recipes.py).\n"
+        "melodic: FSL MELODIC 3.15 reconstructed from its outputs -- each voxel divided by its "
+        "SD after removing its strong loadings (|z| > 2.3, top 30 components); sample size "
+        "V / (2.5 x resels) from neighbouring voxels' residual correlation; MELODIC's order "
+        "rule. Order within 10%% of MELODIC's on every run tested; maps at a matched order "
+        "agree with MELODIC as well as MELODIC agrees with itself.\n"
+        "ffs: total-SD normalisation, ACF smoothness and Laplace evidence under a "
+        "Marchenko-Pastur ceiling (the earlier default).\n"
+        "-varnorm_rank, -smoothness_fwhm and an explicit -num_comps mode override the "
+        "recipe. Concatenated and tensorial ICA are not affected.",
     )
     proc.add_argument(
         "-varnorm_rank",
