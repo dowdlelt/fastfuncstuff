@@ -27,7 +27,7 @@ from fastfuncstuff.memory import (
 # Suppress PyTorch internal deprecation warnings from torch.compile
 warnings.filterwarnings("ignore", message=".*torch._prims_common.check.*", category=FutureWarning)
 
-from fastfuncstuff.utils import MPS_DEVICE  # noqa: E402
+from fastfuncstuff.utils import MPS_DEVICE, hugepage_empty  # noqa: E402
 
 from .affine import (  # noqa: E402
     _build_homo_coords,
@@ -1439,10 +1439,6 @@ def _gather_volumes(
     return parts[0] if len(parts) == 1 else torch.cat(parts)
 
 
-# Above this the CUDA resample output stays pageable rather than pinning host RAM.
-_PIN_OUTPUT_MAX_BYTES = 1 << 30
-
-
 def resample_timeseries(
     timeseries: Tensor,
     matrices_vox: Tensor,
@@ -1480,17 +1476,11 @@ def resample_timeseries(
     if homo_coords is None:
         homo_coords = _build_homo_coords(vol_shape, device, dtype)
 
-    # Every volume is written below. From CUDA, a pinned output takes the
-    # device-to-host copy at full speed: into fresh pageable memory it ran at
-    # ~1.3 GB/s on first-touch page faults (63 vs 6 ms for 85 MB).
-    pin = (
-        device.type == "cuda"
-        and timeseries.device.type == "cpu"
-        and timeseries.numel() * timeseries.element_size() <= _PIN_OUTPUT_MAX_BYTES
-    )
+    # Every volume is written below. Huge pages: a fresh 4 KB-paged buffer faults on
+    # first touch, which made the device-to-host copy from CUDA 3x slower.
     aligned = (
-        torch.empty(timeseries.shape, dtype=timeseries.dtype, pin_memory=True)
-        if pin
+        hugepage_empty(tuple(timeseries.shape), timeseries.dtype)
+        if timeseries.device.type == "cpu"
         else torch.empty_like(timeseries)
     )
     rms_after = np.zeros(nt, dtype=np.float64)

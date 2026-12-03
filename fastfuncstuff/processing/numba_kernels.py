@@ -1296,7 +1296,11 @@ def shear4_batched_cpu(
     ``ax``/``a``/``b``/``s`` are (B, 4) as shear_triton unpacks them. Volumes with
     ``valid`` False come back unmodified, as from the Triton kernel's caller.
     """
-    out = sources.detach().contiguous().numpy().copy()
+    from fastfuncstuff.utils import hugepage_empty
+
+    out_t = hugepage_empty(tuple(sources.shape), sources.dtype)
+    out_t.copy_(sources.detach())
+    out = out_t.numpy()
     args = (
         ax.to(torch.int64).contiguous().numpy(),
         a.to(torch.float64).contiguous().numpy(),
@@ -1311,7 +1315,7 @@ def shear4_batched_cpu(
         else:
             for step in range(4):
                 _shear_step_rows(out, *args, step)
-    return torch.from_numpy(out)
+    return out_t
 
 
 def shear4_gn_rhs_cpu(

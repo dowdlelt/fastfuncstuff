@@ -1034,6 +1034,35 @@ def configure_torch_backends(
         pass
 
 
+_HUGEPAGE_MIN_BYTES = 8 << 20
+
+
+def hugepage_empty(shape: tuple[int, ...], dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """An uninitialised CPU tensor backed by transparent huge pages where possible.
+
+    A large fresh buffer pays a page fault per 4 KB on first touch: writing a
+    1.45 GB moco output from CUDA took 1054 ms into ``torch.empty`` and 317 ms
+    into this (85 MB: 58 vs 19 ms). Pinning is no better cold (cudaHostAlloc
+    faults the same pages, 1013 ms) and locks the RAM. Anonymous mmap plus
+    ``MADV_HUGEPAGE`` faults 2 MB at a time and works whether the system THP
+    mode is ``always`` or ``madvise``. Falls back to ``torch.empty`` for small
+    buffers and where madvise is unavailable (non-Linux).
+    """
+    import mmap
+
+    itemsize = torch.empty((), dtype=dtype).element_size()
+    nbytes = int(np.prod(shape)) * itemsize
+    if nbytes < _HUGEPAGE_MIN_BYTES or not hasattr(mmap, "MADV_HUGEPAGE"):
+        return torch.empty(shape, dtype=dtype)
+    try:
+        mm = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        mm.madvise(mmap.MADV_HUGEPAGE)
+    except (OSError, ValueError):
+        return torch.empty(shape, dtype=dtype)
+    # frombuffer keeps the mmap alive for as long as the tensor lives.
+    return torch.frombuffer(mm, dtype=dtype).reshape(shape)
+
+
 def calc_memory_usage(shape: tuple, dtype: torch.dtype = torch.float32) -> float:
     """
     Calculate memory usage in GB for a tensor of given shape
