@@ -88,7 +88,9 @@ def _tr_autocorr(x: np.ndarray, fs: float, tr: float) -> float:
 
 
 def _aas_subtract(x: np.ndarray, fs: float, tr: float, half_win: int = 10) -> np.ndarray:
-    """Averaged-artifact subtraction: subtract running mean of 2*half_win+1 TR epochs."""
+    """Averaged-artifact subtraction: subtract running mean of 2*half_win+1 (= 21) TR
+    epochs (Allen et al. 2000; docs/physio.md multi-echo validation). 21 epochs averages
+    out non-TR-locked ECG (< 5% attenuation) while tracking slow gradient-artifact drift."""
     n_tr = int(round(tr * fs))
     if n_tr < 10 or x.size < 3 * n_tr:
         return x
