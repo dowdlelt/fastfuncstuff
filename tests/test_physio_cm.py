@@ -124,3 +124,44 @@ def test_polar_retraction_returns_the_nearest_orthonormal_frame():
     torch.testing.assert_close(W.transpose(1, 2) @ W, eye)
     U, _, Vh = torch.linalg.svd(M, full_matrices=False)  # nearest frame = U V^T
     torch.testing.assert_close(W, U @ Vh)
+
+
+def test_null_derangement_is_invariant_to_start_alias_step():
+    """Shifting ``start`` by an integer multiple of 2 pi t / TR does not change its
+    alias set, so the derangement null must be identical. Previously _null permuted
+    start[:, perm] without permuting times in + 2 pi step * times / TR, making the null
+    depend on excitation_phase's arbitrary mid=1.3 Hz reference."""
+    rng = np.random.default_rng(7)
+    nt, G, tr = 120, 8, 2.0
+    times = np.arange(nt)[:, None] * tr + np.linspace(0, tr * (1 - 1 / G), G)[None]
+    Ys = [torch.from_numpy(rng.standard_normal((120, nt))) for _ in range(G)]
+    start0 = 2 * np.pi * 1.15 * times
+    start1 = start0 + 2 * np.pi * 1 * times / tr  # shifted by +1/TR
+    n0 = physio_cm._null(Ys, times, start0, tr, CPU, (0.6, 2.0), 10, np.random.default_rng(3))
+    n1 = physio_cm._null(Ys, times, start1, tr, CPU, (0.6, 2.0), 10, np.random.default_rng(3))
+    np.testing.assert_allclose(n0, n1, rtol=1e-12, atol=1e-12)
+
+
+def test_unaliased_short_tr_cardiac_found_via_direct_harmonic_on_cm():
+    """At TR < 0.25 s (full cardiac band below volume Nyquist, e.g. ds004645), reversed
+    slice times make the slice-time test fail, but direct_harmonic_coupling accepts
+    cm.phase directly without running the fallback ICA path."""
+    rng = np.random.default_rng(5)
+    tr, nt, G = 0.22, 500, 5
+    shape = (12, 12, G)
+    st = np.linspace(0, tr * (1 - 1 / G), G)
+    t = np.arange(nt)[None, :] * tr + st[:, None]
+    theta = 2 * np.pi * 1.15 * t[None, None]
+    vessel = rng.random(shape) < 0.08
+    beat = np.cos(theta) + 0.5 * np.cos(2 * theta - 0.5)
+    mag = (100.0 * (1.0 + 0.04 * beat * vessel[..., None]) + rng.normal(0, 0.3, (*shape, nt))).astype(
+        np.float32
+    )
+    # Reverse slice times so the slice-time alignment test cannot pass
+    st_rev = st[::-1].copy()
+    traces = physio.excitation_traces(mag, st_rev, tr, device=CPU)
+    ref = physio.refine_cardiac(mag, traces, st_rev, tr, "magnitude", split_axis=0, device=CPU)
+    assert ref.found
+    assert ref.method == "direct_harmonic"
+    assert ref.start.startswith("cm")
+    assert abs(ref.heart_rate_per_min - 69.0) < 2.0
