@@ -132,6 +132,53 @@ def test_generated_field_has_the_requested_acf():
     assert est.b == pytest.approx(truth.b, rel=0.15)
 
 
+_UNIT_ACF = ACF(0.963155, 1.5763, 10.1583)  # ds000030 bench unit, 3x3x4 mm, b under a voxel
+
+
+def _lag_r(fields: np.ndarray, axis: int, lag: int) -> float:
+    a = np.take(fields, range(fields.shape[axis] - lag), axis=axis)
+    b = np.take(fields, range(lag, fields.shape[axis]), axis=axis)
+    return float((a * b).mean() / np.sqrt((a * a).mean() * (b * b).mean()))
+
+
+def test_afni_recipe_leaves_the_nyquist_band_unfilled():
+    from fastfuncstuff.stats.clustsim import make_radial_weight
+
+    grid = (80, 80, 40)
+    cpu = torch.device("cpu")
+    exact = make_radial_weight(grid, (3.0, 3.0, 4.0), _UNIT_ACF, device=cpu)
+    afni = make_radial_weight(grid, (3.0, 3.0, 4.0), _UNIT_ACF, device=cpu, recipe="afni")
+    for ax, n in enumerate(grid):
+        h = n // 2
+        band = afni.select(ax, h - 1), afni.select(ax, h), afni.select(ax, h + 1)
+        assert all(float(p.abs().max()) == 0.0 for p in band)
+        assert float(afni.select(ax, h - 2).abs().max()) > 0
+        assert float(exact.select(ax, h - 1).abs().max()) > 0
+    with pytest.raises(ValueError):
+        make_radial_weight(grid, (3.0, 3.0, 4.0), _UNIT_ACF, device=cpu, recipe="spm")
+
+
+def test_recipes_reproduce_the_acf_and_3dclustsim_fields():
+    """ffs fields carry the requested ACF; afni fields carry 3dClustSim's.
+
+    The 3dClustSim numbers were measured on 200 of its own fields (-ssave:blurred) for this
+    ACF on a 64x64x34 grid of 3x3x4 mm voxels; they oscillate because of its unfilled band.
+    """
+    shape, vox = (64, 64, 34), (3.0, 3.0, 4.0)
+    full = np.ones(shape, dtype=bool)
+    lags = {}
+    for recipe in ("ffs", "afni"):
+        sim = NullFieldSimulator(
+            full, vox, _UNIT_ACF, device=torch.device("cpu"), seed=1, recipe=recipe
+        )
+        f = sim.generate(200).numpy().reshape(200, *shape)
+        lags[recipe] = [_lag_r(f, ax, k) for ax in (1, 3) for k in (1, 2, 3)]
+    target = [float(acf_rfunc(k * d, _UNIT_ACF)) for d in (3.0, 4.0) for k in (1, 2, 3)]
+    afni_measured = [0.2166, -0.0016, 0.0417, 0.1402, -0.0509, 0.0787]
+    assert lags["ffs"] == pytest.approx(target, abs=0.006)
+    assert lags["afni"] == pytest.approx(afni_measured, abs=0.006)
+
+
 def test_odd_field_count_is_supported():
     """Fields come in pairs (real/imag); an odd request must not over-return."""
     mask = _ball_mask(24, 24, 16)

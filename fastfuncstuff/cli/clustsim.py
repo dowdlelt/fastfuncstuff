@@ -100,6 +100,16 @@ def build_parser() -> FfsArgumentParser:
         "target device.  Lower it if the GPU is shared.",
     )
     sim.add_argument(
+        "-recipe",
+        choices=("ffs", "afni"),
+        default="ffs",
+        help="How the null field is built.\n"
+        "ffs: the field has exactly the ACF given (the default).\n"
+        "afni: matches 3dClustSim, which leaves the frequencies around Nyquist unfilled, "
+        "so its fields come out slightly smoother than the ACF and its cluster thresholds "
+        "2-7%% larger than ffs's (most when the ACF's Gaussian width is under a voxel).",
+    )
+    sim.add_argument(
         "-cpu_cluster",
         action="store_true",
         help="Cluster on CPU worker processes even when simulating on a GPU.  "
@@ -258,6 +268,7 @@ def main(argv: list[str] | None = None) -> int:
         n_jobs=args.jobs,
         batch=args.batch,
         seed=args.seed,
+        recipe=args.recipe,
         on_device=False if args.cpu_cluster else None,
         nodec=args.nodec,
         commandline=" ".join(["ffs_clustsim", *sys.argv[1:]]),

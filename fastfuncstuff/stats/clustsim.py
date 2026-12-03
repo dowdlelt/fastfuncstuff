@@ -32,6 +32,13 @@ The threshold is a **z**, not a t: fields are renormalised to unit
 standard deviation before masking, exactly as ``generate_image()`` does,
 so one table applies to every sub-brick regardless of its dof.
 
+``recipe="afni"`` also reproduces one more AFNI step: ``make_radial_weight`` shrinks the
+weight with ``MRI_autobbox`` and keeps one index too few, so the three frequency planes
+around Nyquist on each axis are never filled.  The field is then smoother than the ACF it
+was asked for, and the cluster thresholds come out 2-7 % larger (most when the ACF's
+Gaussian width is under a voxel).  The default ``"ffs"`` fills the whole spectrum: its
+fields have the requested ACF exactly.
+
 Reproducing AFNI bit-for-bit is not possible (it draws from a ziggurat
 generator we don't share), so parity here means statistical agreement of
 the tables, not identical numbers.
@@ -196,6 +203,9 @@ def next_fft_size(n: int) -> int:
     return best
 
 
+CLUSTSIM_RECIPES = ("ffs", "afni")
+
+
 def random_field_grid(
     shape: tuple[int, int, int],
     voxmm: tuple[float, float, float],
@@ -222,6 +232,7 @@ def make_radial_weight(
     *,
     device: torch.device,
     dtype: torch.dtype = torch.float32,
+    recipe: str = "ffs",
 ) -> torch.Tensor:
     """Fourier-space amplitude weight, ``sqrt(Re(FFT(ACF)))``.
 
@@ -259,8 +270,38 @@ def make_radial_weight(
     ftop = 1e-5 * float(spec.reshape(-1)[0].abs())
     spec = torch.where(spec < ftop, torch.zeros_like(spec), spec)
     weight = torch.sqrt(spec)
+    if recipe == "afni":
+        weight = _afni_kernel_crop(weight, grid)
+    elif recipe != "ffs":
+        raise ValueError(f"unknown clustsim recipe {recipe!r}; expected one of {CLUSTSIM_RECIPES}")
     weight[0, 0, 0] = 0.0  # zero mean
     return weight.to(dtype).to(device)
+
+
+def _afni_kernel_crop(weight: torch.Tensor, grid: tuple[int, int, int]) -> torch.Tensor:
+    """Zero the frequencies 3dClustSim never fills.
+
+    AFNI keeps the octant ``[0, n/2)`` of the weight, takes its bounding box with
+    ``MRI_autobbox`` (last nonzero index ``L``) and keeps ``L+1`` indices unless ``L`` is
+    already the octant's edge, in which case it keeps ``n/2 - 1``. The octant is then
+    reflected to ``n - i``, so index ``i`` is filled when ``i < top`` or ``i > n - top``.
+    The support here is downward closed, so the clustering and erosion inside
+    ``MRI_autobbox`` leave its box unchanged; checked against the "Kernel image
+    dimensions" 3dClustSim prints for seven ACF/voxel/grid combinations.
+    """
+    octant = weight[: grid[0] // 2, : grid[1] // 2, : grid[2] // 2].clone()
+    octant[0, 0, 0] = 1.0  # the DC weight is in AFNI's octant; it is zeroed only in the fill
+    for ax, n in enumerate(grid):
+        half = n // 2
+        others = tuple(i for i in range(3) if i != ax)
+        last = int((octant > 0).any(dim=others).nonzero().max())
+        top = last + 1 if last < half - 1 else half - 1
+        idx = torch.arange(n, device=weight.device)
+        keep = (idx < top) | (idx > n - top)
+        shape = [1, 1, 1]
+        shape[ax] = n
+        weight = weight * keep.view(shape).to(weight.dtype)
+    return weight
 
 
 # ---------------------------------------------------------------------------
@@ -285,6 +326,7 @@ class NullFieldSimulator:
         *,
         device: torch.device | None = None,
         seed: int | None = None,
+        recipe: str = "ffs",
     ) -> None:
         self.mask = np.ascontiguousarray(mask.astype(bool))
         self.shape = (int(mask.shape[0]), int(mask.shape[1]), int(mask.shape[2]))
@@ -292,7 +334,7 @@ class NullFieldSimulator:
         self.acf = acf
         self.device = device if device is not None else torch.device("cpu")
         self.grid = random_field_grid(self.shape, voxmm, acf)
-        self.weight = make_radial_weight(self.grid, voxmm, acf, device=self.device)
+        self.weight = make_radial_weight(self.grid, voxmm, acf, device=self.device, recipe=recipe)
         # AFNI crops the centre of the padded grid: ex_pad = (nxx - nx)/2.
         self.pad = tuple((g - s) // 2 for g, s in zip(self.grid, self.shape, strict=True))
         self.n_vox = int(np.prod(self.shape))
@@ -532,6 +574,7 @@ def simulate_cluster_null(
     on_device: bool | None = None,
     verbose: bool = True,
     simulator: NullFieldSimulator | ResidualNull | None = None,
+    recipe: str = "ffs",
 ) -> ClusterNull:
     """Run the Monte-Carlo simulation and return the accumulated null.
 
@@ -552,7 +595,7 @@ def simulate_cluster_null(
     """
     if simulator is None and acf is None:
         raise ValueError("simulate_cluster_null needs an ACF or a simulator")
-    sim = simulator or NullFieldSimulator(mask, voxmm, acf, device=device, seed=seed)
+    sim = simulator or NullFieldSimulator(mask, voxmm, acf, device=device, seed=seed, recipe=recipe)
     tcrits = zthresholds(pthr, sideds)
 
     null = ClusterNull(pthr=pthr, athr=athr, nns=nns, sideds=sideds)
@@ -802,6 +845,7 @@ def attach_clustsim_tables(
     summary: bool = True,
     verbose: bool = True,
     simulator: NullFieldSimulator | ResidualNull | None = None,
+    recipe: str = "ffs",
 ) -> dict:
     """Simulate the null, write the ``.1D``/``.niml``/``.mask`` set, and refit.
 
@@ -839,6 +883,7 @@ def attach_clustsim_tables(
         on_device=on_device,
         verbose=verbose,
         simulator=simulator,
+        recipe=recipe,
     )
 
     mask_b64 = out_dir / f"{base}.mask"
