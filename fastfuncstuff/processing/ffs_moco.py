@@ -1334,7 +1334,7 @@ def _run_batched_estimation(
     )
     for cstart in pbar:
         idx = indices[cstart : cstart + chunk]
-        srcs_raw = timeseries[torch.tensor(idx, dtype=torch.long)].to(device=device, dtype=dtype)
+        srcs_raw = _gather_volumes(timeseries, idx, device, dtype)
         B = srcs_raw.shape[0]
 
         # Fine-pass sources (optionally pre-blurred for estimation).
@@ -1414,6 +1414,35 @@ def _run_batched_estimation(
 # ---------------------------------------------------------------------------
 
 
+def _index_runs(indices: list[int]) -> list[tuple[int, int, int]]:
+    """Contiguous runs of ``indices`` as (position in list, start, stop)."""
+    runs, i = [], 0
+    while i < len(indices):
+        j = i + 1
+        while j < len(indices) and indices[j] == indices[j - 1] + 1:
+            j += 1
+        runs.append((i, indices[i], indices[j - 1] + 1))
+        i = j
+    return runs
+
+
+def _gather_volumes(
+    timeseries: Tensor, indices: list[int], device: torch.device, dtype: torch.dtype
+) -> Tensor:
+    """``timeseries[indices]`` on ``device`` through slice views, one per run.
+
+    Moco's batches are every volume but the base: one or two runs. A slice is a
+    view, so the CPU gets no copy and CUDA uploads straight from the source; an
+    index gather made a fresh 85 MB host copy first (page faults included).
+    """
+    parts = [timeseries[a:b].to(device=device, dtype=dtype) for _, a, b in _index_runs(indices)]
+    return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+
+# Above this the CUDA resample output stays pageable rather than pinning host RAM.
+_PIN_OUTPUT_MAX_BYTES = 1 << 30
+
+
 def resample_timeseries(
     timeseries: Tensor,
     matrices_vox: Tensor,
@@ -1451,7 +1480,19 @@ def resample_timeseries(
     if homo_coords is None:
         homo_coords = _build_homo_coords(vol_shape, device, dtype)
 
-    aligned = torch.empty_like(timeseries)  # every volume is written below
+    # Every volume is written below. From CUDA, a pinned output takes the
+    # device-to-host copy at full speed: into fresh pageable memory it ran at
+    # ~1.3 GB/s on first-touch page faults (63 vs 6 ms for 85 MB).
+    pin = (
+        device.type == "cuda"
+        and timeseries.device.type == "cpu"
+        and timeseries.numel() * timeseries.element_size() <= _PIN_OUTPUT_MAX_BYTES
+    )
+    aligned = (
+        torch.empty(timeseries.shape, dtype=timeseries.dtype, pin_memory=True)
+        if pin
+        else torch.empty_like(timeseries)
+    )
     rms_after = np.zeros(nt, dtype=np.float64)
 
     batch_size = compute_moco_resample_batch_size(
@@ -1491,9 +1532,7 @@ def resample_timeseries(
         if not resample_indices:
             continue
 
-        # One gather for the batch, not a copy per volume.
-        idx_t = torch.tensor(resample_indices, dtype=torch.long)
-        sources_batch = timeseries[idx_t].to(device=device, dtype=dtype)
+        sources_batch = _gather_volumes(timeseries, resample_indices, device, dtype)
         matrices_batch = matrices_vox[resample_indices].to(device=device, dtype=dtype)
 
         # The shear decomposition (AFNI THD_rota_vol) factors volume-preserving
@@ -1559,7 +1598,8 @@ def resample_timeseries(
                 sources_batch, matrices_batch, poly_final, vol_shape, zero_outside=True
             )
 
-        aligned[idx_t] = aligned_batch.to(aligned.device, aligned.dtype)
+        for pos, a, b in _index_runs(resample_indices):
+            aligned[a:b].copy_(aligned_batch[pos : pos + b - a])
         if base_est is not None:
             diff = aligned_batch - base_est[None]
             rms_after[resample_indices] = (
