@@ -1309,7 +1309,7 @@ def _run_batched_estimation(
     )
     for cstart in pbar:
         idx = indices[cstart : cstart + chunk]
-        srcs_raw = torch.stack([timeseries[t].to(device=device, dtype=dtype) for t in idx])
+        srcs_raw = timeseries[torch.tensor(idx, dtype=torch.long)].to(device=device, dtype=dtype)
         B = srcs_raw.shape[0]
 
         # Fine-pass sources (optionally pre-blurred for estimation).
@@ -1426,7 +1426,7 @@ def resample_timeseries(
     if homo_coords is None:
         homo_coords = _build_homo_coords(vol_shape, device, dtype)
 
-    aligned = torch.zeros_like(timeseries)
+    aligned = torch.empty_like(timeseries)  # every volume is written below
     rms_after = np.zeros(nt, dtype=np.float64)
 
     batch_size = compute_moco_resample_batch_size(
@@ -1466,10 +1466,9 @@ def resample_timeseries(
         if not resample_indices:
             continue
 
-        # Load batch to GPU
-        sources_batch = torch.stack(
-            [timeseries[t].to(device=device, dtype=dtype) for t in resample_indices]
-        )
+        # One gather for the batch, not a copy per volume.
+        idx_t = torch.tensor(resample_indices, dtype=torch.long)
+        sources_batch = timeseries[idx_t].to(device=device, dtype=dtype)
         matrices_batch = matrices_vox[resample_indices].to(device=device, dtype=dtype)
 
         # The shear decomposition (AFNI THD_rota_vol) factors volume-preserving
@@ -1535,10 +1534,12 @@ def resample_timeseries(
                 sources_batch, matrices_batch, poly_final, vol_shape, zero_outside=True
             )
 
-        for i, t in enumerate(resample_indices):
-            aligned[t] = aligned_batch[i].cpu()
-            if base_est is not None:
-                rms_after[t] = _unweighted_rms(base_est, aligned_batch[i])
+        aligned[idx_t] = aligned_batch.to(aligned.device, aligned.dtype)
+        if base_est is not None:
+            diff = aligned_batch - base_est[None]
+            rms_after[resample_indices] = (
+                diff.square().mean(dim=(1, 2, 3)).sqrt().double().cpu().numpy()
+            )
 
     _resample_dbg.__exit__(None, None, None)
 
