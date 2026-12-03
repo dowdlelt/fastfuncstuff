@@ -1012,6 +1012,30 @@ def shear_resample_batched(
     return out.to(sources.dtype), valid
 
 
+def shear_gn_rhs_cpu(
+    sources: Tensor,
+    sel: Tensor,
+    matrices: Tensor,
+    shape: tuple[int, int, int],
+    mode: str,
+    base_flat: Tensor,
+    weight_flat: Tensor,
+    WJ: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Gauss-Newton RHS ``w (base - warp) @ WJ.T`` for ``sources[sel]``, fused.
+
+    The CPU estimator's inner step: each volume is warped by its 4-shear plan and
+    reduced against the 6 Jacobian columns on one thread, so the (B, N) warped
+    batch and residual never exist. Returns (rhs (P,6) float64, valid (P,)).
+    """
+    from .numba_kernels import shear4_gn_rhs_cpu
+
+    ax, scl, sft, valid = rigid_matrix_to_shears(matrices.to(torch.float64), shape)
+    a4, b4 = unpack_shear_ab(ax, scl)
+    rhs = shear4_gn_rhs_cpu(sources, sel, ax, a4, b4, sft, valid, mode, base_flat, weight_flat, WJ)
+    return rhs, valid
+
+
 def shear_resample(
     source: Tensor, matrix: Tensor, shape: tuple[int, int, int], mode: str
 ) -> Tensor | None:

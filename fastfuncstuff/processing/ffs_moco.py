@@ -46,6 +46,7 @@ from .interp import _separable_resample_3d, no_gather_compile, warp_image  # noq
 from .shear import (  # noqa: E402
     FOURIER_POLY,
     batched_shear_available,
+    shear_gn_rhs_cpu,
     shear_resample,
     shear_resample_batched,
     split_fourier_mode,
@@ -810,18 +811,31 @@ def batched_gn_estimate(
         return w, own
 
     all_rows = torch.arange(B, device=device)
+    # CPU: warp and reduce each volume on one thread (no (B, N) residual).
+    fused_rhs = device.type == "cpu"
     for it in range(max_iter):
         # Converged volumes are frozen, so resample only the active ones: late
         # iterations carry a handful of stragglers, not the whole batch.
         rows = all_rows if bool(active.all()) else active.nonzero(as_tuple=True)[0]
         mats = p2m_batched_fn(params[rows])  # (A,4,4)
-        warped, valid_a = shear_resample_batched(sources[rows], mats, shape, interp)
+        w_a, own = support_weights(mats)
+        if fused_rhs:
+            JtWr, valid_a = shear_gn_rhs_cpu(
+                sources, rows, mats, shape, interp, base_flat, weight_flat_1d, WJ
+            )
+            JtWr = JtWr.to(dtype)
+            if own:  # volumes leaving the source: their own weights, unfused
+                ri = torch.tensor(list(own), dtype=torch.long)
+                warped_o, _ = shear_resample_batched(sources[rows[ri]], mats[ri], shape, interp)
+                res_o = w_a[ri] * (base_flat[None] - warped_o.reshape(ri.numel(), N))
+                JtWr[ri] = res_o @ WJ.t()
+        else:
+            warped, valid_a = shear_resample_batched(sources[rows], mats, shape, interp)
+            residual = w_a * (base_flat[None] - warped.reshape(rows.numel(), N))
+            JtWr = residual @ WJ.t()  # (A,6)
         valid = torch.ones(B, dtype=torch.bool, device=device)
         valid[rows] = valid_a
         invalid = invalid | ~valid
-        w_a, own = support_weights(mats)
-        residual = w_a * (base_flat[None] - warped.reshape(rows.numel(), N))
-        JtWr = residual @ WJ.t()  # (A,6)
         dp_a = _normal_solve(normal_solve, JtWr.t()).t().to(dtype)  # (A,6)
         for r, JtWJ_r in own.items():
             dp_a[r] = _trust_step(

@@ -580,3 +580,28 @@ def test_batched_cpu_shear_matches_per_volume(mode, nvol, monkeypatch):
     bad[0] = True
     kept = shear4_batched_cpu(src, ax, a4, b4, sft, ~bad, mode)
     assert torch.equal(kept[0], src[0])
+
+
+def test_fused_gn_rhs_matches_explicit_residual():
+    """shear_gn_rhs_cpu (warp + reduce on one thread, float64 sums) equals the
+    unfused w * (base - warp) @ WJ.T on a selected subset of volumes."""
+    from fastfuncstuff.processing import shear as S
+
+    nz, ny, nx, B = 16, 20, 18, 7
+    g = torch.Generator().manual_seed(4)
+    src = torch.stack([_make_volume(nz, ny, nx, seed=s) for s in range(B)])
+    mats = []
+    for _ in range(B):
+        r = torch.randn(6, generator=g)
+        mats.append(_rigid_matrix(*(r[:3] * 0.8).tolist(), *(r[3:] * 1.2).tolist()))
+    M = torch.stack(mats)
+    N = nz * ny * nx
+    base = _make_volume(nz, ny, nx, seed=99).reshape(-1)
+    w = torch.rand(N, generator=g)
+    WJ = torch.randn(6, N, generator=g)
+    sel = torch.tensor([5, 0, 3])
+    rhs, valid = S.shear_gn_rhs_cpu(src, sel, M[sel], (nz, ny, nx), "heptic", base, w, WJ)
+    assert bool(valid.all())
+    warped, _ = S.shear_resample_batched(src[sel], M[sel], (nz, ny, nx), "heptic")
+    ref = (w * (base - warped.reshape(3, N))).double() @ WJ.double().t()
+    torch.testing.assert_close(rhs, ref, rtol=1e-5, atol=1e-4)

@@ -1205,24 +1205,57 @@ def _shear_plane(v, ax, a, b, s, mode, outer, rin, rout, w):
                 v[t, outer, r] = rout[t]
 
 
+@njit(cache=True)
+def _shear4_volume(v, ax, a, b, s, mode, bi):
+    """The four steps of plan ``bi`` applied to ``v`` in place."""
+    nz, ny, nx = v.shape
+    nmax = max(nx, ny, nz)
+    rin = np.empty(nmax, dtype=v.dtype)
+    rout = np.empty(nmax, dtype=v.dtype)
+    w = np.empty(10, dtype=np.float64)
+    for step in range(4):
+        axs = ax[bi, step]
+        nouter = ny if axs == 2 else nz
+        for o in range(nouter):
+            _shear_plane(v, axs, a[bi, step], b[bi, step], s[bi, step], mode, o, rin, rout, w)
+
+
 @njit(parallel=True, cache=True)
 def _shear4_per_volume(out, ax, a, b, s, mode, valid):
     """All four steps of each volume on one thread: the volume stays in cache
     between steps, and a thread never waits on another (niimath's -moco layout)."""
-    B, nz, ny, nx = out.shape
-    nmax = max(nx, ny, nz)
-    for bi in prange(B):  # ty: ignore[not-iterable]
-        if not valid[bi]:
-            continue
-        rin = np.empty(nmax, dtype=out.dtype)
-        rout = np.empty(nmax, dtype=out.dtype)
-        w = np.empty(10, dtype=np.float64)
-        v = out[bi]
-        for step in range(4):
-            axs = ax[bi, step]
-            nouter = ny if axs == 2 else nz
-            for o in range(nouter):
-                _shear_plane(v, axs, a[bi, step], b[bi, step], s[bi, step], mode, o, rin, rout, w)
+    for bi in prange(out.shape[0]):  # ty: ignore[not-iterable]
+        if valid[bi]:
+            _shear4_volume(out[bi], ax, a, b, s, mode, bi)
+
+
+@njit(parallel=True, cache=True)
+def _shear4_gn_rhs(src, sel, ax, a, b, s, mode, valid, base, wt, wj, rhs):
+    """Gauss-Newton right-hand side per volume, fused with its warp.
+
+    For plan ``p`` (volume ``sel[p]`` of ``src``): warp a thread-local copy, then
+    ``rhs[p, c] = sum_n wt[n] (base[n] - warped[n]) wj[c, n]`` while the warped
+    volume is still in cache, so the (B, N) residual is never written out.
+    Float64 accumulation.
+    """
+    nz, ny, nx = src.shape[1], src.shape[2], src.shape[3]
+    nvox = nz * ny * nx
+    for p in prange(sel.shape[0]):  # ty: ignore[not-iterable]
+        v = src[sel[p]].copy()
+        if valid[p]:
+            _shear4_volume(v, ax, a, b, s, mode, p)
+        flat = v.reshape(-1)
+        r0 = r1 = r2 = r3 = r4 = r5 = 0.0
+        for n in range(nvox):
+            r = wt[n] * (base[n] - flat[n])
+            r0 += r * wj[0, n]
+            r1 += r * wj[1, n]
+            r2 += r * wj[2, n]
+            r3 += r * wj[3, n]
+            r4 += r * wj[4, n]
+            r5 += r * wj[5, n]
+        rhs[p, 0], rhs[p, 1], rhs[p, 2] = r0, r1, r2
+        rhs[p, 3], rhs[p, 4], rhs[p, 5] = r3, r4, r5
 
 
 @njit(parallel=True, cache=True)
@@ -1268,6 +1301,40 @@ def shear4_batched_cpu(
             for step in range(4):
                 _shear_step_rows(out, *args, step)
     return torch.from_numpy(out)
+
+
+def shear4_gn_rhs_cpu(
+    sources: Tensor,
+    sel: Tensor,
+    ax: Tensor,
+    a: Tensor,
+    b: Tensor,
+    s: Tensor,
+    valid: Tensor,
+    mode: str,
+    base_flat: Tensor,
+    weight_flat: Tensor,
+    WJ: Tensor,
+) -> Tensor:
+    """(P, 6) float64 ``sum w (base - warp(sources[sel])) WJ`` per plan, fused."""
+    rhs = np.zeros((sel.shape[0], 6), dtype=np.float64)
+    src = sources.detach().contiguous().numpy()
+    with numba_threads():
+        _shear4_gn_rhs(
+            src,
+            sel.to(torch.int64).contiguous().numpy(),
+            ax.to(torch.int64).contiguous().numpy(),
+            a.to(torch.float64).contiguous().numpy(),
+            b.to(torch.float64).contiguous().numpy(),
+            s.to(torch.float64).contiguous().numpy(),
+            SHEAR_MODE_ID[mode],
+            valid.contiguous().numpy(),
+            base_flat.detach().to(torch.float32).contiguous().numpy(),
+            weight_flat.detach().to(torch.float32).contiguous().numpy(),
+            WJ.detach().to(torch.float32).contiguous().numpy(),
+            rhs,
+        )
+    return torch.from_numpy(rhs)
 
 
 @njit(inline="always")
