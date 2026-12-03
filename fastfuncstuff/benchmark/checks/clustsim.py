@@ -195,6 +195,8 @@ class ClustsimCheck(Check):
                 "-acf", f"{a_v:.6g}", f"{b_v:.6g}", f"{c_v:.6g}",
                 "-niter", str(NITER), "-pthr", *PTHR, "-athr", *ATHR,
                 "-prefix", str(ffs_pref), *jobs_args, "-device", device,
+                # 3dClustSim's field: its kernel crop leaves the Nyquist band unfilled
+                "-recipe", "afni",
             ],
             work, log, timeout_s=self.timeout_s,
             env={"FFS_NUM_THREADS": str(threads)} if device.startswith("cpu") else os.environ,
