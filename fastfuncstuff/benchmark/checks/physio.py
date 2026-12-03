@@ -155,7 +155,11 @@ def regular_beats(
         # Downsample >200 Hz logs after AAS: cardiac band is <= 2 Hz (QRS <= 25 Hz)
         step = max(1, int(round(fs / 200.0)))
         if step > 1:
-            tk, xk = tk[::step], xk[::step]
+            # filter before dropping samples: plain slicing folds the residual gradient
+            # artifact above 100 Hz into the QRS band (1210 Hz lands on 10 Hz at 200 Hz)
+            xk = signal.resample_poly(xk, 1, step)
+            tk = tk[::step][: xk.size]
+            xk = xk[: tk.size]
             fs = (len(tk) - 1) / float(tk[-1] - tk[0])
         trials = []
         if is_ecg:
@@ -316,7 +320,11 @@ class PhysioCheck(Check):
             if f.ent.get("part") == "phase" or f.suffix == "phase"
         }
         # ffs_physio takes either 0 phase files or one per magnitude echo
-        phases = [phase_by_echo[int(m.ent.get("echo", "1"))] for m in mags if int(m.ent.get("echo", "1")) in phase_by_echo]
+        phases = [
+            phase_by_echo[int(m.ent.get("echo", "1"))]
+            for m in mags
+            if int(m.ent.get("echo", "1")) in phase_by_echo
+        ]
         if len(phases) != len(mags):
             phases = []
         own = {k: v for k, v in first.entities if k not in {"echo", "part"}}

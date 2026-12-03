@@ -1508,9 +1508,10 @@ def _refine_cardiac(
     t_r, x_r = traces.series(resp_from, uniform=True)
     t_r, x_r, resp_avoid = _resp_input(resp_from, t_r, x_r, tr)
     _, rf, _ = peak_rate(t_r, x_r, RESP_BAND, avoid=resp_avoid)
-    # Only project out respiratory phase when read from a phase image: magnitude-only
-    # respiration is unreliable at long TR and can lock onto the aliased heartbeat
-    # (HR - k/TR inside RESP_BAND), projecting the heartbeat itself out of _cardiac_voxels.
+    # Only project out respiratory phase when read from a phase image, at every TR:
+    # magnitude-only respiration can lock onto the aliased heartbeat (HR - k/TR inside
+    # RESP_BAND) and project the heartbeat itself out of _cardiac_voxels. Measured on the
+    # 68 cached bench units (short TR included): no run lost a find by skipping it.
     if resp_from == "phase":
         phi_r = cycle_phase(t_r, x_r, rf)
         resp_phase = np.interp(times.ravel(), t_r, phi_r).reshape(times.shape)
