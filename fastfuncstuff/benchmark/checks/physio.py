@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 
 import numpy as np
+from scipy import signal
 
 from ..report_spec import Metric, ReportSpec
 from .base import Check, NotApplicableError, UnitResult, ffs_threads, ffs_version, timed
@@ -26,12 +28,16 @@ PLV_RIGHT = 0.5
 REC_IBI_CV_MAX = 0.12  # beat-interval CV above which a recording is too irregular to judge
 
 
-def recording_start(meta: dict, n_samples: int, scan_s: float, tr: float) -> tuple[float, str]:
+def recording_start(
+    meta: dict, n_samples: int, scan_s: float, tr: float, curated: bool = False
+) -> tuple[float, str]:
     """(StartTime, how it was chosen). A StartTime of 0 or none on a recording more than a
     TR longer than the scan is taken as end-aligned: the log started with the scanner, whose
     dummy volumes were discarded (ds000030), and it stopped with the last volume. Uses only
     the recording and the scan, never ffs, so the judge stays independent."""
     t0 = float(meta.get("StartTime") or 0.0)
+    if curated:
+        return t0, "curated StartTime (override)"
     rec_s = n_samples / float(meta["SamplingFrequency"])
     if t0 == 0.0 and rec_s > scan_s + tr:
         return scan_s - rec_s, "end-aligned (StartTime 0/absent, recording longer than scan)"
@@ -70,26 +76,100 @@ def _recording(tsv: dict, meta: dict, t0: float | None = None, every: bool = Fal
     return out
 
 
-def regular_beats(cands: list, band: tuple[float, float], lo: float, hi: float):
-    """(beat times, label) from the most regular of the cardiac candidates: the lowest
-    inter-beat-interval CV over channels and, for ECG, both polarities. Judged on the
-    recording alone. A pulse-wave peak finder on raw in-scanner ECG picks R and T waves
-    inconsistently on some channels (ds006947: CV .2 on ECG1 against .04 flipped), which
-    scored ffs confidently wrong on 78% of runs; the most regular series halved that."""
+def _tr_autocorr(x: np.ndarray, fs: float, tr: float) -> float:
+    """Normalized autocorrelation at lag TR (detects TR-periodic MRI gradient artifact on ECG)."""
+    n_tr = int(round(tr * fs))
+    if n_tr < 10 or x.size < 3 * n_tr:
+        return 0.0
+    a = np.nan_to_num(x[:-n_tr] - np.nanmean(x[:-n_tr]))
+    b = np.nan_to_num(x[n_tr:] - np.nanmean(x[n_tr:]))
+    den = float(np.sqrt(np.dot(a, a) * np.dot(b, b)))
+    return float(np.dot(a, b) / den) if den > 0 else 0.0
+
+
+def _aas_subtract(x: np.ndarray, fs: float, tr: float, half_win: int = 10) -> np.ndarray:
+    """Averaged-artifact subtraction: subtract running mean of 2*half_win+1 TR epochs."""
+    n_tr = int(round(tr * fs))
+    if n_tr < 10 or x.size < 3 * n_tr:
+        return x
+    n_epochs = x.size // n_tr
+    ep = np.nan_to_num(x[: n_epochs * n_tr]).reshape(n_epochs, n_tr).astype(float)
+    out = np.nan_to_num(x).astype(float).copy()
+    cs = np.vstack([np.zeros((1, n_tr)), np.cumsum(ep, axis=0)])
+    idx = np.arange(n_epochs)
+    lo = np.maximum(0, idx - half_win)
+    hi = np.minimum(n_epochs, idx + half_win + 1)
+    tmpl = (cs[hi] - cs[lo]) / (hi - lo)[:, None]
+    cleaned = (ep - tmpl).ravel()
+    out[: cleaned.size] = cleaned
+    if out.size > cleaned.size:
+        out[cleaned.size :] -= tmpl[-1, : out.size - cleaned.size]
+    return out
+
+
+def _find_ecg_rpeaks(t: np.ndarray, x: np.ndarray, band: tuple[float, float]) -> np.ndarray:
+    """R-peak times on cleaned ECG via QRS-band (5-25 Hz) squared energy envelope."""
+    fs = (len(t) - 1) / float(t[-1] - t[0])
+    if fs < 50.0:
+        return np.zeros(0)
+    xd = np.nan_to_num(x - np.nanmean(x))
+    sos = signal.butter(3, [5.0, min(25.0, 0.45 * fs)], btype="band", fs=fs, output="sos")
+    qrs = signal.sosfiltfilt(sos, xd)
+    w = max(3, int(round(0.08 * fs)))
+    env = np.convolve(qrs * qrs, np.ones(w) / w, mode="same")
+    f, P = signal.periodogram(env - env.mean(), fs=fs, nfft=max(4 * len(env), 16384))
+    inb = (f >= band[0]) & (f <= band[1])
+    if not inb.any():
+        return np.zeros(0)
+    f0 = float(f[inb][np.argmax(P[inb])])
+    pk, _ = signal.find_peaks(
+        env, distance=max(1, int(0.6 * fs / f0)), prominence=0.25 * np.percentile(env, 95)
+    )
+    return t[pk]
+
+
+def regular_beats(
+    cands: list, band: tuple[float, float], lo: float, hi: float, tr: float | None = None
+):
+    """(beat times, label, cv) from the most regular of the cardiac candidates: the lowest
+    inter-beat-interval CV over channels and, for ECG, both polarities and QRS envelope.
+    Judged on the recording alone. In-scanner ECG with strong TR-periodic gradient artifact
+    (lag-TR autocorrelation > 0.25, e.g. ds006926) has averaged-artifact subtraction applied
+    first so the scanner's 1/TR comb cannot impersonate low-CV heartbeats."""
     from ...processing.physio import find_beats
 
     best = None
     for name, t, x in cands:
         keep = (t >= lo) & (t <= hi)
-        signs = (1, -1) if any(k in name.lower() for k in ("ecg", "ekg")) else (1,)
-        for sg in signs:
-            pk = find_beats(t[keep], sg * x[keep], band)
+        if int(keep.sum()) < 20:
+            continue
+        tk, xk = t[keep], x[keep]
+        is_ecg = any(k in name.lower() for k in ("ecg", "ekg"))
+        fs = (len(tk) - 1) / float(tk[-1] - tk[0])
+        suffix = ""
+        if is_ecg and tr is not None and _tr_autocorr(xk, fs, tr) > 0.25:
+            xk = _aas_subtract(xk, fs, tr)
+            suffix = " [AAS]"
+        # Downsample >200 Hz logs after AAS: cardiac band is <= 2 Hz (QRS <= 25 Hz)
+        step = max(1, int(round(fs / 200.0)))
+        if step > 1:
+            tk, xk = tk[::step], xk[::step]
+            fs = (len(tk) - 1) / float(tk[-1] - tk[0])
+        trials = []
+        if is_ecg:
+            trials.append((find_beats(tk, xk, band), f"{name}{suffix}"))
+            trials.append((find_beats(tk, -xk, band), f"{name} (inverted){suffix}"))
+            if fs >= 50.0:
+                trials.append((_find_ecg_rpeaks(tk, xk, band), f"{name} (QRS){suffix}"))
+        else:
+            trials.append((find_beats(tk, xk, band), name))
+        for pk, label in trials:
             if pk.size < 4:
                 continue
             ibi = np.diff(pk)
             cv = float(ibi.std() / ibi.mean())
             if best is None or cv < best[0]:
-                best = (cv, pk, f"{name}{'' if sg > 0 else ' (inverted)'}")
+                best = (cv, pk, label)
     return (best[1], best[2], best[0]) if best else (np.zeros(0), None, None)
 
 
@@ -189,6 +269,15 @@ def plv(phi_a: np.ndarray, phi_b: np.ndarray) -> float:
     return float(np.abs(np.mean(np.exp(1j * (phi_a - phi_b)))))
 
 
+def _echo_num(rel: str) -> int:
+    m = re.search(r"(?:^|_)echo-(\d+)(?:_|\.)", rel)
+    return int(m.group(1)) if m else 1
+
+
+def _is_phase(rel: str) -> bool:
+    return "part-phase" in rel or rel.endswith(("_phase.nii.gz", "_phase.nii"))
+
+
 class PhysioCheck(Check):
     name = "physio"
     description = "Physio from the data: ffs_physio cycle phases vs the recorded pulse/belt"
@@ -197,7 +286,9 @@ class PhysioCheck(Check):
     reference = "recorded physiology"
     report = ReportSpec(
         summary="Cardiac and respiratory rates found in the data by ffs_physio, against the "
-        "recorded physiology (no reference tool: the recording is the truth).",
+        "recorded physiology (no reference tool: the recording is the truth). In-scanner ECG "
+        "with TR-periodic gradient artifact is cleaned by averaged-artifact subtraction; "
+        "ds006947 ECG uses a curated -5.5 s StartTime offset (all runs lag BOLD HRV by ~5.5 s).",
         tools={},
         timing={"ffs": "ffs_physio"},
         metrics=(
@@ -212,14 +303,20 @@ class PhysioCheck(Check):
     )  # fmt: skip
 
     def unit_inputs(self, files, index):
-        mags = [f for f in files if f.ent.get("part") != "phase" and f.suffix != "phase"]
-        first = sorted(mags, key=lambda f: int(f.ent.get("echo", "1")))[0]
-        phase = [
-            f
+        mags = sorted(
+            (f for f in files if f.ent.get("part") != "phase" and f.suffix != "phase"),
+            key=lambda f: int(f.ent.get("echo", "1")),
+        )
+        first = mags[0]
+        phase_by_echo = {
+            int(f.ent.get("echo", "1")): f
             for f in files
-            if (f.ent.get("part") == "phase" or f.suffix == "phase")
-            and f.ent.get("echo", "1") == first.ent.get("echo", "1")
-        ]
+            if f.ent.get("part") == "phase" or f.suffix == "phase"
+        }
+        # ffs_physio takes either 0 phase files or one per magnitude echo
+        phases = [phase_by_echo[int(m.ent.get("echo", "1"))] for m in mags if int(m.ent.get("echo", "1")) in phase_by_echo]
+        if len(phases) != len(mags):
+            phases = []
         own = {k: v for k, v in first.entities if k not in {"echo", "part"}}
         physio = [
             p
@@ -228,8 +325,11 @@ class PhysioCheck(Check):
             and p.ext == ".tsv.gz"
             and all(p.ent.get(k) == v for k, v in own.items())
         ]
-        rels = [first.rel] + [m.rel for m in index.matching(first, ".json")]
-        rels += [p.rel for p in phase[:1]]
+        rels: list[str] = []
+        for m in mags:
+            rels.append(m.rel)
+            rels += [j.rel for j in index.matching(m, ".json")]
+        rels += [p.rel for p in phases]
         for p in physio:
             rels.append(p.rel)
             rels += [m.rel for m in index.matching(p, ".json")]
@@ -245,8 +345,10 @@ class PhysioCheck(Check):
 
     def run(self, key, inputs, work, device):
         imgs = [r for r in inputs if r.endswith((".nii", ".nii.gz")) and "_physio" not in r]
-        mag = next(r for r in imgs if "part-phase" not in r and not r.endswith("_phase.nii.gz"))
-        phase = next((r for r in imgs if r != mag), None)
+        mags = sorted((r for r in imgs if not _is_phase(r)), key=_echo_num)
+        phases = sorted((r for r in imgs if _is_phase(r)), key=_echo_num)
+        if len(phases) != len(mags):
+            phases = []
         meta = self.read_meta(inputs)
         st, tr = meta.get("SliceTiming"), meta.get("RepetitionTime")
         if not st or not tr:
@@ -261,9 +363,10 @@ class PhysioCheck(Check):
         prefix = work / "ffs" / "run"
         res = UnitResult()
         # trailing noise volumes come off the end, so volume v keeps its time v*TR
-        mag_p, ph = self.trim_noise(
-            inputs[mag], work, log, res, also=(inputs[phase],) if phase else ()
-        )
+        extra_in = tuple(inputs[r] for r in (*mags[1:], *phases))
+        mag0_p, extra_p = self.trim_noise(inputs[mags[0]], work, log, res, also=extra_in)
+        mag_ps = [mag0_p, *extra_p[: len(mags) - 1]]
+        ph_ps = list(extra_p[len(mags) - 1 :])
         # the recording spans every volume the scanner kept, trailing noise volumes included
         scan_s = res.provenance["noise_volumes"]["n_volumes"] * tr
         rec: dict[str, tuple[np.ndarray, np.ndarray]] = {}
@@ -274,18 +377,20 @@ class PhysioCheck(Check):
                 own = r.removesuffix(".tsv.gz") + ".json"
                 side = [j for j in inputs if j.endswith("_physio.json")]
                 pm = json.loads(inputs[own if own in inputs else side[0]].read_text())
+                ov = self.file_overrides(r)
+                pm.update(ov)
                 cols = _read_physio(p, pm)
                 n = max((c.size for c in cols.values()), default=0)
-                t0, how = recording_start(pm, n, scan_s, tr)
+                t0, how = recording_start(pm, n, scan_s, tr, curated="StartTime" in ov)
                 starts[r] = {"start_s": t0, "rule": how}
                 for kind, v in _recording(cols, pm, t0).items():
                     rec.setdefault(kind, v)
                 card_cands += _recording(cols, pm, t0, every=True).get("cardiac", [])
         if "cardiac" not in rec:
             raise NotApplicableError("no cardiac column in the recordings")
-        cmd = ["ffs_physio", "-input", str(mag_p)]
-        if phase:
-            cmd += ["-phase", str(ph[0])]
+        cmd = ["ffs_physio", "-input", *(str(p) for p in mag_ps)]
+        if ph_ps:
+            cmd += ["-phase", *(str(p) for p in ph_ps)]
         cmd += ["-tpattern", str(tp), "-TR", f"{tr:g}", "-prefix", str(prefix), "-no_qc"]
         t = timed([*cmd, "-device", device], work, log, timeout_s=self.timeout_s)
         res.timings.append(("ffs", device.split(",")[0], t, ffs_threads(device)))
@@ -307,7 +412,7 @@ class PhysioCheck(Check):
             keep = (t_rec >= times.min() - 10) & (t_rec <= times.max() + 10)
             if kind == "cardiac":
                 peaks, used, cv = regular_beats(
-                    card_cands, band, times.min() - 10, times.max() + 10
+                    card_cands, band, times.min() - 10, times.max() + 10, tr=tr
                 )
                 m["card_ibi_cv_rec"] = cv
                 card_used = used
@@ -339,7 +444,8 @@ class PhysioCheck(Check):
             res.artifacts.append((f, "regenerable" if f.suffix == ".gz" else "keep"))
         res.artifacts += [(tp, "keep"), (log, "keep")]
         res.provenance["ffs"] = {"tool": "ffs_physio", **ffs_version(), "device": device,
-                                 "phase_given": bool(phase),
+                                 "echoes": len(mag_ps),
+                                 "phase_given": bool(ph_ps),
                                  "sources": summary.get("sources")}  # fmt: skip
         res.provenance["truth"] = {
             "recordings": sorted(rec),
