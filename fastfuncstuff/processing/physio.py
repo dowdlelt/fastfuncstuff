@@ -63,6 +63,10 @@ class ExcitationTraces:
     # rather than re-tracked from ``cardiac`` (the constant-modulus path)
     cardiac_phase: np.ndarray | None = None
     notes: list[str] = field(default_factory=list)
+    # (nt, G) phase-encode displacement of each excitation's slices against their run
+    # mean (voxels, per-slice standardised): breathing's B0 change shifts the image
+    # along PE, which the brain-mean magnitude cancels. See excitation_traces.
+    displacement: np.ndarray | None = None
 
     def series(self, which: str, uniform: bool = False) -> tuple[np.ndarray, np.ndarray]:
         """(times, values) of one trace as a single series in acquisition order.
@@ -73,7 +77,8 @@ class ExcitationTraces:
         treating them as uniform at 1/median spacing (16.7 Hz, true 17.0) put every
         frequency 2 % low -- heart rates 1.3-1.7/min under the reviewed beats.
         """
-        vals = {"magnitude": self.magnitude, "phase": self.phase, "weighted": self.cardiac}[which]
+        vals = {"magnitude": self.magnitude, "phase": self.phase, "weighted": self.cardiac,
+                "displacement": self.displacement}[which]  # fmt: skip
         if vals is None:
             raise ValueError(f"no {which} trace on this run")
         order = np.argsort(self.times.ravel(), kind="stable")
@@ -178,6 +183,7 @@ def excitation_traces(
     comb: bool = True,
     voxel_size: tuple[float, float, float] = (1.0, 1.0, 1.0),
     reference_s: float = 60.0,
+    pe_axis: int | None = None,
 ) -> ExcitationTraces:
     """One physiological sample per (volume, excitation).
 
@@ -202,6 +208,11 @@ def excitation_traces(
     reference_s : float
         Window (s) of the running-mean phasor each voxel's phase change is read
         against.
+    pe_axis : int, optional
+        In-plane phase-encode axis (0 or 1). When given, each slice's displacement
+        along it is measured too (``ExcitationTraces.displacement``): breathing changes
+        B0, which moves an EPI slice along PE; the brain-mean magnitude cancels that
+        (one edge brightens as the other darkens). Read from magnitude alone.
 
     Notes
     -----
@@ -234,6 +245,7 @@ def excitation_traces(
     proj = L @ plinalg.pinv(L)  # (nt, nt) projector onto the drift space
     per_slice_m = np.zeros((nt, nz))
     per_slice_p = np.zeros((nt, nz))
+    per_slice_d = np.zeros((nt, nz)) if pe_axis is not None else None
     count_m = np.zeros(nz)
     count_p = np.zeros(nz)
     pe = len(mags) // 2  # the echo the phase is read from: the middle one
@@ -272,6 +284,8 @@ def excitation_traces(
             del m, mc, frac
         if not sums:
             continue
+        if per_slice_d is not None and mus[0] is not None:
+            per_slice_d[:, k] = _pe_shift(mags[0], k, sels[0], pe_axis, proj, device)
         count_m[k] = sum(n for _, n in sums)
         per_slice_m[:, k] = sum(x * (n / count_m[k]) for x, n in sums)
         sel, mu = sels[pe], mus[pe]
@@ -315,6 +329,7 @@ def excitation_traces(
             field_A[k] = (bas.T @ (wn * bas)).cpu().double().numpy() * count_p[k]
             field_b[k] = (bas.T @ (wn * dphi)).cpu().double().numpy() * count_p[k]
     mag_t = np.zeros((nt, G))
+    disp_t = np.zeros((nt, G)) if per_slice_d is not None else None
     ph_t = np.zeros((nt, G)) if phases else None
     field_t = np.zeros((nt, G, 10)) if phases else None
     if field_t is not None:
@@ -331,12 +346,40 @@ def excitation_traces(
         s = group == g
         if count_m[s].sum() > 0:
             mag_t[:, g] = per_slice_m[:, s] @ (count_m[s] / count_m[s].sum())
+            if disp_t is not None:
+                disp_t[:, g] = per_slice_d[:, s] @ (count_m[s] / count_m[s].sum())
         if ph_t is not None and count_p[s].sum() > 0:
             ph_t[:, g] = per_slice_p[:, s] @ (count_p[s] / count_p[s].sum())
     if comb:
         mag_t = remove_tr_comb(mag_t, tr)
     times = np.arange(nt)[:, None] * tr + gtimes[None, :]
-    return ExcitationTraces(times, group, mag_t, ph_t, int(count_m.sum()), field_coef=field_t)
+    return ExcitationTraces(
+        times, group, mag_t, ph_t, int(count_m.sum()), field_coef=field_t, displacement=disp_t
+    )
+
+
+def _pe_shift(
+    mag: np.ndarray, k: int, sel: torch.Tensor, pe_axis: int, proj: torch.Tensor, device
+) -> np.ndarray:
+    """(nt,) displacement (voxels) of slice ``k`` along ``pe_axis`` against its run-mean
+    image, drift removed and standardised. From the phase slope of the brain profile's
+    low spatial frequencies (weighted by the mean profile's power), so it is sub-voxel
+    and needs no interpolation."""
+    nx, ny = mag.shape[:2]
+    rows = _slice_rows(mag, k, device) * sel[:, None]
+    img = rows.reshape(ny, nx, -1)  # Fortran-flattened slice: index x + nx*y
+    prof = img.sum(1) if pe_axis == 1 else img.sum(0)  # (n_pe, nt)
+    n = prof.shape[0]
+    F = torch.fft.rfft(prof, dim=0)
+    Fr = torch.fft.rfft(prof.mean(1), dim=0)[:, None]
+    kmax = max(3, n // 8)
+    kk = torch.arange(1, kmax, device=device, dtype=prof.dtype)[:, None]
+    w = Fr[1:kmax].abs() ** 2
+    ph = torch.angle(F[1:kmax] * torch.conj(Fr[1:kmax]))
+    disp = -(w * ph * kk).sum(0) / (w * kk**2).sum(0).clamp_min(1e-12) * n / (2 * np.pi)
+    disp = disp - disp @ proj.T
+    sd = disp.std()
+    return (disp / sd.clamp_min(1e-12)).cpu().double().numpy()
 
 
 def _bright_mask(magnitude: np.ndarray) -> np.ndarray:

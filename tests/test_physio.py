@@ -1021,3 +1021,30 @@ def test_direct_harmonic_coupling_needs_the_true_rate():
     assert not (a1 > ctrl and a2 > ctrl)
     a1, a2, ctrl = direct_harmonic_coupling(times, rng.standard_normal(times.shape), phase)
     assert not (a1 > ctrl and a2 > ctrl)
+
+
+def test_pe_shift_recovers_a_sub_voxel_shift_along_phase_encode():
+    """Breathing moves an EPI slice along phase-encode; the brain-mean magnitude cancels
+    that. _pe_shift reads the displacement from the profile's phase slope."""
+    import numpy as np
+    import torch
+
+    from fastfuncstuff import policy_linalg as plinalg
+    from fastfuncstuff.glm.core import construct_polynomial_matrix
+    from fastfuncstuff.processing.physio import _pe_shift
+
+    nx, ny, nt = 32, 40, 120
+    true = 0.4 * np.sin(2 * np.pi * np.arange(nt) / 9.0)  # voxels
+    yy, xx = np.meshgrid(np.arange(ny), np.arange(nx))
+    vol = np.zeros((nx, ny, 1, nt), np.float32)
+    for i, d in enumerate(true):
+        r2 = ((xx - nx / 2) / 10.0) ** 2 + ((yy - ny / 2 - d) / 13.0) ** 2
+        vol[:, :, 0, i] = 100.0 / (1 + np.exp((r2 - 1) * 12))
+    dev = torch.device("cpu")
+    sel = torch.ones(nx * ny, dtype=torch.bool)
+    L = construct_polynomial_matrix(nt, 1, device=dev)
+    proj = L @ plinalg.pinv(L)
+    d = _pe_shift(vol, 0, sel, 1, proj.to(torch.float32), dev)
+    assert np.corrcoef(d, true)[0, 1] > 0.98
+    other = _pe_shift(vol, 0, sel, 0, proj.to(torch.float32), dev)  # the read-out axis
+    assert abs(np.corrcoef(other, true)[0, 1]) < 0.5
