@@ -287,6 +287,7 @@ class Check:
     # Checks that cannot skip theirs run whole.
     ffs_only_ok = False
     with_reference = True  # set per unit by the runner
+    prep_from: Path | None = None  # a thread sweep's solo run, whose prepared inputs copies reuse
     # Set by the runner per unit from the manifest's curated block (census.unit_curation):
     # {"sidecar": {BIDS key: value}, "noise_volumes": int | None, "source": str}.
     curation: dict = {}
@@ -336,6 +337,23 @@ class Check:
             raise ValueError(f"{k} noise volumes of {len(means)}: nothing left to compare")
         return max(k, 0), len(means)
 
+    def reuse_prepared(self, work: Path, *paths: Path) -> bool:
+        """Hardlink ``paths`` (inside ``work``) from :attr:`prep_from` when it has them all.
+
+        A thread sweep's copies get the same input, so they take the solo run's prepared
+        files (trimmed run, mean, mask, scaled) instead of 32 copies rebuilding a 1769-volume
+        run at every count. Only the ffs side is swept; its input stays the one scored."""
+        src = self.prep_from
+        if src is None:
+            return False
+        pairs = [(src / p.relative_to(work), p) for p in paths]
+        if not all(s.is_file() for s, _ in pairs):
+            return False
+        for s, d in pairs:
+            d.unlink(missing_ok=True)
+            os.link(s, d)
+        return True
+
     def trim_noise(
         self, image: Path, work: Path, log: Path, res: UnitResult, also: tuple[Path, ...] = ()
     ) -> tuple[Path, tuple[Path, ...]]:
@@ -350,8 +368,9 @@ class Check:
             # Uncompressed: gzip was the whole cost (HiHiFaces run, 12-03: 117 s as .nii.gz,
             # 4.8 s as .nii); the copy is regenerable and pruned once scored.
             dst = work / f"input{i}_trim{k}.nii"
-            timed(["3dTcat", "-overwrite", "-prefix", str(dst),
-                   f"{src}[0..{n - k - 1}]"], work, log)  # fmt: skip
+            if not self.reuse_prepared(work, dst):
+                timed(["3dTcat", "-overwrite", "-prefix", str(dst),
+                       f"{src}[0..{n - k - 1}]"], work, log)  # fmt: skip
             res.artifacts.append((dst, "regenerable"))
             out.append(dst)
         return out[0], tuple(out[1:])

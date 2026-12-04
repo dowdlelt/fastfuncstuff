@@ -164,7 +164,19 @@ def _digest(arr: np.ndarray) -> str:
     return hashlib.sha1(np.ascontiguousarray(arr).tobytes()).hexdigest()[:16]
 
 
+_FILE_SHA1: dict[tuple, str] = {}
+
+
 def _file_sha1(path: Path) -> str:
+    """Remembered per inode, so a prepared input hardlinked into every copy hashes once."""
+    st = path.stat()
+    key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if key not in _FILE_SHA1:
+        _FILE_SHA1[key] = _hash_file(path)
+    return _FILE_SHA1[key]
+
+
+def _hash_file(path: Path) -> str:
     h = hashlib.sha1()
     with open(path, "rb") as f:
         while chunk := f.read(1 << 24):
@@ -307,6 +319,7 @@ def run_sweep(chk: Check, inner_run, key: dict, inputs: dict[str, Path], work: P
     res = UnitResult()
     m: dict[str, float | None] = {}
     base_dir = work / "t001"
+    chk.prep_from = None  # the solo run prepares its own inputs; never a previous unit's
     pin1 = _copy_slots(1, 1)
     with _parent_torch_one_thread():
         with _rung_env(1, ram_gb):
@@ -327,6 +340,7 @@ def run_sweep(chk: Check, inner_run, key: dict, inputs: dict[str, Path], work: P
         per_run: dict[str, dict] = {}
         digests: dict[str, set[str]] = {}
         repeat = 0.0
+        chk.prep_from = base_dir  # copies hardlink the solo run's prepared inputs
         for n in ladder:
             k_cores = budget // n
             k = max(1, min(k_cores, int(ram_gb // (per_copy_gb * RAM_MARGIN))))
@@ -367,6 +381,7 @@ def run_sweep(chk: Check, inner_run, key: dict, inputs: dict[str, Path], work: P
             for d in dirs:  # scored; up to `budget` copies of every output would pile up
                 shutil.rmtree(d, ignore_errors=True)
 
+    chk.prep_from = None
     thread_diffs = [
         v for k_, v in m.items() if k_.startswith("max_rel_diff_t") and k_ != "max_rel_diff_t1"
     ]

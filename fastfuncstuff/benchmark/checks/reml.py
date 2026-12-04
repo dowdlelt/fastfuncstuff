@@ -294,13 +294,14 @@ class RemlCheck(Check):
 
         # Frozen inputs: percent-of-mean series, its mask, the design.
         mean, mask, scaled = work / "mean.nii.gz", work / "mask.nii.gz", work / "scaled.nii.gz"
-        timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(mean), str(image)], work, log)
-        timed(["3dAutomask", "-overwrite", "-prefix", str(mask), str(mean)], work, log)
-        timed(
-            ["3dcalc", "-overwrite", "-a", str(image), "-b", str(mean), "-c", str(mask),
-             "-expr", "c*step(b)*min(200,a/b*100)", "-float", "-prefix", str(scaled)],
-            work, log,
-        )  # fmt: skip
+        if not self.reuse_prepared(work, mean, mask, scaled):
+            timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(mean), str(image)], work, log)
+            timed(["3dAutomask", "-overwrite", "-prefix", str(mask), str(mean)], work, log)
+            timed(
+                ["3dcalc", "-overwrite", "-a", str(image), "-b", str(mean), "-c", str(mask),
+                 "-expr", "c*step(b)*min(200,a/b*100)", "-float", "-prefix", str(scaled)],
+                work, log,
+            )  # fmt: skip
         if model:
             stim = self._model_stim_args(model, key, events, image, tr, tdir)
         else:

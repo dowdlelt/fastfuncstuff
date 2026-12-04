@@ -143,3 +143,34 @@ def test_byte_identical_outputs_are_decoded_once(tmp_path, monkeypatch):
     assert r1["out.1D"]["max_rel"] == 0.0 and r2["out.1D"]["max_rel"] > 0.1
     assert r1["same.1D"]["digest"] == r2["same.1D"]["digest"]
     assert r2["out.1D"]["digest"] != r2["out.1D"]["digest_base"]
+
+
+class _PrepCheck(_FakeCheck):
+    """Prepares an input (counted) the way reml/deconvolve make scaled.nii.gz."""
+
+    preps = 0
+
+    def run(self, key, inputs, work, device):
+        r = super().run(key, inputs, work, device)
+        prep = work / "scaled.1D"
+        if not self.reuse_prepared(work, prep):
+            type(self).preps += 1
+            np.savetxt(prep, np.arange(5.0))
+        r.artifacts.append((prep, "regenerable"))
+        return r
+
+
+def test_sweep_copies_reuse_the_solo_runs_prepared_inputs(tmp_path, monkeypatch):
+    """Only the solo run prepares; every packed copy links its files, and the next unit
+    (a fresh solo run) prepares its own rather than inheriting the last unit's."""
+    monkeypatch.setenv("FFS_BENCH_THREAD_LADDER", "1,2,4")
+    monkeypatch.setenv("FFS_MAX_RAM_GB", "1000")
+    monkeypatch.setattr(thread_sweep, "sweep_cores", lambda *a: 4)
+    monkeypatch.setattr(thread_sweep, "_copy_slots", lambda n, k: None)
+    chk = sweep_check(type("Prep", (_PrepCheck,), {"calls": 0, "preps": 0}))()
+    m = chk.run({}, {}, tmp_path / "u1", "cpu").metrics["threads"]
+    assert type(chk).preps == 1 and type(chk).calls == 1 + 4 + 2 + 1
+    assert m["bit_identical"] == 1.0
+    assert chk.prep_from is None
+    chk.run({}, {}, tmp_path / "u2", "cpu")
+    assert type(chk).preps == 2
