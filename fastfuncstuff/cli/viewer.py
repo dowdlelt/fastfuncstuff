@@ -1,4 +1,6 @@
-"""ffs_viewer — the interactive data explorer.
+"""pyrsos — the interactive data explorer (Greek πυρσός, "torch").
+
+Launched as ``pyrsos``, ``pyr`` or the old name ``ffs_viewer``.
 
 Thin by design: parse, resolve the device, hand off to the UI. Everything the
 window can do is reachable as a command, so a session recorded here replays
@@ -60,7 +62,7 @@ keys (main window)
   a  alpha mode        s  sign mode       b  boxed      c  colormap
   D                    denoise the selected run into a new layer
   ctrl+O  open         ctrl+S  save session script       h  this list
-  ctrl+P               print (and copy) the ffs_viewer command that reopens
+  ctrl+P               print (and copy) the pyrsos command that reopens
                        what is loaded -- files, directory, surfaces; not edits
   alt+o                cycle surface outlines (white+pial / white / pial / off)
   ctrl+shift+S         save edited surfaces as ?h.<surf>.<suffix> copies
@@ -97,20 +99,20 @@ keys (carpet window)
   o                    next row order         r  rebuild         w  close
 
 examples
-  ffs_viewer -read results.subj01/
-  ffs_viewer -read results.subj01/ results.subj02/
-  ffs_viewer anat.nii.gz stats.nii.gz        (those two, loaded; nothing else listed)
-  ffs_viewer results.subj01/
-  ffs_viewer -device cpu bold.nii.gz
-  ffs_viewer -script session.ffs
-  ffs_viewer -surfaces $SUBJECTS_DIR/subj subj/SUMA/brain.nii.gz stats.nii.gz
-  ffs_viewer -mesh lh.white -mesh lh.pial.ffsedit T1.nii.gz
+  pyrsos -read results.subj01/
+  pyrsos -read results.subj01/ results.subj02/
+  pyrsos anat.nii.gz stats.nii.gz        (those two, loaded; nothing else listed)
+  pyrsos results.subj01/
+  pyrsos -device cpu bold.nii.gz
+  pyrsos -script session.ffs
+  pyrsos -surfaces $SUBJECTS_DIR/subj subj/SUMA/brain.nii.gz stats.nii.gz
+  pyrsos -mesh lh.white -mesh lh.pial.ffsedit T1.nii.gz
 """
 
 
 def _say(text: str) -> None:
     """One line of what startup is doing. stderr, so ``-no_window``'s script stays clean."""
-    print(f"ffs_viewer: {text}", file=sys.stderr, flush=True)
+    print(f"pyrsos: {text}", file=sys.stderr, flush=True)
 
 
 def build_parser() -> FfsArgumentParser:
@@ -119,7 +121,7 @@ def build_parser() -> FfsArgumentParser:
     from fastfuncstuff.cli_utils import add_device_arg
 
     p = FfsArgumentParser(
-        prog="ffs_viewer",
+        prog="pyrsos",
         description="Interactive GPU-first viewer for volumetric data.",
         epilog=EPILOG,
     )
@@ -235,7 +237,7 @@ def _mesh_commands(paths: list[str]):
             kind = "white"
         if hemi is None or kind is None:
             raise SystemExit(
-                f"ffs_viewer: -mesh {path}: can't tell "
+                f"pyrsos: -mesh {path}: can't tell "
                 f"{'the hemisphere (lh/rh)' if hemi is None else 'white or pial'} from the "
                 "name; rename it, or load it from the MESH window, which asks"
             )
@@ -256,7 +258,7 @@ def _read_targets(args) -> tuple[list[str], list[str], list[str]]:
     try:
         directories, files = split_read_targets(args.read or [])
     except (OSError, ValueError) as exc:
-        raise SystemExit(f"ffs_viewer: -read {exc}") from exc
+        raise SystemExit(f"pyrsos: -read {exc}") from exc
     # Only directories are picked out here. Anything else goes to the loader as
     # always, which knows more dataset spellings than the picker's suffix list.
     bare_dirs = [p for p in args.datasets if Path(p).is_dir()]
@@ -350,7 +352,7 @@ def main(argv: list[str] | None = None) -> int:
         from fastfuncstuff.viewer.ui.window import launch
     except ImportError as exc:  # a broken or missing Qt install
         print(
-            f"ffs_viewer could not import Qt (PySide6); reinstall with: pip install 'PySide6>=6.7'\n  ({exc})",
+            f"pyrsos could not import Qt (PySide6); reinstall with: pip install 'PySide6>=6.7'\n  ({exc})",
             file=sys.stderr,
         )
         return 1

@@ -733,7 +733,7 @@ def test_h_opens_a_shortcut_list_for_the_window(win, qapp):
     win.help.toggle()
     qapp.processEvents()
     assert win.help._dialog.isVisible()
-    assert "nexus" in win.help._dialog.windowTitle()
+    assert "pyrsos" in win.help._dialog.windowTitle()
 
 
 def test_h_toggles_the_list_closed(win, qapp):
@@ -2848,7 +2848,7 @@ def test_the_debug_button_writes_a_report_and_says_where(win, qapp, tmp_path):
     written = Path(message[len("wrote ") :].split(" (")[0])
     assert written.exists()
     text = written.read_text()
-    assert "# ffs viewer session report" in text
+    assert "# pyrsos session report" in text
     assert "DEFINES DISPLAY GRID" in text
     assert "## script" in text
 
@@ -2857,7 +2857,7 @@ def test_the_debug_report_covers_every_controller(win, qapp):
     win.new_controller()
     qapp.processEvents()
     text = win.debug_report()
-    assert text.count("# ffs viewer session report") == len(win.controllers)
+    assert text.count("# pyrsos session report") == len(win.controllers)
 
 
 def test_image_windows_thin_thicken_and_cycle_the_surface_outlines(win, qapp):

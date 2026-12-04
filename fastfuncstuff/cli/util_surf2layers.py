@@ -134,7 +134,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         metavar="ROI",
         help="Region(s) to layer, as surface or volume files, in any mix.  Surface: a "
-        "FreeSurfer .label (an ROI drawn in ffs_viewer), .annot (one region per name) or "
+        "FreeSurfer .label (an ROI drawn in pyrsos), .annot (one region per name) or "
         "a .label.gii.  Volume: a 3-D integer label map (one region per value), a 3-D "
         "binary mask (one region, named after the file) or a 4-D stack (one per volume), "
         "on any grid in register with the surfaces -- no resampling needed.  A volume "

@@ -124,10 +124,10 @@ Tools marked *(beta)* are working but less tested; *(experimental)* means explor
 | command | description |
 |---|---|
 | `ffs_perm` *(beta)* | GPU-batched non-parametric permutation testing (sign-flip / label permutation; Nichols & Holmes 2002). Writes AFNI-compatible corrected t-stats and cluster tables (max cluster size correction). |
-| `ffs_clustsim` | Really really fast Monte-Carlo cluster-size thresholds (`3dClustSim`), from ACF parameters, a residual dataset, or a FWHM. AFNI or `ffs_viewer` compatible outputs |
+| `ffs_clustsim` | Really really fast Monte-Carlo cluster-size thresholds (`3dClustSim`), from ACF parameters, a residual dataset, or a FWHM. AFNI or `pyrsos` compatible outputs |
 | `ffs_util_fwhm` | Whole-volume spatial smoothness of a residual dataset (`3dFWHMx`-style: classic FWHM + mixed ACF a/b/c; Cox et al. 2017). |
 | `ffs_util_localstat` | Local spatial statistics over a neighborhood (`3dLocalstat` / `3dLocalACF`-style) - but exceedingly fast. |
-| `ffs_util_updatedof` | Adjust the degrees of freedom of a stat bucket (e.g. after NORDIC) and convert t/F to z (for viewing in AFNI/`ffs_viewer`). |
+| `ffs_util_updatedof` | Adjust the degrees of freedom of a stat bucket (e.g. after NORDIC) and convert t/F to z (for viewing in AFNI/`pyrsos`). |
 | `ffs_util_gmm` | Gaussian/Gamma mixture model of a statistic image (MELODIC-like mixture-model stage): fit the null, rescale to z, report P(signal). |
 | `ffs_util_noiseceiling` | Per-voxel noise ceilings from repeated runs (think retinotopy or otherwise identical designs) or single-trial betas. |
 
@@ -218,7 +218,7 @@ Tools marked *(beta)* are working but less tested; *(experimental)* means explor
 
 | command | description |
 |---|---|
-| `ffs_viewer` | Interactive GPU viewer for volumes and FreeSurfer/GIFTI surfaces, with overlays and layered datasets. View stats, test effects of smoothing, see clusters and much much more. Some modes, inspired by Instacorr: InstaGLM, InstaICA, InstaPCA. Can edit FreeSurfer surfaces directly, view voxel data on varying surfaces, at various depths.|
+| `pyrsos` | Interactive GPU viewer for volumes and FreeSurfer/GIFTI surfaces, with overlays and layered datasets. View stats, test effects of smoothing, see clusters and much much more. Some modes, inspired by Instacorr: InstaGLM, InstaICA, InstaPCA. Can edit FreeSurfer surfaces directly, view voxel data on varying surfaces, at various depths.|
 | `ffs_info` | Dataset header information (`3dinfo`-style) for `.nii`, `.nii.gz`, `.nii.zst`, and AFNI HEAD/BRIK, without decompressing the image data; can draw the volume in the terminal. |
 | `ffs_util_3dmath` | Voxelwise math over one or more datasets (`3dcalc` / `3dMean`-style). |
 

@@ -47,7 +47,7 @@ dependencies = [
     # 11 real files on six cores, at about the same size. Optional at runtime -- writes
     # fall back to pigz, then zlib.
     "isal>=1.7",
-    # ffs_viewer / ffs_dataviz windows. Core, not an extra: the viewer is how
+    # pyrsos (the viewer) / ffs_dataviz windows. Core, not an extra: the viewer is how
     # results get looked at, and it should not need a second install to work.
     "PySide6>=6.7",
 ]
@@ -122,7 +122,9 @@ ffs_librarian = "fastfuncstuff.cli.librarian:main"
 ffs_ica = "fastfuncstuff.cli.ica:main"
 ffs_info = "fastfuncstuff.cli.info:main"
 ffs_simulate = "fastfuncstuff.cli.simulate:main"
-ffs_viewer = "fastfuncstuff.cli.viewer:main"
+pyrsos = "fastfuncstuff.cli.viewer:main"
+pyr = "fastfuncstuff.cli.viewer:main"
+ffs_viewer = "fastfuncstuff.cli.viewer:main"  # old name, kept
 ffs_dataviz = "fastfuncstuff.cli.dataviz:main"
 ffs_nordic = "fastfuncstuff.cli.nordic:main"
 ffs_pathfinder = "fastfuncstuff.cli.pathfinder:main"

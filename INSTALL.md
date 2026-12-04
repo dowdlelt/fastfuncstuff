@@ -117,11 +117,11 @@ With no `-suma` and no `-fs_subj`, a pipeline needs FreeSurfer only for `mri_syn
 | `-suma DIR` | **A FreeSurfer subject processed with SUMA** (`@SUMA_Make_Spec_FS`) | Needs `brain.nii.gz`, `aseg.auto.nii.gz` and `*_SurfVol.nii` in the directory. We read `recon-all` output; we do not run it (`ffs_util_presurf` prepares MP2RAGE for it). |
 | `-suma` subject TPM | **AFNI** on `PATH` | The one place a generated pipeline calls AFNI directly: `3dcalc`, `3dMean`, `3dAutomask` and `3dTcat` build the subject tissue template. Everything else in `ffs_autoproc` is ffs tools. |
 | `-do_mni` | AFNI's `MNI152_2009_template_SSW.nii.gz` | Looked up *next to the `afni` binary on `PATH`*. Without AFNI, pass `-mni_template FILE` (sub-brick 0 must be the skull-stripped volume). |
-| `-fs_subj`, `ffs_viewer -surfaces`, laminar tools | FreeSurfer subject directory | A path, or a bare name resolved in `$SUBJECTS_DIR`, then `$FREESURFER_HOME/subjects` (where `fsaverage` lives). Label names come from `$FREESURFER_HOME/FreeSurferColorLUT.txt`. |
+| `-fs_subj`, `pyrsos -surfaces`, laminar tools | FreeSurfer subject directory | A path, or a bare name resolved in `$SUBJECTS_DIR`, then `$FREESURFER_HOME/subjects` (where `fsaverage` lives). Label names come from `$FREESURFER_HOME/FreeSurferColorLUT.txt`. |
 | `ffs_megre`, `ffs_util_b0fmap` | **ROMEO** binary (from [MRItools](https://github.com/korbinian90/MRItools/releases)) | On `PATH`, or `-romeo PATH` on `ffs_megre`. `ffs_medic` does not need it: it uses `warpkit`, a pip dependency with ROMEO built in. |
 | `.nii.zst` read/write | `zstd` (and `pzstd`) | **Required for `.nii.zst`**; see [zstd](#zstd-niizst-support) above. `.nii.gz` writes use `pigz` when found, else zlib. |
 | `ffs_dataviz` movies | `ffmpeg` | GIFs fall back to `imageio` (extra `viz`). |
-| `ffs_viewer` | PySide6 (installed by default) | `fd` is optional and makes browsing large result trees faster. |
+| `pyrsos` | PySide6 (installed by default) | `fd` is optional and makes browsing large result trees faster. |
 | Benchmark (`ffs_benchmark`) | `aws` CLI; AFNI; MATLAB; FSL `melodic` | `aws` downloads the OpenNeuro datasets (`ds005165`, `ds003427`) from `s3://openneuro.org` with `--no-sign-request` into `$FFS_BENCHMARK_DATA_DIR` (default `test_data/`). AFNI (`3dvolreg`, `3dDeconvolve`, `3dREMLfit`, ...), MATLAB (NORDIC, GLMsingle) and `melodic` are the *reference* implementations. A stage whose reference is missing is skipped. |
 
 The optional `nordic` and `sauna` benchmark stages use a paired magnitude and

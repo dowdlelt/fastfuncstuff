@@ -429,7 +429,7 @@ class AlignMode(Mode):
             self.xform(),
             base_aff,
             native,
-            header=f"ffs_viewer align: base {fixed.path or fixed.name}, "
+            header=f"pyrsos align: base {fixed.path or fixed.name}, "
             f"source {moving.path or moving.name}",
         )
         return None

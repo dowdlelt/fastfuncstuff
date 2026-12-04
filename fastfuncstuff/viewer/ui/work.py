@@ -111,7 +111,7 @@ class _Task(QtCore.QRunnable):
             # And in full on the terminal: the status bar holds one line for
             # eight seconds, and "quantile()" alone says nothing about where.
             # sys.__stderr__, because stdout is redirected into the log above.
-            print(f"[ffs_viewer] job failed: {type(exc).__name__}: {exc}", file=sys.__stderr__)
+            print(f"[pyrsos] job failed: {type(exc).__name__}: {exc}", file=sys.__stderr__)
             traceback.print_exc(file=sys.__stderr__)
             self.signals.finished.emit(False, f"{type(exc).__name__}: {exc}")
             return

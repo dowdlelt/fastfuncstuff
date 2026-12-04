@@ -2104,7 +2104,7 @@ class ViewerSession:
         return self.bus.to_script(header=header)
 
     def launch_command(self) -> str:
-        """The ``ffs_viewer`` command line that opens what is loaded now.
+        """The ``pyrsos`` command line that opens what is loaded now.
 
         What is on disk, by absolute path: the directories read, the stack's
         files bottom first, the subject's surfaces (and any
@@ -2154,7 +2154,7 @@ class ViewerSession:
         # Naming a file loads it, so a list with nothing loaded reopens as that list.
         if self.reading_files and not files:
             files = [full(p) for p in self.file_list]
-        line = shlex.join(["ffs_viewer", *files, *args, *surf_data])
+        line = shlex.join(["pyrsos", *files, *args, *surf_data])
         return line + (f"  # not reloaded: {', '.join(skipped)}" if skipped else "")
 
     def save_script(self, path: str | Path, *, header: str | None = None) -> Path:

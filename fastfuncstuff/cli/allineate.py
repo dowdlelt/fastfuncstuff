@@ -333,7 +333,7 @@ Examples:
         metavar="MAT.aff12.1D",
         help="Start the search from this base->source matrix instead of the headers "
         "(and skip -cmass). For data that starts too far off for the search to "
-        "find: line it up roughly by hand in ffs_viewer's align mode, save the "
+        "find: line it up roughly by hand in pyrsos's align mode, save the "
         "matrix, and let this refine it. Pair with -smallrange when the start is "
         "already close. The first row is used if the file holds one per volume.",
     )

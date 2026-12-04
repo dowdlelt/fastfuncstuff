@@ -115,7 +115,7 @@ def describe(session: ViewerSession, *, script: bool = True) -> str:
     that can be long -- a review session is thousands of crosshair moves.
     """
     st = session.state
-    out: list[str] = ["# ffs viewer session report", ""]
+    out: list[str] = ["# pyrsos session report", ""]
 
     out.append("## session")
     out.append(f"  controller   {session.label or '(unlabelled)'}")

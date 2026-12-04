@@ -18,7 +18,7 @@ measured in mm^2 -- for data on a template mesh (onavg, fsaverage) connected on
 the template's midthickness and measured in the subjects' mean area per vertex, on
 the subject's own mesh for native-mesh data, or on -surf_geom.  -etac_blur is a
 heat-kernel FWHM along the surface (the subjects' mm on a template), and ClustSim
-tables go into each GIfTI's metadata where ffs_viewer reads them.
+tables go into each GIfTI's metadata where pyrsos reads them.
 
 Sets come in 3dttest++'s two forms: the long form (``-setA LABEL subj dset
 subj dset ...``) names every subject, which ``-covariates`` matches on; the
@@ -182,7 +182,7 @@ def build_parser() -> FfsArgumentParser:
         "-clustsim",
         action="store_true",
         help="Attach 3dClustSim-format cluster-size tables built from a "
-        "permutation null (3dttest++ -Clustsim); ffs_viewer and AFNI then report "
+        "permutation null (3dttest++ -Clustsim); pyrsos and AFNI then report "
         "each cluster's corrected alpha as you move the threshold.  A dataset holds "
         "one table set, so the output bucket's tables are for its main test (A-B, "
         "or the one-sample mean); every other t brick is also written to its own "

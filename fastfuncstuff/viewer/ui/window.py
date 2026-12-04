@@ -198,7 +198,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         app = QtWidgets.QApplication.instance()
         assert app is not None
         app.installEventFilter(FileDropFilter(self._takes_drops, self._on_files_dropped, self))
-        self.setWindowTitle("nexus")
+        self.setWindowTitle("pyrsos")
         self.setStyleSheet(stylesheet())
         # Wide enough that the panel never scrolls sideways. The layer form
         # beside the colour bar needs ~480 once a stats layer gives the
@@ -399,7 +399,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self.tabs.blockSignals(True)
         self.tabs.setCurrentIndex(self.controllers.index(ctl))
         self.tabs.blockSignals(False)
-        self.setWindowTitle(f"nexus · {ctl.letter}")
+        self.setWindowTitle(f"pyrsos · {ctl.letter}")
         self._sync_catalog()
         self._sync_layer_list()
         self._sync_mode_panel()
@@ -785,7 +785,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
             (
                 "CMD",
                 "ctrl+P",
-                "Print the ffs_viewer command that reopens what is loaded (files, "
+                "Print the pyrsos command that reopens what is loaded (files, "
                 "directory, surfaces) to the terminal, and copy it",
                 self._print_launch_command,
             ),
@@ -2063,7 +2063,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------
     def _install_shortcuts(self) -> None:
         """Declare every key once. The help panel reads this same table."""
-        self.help = ShortcutHelp(self, "nexus")
+        self.help = ShortcutHelp(self, "pyrsos")
         self.help.apply(
             [
                 jump_back_key(self._dispatch),
@@ -2525,7 +2525,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
             self, "Save session script", "session.ffs", "Scripts (*.ffs);;All (*)"
         )
         if path:
-            self.session.save_script(path, header="nexus session")
+            self.session.save_script(path, header="pyrsos session")
             self.statusBar().showMessage(f"wrote {path}", 4000)
 
     def debug_report(self) -> str:
@@ -2553,7 +2553,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         from datetime import datetime
 
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        name = f"ffs_viewer_state_{stamp}.txt"
+        name = f"pyrsos_state_{stamp}.txt"
         directory = self.session.work_dir
         out = Path(directory) / name if directory else Path(tempfile.gettempdir()) / name
         try:

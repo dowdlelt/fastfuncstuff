@@ -242,9 +242,9 @@ def test_startup_says_what_it_is_doing_on_stderr_only(tmp_path, capsys, no_listi
     a = _vol(tmp_path / "a.nii.gz")
     assert main(["-no_window", "-device", "cpu", str(a)]) == 0
     out, err = capsys.readouterr()
-    assert err.startswith("ffs_viewer: starting")
+    assert err.startswith("pyrsos: starting")
     assert "a.nii.gz" in err and "done in" in err  # the bar names the file
-    assert "ffs_viewer:" not in out  # the replayed script stays clean
+    assert "pyrsos:" not in out  # the replayed script stays clean
 
 
 def test_help_does_not_announce_a_start(capsys):

@@ -3,7 +3,7 @@
 Problems seen on real installs, and the fixes for them. For first-time setup, see
 [INSTALL.md](INSTALL.md).
 
-## `ffs_viewer`: "Could not load the Qt platform plugin "xcb""
+## `pyrsos`: "Could not load the Qt platform plugin "xcb""
 
 On a minimal Linux machine (a server or container image, a VNC desktop), the viewer aborts
 right after `importing the viewer window...`:
@@ -34,7 +34,7 @@ several of these, so installing the whole set saves repeating the cycle. If the 
 fails, ask Qt which library is still missing:
 
 ```bash
-QT_DEBUG_PLUGINS=1 ffs_viewer 2>&1 | grep -i "cannot\|not found"
+QT_DEBUG_PLUGINS=1 pyrsos 2>&1 | grep -i "cannot\|not found"
 ```
 
 Also check that `echo $DISPLAY` prints a display such as `:1`. If it prints nothing, the

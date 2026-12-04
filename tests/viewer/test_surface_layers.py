@@ -301,7 +301,7 @@ def test_launch_command_reopens_what_is_loaded(world):
     command, _, note = line.partition("  # not reloaded: ")
     assert note == "gone.nii.gz"
     argv = shlex.split(command)
-    assert argv[0] == "ffs_viewer"
+    assert argv[0] == "pyrsos"
     args = build_parser().parse_args(argv[1:])
     assert args.read == [str(tmp_path.resolve())]
     assert args.datasets == [str((tmp_path / "anat.nii.gz").resolve())]

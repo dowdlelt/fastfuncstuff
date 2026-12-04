@@ -404,7 +404,7 @@ def scan(directory: str | Path, *, recursive: bool = False) -> list[CatalogEntry
     Relative to the directory, so a recursive scan keeps subfolders together.
     """
     found = discover(directory, recursive=recursive)
-    bar = tqdm(found, desc="ffs_viewer: reading headers", unit="file", disable=len(found) < 10)
+    bar = tqdm(found, desc="pyrsos: reading headers", unit="file", disable=len(found) < 10)
     return sort_entries(list(describe(bar)), directory)
 
 
@@ -414,7 +414,7 @@ def opening(paths: list[str]) -> Iterator[str]:
     Shown for a single file too: an online-only file on a synced folder can take
     minutes to arrive, and the name is what says what is being waited on.
     """
-    bar = tqdm(paths, desc="ffs_viewer: opening", unit="file", disable=not paths)
+    bar = tqdm(paths, desc="pyrsos: opening", unit="file", disable=not paths)
     for path in bar:
         bar.set_postfix_str(Path(path).name)
         yield path
