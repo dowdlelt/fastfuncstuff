@@ -124,3 +124,19 @@ def test_reml_same_at_any_thread_count(tmp_path, monkeypatch, restore_threads):
     for n in (2, 3):
         for f, ref in maps[1].items():
             np.testing.assert_array_equal(maps[n][f], ref, err_msg=f"{f} at {n} threads")
+
+
+def test_one_thread_block_gives_the_thread_count_back():
+    """_blas_one_thread read the count to restore *after* lowering it, and OpenMP's count
+    is per thread: every op after the first small product ran on one thread, so ffs_reml
+    took 14 s at 6 threads instead of 6 (and looked thread-invariant for that reason)."""
+    from fastfuncstuff import policy_linalg as plinalg
+
+    old = torch.get_num_threads()
+    torch.set_num_threads(3)
+    try:
+        with plinalg._blas_one_thread():
+            pass
+        assert torch.get_num_threads() == 3
+    finally:
+        torch.set_num_threads(old)

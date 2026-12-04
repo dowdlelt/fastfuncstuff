@@ -3554,7 +3554,7 @@ def _column_set_matrices(
         A = XtX_inv.index_select(0, ix).index_select(1, ix)
         eye = torch.eye(len(keep), device=A.device, dtype=A.dtype)
         Xs = Xc.index_select(1, ix)
-        out.append((ix, plinalg.inv(A + 1e-8 * eye), Xs.T @ Xs / design.shape[0]))
+        out.append((ix, plinalg.inv(A + 1e-8 * eye), plinalg.stable_mm(Xs.T, Xs) / design.shape[0]))
     return out
 
 
@@ -5170,9 +5170,8 @@ def fit_glm_arma11(
 
                     # Compute X'y for each voxel (only batch-specific part)
                     # X_w: (n_time, n_reg), y_w_batch: (batch, n_time) → X'y: (batch, n_reg)
-                    XwTy_batch = torch.mm(
-                        y_w_batch, X_w
-                    )  # Efficient: no expand/bmm materialization!
+                    # stable_mm: a group of a few voxels is a few-row product (issue #3)
+                    XwTy_batch = plinalg.stable_mm(y_w_batch, X_w)
 
                     # Solve: β = (X'X)^{-1} X'y using precomputed (X'X)^{-1}
                     # XwTXw_inv_group: (n_reg, n_reg), XwTy_batch: (batch, n_reg)

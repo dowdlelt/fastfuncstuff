@@ -391,14 +391,15 @@ def _blas_one_thread():
     if getattr(_in_lane, "active", False):
         yield
         return
-    torch._C.get_num_threads()  # ATen's lazy per-thread init would undo the 1 (_init_lane)
+    # Read before lowering: under OpenMP get_num_threads is this thread's nthreads-var,
+    # so reading it afterwards restored 1 and left every later op single-threaded.
+    n = torch._C.get_num_threads()  # also ATen's lazy per-thread init (_init_lane)
     setters = _thread_local_setters()
     for set_threads in setters:
         set_threads(1)
     try:
         yield
     finally:
-        n = torch.get_num_threads()
         for set_threads in setters:
             set_threads(n)
 
