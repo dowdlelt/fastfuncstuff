@@ -478,7 +478,7 @@ class PhysioCheck(Check):
             Metric("truth.resp_unscored", "Belt recording unreadable", kind="rate"),
         ),
         code=("fastfuncstuff.cli.physio", "fastfuncstuff.benchmark.checks.physio"),
-        since="625b28ab",  # the judge: read_beats (spectrum-agreeing readers, verdicts)
+        since="0a5cfa16",  # the judge: read_beats (spectrum-agreeing readers, verdicts)
     )  # fmt: skip
 
     def unit_inputs(self, files, index):
