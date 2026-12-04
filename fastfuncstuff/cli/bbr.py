@@ -1,4 +1,4 @@
-"""``ffs_bbr`` — Boundary-Based Registration refinement of an affine alignment.
+"""``ffs_bbr`` (EXPERIMENTAL) — Boundary-Based Registration refinement of an affine alignment.
 
 Refines an existing EPI→anat affine (e.g. from ``ffs_allineate``) by seating the
 anatomical WM/GM boundary onto the EPI's own grey/white edge — the classic
@@ -105,7 +105,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = FfsArgumentParser(
         prog="ffs_bbr",
         description=(
-            "Boundary-Based Registration (BBR) refinement of an EPI→anat affine.\n"
+            "EXPERIMENTAL. Boundary-Based Registration (BBR) refinement of an EPI→anat\n"
+            "affine. On the benchmark (304 runs, 12-04) it LOWERS the grey/white boundary\n"
+            "contrast of its ffs_allineate start on most runs, and ffs_allineate alone already\n"
+            "matches FSL epi_reg: use ffs_allineate unless you are testing this tool.\n"
             "\n"
             "Given an EPI, an existing EPI→anat affine (from ffs_allineate), and a WM\n"
             "mask in anat space, this seats the anatomical WM/GM boundary onto the EPI's\n"
