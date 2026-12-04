@@ -4580,3 +4580,30 @@ def test_physio_on_3d_runs_reads_partition_cells(tmp_path):
     stage = _section(s, "stage00: physio ====")
     assert "-acquisition 3d" in stage and '"${te_arg[@]}"' in stage
     assert "-tzero" not in stage and "-tpattern" not in stage
+
+
+def test_inherited_sidecar_is_written_where_tools_can_read_it(tmp_path):
+    """NARPS (ds001734) keeps SliceTiming only in the dataset-root task sidecar.
+    The plan merges it, but stage10 passed the tools the per-run path, which did
+    not exist, and every final resample failed."""
+    from fastfuncstuff.autoproc.emit import write_merged_sidecars
+
+    func = tmp_path / "bids" / "sub-X" / "ses-01" / "func"
+    func.mkdir(parents=True)
+    own = func / "sub-X_ses-01_task-foo_run-1_bold.nii.gz"
+    merged = {"RepetitionTime": 1.0, "SliceTiming": [0.0, 0.5], "PhaseEncodingDirection": "j-"}
+    inherited = _run("01", "foo", "1")
+    inherited.mag_path, inherited.json = own, dict(merged)
+    local = _run("01", "foo", "2")
+    local.mag_path = func / "sub-X_ses-01_task-foo_run-2_bold.nii.gz"
+    local.json = dict(merged)
+    (func / "sub-X_ses-01_task-foo_run-2_bold.json").write_text(__import__("json").dumps(merged))
+
+    plan = build_plan(Subject("X", [Session("01", [inherited, local], [])]), Options())
+    s = write_script(plan, str(tmp_path / "wd"), bids_root=str(tmp_path / "bids"))
+    assert "JSON[01:foo:1]=sidecars/sub-X_ses-01_task-foo_run-1_bold.json" in s
+    # A complete local sidecar is used where it is, not copied.
+    assert f"JSON[01:foo:2]={func}/sub-X_ses-01_task-foo_run-2_bold.json" in s
+    assert write_merged_sidecars(plan, tmp_path / "wd") == 1
+    written = tmp_path / "wd" / "sidecars" / "sub-X_ses-01_task-foo_run-1_bold.json"
+    assert __import__("json").loads(written.read_text()) == merged

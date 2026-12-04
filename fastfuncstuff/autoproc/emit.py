@@ -15,6 +15,7 @@ coarse ``skip_<stage>=0/1`` toggle, so the script is fully restartable.
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 from pathlib import Path
@@ -191,6 +192,43 @@ def _tpattern(plan: Plan) -> str:
 
 def _sidecar(nifti: Path) -> Path:
     return nifti.parent / (re.sub(r"\.(nii\.gz|nii|nii\.zst)$", "", nifti.name) + ".json")
+
+
+SIDECAR_DIR = "sidecars"
+
+
+def _needs_merged_sidecar(b) -> bool:
+    """Whether the tools need a written copy of ``b.json``: the run's own sidecar is
+    missing, or BIDS inheritance added to it (NARPS, ds001734, keeps SliceTiming only
+    in the dataset-root ``task-MGT_bold.json``, so the per-run path did not exist)."""
+    own = _sidecar(b.mag_path)
+    if not own.exists():
+        return True
+    try:
+        local = json.loads(own.read_text())
+    except (OSError, ValueError):
+        return True
+    return local != b.json
+
+
+def run_sidecar(b) -> Path:
+    """The sidecar path a stage passes to tools for run ``b`` (relative to the work
+    dir when it is the merged copy :func:`write_merged_sidecars` writes)."""
+    if _needs_merged_sidecar(b):
+        return Path(SIDECAR_DIR) / _sidecar(b.mag_path).name
+    return _sidecar(b.mag_path)
+
+
+def write_merged_sidecars(plan: Plan, work_dir: str | Path) -> int:
+    """Write the inheritance-merged sidecar of every run that needs one; returns the count."""
+    n = 0
+    for pr in plan.runs:
+        if _needs_merged_sidecar(pr.bold):
+            dest = Path(work_dir) / run_sidecar(pr.bold)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps(pr.bold.json, indent=1))
+            n += 1
+    return n
 
 
 def _split_flags(opts: str) -> list[str]:
@@ -1488,7 +1526,7 @@ def _data_arrays(plan: Plan, bids_root: str | None = None) -> str:
                 lines.append(f"MAGE[{q(f'{k}|{e}')}]={q(str(em) + sel)}")
                 if ep is not None:
                     lines.append(f"PHASEE[{q(f'{k}|{e}')}]={q(str(ep) + sel)}")
-        lines.append(f"JSON[{q(k)}]={q(str(_sidecar(b.mag_path)))}")
+        lines.append(f"JSON[{q(k)}]={q(str(run_sidecar(b)))}")
         tr = plan.options.tr if plan.options.tr is not None else b.tr
         lines.append(f"TR[{q(k)}]={q(str(tr if tr is not None else ''))}")
         lines.append(f"PEDIR[{q(k)}]={q(str(b.pe_dir or ''))}")
