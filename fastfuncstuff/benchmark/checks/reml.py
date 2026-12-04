@@ -1,4 +1,4 @@
-"""reml: ffs_reml against 3dREMLfit on one frozen design matrix.
+"""reml: ffs_reml against 3dREMLfit, on AFNI's design matrix and on ffs's own.
 
 Unit: one run with BIDS events. The frozen inputs are the run scaled to percent of its
 mean inside a 3dAutomask, that mask, and the X matrix 3dDeconvolve builds from the
@@ -9,6 +9,12 @@ Two ffs variants: ``-afni_mode`` (AFNI's banded R and (a,b) grid, the parity tar
 the default (ffs's exact noise model), whose distance from AFNI is a reported difference,
 not a failure.
 
+Betas, t and F are scored apart, OLS and REML, paired by sub-brick label
+(validation.compare_glm_buckets): r per kind, the betas' scale, and the Dice of |t| > 3.1.
+A third arm, ffs_events, has ffs_reml build its own design from the same kept events
+(baseline rows such as rest or fixation are not modelled, by either tool), so design
+construction is judged against 3dDeconvolve's as well.
+
 Rvar bricks compared in order a, b, lambda, stdev; a and b alone sit on a flat lambda
 ridge, so lambda and stdev are the meaningful parity numbers (see stages/glm.py).
 """
@@ -16,10 +22,11 @@ ridge, so lambda and stdev are the meaningful parity numbers (see stages/glm.py)
 from __future__ import annotations
 
 import csv
+import re
 from pathlib import Path
 
 from ..report_spec import Metric, ReportSpec
-from ..validation import compare_bucket_volumes
+from ..validation import compare_bucket_volumes, compare_glm_buckets
 from .base import (
     Check,
     NotApplicableError,
@@ -33,7 +40,25 @@ from .base import (
 
 MAX_CONDITIONS = 12
 MIN_EVENTS = 2
+# Rows that mark the baseline rather than a condition: not modelled, so they are the
+# implicit baseline, as an analyst would set it up. A name is baseline when its first
+# word is one of these ("rest", "REST block", "null-trial", "ITI"), or it starts with
+# an unambiguous one run together ("fixationcross"); "restaurant" is a condition.
+BASELINE_WORDS = frozenset({"rest", "fix", "fixation", "baseline", "null", "blank", "iti",
+                            "isi", "pause", "wait", "break", "crosshair", "off"})  # fmt: skip
+BASELINE_PREFIXES = ("fixation", "baseline")
+
+
+def is_baseline(trial_type: str) -> bool:
+    words = re.findall(r"[a-z0-9]+", trial_type.lower())
+    return bool(words) and (words[0] in BASELINE_WORDS or words[0].startswith(BASELINE_PREFIXES))
+
+
 FFS_VARIANTS = {"ffs": ["-afni_mode"], "ffs_default": []}
+# The similar-design arm: ffs_reml builds X from the kept events (SPMG1, Legendre drift at
+# AFNI's -polort A order) against AFNI's BLOCK/GAM/dmBLOCK X. Noise model on AFNI's grid,
+# so what differs from the parity side is the design alone.
+FFS_EVENTS_ARGS = ["-afni_mode"]
 
 
 # Non-BIDS spellings seen in private trees (MassedEvents9pt4T: event_onset, stimulus);
@@ -46,8 +71,10 @@ def event_columns(
     header: list[str], curated: dict | None = None
 ) -> tuple[str | None, str | None, str | None]:
     """(onset, duration, condition) column names: the curated ``events_columns`` mapping
-    first (a curated condition of None = one condition), then the known aliases."""
-    pick = lambda opts: next((c for c in opts if c in header), None)  # noqa: E731
+    first (a curated condition of None = one condition), then the known aliases, matched
+    without regard to case."""
+    lower = {h.lower(): h for h in reversed(header)}  # case-blind: ds000210 "Condition"
+    pick = lambda opts: next((lower[c] for c in opts if c in lower), None)  # noqa: E731
     cur = curated or {}
     cols = (
         cur["onset"] if "onset" in cur else pick(ONSET_COLS),
@@ -63,7 +90,8 @@ def event_columns(
 def _conditions(
     events_tsv: Path, curated: dict | None = None
 ) -> dict[str, list[tuple[float, float]]]:
-    """condition -> [(onset, duration)], the commonest first, n/a dropped."""
+    """condition -> [(onset, duration)], the commonest first; n/a and baseline rows
+    (:func:`is_baseline`) dropped."""
     with open(events_tsv, newline="") as f:
         reader = csv.DictReader(f, delimiter="\t")
         rows = list(reader)
@@ -81,6 +109,8 @@ def _conditions(
         tt = ((r.get(cond_col) if cond_col else None) or "event").strip()
         if tt in ("", "n/a"):
             tt = "event"
+        if is_baseline(tt):
+            continue
         out.setdefault(tt, []).append((onset, dur if dur == dur else 0.0))  # NaN -> 0
     keep = sorted((k for k in out if len(out[k]) >= MIN_EVENTS), key=lambda k: -len(out[k]))
     return {k: out[k] for k in keep[:MAX_CONDITIONS]}
@@ -139,9 +169,27 @@ def _stim_args(conds: dict[str, list[tuple[float, float]]], tdir: Path) -> list[
     return args
 
 
-def _brick_stats(r: dict) -> tuple[float, float]:
-    vals = sorted(x["r"] for x in r["per_brick"])
-    return (vals[0], vals[len(vals) // 2]) if vals else (float("nan"), float("nan"))
+def write_kept_events(conds: dict[str, list[tuple[float, float]]], path: Path) -> None:
+    """The modelled events as a plain BIDS TSV, trial types renamed to AFNI's stim labels
+    (:func:`_label`) so ffs's bucket labels pair with 3dREMLfit's."""
+    rows = ["onset\tduration\ttrial_type"]
+    for i, (tt, ev) in enumerate(conds.items(), 1):
+        rows += [f"{o:.3f}\t{d:.3f}\t{_label(tt, i)}" for o, d in ev]
+    path.write_text("\n".join(rows) + "\n")
+
+
+def _lowest_and_median(st: dict) -> tuple[float, float]:
+    """Lowest r over every scored brick kind, and the median of the kinds' medians."""
+    lows = [
+        st[k]
+        for k in ("coef_min_r", "tstat_min_r", "fstat_min_r", "fstat_full_r")
+        if st[k] is not None
+    ]
+    meds = [
+        st[k] for k in ("coef_median_r", "tstat_median_r", "fstat_median_r") if st[k] is not None
+    ]
+    nan = float("nan")
+    return (min(lows) if lows else nan, sorted(meds)[len(meds) // 2] if meds else nan)
 
 
 class RemlCheck(Check):
@@ -152,16 +200,30 @@ class RemlCheck(Check):
     reference = "AFNI 3dREMLfit"
     ffs_only_ok = False  # reference ~1 min or less: -sides ffs runs it whole
     report = ReportSpec(
-        summary="GLM with ARMA(1,1) noise on a task run: ffs_reml against 3dREMLfit, same "
-        "design matrix (parity settings; _default is ffs's own defaults).",
+        summary="GLM with ARMA(1,1) noise on a task run: ffs_reml against 3dREMLfit. Same "
+        "3dDeconvolve design matrix (parity settings; _default is ffs's own noise model), and "
+        "_events: ffs building its own design from the same events.",
         tools={},
-        timing={"ref": "3dREMLfit", "ffs": "ffs_reml (parity)", "ffs_default": "ffs_reml"},
+        timing={"ref": "3dREMLfit", "ffs": "ffs_reml (parity)", "ffs_default": "ffs_reml",
+                "ffs_events": "ffs_reml (own design)"},
         references=("ref",),
         metrics=(
-            Metric("reference.reml_min_r", "REML betas, lowest r over regressors", better="higher"),
+            Metric("reference.reml_coef_min_r", "REML betas, lowest r over conditions", better="higher"),
+            Metric("reference.reml_tstat_min_r", "REML t, lowest r over conditions", better="higher"),
+            Metric("reference.reml_fstat_full_r", "REML full-model F, r", better="higher"),
+            Metric("reference.reml_tstat_dice", "REML |t| > 3.1, lowest Dice", better="higher",
+                   note="Overlap of the suprathreshold voxels: the agreement a thresholded map shows."),
+            Metric("reference.reml_coef_slope", "REML betas, scale against 3dREMLfit", better="none",
+                   line=1.0, note="Median through-origin slope; r alone is blind to scale."),
+            Metric("reference.ols_tstat_min_r", "OLS t, lowest r over conditions", better="higher"),
             Metric("reference.a_r", "ARMA a, r with 3dREMLfit", better="higher"),
             Metric("reference.b_r", "ARMA b, r with 3dREMLfit", better="higher"),
-            Metric("reference.reml_min_r_default", "REML betas (ffs defaults), lowest r", better="higher"),
+            Metric("reference.reml_tstat_min_r_default", "REML t (ffs noise model), lowest r", better="higher"),
+            Metric("reference.reml_tstat_min_r_events", "REML t (ffs's own design), lowest r", better="higher",
+                   note="ffs_reml -events (SPMG1) against 3dDeconvolve's BLOCK/GAM design: "
+                   "design construction and HRF shape included."),
+            Metric("reference.reml_tstat_dice_events", "REML |t| > 3.1 (ffs's own design), lowest Dice",
+                   better="higher"),
         ),
         speedup=(("ffs", "ref"), ("ffs_default", "ref")),
         difficulty=("reference.n_regressors", "regressors"),
@@ -259,18 +321,26 @@ class RemlCheck(Check):
         if self.with_reference:
             t_ref = timed(
                 ["3dREMLfit", "-overwrite", "-matrix", str(xmat), "-input", str(scaled),
-                 "-mask", str(mask), "-tout", "-nofdr", "-Obuck", str(ref / "ols.nii.gz"),
+                 "-mask", str(mask), "-tout", "-fout", "-nofdr", "-Obuck", str(ref / "ols.nii.gz"),
                  "-Rbuck", str(ref / "reml.nii.gz"), "-Rvar", str(ref / "var.nii.gz")],
                 work, log, timeout_s=self.timeout_s,
             )  # fmt: skip
             res.timings.append(("ref", "cpu", t_ref, threads))
 
-        for side, extra in FFS_VARIANTS.items():
+        # Identical design: AFNI's X fed to ffs. Similar design: ffs builds its own from
+        # the same kept events (ffs_events), so design construction is judged too.
+        designs = {side: ["-matrix", str(xmat), *extra] for side, extra in FFS_VARIANTS.items()}
+        if not model and isinstance(tr, (int, float)):
+            kept = work / "events_kept.tsv"
+            write_kept_events(conds, kept)
+            designs["ffs_events"] = ["-events", str(kept), "-TR", f"{float(tr):g}",
+                                     *FFS_EVENTS_ARGS]  # fmt: skip
+        for side, design in designs.items():
             out = work / side
             out.mkdir(exist_ok=True)
             t = timed(
-                ["ffs_reml", "-input", str(scaled), "-matrix", str(xmat), "-mask", str(mask),
-                 "-tout", "-no_guard", *extra, "-Obuck", str(out / "ols.nii.gz"),
+                ["ffs_reml", "-input", str(scaled), *design, "-mask", str(mask),
+                 "-tout", "-fout", "-no_guard", "-Obuck", str(out / "ols.nii.gz"),
                  "-Rbuck", str(out / "reml.nii.gz"), "-Rvar", str(out / "var.nii.gz"),
                  "-device", device],
                 work, log, timeout_s=self.timeout_s,
@@ -280,20 +350,21 @@ class RemlCheck(Check):
         from ..stages.glm import THRESHOLDS as T
 
         if self.with_reference:
-            for side in FFS_VARIANTS:
+            for side in designs:
                 sfx = "" if side == "ffs" else "_" + side.removeprefix("ffs_")
                 out = work / side
-                ols = compare_bucket_volumes(ref / "ols.nii.gz", out / "ols.nii.gz", mask_path=mask)
-                reml = compare_bucket_volumes(
-                    ref / "reml.nii.gz", out / "reml.nii.gz", mask_path=mask
-                )
+                # Paired by label: an -events bucket orders its bricks its own way.
+                stats = {
+                    b: compare_glm_buckets(ref / f"{b}.nii.gz", out / f"{b}.nii.gz", mask)
+                    for b in ("ols", "reml")
+                }
                 var = compare_bucket_volumes(ref / "var.nii.gz", out / "var.nii.gz", mask_path=mask)
                 vr = {
                     n: e["r"]
                     for n, e in zip(("a", "b", "lambda", "stdev"), var["per_brick"], strict=False)
                 }
-                o_min, o_med = _brick_stats(ols)
-                r_min, r_med = _brick_stats(reml)
+                o_min, o_med = _lowest_and_median(stats["ols"])
+                r_min, r_med = _lowest_and_median(stats["reml"])
                 m = {
                     f"ols_min_r{sfx}": o_min, f"ols_median_r{sfx}": o_med,
                     f"reml_min_r{sfx}": r_min, f"reml_median_r{sfx}": r_med,
@@ -307,6 +378,8 @@ class RemlCheck(Check):
                         and (vr.get("lambda") or 0) >= T["reml_lambda_min_r"]
                         and (vr.get("stdev") or 0) >= T["reml_stdev_min_r"]
                     )
+                for b, st in stats.items():
+                    m |= {f"{b}_{k}{sfx}": v for k, v in st.items()}
                 res.metrics.setdefault("reference", {}).update(m)
             res.artifacts += [
                 (ref / f, "keep") for f in ("ols.nii.gz", "reml.nii.gz", "var.nii.gz")
@@ -321,12 +394,13 @@ class RemlCheck(Check):
         res.metrics["reference"]["n_regressors"] = len(first_row.split())
 
         res.artifacts += [(scaled, "regenerable"), (mean, "regenerable")]
-        for d in (work / s for s in FFS_VARIANTS):
+        for d in (work / s for s in designs):
             res.artifacts += [(d / f, "keep") for f in ("ols.nii.gz", "reml.nii.gz", "var.nii.gz")]
         res.artifacts += [(mask, "keep"), (xmat, "keep"), (log, "keep")]
         res.artifacts += [(p, "keep") for p in sorted(tdir.glob("*.1D"))]
         res.provenance["ffs"] = {
-            "tool": "ffs_reml", **ffs_version(), "variants": FFS_VARIANTS, "device": device,
+            "tool": "ffs_reml", **ffs_version(), "variants": FFS_VARIANTS,
+            "events_arm": FFS_EVENTS_ARGS, "device": device,
         }  # fmt: skip
         res.provenance["inputs_prep"] = {
             "scaling": "3dcalc c*step(b)*min(200,a/b*100), b = 3dTstat mean, c = 3dAutomask",
