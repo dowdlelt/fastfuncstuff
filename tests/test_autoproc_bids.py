@@ -11,6 +11,7 @@ import pytest
 
 from fastfuncstuff.autoproc.bids import (
     find_events,
+    inherited_sidecar,
     pair_undetermined,
     parse_entities,
     parse_suffix,
@@ -911,3 +912,22 @@ def test_ref_anat_mp2rage_partners_are_found_beside_an_explicit_file(tmp_path, m
     assert res(spm_tpm=None)[0] is None  # no template: skipped, with a note
     plain = str(anat / "sub-A_ses-7T_acq-inv2_T1w.nii.gz")  # not a UNI: used as given
     assert res(ref_anat=plain)[0] is None
+
+
+@pytest.mark.parametrize("described", [True, False])
+def test_inherited_sidecar_reaches_dataset_root_task_json(tmp_path, described):
+    # NARPS (ds001734) keeps SliceTiming only in a root task-MGT_bold.json; a tool given
+    # the bare run path must still find it, with or without dataset_description.json.
+    root = tmp_path / "ds"
+    if described:
+        root.mkdir()
+        (root / "dataset_description.json").write_text("{}")
+    bold = root / "sub-001" / "func" / "sub-001_task-MGT_run-01_bold.nii.gz"
+    _touch(bold)
+    (root / "task-MGT_bold.json").write_text(
+        json.dumps({"SliceTiming": [0.0, 0.5], "RepetitionTime": 1.0})
+    )
+    (root / "task-other_bold.json").write_text(json.dumps({"RepetitionTime": 9.0}))
+    side = inherited_sidecar(bold)
+    assert side["SliceTiming"] == [0.0, 0.5]
+    assert side["RepetitionTime"] == 1.0

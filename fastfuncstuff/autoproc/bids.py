@@ -101,6 +101,30 @@ def load_sidecar(nifti: Path, bids_root: Path) -> dict:
     return merged
 
 
+def find_bids_root(path: Path) -> Path | None:
+    """The BIDS dataset root above a file: the nearest dir with dataset_description.json,
+    else the parent of the enclosing ``sub-*`` dir. Not ``resolve()``d, so a datalad
+    symlink into the annex still finds the dataset it sits in."""
+    parents = Path(path).absolute().parents
+    for d in parents:
+        if (d / "dataset_description.json").is_file():
+            return d
+    for d in parents:
+        if d.name.startswith("sub-"):
+            return d.parent
+    return None
+
+
+def inherited_sidecar(nifti: str | Path) -> dict:
+    """A NIfTI's sidecar merged with BIDS inheritance, for tools given a bare path."""
+    nifti = Path(nifti)
+    root = find_bids_root(nifti)
+    if root is not None:
+        return load_sidecar(nifti, root)
+    exact = sidecar_path(nifti)
+    return _load_json(exact) if exact.is_file() else {}
+
+
 # ---------------------------------------------------------------------------
 # Events lookup
 # ---------------------------------------------------------------------------

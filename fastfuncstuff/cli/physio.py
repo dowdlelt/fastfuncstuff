@@ -236,20 +236,21 @@ def _slice_times_and_tr(args) -> tuple[np.ndarray, float]:
     from fastfuncstuff.io.afni import get_tr_from_file
     from fastfuncstuff.processing.slicetime import load_slice_timing
 
-    src = args.tpattern
-    if src is None:
-        stem = str(args.input[0])
-        for ext in (".nii.gz", ".nii.zst", ".nii"):
-            if stem.endswith(ext):
-                stem = stem[: -len(ext)]
-                break
-        src = stem + ".json"
-        if not Path(src).exists():
-            raise SystemExit("ffs_physio: no -tpattern and no sidecar JSON beside -input.")
-    st = np.asarray(load_slice_timing(src), dtype=float)
     tr = args.TR
-    if tr is None and str(src).endswith(".json"):
-        tr = json.loads(Path(src).read_text()).get("RepetitionTime")
+    if args.tpattern is not None:
+        st = np.asarray(load_slice_timing(args.tpattern), dtype=float)
+        if tr is None and str(args.tpattern).endswith(".json"):
+            tr = json.loads(Path(args.tpattern).read_text()).get("RepetitionTime")
+    else:
+        side = _sidecar(args.input[0])
+        if "SliceTiming" not in side:
+            raise SystemExit(
+                "ffs_physio: no -tpattern and no SliceTiming in the sidecar "
+                "(beside -input or inherited from the BIDS tree)."
+            )
+        st = np.asarray(side["SliceTiming"], dtype=float)
+        if tr is None:
+            tr = side.get("RepetitionTime")
     if tr is None:
         tr = get_tr_from_file(args.input[0])
     if not tr or tr <= 0:
@@ -412,16 +413,10 @@ def _write_clean(args, base, summary, parts, hdr, verb) -> None:
 
 
 def _sidecar(path: str) -> dict:
-    """The BIDS sidecar beside a NIfTI path, or {}."""
-    stem = str(path)
-    for ext in (".nii.gz", ".nii.zst", ".nii"):
-        if stem.endswith(ext):
-            stem = stem[: -len(ext)]
-            break
-    try:
-        return json.loads(Path(stem + ".json").read_text())
-    except (OSError, ValueError):
-        return {}
+    """The BIDS sidecar of a NIfTI path with inheritance, or {}."""
+    from fastfuncstuff.autoproc.bids import inherited_sidecar
+
+    return inherited_sidecar(path)
 
 
 def _acquisition(args) -> str:
