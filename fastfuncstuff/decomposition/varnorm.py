@@ -211,7 +211,7 @@ def noise_std_map(
     vol_sum = torch.zeros(n_time, dtype=work_dtype, device=x_t.device)
     for v0 in range(0, n_vox, chunk):
         xc = _centred(v0, min(v0 + chunk, n_vox))
-        cov_t += xc @ xc.T
+        cov_t += plinalg.stable_mm(xc, xc.T)
         vol_sum += xc.sum(dim=1)
         del xc
     if keep_z is not None:
@@ -237,9 +237,9 @@ def noise_std_map(
         s1 = torch.zeros(r, dtype=work_dtype, device=x_t.device)
         s2 = torch.zeros(r, dtype=work_dtype, device=x_t.device)
         for v0 in range(0, n_vox, chunk):
-            coef = basis.T @ _centred(v0, min(v0 + chunk, n_vox))  # (r, chunk)
-            s1 += coef.sum(dim=1)
-            s2 += coef.pow(2).sum(dim=1)
+            coef = plinalg.stable_mm(basis.T, _centred(v0, min(v0 + chunk, n_vox)))  # (r, chunk)
+            s1 += plinalg.stable_sum(coef, dim=1)
+            s2 += plinalg.stable_sum(coef.pow(2), dim=1)
             del coef
         mean_c = s1 / n_vox
         spread = torch.sqrt(torch.clamp(s2 / n_vox - mean_c**2, min=0.0)).clamp_min(1e-30)
@@ -247,7 +247,7 @@ def noise_std_map(
         for v0 in range(0, n_vox, chunk):
             v1 = min(v0 + chunk, n_vox)
             resid = _centred(v0, v1)
-            coef = basis.T @ resid
+            coef = plinalg.stable_mm(basis.T, resid)
             coef = torch.where(coef.abs() > keep_z * spread[:, None], coef, 0.0)
             resid -= basis @ coef
             noise_var[v0:v1] = resid.pow_(2).sum(dim=0) / float(max(1, n_time - 1))

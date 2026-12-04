@@ -174,3 +174,19 @@ def test_fit_glm_same_at_any_thread_count(restore_threads):
         out = fit_glm(data, design, tr=0.556, max_poly_degree=7, device=torch.device("cpu"))
         seen.add(_digest(out.betas))
     assert len(seen) == 1, seen
+
+
+def test_stable_sum_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.policy_linalg import stable_mean, stable_sum
+
+    # A float32 field-map volume's sum of squares moved at 2 threads and its mean at 6
+    # (ds006947, 12-04): ATen splits a reduction's partial sums by thread count.
+    torch.manual_seed(0)
+    x = torch.rand(28, 96, 96) * 3000
+    seen, plain = set(), set()
+    for n in (1, 2, 3, 4, 6):
+        torch.set_num_threads(n)
+        seen.add((float(stable_sum(x * x)), float(stable_mean(x)), _digest(stable_sum(x, dim=0))))
+        plain.add(float((x * x).sum()))
+    assert len(seen) == 1, seen
+    assert len(plain) > 1  # the test still sees the effect it guards against

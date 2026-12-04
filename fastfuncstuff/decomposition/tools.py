@@ -373,7 +373,9 @@ def estimate_ica_component_count(
     # Row-centred covariance: subtract the per-timepoint spatial mean.
     # Use identity: (X-m)(X-m)^T = XX^T - V*mm^T to avoid a (T,V) copy.
     row_mean = x_t_dev.mean(dim=1, keepdim=True)  # (T, 1)
-    corr_t = (x_t_dev @ x_t_dev.T - n_vox * (row_mean @ row_mean.T)) / float(n_vox)
+    corr_t = (plinalg.stable_mm(x_t_dev, x_t_dev.T) - n_vox * (row_mean @ row_mean.T)) / float(
+        n_vox
+    )
     ev_all = plinalg.eigvalsh(corr_t).flip(0)  # descending
     del corr_t
     ev_all = torch.clamp(ev_all, min=0)

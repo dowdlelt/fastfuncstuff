@@ -54,10 +54,12 @@ _NEVER_SPLIT = {"unique_rows"}
 # Each lane must get a few matrices, or the split is all overhead.
 _MIN_PER_LANE = 4
 # A call that runs natively below this much work (batch x m x n x min(m, n)) runs on
-# one thread: under ~1 ms there, threads buy almost nothing, and MKL threading inside
-# even a (146, 5) SVD changed its bits with the thread count (GitHub issue #3). A
-# split call is one-thread already, so small calls now agree at any thread count.
-_ONE_THREAD_MAX_WORK = 4e6
+# one thread, so its bits do not move with the thread count: MKL threading inside
+# even a (146, 5) SVD changed them (GitHub issue #3), and ffs_ica's (240, 240) eigh
+# moved its components (bench sweep 12-04). Threads buy little here: eigh 240^2
+# 19 vs 8 ms on 1 vs 4 threads, 1000^2 0.20 vs 0.12 s, 1769^2 1.5 vs 1.65 s. Above
+# it they do (a 100000 x 240 SVD 2.8 vs 1.4 s), and such calls are left threaded.
+_ONE_THREAD_MAX_WORK = 1e9
 
 # cuSOLVER's batched SVD is a batched Jacobi only while both sides are <= 32;
 # past that torch loops one gesvd per matrix at 0.4-1 ms each, whatever the
@@ -441,6 +443,27 @@ def stable_mm(a, b):
     else:
         list(_lane_pool(lanes).map(block, starts))
     return out
+
+
+def stable_sum(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    """``x.sum(...)`` whose CPU result does not depend on the thread count.
+
+    ATen splits a reduction's partial sums by thread count: a float32 volume's mean
+    moved at 6 threads and its sum of squares at 2 (ds006947 field map, 12-04), and a
+    blipflip scale taken from it moved the whole fit. One thread costs microseconds
+    for a volume."""
+    if x.device.type != "cpu":
+        return x.sum(*args, **kwargs)
+    with _blas_one_thread():
+        return x.sum(*args, **kwargs)
+
+
+def stable_mean(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    """``x.mean(...)`` on one CPU thread (:func:`stable_sum`)."""
+    if x.device.type != "cpu":
+        return x.mean(*args, **kwargs)
+    with _blas_one_thread():
+        return x.mean(*args, **kwargs)
 
 
 def xt_y(x, y):
