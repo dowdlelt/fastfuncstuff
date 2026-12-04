@@ -283,3 +283,49 @@ def test_harvest_skips_a_run_whose_input_was_pruned(tmp_path, monkeypatch):
     )
     got = refstore.harvest([tmp_path / "units"], tmp_path / "store", threads=1)
     assert got == {"stored": 0, "present": 0, "skipped": 1}
+
+
+def test_header_aff12_puts_each_base_voxel_where_the_headers_do():
+    """The headers' pose as an aff12, read the AFNI way (cardinal frames, RAI): a base voxel
+    must land on the source voxel the two headers' world coordinates give, oblique included
+    (ds006947's EPI is tilted 11.9 deg)."""
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    from fastfuncstuff.benchmark.checks.allineate import header_aff12
+    from fastfuncstuff.processing.nwarpforge import compute_cardinal_affine
+
+    base = np.diag([0.9, 0.9, 0.9, 1.0])
+    base[:3, 3] = [-90.0, -110.0, -80.0]
+    src = np.diag([2.0, 2.0, 2.0, 1.0])
+    src[:3, :3] = Rotation.from_euler("xz", [11.9, -4.0], degrees=True).as_matrix() @ src[:3, :3]
+    src[:3, 3] = [-95.0, -80.0, -20.0]
+    m = header_aff12(base, src)
+    flip = np.diag([-1.0, -1.0, 1.0, 1.0])
+    cb, cs = compute_cardinal_affine(base), compute_cardinal_affine(src)
+    p = np.array([[10, 20, 30, 1], [100, 120, 90, 1], [5, 200, 150, 1]], dtype=float).T
+    afni = np.linalg.inv(cs) @ flip @ m @ flip @ cb @ p
+    world = np.linalg.inv(src) @ base @ p
+    np.testing.assert_allclose(afni, world, atol=1e-9)
+
+
+def test_edge_alignment_is_sign_free_and_prefers_the_right_pose():
+    """A contrast-inverted, slab-cropped copy of the T1 (what a T1-weighted or contrast-free
+    EPI looks like to an intensity judge) scores highest where it belongs."""
+    import numpy as np
+    from scipy import ndimage
+
+    from fastfuncstuff.benchmark.checks.allineate import edge_alignment
+
+    rng = np.random.default_rng(0)
+    t1 = ndimage.gaussian_filter(rng.standard_normal((64, 64, 64)), 3.0)
+    t1 = (t1 > 0).astype(np.float32) + 0.5 * (t1 > 0.05)  # sharp tissue edges
+    brain = np.zeros(t1.shape, bool)
+    brain[8:56, 8:56, 8:56] = True
+    epi = np.zeros_like(t1)
+    epi[:, :, 24:44] = 2.0 - t1[:, :, 24:44]  # inverted contrast, a 20-voxel slab
+    vox = (1.6, 1.6, 1.6)
+    right = edge_alignment(epi, t1, brain, vox)
+    off = edge_alignment(np.roll(epi, 5, axis=1), t1, brain, vox)
+    assert right > 0.8
+    assert off < right - 0.3

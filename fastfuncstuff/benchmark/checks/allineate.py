@@ -39,6 +39,18 @@ aligned EPI across the T1's WM boundary (c2 = 0.5), sampled 1.5 mm either side a
 boundary normal. T2*-weighted GM is brighter than WM, so a right fit reads positive and a
 wrong one near zero; only boundary points inside the EPI's field of view count, so slabs
 are judged where they are.
+
+Judge (truth, edges; recorded, no verdict yet): the tissue judge needs GM brighter than WM,
+which short-TR EPI does not have (TR 0.556 ds006947: boundary pos_frac 0.50 even at the
+right pose, 12-04). Edges need no contrast sign: the correlation of the aligned EPI's
+gradient magnitude with the stripped T1's, inside the brain and the EPI's field of view
+(the stripped T1 keeps a defaced face's block mosaic out of it). A shift control (the pose
+must beat itself moved 2-8 mm) was tried and dropped: distorted EPI is never a clean rigid
+edge optimum, and 2 mm shifts beat visibly right poses on 2 of 3 ds006947 units.
+
+The headers' own pose ("header": same world coordinates, no fit) is scored like a tool, and
+every fit records how far it moved from it: same-session headers are often right (ds006947),
+but not always, so the bench measures when they can be trusted.
 """
 
 from __future__ import annotations
@@ -68,6 +80,9 @@ from .base import (
 # default to a 12-parameter affine (align_epi_anat's -Allineate_opts carries -warp aff),
 # which let align_epi_anat scale Forest unit 662 by 1.13 to fit a slab.
 ARGS = ["-rigid", "-cost", "lpc", "-source_automask", "-final", "wsinc5"]
+# lpa (|local r|) as a second ffs arm: on contrast-free short-TR EPI lpc has no inverse
+# contrast to find and slid ds006947 slabs 23-72 mm off; lpa landed on the header pose (12-04).
+ARGS_LPA = ["-rigid", "-cost", "lpa", "-source_automask", "-final", "wsinc5"]
 
 # align_epi_anat.py as afni_proc.py writes it (db_mod.py, align block) plus the options
 # its help recommends for EPI to anatomy; the -partial_* flag is added per unit.
@@ -113,6 +128,52 @@ def write_aff12(path, m: np.ndarray) -> None:
     Path(path).write_text(" ".join(f"{v:.8g}" for v in m[:3].ravel()) + "\n")
 
 
+def world_to_aff12(m: np.ndarray, base_affine: np.ndarray, source_affine: np.ndarray) -> np.ndarray:
+    """A fixed-world -> moving-world map (NIfTI RAS mm) as AFNI's base -> source aff12, which
+    works in each dataset's cardinal (de-obliqued) frame and in DICOM RAI."""
+    from ...processing.nwarpforge import compute_cardinal_affine
+
+    cb, cs = compute_cardinal_affine(base_affine), compute_cardinal_affine(source_affine)
+    ras = cs @ np.linalg.inv(source_affine) @ m @ base_affine @ np.linalg.inv(cb)
+    flip = np.diag([-1.0, -1.0, 1.0, 1.0])
+    return flip @ ras @ flip
+
+
+def header_aff12(base_affine: np.ndarray, source_affine: np.ndarray) -> np.ndarray:
+    """The aff12 of the headers' own placement: both images where their headers put them."""
+    return world_to_aff12(np.eye(4), base_affine, source_affine)
+
+
+def edge_alignment(
+    epi: np.ndarray, t1: np.ndarray, brain: np.ndarray, vox_mm, sigma_mm: float = 1.5
+) -> float:
+    """Edge agreement of an aligned EPI with the stripped T1 (same grid), sign-free: the
+    correlation of the two gradient magnitudes (both blurred ``sigma_mm``) over the brain
+    dilated 3 mm, inside the EPI's field of view shrunk by 3 blurs so the slab's own cut
+    edge never counts."""
+    from scipy import ndimage
+
+    vox = np.asarray(vox_mm, dtype=float)
+    step = max(1, int(round(1.6 / float(vox.mean()))))  # work near 1.6 mm: edges, not texture
+
+    def grad(v):
+        v = ndimage.gaussian_filter(np.asarray(v, dtype=np.float32), sigma_mm / vox)
+        v = v[::step, ::step, ::step]
+        return np.sqrt(sum(ndimage.sobel(v, a) ** 2 for a in range(3)))
+
+    fov = np.abs(epi) > 1e-6 * float(np.abs(epi).max() or 1.0)
+    grown = ndimage.binary_dilation(brain, iterations=max(1, round(3.0 / float(vox.mean()))))
+    vs = vox * step
+    fov_s = fov[::step, ::step, ::step]
+    shrink = max(1, int(round(3 * sigma_mm / float(vs.mean()))))
+    region = ndimage.binary_erosion(fov_s, iterations=shrink) & grown[::step, ::step, ::step]
+    if region.sum() < 500:
+        return float("nan")
+    x, y = grad(epi)[region], grad(t1)[region]
+    x, y = x - x.mean(), y - y.mean()
+    return float((x * y).sum() / np.sqrt((x * x).sum() * (y * y).sum() + 1e-30))
+
+
 def niimath_json_to_aff12(path, base_affine: np.ndarray, source_affine: np.ndarray) -> np.ndarray:
     """niimath -allineate -savemat (fixed world -> moving world, true NIfTI RAS mm) as AFNI's
     base -> source aff12: the same direction, but AFNI works in each dataset's cardinal
@@ -120,13 +181,8 @@ def niimath_json_to_aff12(path, base_affine: np.ndarray, source_affine: np.ndarr
     (37 degrees on ds000030 sub-50056), so a plain axis flip is not enough."""
     import json
 
-    from ...processing.nwarpforge import compute_cardinal_affine
-
     m = np.asarray(json.loads(Path(path).read_text())["fixed_to_moving"], dtype=float)
-    cb, cs = compute_cardinal_affine(base_affine), compute_cardinal_affine(source_affine)
-    ras = cs @ np.linalg.inv(source_affine) @ m @ base_affine @ np.linalg.inv(cb)
-    flip = np.diag([-1.0, -1.0, 1.0, 1.0])
-    return flip @ ras @ flip
+    return world_to_aff12(m, base_affine, source_affine)
 
 
 def epi_in_brain(epi: np.ndarray, brain: np.ndarray, vox_mm, dilate_mm: float = 3.0) -> float:
@@ -179,6 +235,11 @@ def boundary_contrast(
     c = (out_gm[ok] - out_wm[ok]) / (0.5 * (out_gm[ok] + out_wm[ok]))
     return {"contrast": float(np.median(c)), "pos_frac": float((c > 0).mean()),
             "n_pts": float(ok.sum())}  # fmt: skip
+
+
+def _session(rel: str) -> str | None:
+    m = re.search(r"(?:^|/)ses-([^/_]+)", rel)
+    return m.group(1) if m else None
 
 
 def _is_inversion(name) -> bool:
@@ -234,9 +295,11 @@ class AllineateCheck(Check):
         summary="Mean EPI to the subject's stripped T1w, rigid: ffs_allineate -rigid against "
         "align_epi_anat.py -rigid_body (lpc+ZZ -giant_move, -partial_* where the EPI covers part "
         "of the brain).",
-        tools={"ref": "align_epi_anat.py", "niimath": "niimath -allineate", "ffs": "ffs_allineate"},
-        timing={"ref": "align_epi_anat.py", "ref_niimath": "niimath -allineate", "ffs": "ffs_allineate"},
-        references=("ref", "niimath", "ref_niimath"),
+        tools={"ref": "align_epi_anat.py", "niimath": "niimath -allineate", "ffs": "ffs_allineate",
+               "ffs_lpa": "ffs_allineate -cost lpa", "header": "headers (no fit)"},
+        timing={"ref": "align_epi_anat.py", "ref_niimath": "niimath -allineate", "ffs": "ffs_allineate",
+                "ffs_lpa": "ffs_allineate -cost lpa"},
+        references=("ref", "niimath", "ref_niimath", "header"),
         metrics=(
             Metric("truth.aligned_{tool}", "Aligned (tissue judge)", better="higher", kind="rate",
                    note=f"EPI's bright voxels inside the brain (> {IN_BRAIN_MIN:g}) and GM brighter "
@@ -247,6 +310,14 @@ class AllineateCheck(Check):
                    better="higher", line=0.0,
                    note="Aligned EPI sampled 1.5 mm either side of the T1's WM boundary; "
                    "T2*-weighted GM is brighter, so a right fit reads positive."),
+            Metric("truth.edge_r_{tool}", "Edge agreement with the T1 (gradient r)",
+                   better="higher",
+                   note="Gradient magnitude of the aligned EPI against the stripped T1's, in the "
+                   "brain and the EPI's field of view; sign-free, so short-TR EPI is scored too."),
+            Metric("reference.header_rms_{tool}_mm", "Distance from the headers' pose (mm)",
+                   better="none", log=True,
+                   note="RMS displacement over the T1 brain between the fit and where the "
+                   "headers alone put the EPI; read with data.same_session."),
             Metric("reference.affine_rms_when_ref_aligned_mm",
                    "ffs vs align_epi_anat (ref aligned), RMS displacement (mm)",
                    better="lower", line=2.0, line_label="2 mm", log=True,
@@ -256,7 +327,7 @@ class AllineateCheck(Check):
                    better="none", log=True,
                    note="Context only: RMS distance across all units including ref failures."),
         ),
-        speedup=(("ffs", "ref"), ("ffs", "ref_niimath")),
+        speedup=(("ffs", "ref"), ("ffs", "ref_niimath"), ("ffs_lpa", "ref")),
         difficulty=("data.epi_extent_min_mm", "EPI extent along its thinnest axis (mm)"),
         code=("fastfuncstuff.cli.allineate", "fastfuncstuff.benchmark.checks.allineate"),
         since="233a9541",  # -cost lpc+ZZ back to lpc
@@ -377,14 +448,35 @@ class AllineateCheck(Check):
             work, log, timeout_s=self.timeout_s,
         )  # fmt: skip
         res.timings.append(("ffs", device.split(",")[0], t, ffs_threads(device)))
+        out["ffs_lpa"] = work / "ffs_lpa"
+        out["ffs_lpa"].mkdir(exist_ok=True)
+        t = timed(
+            ["ffs_allineate", "-base", str(brain), "-source", str(mean),
+             "-prefix", str(out["ffs_lpa"] / "al.nii.gz"),
+             "-1Dmatrix_save", str(out["ffs_lpa"] / "al.aff12.1D"), *ARGS_LPA, "-device", device],
+            work, log, timeout_s=self.timeout_s,
+        )  # fmt: skip
+        res.timings.append(("ffs_lpa", device.split(",")[0], t, ffs_threads(device)))
 
-        al = {s: out[s] / "al.nii.gz" for s in ("ref", "ffs")}
+        # the headers' own pose, scored like a tool
+        from nibabel.processing import resample_from_to
+
+        out["header"] = work / "header"
+        out["header"].mkdir(exist_ok=True)
+        write_aff12(out["header"] / "al.aff12.1D", header_aff12(b.affine, e.affine))
+        nib.save(resample_from_to(e, b, order=1), str(out["header"] / "al.nii.gz"))
+
+        al = {s: out[s] / "al.nii.gz" for s in ("ref", "ffs", "ffs_lpa", "header")}
         arm_sides = (
             self._run_arms(brain, mean, work, log, res, threads) if self.with_reference else {}
         )
         for s, d in arm_sides.items():
             out[s], al[s] = d, d / "al.nii"
-        sides = ("ref", "ffs", *arm_sides) if self.with_reference else ("ffs",)
+        sides = (
+            ("ref", "ffs", "ffs_lpa", "header", *arm_sides)
+            if self.with_reference
+            else ("ffs", "ffs_lpa", "header")
+        )
         ijk = np.argwhere(mask)[:: max(1, int(mask.sum() // 200000))]
         ras = apply_affine(b.affine, ijk)
         rai = ras * np.array([-1.0, -1.0, 1.0])
@@ -414,6 +506,10 @@ class AllineateCheck(Check):
             for s in arm_sides:
                 ref_metrics[f"affine_rms_vs_ref_{s}"] = rms_displacement(m_ref, mats[s], rai)
                 ref_metrics[f"affine_rms_vs_ffs_{s}"] = rms_displacement(m_ffs, mats[s], rai)
+        m_hdr = mats["header"]
+        for s in sides:
+            if s != "header":
+                ref_metrics[f"header_rms_{s}_mm"] = rms_displacement(mats[s], m_hdr, rai)
         res.metrics["reference"] = ref_metrics
         # How much of the problem the EPI poses: a thin slab or partial field of view is the
         # hard case for both tools, so failures are read against coverage.
@@ -426,6 +522,8 @@ class AllineateCheck(Check):
             "brain_coverage_ffs": float((np.abs(c[mask]) > 0).mean()),
             # axes align_epi_anat was told are partial (bit per axis: x=1, y=2, z=4)
             "partial_axes": float(sum(1 << "xyz".index(k) for k in axes)),
+            # EPI and T1 from one session: the case where the headers are most likely right
+            "same_session": float(_session(list(inputs)[0]) == _session(list(inputs)[1])),
         }  # fmt: skip
         if self.with_reference:
             data_metrics["brain_coverage_ref"] = float((np.abs(imgs["ref"][mask]) > 0).mean())
@@ -447,8 +545,10 @@ class AllineateCheck(Check):
         wmv = np.asarray(nib.Nifti1Image.from_filename(str(wm)).dataobj, dtype=np.float32)
         bvox = np.sqrt((b.affine[:3, :3] ** 2).sum(0))
         truth: dict[str, float] = {}
+        t1b = np.asarray(b.dataobj, dtype=np.float32)
         for s, img in imgs.items():
             e_al = np.asarray(img, dtype=np.float32)
+            truth[f"edge_r_{s}"] = edge_alignment(e_al, t1b, mask, bvox)
             truth[f"epi_in_brain_{s}"] = epi_in_brain(e_al, mask, bvox)
             for k, v in boundary_contrast(e_al, wmv, mask, bvox).items():
                 truth[f"wm_{k}_{s}"] = v
@@ -470,6 +570,8 @@ class AllineateCheck(Check):
         res.artifacts += [(f, "regenerable") for f in sorted(seg.parent.glob("*.nii.gz"))]
         res.provenance["ffs"] = {"tool": "ffs_allineate", **ffs_version(), "args": ARGS,
                                  "device": device}  # fmt: skip
+        res.provenance["ffs_lpa"] = {"tool": "ffs_allineate", **ffs_version(), "args": ARGS_LPA,
+                                     "device": device}  # fmt: skip
         res.provenance["inputs_prep"] = {
             "epi": "3dTstat -mean",
             "t1": "ffs_segment -brain (bias-corrected, GM+WM+CSF > 0.95)",
