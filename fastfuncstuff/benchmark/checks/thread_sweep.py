@@ -6,8 +6,15 @@ the thread count on identical input):
 1. Does the thread count change the result? Every output the check keeps is compared with
    the 1-thread run, and one count is run twice so a tool that differs run to run (GPU
    atomics, a seeded search) is not blamed on threads.
-2. Where does thread scaling stop paying? Wall seconds per count give the speed-up curve
-   and the smallest count within PLATEAU_TOL of the best.
+2. Where does thread scaling stop paying, and when should the cores run several jobs
+   instead? Each count runs *packed*: as many copies of the unit side by side as the
+   sweep's cores hold (32 one-thread copies, 16 two-thread, ... one 32-thread), each
+   pinned to its own cores, L3-aligned where they fit. The box is full at every count, so
+   the timings carry the memory-bandwidth and cache contention a real night has, and
+   jobs per hour per count says directly which split of the cores gets the most done.
+   The copies at one count are also the run-to-run repeat. One solo 1-thread run comes
+   first: the outputs every count is compared with, a clean single-job time, and the
+   memory per copy that bounds how many copies fit.
 
 A sweep is a check in its own right, ``<check>_threads``, planned and run like any other
 (``work -plan reml_threads -datasets ...``), so a host set can sweep on a big machine.
@@ -29,8 +36,12 @@ import numpy as np
 
 from .base import Check, UnitResult
 
-LADDER = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)  # 3: odd splits differ from even ones
+LADDER = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32)  # 3: odd splits differ from even ones
+# Highest count swept by default: the 11-30 EPYC blipflip timings were flat from 16 to 32
+# threads and twice as slow at 64 (quota-throttled besides). FFS_BENCH_THREAD_MAX lifts it.
+THREAD_MAX = 32
 PLATEAU_TOL = 1.10  # "as fast as it gets" = within 10% of the best wall time
+RAM_MARGIN = 1.3  # copies fit in RAM at this multiple of the solo run's peak
 CHANGED_REL = 1e-6  # an element "changed" when |delta| exceeds this fraction of the scale
 # Checks with nothing of ffs's that threads: none so far. Every check's run honours
 # with_reference, so a sweep never refits a reference (MATLAB for nordic).
@@ -38,33 +49,71 @@ NOT_SWEEPABLE: frozenset[str] = frozenset()
 _NUMERIC_TEXT = (".1D", ".1d", ".txt", ".tsv", ".csv", ".aff12")
 
 
-def thread_ladder(n_cores: int | None = None) -> list[int]:
-    """Counts to sweep: ``FFS_BENCH_THREAD_LADDER`` (``1,2,4``) or LADDER up to the
-    physical cores this worker may use."""
+def sweep_cores(n_cores: int | None = None, quota: float | None = None) -> int:
+    """Cores a sweep may fill: this worker's physical cores, held to the container's CPU
+    quota (at the workers' QUOTA_SHARE: affinity shows the whole node, and threads past
+    the quota freeze the process) and to THREAD_MAX."""
+    from ..workers import QUOTA_SHARE, allowed_cpus, full_cpu_cores
+
+    if n_cores is None:
+        n_cores = len(full_cpu_cores(allowed_cpus())) or 1
+        from ...utils import cgroup_cpu_quota
+
+        quota = cgroup_cpu_quota()
+    if quota is not None:
+        n_cores = min(n_cores, max(1, int(quota * QUOTA_SHARE)))
+    return max(1, min(n_cores, int(os.environ.get("FFS_BENCH_THREAD_MAX") or THREAD_MAX)))
+
+
+def thread_ladder(n_cores: int | None = None, quota: float | None = None) -> list[int]:
+    """Counts to sweep: ``FFS_BENCH_THREAD_LADDER`` (``1,2,4``) or LADDER up to
+    :func:`sweep_cores`, which is always the last count."""
+    cap = sweep_cores(n_cores, quota)
     env = os.environ.get("FFS_BENCH_THREAD_LADDER")
     if env:
-        return sorted({int(x) for x in env.split(",") if x.strip()})
-    if n_cores is None:
-        from ..workers import allowed_cpus, full_cpu_cores
-
-        n_cores = len(full_cpu_cores(allowed_cpus())) or 1
-    ladder = [n for n in LADDER if n <= n_cores]
-    if n_cores not in ladder:
-        ladder.append(n_cores)
+        return sorted({min(int(x), cap) for x in env.split(",") if x.strip()})
+    ladder = [n for n in LADDER if n <= cap]
+    if cap not in ladder:
+        ladder.append(cap)
     return ladder
 
 
 @contextmanager
-def _ffs_threads(n: int):
-    old = os.environ.get("FFS_NUM_THREADS")
-    os.environ["FFS_NUM_THREADS"] = str(n)
+def _rung_env(n: int, ram_gb: float | None):
+    """Every thread knob at ``n`` (each copy has only ``n`` cores, so prep tools get them
+    too) and ffs's chunk budget at this copy's share of the RAM."""
+    from ..workers import thread_env
+
+    new = thread_env(n)
+    if ram_gb is not None:
+        new["FFS_MAX_RAM_GB"] = f"{ram_gb:.1f}"
+    old = {k: os.environ.get(k) for k in new}
+    os.environ.update(new)
     try:
         yield
     finally:
-        if old is None:
-            os.environ.pop("FFS_NUM_THREADS", None)
-        else:
-            os.environ["FFS_NUM_THREADS"] = old
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+@contextmanager
+def _parent_torch_one_thread():
+    """In-process scoring must not spill onto the copies' cores while they are timed."""
+    import sys
+
+    torch = sys.modules.get("torch")
+    if torch is None:
+        yield
+        return
+    t = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(t)
 
 
 def load_numeric(path: Path) -> np.ndarray | None:
@@ -150,70 +199,168 @@ def scaling_summary(seconds: dict[int, float]) -> dict[str, float]:
     }
 
 
+def packing_summary(seconds: dict[int, float], budget: int) -> dict[str, float]:
+    """Jobs per hour if all ``budget`` cores ran ``n``-thread copies, from the packed
+    seconds per count; the best count, and ``threads_pack``: the most threads per job whose
+    jobs per hour stay within PLATEAU_TOL of the best -- the worker width to run at (wider
+    = lower latency and fewer copies' RAM for the same work done)."""
+    jph = {n: budget / n * 3600.0 / sec for n, sec in seconds.items() if sec > 0}
+    if not jph:
+        return {}
+    best_n = max(jph, key=lambda n: jph[n])
+    out = {f"jobs_per_hour_t{n}": v for n, v in jph.items()}
+    out["threads_best_throughput"] = float(best_n)
+    out["threads_pack"] = float(max(n for n, v in jph.items() if v * PLATEAU_TOL >= jph[best_n]))
+    if 1 in jph:
+        out.update({f"pack_efficiency_t{n}": v / jph[1] for n, v in jph.items()})
+    return out
+
+
+def _peak_child_gb() -> float:
+    """Largest resident set of any finished child so far (an upper bound per copy)."""
+    import resource
+    import sys
+
+    kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    return kb / (1024**3 if sys.platform == "darwin" else 1024**2)
+
+
+def _copy_slots(n: int, k: int) -> list[list[int]] | None:
+    """``k`` disjoint ``n``-core CPU sets inside this worker, L3-aligned where they fit;
+    None where the OS has no affinity (macOS: the thread variables alone bound a copy)."""
+    if not hasattr(os, "sched_setaffinity"):
+        return None
+    from ..workers import allowed_cpus, core_slots, full_cpu_cores, l3_domains
+
+    cores = full_cpu_cores(allowed_cpus())
+    return core_slots(cores, k, n, l3_domains(cores))
+
+
+def _run_packed(inner_run, key, inputs, dirs: list[Path], n: int, slots) -> list:
+    """Run one copy per directory at ``n`` threads, concurrently, each pinned to its slot.
+    Returns a UnitResult or the exception per copy."""
+    import threading
+
+    out: list = [None] * len(dirs)
+
+    def go(i: int) -> None:
+        if slots is not None:  # this thread only; the tools it starts inherit the mask
+            os.sched_setaffinity(0, slots[i])
+        try:
+            out[i] = inner_run(key, inputs, dirs[i], f"cpu,{n}")
+        except Exception as e:  # noqa: BLE001 -- recorded per count, the sweep goes on
+            out[i] = e
+
+    ts = [threading.Thread(target=go, args=(i,), daemon=True) for i in range(len(dirs))]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    return out
+
+
+def _ffs_seconds(r: UnitResult) -> dict[str, float]:
+    return {side: sec for side, _, sec, _ in r.timings if side.startswith("ffs")}
+
+
 def run_sweep(chk: Check, inner_run, key: dict, inputs: dict[str, Path], work: Path) -> UnitResult:
-    """Run ``inner_run`` at each ladder count (the last twice) and score the outputs."""
+    """Solo 1-thread run, then each ladder count packed (see the module docstring)."""
+    import shutil
+
+    from ..workers import ram_budget_gb
+
     ladder = thread_ladder()
-    repeat_n = ladder[-1]
+    budget = ladder[-1]
     chk.with_reference = False
-    runs: list[tuple[str, int, Path, UnitResult]] = []
-    for tag, n in [(f"t{n:03d}", n) for n in ladder] + [(f"t{repeat_n:03d}_repeat", repeat_n)]:
-        wd = work / tag
-        with _ffs_threads(n):
-            r = inner_run(key, inputs, wd, f"cpu,{n}")
-        runs.append((tag, n, wd, r))
+    ram_env = os.environ.get("FFS_MAX_RAM_GB")
+    ram_gb = float(ram_env) if ram_env else ram_budget_gb()
 
     res = UnitResult()
-    base_tag, _, base_dir, base_res = runs[0]
-    rels = sorted(
-        {str(p.relative_to(base_dir)) for p, _ in base_res.artifacts if base_dir in p.parents}
-    )
     m: dict[str, float | None] = {}
-    seconds: dict[int, float] = {}
-    per_run: dict[str, dict] = {}
-    digests: dict[str, set[str]] = {}
-    for tag, n, wd, r in runs:
-        ffs_s = {s: sec for s, _, sec, _ in r.timings if s.startswith("ffs")}
-        for side, sec in ffs_s.items():
-            res.timings.append((f"{side}@{tag}", "cpu", sec, n))
-        if not tag.endswith("_repeat"):
-            seconds[n] = sum(ffs_s.values())
-            m[f"seconds_t{n}"] = seconds[n]
-        if tag.endswith("_repeat"):  # against the first run at the same count
-            same = next(w for t, nn, w, _ in runs if nn == n and not t.endswith("_repeat"))
-            rep = compare_runs(same, wd, rels)
-            m["repeat_max_rel_diff"] = max((c["max_rel"] for c in rep.values()), default=0.0)
-            per_run[tag] = rep
-        elif wd != base_dir:
-            cmp = compare_runs(base_dir, wd, rels)
-            per_run[tag] = cmp
-            for rel, c in cmp.items():
-                digests.setdefault(rel, {c.get("digest_base", "")}).add(c.get("digest", ""))
-            if cmp:
-                m[f"max_rel_diff_t{n}"] = max(c["max_rel"] for c in cmp.values())
-                m[f"frac_changed_t{n}"] = max(c["frac_changed"] for c in cmp.values())
-        # The base run's outputs are the record; the others are scored now and pruned.
-        keep_as = None if wd == base_dir else "regenerable"
-        res.artifacts += [(p, keep_as or ret) for p, ret in r.artifacts]
+    base_dir = work / "t001"
+    pin1 = _copy_slots(1, 1)
+    with _parent_torch_one_thread():
+        with _rung_env(1, ram_gb):
+            base_res = _run_packed(inner_run, key, inputs, [base_dir], 1, pin1)[0]
+        if isinstance(base_res, Exception):
+            raise base_res
+        per_copy_gb = max(_peak_child_gb(), 0.5)
+        rels = sorted(
+            {str(p.relative_to(base_dir)) for p, _ in base_res.artifacts if base_dir in p.parents}
+        )
+        res.artifacts += base_res.artifacts
+        for side, sec in _ffs_seconds(base_res).items():
+            res.timings.append((f"{side}@solo", "cpu", sec, 1))
+        m["solo_seconds_t1"] = sum(_ffs_seconds(base_res).values())
 
-    thread_diffs = [v for k, v in m.items() if k.startswith("max_rel_diff_t") and v is not None]
+        seconds: dict[int, float] = {}
+        side_seconds: dict[str, dict[int, float]] = {}
+        per_run: dict[str, dict] = {}
+        digests: dict[str, set[str]] = {}
+        repeat = 0.0
+        for n in ladder:
+            k_cores = budget // n
+            k = max(1, min(k_cores, int(ram_gb // (per_copy_gb * RAM_MARGIN))))
+            m[f"copies_t{n}"] = float(k)
+            if k < k_cores:
+                m[f"ram_limited_t{n}"] = 1.0
+            dirs = [work / f"t{n:03d}_c{i:02d}" for i in range(k)]
+            with _rung_env(n, ram_gb / k):
+                rs = _run_packed(inner_run, key, inputs, dirs, n, _copy_slots(n, k))
+            ok = [(d, r) for d, r in zip(dirs, rs, strict=True) if not isinstance(r, Exception)]
+            if len(ok) < k:
+                m[f"failed_copies_t{n}"] = float(k - len(ok))
+                bad = next(r for r in rs if isinstance(r, Exception))
+                res.provenance.setdefault("threads_errors", {})[f"t{n}"] = repr(bad)[:500]
+            if ok:
+                secs = [sum(_ffs_seconds(r).values()) for _, r in ok]
+                seconds[n] = float(np.median(secs))
+                m[f"seconds_t{n}"] = seconds[n]
+                m[f"seconds_spread_t{n}"] = float(max(secs) / max(min(secs), 1e-9))
+                for side in _ffs_seconds(ok[0][1]):
+                    side_seconds.setdefault(side, {})[n] = float(
+                        np.median([_ffs_seconds(r).get(side, np.nan) for _, r in ok])
+                    )
+                    res.timings.append((f"{side}@t{n:03d}", "cpu", side_seconds[side][n], n))
+                d0 = ok[0][0]
+                cmp = compare_runs(base_dir, d0, rels)
+                per_run[f"t{n:03d}"] = cmp
+                for rel, c in cmp.items():
+                    digests.setdefault(rel, {c.get("digest_base", "")}).add(c.get("digest", ""))
+                if cmp:
+                    m[f"max_rel_diff_t{n}"] = max(c["max_rel"] for c in cmp.values())
+                    m[f"frac_changed_t{n}"] = max(c["frac_changed"] for c in cmp.values())
+                for d, _ in ok[1:]:  # same count, same input: run-to-run noise only
+                    rep = compare_runs(d0, d, rels)
+                    repeat = max([repeat] + [c["max_rel"] for c in rep.values()])
+                if n == 1:  # packed 1-thread copy against the solo one
+                    repeat = max([repeat] + [c["max_rel"] for c in cmp.values()])
+            for d in dirs:  # scored; up to `budget` copies of every output would pile up
+                shutil.rmtree(d, ignore_errors=True)
+
+    thread_diffs = [
+        v for k_, v in m.items() if k_.startswith("max_rel_diff_t") and k_ != "max_rel_diff_t1"
+    ]
     m["max_rel_diff"] = max(thread_diffs, default=0.0)
+    m["repeat_max_rel_diff"] = repeat
     m["n_distinct"] = float(max((len(d) for d in digests.values()), default=1))
     m["bit_identical"] = float(m["max_rel_diff"] == 0.0)
-    m["n_threads_max"] = float(ladder[-1])
+    m["n_threads_max"] = float(budget)
+    m["gb_per_copy"] = per_copy_gb
     m.update(scaling_summary(seconds))
-    sides = {s.split("@")[0] for s, *_ in res.timings}
-    if len(sides) > 1:  # a check timing two ffs tools: each has its own curve
-        for side in sorted(sides):
-            per = {thr: sec for s, _, sec, thr in res.timings
-                   if s.startswith(side + "@") and not s.endswith("_repeat") and thr}  # fmt: skip
-            m.update({f"{side}_{k}": v for k, v in scaling_summary(per).items()})
+    m.update(packing_summary(seconds, budget))
+    if len(side_seconds) > 1:  # a check timing two ffs tools: each has its own curve
+        for side, per in sorted(side_seconds.items()):
+            m.update({f"{side}_{k_}": v for k_, v in scaling_summary(per).items()})
+            pk = packing_summary(per, budget)
+            m.update({f"{side}_{k_}": v for k_, v in pk.items() if not k_.startswith("jobs_")})
     res.metrics["threads"] = m
 
     report = work / "thread_sweep.json"
     report.write_text(
         json.dumps(
-            {"ladder": ladder, "seconds": seconds, "base": base_tag, "outputs": per_run,
-             "mkl_cbwr": os.environ.get("MKL_CBWR")},
+            {"ladder": ladder, "budget": budget, "seconds": seconds, "metrics": m,
+             "base": "t001", "outputs": per_run},
             indent=1, default=float,
         )
     )  # fmt: skip
@@ -225,12 +372,12 @@ def run_sweep(chk: Check, inner_run, key: dict, inputs: dict[str, Path], work: P
     )
     res.provenance["threads"] = {
         "ladder": ladder,
-        "repeat": repeat_n,
+        "budget": budget,
+        "packed": True,
         "worst_output": worst_rel[0],
-        "mkl_cbwr": os.environ.get("MKL_CBWR"),
         "changed_rel": CHANGED_REL,
     }
-    res.provenance.update({k: v for k, v in base_res.provenance.items() if k != "threads"})
+    res.provenance.update({k_: v for k_, v in base_res.provenance.items() if k_ != "threads"})
     return res
 
 
@@ -253,7 +400,8 @@ def sweep_check(inner: type[Check]) -> type[Check]:
 def summarise(rows: list[dict]) -> str:
     """One TSV line per swept unit: reproducibility then scaling."""
     cols = ["check", "dataset", "unit_id", "bit_identical", "max_rel_diff", "n_distinct",
-            "repeat_max_rel_diff", "speedup_best", "threads_best", "plateau_threads"]  # fmt: skip
+            "repeat_max_rel_diff", "speedup_best", "threads_best", "plateau_threads",
+            "threads_best_throughput", "threads_pack"]  # fmt: skip
     lines = ["\t".join(cols + ["seconds_by_threads"])]
     for r in rows:
         secs = sorted(
