@@ -290,14 +290,15 @@ def detect(
                                         float("nan"))  # fmt: skip
     pulsed = [a for a in answers if a["a2"] > a["hnull"]]
     if pulsed:
-        # Rank candidates that pass the harmonic control by the dimensionless product of
-        # their two signal-to-null ratios (slice-time and second-harmonic), so both tests
-        # are on the same scale regardless of G or TR: a slow/respiratory impostor that
-        # barely clears hnull cannot override a true heartbeat with a strong 2nd harmonic.
+        # Rank candidates that pass the harmonic control by the sum of their two margins
+        # (slice-time and second-harmonic, both alignments): a slow/respiratory impostor
+        # that barely clears hnull cannot override a true heartbeat with a strong 2nd
+        # harmonic. Not the product of ratios: a tiny harmonic control inflated its ratio,
+        # and a 44/min start beat the true 75/min one (bench unit 3145, 12-04); margins
+        # changed 10 of 239 picks, 3 wrong -> right and none right -> wrong.
         kept = max(
             pulsed,
-            key=lambda a: (a["stat"] / max(float(a["null"].max()), 1e-12))
-            * (a["a2"] / max(a["hnull"], 1e-12)),
+            key=lambda a: (a["stat"] - float(a["null"].max())) + (a["a2"] - a["hnull"]),
         )
     else:
         kept = max(answers, key=lambda a: a["stat"] - a["null"].max())
