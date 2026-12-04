@@ -803,7 +803,7 @@ def compute_mask(
     """
     m = torch.ones_like(scans[0].data, dtype=torch.bool)
     for i, sc in enumerate(scans):
-        ok = torch.isfinite(sc.data) & (sc.data > (sc.data.mean() * 1e-3))
+        ok = torch.isfinite(sc.data) & (sc.data > (plinalg.stable_mean(sc.data) * 1e-3))
         if declared_empty is not None:
             view = [1, 1, 1]
             view[pe_tdim] = -1
@@ -841,7 +841,7 @@ def taper_field_to_object(
     """
     mean_mag = torch.stack([sc.data.abs() for sc in scans], dim=0).mean(dim=0)
     pos = mean_mag[mean_mag > 0]
-    thr = 0.05 * float(pos.mean()) if pos.numel() else 0.0
+    thr = 0.05 * float(plinalg.stable_mean(pos)) if pos.numel() else 0.0
     mask = (mean_mag > thr).to(field_hz.dtype)
 
     mean_vox = sum(voxel_sizes) / 3.0
@@ -1241,7 +1241,7 @@ def _dot64(a: Tensor, b: Tensor) -> Tensor:
     (millions of masked voxels), and a float32 reduction loses precision. Accumulating
     the sum in float64 keeps the CG scalars (and the cost) accurate at negligible cost.
     """
-    return (a * b).sum(dtype=torch.float64)
+    return plinalg.stable_sum(a * b, dtype=torch.float64)
 
 
 def _cg_solve(matvec, b: Tensor, max_iter: int, tol: float) -> tuple[Tensor, int]:
@@ -2614,7 +2614,7 @@ def run_blipflip(
     scales = []
     work: list[ScanSpec] = []
     for sc in scans:
-        m = float(sc.data.mean())
+        m = float(plinalg.stable_mean(sc.data))
         s = (100.0 / m) if m != 0 else 1.0
         scales.append(s)
         work.append(
