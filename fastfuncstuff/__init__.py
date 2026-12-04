@@ -47,13 +47,6 @@ __version__ = "0.1.0"
 # fell back needs to be able to turn it off.
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
-# MKL's GEMM splits its sums by thread count unless told not to, so the same
-# REML fit gave different T maps at 2 and 3 threads (GitHub issue #3: whitening
-# and X'Y products). Strict conditional reproducibility pins ?gemm/?trsm/?symm
-# at any thread count; torch's own reductions are not MKL and still vary in the
-# last bit. Same before-first-MKL-call constraint; MKL_CBWR=AUTO opts out.
-os.environ.setdefault("MKL_CBWR", "AUTO,STRICT")
-
 # On an AVX-512 AMD CPU, restart an ffs_* CLI once with the MKL dispatch shim
 # preloaded (2-6x on torch's BLAS); a no-op everywhere else, and in notebooks.
 # Same before-torch constraint as above. FFS_NO_SHIM=1 turns it off.

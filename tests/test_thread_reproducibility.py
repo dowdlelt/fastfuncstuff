@@ -3,15 +3,15 @@
 A float32 torch sum or an MKL GEMM splits its work by thread count, which moves the
 last bits; where such a value seeds an optimizer (allineate's cmass start) or feeds
 every voxel (REML's whitening and X'Y), the bits grew into a different matrix and a
-different T map at 2 vs 3 threads.
+different T map at 2 vs 3 threads. Fixed by arithmetic that does not depend on the
+split, not by a slower reproducibility mode.
 """
 
 from __future__ import annotations
 
-import os
-import subprocess
+import hashlib
+import itertools
 import sys
-from pathlib import Path
 
 import pytest
 import torch
@@ -40,25 +40,87 @@ def test_center_of_mass_same_at_any_thread_count(restore_threads):
     assert len(seen) == 1, seen
 
 
-@pytest.mark.skipif(not torch.backends.mkl.is_available(), reason="MKL-specific setting")
-def test_gemm_same_at_any_thread_count():
-    # A fresh process: MKL_CBWR is read at MKL's first call, which this test process
-    # has long since made. Shapes are REML's X'Y on a 2000-voxel chunk, which varied
-    # with the thread count without strict CNR (23 of 64 such shapes did).
-    code = """
-import fastfuncstuff, torch, hashlib
-torch.manual_seed(0)
-out = set()
-for T, k, V in ((146, 4, 2000), (200, 10, 500), (300, 20, 5000)):
-    X, D = torch.randn(T, k), torch.randn(V, T)
-    for n in (1, 2, 3, 4, 6):
+def _digest(t: torch.Tensor) -> str:
+    return hashlib.md5(t.contiguous().numpy().tobytes()).hexdigest()
+
+
+def test_stable_mm_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.policy_linalg import stable_mm
+
+    # Plain `@` varied at 31 of 600 such shapes (6-core Xeon, MKL): few output rows
+    # (k regressors x V voxels, a GEMV, a whitening group of a few voxels).
+    torch.manual_seed(0)
+    varied = []
+    for rows, k, cols in itertools.product((1, 3, 8, 12, 63, 146), (146, 300), (1, 5, 16, 500)):
+        a, b = torch.randn(rows, k), torch.randn(k, cols)
+        seen = set()
+        for n in THREADS:
+            torch.set_num_threads(n)
+            seen.add(_digest(stable_mm(a, b)))
+        if len(seen) > 1:
+            varied.append((rows, k, cols))
+    assert not varied
+
+
+def test_small_linalg_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff import policy_linalg as plinalg
+
+    # A (146, 5) design SVD came out of LAPACK with different bits at 1 and 2 threads.
+    torch.manual_seed(0)
+    x = torch.randn(146, 5, dtype=torch.float64)
+    seen = set()
+    for n in THREADS:
         torch.set_num_threads(n)
-        out.add((T, hashlib.md5((X.T @ D.T).numpy().tobytes()).hexdigest()))
-print(len(out))
-"""
-    env = {k: v for k, v in os.environ.items() if k != "MKL_CBWR"}  # the package sets it
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    res = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, check=True, env=env
-    )
-    assert res.stdout.strip() == "3", res.stdout + res.stderr
+        seen.add(_digest(plinalg.svd(x, full_matrices=False)[0]))
+    assert len(seen) == 1
+
+
+def test_split_linalg_keeps_lapack_layout(restore_threads):
+    from fastfuncstuff import policy_linalg as plinalg
+
+    # LAPACK returns column-major matrices; a lane split that gathered them row-major
+    # sent the next GEMM down another kernel, so REML betas moved with the thread count.
+    torch.manual_seed(0)
+    a = torch.randn(117, 146, 146, dtype=torch.float64)
+    a = a @ a.mT + 146 * torch.eye(146, dtype=torch.float64)
+    rhs = torch.randn(146, 7, dtype=torch.float64)
+    seen = set()
+    for n in THREADS:
+        torch.set_num_threads(n)
+        for out in (plinalg.cholesky_ex(a)[0], plinalg.inv(a)):
+            seen.add((out.stride(), _digest(out @ rhs)))
+    assert len(seen) == 2, seen  # one per op, whatever the thread count
+
+
+def test_reml_same_at_any_thread_count(tmp_path, monkeypatch, restore_threads):
+    import nibabel as nib
+    import numpy as np
+
+    from fastfuncstuff.cli import reml
+
+    rng = np.random.default_rng(0)
+    nt, tr = 146, 2.0
+    onsets = np.arange(10, 280, 24.0)
+    t = np.arange(nt) * tr
+    resp = sum(np.exp(-0.5 * ((t - o - 5) / 2.0) ** 2) for o in onsets)
+    data = 100 + rng.standard_normal((10, 12, 8, nt)) * 2
+    for i in range(1, nt):  # AR noise, so the (a, b) grid is used
+        data[..., i] += 0.4 * (data[..., i - 1] - 100)
+    data[2:8, 3:9, 2:6] += 2 * resp
+    nib.save(nib.Nifti1Image(data.astype(np.float32), np.eye(4)), tmp_path / "bold.nii.gz")
+    rows = [f"{o}\t2\t{'a' if k % 2 else 'b'}" for k, o in enumerate(onsets)]
+    (tmp_path / "ev.tsv").write_text("onset\tduration\ttrial_type\n" + "\n".join(rows) + "\n")
+    maps = {}
+    for n in (1, 2, 3):
+        out = tmp_path / f"t{n}"
+        out.mkdir()
+        argv = ["-input", str(tmp_path / "bold.nii.gz"), "-events", str(tmp_path / "ev.tsv"),
+                "-TR", str(tr), "-device", f"cpu,{n}", "-tout", "-fout",
+                "-Obuck", str(out / "ols.nii.gz"), "-Rbuck", str(out / "reml.nii.gz"),
+                "-Rvar", str(out / "var.nii.gz")]  # fmt: skip
+        monkeypatch.setattr(sys, "argv", ["ffs_reml", *argv, "-verb", "0"])
+        reml.main()
+        maps[n] = {f: np.asarray(nib.load(out / f).dataobj) for f in ("ols.nii.gz", "reml.nii.gz", "var.nii.gz")}  # fmt: skip
+    for n in (2, 3):
+        for f, ref in maps[1].items():
+            np.testing.assert_array_equal(maps[n][f], ref, err_msg=f"{f} at {n} threads")

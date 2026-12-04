@@ -1991,7 +1991,7 @@ def search_voxels_precomputed_grid(
         # cancel, and float32 cancellation corrupts the likelihood for exactly
         # the voxels that drive the omnibus F.
         with profile_section("3_pythagorean_rss", enabled=enable_timing):
-            Qt_Yw = Q.T @ Y_w_batch.T  # (n_reg, n_voxels)
+            Qt_Yw = plinalg.xt_y(Q, Y_w_batch)  # (n_reg, n_voxels)
             rss_batch = Y_w_batch.pow(2).sum(dim=1, dtype=_acc_dtype) - Qt_Yw.pow(2).sum(
                 dim=0, dtype=_acc_dtype
             )  # (n_voxels,)
@@ -2145,7 +2145,7 @@ def search_voxels_precomputed_grid_hierarchical(
 
         Y_sub = Y_batch.index_select(0, active_idx)  # (n_active, T)
         Y_w = whitener.rows(Y_sub)  # (n_active, T)
-        Qt_Yw = Y_w @ Q  # (n_active, K)
+        Qt_Yw = plinalg.stable_mm(Y_w, Q)  # (n_active, K)
         # float64 accumulation — see search_voxels_precomputed_grid: the
         # Pythagorean cancellation in float32 corrupts high-R² voxels.
         rss = Y_w.pow(2).sum(dim=1, dtype=_acc_dtype) - Qt_Yw.pow(2).sum(
@@ -2732,7 +2732,7 @@ def reml_grid_search_batched(
                     y_w = W.rows(data_dev)  # (n_voxels, n_tp)
 
                     # Solve for ALL voxels: beta = (X'X)^-1 X'y
-                    XwTy_w = X_w.T @ y_w.T  # (n_reg, n_voxels)
+                    XwTy_w = plinalg.xt_y(X_w, y_w)  # (n_reg, n_voxels)
                     betas = plinalg.solve(XwTXw_reg, XwTy_w).T  # (n_voxels, n_reg)
 
                     # Compute residuals and SSE
@@ -2779,7 +2779,7 @@ def reml_grid_search_batched(
                         y_w = W.rows(data_batch)  # (batch_voxels, n_tp)
 
                         # Solve for this batch: beta = (X'X)^-1 X'y
-                        XwTy_w = X_w.T @ y_w.T  # (n_reg, batch_voxels)
+                        XwTy_w = plinalg.xt_y(X_w, y_w)  # (n_reg, batch_voxels)
                         betas = plinalg.solve(XwTXw_reg, XwTy_w).T  # (batch_voxels, n_reg)
 
                         # Compute residuals and SSE
@@ -4990,7 +4990,7 @@ def fit_glm_arma11(
 
                     t_solve_start = time.time()
                     # Compute Q'y for each voxel: (n_reg, n_time) @ (n_time, batch) = (n_reg, batch)
-                    QTy_batch = (Q_group.T @ y_w_batch.T).T  # (batch_voxels, n_regressors)
+                    QTy_batch = plinalg.stable_mm(y_w_batch, Q_group)  # (batch_voxels, n_reg)
 
                     # Solve R β = Q'y using triangular solve
                     # Expand R_qr_group to batch for solve_triangular
@@ -5006,11 +5006,11 @@ def fit_glm_arma11(
                     # Statistics computation using precomputed matrices
                     t_stats_start = time.time()
                     # pred_w = X_w @ beta for each voxel
-                    pred_w_batch = (X_w @ betas_batch.T).T  # (batch_voxels, n_timepoints)
+                    pred_w_batch = plinalg.stable_mm(X_w, betas_batch.T).T  # (batch_voxels, T)
                     resid_w_batch = y_w_batch - pred_w_batch
                     del X_w_batch
 
-                    pred_orig_batch = torch.mm(design, betas_batch.T).T
+                    pred_orig_batch = plinalg.stable_mm(design, betas_batch.T).T
                     resid_orig_batch = Y_batch_dev.T - pred_orig_batch
 
                     df = results.dof

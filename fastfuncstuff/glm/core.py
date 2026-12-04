@@ -286,7 +286,7 @@ def ols_betas(
     """
     ld = _linalg_device(data.device)
     if cholesky_L is not None:
-        xty = design.to(ld).T @ data.to(ld).T  # (n_regressors, n_voxels)
+        xty = plinalg.xt_y(design.to(ld), data.to(ld))  # (n_regressors, n_voxels)
         return plinalg.cholesky_solve(xty, cholesky_L.to(ld)).to(data.device).T
     return linalg_lstsq(design.to(ld), data.T.to(ld)).solution.T.to(data.device)
 
@@ -350,7 +350,7 @@ def fit_glm_chunk(
     if cholesky_L is not None:
         # Fast path: X'X = L L' already factored — one matmul + triangular solve.
         # Compute xty on ld directly to avoid an extra MPS→CPU transfer when ld=cpu.
-        xty = design.to(ld).T @ data.to(ld).T  # (n_regressors, n_voxels)
+        xty = plinalg.xt_y(design.to(ld), data.to(ld))  # (n_regressors, n_voxels)
         betas = plinalg.cholesky_solve(xty, cholesky_L.to(ld)).to(device).T
     elif pinv_design is not None:
         betas = data @ pinv_design.T
@@ -359,7 +359,9 @@ def fit_glm_chunk(
             betas = linalg_lstsq(design.to(ld), data.T.to(ld)).solution.T.to(device)
         except RuntimeError:
             Q, R = plinalg.qr(design.to(ld))
-            betas = plinalg.solve_triangular(R, Q.T @ data.T.to(ld), upper=True).T.to(device)
+            betas = plinalg.solve_triangular(R, plinalg.xt_y(Q, data.to(ld)), upper=True).T.to(
+                device
+            )
 
     # Compute predictions and residuals
     # NOTE: design @ betas.T gives (n_timepoints, n_regressors) @ (n_regressors, n_voxels) = (n_timepoints, n_voxels)

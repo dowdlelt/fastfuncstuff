@@ -119,14 +119,13 @@ def build_event_design_microtime(
     responses: list[list[torch.Tensor]] = []
     for duration in durations:
         duration_bins = max(1, int(np.round(float(duration) / microtime_dt)))
-        boxcar = torch.ones(duration_bins, device=device, dtype=bases.dtype)
+        boxcar = np.ones(duration_bins)
         cond_responses = []
         for basis in bases:
-            response = F.conv1d(
-                boxcar.view(1, 1, -1),
-                basis.flip(0).view(1, 1, -1),
-                padding=basis.numel() - 1,
-            ).reshape(-1)[: basis.numel() + duration_bins - 1]
+            # numpy, not F.conv1d: oneDNN's convolution changes its sum order with the
+            # thread count, and these curves become every design column (issue #3).
+            b = basis.detach().cpu().double().numpy()
+            response = torch.from_numpy(np.convolve(boxcar, b)).to(device, bases.dtype)
             cond_responses.append(response)
         anchor_peak = cond_responses[0].abs().max()
         if anchor_peak > 0:

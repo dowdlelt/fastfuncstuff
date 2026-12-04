@@ -1483,7 +1483,7 @@ def compute_xval_r2(
             for r in range(n_runs):
                 start_tp, end_tp = run_bounds[r]
                 y_run = data[batch_slice, start_tp:end_tp].to(device)
-                xty_all += stim_design_all[start_tp:end_tp, :].T @ y_run.T
+                xty_all += plinalg.xt_y(stim_design_all[start_tp:end_tp, :], y_run)
                 del y_run
 
             # Pass 2: folds, touching only their held-out runs
@@ -1498,7 +1498,7 @@ def compute_xval_r2(
                     dim=1,
                 ).to(device)
 
-                xty_train = xty_all - plan["test_stim_design"].T @ test_data_batch.T
+                xty_train = xty_all - plinalg.xt_y(plan["test_stim_design"], test_data_batch)
                 betas_fit = plan["xtx_fit_inv"] @ xty_train[fit_mask]
 
                 # Data and prediction design get the SAME projection; the design
