@@ -97,7 +97,7 @@ def _grid(path: Path) -> tuple[tuple[float, float, float], tuple[int, int, int]]
 
 def signature(bold: BoldRun) -> AcqSignature:
     grid = _grid(bold.mag_path)
-    ro = bold.json.get("TotalReadoutTime")
+    ro = bold.readout
     return AcqSignature(
         voxel_mm=grid[0] if grid else None,
         matrix=grid[1] if grid else None,

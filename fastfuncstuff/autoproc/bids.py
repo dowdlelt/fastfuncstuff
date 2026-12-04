@@ -233,6 +233,13 @@ class BoldRun:
         return self.json.get("PhaseEncodingDirection")
 
     @property
+    def readout(self) -> float | None:
+        """TotalReadoutTime, derived from EffectiveEchoSpacing when the sidecar lacks it."""
+        from fastfuncstuff.io.headers import total_readout_time
+
+        return total_readout_time(self.json, self.mag_path)
+
+    @property
     def has_slice_timing(self) -> bool:
         return bool(self.json.get("SliceTiming"))
 
@@ -335,8 +342,15 @@ class FmapGroup:
 
     @property
     def readout(self) -> float | None:
-        v = self.json.get("TotalReadoutTime")
-        return float(v) if v is not None else None
+        from fastfuncstuff.io.headers import total_readout_time
+
+        if self.is_b0:  # the phase sidecar is not an EPI: no readout of its own
+            v = self.json.get("TotalReadoutTime")
+            return float(v) if v is not None else None
+        meta = dict(self.json)
+        if self.pe_override:
+            meta["PhaseEncodingDirection"] = self.pe_override
+        return total_readout_time(meta, self.reverse_path)
 
     @property
     def pe_dir(self) -> str | None:
@@ -752,8 +766,8 @@ def _same_acquisition(g: FmapGroup, r: BoldRun) -> bool:
     is measured in Hz and is rebuilt on each run's own grid, so it serves any."""
     if g.is_b0:
         return True
-    ro_f, ro_r = g.readout, r.json.get("TotalReadoutTime")
-    if ro_f is not None and ro_r is not None and abs(ro_f - float(ro_r)) > 1e-4 * max(ro_f, 1e-9):
+    ro_f, ro_r = g.readout, r.readout
+    if ro_f is not None and ro_r is not None and abs(ro_f - ro_r) > 1e-4 * max(ro_f, 1e-9):
         return False
     gf, gr = _header_grid(str(g.reverse_path)), _header_grid(str(r.mag_path))
     return gf is None or gr is None or gf == gr

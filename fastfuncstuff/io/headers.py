@@ -527,6 +527,38 @@ def nifti_shape(filepath: str | Path) -> tuple[int, ...]:
     return shape
 
 
+def total_readout_time(
+    meta: dict, image: str | Path | None = None, n_pe: int | None = None
+) -> float | None:
+    """An EPI's ``TotalReadoutTime`` (s) from its BIDS sidecar, derived when absent.
+
+    BIDS defines it as ``EffectiveEchoSpacing * (N_PE - 1)``. N_PE is
+    ``ReconMatrixPE`` when the sidecar has it, else ``n_pe`` when the caller already
+    knows the matrix, else the image header along the ``PhaseEncodingDirection``
+    voxel axis (NARPS, ds001734, records only the echo spacing). None when neither route is available or the header cannot be read.
+    """
+    trt = meta.get("TotalReadoutTime")
+    if isinstance(trt, (int, float)) and not isinstance(trt, bool):
+        return float(trt)
+    ees = meta.get("EffectiveEchoSpacing")
+    if not isinstance(ees, (int, float)) or isinstance(ees, bool):
+        return None
+    recon = meta.get("ReconMatrixPE")
+    if isinstance(recon, (int, float)) and not isinstance(recon, bool):
+        n_pe = int(recon)
+    if n_pe is None and image is not None:
+        axis = {"i": 0, "j": 1, "k": 2}.get(str(meta.get("PhaseEncodingDirection", ""))[:1])
+        if axis is None:
+            return None
+        try:
+            n_pe = nifti_shape(image)[axis]
+        except Exception:
+            return None
+    if n_pe is None or n_pe < 2:
+        return None
+    return float(ees) * (int(n_pe) - 1)
+
+
 def _afni_ext_text(img) -> str:
     """Concatenated text of the AFNI NIfTI extension(s), or ``""`` if absent.
 

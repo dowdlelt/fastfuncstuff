@@ -1492,8 +1492,8 @@ def _data_arrays(plan: Plan, bids_root: str | None = None) -> str:
         tr = plan.options.tr if plan.options.tr is not None else b.tr
         lines.append(f"TR[{q(k)}]={q(str(tr if tr is not None else ''))}")
         lines.append(f"PEDIR[{q(k)}]={q(str(b.pe_dir or ''))}")
-        if plan.options.medic and b.json.get("TotalReadoutTime") is not None:
-            lines.append(f"TRT[{q(k)}]={q(str(b.json['TotalReadoutTime']))}")
+        if plan.options.medic and b.readout is not None:
+            lines.append(f"TRT[{q(k)}]={q(str(b.readout))}")
         # Filename coordinate fragment — the stage loops build run filenames as
         # stageNN.label.${FRAG[$k]}, matching every reference in the data table.
         lines.append(f"FRAG[{q(k)}]={q(_frag(pr))}")
@@ -2507,11 +2507,11 @@ def _blip_b0(pr: PlanRun, st: str) -> str:
     pe = _fmap_pe(pr)
     axis = "".join(c for c in pe if c.isalpha()) or "j"
     epi = _fmap_forward_image(pr)  # 3D: an SBRef or a post-moco mean
-    readout = fmap.readout if fmap.readout is not None else pr.bold.json.get("TotalReadoutTime")
+    readout = fmap.readout if fmap.readout is not None else pr.bold.readout
     if readout is None:
         return (
             f'echo "ffs_autoproc: fmap-{fmap.fmap_id} is a GRE fieldmap but '
-            f'no TotalReadoutTime was found for its runs;" >&2\n'
+            f'no TotalReadoutTime (or EffectiveEchoSpacing) was found for its runs;" >&2\n'
             f'echo "  a measured field has an absolute Hz scale, so the readout '
             f'cannot be inferred. Aborting." >&2\nexit 1'
         )

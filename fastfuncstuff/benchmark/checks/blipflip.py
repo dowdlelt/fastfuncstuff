@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ...io.headers import total_readout_time
 from .. import census
 from ..report_spec import Metric, ReportSpec
 from .base import (
@@ -45,15 +46,6 @@ def _pe_vector(pe: str) -> list[int]:
     v = [0, 0, 0]
     v[axis] = -1 if pe.endswith("-") else 1
     return v
-
-
-def _readout(meta: dict, n_pe: int) -> float | None:
-    if isinstance(meta.get("TotalReadoutTime"), (int, float)):
-        return float(meta["TotalReadoutTime"])
-    ees = meta.get("EffectiveEchoSpacing")
-    if isinstance(ees, (int, float)):
-        return float(ees) * (n_pe - 1)
-    return None
 
 
 def _meta(paths: list[Path]) -> dict:
@@ -203,7 +195,7 @@ class BlipflipCheck(Check):
                 raise ValueError(f"no PhaseEncodingDirection for {rel}")
             pes.append(pe)
             n_pe = data.shape[{"i": 0, "j": 1, "k": 2}[pe[0]]]
-            ro.append(_readout(meta, n_pe))
+            ro.append(total_readout_time(meta, n_pe=n_pe))
             vols.append(data)
             affine = img.affine
         if pes[0][0] != pes[1][0] or pes[0] == pes[1]:

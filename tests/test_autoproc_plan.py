@@ -1664,6 +1664,18 @@ def test_b0_fmap_without_a_readout_aborts_rather_than_guessing():
     assert "no TotalReadoutTime" in st4 and "ffs_util_b0fmap" not in st4
 
 
+def test_b0_fmap_derives_readout_from_echo_spacing():
+    """NARPS (ds001734) sidecars carry EffectiveEchoSpacing but no TotalReadoutTime;
+    BIDS defines the latter from the former, so this must not abort."""
+    fmap = _b0_fmap()
+    run = _run("01", "foo", "1")
+    run.json.pop("TotalReadoutTime", None)
+    run.json.update({"EffectiveEchoSpacing": 0.000275, "ReconMatrixPE": 106})
+    subj = Subject("X", [Session("01", [run], [fmap])])
+    st4 = _stage04(write_script(build_plan(subj, Options()), "wd", bids_root="/bids"))
+    assert "ffs_util_b0fmap" in st4 and "-readout 0.028875" in st4
+
+
 def test_b0_fmap_splits_per_pe_polarity():
     """One measured field, runs of both polarities: the field is polarity-free but
     the warp is not, so each polarity gets its own group, warp and undistorted

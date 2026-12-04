@@ -1644,8 +1644,10 @@ def _medic_errors(opt: Options, subject) -> list[str]:
         if not r.is_multiecho or any(p is None for p in r.echo_phases):
             errs.append(f"-medic: {name} is not multi-echo with a phase for every echo.")
             continue
-        if r.json.get("TotalReadoutTime") is None:
-            errs.append(f"-medic: {name} has no TotalReadoutTime in its sidecar.")
+        if r.readout is None:
+            errs.append(
+                f"-medic: {name} has no TotalReadoutTime (or EffectiveEchoSpacing) in its sidecar."
+            )
         if not r.pe_dir:
             errs.append(f"-medic: {name} has no PhaseEncodingDirection in its sidecar.")
     return errs

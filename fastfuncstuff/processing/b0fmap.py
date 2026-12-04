@@ -51,6 +51,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from ..io.headers import total_readout_time
 from .blipflip import _NIFTI_AXIS_TO_TDIM
 from .cost import _separable_smooth_3d
 from .medic import PE_AXIS_MAP, field_to_displacement_pe, invert_displacement_pe
@@ -491,7 +492,5 @@ def read_epi_geometry(path: str) -> tuple[str | None, float | None]:
     """
     js = _sidecar(path)
     pe = js.get("PhaseEncodingDirection")
-    trt = js.get("TotalReadoutTime")
-    if trt is None and "EffectiveEchoSpacing" in js and "ReconMatrixPE" in js:
-        trt = float(js["EffectiveEchoSpacing"]) * (int(js["ReconMatrixPE"]) - 1)
-    return (str(pe) if pe else None), (float(trt) if trt is not None else None)
+    trt = total_readout_time(js, str(path).split("[")[0])
+    return (str(pe) if pe else None), trt
