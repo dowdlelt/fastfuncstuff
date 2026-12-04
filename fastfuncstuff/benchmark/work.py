@@ -393,7 +393,12 @@ def run(
             t = {s: sec for s, _, sec, _ in res.timings}
             # Multi-tool checks time each ffs tool on its own side (ffs_qwarp, ...).
             ffs_s = t.get("ffs", sum(v for s, v in t.items() if s.startswith("ffs_")))
+            if not ffs_s:  # a thread sweep: sides are ffs@<count>; this is all of them
+                ffs_s = sum(v for s, v in t.items() if s.startswith("ffs"))
             ref_m = res.metrics.get("reference", {})
+            if not ref_m and (th := res.metrics.get("threads")):
+                keys = ("bit_identical", "max_rel_diff", "threads_pack", "speedup_best")
+                ref_m = {k: th.get(k) for k in keys}
             brief = ", ".join(f"{k}={v:.4g}" for k, v in list(ref_m.items())[:4] if v is not None)
             print(f"    done: ref {t.get('ref', 0):.1f} s, ffs {ffs_s:.1f} s | {brief}", flush=True)
         except Exception as e:  # a bad unit is recorded, the loop goes on
