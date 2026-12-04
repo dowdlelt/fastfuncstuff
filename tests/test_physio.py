@@ -193,13 +193,16 @@ def test_heart_rate_crossing_the_tr_line_does_not_send_the_track_away():
 
 
 @pytest.mark.parametrize("with_phase", [True, False])
-def test_source_choice_follows_the_measured_mapping(with_phase):
+@pytest.mark.parametrize("with_disp", [True, False])
+def test_source_choice_follows_the_measured_mapping(with_phase, with_disp):
     mag, ph, st, _ = _synthetic_run(nt=120)
-    tr_ = physio.excitation_traces(mag, st, TR, phase=ph if with_phase else None, device=CPU)
+    tr_ = physio.excitation_traces(
+        mag, st, TR, phase=ph if with_phase else None, device=CPU, pe_axis=1 if with_disp else None
+    )
     card, _ = physio.choose_source(tr_, physio.CARDIAC_BAND, 20.0)
     resp, _ = physio.choose_source(tr_, physio.RESP_BAND, 40.0)
     assert card == "magnitude"
-    assert resp == ("phase" if with_phase else "magnitude")
+    assert resp == ("phase" if with_phase else "displacement" if with_disp else "magnitude")
 
 
 def test_cli_writes_a_slibase_that_ffs_reml_reads_slice_major(tmp_path):

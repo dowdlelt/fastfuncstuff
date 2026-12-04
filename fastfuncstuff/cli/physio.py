@@ -140,9 +140,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "-resp_from",
         choices=["auto", "magnitude", "phase", "displacement"],
         default="auto",
-        help="Trace to read respiration from. auto = phase when given, else magnitude. "
+        help="Trace to read respiration from. auto = phase when given, else displacement. "
         "displacement = each slice's shift along phase-encode (breathing's B0 change moves "
-        "the image along PE; the brain-mean magnitude cancels it). EXPERIMENTAL.",
+        "the image along PE; the brain-mean magnitude cancels it).",
     )
     parser.add_argument(
         "-tzero",
@@ -687,7 +687,11 @@ def main(argv: list[str] | None = None) -> int:
 
     traces = physio.excitation_traces(
         mags, st, tr, phase=ph, device=device, voxel_size=zooms,
-        pe_axis=1 - _split_axis(args) if args.resp_from == "displacement" else None,
+        # displacement is auto's respiration without phase: on 197 bench runs with a belt
+        # it locked on 78% / 33% (TR < / >= 1.5 s) against magnitude's 64% / 10%.
+        pe_axis=1 - _split_axis(args)
+        if args.resp_from == "displacement" or (args.resp_from == "auto" and ph is None)
+        else None,
     )  # fmt: skip
     del ph
     _, card_scores = physio.choose_source(traces, physio.CARDIAC_BAND, 20.0)

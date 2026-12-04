@@ -1828,7 +1828,9 @@ def choose_source(
         t, x = traces.series(which, uniform=True)
         scores[which] = track_rate(t, x, band, window)[2]
     if traces.phase is None:
-        return "magnitude", scores
+        # Breathing moves the image along PE rather than changing its mean; read that shift.
+        resp = "displacement" if traces.displacement is not None else "magnitude"
+        return (resp if band == RESP_BAND else "magnitude"), scores
     return ("phase" if band == RESP_BAND else "magnitude"), scores
 
 
