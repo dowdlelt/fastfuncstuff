@@ -1,8 +1,9 @@
 """reml: ffs_reml against 3dREMLfit, on AFNI's design matrix and on ffs's own.
 
-Unit: one run with BIDS events. The frozen inputs are the run scaled to percent of its
-mean inside a 3dAutomask, that mask, and the X matrix 3dDeconvolve builds from the
-events (``-x1D_stop``). Both tools read exactly those three files, so the comparison is
+Unit: one run with BIDS events. The frozen inputs are the run as acquired (noise volumes
+trimmed), a 3dAutomask of its mean, and the X matrix 3dDeconvolve builds from the
+events (``-x1D_stop``). No percent scaling: both tools get the same series, and every
+score is scale-free (r, Dice on t, the through-origin slope, ARMA a/b). Both tools read exactly those three files, so the comparison is
 the GLM and its ARMA(1,1) noise model alone: no design construction, no preprocessing.
 
 Two ffs variants: ``-afni_mode`` (AFNI's banded R and (a,b) grid, the parity target) and
@@ -292,16 +293,13 @@ class RemlCheck(Check):
         res = UnitResult()
         image, _ = self.trim_noise(image, work, log, res)
 
-        # Frozen inputs: percent-of-mean series, its mask, the design.
-        mean, mask, scaled = work / "mean.nii.gz", work / "mask.nii.gz", work / "scaled.nii.gz"
-        if not self.reuse_prepared(work, mean, mask, scaled):
+        # Frozen inputs: the series as acquired, its mask, the design. Not scaled to percent
+        # of the mean: that rewrote the whole run per unit (and per sweep copy) for scores
+        # that do not depend on it.
+        mean, mask = work / "mean.nii.gz", work / "mask.nii.gz"
+        if not self.reuse_prepared(work, mean, mask):
             timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(mean), str(image)], work, log)
             timed(["3dAutomask", "-overwrite", "-prefix", str(mask), str(mean)], work, log)
-            timed(
-                ["3dcalc", "-overwrite", "-a", str(image), "-b", str(mean), "-c", str(mask),
-                 "-expr", "c*step(b)*min(200,a/b*100)", "-float", "-prefix", str(scaled)],
-                work, log,
-            )  # fmt: skip
         if model:
             stim = self._model_stim_args(model, key, events, image, tr, tdir)
         else:
@@ -312,7 +310,7 @@ class RemlCheck(Check):
              # the sidecar TR (curated if wrong), not the header's: MassedEvents' header
              # carries the 3D shot TR too. 3dDeconvolve refuses -force_TR after -input.
              *(["-force_TR", f"{float(tr):g}"] if isinstance(tr, (int, float)) else []),
-             "-input", str(scaled), "-polort", "A", *stim, "-x1D", str(xmat), "-x1D_stop"],
+             "-input", str(image), "-polort", "A", *stim, "-x1D", str(xmat), "-x1D_stop"],
             work, log, timeout_s=600,
         )  # fmt: skip
 
@@ -321,7 +319,7 @@ class RemlCheck(Check):
         threads = cpu_threads()
         if self.with_reference:
             t_ref = timed(
-                ["3dREMLfit", "-overwrite", "-matrix", str(xmat), "-input", str(scaled),
+                ["3dREMLfit", "-overwrite", "-matrix", str(xmat), "-input", str(image),
                  "-mask", str(mask), "-tout", "-fout", "-nofdr", "-Obuck", str(ref / "ols.nii.gz"),
                  "-Rbuck", str(ref / "reml.nii.gz"), "-Rvar", str(ref / "var.nii.gz")],
                 work, log, timeout_s=self.timeout_s,
@@ -340,7 +338,7 @@ class RemlCheck(Check):
             out = work / side
             out.mkdir(exist_ok=True)
             t = timed(
-                ["ffs_reml", "-input", str(scaled), *design, "-mask", str(mask),
+                ["ffs_reml", "-input", str(image), *design, "-mask", str(mask),
                  "-tout", "-fout", "-no_guard", "-Obuck", str(out / "ols.nii.gz"),
                  "-Rbuck", str(out / "reml.nii.gz"), "-Rvar", str(out / "var.nii.gz"),
                  "-device", device],
@@ -394,7 +392,7 @@ class RemlCheck(Check):
         first_row = next(ln for ln in xmat.read_text().splitlines() if ln and ln[0] != "#")
         res.metrics["reference"]["n_regressors"] = len(first_row.split())
 
-        res.artifacts += [(scaled, "regenerable"), (mean, "regenerable")]
+        res.artifacts.append((mean, "regenerable"))
         for d in (work / s for s in designs):
             res.artifacts += [(d / f, "keep") for f in ("ols.nii.gz", "reml.nii.gz", "var.nii.gz")]
         res.artifacts += [(mask, "keep"), (xmat, "keep"), (log, "keep")]
@@ -404,7 +402,7 @@ class RemlCheck(Check):
             "events_arm": FFS_EVENTS_ARGS, "device": device,
         }  # fmt: skip
         res.provenance["inputs_prep"] = {
-            "scaling": "3dcalc c*step(b)*min(200,a/b*100), b = 3dTstat mean, c = 3dAutomask",
+            "scaling": "none (series as acquired); mask = 3dAutomask of the 3dTstat mean",
             "conditions": {k: len(v) for k, v in conds.items()},
             "event_columns": event_columns(events.read_text().splitlines()[0].split("\t"), cols),
             "stimulus_model": model,
