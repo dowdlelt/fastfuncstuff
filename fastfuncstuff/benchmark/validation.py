@@ -566,6 +566,73 @@ def compare_bucket_volumes(
     }
 
 
+T_THRESHOLD = 3.1  # |t| for the suprathreshold-agreement judge (voxelwise p ~ 0.002)
+MIN_SUPRA = 50  # a t map with fewer suprathreshold voxels on both sides is not scored
+
+
+def glm_stat_kind(label: str) -> str | None:
+    """AFNI bucket label -> coef | tstat | fstat_full | fstat (per condition) | None."""
+    if label == "Full_Fstat":
+        return "fstat_full"
+    if label.endswith("_Coef"):
+        return "coef"
+    if label.endswith("_Tstat"):
+        return "tstat"
+    if label.endswith("_Fstat"):
+        return "fstat"
+    return None
+
+
+def compare_glm_buckets(
+    ref_path: str | Path, test_path: str | Path, mask_path: str | Path
+) -> dict[str, float | None]:
+    """Betas, t and F of two GLM buckets, paired by sub-brick label, not position.
+
+    Per kind: lowest and median spatial r over the labels both carry. Betas also get
+    their scale, the median over labels of the through-origin slope of test on ref
+    (r is blind to a design scaled differently); t maps the lowest Dice of
+    ``|t| > T_THRESHOLD``, the agreement a thresholded map shows.
+    """
+    from ..io.headers import read_brick_labels
+
+    ra, ta = nib.load(str(ref_path)), nib.load(str(test_path))
+    rl, tl = read_brick_labels(ra), read_brick_labels(ta)
+    common = [lab for lab in rl if lab in tl and glm_stat_kind(lab)]
+    mask = np.asarray(nib.load(str(mask_path)).dataobj).reshape(ra.shape[:3]) > 0
+
+    def bricks(img) -> np.ndarray:  # AFNI buckets are often (x, y, z, 1, n)
+        d = np.asanyarray(img.dataobj)
+        return d.reshape(*d.shape[:3], -1)
+
+    rd, td = bricks(ra), bricks(ta)
+    per: dict[str, list[float]] = {}
+    slopes: list[float] = []
+    dice: list[float] = []
+    for lab in common:
+        kind = glm_stat_kind(lab)
+        a = np.asarray(rd[..., rl.index(lab)], dtype=np.float64)[mask]
+        b = np.asarray(td[..., tl.index(lab)], dtype=np.float64)[mask]
+        ok = np.isfinite(a) & np.isfinite(b)
+        a, b = a[ok], b[ok]
+        per.setdefault(kind, []).append(_pearson_r(a, b))
+        if kind == "coef" and (a @ a) > 0:
+            slopes.append(float(a @ b / (a @ a)))
+        if kind == "tstat":
+            sa, sb = np.abs(a) > T_THRESHOLD, np.abs(b) > T_THRESHOLD
+            if sa.sum() >= MIN_SUPRA or sb.sum() >= MIN_SUPRA:
+                dice.append(float(2 * (sa & sb).sum() / (sa.sum() + sb.sum())))
+    out: dict[str, float | None] = {}
+    for kind in ("coef", "tstat", "fstat"):
+        v = sorted(per.get(kind, []))
+        out[f"{kind}_min_r"] = v[0] if v else None
+        out[f"{kind}_median_r"] = float(np.median(v)) if v else None
+    out["fstat_full_r"] = per["fstat_full"][0] if per.get("fstat_full") else None
+    out["coef_slope"] = float(np.median(slopes)) if slopes else None
+    out["tstat_dice"] = min(dice) if dice else None
+    out["n_labels"] = float(len(common))
+    return out
+
+
 def compare_im_bucket(
     a_path: str | Path,
     b_path: str | Path,

@@ -129,16 +129,19 @@ class QwarpCheck(Check):
         res = UnitResult()
         threads = cpu_threads()
         sides = {"ref": work / "ref", "ffs": work / "ffs"}
+        if not self.with_reference:  # a thread sweep: ffs alone
+            del sides["ref"]
         for d in sides.values():
             d.mkdir(exist_ok=True)
-        t = timed_cached(
-            ["3dQwarp", "-overwrite", "-base", str(B), "-source", str(SA),
-             "-prefix", str(sides["ref"] / "qw.nii.gz"), *QWARP_ARGS],
-            sides["ref"] / "fit.timing.json",
-            [sides["ref"] / "qw.nii.gz", sides["ref"] / "qw_WARP.nii.gz"],
-            work, log, timeout_s=self.timeout_s,
-        )  # fmt: skip
-        res.timings.append(("ref", "cpu", t, threads))
+        if self.with_reference:
+            t = timed_cached(
+                ["3dQwarp", "-overwrite", "-base", str(B), "-source", str(SA),
+                 "-prefix", str(sides["ref"] / "qw.nii.gz"), *QWARP_ARGS],
+                sides["ref"] / "fit.timing.json",
+                [sides["ref"] / "qw.nii.gz", sides["ref"] / "qw_WARP.nii.gz"],
+                work, log, timeout_s=self.timeout_s,
+            )  # fmt: skip
+            res.timings.append(("ref", "cpu", t, threads))
         t = timed_cached(
             ["ffs_qwarp", "-base", str(B), "-source", str(SA),
              "-prefix", str(sides["ffs"] / "qw"), *QWARP_ARGS, "-device", device],
@@ -184,9 +187,14 @@ class QwarpCheck(Check):
             inside = load(B) > 0
             truth[f"fold_frac_{side}"] = float((j[inside] <= -1).mean())  # bulk = det(J) - 1
             warped[side] = next(iter(sorted(d.glob("qw.nii*"))))
-        truth["dice_gain_ffs_minus_ref"] = truth["dice_mean_ffs"] - truth["dice_mean_ref"]
+        if self.with_reference:
+            truth["dice_gain_ffs_minus_ref"] = truth["dice_mean_ffs"] - truth["dice_mean_ref"]
         truth["n_labels"] = len(labels)
         res.metrics["truth"] = truth
+        if not self.with_reference:
+            res.artifacts += [(p, "keep") for p in sorted(sides["ffs"].glob("qw_WARP*"))]
+            res.artifacts += [(sides["ffs"] / "lab_warped.nii.gz", "keep"), (log, "keep")]
+            return res
 
         mask = load(B) > 0
         a, b = (load(warped[s]).astype(np.float64)[mask] for s in ("ref", "ffs"))

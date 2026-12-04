@@ -53,6 +53,11 @@ _LU_HANG_K = 128
 _NEVER_SPLIT = {"unique_rows"}
 # Each lane must get a few matrices, or the split is all overhead.
 _MIN_PER_LANE = 4
+# A call that runs natively below this much work (batch x m x n x min(m, n)) runs on
+# one thread: under ~1 ms there, threads buy almost nothing, and MKL threading inside
+# even a (146, 5) SVD changed its bits with the thread count (GitHub issue #3). A
+# split call is one-thread already, so small calls now agree at any thread count.
+_ONE_THREAD_MAX_WORK = 4e6
 
 # cuSOLVER's batched SVD is a batched Jacobi only while both sides are <= 32;
 # past that torch loops one gesvd per matrix at 0.4-1 ms each, whatever the
@@ -163,6 +168,14 @@ def _modes(inference: bool, grad: bool):
         yield
 
 
+def _stack_like(items: list):
+    """``torch.stack`` that keeps LAPACK's column-major matrices column-major (see _gather)."""
+    first = items[0]
+    if first.ndim >= 2 and first.mT.is_contiguous() and not first.is_contiguous():
+        return torch.stack([t.mT for t in items]).mT
+    return torch.stack(items)
+
+
 def _gather(parts: list, bounds: list[int], batch: torch.Size, pool: ThreadPoolExecutor, modes):
     """Reassemble the lanes' results in batch order, copied by the lanes themselves.
 
@@ -187,6 +200,11 @@ def _gather(parts: list, bounds: list[int], batch: torch.Size, pool: ThreadPoolE
             # every matrix qualify; a chunk that didn't qualify empties them all.
             outs.append(first if all(t.numel() == 0 for t in items) else first.new_empty(0))
             filled.append(False)
+        elif first.ndim >= 3 and first.mT.is_contiguous() and not first.is_contiguous():
+            # LAPACK's column-major layout, as the unsplit call returns it: a GEMM on
+            # a row-major copy takes another kernel, and other bits (issue #3).
+            outs.append(first.new_empty((n, *first.shape[1:-2], *first.shape[:-3:-1])).mT)
+            filled.append(True)
         else:
             outs.append(first.new_empty((n, *first.shape[1:])))
             filled.append(True)
@@ -290,8 +308,8 @@ def _cpu_batch_split(op: str, fn, args: tuple, kwargs: dict):
                 except RuntimeError as exc:
                     raise type(exc)(f"(Batch element {offset + i}): {exc}") from exc
             if isinstance(outs[0], torch.Tensor):
-                return torch.stack(outs)
-            return type(outs[0])([torch.stack(col) for col in zip(*outs, strict=True)])
+                return _stack_like(outs)
+            return type(outs[0])([_stack_like(list(col)) for col in zip(*outs, strict=True)])
 
     bounds = [round(i * n / lanes) for i in range(lanes + 1)]
     jobs = [(lo, [a[lo:hi] if split else a for split, a in flat]) for lo, hi in pairwise(bounds)]
@@ -322,6 +340,19 @@ def cuda_svd_belongs_on_cpu(op: str, a, kwargs: dict | None = None) -> bool:
     return m * n * min(m, n) < _CUDA_SVD_CPU_BELOW_F32
 
 
+def _cpu_native(fn, args, kwargs: dict):
+    """An unsplit CPU call: on one thread when small (``_ONE_THREAD_MAX_WORK``)."""
+    work = 0.0
+    for a in (*args, *kwargs.values()):
+        if isinstance(a, torch.Tensor) and a.ndim >= 2:
+            m, n = a.shape[-2:]
+            work = max(work, math.prod(a.shape[:-2]) * m * n * min(m, n))
+    if work > _ONE_THREAD_MAX_WORK or torch.compiler.is_compiling():
+        return fn(*args, **kwargs)
+    with _blas_one_thread():
+        return fn(*args, **kwargs)
+
+
 def _routed(op: str, fn, *args, **kwargs):
     """``fn(*args, **kwargs)`` on the device *op* belongs on, returned to the input's."""
     devices = [a.device for a in (*args, *kwargs.values()) if isinstance(a, torch.Tensor)]
@@ -336,16 +367,67 @@ def _routed(op: str, fn, *args, **kwargs):
             split = _cpu_batch_split(op, fn, args, kwargs)
             if split is not None:
                 return split
+            return _cpu_native(fn, args, kwargs)
         return fn(*args, **kwargs)
     moved = [a.to(work) if isinstance(a, torch.Tensor) else a for a in args]
     named = {k: v.to(work) if isinstance(v, torch.Tensor) else v for k, v in kwargs.items()}
     result = _cpu_batch_split(op, fn, tuple(moved), named) if work.type == "cpu" else None
     if result is None:
-        result = fn(*moved, **named)
+        result = _cpu_native(fn, moved, named) if work.type == "cpu" else fn(*moved, **named)
     if isinstance(result, torch.Tensor):
         return result.to(home)
     # torch's return_types are structseqs: they take one sequence, not *args.
     return type(result)([x.to(home) if isinstance(x, torch.Tensor) else x for x in result])
+
+
+# A CPU product with at least this many output rows (and more than one column) gave the
+# same bits at every thread count tried; MKL splits over rows there, never the inner sum.
+_STABLE_ROWS = 64
+
+
+@contextmanager
+def _blas_one_thread():
+    """MKL and OpenMP single-threaded for the calling thread only (a lane already is)."""
+    if getattr(_in_lane, "active", False):
+        yield
+        return
+    torch._C.get_num_threads()  # ATen's lazy per-thread init would undo the 1 (_init_lane)
+    setters = _thread_local_setters()
+    for set_threads in setters:
+        set_threads(1)
+    try:
+        yield
+    finally:
+        n = torch.get_num_threads()
+        for set_threads in setters:
+            set_threads(n)
+
+
+def stable_mm(a, b):
+    """``a @ b`` (2-D) whose CPU result does not depend on the thread count.
+
+    MKL splits the inner sum across threads when the output has few rows (a GEMV, k
+    regressors by V voxels, a whitening group of a few voxels), so those products moved
+    with the thread count and REML betas with them (GitHub issue #3). Instead: a product
+    with many output rows runs as is; one whose columns are the long side runs
+    transposed, so they become the rows; one small both ways is cheap, and runs on one
+    thread. Same arithmetic, no extra precision or copies.
+    """
+    if a.device.type != "cpu":
+        return a @ b
+    rows, cols = a.shape[0], b.shape[1]
+    if rows >= _STABLE_ROWS and cols > 1:
+        return a @ b
+    if cols >= _STABLE_ROWS and rows > 1:
+        return (b.T @ a.T).T
+    with _blas_one_thread():
+        return a @ b
+
+
+def xt_y(x, y):
+    """``x.T @ y.T`` for a design ``x`` (T, k) and voxel rows ``y`` (V, T): shape (k, V),
+    computed as ``(y @ x).T`` so the voxels are the rows (:func:`stable_mm`)."""
+    return stable_mm(y, x).T
 
 
 def qr(a, *args, **kwargs):

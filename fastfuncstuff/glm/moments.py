@@ -145,7 +145,7 @@ def compute_run_moments(
         xty = torch.zeros(n_cols, n_vox, device=store_device, dtype=X.dtype)
         for cs in range(0, n_vox, chunk_size):
             ce = min(cs + chunk_size, n_vox)
-            xty[:, cs:ce] = (X.T @ data_proj[cs:ce, :].to(device).T).to(store_device)
+            xty[:, cs:ce] = plinalg.xt_y(X, data_proj[cs:ce, :].to(device)).to(store_device)
         xty_blocks.append(xty)
         del data_proj, design_proj, X
 

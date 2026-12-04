@@ -122,12 +122,16 @@ class RunWhitener:
                 s, e = g.span
                 # (m, m) @ (m, nr·k): runs side by side as one GEMM
                 Mg = M[s:e].reshape(nr, m, k).permute(1, 0, 2).reshape(m, nr * k)
-                out[s:e] = (B @ Mg).reshape(m, nr, k).permute(1, 0, 2).reshape(nr * m, k)
+                out[s:e] = (
+                    plinalg.stable_mm(B, Mg).reshape(m, nr, k).permute(1, 0, 2).reshape(nr * m, k)
+                )
             else:
                 assert g.index is not None
                 idx = g.index.to(M.device)
                 Mg = M.index_select(0, idx).reshape(nr, m, k).permute(1, 0, 2).reshape(m, nr * k)
-                out[idx] = (B @ Mg).reshape(m, nr, k).permute(1, 0, 2).reshape(nr * m, k)
+                out[idx] = (
+                    plinalg.stable_mm(B, Mg).reshape(m, nr, k).permute(1, 0, 2).reshape(nr * m, k)
+                )
         return out.squeeze(1) if squeeze else out
 
     def rows(self, Y: Tensor) -> Tensor:
@@ -139,12 +143,12 @@ class RunWhitener:
             Bt = g.block.to(dtype=Y.dtype).T
             if g.span is not None:
                 s, e = g.span
-                out[:, s:e] = (Y[:, s:e].reshape(v, nr, m) @ Bt).reshape(v, nr * m)
+                out[:, s:e] = plinalg.stable_mm(Y[:, s:e].reshape(v * nr, m), Bt).reshape(v, nr * m)
             else:
                 assert g.index is not None
                 idx = g.index.to(Y.device)
-                Yg = Y.index_select(1, idx).reshape(v, nr, m)
-                out[:, idx] = (Yg @ Bt).reshape(v, nr * m)
+                Yg = Y.index_select(1, idx).reshape(v * nr, m)
+                out[:, idx] = plinalg.stable_mm(Yg, Bt).reshape(v, nr * m)
         return out
 
     def dense(self) -> Tensor:
