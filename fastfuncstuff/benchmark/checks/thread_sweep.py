@@ -164,14 +164,43 @@ def _digest(arr: np.ndarray) -> str:
     return hashlib.sha1(np.ascontiguousarray(arr).tobytes()).hexdigest()[:16]
 
 
+def _file_sha1(path: Path) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 24):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+_ARRAY_DIGESTS: dict[str, str | None] = {}
+
+
+def _array_digest(path: Path, file_sha1: str) -> str | None:
+    """The decoded array's digest, remembered per file content: decoded once a sweep."""
+    if file_sha1 not in _ARRAY_DIGESTS:
+        arr = load_numeric(path)
+        _ARRAY_DIGESTS[file_sha1] = None if arr is None else _digest(arr)
+    return _ARRAY_DIGESTS[file_sha1]
+
+
 def compare_runs(base_dir: Path, other_dir: Path, rels: list[str]) -> dict[str, dict]:
-    """Per output (relative to the run directory): distance and the two digests."""
+    """Per output (relative to the run directory): distance and the two digests.
+
+    Byte-identical files are not decoded: a unit's kept artifacts include its prepared
+    inputs (deconvolve's scaled 1769-volume run), and decoding them for every copy at
+    every count kept EPYC busy in one Python thread for most of a sweep (12-04)."""
     out = {}
     for rel in rels:
         pa, pb = base_dir / rel, other_dir / rel
         if not pb.exists():
             out[rel] = {"max_abs": float("inf"), "max_rel": float("inf"), "frac_changed": 1.0,
                         "missing": True}  # fmt: skip
+            continue
+        if pa.stat().st_size == pb.stat().st_size and (sha := _file_sha1(pa)) == _file_sha1(pb):
+            d = _array_digest(pa, sha)
+            if d is not None:
+                out[rel] = {"max_abs": 0.0, "max_rel": 0.0, "frac_changed": 0.0,
+                            "digest": d, "digest_base": d}  # fmt: skip
             continue
         a = load_numeric(pa)
         if a is None:

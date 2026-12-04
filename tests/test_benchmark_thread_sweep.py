@@ -122,3 +122,24 @@ def test_sweep_separates_thread_effects_from_run_noise(tmp_path, monkeypatch, le
     # only the 1-thread run's outputs are kept; the rest are pruned once scored
     kept = {p.parent.name for p, ret in res.artifacts if ret == "keep" and p.suffix == ".1D"}
     assert kept == {"t001"}
+
+
+def test_byte_identical_outputs_are_decoded_once(tmp_path, monkeypatch):
+    """A kept input that every copy reproduces byte for byte (deconvolve's scaled run)
+    must not be decoded per copy: it held EPYC in one Python thread for most of a sweep.
+    A differing output is still measured."""
+    a, b, c = (tmp_path / x for x in "abc")
+    for d, vals in ((a, [1.0, 2.0]), (b, [1.0, 2.0]), (c, [1.0, 2.5])):
+        d.mkdir()
+        np.savetxt(d / "same.1D", [5.0, 6.0])
+        np.savetxt(d / "out.1D", vals)
+    calls = []
+    real = thread_sweep.load_numeric
+    monkeypatch.setattr(thread_sweep, "load_numeric", lambda p: calls.append(p.name) or real(p))
+    thread_sweep._ARRAY_DIGESTS.clear()
+    r1 = thread_sweep.compare_runs(a, b, ["same.1D", "out.1D"])
+    r2 = thread_sweep.compare_runs(a, c, ["same.1D", "out.1D"])
+    assert calls.count("same.1D") == 1
+    assert r1["out.1D"]["max_rel"] == 0.0 and r2["out.1D"]["max_rel"] > 0.1
+    assert r1["same.1D"]["digest"] == r2["same.1D"]["digest"]
+    assert r2["out.1D"]["digest"] != r2["out.1D"]["digest_base"]
