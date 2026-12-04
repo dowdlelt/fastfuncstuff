@@ -206,7 +206,7 @@ def orthogonalize_design(X: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
     qr_device = cpu_if_mps(Z.device, "qr")
     Q, _ = plinalg.qr(Z.to(qr_device))
     Q = Q.to(Z.device)
-    X_orth = X - Q @ (Q.T @ X)
+    X_orth = X - Q @ plinalg.stable_mm(Q.T, X)
 
     return X_orth
 
@@ -229,7 +229,7 @@ def design_cholesky(design: torch.Tensor) -> torch.Tensor | None:
     ld = _linalg_device(design.device)
     X = to_factor_f64(design)
     try:
-        L = plinalg.cholesky(X.T @ X)
+        L = plinalg.cholesky(plinalg.stable_mm(X.T, X))
     except torch.linalg.LinAlgError:
         return None
     # An exactly singular X'X does not reliably raise: rounding can leave a tiny
@@ -737,7 +737,7 @@ def fit_glm(
     n_chunks = (n_voxels + chunk_size - 1) // chunk_size
 
     # Pre-compute matrices for statistics
-    xtx = design_concat.T @ design_concat
+    xtx = plinalg.stable_mm(design_concat.T, design_concat)
     # MPS lacks LAPACK; factor on CPU for these small square matrices.
     ld = _linalg_device(design_concat.device)
     xtx_ld = xtx.to(ld)

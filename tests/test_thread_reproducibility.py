@@ -62,6 +62,24 @@ def test_stable_mm_same_at_any_thread_count(restore_threads):
     assert not varied
 
 
+def test_stable_mm_same_at_any_thread_count_for_long_inner_sums(restore_threads):
+    from fastfuncstuff.policy_linalg import stable_mm
+
+    # Many output rows did not protect a product: MKL split a 1769-long inner sum for
+    # 300 x 21 and 1000 x 64 float64 outputs too (deconvolve's X'Y, bench 12-04).
+    torch.manual_seed(0)
+    varied = []
+    for rows, k, cols in ((300, 1769, 21), (1000, 1769, 64), (128, 5000, 2), (64, 1769, 200)):
+        a, b = torch.randn(rows, k, dtype=torch.float64), torch.randn(k, cols, dtype=torch.float64)
+        seen = set()
+        for n in THREADS:
+            torch.set_num_threads(n)
+            seen.add(_digest(stable_mm(a, b)))
+        if len(seen) > 1:
+            varied.append((rows, k, cols))
+    assert not varied
+
+
 def test_small_linalg_same_at_any_thread_count(restore_threads):
     from fastfuncstuff import policy_linalg as plinalg
 
@@ -140,3 +158,19 @@ def test_one_thread_block_gives_the_thread_count_back():
         assert torch.get_num_threads() == 3
     finally:
         torch.set_num_threads(old)
+
+
+def test_fit_glm_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.glm.core import fit_glm
+
+    # ds006947 deconvolve (1769 volumes, 13 TENT knots + polort 7): X'X summed its 1769
+    # rows in thread-dependent order, and iresp moved 3.5% at 2-4 threads (bench 12-04).
+    torch.manual_seed(0)
+    data = torch.randn(300, 1769)
+    design = torch.randn(1769, 13)
+    seen = set()
+    for n in THREADS:
+        torch.set_num_threads(n)
+        out = fit_glm(data, design, tr=0.556, max_poly_degree=7, device=torch.device("cpu"))
+        seen.add(_digest(out.betas))
+    assert len(seen) == 1, seen

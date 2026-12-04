@@ -380,9 +380,10 @@ def _routed(op: str, fn, *args, **kwargs):
     return type(result)([x.to(home) if isinstance(x, torch.Tensor) else x for x in result])
 
 
-# A CPU product with at least this many output rows (and more than one column) gave the
-# same bits at every thread count tried; MKL splits over rows there, never the inner sum.
-_STABLE_ROWS = 64
+# stable_mm cuts the output's long side into at most this many blocks, of at least
+# _MM_MIN_ROWS rows: a function of the shape alone, never of the thread count.
+_MM_BLOCKS = 64
+_MM_MIN_ROWS = 64
 
 
 @contextmanager
@@ -407,22 +408,39 @@ def _blas_one_thread():
 def stable_mm(a, b):
     """``a @ b`` (2-D) whose CPU result does not depend on the thread count.
 
-    MKL splits the inner sum across threads when the output has few rows (a GEMV, k
-    regressors by V voxels, a whitening group of a few voxels), so those products moved
-    with the thread count and REML betas with them (GitHub issue #3). Instead: a product
-    with many output rows runs as is; one whose columns are the long side runs
-    transposed, so they become the rows; one small both ways is cheap, and runs on one
-    thread. Same arithmetic, no extra precision or copies.
+    MKL splits the inner sum across threads for many shapes, not only few-row ones: 80
+    of 180 float64 shapes tried moved with the thread count, up to 20000 x 5000 @
+    5000 x 64 (6-core Xeon, 12-04), so betas moved with it (GitHub issue #3, the bench
+    thread sweeps). Instead the output's long side is cut into blocks sized by the shape
+    alone, and each block is one single-threaded GEMM, the blocks spread over the lane
+    pool. Every element is then summed by the same kernel in the same order at any
+    thread count. Same arithmetic, no extra precision.
     """
-    if a.device.type != "cpu":
+    if a.device.type != "cpu" or torch.compiler.is_compiling():
         return a @ b
-    rows, cols = a.shape[0], b.shape[1]
-    if rows >= _STABLE_ROWS and cols > 1:
-        return a @ b
-    if cols >= _STABLE_ROWS and rows > 1:
-        return (b.T @ a.T).T
-    with _blas_one_thread():
-        return a @ b
+    if b.shape[1] > a.shape[0]:  # the long side becomes the rows
+        return stable_mm(b.T, a.T).T
+    rows = a.shape[0]
+    step = max(_MM_MIN_ROWS, -(-rows // _MM_BLOCKS))
+    starts = list(range(0, rows, step))
+    if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+        with _blas_one_thread():  # out= has no autograd; same blocks, concatenated
+            return torch.cat([a[i : i + step] @ b for i in starts])
+    out = torch.empty((rows, b.shape[1]), dtype=torch.result_type(a, b))
+    inference = torch.is_inference_mode_enabled()
+
+    def block(i: int) -> None:
+        with _modes(inference, False):
+            torch.matmul(a[i : i + step], b, out=out[i : i + step])
+
+    lanes = torch.get_num_threads()
+    if len(starts) == 1 or lanes == 1 or getattr(_in_lane, "active", False):
+        with _blas_one_thread():
+            for i in starts:
+                block(i)
+    else:
+        list(_lane_pool(lanes).map(block, starts))
+    return out
 
 
 def xt_y(x, y):
