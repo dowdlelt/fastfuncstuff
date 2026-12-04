@@ -184,9 +184,10 @@ class MelodicCheck(Check):
             return t
 
         ref, rep = work / "ref.ica", work / "ref_repeat.ica"
-        ref_failed = None
+        # A thread sweep runs ffs alone: ffs_ica on its own defaults, no MELODIC N.
+        ref_failed = None if self.with_reference else "not run (ffs only)"
         try:
-            t_ref = melodic(ref, [])
+            t_ref = melodic(ref, []) if self.with_reference else None
             if t_ref is not None:
                 res.timings.append(("ref", "cpu", t_ref, threads))
         except RuntimeError as exc:

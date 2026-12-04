@@ -117,7 +117,7 @@ class NordicCheck(Check):
             raise ValueError("no phase image among the inputs")
         mag, phase = inputs[mag_rel], inputs[phase_rel]
         shape = nib.Nifti1Image.from_filename(str(mag)).shape
-        if matlab_gb(shape) > MATLAB_MAX_GB:
+        if self.with_reference and matlab_gb(shape) > MATLAB_MAX_GB:
             raise ValueError(
                 f"MATLAB NORDIC needs ~{matlab_gb(shape):.0f} GB for {shape} "
                 f"(cap {MATLAB_MAX_GB:g} GB): too big for an unattended run"
@@ -131,6 +131,25 @@ class NordicCheck(Check):
         k = int(curated) if curated is not None else detected
         res.provenance["noise_volumes"] = {"used": k, "detected": detected, "curated": curated,
                                            "n_volumes": shape[3], "kept_for_denoising": True}  # fmt: skip
+
+        def run_ffs() -> dict:
+            outs = {}
+            for side, extra in FFS_VARIANTS.items():
+                d = work / side
+                d.mkdir(exist_ok=True)
+                cmd = ["ffs_nordic", "-input-magn", str(mag), "-input-phase", str(phase),
+                       "-prefix", str(d / "nordic"), "-noise-volume-last", str(k),
+                       "-save-gfactor-map", *extra, "-device", device]  # fmt: skip
+                t = timed_cached(cmd, d / "stamp.json", [d / "nordic.nii.gz"], work, log,
+                                 timeout_s=self.timeout_s)  # fmt: skip
+                res.timings.append((side, device.split(",")[0], t, ffs_threads(device)))
+                outs[side] = (d / "nordic.nii.gz", d / "nordic_gfactor.nii.gz")
+            return outs
+
+        if not self.with_reference:  # a thread sweep: ffs alone, no MATLAB
+            for p, gp in run_ffs().values():
+                res.artifacts += [(p, "regenerable"), (gp, "keep")]
+            return res
 
         # MATLAB writes beside its cwd: give it symlinks with plain names
         ref = work / "ref"
@@ -172,17 +191,7 @@ class NordicCheck(Check):
         )  # fmt: skip
         res.timings.append(("ref", "cpu", t_ref, threads))
 
-        outs = {}
-        for side, extra in FFS_VARIANTS.items():
-            d = work / side
-            d.mkdir(exist_ok=True)
-            cmd = ["ffs_nordic", "-input-magn", str(mag), "-input-phase", str(phase),
-                   "-prefix", str(d / "nordic"), "-noise-volume-last", str(k),
-                   "-save-gfactor-map", *extra, "-device", device]  # fmt: skip
-            t = timed_cached(cmd, d / "stamp.json", [d / "nordic.nii.gz"], work, log,
-                             timeout_s=self.timeout_s)  # fmt: skip
-            res.timings.append((side, device.split(",")[0], t, ffs_threads(device)))
-            outs[side] = (d / "nordic.nii.gz", d / "nordic_gfactor.nii.gz")
+        outs = run_ffs()
 
         load = lambda p: np.asarray(nib.Nifti1Image.from_filename(str(p)).dataobj, np.float32)  # noqa: E731
         raw, r = load(mag), load(out_ref)

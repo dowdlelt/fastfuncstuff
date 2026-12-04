@@ -26,6 +26,7 @@ from .qwarp import QwarpCheck
 from .reml import RemlCheck
 from .segment import SegmentCheck
 from .slicetime import SlicetimeCheck
+from .thread_sweep import NOT_SWEEPABLE, sweep_check
 from .tproject import TprojectCheck
 from .warp_mni import WarpMniCheck
 from .warp_pair import WarpPairCheck
@@ -56,6 +57,11 @@ CHECKS: dict[str, type[Check]] = {
         GroupCheck,
         TprojectCheck,
     )
+}
+
+# <check>_threads: the same units swept over CPU thread counts (thread_sweep.py).
+CHECKS |= {
+    f"{n}_threads": sweep_check(c) for n, c in list(CHECKS.items()) if n not in NOT_SWEEPABLE
 }
 
 __all__ = ["CHECKS", "Check", "UnitResult"]
