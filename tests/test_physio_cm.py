@@ -165,3 +165,16 @@ def test_unaliased_short_tr_cardiac_found_via_direct_harmonic_on_cm():
     assert ref.method == "direct_harmonic"
     assert ref.start.startswith("cm")
     assert abs(ref.heart_rate_per_min - 69.0) < 2.0
+
+
+def test_excitation_phase_ignores_the_traces_global_phase():
+    """A constant-modulus trace comes back rotated by an arbitrary angle (the Gram's
+    eigenvector signs move with the thread count): the phase handed on must not, or the
+    cardiac regressors changed with -device cpu,N (bench physio_threads, 12-04)."""
+    tr, G = 1.0, 4
+    tv = np.arange(200) * tr
+    times = tv[:, None] + np.arange(G)[None] * tr / G
+    c = np.exp(1j * (2 * np.pi * 1.1 * tv + 0.3 * np.sin(tv / 7)))
+    a = physio_cm.excitation_phase(c, times, tr)
+    b = physio_cm.excitation_phase(c * np.exp(1.68j), times, tr)
+    np.testing.assert_allclose(a, b, atol=1e-9)

@@ -157,7 +157,9 @@ def excitation_phase(c: np.ndarray, times: np.ndarray, tr: float, mid: float = 1
     alias step nearest ``mid`` Hz (the alias is chosen afterwards from slice timing).
     The trace belongs to no single slice; it is placed at each volume's mean time."""
     steps = unwrap_around_rate(np.angle(c[1:] * np.conj(c[:-1])), tr)
-    theta = np.angle(c[0]) + np.concatenate([[0.0], np.cumsum(steps)])
+    # Zero at the first volume, not angle(c[0]): a constant-modulus trace's global phase is
+    # arbitrary (eigenvector signs move it with the thread count), its steps are not.
+    theta = np.concatenate([[0.0], np.cumsum(steps)])
     tv = times.mean(1)
     f_alias = (theta[-1] - theta[0]) / (2 * np.pi * (tv[-1] - tv[0]))
     step = int(np.round((mid - f_alias) * tr))

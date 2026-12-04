@@ -326,8 +326,8 @@ def excitation_traces(
                 1,
             )
             wn = (w / w.sum())[:, None]
-            field_A[k] = (bas.T @ (wn * bas)).cpu().double().numpy() * count_p[k]
-            field_b[k] = (bas.T @ (wn * dphi)).cpu().double().numpy() * count_p[k]
+            field_A[k] = plinalg.stable_mm(bas.T, wn * bas).cpu().double().numpy() * count_p[k]
+            field_b[k] = plinalg.stable_mm(bas.T, wn * dphi).cpu().double().numpy() * count_p[k]
     mag_t = np.zeros((nt, G))
     disp_t = np.zeros((nt, G)) if per_slice_d is not None else None
     ph_t = np.zeros((nt, G)) if phases else None
@@ -1122,7 +1122,7 @@ def _refine_pass(
                     W = Bk / (rss[keep] / n_train[f])[:, None]
                     src = keep if rows is None else rows[keep]
                     Yk = Y[src] if Y.device == device else Y[src.cpu()].to(device)
-                    rhs = W.T @ Yk[:, test[f]].to(dt)  # (2, n_test)
+                    rhs = plinalg.stable_mm(W.T, Yk[:, test[f]].to(dt))  # (2, n_test)
                     m00, m01, m11 = (
                         (Bk[:, 0] * W[:, 0]).sum(),
                         (Bk[:, 0] * W[:, 1]).sum(),
@@ -1202,7 +1202,7 @@ def _voxel_fits(Ys: list[torch.Tensor], phase: np.ndarray, device: torch.device)
         X = X.to(dt).to(device)
         Yd = Y.to(device).to(dt)
         Yd = Yd - Yd.mean(1, keepdim=True)
-        XtX = X.T @ X
+        XtX = plinalg.stable_mm(X.T, X)
         B = (Yd @ X) @ plinalg.inv(XtX)
         expl = ((B @ XtX) * B).sum(1)
         rss = ((Yd * Yd).sum(1) - expl).clamp_min(1e-30)
@@ -1852,7 +1852,7 @@ def _beyond_drift(UL: torch.Tensor, Xk: np.ndarray, device: torch.device) -> tor
     X = torch.from_numpy(np.asarray(Xk, dtype=np.float64))
     if X.shape[1] == 0:
         return X.to(device)
-    Xo = X - UL @ (UL.T @ X)
+    Xo = X - UL @ plinalg.stable_mm(UL.T, X)
     return _orthonormal_basis(Xo, scale=float(plinalg.svdvals(X)[0])).to(device)
 
 
@@ -1897,8 +1897,8 @@ def regress_out(
         # Regressors made orthogonal to the drift basis (afni_proc 3dDetrends them):
         # subtracting their fit then cannot move a voxel's mean or drift.
         UX = _beyond_drift(UL_cpu, X[:, k * m : (k + 1) * m], device)
-        base = Y - UL @ (UL.T @ Y)  # drift-removed signal, before the physio fit
-        fit = UX @ (UX.T @ base)
+        base = Y - UL @ plinalg.stable_mm(UL.T, Y)  # drift-removed signal, before the physio fit
+        fit = UX @ plinalg.stable_mm(UX.T, base)
         frac = (fit * (2 * base - fit)).sum(0) / (base**2).sum(0).clamp_min(1e-12)
         rows = rows.clone()
         rows[sel] = (Y - fit).T.float()
@@ -1941,7 +1941,7 @@ def explained_maps(
     out = {g: np.zeros((nx, ny, nz), dtype=np.float32) for g in ("all", *groups)}
 
     def explained(U, R):
-        return ((U.T @ R) ** 2).sum(0)
+        return (plinalg.stable_mm(U.T, R) ** 2).sum(0)
 
     for k in range(nz):
         sel = mask[:, :, k].reshape(-1, order="F")
@@ -1949,7 +1949,7 @@ def explained_maps(
             continue
         Y = _slice_rows(data, k, device)[torch.from_numpy(sel).to(device)].T.to(torch.float64)
         Xk = X[:, k * m : (k + 1) * m]
-        R = Y - UL @ (UL.T @ Y)
+        R = Y - UL @ plinalg.stable_mm(UL.T, Y)
         s0 = (R**2).sum(0).clamp_min(1e-12)
         full = explained(_beyond_drift(UL_cpu, Xk, device), R)
         vals = {"all": full / s0}
