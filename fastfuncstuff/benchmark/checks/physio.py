@@ -8,8 +8,14 @@ Scored as in docs/physio.md, *Cardiac detection, against recordings*: the cardia
 ffs evaluates at every slice's acquisition time (slibase ``card.c1/s1``) against the
 RETROICOR phase of the recorded pulse at the same times. Phase-locking value (PLV)
 = |mean exp(i(phi_ffs - phi_rec))|. **right** = found and PLV > 0.5, **wrong** = found
-and not locked, **unscored** = the recording gave no PLV (too few beats), otherwise not
-found. Respiration is scored the same way (no verdict).
+and not locked, **unscored** = the recording is unreadable, otherwise not found.
+
+The recording is read by :func:`read_beats`: every reader (channel, polarity, QRS
+envelope, a pass centred on the trace's own fundamental, every-other-beat versions) must
+agree with the fundamental of its own trace, window by window; the most regular of those
+wins. Messy recordings (irregular, but agreeing and covering the scan) are scored over
+their plausible intervals only. Respiration is read the same way from the belt; **resp
+right** = locked to it (ffs_physio always reports a breathing phase).
 """
 
 from __future__ import annotations
@@ -25,7 +31,7 @@ from ..report_spec import Metric, ReportSpec
 from .base import Check, NotApplicableError, UnitResult, ffs_threads, ffs_version, timed
 
 PLV_RIGHT = 0.5
-REC_IBI_CV_MAX = 0.12  # beat-interval CV above which a recording is too irregular to judge
+REC_IBI_CV_MAX = 0.12  # robust interval spread above which a readable recording is "messy"
 
 
 def recording_start(
@@ -109,16 +115,22 @@ def _aas_subtract(x: np.ndarray, fs: float, tr: float, half_win: int = 10) -> np
     return out
 
 
+def _qrs_envelope(t: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """QRS-band (5-25 Hz) squared energy, smoothed over 80 ms: one bump per R wave."""
+    fs = (len(t) - 1) / float(t[-1] - t[0])
+    xd = np.nan_to_num(x - np.nanmean(x))
+    sos = signal.butter(3, [5.0, min(25.0, 0.45 * fs)], btype="band", fs=fs, output="sos")
+    qrs = signal.sosfiltfilt(sos, xd)
+    w = max(3, int(round(0.08 * fs)))
+    return np.convolve(qrs * qrs, np.ones(w) / w, mode="same")
+
+
 def _find_ecg_rpeaks(t: np.ndarray, x: np.ndarray, band: tuple[float, float]) -> np.ndarray:
     """R-peak times on cleaned ECG via QRS-band (5-25 Hz) squared energy envelope."""
     fs = (len(t) - 1) / float(t[-1] - t[0])
     if fs < 50.0:
         return np.zeros(0)
-    xd = np.nan_to_num(x - np.nanmean(x))
-    sos = signal.butter(3, [5.0, min(25.0, 0.45 * fs)], btype="band", fs=fs, output="sos")
-    qrs = signal.sosfiltfilt(sos, xd)
-    w = max(3, int(round(0.08 * fs)))
-    env = np.convolve(qrs * qrs, np.ones(w) / w, mode="same")
+    env = _qrs_envelope(t, x)
     f, P = signal.periodogram(env - env.mean(), fs=fs, nfft=max(4 * len(env), 16384))
     inb = (f >= band[0]) & (f <= band[1])
     if not inb.any():
@@ -130,19 +142,15 @@ def _find_ecg_rpeaks(t: np.ndarray, x: np.ndarray, band: tuple[float, float]) ->
     return t[pk]
 
 
-def regular_beats(
-    cands: list, band: tuple[float, float], lo: float, hi: float, tr: float | None = None
-):
-    """(beat times, label, cv) from the most regular of the cardiac candidates: the lowest
-    inter-beat-interval CV over channels and, for ECG, both polarities and QRS envelope.
-    Judged on the recording alone. In-scanner ECG with strong TR-periodic gradient artifact
-    (lag-TR autocorrelation > 0.25, e.g. ds006926) has averaged-artifact subtraction applied
-    first so the scanner's 1/TR comb cannot impersonate low-CV heartbeats."""
+def _beat_trials(cands: list, band: tuple[float, float], lo: float, hi: float, tr: float | None):
+    """Every way of reading beats from the cardiac columns: (label, t, x, peaks), with the
+    trace each was read from. In-scanner ECG with a TR-periodic gradient artifact (lag-TR
+    autocorrelation > 0.25, e.g. ds006926) is cleaned by averaged-artifact subtraction
+    first, so the scanner's 1/TR comb cannot impersonate heartbeats."""
     from ...processing.physio import find_beats
 
-    best = None
     for name, t, x in cands:
-        keep = (t >= lo) & (t <= hi)
+        keep = (t >= lo) & (t <= hi) & np.isfinite(x)
         if int(keep.sum()) < 20:
             continue
         tk, xk = t[keep], x[keep]
@@ -161,22 +169,184 @@ def regular_beats(
             tk = tk[::step][: xk.size]
             xk = xk[: tk.size]
             fs = (len(tk) - 1) / float(tk[-1] - tk[0])
-        trials = []
         if is_ecg:
-            trials.append((find_beats(tk, xk, band), f"{name}{suffix}"))
-            trials.append((find_beats(tk, -xk, band), f"{name} (inverted){suffix}"))
+            yield f"{name}{suffix}", tk, xk, find_beats(tk, xk, band)
+            yield f"{name} (inverted){suffix}", tk, -xk, find_beats(tk, -xk, band)
             if fs >= 50.0:
-                trials.append((_find_ecg_rpeaks(tk, xk, band), f"{name} (QRS){suffix}"))
+                yield f"{name} (QRS){suffix}", tk, xk, _find_ecg_rpeaks(tk, xk, band)
         else:
-            trials.append((find_beats(tk, xk, band), name))
-        for pk, label in trials:
-            if pk.size < 4:
-                continue
-            ibi = np.diff(pk)
-            cv = float(ibi.std() / ibi.mean())
-            if best is None or cv < best[0]:
-                best = (cv, pk, label)
+            yield name, tk, xk, find_beats(tk, xk, band)
+
+
+def regular_beats(
+    cands: list, band: tuple[float, float], lo: float, hi: float, tr: float | None = None
+):
+    """(beat times, label, cv) from the most regular of the cardiac candidates: the lowest
+    inter-beat-interval CV over channels and, for ECG, both polarities and QRS envelope."""
+    best = None
+    for label, _, _, pk in _beat_trials(cands, band, lo, hi, tr):
+        if pk.size < 4:
+            continue
+        ibi = np.diff(pk)
+        cv = float(ibi.std() / ibi.mean())
+        if best is None or cv < best[0]:
+            best = (cv, pk, label)
     return (best[1], best[2], best[0]) if best else (np.zeros(0), None, None)
+
+
+# An interval is a plausible beat (or breath) when it is within this fraction of its own
+# neighbours' median: a beat-level check that lets the rate drift (2899: 60 -> 100/min).
+BEAT_TOL = {"cardiac": 0.3, "respiratory": 0.5}
+RATE_AGREE = 0.08  # a beat train and the trace's own spectrum agree within 8% of the rate
+MIN_COVERAGE = 0.5  # plausible intervals must span half the scan for a recording to score
+
+
+def fundamental_rate(t: np.ndarray, x: np.ndarray, band: tuple[float, float], n_harm: int) -> float:
+    """The trace's fundamental (per min) by harmonic sum: the f in ``band`` maximising the
+    summed log power at f, 2f, ... A pulse or ECG has power at every harmonic of its rate,
+    so a second harmonic that out-powers the fundamental (ECG, dicrotic pulse) cannot win:
+    f/2 below it has no power. Judged on the recording alone."""
+    fs = (len(t) - 1) / float(t[-1] - t[0])
+    hi = min(0.45 * fs, band[1] * n_harm * 1.2)
+    xd = np.nan_to_num(x - np.nanmean(x))
+    sos = signal.butter(3, [0.5 * band[0], hi], btype="band", fs=fs, output="sos")
+    xb = signal.sosfiltfilt(sos, xd)
+    f, P = signal.welch(xb, fs=fs, nperseg=min(xb.size, int(fs * 30)), nfft=max(xb.size, int(fs * 120)))
+    logp = np.log(P + 1e-30 * P.max())
+    # searched a little past the band so a maximum AT its edge (a belt's slow baseline
+    # wander rising into 6/min) is not taken for a peak
+    grid = np.linspace(0.8 * band[0], 1.2 * band[1], 1000)
+    own = np.interp(grid, f, P)
+    score = sum(np.interp(k * grid, f, logp) for k in range(1, n_harm + 1))
+    inband = (grid >= band[0]) & (grid <= band[1])
+    # The fundamental must itself be a spectral peak above the band's typical power: a
+    # smooth pulse has little power at 2f and 3f, so without this the harmonic sum can
+    # settle on f/2 (3003: 41/min for a clean 82/min pulse), whose own power is noise.
+    peak = np.zeros(grid.size, bool)
+    peak[1:-1] = (own[1:-1] > own[:-2]) & (own[1:-1] >= own[2:])
+    peak &= inband & (own > np.median(own[inband]))
+    if not peak.any():
+        return float("nan")
+    return 60.0 * float(grid[peak][int(np.argmax(score[peak]))])
+
+
+def windowed_agreement(pk: np.ndarray, t: np.ndarray, x: np.ndarray, band, n_harm: int, win: float = 90.0):
+    """(median relative rate error, fundamentals) of a beat train against the trace's own
+    fundamental in windows of ``win`` seconds, so a heart rate that changes during the scan
+    (2899: 60 -> 100/min) is judged against the spectrum of the same stretch."""
+    edges = np.arange(t[0], t[-1], win)
+    if edges.size < 2 or t[-1] - edges[-1] < 0.5 * win:
+        edges = np.r_[edges[:-1] if edges.size > 1 else edges, t[-1]] if edges.size > 1 else np.r_[t[0], t[-1]]
+    else:
+        edges = np.r_[edges, t[-1]]
+    errs, f0s = [], []
+    for a, b in zip(edges[:-1], edges[1:], strict=True):
+        m = (t >= a) & (t < b)
+        q = pk[(pk >= a) & (pk < b)]
+        if m.sum() < 20 or q.size < 6:
+            continue
+        f0 = fundamental_rate(t[m], x[m], band, n_harm)
+        r = 60.0 / np.median(np.diff(q))
+        if np.isfinite(f0):
+            errs.append(abs(r - f0) / f0)
+            f0s.append(f0)
+    return (float(np.median(errs)) if errs else float("inf")), f0s
+
+
+def train_quality(pk: np.ndarray, lo: float, hi: float, tol: float) -> dict:
+    """Regularity of a beat train against its own neighbourhood. ``rcv``: robust spread of
+    each interval over its neighbours' median (rate changes do not count, a missed or
+    doubled beat does); ``coverage``: share of [lo, hi] spanned by plausible intervals;
+    ``good``: per-interval mask; ``rate``: median rate (per min)."""
+    if pk.size < 6:
+        return {"rcv": np.inf, "coverage": 0.0, "good": np.zeros(max(pk.size - 1, 0), bool), "rate": np.nan}
+    ibi = np.diff(pk)
+    k = min(15, ibi.size)
+    pad = np.pad(ibi, k // 2, mode="edge")
+    local = np.median(np.lib.stride_tricks.sliding_window_view(pad, k), axis=1)[: ibi.size]
+    rel = ibi / local
+    good = np.abs(rel - 1) < tol
+    rcv = float(np.median(np.abs(rel - np.median(rel))) * 1.4826)
+    return {"rcv": rcv, "coverage": float(ibi[good].sum() / max(hi - lo, 1e-9)), "good": good,
+            "rate": float(60.0 / np.median(ibi))}  # fmt: skip
+
+
+def read_beats(
+    cands: list, kind: str, band: tuple[float, float], lo: float, hi: float, tr: float | None = None
+) -> dict:
+    """The recording's beats (or breaths), the reader that gave them, and a verdict.
+
+    Every reader (channel, polarity, QRS envelope, a pass re-centred on the trace's own
+    fundamental) and its every-other-beat version are candidates. A candidate counts only
+    when its rate agrees with the fundamental of the trace it was read from; among those
+    the most regular wins. So a train that counts R and T waves (3082: 104/min, regular)
+    loses to the R peaks (51/min) because the ECG's harmonic sum puts the rate at 51.
+    verdict: ``clean`` (rcv <= REC_IBI_CV_MAX), ``messy`` (agrees and covers the scan, but
+    irregular: scored where intervals are plausible), ``unreadable`` (nothing agrees with
+    its own spectrum, or too little of the scan is covered: not scored)."""
+    from ...processing.physio import find_beats
+
+    tol = BEAT_TOL[kind]
+    n_harm = 3 if kind == "cardiac" else 2
+    trials = list(_beat_trials(cands, band, lo, hi, tr)) if kind == "cardiac" else [
+        (name, t[(t >= lo) & (t <= hi) & np.isfinite(x)], x[(t >= lo) & (t <= hi) & np.isfinite(x)], None)
+        for name, t, x in cands
+    ]  # fmt: skip
+    pool = []
+    for label, t, x, pk in trials:
+        if t.size < 20:
+            continue
+        # The referee spectrum: for ECG the QRS energy envelope, whose fundamental is the
+        # heart rate; the raw ECG spectrum is ruled by baseline wander, breathing and the
+        # gradient-subtraction notches at k/TR, so its fundamental settled on half the
+        # rate (390: 37/min for a crisp 71/min R train).
+        # A spiky "cardiac" column (ds004645) is an ECG by shape, so every cardiac trace
+        # sampled fast enough is refereed by both spectra; a train may agree with either.
+        fs_t = (len(t) - 1) / float(t[-1] - t[0])
+        refs = [x] + ([_qrs_envelope(t, x)] if kind == "cardiac" and fs_t >= 50.0 else [])
+        f0s = [fundamental_rate(t, r_, band, n_harm) for r_ in refs]
+        is_ecg = any(k in label.lower() for k in ("ecg", "ekg"))
+        f0 = f0s[-1] if is_ecg and np.isfinite(f0s[-1]) else f0s[0]
+        reads = [] if pk is None else [(label, pk)]
+        for f_ in sorted({round(v, 1) for v in f0s if np.isfinite(v)}):
+            reads.append((f"{label} @{f_:.0f}/min", find_beats(t, x, band, f0=f_ / 60.0)))
+        for lab, p in list(reads):
+            if p.size >= 12:
+                q0, q1 = train_quality(p[0::2], lo, hi, tol), train_quality(p[1::2], lo, hi, tol)
+                reads.append((f"{lab} (every other)", p[0::2] if q0["rcv"] <= q1["rcv"] else p[1::2]))
+        for lab, p in reads:
+            q = train_quality(p, lo, hi, tol)
+            err = min(windowed_agreement(p, t, r_, band, n_harm)[0] for r_ in refs) if p.size >= 6 else float("inf")
+            pool.append({"label": lab, "peaks": p, "spec_rate": f0, "rate_err": err,
+                         "agree": bool(err <= RATE_AGREE), **q})  # fmt: skip
+    if not pool:
+        return {"peaks": np.zeros(0), "label": None, "verdict": "unreadable", "reason": "no trace"}
+    # A train whose typical interval misses its neighbours by the plausibility tolerance
+    # is not a reading of a rhythm, however its median rate happens to fall.
+    ok = [c for c in pool if c["agree"] and c["coverage"] >= MIN_COVERAGE and c["rcv"] < tol]
+    # R peaks are the ECG's own fiducial; a reader band-passed around the rate is smoother
+    # (it filters out real beat-to-beat variation) and can sit a fraction off the rate,
+    # enough to slip cycles over a run (3082: 51.5 vs the R train's 50.7/min).
+    qrs = [c for c in ok if "(QRS)" in c["label"] and "every other" not in c["label"]]
+    best = min(qrs or ok or pool, key=lambda c: c["rcv"])
+    if not ok:
+        why = ("no reader agrees with its own spectrum" if not any(c["agree"] for c in pool)
+               else "agreeing readers too irregular or too little of the scan covered")  # fmt: skip
+        verdict = "unreadable"
+    else:
+        why, verdict = "", "clean" if best["rcv"] <= REC_IBI_CV_MAX else "messy"
+    return {**best, "verdict": verdict, "reason": why}
+
+
+def plausible_times(peaks: np.ndarray, good: np.ndarray, times: np.ndarray) -> np.ndarray:
+    """Mask of ``times`` that fall inside a plausible interval of the beat train."""
+    if peaks.size < 2:
+        return np.zeros(times.shape, bool)
+    k = np.searchsorted(peaks, times, side="right") - 1
+    inside = (k >= 0) & (k < good.size)
+    out = np.zeros(times.shape, bool)
+    out[inside] = good[k[inside]]
+    return out
 
 
 def _is_numeric_token(tok: str) -> bool:
@@ -303,9 +473,12 @@ class PhysioCheck(Check):
             Metric("truth.card_rate_abs_err_per_min", "Cardiac rate |error| (per min)", log=True),
             Metric("truth.card_plv", "Cardiac phase locking with the recording", better="higher"),
             Metric("truth.resp_plv", "Respiratory phase locking with the recording", better="higher"),
+            Metric("truth.resp_right", "Respiration locked to the belt", better="higher", kind="rate"),
+            Metric("truth.card_unscored", "Cardiac recording unreadable", kind="rate"),
+            Metric("truth.resp_unscored", "Belt recording unreadable", kind="rate"),
         ),
         code=("fastfuncstuff.cli.physio", "fastfuncstuff.benchmark.checks.physio"),
-        since="625b28ab",  # the judge: most regular cardiac recording, irregular ones unscored
+        since="625b28ab",  # the judge: read_beats (spectrum-agreeing readers, verdicts)
     )  # fmt: skip
 
     def unit_inputs(self, files, index):
@@ -381,6 +554,7 @@ class PhysioCheck(Check):
         scan_s = res.provenance["noise_volumes"]["n_volumes"] * tr
         rec: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         card_cands: list = []
+        resp_cands: list = []
         starts = {}
         for r, p in inputs.items():
             if r.endswith("_physio.tsv.gz"):
@@ -395,7 +569,9 @@ class PhysioCheck(Check):
                 starts[r] = {"start_s": t0, "rule": how}
                 for kind, v in _recording(cols, pm, t0).items():
                     rec.setdefault(kind, v)
-                card_cands += _recording(cols, pm, t0, every=True).get("cardiac", [])
+                every = _recording(cols, pm, t0, every=True)
+                card_cands += every.get("cardiac", [])
+                resp_cands += every.get("respiratory", [])
         if "cardiac" not in rec:
             raise NotApplicableError("no cardiac column in the recordings")
         cmd = ["ffs_physio", "-input", *(str(p) for p in mag_ps)]
@@ -405,49 +581,48 @@ class PhysioCheck(Check):
         t = timed([*cmd, "-device", device], work, log, timeout_s=self.timeout_s)
         res.timings.append(("ffs", device.split(",")[0], t, ffs_threads(device)))
 
-        from ...processing.physio import CARDIAC_BAND, RESP_BAND, beat_phase, find_beats
+        from ...processing.physio import CARDIAC_BAND, RESP_BAND, beat_phase
 
         summary = json.loads((work / "ffs" / "run.json").read_text())
         cw = summary.get("cardiac_weighted") or summary.get("cardiac") or {}
         found = bool(cw.get("found", False))
         m: dict[str, float | None] = {"card_found": float(found)}
-        card_used = None
+        readers: dict[str, dict] = {}
         for kind, band, short in (("cardiac", CARDIAC_BAND, "card"), ("respiratory", RESP_BAND, "resp")):  # fmt: skip
-            if kind not in rec:  # respiration scored from magnitude too: docs call it unreliable
+            cands = card_cands if kind == "cardiac" else resp_cands
+            if not cands:
                 continue
             phi_ffs = _slibase_phase(f"{prefix}.slibase.1D", short)
             nt = phi_ffs.shape[0]
             times = np.arange(nt)[:, None] * tr + st[None, : phi_ffs.shape[1]]
-            t_rec, x_rec = rec[kind]
-            keep = (t_rec >= times.min() - 10) & (t_rec <= times.max() + 10)
-            if kind == "cardiac":
-                peaks, used, cv = regular_beats(
-                    card_cands, band, times.min() - 10, times.max() + 10, tr=tr
-                )
-                m["card_ibi_cv_rec"] = cv
-                card_used = used
-            else:
-                peaks = find_beats(t_rec[keep], x_rec[keep], band)
-            if peaks.size < 4:
+            r = read_beats(cands, kind, band, times.min() - 10, times.max() + 10, tr=tr)
+            readers[kind] = {"reader": r["label"], "verdict": r["verdict"], "reason": r.get("reason", ""),
+                             "spectrum_rate_per_min": r.get("spec_rate")}  # fmt: skip
+            m[f"{short}_ibi_cv_rec"] = r.get("rcv")
+            m[f"{short}_messy"] = float(r["verdict"] == "messy")
+            m[f"{short}_unscored"] = float(r["verdict"] == "unreadable")
+            if r["verdict"] == "unreadable":
                 m[f"{short}_plv"] = None
                 continue
-            phi_rec = beat_phase(peaks, times.ravel()).reshape(times.shape)
-            m[f"{short}_plv"] = plv(phi_ffs, phi_rec)
-            m[f"{short}_rate_rec_per_min"] = float(60.0 / np.median(np.diff(peaks)))
+            # scored only where the recording's intervals are plausible beats (breaths)
+            phi_rec = beat_phase(r["peaks"], times.ravel()).reshape(times.shape)
+            ok = plausible_times(r["peaks"], r["good"], times.ravel()).reshape(times.shape)
+            m[f"{short}_plv"] = plv(phi_ffs[ok], phi_rec[ok])
+            m[f"{short}_rate_rec_per_min"] = r["rate"]
         hr_ffs = cw.get("heart_rate_per_min_median", summary.get("heart_rate_per_min_median"))
         m["card_rate_ffs_per_min"] = hr_ffs
         m["resp_rate_ffs_per_min"] = summary.get("breathing_rate_per_min_median")
         if m.get("card_rate_rec_per_min") and hr_ffs:
             m["card_rate_abs_err_per_min"] = abs(float(hr_ffs) - m["card_rate_rec_per_min"])
+        # An unreadable recording is not an ffs miss (read_beats: no reader agrees with
+        # the trace's own spectrum, or plausible beats cover too little of the scan).
         p = m.get("card_plv")
-        # A recording whose beats are too irregular for a resting heart is not truth:
-        # ds004645's "wrong" runs had beat CV .13-.38 (clean runs .03-.08), and on one the
-        # recording's own spectrum agreed with ffs while its beat count read half.
-        cv = m.get("card_ibi_cv_rec")
-        trusted = p is not None and cv is not None and cv <= REC_IBI_CV_MAX
-        m["card_right"] = float(found and trusted and p > PLV_RIGHT)
-        m["card_wrong"] = float(found and trusted and p <= PLV_RIGHT)
-        m["card_unscored"] = float(not trusted)  # an unreadable recording is not an ffs miss
+        m["card_right"] = float(found and p is not None and p > PLV_RIGHT)
+        m["card_wrong"] = float(found and p is not None and p <= PLV_RIGHT)
+        m.setdefault("card_unscored", 1.0)
+        # Respiration is always reported by ffs_physio: right = locked to the belt.
+        if (rp := m.get("resp_plv")) is not None:
+            m["resp_right"] = float(rp > PLV_RIGHT)
         res.metrics["truth"] = m
 
         for f in sorted((work / "ffs").glob("run.*")):
@@ -459,8 +634,10 @@ class PhysioCheck(Check):
                                  "sources": summary.get("sources")}  # fmt: skip
         res.provenance["truth"] = {
             "recordings": sorted(rec),
-            "cardiac_column": card_used,
+            "cardiac_column": (readers.get("cardiac") or {}).get("reader"),
+            "readers": readers,
             "start": starts,
-            "scoring": "PLV of slibase c1/s1 phase vs beat_phase(find_beats(recording))",
+            "scoring": "PLV of slibase c1/s1 phase vs beat_phase(read_beats(recording)), "
+            "over the recording's plausible intervals",
         }
         return res

@@ -627,3 +627,70 @@ def test_physio_start_contradicting_a_scan_length_recording_is_ignored():
     assert recording_start(meta, 30050, 600.0, 2.5)[0] == -1.0
     meta["StartTime"] = -192.0  # a log long enough to cover the scan from -192 s stays
     assert recording_start(meta, 39600, 600.0, 2.5)[0] == -192.0
+
+
+def _pulse(t, beats, width=0.08):
+    """A smooth pulse-oximeter wave: one rounded bump per beat."""
+    import numpy as np
+
+    x = np.zeros_like(t)
+    for b in beats:
+        x += np.exp(-0.5 * ((t - b - 0.15) / width) ** 2)
+    return x
+
+
+def test_physio_fundamental_is_a_spectral_peak_not_half_the_rate():
+    """A smooth 82/min pulse has little power at 2f and 3f; a harmonic sum alone settled
+    on 41/min there (unit 3003). The fundamental must itself be a spectral peak."""
+    import numpy as np
+
+    from fastfuncstuff.benchmark.checks.physio import fundamental_rate
+    from fastfuncstuff.processing.physio import CARDIAC_BAND
+
+    t = np.arange(0, 300, 1 / 100.0)
+    rng = np.random.default_rng(1)
+    beats = np.cumsum(60 / 82 + rng.normal(0, 0.02, 420))
+    x = _pulse(t, beats[beats < 300], width=0.18) + 0.05 * rng.normal(size=t.size)
+    assert abs(fundamental_rate(t, x, CARDIAC_BAND, 3) - 82) < 3
+
+
+def test_physio_judge_reads_r_peaks_not_r_and_t_waves():
+    """An ECG whose T wave is as tall as its R peak reads at twice the rate by a plain
+    peak picker (3082: 104/min); the judge keeps the reader whose rate agrees with the
+    trace's own fundamental, the R-R train."""
+    import numpy as np
+
+    from fastfuncstuff.benchmark.checks.physio import read_beats
+    from fastfuncstuff.processing.physio import CARDIAC_BAND
+
+    fs = 250.0
+    t = np.arange(0, 240, 1 / fs)
+    rng = np.random.default_rng(2)
+    beats = np.cumsum(60 / 52 + rng.normal(0, 0.02, 220))
+    beats = beats[beats < 239]
+    x = np.zeros_like(t)
+    for b in beats:
+        x += 2.0 * np.exp(-0.5 * ((t - b) / 0.012) ** 2)  # R
+        x += 1.6 * np.exp(-0.5 * ((t - b - 0.55) / 0.06) ** 2)  # broad T, half a cycle later
+    x += 0.05 * rng.normal(size=t.size)
+    r = read_beats([("ECG", t, x)], "cardiac", CARDIAC_BAND, 0, 240)
+    assert r["verdict"] != "unreadable"
+    assert abs(r["rate"] - 52) < 3
+
+
+def test_physio_judge_scores_a_heart_rate_that_changes_mid_scan():
+    """A clean pulse that speeds from 60 to 95/min (2899) is irregular against one
+    global rate but regular beat to beat; it must stay scorable."""
+    import numpy as np
+
+    from fastfuncstuff.benchmark.checks.physio import read_beats
+    from fastfuncstuff.processing.physio import CARDIAC_BAND
+
+    t = np.arange(0, 480, 1 / 100.0)
+    rate = np.where(t < 240, 60.0, 95.0)
+    phase = np.cumsum(rate / 60.0) / 100.0
+    beats = np.interp(np.arange(1, int(phase[-1])), phase, t)
+    x = _pulse(t, beats, width=0.07) + 0.03 * np.random.default_rng(3).normal(size=t.size)
+    r = read_beats([("PULSE", t, x)], "cardiac", CARDIAC_BAND, 0, 480)
+    assert r["verdict"] in ("clean", "messy")
+    assert abs(len(r["peaks"]) - len(beats)) <= 3
