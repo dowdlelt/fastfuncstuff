@@ -200,6 +200,10 @@ class ConstantModulusDetection:
     tried_phase: list = field(default_factory=list)
 
 
+# Starts whose rates differ by less than this are the same heartbeat for the pooled test.
+AGREE_PER_MIN = 3.0
+
+
 def _alignments(Ys, phases, device) -> np.ndarray:
     from fastfuncstuff.processing.physio import slice_alignments
 
@@ -225,19 +229,20 @@ def _derange(G: int, rng) -> np.ndarray:
     return perm
 
 
-def _null(Ys, times, start, tr, device, band, n, rng) -> np.ndarray:
+def _null(Ys, times, start, tr, device, band, n, rng, perms=None) -> np.ndarray:
     """Best alias statistic after each of ``n`` derangements of the excitation times,
     all scored in one batched pass. Permuting each alias phase's columns keeps the
     derangement independent of the arbitrary ``mid`` reference in :func:`excitation_phase`
-    and preserves exact invariance for volume-locked signals."""
+    and preserves exact invariance for volume-locked signals. ``perms`` (n derangements)
+    replaces the draws, so several starts can be scored under the same shuffles."""
     G = times.shape[1]
     base = _alias_phases(times, start, tr, band)
     A = len(base)
     if n == 0 or A == 0:
         return np.zeros(1)
     phases = []
-    for _ in range(n):
-        perm = _derange(G, rng)
+    for i in range(n):
+        perm = _derange(G, rng) if perms is None else perms[i]
         q = [x[:, perm] for x in base]
         phases += q + [2 * x for x in q]
     a = _alignments(Ys, phases, device).reshape(n, 2, A)
@@ -308,10 +313,32 @@ def detect(
     extra = _null(Ys, times, kept["start"], tr, device, band, shuffles * (len(answers) - 1), rng)
     floor = float(np.concatenate([kept["null"], extra]).max())
     found = bool(kept["stat"] > floor and kept["a2"] > kept["hnull"])
+    label, stat = kept["label"], kept["stat"]
+    group = [a for a in pulsed if abs(a["rate"] - kept["rate"]) < AGREE_PER_MIN]
+    if not found and any(a is kept for a in pulsed) and len(group) >= 2:
+        # Starts that agree on the rate, pooled: one statistic summed over them, against
+        # the same sum under shared derangements, so starts that are copies of one
+        # component raise the null with the statistic and add nothing. At 5-12
+        # excitations a single start's best possible p is 1/31 while 2-3 independent starts
+        # at the recorded rate each sat at p 0.06-0.16 (bench misses, 12-04). One more
+        # hypothesis tried, so one more start's worth of draws.
+        n = shuffles * (len(answers) + 1)
+        perms = [_derange(G, rng) for _ in range(n)]
+        pooled_null = sum(
+            _null(Ys, times, a["start"], tr, device, band, n, rng, perms) for a in group
+        )
+        pooled = float(sum(a["stat"] for a in group))
+        if pooled > float(pooled_null.max()):
+            found, stat, floor = True, pooled, float(pooled_null.max())
+            label = (
+                "+".join(a["label"].split("@")[0] for a in group)
+                + "@"
+                + kept["label"].split("@")[1]
+            )
     return ConstantModulusDetection(
-        found=found, phase=kept["phase"], label=kept["label"], rate_per_min=kept["rate"],
+        found=found, phase=kept["phase"], label=label, rate_per_min=kept["rate"],
         alignment=kept["a1"], harmonic=kept["a2"], harmonic_null=kept["hnull"],
-        statistic=kept["stat"], floor=floor,
+        statistic=stat, floor=floor,
         tried=[(a["label"], a["rate"], a["stat"], float(a["null"].max()), a["a2"], a["hnull"])
                for a in answers],
         tried_phase=[a["phase"] for a in answers],
