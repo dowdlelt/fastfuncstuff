@@ -154,17 +154,13 @@ class DeconvolveCheck(Check):
         )
         tr_f = float(tr)
 
-        mean, mask, scaled = work / "mean.nii.gz", work / "mask.nii.gz", work / "scaled.nii.gz"
-        if not self.reuse_prepared(work, mean, mask, scaled):
+        # Both tools fit the series as acquired inside one mask. Not scaled to percent of
+        # the mean: that rewrote the whole run per unit (single-threaded gzip) and the
+        # scores compare the two tools on one shared input either way.
+        mean, mask = work / "mean.nii.gz", work / "mask.nii.gz"
+        if not self.reuse_prepared(work, mean, mask):
             timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(mean), str(image)], work, log)
             timed(["3dAutomask", "-overwrite", "-prefix", str(mask), str(mean)], work, log)
-            timed(
-                [
-                    "3dcalc", "-overwrite", "-a", str(image), "-b", str(mean), "-c", str(mask),
-                    "-expr", "c*step(b)*min(200,a/b*100)", "-float", "-prefix", str(scaled),
-                ],
-                work, log,
-            )  # fmt: skip
 
         ref_dir, ffs_dir = work / "ref", work / "ffs"
         ref_dir.mkdir(exist_ok=True)
@@ -189,7 +185,7 @@ class DeconvolveCheck(Check):
                 t_ref = timed(
                     [
                         "3dDeconvolve", "-overwrite", "-force_TR", f"{tr_f:g}",
-                        "-input", str(scaled), "-mask", str(mask), "-polort", str(design.polort),
+                        "-input", str(image), "-mask", str(mask), "-polort", str(design.polort),
                         "-float", "-noFDR", *stim_args, *iresp_args,
                         "-bucket", str(ref_dir / "stats.nii.gz"),
                     ],
@@ -216,7 +212,7 @@ class DeconvolveCheck(Check):
         t_ffs = timed(
             [
                 "ffs_deconvolve",
-                "-input", str(scaled),
+                "-input", str(image),
                 "-onsets", *(str(p) for p in onset_files),
                 "-labels", *design.labels,
                 "-model", "TENT",
@@ -276,7 +272,6 @@ class DeconvolveCheck(Check):
         res.metrics["reference"] = metrics
         res.artifacts += [
             (mean, "regenerable"),
-            (scaled, "regenerable"),
             (mask, "keep"),
             (log, "keep"),
         ]
