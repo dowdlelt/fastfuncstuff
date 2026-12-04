@@ -1342,23 +1342,24 @@ def _denormalize_t(x_norm: Tensor, bmin: Tensor, span: Tensor) -> Tensor:
 
 
 def _center_of_mass(vol: Tensor, weight: Tensor | None = None) -> Tensor:
-    """Compute weighted center of mass in voxel coordinates."""
-    device = vol.device
-    dtype = vol.dtype
+    """Compute weighted center of mass in voxel coordinates.
+
+    Summed by numpy in float64: torch's sum splits by thread count, which moved this
+    start ~1e-5 voxel between 2 and 3 threads and changed the fitted matrix (issue #3).
+    """
     nz, ny, nx = vol.shape
-
-    w = weight * vol.abs() if weight is not None else vol.abs()
-    wsum = w.sum()
+    w_t = weight * vol.abs() if weight is not None else vol.abs()
+    w = w_t.detach().cpu().numpy().astype(np.float64)
+    wsum = float(w.sum())
     if wsum < 1e-10:
-        return torch.tensor([nx / 2.0, ny / 2.0, nz / 2.0], device=device, dtype=dtype)
-
-    kk, jj, ii = torch.meshgrid(
-        torch.arange(nz, dtype=dtype, device=device),
-        torch.arange(ny, dtype=dtype, device=device),
-        torch.arange(nx, dtype=dtype, device=device),
-        indexing="ij",
-    )
-    return torch.stack([(w * ii).sum() / wsum, (w * jj).sum() / wsum, (w * kk).sum() / wsum])
+        c = [nx / 2.0, ny / 2.0, nz / 2.0]
+    else:
+        c = [
+            float(w.sum(axis=(0, 1)) @ np.arange(nx)) / wsum,
+            float(w.sum(axis=(0, 2)) @ np.arange(ny)) / wsum,
+            float(w.sum(axis=(1, 2)) @ np.arange(nz)) / wsum,
+        ]
+    return torch.tensor(c, device=vol.device, dtype=vol.dtype)
 
 
 def _cmass_partial_normals(
