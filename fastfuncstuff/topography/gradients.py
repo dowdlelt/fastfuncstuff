@@ -40,20 +40,83 @@ def _standardise(x: torch.Tensor) -> torch.Tensor:
 
 
 @dataclass
+class _Block:
+    """Rows ``r0:r1`` of a CSR matrix: local row pointers, global column indices."""
+
+    r0: int
+    r1: int
+    crow: torch.Tensor
+    cols: torch.Tensor
+    vals: torch.Tensor
+
+
 class SparseRows:
     """``B``: each row's strongest correlations, negatives zeroed, rows unit-norm.
 
-    Held as CSR twice -- ``B`` and ``B^T`` -- because ``A x = B (B^T x)`` needs both
-    and a transposed sparse product would scatter with atomics (not reproducible).
+    Held twice -- ``B`` and ``B^T`` -- because ``A x = B (B^T x)`` needs both and a
+    transposed sparse product would scatter with atomics (not reproducible). Each is
+    a list of row blocks with their own int32 row pointers, so no index overflows
+    however many entries there are. The blocks live on the device when both copies
+    fit there, else in pinned host memory, streamed through the device on every
+    product with the next block's copy overlapping the current block's product: the
+    whole cortex at fsnative (361k rows, keep 0.01) is 21 GB.
     """
 
-    b: torch.Tensor
-    bt: torch.Tensor
-    n: int
+    def __init__(self, b: list[_Block], bt: list[_Block], n: int, device: torch.device):
+        self.b_blocks, self.bt_blocks, self.n, self.device = b, bt, n, device
+
+    @property
+    def resident(self) -> bool:
+        return self.b_blocks[0].vals.device == self.device
+
+    @property
+    def nnz(self) -> int:
+        return sum(int(blk.vals.numel()) for blk in self.b_blocks)
+
+    def _product(self, blocks: list[_Block], x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty((self.n, x.shape[1]), dtype=x.dtype, device=x.device)
+        stream = self.device.type == "cuda" and not self.resident
+        copy = torch.cuda.Stream(self.device) if stream else None
+
+        def fetch(blk: _Block):
+            if not stream:
+                return blk.crow, blk.cols, blk.vals, None
+            with torch.cuda.stream(copy):
+                parts = [
+                    t.to(self.device, non_blocking=True) for t in (blk.crow, blk.cols, blk.vals)
+                ]
+                done = torch.cuda.Event()
+                done.record(copy)
+            return (*parts, done)
+
+        nxt = fetch(blocks[0])
+        for j, blk in enumerate(blocks):
+            crow, cols, vals, done = nxt
+            if done is not None:
+                torch.cuda.current_stream(self.device).wait_event(done)
+                for t in (crow, cols, vals):  # keep the copies alive until the product ran
+                    t.record_stream(torch.cuda.current_stream(self.device))
+            if j + 1 < len(blocks):
+                nxt = fetch(blocks[j + 1])
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)  # "sparse CSR support is in beta"
+                m = torch.sparse_csr_tensor(crow, cols, vals, size=(blk.r1 - blk.r0, self.n))
+            out[blk.r0 : blk.r1] = m @ x
+        return out
 
     def affinity(self, x: torch.Tensor) -> torch.Tensor:
         """``A x`` with ``A = B B^T`` (the cosine affinity), ``x`` (n, m) float32."""
-        return self.b @ (self.bt @ x)
+        return self._product(self.b_blocks, self._product(self.bt_blocks, x))
+
+    def to_dense_b(self) -> torch.Tensor:
+        """``B`` as a dense matrix (tests and small problems only)."""
+        out = torch.zeros((self.n, self.n), dtype=torch.float32)
+        for blk in self.b_blocks:
+            rows = torch.repeat_interleave(
+                torch.arange(blk.r0, blk.r1), torch.diff(blk.crow.long().cpu())
+            )
+            out[rows, blk.cols.long().cpu()] = blk.vals.cpu()
+        return out
 
 
 def sparsified_connectivity(
@@ -62,21 +125,45 @@ def sparsified_connectivity(
     *,
     device: torch.device | None = None,
     verbose: bool = True,
+    resident: bool | None = None,
+    block_nnz: int = 2**27,
 ) -> SparseRows:
     """Rows of the correlation matrix of ``x`` (n, T), each kept to its top ``keep`` fraction.
 
     One GEMM per block of rows against all of ``x``, then a top-k: the correlation
-    matrix is only ever a block of rows deep.
+    matrix is only ever a block of rows deep. ``resident`` forces where the blocks
+    live (None: on the device if both copies take under half its free memory);
+    ``block_nnz`` bounds a block of ``B^T``.
     """
     device = device or torch.device("cpu")
     z = _standardise(torch.as_tensor(x, dtype=torch.float32).to(device))
+    device = z.device  # "cuda" -> "cuda:0": placement checks compare tensors' devices
     n = z.shape[0]
     k = max(1, int(round(keep * n)))
+    total = 2 * 8 * n * k  # both copies: int32 index + float32 value per entry
+    if resident is None:
+        resident = device.type == "cpu" or total < 0.5 * get_available_memory(device)
+    home = device if resident else torch.device("cpu")
+    pin = home.type == "cpu" and device.type == "cuda"
+    # B^T is gathered by column bucket as B's row blocks are made: rows arrive in
+    # ascending order, so each bucket is sorted once at the end, by column, stably.
+    n_buckets = max(1, int(np.ceil(n * k / block_nnz)))
+    edges = np.linspace(0, n, n_buckets + 1).astype(np.int64)
+    edges_dev = torch.as_tensor(edges[1:-1], device=device)
+    parts: list[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = [
+        [] for _ in range(n_buckets)
+    ]
+
+    def put(t: torch.Tensor) -> torch.Tensor:
+        if home == t.device:
+            return t
+        out = torch.empty(t.shape, dtype=t.dtype, pin_memory=pin)
+        return out.copy_(t)
+
     # Block: the correlation rows, top-k scratch (sort space ~ 2x) and the kept values.
-    per_row = 4 * (3 * n + 2 * k)
-    step = int(max(1, min(n, get_available_memory(device) // per_row)))
-    vals = torch.empty((n, k), dtype=torch.float32, device=device)
-    cols = torch.empty((n, k), dtype=torch.int32, device=device)
+    per_row = 4 * (3 * n + 6 * k)
+    step = int(max(1, min(n, block_nnz // k, 0.35 * get_available_memory(device) // per_row)))
+    b_blocks: list[_Block] = []
     for r0 in tqdm(range(0, n, step), desc="sparsify", leave=True, disable=not verbose or n < 8192):
         c = z[r0 : r0 + step] @ z.T
         v, i = torch.topk(c, k, dim=1, sorted=False)
@@ -84,48 +171,47 @@ def sparsified_connectivity(
         # Sorted column indices within a row are what CSR expects.
         i, order = torch.sort(i, dim=1)
         v = torch.gather(v, 1, order).clamp_min_(0)
+        del order
         norm = torch.linalg.vector_norm(v, dim=1, keepdim=True)
-        vals[r0 : r0 + len(v)] = v / torch.where(norm > 0, norm, torch.ones_like(norm))
-        cols[r0 : r0 + len(v)] = i.to(torch.int32)
+        v = v / torch.where(norm > 0, norm, torch.ones_like(norm))
+        nr = v.shape[0]
+        i32 = i.to(torch.int32)
+        crow = torch.arange(0, nr * k + 1, k, dtype=torch.int32, device=device)
+        b_blocks.append(_Block(r0, r0 + nr, put(crow), put(i32.reshape(-1)), put(v.reshape(-1))))
+        # This block's entries, sent to their B^T bucket by column.
+        flat_c = i.reshape(-1)
+        rows = torch.arange(r0, r0 + nr, dtype=torch.int32, device=device).repeat_interleave(k)
+        bucket = torch.bucketize(flat_c, edges_dev, right=True)
+        order = torch.argsort(bucket, stable=True)
+        counts = torch.bincount(bucket, minlength=n_buckets).cpu().tolist()
+        pos = 0
+        for bkt, cnt in enumerate(counts):
+            if cnt:
+                sel = order[pos : pos + cnt]
+                parts[bkt].append(
+                    (put(flat_c[sel].to(torch.int32)), put(rows[sel]), put(v.reshape(-1)[sel]))
+                )
+            pos += cnt
+        del i, i32, v, flat_c, rows, bucket, order
     del z
-    crow = torch.arange(0, n * k + 1, k, dtype=torch.int32, device=device)
-    bt_crow, bt_cols, bt_vals = _transpose_fixed_rows(cols, vals, n)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)  # "sparse CSR support is in beta"
-        b = torch.sparse_csr_tensor(crow, cols.reshape(-1), vals.reshape(-1), size=(n, n))
-        bt = torch.sparse_csr_tensor(bt_crow, bt_cols, bt_vals, size=(n, n))
-    return SparseRows(b, bt, n)
-
-
-def _transpose_fixed_rows(
-    cols: torch.Tensor, vals: torch.Tensor, n: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """CSR arrays of ``B^T`` from ``B`` stored as k entries per row, a block of columns at a time.
-
-    torch's ``to_sparse_csc`` promotes the indices to int64 and sorts all of them at
-    once: 2.6 GiB more than the 16 GB card had at fsLR 32k (353M entries). Here a
-    row of B is implied by an entry's position (``index // k``), so nothing but the
-    current block's entries is ever materialised. Rows within each ``B^T`` row come
-    out ascending because the scan runs in row order and the sort is stable.
-    """
-    k = cols.shape[1]
-    flat_cols, flat_vals = cols.reshape(-1), vals.reshape(-1)
-    counts = torch.bincount(flat_cols.long(), minlength=n)
-    crow = torch.zeros(n + 1, dtype=torch.int64, device=cols.device)
-    torch.cumsum(counts, 0, out=crow[1:])
-    out_cols = torch.empty_like(flat_cols)
-    out_vals = torch.empty_like(flat_vals)
-    n_blocks = max(1, int(np.ceil(flat_cols.numel() / 2**26)))
-    edges = np.linspace(0, n, n_blocks + 1).astype(np.int64)
-    for c0, c1 in zip(edges[:-1], edges[1:], strict=True):
-        hit = torch.nonzero((flat_cols >= c0) & (flat_cols < c1)).squeeze(1)
-        order = torch.sort(flat_cols[hit], stable=True).indices
-        hit = hit[order]
-        a, b = int(crow[c0]), int(crow[c1])
-        out_cols[a:b] = (hit // k).to(torch.int32)
-        out_vals[a:b] = flat_vals[hit]
-        del hit, order
-    return crow.to(torch.int32), out_cols, out_vals
+    bt_blocks: list[_Block] = []
+    for bkt in range(n_buckets):
+        c0, c1 = int(edges[bkt]), int(edges[bkt + 1])
+        if not parts[bkt]:
+            crow = torch.zeros(c1 - c0 + 1, dtype=torch.int32)
+            empty_i = torch.empty(0, dtype=torch.int32)
+            bt_blocks.append(_Block(c0, c1, put(crow.to(device)), put(empty_i.to(device)),
+                                    put(torch.empty(0, device=device))))  # fmt: skip
+            continue
+        cc, rr, vv = (torch.cat([p[j].to(device) for p in parts[bkt]]) for j in range(3))
+        parts[bkt] = []
+        order = torch.argsort(cc, stable=True)
+        cc, rr, vv = cc[order], rr[order], vv[order]
+        crow = torch.zeros(c1 - c0 + 1, dtype=torch.int64, device=device)
+        torch.cumsum(torch.bincount((cc - c0).long(), minlength=c1 - c0), 0, out=crow[1:])
+        bt_blocks.append(_Block(c0, c1, put(crow.to(torch.int32)), put(rr), put(vv)))
+        del cc, rr, vv, order
+    return SparseRows(b_blocks, bt_blocks, n, device)
 
 
 def top_eigenpairs(

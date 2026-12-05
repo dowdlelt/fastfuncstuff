@@ -73,7 +73,21 @@ def test_sparse_rows_keep_fraction_and_symmetry():
     rows = sparsified_connectivity(x, 0.2, device=CPU, verbose=False)
     a = rows.affinity(torch.eye(120)).numpy()
     np.testing.assert_allclose(a, a.T, atol=1e-6)
-    assert (rows.b.to_dense() > 0).sum(1).max() <= 24
+    assert (rows.to_dense_b() > 0).sum(1).max() <= 24
+
+
+def test_blocked_transpose_matches_dense_cosine():
+    # Many small B^T buckets, assembled from many B row blocks, must be exactly B^T:
+    # the affinity equals the dense cosine of the kept rows.
+    x, _ = _ring_data(n=150)
+    one = sparsified_connectivity(x, 0.2, device=CPU, verbose=False)
+    many = sparsified_connectivity(x, 0.2, device=CPU, verbose=False, block_nnz=97)
+    assert len(many.bt_blocks) > 10 and len(many.b_blocks) > 10
+    b = many.to_dense_b()
+    probe = torch.randn(150, 3, generator=torch.Generator().manual_seed(0))
+    np.testing.assert_allclose(many.affinity(probe), b @ (b.T @ probe), atol=1e-5)
+    # Block sizes change float summation order: measured 4.7e-7 relative.
+    np.testing.assert_allclose(many.affinity(probe), one.affinity(probe), rtol=2e-6, atol=1e-5)
 
 
 def test_eta2_against_direct_formula():
