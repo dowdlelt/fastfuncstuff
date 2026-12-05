@@ -81,3 +81,37 @@ def test_recovers_planted_fields_per_hemisphere(tmp_path):
         assert np.median(got_sigma[sigma == 3.0]) > 1.5 * np.median(got_sigma[sigma == 1.5])
         assert np.median(cv) > 0.5
         assert np.median(np.abs(x - 6)) < 1.0  # the inherited x of the planted column
+
+
+def test_volume_targets_take_the_label_nearest_each_bold_voxel(tmp_path):
+    # aseg sits on a finer grid than the BOLD; each BOLD voxel reads the label at its centre.
+    import nibabel as nib
+
+    from fastfuncstuff.cli.connfield import _volume_targets
+
+    bold_aff = np.diag([2.0, 2.0, 2.0, 1.0])
+    rng = np.random.default_rng(0)
+    runs = []
+    for k in range(2):
+        data = rng.standard_normal((6, 5, 4, 7)).astype(np.float32)
+        p = tmp_path / f"run{k}.nii.gz"
+        nib.save(nib.Nifti1Image(data, bold_aff), p)
+        runs.append((str(p), data))
+    lab = np.zeros((12, 10, 8), np.int16)  # 1 mm grid over the same box
+    lab[4:6, 2:4, 2:4] = 10  # covers BOLD voxel (2, 1, 1)
+    lab[8:10, 6:8, 4:6] = 49  # covers BOLD voxel (4, 3, 2)
+    nib.save(nib.Nifti1Image(lab, np.diag([1.0, 1.0, 1.0, 1.0])), tmp_path / "aseg.nii.gz")
+    ts, flat, world, (shape, _, _) = _volume_targets([p for p, _ in runs],
+                                                     str(tmp_path / "aseg.nii.gz"), [10])  # fmt: skip
+    assert shape == (6, 5, 4)
+    assert list(flat) == [np.ravel_multi_index((2, 1, 1), shape)]
+    np.testing.assert_allclose(world[0], [4.0, 2.0, 2.0])
+    np.testing.assert_allclose(ts[0], np.r_[runs[0][1][2, 1, 1], runs[1][1][2, 1, 1]])
+    ts2, flat2, _, grid = _volume_targets([p for p, _ in runs], str(tmp_path / "aseg.nii.gz"), None)
+    assert len(flat2) == 2
+    # The bucket puts each map back on its own voxel.
+    from fastfuncstuff.cli.connfield import _save_volume_bucket
+
+    _save_volume_bucket(str(tmp_path / "b.nii.gz"), {"r": np.array([0.5, 0.7])}, flat2, grid)
+    out = np.asarray(nib.load(tmp_path / "b.nii.gz").dataobj)
+    assert out[2, 1, 1, 0] == np.float32(0.5) and out[4, 3, 2, 0] == np.float32(0.7)

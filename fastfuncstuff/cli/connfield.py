@@ -100,6 +100,25 @@ def create_parser():
     )
     roi.add_argument("-target_label", nargs="+", default=None, metavar="L", help="As -source_label")
     roi.add_argument(
+        "-target_volume",
+        default=None,
+        metavar="DSET",
+        help="Subcortical targets beside the cortex: a label volume (aseg.mgz, a mask) in "
+        "-input's space. Its voxels' time series in the -input volumes (with -fs_subj) are "
+        "fitted against the cortical source, each scored against its own hemisphere's "
+        "source (that of its nearest cortical vertex; any with -cross_hemi). Maps go to "
+        "{prefix}_volume.nii.gz, one labelled brick per map",
+    )
+    roi.add_argument(
+        "-target_volume_label",
+        nargs="+",
+        type=int,
+        default=None,
+        metavar="L",
+        help="Keep only these values of -target_volume (aseg: 10 49 thalamus, 17 53 "
+        "hippocampus). Default: every nonzero",
+    )
+    roi.add_argument(
         "-mask",
         default=None,
         help="Vertex mask; vertices outside it are neither source nor target. Default: the "
@@ -236,6 +255,58 @@ def _region(spec: str, labels: list[str] | None, sample, subject: str | None) ->
     return _select(values, names, labels)
 
 
+def _volume_targets(inputs: list[str], spec: str, labels: list[int] | None):
+    """Time series of the labelled voxels of the ``inputs`` volumes, and where they are.
+
+    The label volume may sit on any grid in the same space (aseg at 1 mm under 2 mm
+    BOLD): each BOLD voxel takes the label nearest its centre.
+    """
+    import nibabel as nib
+    from nibabel.affines import apply_affine
+    from nibabel.spatialimages import SpatialImage
+
+    from fastfuncstuff.io.afni import load_nifti
+
+    first = load_nifti(inputs[0])
+    shape, affine = first.shape[:3], first.affine
+    lab_img = nib.load(spec) if spec.endswith((".mgz", ".mgh")) else load_nifti(spec)
+    assert isinstance(lab_img, SpatialImage)
+    lab = np.asarray(lab_img.dataobj)
+    lab = lab[..., 0] if lab.ndim == 4 else lab
+    ijk = np.indices(shape).reshape(3, -1).T
+    world = apply_affine(affine, ijk)
+    at = np.rint(apply_affine(np.linalg.inv(lab_img.affine), world)).astype(np.int64)
+    inside = np.all((at >= 0) & (at < np.array(lab.shape)), axis=1)
+    values = np.zeros(len(ijk), lab.dtype)
+    values[inside] = lab[tuple(at[inside].T)]
+    keep = np.isin(values, labels) if labels else values != 0
+    flat = np.flatnonzero(keep)
+    series = []
+    for path in inputs:
+        img = load_nifti(path)
+        if img.shape[:3] != shape or not np.allclose(img.affine, affine, atol=1e-3):
+            raise ValueError(f"{path}: not on {inputs[0]}'s grid")
+        # C order, as ``ijk`` above: voxel k of the flat index is ijk[k].
+        data = np.asarray(img.dataobj, np.float32).reshape(-1, img.shape[3])
+        series.append(data[flat])
+    return np.concatenate(series, 1), flat, world[flat], (shape, affine, first.header)
+
+
+def _save_volume_bucket(path: str, maps: dict, flat: np.ndarray, grid) -> None:
+    """The subcortical targets' maps as one labelled bucket on the input grid."""
+    from fastfuncstuff.io.afni import save_nifti
+
+    shape, affine, header = grid
+    names = [k for k in maps if len(maps[k])]
+    if "angle" in maps:
+        maps = {**maps, "angle": np.mod(maps["angle"], 360.0)}
+    out = np.zeros((int(np.prod(shape)), len(names)), np.float32)
+    for k, name in enumerate(names):
+        out[flat, k] = np.nan_to_num(np.asarray(maps[name], np.float64))
+    save_nifti(out.reshape(*shape, len(names)), path, affine=affine,
+               brick_labels=names)  # fmt: skip
+
+
 def _output_meta(sample, run_meta: dict[str, str], out_dir: Path) -> dict[str, str]:
     """The merged-mesh metadata of the runs, with geometry pointers valid from ``out_dir``."""
     from fastfuncstuff.processing.ribbon_sample import MERGED_HEMIS_KEY
@@ -346,6 +417,21 @@ def main(argv: list[str] | None = None) -> int:
         else:
             target = _region(args.target, args.target_label, sample, args.fs_subj) & mask & ~source
         prf = {k: load_merged_vertex_map(p, sample) for k, p in prf_maps.items()}
+        vol = None
+        if args.target_volume:
+            if not args.fs_subj:
+                parser.error("-target_volume needs volume -input sampled with -fs_subj")
+            vol_ts, vol_flat, vol_world, vol_grid = _volume_targets(
+                args.input, args.target_volume, args.target_volume_label
+            )
+            if vol_ts.shape[1] != data.shape[1]:
+                parser.error(
+                    f"-target_volume: {vol_ts.shape[1]} timepoints, the runs {data.shape[1]}"
+                )
+            live = vol_ts.std(1) > 0
+            vol = (vol_ts[live], vol_flat[live], vol_world[live], vol_grid)
+            if not live.any():
+                parser.error("-target_volume: no labelled voxel with signal in -input")
     except (FileNotFoundError, ValueError) as error:
         parser.error(str(error))
     s_idx, t_idx = np.flatnonzero(source), np.flatnonzero(target)
@@ -357,6 +443,20 @@ def main(argv: list[str] | None = None) -> int:
         hemi_of[int(part["start"]) : int(part["stop"])] = k
     s_group = None if args.cross_hemi else hemi_of[s_idx]
     t_group = None if args.cross_hemi else hemi_of[t_idx]
+    n_vol = 0 if vol is None else len(vol[0])
+    t_pos = vertices[t_idx]
+    if vol is not None:
+        from scipy.spatial import KDTree
+
+        # A subcortical voxel belongs to the hemisphere of the cortex nearest it.
+        cortex = np.flatnonzero(mask)
+        _, near = KDTree(vertices[cortex]).query(vol[2])
+        if t_group is not None:
+            t_group = np.r_[t_group, hemi_of[cortex[near]]]
+        t_pos = np.r_[t_pos, vol[2]]
+        data = np.concatenate([data, vol[0]], 0)
+        if verb:
+            print(f"[ffs_connfield] {n_vol} subcortical target voxels from {args.target_volume}")
     if verb:
         print(f"[ffs_connfield] {len(s_idx)} source, {len(t_idx)} target vertices, "
               f"{len(lengths)} run(s), {sum(lengths)} timepoints, {len(sigmas)} sizes "
@@ -371,7 +471,8 @@ def main(argv: list[str] | None = None) -> int:
             order = auto_polort(n * tr) if tr > 0 else 2
         nuisance.append(torch.as_tensor(legendre_polynomials(n, order), dtype=torch.float32))
     same = np.array_equal(s_idx, t_idx)  # whole-cortex: one copy serves both roles
-    rows = s_idx if same else np.r_[s_idx, t_idx]
+    vol_rows = n_vertices + np.arange(n_vol)
+    rows = np.r_[s_idx, vol_rows] if same else np.r_[s_idx, t_idx, vol_rows]
     # Projected block by block into one device array: the whole cortex is ~2 GB and
     # a one-shot projection would hold the input, its transpose and the result.
     projected = torch.empty((len(rows), data.shape[1]), dtype=torch.float32, device=device)
@@ -381,7 +482,10 @@ def main(argv: list[str] | None = None) -> int:
         projected[r0 : r0 + len(block)] = project_nuisance_per_run(block, nuisance, run_starts)
     del data, block
     src_ts = projected[: len(s_idx)]
-    tgt_ts = src_ts if same else projected[len(s_idx) :]
+    if same:
+        tgt_ts = projected if n_vol else src_ts
+    else:
+        tgt_ts = projected[len(s_idx) :]
 
     overlap = bool(np.intersect1d(s_idx, t_idx).size)
     exclude = args.exclude_radius if args.exclude_radius is not None else (10.0 if overlap else 0.0)
@@ -404,7 +508,7 @@ def main(argv: list[str] | None = None) -> int:
               + (f", targets barred within {exclude:g} mm + 3 sigma" if exclude else ""))  # fmt: skip
 
     kw = {"source_group": s_group, "target_group": t_group, "exclude_radius": exclude,
-          "target_positions": vertices[t_idx] if exclude else None}  # fmt: skip
+          "target_positions": t_pos if exclude else None}  # fmt: skip
     fit = fit_connective_fields(
         src_ts, tgt_ts, distances, sigmas, device=device, verbose=verb > 0, **kw
     )
@@ -446,6 +550,11 @@ def main(argv: list[str] | None = None) -> int:
     meta = _output_meta(sample, run_meta, out_dir)
     meta["tool"] = "ffs_connfield"
     meta["source"] = args.source
+    n_cx = len(t_idx)
+    vol_maps = {k: np.asarray(v)[n_cx:] for k, v in maps.items() if k != "centre"}
+    maps = {k: np.asarray(v)[:n_cx] for k, v in maps.items()}
+    fit_r = fit.r
+    fit.r, fit.sigma, fit.profile = fit.r[:n_cx], fit.sigma[:n_cx], fit.profile[:n_cx]
     for name, values in maps.items():
         full = np.zeros(n_vertices, np.float32)
         full[t_idx] = np.nan_to_num(np.asarray(values, np.float64), nan=0.0)
@@ -469,6 +578,13 @@ def main(argv: list[str] | None = None) -> int:
     full[t_idx] = np.nan_to_num(np.stack([np.asarray(v, np.float64) for v in bucket.values()], 1))
     save_gifti_data(f"{stem}_bucket.func.gii", full, meta=meta, time_series=False,
                     names=list(bucket))  # fmt: skip
+    if vol is not None:
+        _save_volume_bucket(f"{stem}_volume.nii.gz", vol_maps, vol[1], vol[3])
+        if verb:
+            good = np.isfinite(fit_r[n_cx:])
+            print(
+                f"  subcortex: median r {np.median(fit_r[n_cx:][good]):.3f} -> {stem}_volume.nii.gz"
+            )
     (Path(f"{stem}_sigmas.1D")).write_text("\n".join(f"{s:.6g}" for s in sigmas) + "\n")
     split_ribbon_outputs(stem, verbose=verb > 1)
     if merged_here:
