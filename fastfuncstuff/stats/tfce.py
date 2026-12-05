@@ -70,25 +70,38 @@ def _tfce_labelled(fields, nbr, *, dh, E, H, two_sided, weight):
     out = torch.zeros_like(fields)
     flat_out = out.view(-1)
     scratch = torch.full((n_batch * n_vox,), -1, device=fields.device, dtype=torch.int32)
+    # Flat slot of each voxel's component root at the step above; components only
+    # merge as the threshold falls, so walking down, every step starts from the
+    # last one's labels and the labelling only has the merges left to find.
+    root = torch.empty(n_batch * n_vox, device=fields.device, dtype=torch.int64)
     tails = [(fields, 1.0), (-fields, -1.0)] if two_sided else [(fields, 1.0)]
     for tail, sign in tails:
         top = float(tail.max())
         n_steps = int(math.floor(top / dh + 1e-9)) if top > 0 else 0
-        for k in range(1, n_steps + 1):
+        prev = None
+        for k in range(n_steps, 0, -1):
             h = k * dh
             # A voxel counts at its own height (value >= h): the helper compares strictly.
             tc = torch.nextafter(torch.tensor(h, dtype=torch.float32), torch.tensor(-math.inf))
             got = _compact(tail, tc.to(fields.device), scratch, n_vox)
             if got is None:
-                break
+                continue
             active_flat, batch_id, vox, n_act = got
             adj = _adjacency(nbr, vox, batch_id, scratch, n_vox)
-            lab = _label_components(adj, n_act).long()
+            init = None
+            if prev is not None:
+                # Compact ids follow flat order, so an old root is still the smallest
+                # member of its (old) component.
+                init = torch.arange(n_act, device=fields.device, dtype=torch.int32)
+                init[scratch[prev].long()] = scratch[root[prev]]
+            lab = _label_components(adj, n_act, init=init).long()
             w = None if weight is None else weight[vox]
             extent = torch.bincount(lab, weights=w, minlength=n_act).to(torch.float32)
             # active_flat is unique, so a plain indexed add is exact and reproducible.
             flat_out[active_flat] += sign * extent[lab].pow(E) * (h**H * dh)
+            root[active_flat] = active_flat[lab]
             _uncompact(active_flat, scratch)
+            prev = active_flat
     return out
 
 

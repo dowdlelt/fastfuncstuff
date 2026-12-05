@@ -785,10 +785,11 @@ def bytes_per_volume_tfce(n_voxels: int, n_neighbours: int) -> int:
     """Per-volume peak of a batched TFCE pass (``stats/tfce.py``).
 
     Unlike the cluster null, the lowest TFCE steps label about half the map, so the
-    adjacency term dominates. Measured on CUDA at 230k voxels, 32 smooth null maps:
-    56 bytes/voxel at NN1 (K=6), 130 at NN3 (K=26) -- 36 + 4 K covers both.
+    adjacency term dominates. Measured on CUDA at 226k voxels, 32 smooth null maps,
+    with the top-down warm start (its root slots are int64): 70 bytes/voxel at NN1
+    (K=6), 145 at NN3 (K=26) -- 50 + 4 K covers both.
     """
-    return int(n_voxels * (36 + 4 * n_neighbours))
+    return int(n_voxels * (50 + 4 * n_neighbours))
 
 
 def tfce_batch(

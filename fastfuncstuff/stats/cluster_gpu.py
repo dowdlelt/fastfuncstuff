@@ -96,7 +96,9 @@ def _neighbor_min(lab: Tensor, adj_t: Tensor, big: int) -> Tensor:
     return neighbor_min_torch(lab, adj_t, big)
 
 
-def _label_components(adj_t: Tensor, n_act: int, max_rounds: int = 32) -> Tensor:
+def _label_components(
+    adj_t: Tensor, n_act: int, max_rounds: int = 32, init: Tensor | None = None
+) -> Tensor:
     """``[T]`` int32 component label per active voxel (the smallest member id).
 
     Shiloach-Vishkin: hook every root onto the smallest label that reaches it,
@@ -106,7 +108,9 @@ def _label_components(adj_t: Tensor, n_act: int, max_rounds: int = 32) -> Tensor
     p=0.05 set percolates.
     """
     device = adj_t.device
-    lab = torch.arange(n_act, device=device, dtype=torch.int32)
+    # ``init``: a forest already pointing at roots (each the smallest member of a
+    # set known to be connected), e.g. the components at a higher threshold.
+    lab = torch.arange(n_act, device=device, dtype=torch.int32) if init is None else init
     for _ in range(max_rounds):
         m = _neighbor_min(lab, adj_t, n_act)
         new = lab.clone()
