@@ -48,6 +48,8 @@ class HeatPooling:
         sigmas,
         *,
         device: torch.device,
+        n_steps: int = 16,
+        tol: float = 1e-4,  # 2.2x faster than 1e-6 at 1.6e-3 relative error (384k mesh)
     ):
         from fastfuncstuff.surface.mesh import vertex_areas
         from fastfuncstuff.surface.smooth import cotan_laplacian
@@ -66,6 +68,7 @@ class HeatPooling:
             vertex_areas(vertices, faces)[self.rows],
         )
         self.device = device
+        self.n_steps, self.tol = int(n_steps), float(tol)
         self.positions = vertices[self.rows]
         self._smoothers = None
         self._bound: tuple | None = None
@@ -85,7 +88,8 @@ class HeatPooling:
             for s in self.sigmas:
                 inc = float(np.sqrt(s * s - prev * prev))
                 steps.append(HeatSmoother(None, None, _FWHM_PER_SIGMA * inc, device=dev,
-                                          operator=self._operator))  # fmt: skip
+                                          operator=self._operator, n_steps=self.n_steps,
+                                          tol=self.tol))  # fmt: skip
                 prev = s
             self._smoothers = steps
         return self._smoothers
