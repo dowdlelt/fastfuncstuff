@@ -578,6 +578,7 @@ def run_group_etac(
     tb: torch.Tensor | None = None,
     knha: bool = True,
     reml: str = "always",
+    residuals: str = "full",
     blurs: tuple[float, ...] = (0.0,),
     opts: EtacOptions | None = None,
     n_iter: int = DEFAULT_NITER,
@@ -616,7 +617,8 @@ def run_group_etac(
             ya_b, yb_b = ya, yb
         bricks = _bricks(design, model, ya_b, yb_b, ta, tb, knha, reml)
         (bn,) = brick_nulls(design, model=model, ya=ya_b, yb=yb_b, ta=ta, tb=tb, n_iter=n_iter,
-                            seed=seed, knha=knha, reml=reml, main_only=True)  # fmt: skip
+                            seed=seed, knha=knha, reml=reml, main_only=True,
+                            residuals=residuals)  # fmt: skip
         cases[label] = (brick_to_z(bricks[bn.brick + 1]).to(device), bn.source)
         n_distinct = bn.source.n_distinct
     return run_etac(cases, geom, opts, n_iter, device, verbose, n_distinct)

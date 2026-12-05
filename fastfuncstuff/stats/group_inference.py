@@ -53,6 +53,7 @@ def brick_nulls(
     knha: bool = True,
     reml: str = "always",
     main_only: bool = False,
+    residuals: str = "full",
 ) -> list[BrickNull]:
     """A null for every t brick the model writes (just the main test if asked).
 
@@ -61,7 +62,9 @@ def brick_nulls(
     :func:`group_mema.run_mema` exactly; a test checks that.
     """
     if model == "ols":
-        out = _ols_nulls(design, ya, yb, n_iter, seed)
+        out = _ols_nulls(design, ya, yb, n_iter, seed, residuals)
+    elif residuals != "full":
+        raise ValueError("reduced-model residuals are for the OLS model only")
     elif model == "mema":
         assert ta is not None
         out = _mema_nulls(design, ya, ta, yb, tb, n_iter, seed, knha, reml)
@@ -70,16 +73,19 @@ def brick_nulls(
     return [b for b in out if b.main] if main_only else out
 
 
-def _ols_nulls(design, ya, yb, n_iter, seed) -> list[BrickNull]:
+def _ols_nulls(design, ya, yb, n_iter, seed, residuals="full") -> list[BrickNull]:
     from fastfuncstuff.stats.group_ttest import OlsNull, WelchNull, one_sample_matrix, t_tests
 
     if design.unpooled:
         assert yb is not None
+        if residuals != "full":
+            raise ValueError("reduced-model residuals are not defined for -unpooled (Welch)")
         la, lb = design.label_a, design.label_b
 
         def one(y):
             x = one_sample_matrix(None, y.shape[0])
-            return OlsNull(y.float(), x, np.array([1.0]), n_iter=n_iter, seed=seed)
+            return OlsNull(y.float(), x, np.array([1.0]), n_iter=n_iter, seed=seed,
+                           residuals=residuals)  # fmt: skip
 
         return [
             BrickNull(f"{la}-{lb}_mean", 0, WelchNull(ya.float(), yb.float(), n_iter, seed), True),
@@ -90,7 +96,7 @@ def _ols_nulls(design, ya, yb, n_iter, seed) -> list[BrickNull]:
     for k, sp in enumerate(t_tests(design, ya, yb)):
         src = OlsNull(
             sp.y.float(), sp.x, sp.c, n_iter=n_iter, seed=seed, permute=sp.permute,
-            x_of_perm=sp.x_of_perm,
+            x_of_perm=sp.x_of_perm, residuals=residuals,
         )  # fmt: skip
         out.append(BrickNull(sp.label, sp.brick, src, main=(k == 0)))
     return out

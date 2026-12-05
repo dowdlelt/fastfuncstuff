@@ -278,6 +278,15 @@ def build_parser() -> FfsArgumentParser:
     )
     inf.add_argument("-tfce_H", type=float, default=2.0, metavar="H", help="Height exponent.")
     inf.add_argument(
+        "-tfce_stat",
+        choices=("z", "t"),
+        default="z",
+        help="Map to enhance.  z works for every model (MEMA and -unpooled have a dof "
+        "per voxel).  t is what FSL randomise enhances; with -null_residuals reduced it "
+        "reproduces randomise -T (pooled OLS only).  TFCE is not invariant to the t->z "
+        "map: z compresses large t, which changed 939 survivors to 1176 on one set.",
+    )
+    inf.add_argument(
         "-tfce_nn",
         type=int,
         choices=(1, 2, 3),
@@ -307,6 +316,17 @@ def build_parser() -> FfsArgumentParser:
         help="Permutations for -clustsim / -etac / -tfce (default 10080, as 3dttest++).",
     )
     inf.add_argument("-seed", type=int, default=0, help="Permutation seed.")
+    inf.add_argument(
+        "-null_residuals",
+        choices=("full", "reduced"),
+        default="full",
+        help="What -clustsim / -etac / -tfce flip and permute (-model ols).  full: "
+        "residuals of the whole model, as 3dttest++.  reduced: residuals of the "
+        "model without the tested effect (Freedman-Lane, as FSL randomise); for a "
+        "plain one-sample test that is the data itself.  reduced leaves the "
+        "effect's variance in the null, so it is more conservative where there is "
+        "an effect (measured: 933 vs 1226 TFCE survivors on one synthetic set).",
+    )
 
     out = p.add_argument_group("Output")
     out.add_argument("-prefix", required=True, help="Output bucket (.nii.gz by default).")
@@ -559,6 +579,8 @@ def run(args) -> None:
             "-etac_blur > 0 is OLS-only: blurring a beta changes its within-subject "
             "variance in a way its t map does not record"
         )
+    if mema and args.null_residuals != "full":
+        raise ValueError("-null_residuals reduced is for -model ols")
     if not args.etac and args.etac_pthr is not None:
         raise ValueError("-etac_pthr needs -etac")
     if not (args.etac or args.clustsim) and args.etac_blur is not None:
@@ -737,7 +759,7 @@ def run(args) -> None:
         ta = stack(vols_a, 1) if mema else None
         tb = stack(vols_b, 1) if mema and vols_b else None
         model_kw = dict(model=args.model, ta=ta, tb=tb, knha=not args.no_HKtest,
-                        reml=args.mema_reml)  # fmt: skip
+                        reml=args.mema_reml, residuals=args.null_residuals)  # fmt: skip
         if args.clustsim:
             _clustsim(args, design, ya, yb, model_kw, mask, geom, bricks, out_path, prefix,
                       ref_img)  # fmt: skip
@@ -1134,7 +1156,8 @@ def _clustsim_blur_case(args, design, ya, yb, mask, geom, fwhm, prefix, ref_img)
     from fastfuncstuff.stats.group_inference import brick_nulls
 
     (bn,) = brick_nulls(design, model="ols", ya=ya_b, yb=yb_b, n_iter=args.niter,
-                        seed=args.seed, main_only=True)  # fmt: skip
+                        seed=args.seed, main_only=True,
+                        residuals=args.null_residuals)  # fmt: skip
     _attach_tables(args, bn.source, geom, path)
 
 
@@ -1163,11 +1186,20 @@ def _run_tfce(args, design, ya, yb, model_kw, mask, geom, bricks, stem, ext, ref
     (bn,) = brick_nulls(design, ya=ya, yb=yb, n_iter=args.niter, seed=args.seed,
                         main_only=True, **model_kw)  # fmt: skip
     _warn_distinct(args, bn.source.n_distinct)
-    z = brick_to_z(bricks[bn.brick + 1]).cpu().numpy()
+    source = bn.source
+    if args.tfce_stat == "t":
+        from fastfuncstuff.stats.group_ttest import OlsNull
+
+        if not isinstance(source, OlsNull):
+            raise ValueError("-tfce_stat t needs a pooled OLS test (-model ols, no -unpooled)")
+        z = bricks[bn.brick + 1].data.detach().float().cpu().numpy()
+        source = source.t_maps
+    else:
+        z = brick_to_z(bricks[bn.brick + 1]).cpu().numpy()
     two = args.tfce_sid == 2
     per_map = getattr(bn.source, "bytes_per_map", None)
     res = tfce_inference(
-        z, bn.source, args.niter, geom, nn=args.tfce_nn, E=args.tfce_E, H=args.tfce_H,
+        z, source, args.niter, geom, nn=args.tfce_nn, E=args.tfce_E, H=args.tfce_H,
         two_sided=two, dh=step_for(z if two else np.clip(z, 0, None), args.tfce_steps),
         device=bn.source.device, source_bytes=int(per_map()) if callable(per_map) else 0,
         verbose=args.verb >= 1,
@@ -1180,8 +1212,10 @@ def _run_tfce(args, design, ya, yb, model_kw, mask, geom, bricks, stem, ext, ref
     fizt = stat_type_to_stataux("fizt", ())
     path = Path(f"{stem}.TFCE{ext}")
     _save(args, out, path, affine=ref_img.affine, header=ref_img.header,
-          brick_labels=[f"Z_{bn.label}", "TFCE", "TFCE_FWE_Z", "TFCE_FWE_p"],
-          brick_stataux={0: fizt, 2: fizt})  # fmt: skip
+          brick_labels=[f"{args.tfce_stat.upper()}_{bn.label}", "TFCE", "TFCE_FWE_Z",
+                        "TFCE_FWE_p"],
+          brick_stataux={0: bricks[bn.brick + 1].stat if args.tfce_stat == "t" else fizt,
+                         2: fizt})  # fmt: skip
     if args.verb:
         n05 = int((res.p_fwe <= 0.05).sum())
         print(f"[ffs_group] {path}: TFCE (E={res.E:g}, H={res.H:g}, dh={res.dh:.4g}); "

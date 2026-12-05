@@ -377,3 +377,18 @@ def test_tfce_output(tmp_path):
     assert np.all(np.sign(tf[tf != 0]) == np.sign(z[tf != 0]))
     assert p[6, 3, 3] <= 0.05
     assert np.mean(p[blob < 1e-3] <= 0.05) < 0.05
+
+
+def test_tfce_randomise_mode_and_refusals(tmp_path, capsys):
+    a, b = _write_sets(tmp_path, na=8, nb=7, shape=(7, 6, 5))
+    out = tmp_path / "r.nii.gz"
+    main(["-setA", *[f"{p}[1]" for p in a], "-prefix", str(out), "-device", "cpu", "-verb",
+          "0", "-tfce", "-tfce_stat", "t", "-null_residuals", "reduced", "-niter", "50"])  # fmt: skip
+    res = nib.load(tmp_path / "r.TFCE.nii.gz")
+    assert read_brick_labels(res)[0] == "T_SetA_mean"
+    t = nib.load(out).get_fdata()[..., 1]
+    np.testing.assert_allclose(res.get_fdata()[..., 0], t, rtol=1e-5)
+    with pytest.raises(SystemExit):
+        main(["-setA", *[f"{p}[1]" for p in a], "-setB", *[f"{p}[1]" for p in b], "-unpooled",
+              "-prefix", str(tmp_path / "u.nii.gz"), "-device", "cpu", "-verb", "0", "-tfce",
+              "-tfce_stat", "t", "-niter", "20"])  # fmt: skip
