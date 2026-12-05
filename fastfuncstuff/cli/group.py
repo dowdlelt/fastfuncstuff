@@ -261,10 +261,50 @@ def build_parser() -> FfsArgumentParser:
         "FPR on the rest (0.2-0.8); 0, the default as in AFNI, uses all for both.",
     )
     inf.add_argument(
+        "-tfce",
+        action="store_true",
+        help="Threshold-free cluster enhancement (Smith & Nichols 2009) of the main "
+        "test's z, with a family-wise p from the max-TFCE permutation null.  Writes "
+        "PREFIX.TFCE: Z, TFCE, TFCE_FWE_Z (a z whose two-tailed p is the FWE p, so a "
+        "viewer p of 0.05 shows the 5%% survivors) and TFCE_FWE_p.  On a surface the "
+        "extent is cortical area.",
+    )
+    inf.add_argument(
+        "-tfce_E",
+        type=float,
+        default=None,
+        metavar="E",
+        help="Extent exponent.  Default 0.5 on a volume, 1 on a surface.",
+    )
+    inf.add_argument("-tfce_H", type=float, default=2.0, metavar="H", help="Height exponent.")
+    inf.add_argument(
+        "-tfce_nn",
+        type=int,
+        choices=(1, 2, 3),
+        default=3,
+        help="Voxel connectivity (volumes; on a surface clusters follow the mesh edges).",
+    )
+    inf.add_argument(
+        "-tfce_sid",
+        type=int,
+        choices=(1, 2),
+        default=2,
+        help="2: both tails enhanced (negative TFCE for negative z) against the null "
+        "of max |TFCE|.  1: the positive tail only.",
+    )
+    inf.add_argument(
+        "-tfce_steps",
+        type=int,
+        default=100,
+        metavar="N",
+        help="Integration steps below the largest observed |z|; every permutation "
+        "is integrated on the same step.",
+    )
+    inf.add_argument(
         "-niter",
         type=int,
         default=10080,
-        help="Permutations for -clustsim / -etac (default 10080, as 3dttest++).",
+        help="Permutations for -clustsim / -etac / -tfce (default 10080, as 3dttest++).",
     )
     inf.add_argument("-seed", type=int, default=0, help="Permutation seed.")
 
@@ -692,7 +732,7 @@ def run(args) -> None:
     if args.verb:
         print(f"[ffs_group] wrote {out_path} ({len(bricks)} sub-bricks)", file=sys.stderr)
 
-    if args.clustsim or args.etac:
+    if args.clustsim or args.etac or args.tfce:
         ya, yb = stack(vols_a, 0), stack(vols_b, 0) if vols_b else None
         ta = stack(vols_a, 1) if mema else None
         tb = stack(vols_b, 1) if mema and vols_b else None
@@ -703,6 +743,9 @@ def run(args) -> None:
                       ref_img)  # fmt: skip
         if args.etac:
             _run_etac(args, design, ya, yb, model_kw, mask, geom, prefix.stem,
+                      prefix.nifti_ext, ref_img)  # fmt: skip
+        if args.tfce:
+            _run_tfce(args, design, ya, yb, model_kw, mask, geom, bricks, prefix.stem,
                       prefix.nifti_ext, ref_img)  # fmt: skip
     if pairing is not None:
         from fastfuncstuff.processing.ribbon_sample import split_merged_surface
@@ -1102,6 +1145,47 @@ def _warn_distinct(args, n_distinct: float) -> None:
             f"this design; {args.niter} iterations repeat some of them",
             file=sys.stderr,
         )
+
+
+def _run_tfce(args, design, ya, yb, model_kw, mask, geom, bricks, stem, ext, ref_img) -> None:
+    """PREFIX.TFCE: the main test's z, its TFCE, and the max-TFCE family-wise p.
+
+    The null maps come from the same estimator as the test (pooled / Welch OLS,
+    MEMA refitting tau^2), exactly as -clustsim's do.
+    """
+    import numpy as np
+    from scipy.stats import norm
+
+    from fastfuncstuff.io.afni import stat_type_to_stataux
+    from fastfuncstuff.stats.group_inference import brick_nulls, brick_to_z
+    from fastfuncstuff.stats.tfce import step_for, tfce_inference
+
+    (bn,) = brick_nulls(design, ya=ya, yb=yb, n_iter=args.niter, seed=args.seed,
+                        main_only=True, **model_kw)  # fmt: skip
+    _warn_distinct(args, bn.source.n_distinct)
+    z = brick_to_z(bricks[bn.brick + 1]).cpu().numpy()
+    two = args.tfce_sid == 2
+    per_map = getattr(bn.source, "bytes_per_map", None)
+    res = tfce_inference(
+        z, bn.source, args.niter, geom, nn=args.tfce_nn, E=args.tfce_E, H=args.tfce_H,
+        two_sided=two, dh=step_for(z if two else np.clip(z, 0, None), args.tfce_steps),
+        device=bn.source.device, source_bytes=int(per_map()) if callable(per_map) else 0,
+        verbose=args.verb >= 1,
+    )  # fmt: skip
+    sign = np.where(res.tfce < 0, -1.0, 1.0)
+    fwe_z = sign * norm.isf(np.clip(res.p_fwe, 1e-300, 1.0) / 2.0)
+    out = np.zeros((*mask.shape, 4), np.float32)
+    for k, v in enumerate((z, res.tfce, fwe_z, res.p_fwe)):
+        out[..., k][mask] = v
+    fizt = stat_type_to_stataux("fizt", ())
+    path = Path(f"{stem}.TFCE{ext}")
+    _save(args, out, path, affine=ref_img.affine, header=ref_img.header,
+          brick_labels=[f"Z_{bn.label}", "TFCE", "TFCE_FWE_Z", "TFCE_FWE_p"],
+          brick_stataux={0: fizt, 2: fizt})  # fmt: skip
+    if args.verb:
+        n05 = int((res.p_fwe <= 0.05).sum())
+        print(f"[ffs_group] {path}: TFCE (E={res.E:g}, H={res.H:g}, dh={res.dh:.4g}); "
+              f"{n05} {'vertices' if geom.kind == 'surface' else 'voxels'} at FWE p <= 0.05", file=sys.stderr)  # fmt: skip
 
 
 def _run_etac(args, design, ya, yb, model_kw, mask, geom, stem, ext, ref_img) -> None:
