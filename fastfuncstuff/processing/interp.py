@@ -550,6 +550,14 @@ def _is_compile_failure(exc: BaseException) -> bool:
     return type(exc).__module__.startswith(("torch._inductor", "torch._dynamo"))
 
 
+def _first_line(exc: BaseException) -> str:
+    # Inductor wraps the real error: "backend='inductor' raised:" then its line.
+    lines = [ln.strip() for ln in str(exc).splitlines() if ln.strip()]
+    if len(lines) > 1 and lines[0].endswith("raised:"):
+        lines = lines[1:]
+    return (lines[0] if lines else "")[:300]
+
+
 def compile_with_eager_fallback(fn, **compile_kwargs):
     """``torch.compile(fn)`` that latches to ``fn`` if the build fails.
 
@@ -572,7 +580,7 @@ def compile_with_eager_fallback(fn, **compile_kwargs):
             state["fn"] = fn
             print(
                 f"  [compile] {getattr(fn, '__name__', 'kernel')}: torch.compile failed "
-                f"({type(exc).__name__}); continuing eager"
+                f"({type(exc).__name__}: {_first_line(exc)}); continuing eager"
             )
             return fn(*args, **kwargs)
 
