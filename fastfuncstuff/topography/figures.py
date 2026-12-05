@@ -53,3 +53,40 @@ def render_panels(
         surfplot(argv)
         written.append(out)
     return written
+
+
+def render_sphere_maps(
+    bucket_lh: str,
+    subject: str,
+    out_png: str,
+    maps: list[str],
+    *,
+    rois: list[str] | None = None,
+    roi_subset: list[str] | None = None,
+    center: str = "visual",
+    radius: float | None = None,
+    r2_min: float | None = None,
+    title: str | None = None,
+) -> str:
+    """Maps on ffs_util_prfplot's equal-area view of the sphere: one row per map.
+
+    For a region-sized result -- retinotopy, a V1 connectopic map -- this beats an
+    inflated whole-hemisphere view, which spends the frame on cortex that is blank.
+    ``center="rois"`` aims at the ``rois`` (narrowed to ``roi_subset``).
+    """
+    from fastfuncstuff.cli.util_prfplot import main as prfplot
+
+    argv = ["-input", bucket_lh, "-fs_subj", subject, "-prefix", out_png, "-maps", *maps,
+            "-center", center]  # fmt: skip
+    if rois:
+        argv += ["-rois", *rois]
+    if roi_subset:
+        argv += ["-roi_subset", *roi_subset]
+    if radius is not None:
+        argv += ["-radius", str(radius)]
+    if r2_min is not None:
+        argv += ["-r2_min", str(r2_min)]
+    if title:
+        argv += ["-title", title]
+    prfplot(argv)
+    return out_png
