@@ -62,8 +62,12 @@ def save_gifti_data(
     data: np.ndarray,
     meta: dict[str, str] | None = None,
     time_series: bool | None = None,
+    names: list[str] | None = None,
 ) -> None:
     """Write ``(V,)`` or ``(V, T)`` float32 data, one array per column.
+
+    ``names`` labels each column (the array's ``Name``), which is what makes a file a
+    bucket the viewer and ffs_util_surfplot can pick sub-bricks from by label.
 
     ``time_series`` picks the intent (NIFTI_INTENT_TIME_SERIES vs NONE); by default a
     2-D array is a series. ``meta`` goes into the file-level metadata as strings.
@@ -84,6 +88,7 @@ def save_gifti_data(
             intent=intent,
             datatype="NIFTI_TYPE_FLOAT32",
             encoding=encoding,
+            meta={"Name": names[t]} if names else None,
         )
         for t in range(cols.shape[1])
     ]
