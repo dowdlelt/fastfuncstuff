@@ -38,8 +38,10 @@ from fastfuncstuff.cli_utils import spinner
 from fastfuncstuff.io.afni import load_nifti, save_nifti
 from fastfuncstuff.memory import (
     estimate_chunk_size,
+    get_available_memory,
     nordic_fits_on_gpu,
     nordic_llr_gpu_budget,
+    nordic_llr_host_batch,
     plan_nordic_llr_memory,
 )
 from fastfuncstuff.utils import linalg_device, zero_non_finite_
@@ -2282,6 +2284,14 @@ def _llr_main_pass(
                     )
             KSP2 = KSP2.cpu()
             torch.cuda.empty_cache()
+    else:
+        svd_batch_size, fits = nordic_llr_host_batch(
+            KSP2.shape, kernel_pca, cfg.svd_batch_size, KSP2.element_size(),
+            get_available_memory(dev),
+        )  # fmt: skip
+        if cfg.verbose and svd_batch_size < cfg.svd_batch_size:
+            print(f"  Memory guard: svd_batch_size {cfg.svd_batch_size} -> {svd_batch_size}"
+                  + ("" if fits else " (WARNING: even one patch overruns the RAM budget)"))  # fmt: skip
 
     task_frames, task_k_design = None, 0
     if cfg.task_design is not None:
@@ -2457,6 +2467,14 @@ def run_nordic_multiecho(
             for p in prepped:
                 p.ksp2 = None
             torch.cuda.empty_cache()
+    else:
+        svd_batch_size, fits = nordic_llr_host_batch(
+            data_echoes[0].shape, prepped[0].kernel_pca, cfg.svd_batch_size,
+            data_echoes[0].element_size(), get_available_memory(dev), n_echoes=E,
+        )  # fmt: skip
+        if cfg.verbose and svd_batch_size < cfg.svd_batch_size:
+            print(f"  Memory guard: svd_batch_size {cfg.svd_batch_size} -> {svd_batch_size}"
+                  + ("" if fits else " (WARNING: even one patch overruns the RAM budget)"))  # fmt: skip
 
     # 4. Joint multi-echo LLR with cross-echo rescue.
     results = _llr_denoise_multiecho(
