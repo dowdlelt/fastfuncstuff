@@ -354,6 +354,23 @@ class Check:
             os.link(s, d)
         return True
 
+    def reuse_prepared_dir(self, work: Path, rel: str) -> bool:
+        """:meth:`reuse_prepared` for a whole folder of prep (a segmentation, a registration
+        chain), so a sweep times and scores the swept tool alone, not prep tools re-run at
+        each thread count (their own thread leaks reached the swept tool's outputs)."""
+        src = self.prep_from
+        if src is None or not (src / rel).is_dir():
+            return False
+        files = [p for p in (src / rel).rglob("*") if p.is_file()]
+        if not files:
+            return False
+        for s in files:
+            d = work / rel / s.relative_to(src / rel)
+            d.parent.mkdir(parents=True, exist_ok=True)
+            d.unlink(missing_ok=True)
+            os.link(s, d)
+        return True
+
     def trim_noise(
         self, image: Path, work: Path, log: Path, res: UnitResult, also: tuple[Path, ...] = ()
     ) -> tuple[Path, tuple[Path, ...]]:

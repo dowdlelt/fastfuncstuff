@@ -277,12 +277,71 @@ def _copy_slots(n: int, k: int) -> list[list[int]] | None:
     return core_slots(cores, k, n, l3_domains(cores))
 
 
-def _run_packed(inner_run, key, inputs, dirs: list[Path], n: int, slots) -> list:
-    """Run one copy per directory at ``n`` threads, concurrently, each pinned to its slot.
+def _private_gb(proc) -> float:
+    """Resident memory that is not shared (file-backed pages and the libraries every copy
+    maps would otherwise count once per copy, ~0.5 GB each for torch)."""
+    mi = proc.memory_info()
+    return max(mi.rss - getattr(mi, "shared", 0), 0) / 1024**3
+
+
+def _ram_guard(stop, limit_gb: float, killed: list) -> None:
+    """Kill the largest tool process whenever this worker's tree passes ``limit_gb``.
+
+    The copy count is a forecast from the solo run's peak; a copy that outgrows it would
+    otherwise take the whole host (a pod's OOM kill takes every job with it). The killed
+    copy fails like any other and the sweep records it."""
+    import psutil
+
+    me = psutil.Process()
+    while not stop.wait(1.0):
+        try:
+            sizes = {}
+            for p in me.children(recursive=True):
+                try:
+                    sizes[p] = _private_gb(p)
+                except psutil.Error:
+                    pass
+            total = sum(sizes.values()) + _private_gb(me)
+            if total <= limit_gb or not sizes:
+                continue
+            big = max(sizes, key=lambda p: sizes[p])
+            victims = [big, *big.children(recursive=True)]
+            for q in victims:
+                try:
+                    q.kill()
+                except psutil.Error:
+                    pass
+            killed.append(
+                {"name": big.name(), "gb": round(sizes[big], 2), "total_gb": round(total, 2)}
+            )
+        except psutil.Error:
+            continue
+
+
+def _run_packed(
+    inner_run,
+    key,
+    inputs,
+    dirs: list[Path],
+    n: int,
+    slots,
+    ram_gb: float | None = None,
+    killed: list | None = None,
+) -> list:
+    """Run one copy per directory at ``n`` threads, concurrently, each pinned to its slot,
+    under :func:`_ram_guard` when ``ram_gb`` is given (kills appended to ``killed``).
     Returns a UnitResult or the exception per copy."""
     import threading
 
     out: list = [None] * len(dirs)
+    stop = threading.Event()
+    guard = None
+    if ram_gb is not None:
+        guard = threading.Thread(
+            target=_ram_guard, args=(stop, ram_gb, killed if killed is not None else []),
+            daemon=True,
+        )  # fmt: skip
+        guard.start()
 
     def go(i: int) -> None:
         if slots is not None:  # this thread only; the tools it starts inherit the mask
@@ -297,6 +356,9 @@ def _run_packed(inner_run, key, inputs, dirs: list[Path], n: int, slots) -> list
         t.start()
     for t in ts:
         t.join()
+    stop.set()
+    if guard is not None:
+        guard.join()
     return out
 
 
@@ -323,8 +385,11 @@ def run_sweep(chk: Check, inner_run, key: dict, inputs: dict[str, Path], work: P
     pin1 = _copy_slots(1, 1)
     with _parent_torch_one_thread():
         with _rung_env(1, ram_gb):
-            base_res = _run_packed(inner_run, key, inputs, [base_dir], 1, pin1)[0]
+            killed: list = []
+            base_res = _run_packed(inner_run, key, inputs, [base_dir], 1, pin1, ram_gb, killed)[0]
         if isinstance(base_res, Exception):
+            if killed:
+                raise RuntimeError(f"solo run passed the RAM budget {ram_gb:.0f} GB: {killed}")
             raise base_res
         per_copy_gb = max(_peak_child_gb(), 0.5)
         rels = sorted(
@@ -349,7 +414,12 @@ def run_sweep(chk: Check, inner_run, key: dict, inputs: dict[str, Path], work: P
                 m[f"ram_limited_t{n}"] = 1.0
             dirs = [work / f"t{n:03d}_c{i:02d}" for i in range(k)]
             with _rung_env(n, ram_gb / k):
-                rs = _run_packed(inner_run, key, inputs, dirs, n, _copy_slots(n, k))
+                killed = []
+                rs = _run_packed(inner_run, key, inputs, dirs, n, _copy_slots(n, k), ram_gb, killed)
+            if killed:  # the forecast was low: record it, and pack the next counts by it
+                m[f"ram_killed_t{n}"] = float(len(killed))
+                res.provenance.setdefault("threads_ram_killed", {})[f"t{n}"] = killed
+                per_copy_gb = max(per_copy_gb, max(x["gb"] for x in killed))
             ok = [(d, r) for d, r in zip(dirs, rs, strict=True) if not isinstance(r, Exception)]
             if len(ok) < k:
                 m[f"failed_copies_t{n}"] = float(k - len(ok))

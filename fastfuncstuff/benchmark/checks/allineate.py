@@ -393,13 +393,15 @@ class AllineateCheck(Check):
         brain, wm = Path(f"{seg}_brain.nii.gz"), Path(f"{seg}_c2.nii.gz")
         res = UnitResult()
         epi, _ = self.trim_noise(epi, work, log, res)
-        timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(mean), str(epi)], work, log)
-        tpm = os.environ.get("FFS_TPM")
-        if not tpm:
-            raise RuntimeError("FFS_TPM (SPM's tpm/TPM.nii) is needed for the T1 strip")
-        seg.parent.mkdir(exist_ok=True)
-        timed(["ffs_segment", "-input", str(t1), "-tpm", tpm, "-prefix", str(seg), "-brain",
-               "-no_invwarp", "-device", device], work, log, timeout_s=1800)  # fmt: skip
+        if not self.reuse_prepared(work, mean):
+            timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(mean), str(epi)], work, log)
+        if not self.reuse_prepared_dir(work, "seg"):
+            tpm = os.environ.get("FFS_TPM")
+            if not tpm:
+                raise RuntimeError("FFS_TPM (SPM's tpm/TPM.nii) is needed for the T1 strip")
+            seg.parent.mkdir(exist_ok=True)
+            timed(["ffs_segment", "-input", str(t1), "-tpm", tpm, "-prefix", str(seg), "-brain",
+                   "-no_invwarp", "-device", device], work, log, timeout_s=1800)  # fmt: skip
 
         threads = cpu_threads()
         out = {s: work / s for s in ("ref", "ffs")}

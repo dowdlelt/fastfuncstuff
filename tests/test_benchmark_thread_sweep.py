@@ -174,3 +174,60 @@ def test_sweep_copies_reuse_the_solo_runs_prepared_inputs(tmp_path, monkeypatch)
     assert chk.prep_from is None
     chk.run({}, {}, tmp_path / "u2", "cpu")
     assert type(chk).preps == 2
+
+
+class _PrepDirCheck(_FakeCheck):
+    """Prepares a folder (a segmentation, a registration chain) the way allineate/nwarp do."""
+
+    preps = 0
+
+    def run(self, key, inputs, work, device):
+        r = super().run(key, inputs, work, device)
+        seg = work / "seg"
+        if not self.reuse_prepared_dir(work, "seg"):
+            type(self).preps += 1
+            (seg / "sub").mkdir(parents=True, exist_ok=True)
+            np.savetxt(seg / "t1_brain.1D", np.arange(5.0))
+            np.savetxt(seg / "sub" / "c1.1D", np.arange(3.0))
+        assert (seg / "sub" / "c1.1D").is_file()
+        r.artifacts.append((seg / "t1_brain.1D", "regenerable"))
+        return r
+
+
+def test_sweep_copies_reuse_the_solo_runs_prepared_folder(tmp_path, monkeypatch):
+    """A prep folder is prepared once per unit, nested files included, so prep tools'
+    own thread leaks never reach the swept tool."""
+    monkeypatch.setenv("FFS_BENCH_THREAD_LADDER", "1,2,4")
+    monkeypatch.setenv("FFS_MAX_RAM_GB", "1000")
+    monkeypatch.setattr(thread_sweep, "sweep_cores", lambda *a: 4)
+    monkeypatch.setattr(thread_sweep, "_copy_slots", lambda n, k: None)
+    chk = sweep_check(type("PrepDir", (_PrepDirCheck,), {"calls": 0, "preps": 0}))()
+    chk.run({}, {}, tmp_path / "u1", "cpu")
+    assert type(chk).preps == 1
+    chk.run({}, {}, tmp_path / "u2", "cpu")
+    assert type(chk).preps == 2
+
+
+def test_ram_guard_kills_the_copy_that_outgrows_the_budget():
+    """A tool that passes the worker's RAM budget is killed (its copy fails) instead of
+    taking the host down with every other copy."""
+    import subprocess
+    import sys
+    import threading
+
+    hog = subprocess.Popen(
+        [sys.executable, "-c", "import time; b = bytearray(400 * 2**20); time.sleep(60)"]
+    )
+    import psutil
+
+    limit = thread_sweep._private_gb(psutil.Process()) + 0.2  # the parent counts too
+    stop, killed = threading.Event(), []
+    guard = threading.Thread(target=thread_sweep._ram_guard, args=(stop, limit, killed))
+    guard.start()
+    try:
+        assert hog.wait(timeout=20) != 0
+    finally:
+        stop.set()
+        guard.join()
+        hog.kill()
+    assert killed and killed[0]["gb"] > 0.3 and killed[0]["total_gb"] > limit

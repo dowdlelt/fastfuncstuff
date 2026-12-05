@@ -156,16 +156,22 @@ class NwarpCheck(Check):
         mni_warp = prep / "mni_qw_WARP.nii.gz"
         mni_warpinv = prep / "mni_qw_WARPINV.nii.gz"
 
-        timed(
-            ["3dTcat", "-overwrite", "-prefix", str(bold40), f"{epi}[0..{n_take - 1}]"], work, log
-        )
-        timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(epi_mean), str(bold40)], work, log)
-        timed(["3dAutomask", "-overwrite", "-prefix", str(epi_mask), str(epi_mean)], work, log)
+        # A sweep copy takes the solo run's whole chain; the steps below then find their
+        # outputs and skip (an -overwrite into a hardlink would write the solo run's file).
+        if not self.reuse_prepared_dir(work, "prep"):
+            timed(
+                ["3dTcat", "-overwrite", "-prefix", str(bold40), f"{epi}[0..{n_take - 1}]"],
+                work, log,
+            )  # fmt: skip
+            timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(epi_mean), str(bold40)],
+                  work, log)  # fmt: skip
+            timed(["3dAutomask", "-overwrite", "-prefix", str(epi_mask), str(epi_mean)], work, log)
         em = nib.Nifti1Image.from_filename(str(epi_mean))
         mk = np.asarray(nib.Nifti1Image.from_filename(str(epi_mask)).dataobj) > 0
         if int(mk.sum()) < 100:
             raise NotApplicableError("EPI automask empty")
-        nib.save(nib.Nifti1Image(_quadrant_labels(mk), em.affine), epi_labels)
+        if not epi_labels.exists():
+            nib.save(nib.Nifti1Image(_quadrant_labels(mk), em.affine), epi_labels)
 
         if not motion_aff.exists():
             timed(
