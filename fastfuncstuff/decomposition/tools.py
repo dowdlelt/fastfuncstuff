@@ -155,7 +155,8 @@ def apply_polort_projection(
         disable=n_chunks <= 1,
     ):
         v1 = min(v0 + chunk_size, n_vox)
-        data_vox_t[v0:v1] -= (data_vox_t[v0:v1] @ q) @ q.T
+        # stable_mm: at one polort column MKL's matrix-vector path split T by thread count
+        data_vox_t[v0:v1] -= plinalg.stable_mm(data_vox_t[v0:v1], q) @ q.T
     return data_vox_t
 
 
@@ -372,8 +373,10 @@ def estimate_ica_component_count(
     x_t_dev = to_tensor(x_t, device=device)
     # Row-centred covariance: subtract the per-timepoint spatial mean.
     # Use identity: (X-m)(X-m)^T = XX^T - V*mm^T to avoid a (T,V) copy.
-    row_mean = x_t_dev.mean(dim=1, keepdim=True)  # (T, 1)
-    corr_t = (x_t_dev @ x_t_dev.T - n_vox * (row_mean @ row_mean.T)) / float(n_vox)
+    row_mean = plinalg.stable_mean(x_t_dev, dim=1, keepdim=True)  # (T, 1)
+    corr_t = (plinalg.stable_mm(x_t_dev, x_t_dev.T) - n_vox * (row_mean @ row_mean.T)) / float(
+        n_vox
+    )
     ev_all = plinalg.eigvalsh(corr_t).flip(0)  # descending
     del corr_t
     ev_all = torch.clamp(ev_all, min=0)

@@ -227,9 +227,12 @@ def gmm_moments(corrected: Tensor, resp: Tensor) -> tuple[Tensor, Tensor, Tensor
     """
     corrected = corrected.to(torch.float64)
     resp = resp.to(torch.float64)
-    count = resp.sum(dim=0)
-    sum1 = torch.einsum("vn,vk->nk", corrected, resp)
-    sum2 = torch.einsum("vn,vm,vk->nmk", corrected, corrected, resp)
+    # Voxel sums through stable_* (MKL/ATen split them by thread count).
+    count = plinalg.stable_sum(resp, dim=0)
+    sum1 = plinalg.stable_mm(corrected.T, resp)
+    n_chan = corrected.shape[1]
+    pairs = (corrected[:, :, None] * corrected[:, None, :]).reshape(corrected.shape[0], -1)
+    sum2 = plinalg.stable_mm(pairs.T, resp).reshape(n_chan, n_chan, -1)
     return count, sum1, sum2
 
 
@@ -437,7 +440,7 @@ def load_tpm(
     prob = torch.where(total > 1.0, prob / total.clamp_min(1e-20), prob)
 
     shortfall = (1.0 - prob.sum(dim=0, keepdim=True)).clamp_min(0.0)
-    mean_short = float(shortfall.mean())
+    mean_short = float(plinalg.stable_mean(shortfall))
     if add_background == "auto":
         added = mean_short > background_threshold
     else:
@@ -451,8 +454,8 @@ def load_tpm(
             )
 
     # bg1/bg2 are taken AFTER the renormalisation, as in spm_load_priors8
-    bg_low = prob[:, 0, :, :].mean(dim=(1, 2))  # first z-plane
-    bg_high = prob[:, -1, :, :].mean(dim=(1, 2))  # last z-plane
+    bg_low = plinalg.stable_mean(prob[:, 0, :, :], dim=(1, 2))  # first z-plane
+    bg_high = plinalg.stable_mean(prob[:, -1, :, :], dim=(1, 2))  # last z-plane
     log_prior = torch.log(prob + tiny)
     affine = torch.as_tensor(hdr["affine"], dtype=torch.float64, device=data.device)
     return log_prior, affine, bg_low, bg_high, added
@@ -1141,7 +1144,7 @@ def warp_penalty(field: Tensor, reg: tuple[float, ...], vox: tuple[float, float,
     """
     if _all_zero(reg):
         return field.new_zeros(())
-    return 0.5 * (field * warp_prior_grad(field, reg, vox)).sum()
+    return 0.5 * plinalg.stable_sum(field * warp_prior_grad(field, reg, vox))
 
 
 def warp_prior_diagonal(
@@ -1333,14 +1336,14 @@ def _cg_solve(beta: Tensor, apply_a, n_iter: int = 10, precond=None) -> Tensor:
     r = beta.clone()
     z = precond(r) if precond is not None else r
     p = z.clone()
-    rz = (r * z).sum()
+    rz = plinalg.stable_sum(r * z)
     for _ in range(n_iter):
         ap = apply_a(p)
-        alpha = rz / (p * ap).sum().clamp_min(1e-30)
+        alpha = rz / plinalg.stable_sum(p * ap).clamp_min(1e-30)
         x = x + alpha * p
         r = r - alpha * ap
         z = precond(r) if precond is not None else r
-        rz_new = (r * z).sum()
+        rz_new = plinalg.stable_sum(r * z)
         p = z + (rz_new / rz.clamp_min(1e-30)) * p
         rz = rz_new
     return x
@@ -1376,13 +1379,14 @@ def _moment_init(
     n_chan = corrected.shape[1]
     n_tissue = prior_w.shape[1]
 
-    count = prior_w.sum(dim=0)  # (n_tissue,)
-    sum1 = torch.einsum("vn,vt->nt", corrected, prior_w)
+    # Voxel sums through stable_* (MKL/ATen split them by thread count).
+    count = plinalg.stable_sum(prior_w, dim=0)  # (n_tissue,)
+    sum1 = plinalg.stable_mm(corrected.T, prior_w)
     mean1 = sum1 / count.clamp_min(1e-30)  # (n_chan, n_tissue)
     # pooled within-tissue scatter, regularised toward the data covariance
     scatter = corrected.new_zeros((n_chan, n_chan))
     for t in range(n_tissue):
-        s2 = torch.einsum("vn,vm->nm", corrected * prior_w[:, t : t + 1], corrected)
+        s2 = plinalg.stable_mm((corrected * prior_w[:, t : t + 1]).T, corrected)
         scatter = scatter + (s2 - count[t] * torch.outer(mean1[:, t], mean1[:, t]))
     var1 = (scatter + n_chan * cov_prior) / (count.sum() + n_chan)  # (n_chan, n_chan)
 
@@ -1780,7 +1784,7 @@ def fit_segment(
 
     # Wishart covariance prior vr0 = diag(per-channel variance)/Kb² (SPM eq. after 25);
     # kept float64 for the M-step. Diagonal even for multi-channel (SPM's vr0).
-    data_var = intens.var(dim=0, unbiased=False).to(torch.float64)  # (n_chan,)
+    data_var = plinalg.stable_var(intens, dim=0, unbiased=False).to(torch.float64)  # (n_chan,)
     cov_prior = torch.diag(data_var / n_tissue**2)  # (n_chan, n_chan)
 
     # SPM starts with lkp = 1:Kb — ONE Gaussian per tissue — and only expands to `ngaus`
@@ -1949,7 +1953,7 @@ def fit_segment(
                 ),
                 wp,
             )
-            nll = -torch.log((tissue_lik[sl] * pw).sum(dim=1).clamp_min(1e-40)).sum()
+            nll = -plinalg.stable_sum(torch.log((tissue_lik[sl] * pw).sum(dim=1).clamp_min(1e-40)))
             if want_grad:
                 nll.backward()
             elif tot is not None:
@@ -2061,7 +2065,9 @@ def fit_segment(
                 logb = [eval_log_bias(coef_val[c], bx, by, bz) for c in range(n_chan)]
                 corr = torch.stack([intens[sl, c] * torch.exp(logb[c]) for c in range(n_chan)], 1)
                 _, ll = gmm_responsibilities(corr, _prior_w(sl), means, covs, mix, tissue_of)
-                total += ll.sum().item() + sum(lb.sum().item() for lb in logb)
+                total += plinalg.stable_sum(ll).item() + sum(
+                    plinalg.stable_sum(lb).item() for lb in logb
+                )
         total -= sum(bias_penalty_value(coef_val[c], bias_prec).item() for c in range(n_chan))
         return total
 
@@ -2105,7 +2111,7 @@ def fit_segment(
                     diff = means_w.T[None, :, :] - corr[:, None, :]  # (chunk, n_gauss, n_chan)
                     w0 = torch.einsum("kn,vkn->vk", prec_w[:, :, c], diff)
                     w1 = (resp * w0).sum(dim=1)  # (chunk,)
-                    w2 = resp @ prec_w[:, c, c]  # (chunk,)
+                    w2 = plinalg.stable_mm(resp, prec_w[:, c, c, None])[:, 0]  # (chunk,)
                     cr_c = corr[:, c]
                     wt1_g.scatter_add_(0, kept_flat[sl], -(1.0 + cr_c * w1))  # 1 = Jacobian
                     wt2_g.scatter_add_(0, kept_flat[sl], cr_c * cr_c * w2 + 1.0)  # PSD, ≥1
@@ -2155,14 +2161,10 @@ def fit_segment(
         jac = 0.0
         with torch.no_grad():  # chunked: a full-size log() transient is avoidable here
             for sl in _chunks():
-                jac += (
-                    (
-                        corrected_val[sl].abs().clamp_min(1e-30).log()
-                        - intens[sl].abs().clamp_min(1e-30).log()
-                    )
-                    .sum()
-                    .item()
-                )
+                jac += plinalg.stable_sum(
+                    corrected_val[sl].abs().clamp_min(1e-30).log()
+                    - intens[sl].abs().clamp_min(1e-30).log()
+                ).item()
         return jac - sum(bias_penalty_value(coef_val[c], bias_prec).item() for c in range(n_chan))
 
     for it in range(n_iter):
@@ -2209,14 +2211,17 @@ def fit_segment(
                     count = cc if count is None else count + cc
                     sum1 = s1 if sum1 is None else sum1 + s1
                     sum2 = s2 if sum2 is None else sum2 + s2
-                    tissue_mass.index_add_(0, tissue_of, resp_c.sum(dim=0).to(torch.float64))
+                    tissue_mass.index_add_(
+                        0, tissue_of, plinalg.stable_sum(resp_c, dim=0).to(torch.float64)
+                    )
                     # mgm_k = Σ_v B(v,k)/(B(v,:)·wp) — the model-EXPECTED tissue mass, over
                     # the unweighted warped TPM. Paired with the observed mass it makes the
                     # wp update self-correcting (see `update_tissue_weights`). Ratios are
                     # O(1) and the reduction is pairwise, so the working dtype is plenty;
                     # only the cross-chunk accumulator is float64.
-                    mgm += (b / (b @ wp).clamp_min(1e-30)[:, None]).sum(dim=0).to(torch.float64)
-                    data_ll_t += ll_c.sum().to(torch.float64)
+                    bw = plinalg.stable_mm(b, wp[:, None])[:, 0].clamp_min(1e-30)
+                    mgm += plinalg.stable_sum(b / bw[:, None], dim=0).to(torch.float64)
+                    data_ll_t += plinalg.stable_sum(ll_c).to(torch.float64)
                 # SPM measures convergence on the full objective (llr + llrb + data), and
                 # the ll here is the one BEFORE this sub-iteration's update, as in SPM.
                 ll = data_ll_t.item() + llrb + llr
@@ -2322,7 +2327,7 @@ def fit_segment(
                 # mean of Alpha's diagonal (Alpha_cc = g_c², since Alpha = g·gᵀ), floored
                 # so PE-mode's zeroed components stay invertible. `sym_scale = 1/sk²`
                 # because we solve in image-voxel units while L lives in node units.
-                shift = g_data.pow(2).mean(dim=(0, 1, 2))
+                shift = plinalg.stable_mean(g_data.pow(2), dim=(0, 1, 2))
                 # Floor relative to the largest component, not absolutely: in PE-mode the
                 # projected-out components have shift exactly 0, and an absolute floor like
                 # 1e-12 then makes 1/(sym+shift) ~1e12 where `sym` also vanishes (bending's
@@ -2438,7 +2443,7 @@ def fit_segment(
                     wp,
                 )
                 _, ll_c = gmm_responsibilities(corrected[sl], pw, means, covs, mix, tissue_of)
-                data_ll += ll_c.sum().item()
+                data_ll += plinalg.stable_sum(ll_c).item()
             # SPM's ll = llr + llrb + data: data ll + bias Jacobian − bias smoothness prior
             # − warp prior. Both priors are already the ½·xᵀCx / ½·uᵀLu forms.
             warp_pen = _warp_prior_energy(twarp, warp_reg_gn).item() if fit_warp else 0.0

@@ -1600,6 +1600,33 @@ def plan_nordic_llr_memory(
     }
 
 
+def nordic_llr_host_batch(
+    shape: tuple[int, int, int, int],
+    kernel_size: tuple[int, int, int],
+    svd_batch_size: int,
+    dtype_bytes: int,
+    avail_bytes: int,
+    n_echoes: int = 1,
+) -> tuple[int, bool]:
+    """Patches per batch that fit ``avail_bytes`` of host RAM, and whether even one does.
+
+    The CPU twin of :func:`plan_nordic_llr_memory`: nothing can be offloaded, so the
+    input stays counted and only the batch shrinks. Long runs make each patch huge
+    (27^3 voxels x 1766 frames is ~0.8 GB of working set), and the GPU-only guard
+    left 512 of them per batch: ~430 GB, past any FFS_MAX_RAM_GB budget.
+    """
+    est = estimate_nordic_llr_memory(
+        shape, kernel_size, svd_batch_size, dtype_bytes, True, n_echoes
+    )
+    if est["total"] <= avail_bytes:
+        return svd_batch_size, True
+    per_batch = est["batch_working"] / max(1, svd_batch_size)
+    budget = avail_bytes - est["data"] - est["recon_acc"] - est["diag_maps"]
+    if budget < per_batch:
+        return 1, False
+    return max(1, min(svd_batch_size, int(budget // per_batch))), True
+
+
 # NORDIC LLR budgets an *itemized* footprint (estimate_nordic_llr_memory counts
 # every large tensor explicitly), so it does not need the blanket multiplicative
 # model-error cushion the per-voxel chunk estimators rely on. It needs only slack

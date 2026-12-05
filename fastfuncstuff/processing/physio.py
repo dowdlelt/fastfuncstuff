@@ -141,6 +141,15 @@ def _put_slice_rows(out: np.ndarray, k: int, rows: torch.Tensor) -> None:
     out[:, :, k, :] = host.reshape(nt, ny, nx).transpose(2, 1, 0)
 
 
+def _phase_of_product_conj(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``angle(a * conj(b))`` that does not move with the CPU thread count: torch's
+    vectorised complex multiply and atan2 round each thread chunk's tail differently.
+    The product in real arithmetic (exact per element), atan2 in fixed blocks."""
+    re = a.real * b.real + a.imag * b.imag
+    im = a.imag * b.real - a.real * b.imag
+    return plinalg.stable_elementwise(torch.atan2, im, re)
+
+
 def _running_mean(z: torch.Tensor, n: int) -> torch.Tensor:
     """Centred running mean of length ``n`` (odd) along the last axis, the window
     shortened at the ends."""
@@ -302,7 +311,7 @@ def excitation_traces(
             if int(keep.sum()) < 20:
                 continue
             zr = zref[keep]
-            dphi = torch.angle(z[keep] * torch.conj(zr / zr.abs().clamp_min(1e-6)))
+            dphi = _phase_of_product_conj(z[keep], zr / zr.abs().clamp_min(1e-6))
             dphi = dphi - dphi @ proj.T
             w = mu[keep] ** 2
             per_slice_p[:, k] = ((w[:, None] * dphi).sum(0) / w.sum()).cpu().numpy()
@@ -375,7 +384,7 @@ def _pe_shift(
     kmax = max(3, n // 8)
     kk = torch.arange(1, kmax, device=device, dtype=prof.dtype)[:, None]
     w = Fr[1:kmax].abs() ** 2
-    ph = torch.angle(F[1:kmax] * torch.conj(Fr[1:kmax]))
+    ph = _phase_of_product_conj(F[1:kmax], Fr[1:kmax])
     disp = -(w * ph * kk).sum(0) / (w * kk**2).sum(0).clamp_min(1e-12) * n / (2 * np.pi)
     disp = disp - disp @ proj.T
     sd = disp.std()

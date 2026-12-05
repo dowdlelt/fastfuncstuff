@@ -1732,7 +1732,7 @@ def _run_concat_ica(
             run_vox = _check_finite(run_vox, f"run{ri + 1}-post-hp", args.verb >= 1)
 
         # --- Per-run temporal mean-center ---
-        run_vox = run_vox - run_vox.mean(dim=1, keepdim=True)
+        run_vox = run_vox - plinalg.stable_mean(run_vox, dim=1, keepdim=True)
 
         run_data_list.append(run_vox)
         run_lengths.append(n_t_run)
@@ -1968,9 +1968,9 @@ def _run_concat_ica(
     t_step = time.time()
     # Centre each timepoint row across voxels: the covariance being eigendecomposed is
     # temporal, over spatially-demeaned data, not a raw cross-product.
-    row_mean = data_tv.mean(dim=1, keepdim=True)
+    row_mean = plinalg.stable_mean(data_tv, dim=1, keepdim=True)
     data_centered = data_tv - row_mean
-    cov_t = (data_centered @ data_centered.T) / float(n_vox_masked)
+    cov_t = plinalg.stable_mm(data_centered, data_centered.T) / float(n_vox_masked)
     evals_t, evecs_t = plinalg.eigh(cov_t)
     _trace_cov = cov_t.cpu().numpy() if getattr(args, "trace", None) else None
     del cov_t
@@ -2656,7 +2656,7 @@ def _temporal_ica_preprocess_runs(
 
         # Per-run temporal mean-center; dual regression demeans
         # again defensively but this keeps the stage-1 concat consistent.
-        run_vox = run_vox - run_vox.mean(dim=1, keepdim=True)
+        run_vox = run_vox - plinalg.stable_mean(run_vox, dim=1, keepdim=True)
 
         run_data_list.append(run_vox.cpu())
         run_lengths.append(n_t_run)
@@ -3181,7 +3181,7 @@ def _run_tensorial_ica(
             run_vox = _check_finite(run_vox, f"run{ri + 1}-post-hp", args.verb >= 1)
 
         # Per-voxel temporal mean-center
-        run_vox = run_vox - run_vox.mean(dim=1, keepdim=True)
+        run_vox = run_vox - plinalg.stable_mean(run_vox, dim=1, keepdim=True)
 
         run_data_list.append(run_vox)
         run_lengths.append(n_t_run)
@@ -3301,9 +3301,9 @@ def _run_tensorial_ica(
     # --- Whitening on spatial concat (same structure as tcat) --------------
     _vsection(args.verb >= 1, "Whitening (joined on spatial concat)")
     t_step = time.time()
-    row_mean = data_tv.mean(dim=1, keepdim=True)
+    row_mean = plinalg.stable_mean(data_tv, dim=1, keepdim=True)
     data_centered = data_tv - row_mean
-    cov_t = (data_centered @ data_centered.T) / float(V_total)
+    cov_t = plinalg.stable_mm(data_centered, data_centered.T) / float(V_total)
     evals_t, evecs_t = plinalg.eigh(cov_t)
     del cov_t
     idx = torch.argsort(evals_t, descending=True)

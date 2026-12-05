@@ -381,8 +381,8 @@ def _shear_resample_fn(
 def _weighted_rms(base: Tensor, source: Tensor, weight: Tensor) -> float:
     """Compute weighted RMS difference between two volumes."""
     diff = base - source
-    w_sum = weight.sum().clamp(min=1e-10)
-    rms = ((weight * diff * diff).sum() / w_sum).sqrt()
+    w_sum = plinalg.stable_sum(weight).clamp(min=1e-10)
+    rms = (plinalg.stable_sum(weight * diff * diff) / w_sum).sqrt()
     return float(rms.item())
 
 
@@ -520,7 +520,7 @@ def _gram_normal_eq(WJ: Tensor, device: torch.device) -> Tensor:
     avoids both consumer-CUDA float64 throughput and MPS's lack of float64.
     """
     WJ64 = WJ.double() if device.type == "cpu" else WJ.detach().cpu().double()
-    return WJ64 @ WJ64.t()
+    return plinalg.stable_mm(WJ64, WJ64.t())
 
 
 def _prepare_normal_solve(
@@ -622,7 +622,7 @@ def gauss_newton_rigid(
             init_rms_out.append(float(((residual * diff).sum() / w_sum).sqrt().item()))
 
         # Right-hand side: J^T W r
-        JtWr = WJ @ residual  # (6,)
+        JtWr = plinalg.stable_mm(WJ, residual[:, None])[:, 0]  # (6,)
 
         dp = _normal_solve(solve_it, JtWr)
         if weight_it is not weight_flat:

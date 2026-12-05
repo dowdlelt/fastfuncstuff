@@ -189,9 +189,11 @@ class FastICA:
         self.mean_ = X.mean(dim=0, keepdim=True)  # (1, V) temporal mean per voxel
         X = X - self.mean_  # temporal demean (column-centre)
 
-        row_mean = X.mean(dim=1, keepdim=True)  # (T, 1) spatial mean per timepoint
+        row_mean = plinalg.stable_mean(X, dim=1, keepdim=True)  # (T, 1) spatial mean per timepoint
         # Memory-efficient: (X-m)(X-m)^T = X@X^T - V*m*m^T
-        cov_t = (X @ X.T - n_features * (row_mean @ row_mean.T)) / float(n_features)
+        cov_t = (plinalg.stable_mm(X, X.T) - n_features * (row_mean @ row_mean.T)) / float(
+            n_features
+        )
 
         # Eigendecomposition in float64 for numerical stability.
         # The (T,T) covariance is tiny; float32 rounding of near-degenerate
@@ -443,7 +445,7 @@ class FastICA:
 
             # 3. Update rule (Symmetric)
             # (g_wx @ X.T) / N -> (n_comp, n_samp) @ (n_samp, n_feat) -> (n_comp, n_feat)
-            term1 = (g_wx @ X.T) * scale
+            term1 = plinalg.stable_mm(g_wx, X.T) * scale
             del g_wx  # free (n_comp, n_samp) before allocating term2
 
             # Term 2: E[g'(w^T x)] w -> g_prime_mean * W
@@ -592,7 +594,7 @@ class FastICA:
                 chunk = min(n_samp, 200_000)
                 sq_sum = torch.zeros(x.shape[0], 1, device=x.device, dtype=x.dtype)
                 for j in range(0, n_samp, chunk):
-                    sq_sum += x[:, j : j + chunk].pow(2).sum(dim=1, keepdim=True)
+                    sq_sum += plinalg.stable_sum(x[:, j : j + chunk].pow(2), dim=1, keepdim=True)
                 g_prime_mean = 1.0 - sq_sum / n_samp
                 return x, g_prime_mean
 
@@ -622,7 +624,7 @@ class FastICA:
                 chunk = min(n_samp, 200_000)
                 sq_sum = torch.zeros(x.shape[0], 1, device=x.device, dtype=x.dtype)
                 for j in range(0, n_samp, chunk):
-                    sq_sum += x[:, j : j + chunk].pow(2).sum(dim=1, keepdim=True)
+                    sq_sum += plinalg.stable_sum(x[:, j : j + chunk].pow(2), dim=1, keepdim=True)
                 g_prime_mean = 3.0 * sq_sum / n_samp
                 x.pow_(3)
                 return x, g_prime_mean
@@ -641,7 +643,7 @@ class FastICA:
                 chunk = min(n_samp, 200_000)
                 x_sum = torch.zeros(x.shape[0], 1, device=x.device, dtype=x.dtype)
                 for j in range(0, n_samp, chunk):
-                    x_sum += x[:, j : j + chunk].sum(dim=1, keepdim=True)
+                    x_sum += plinalg.stable_sum(x[:, j : j + chunk], dim=1, keepdim=True)
                 g_prime_mean = x_sum / n_samp  # E[u], not 2*E[u]
                 x.pow_(2).mul_(3.0)  # g(u) = 3*u^2
                 return x, g_prime_mean
@@ -693,8 +695,8 @@ class FastICA:
         # = sum_t sum_v (mixing_[t, k] * components_[k, v])^2
         # = sum_v (mixing_[:, k]^2.sum()) * (components_[k, v]^2)
         # = (mixing_^2).sum(0) * (components_^2).sum(1)
-        mix_sq_sum = (self.mixing_**2).sum(dim=0)  # (K,)
-        comp_sq_sum = (self.components_**2).sum(dim=1)  # (K,)
+        mix_sq_sum = plinalg.stable_sum(self.mixing_**2, dim=0)  # (K,)
+        comp_sq_sum = plinalg.stable_sum(self.components_**2, dim=1)  # (K,)
         variance_explained = mix_sq_sum * comp_sq_sum
 
         # Compute ratios
@@ -836,8 +838,10 @@ class InfoMaxICA:
         self.mean_ = X.mean(dim=0, keepdim=True)
         X = X - self.mean_
 
-        row_mean = X.mean(dim=1, keepdim=True)
-        cov_t = (X @ X.T - n_features * (row_mean @ row_mean.T)) / float(n_features)
+        row_mean = plinalg.stable_mean(X, dim=1, keepdim=True)
+        cov_t = (plinalg.stable_mm(X, X.T) - n_features * (row_mean @ row_mean.T)) / float(
+            n_features
+        )
 
         # float64 eigh on the CPU: the (T,T) covariance is small and float64
         # runs at 1/64 rate on a consumer card.  Results return to the device.
@@ -1378,7 +1382,7 @@ def _nonlinearity_batch(x: torch.Tensor, fun: str) -> tuple[torch.Tensor, torch.
     def _mean_over_samples(fn) -> torch.Tensor:
         acc = torch.zeros(*x.shape[:-1], 1, device=x.device, dtype=x.dtype)
         for j in range(0, n_samp, chunk):
-            acc += fn(x[..., j : j + chunk]).sum(dim=-1, keepdim=True)
+            acc += plinalg.stable_sum(fn(x[..., j : j + chunk]), dim=-1, keepdim=True)
         return acc / n_samp
 
     if fun == "logcosh":
@@ -1396,7 +1400,7 @@ def _nonlinearity_batch(x: torch.Tensor, fun: str) -> tuple[torch.Tensor, torch.
         return x.pow_(2).mul_(3.0), g_prime_mean
     if fun == "exp":
         ex = torch.exp(-0.5 * x * x)
-        g_prime_mean = ((1.0 - x * x) * ex).mean(dim=-1, keepdim=True)
+        g_prime_mean = plinalg.stable_mean((1.0 - x * x) * ex, dim=-1, keepdim=True)
         return x.mul_(ex), g_prime_mean
     raise ValueError(f"unknown nonlinearity {fun!r}; use logcosh, pow3, cube or exp")
 

@@ -147,7 +147,7 @@ class PCA:
         # Then compute loadings V from V = X^T U S^-1 if needed
         if n_features > 10 * n_samples:  # n_features >> n_samples (typical for fMRI)
             # Covariance approach: SVD on (n_samples, n_samples) instead of (n_samples, n_features)
-            cov = X @ X.T  # (n_samples, n_samples)
+            cov = plinalg.stable_mm(X, X.T)  # (n_samples, n_samples)
             svd_device = cpu_if_mps(self.device, "svd")
             U, S_squared, _ = plinalg.svd(cov.to(svd_device), full_matrices=False)
             U = U.to(self.device)

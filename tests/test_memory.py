@@ -907,3 +907,18 @@ def test_configure_numpy_hugepages_applies_decision(monkeypatch, capsys):
     monkeypatch.setattr(memory_module, "_read_hugepage_free_bytes", lambda: 200 * GB)
     assert memory_module.configure_numpy_hugepages() is None
     assert calls == []
+
+
+def test_nordic_host_batch_fits_long_runs_into_the_ram_budget():
+    """A 1766-frame run on CPU took >60 GB under FFS_MAX_RAM_GB=6 (EPYC 12-05): the
+    batch must shrink until the itemized footprint fits the host budget."""
+    from fastfuncstuff.memory import estimate_nordic_llr_memory, nordic_llr_host_batch
+
+    shape, kernel, gb = (96, 96, 28, 1766), (27, 27, 27), 1024**3
+    b, fits = nordic_llr_host_batch(shape, kernel, 512, 8, 12 * gb)
+    assert fits and 1 <= b < 512
+    assert estimate_nordic_llr_memory(shape, kernel, b, 8)["total"] <= 12 * gb
+    assert estimate_nordic_llr_memory(shape, kernel, b + 1, 8)["total"] > 12 * gb
+    assert nordic_llr_host_batch(shape, kernel, 512, 8, 4 * gb) == (1, False)
+    small = (64, 64, 30, 200)  # a short run fits untouched
+    assert nordic_llr_host_batch(small, (11, 11, 11), 512, 8, 64 * gb) == (512, True)

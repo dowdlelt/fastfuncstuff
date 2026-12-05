@@ -62,6 +62,24 @@ def test_stable_mm_same_at_any_thread_count(restore_threads):
     assert not varied
 
 
+def test_stable_mm_same_at_any_thread_count_for_long_inner_sums(restore_threads):
+    from fastfuncstuff.policy_linalg import stable_mm
+
+    # Many output rows did not protect a product: MKL split a 1769-long inner sum for
+    # 300 x 21 and 1000 x 64 float64 outputs too (deconvolve's X'Y, bench 12-04).
+    torch.manual_seed(0)
+    varied = []
+    for rows, k, cols in ((300, 1769, 21), (1000, 1769, 64), (128, 5000, 2), (64, 1769, 200)):
+        a, b = torch.randn(rows, k, dtype=torch.float64), torch.randn(k, cols, dtype=torch.float64)
+        seen = set()
+        for n in THREADS:
+            torch.set_num_threads(n)
+            seen.add(_digest(stable_mm(a, b)))
+        if len(seen) > 1:
+            varied.append((rows, k, cols))
+    assert not varied
+
+
 def test_small_linalg_same_at_any_thread_count(restore_threads):
     from fastfuncstuff import policy_linalg as plinalg
 
@@ -140,3 +158,96 @@ def test_one_thread_block_gives_the_thread_count_back():
         assert torch.get_num_threads() == 3
     finally:
         torch.set_num_threads(old)
+
+
+def test_fit_glm_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.glm.core import fit_glm
+
+    # ds006947 deconvolve (1769 volumes, 13 TENT knots + polort 7): X'X summed its 1769
+    # rows in thread-dependent order, and iresp moved 3.5% at 2-4 threads (bench 12-04).
+    torch.manual_seed(0)
+    data = torch.randn(300, 1769)
+    design = torch.randn(1769, 13)
+    seen = set()
+    for n in THREADS:
+        torch.set_num_threads(n)
+        out = fit_glm(data, design, tr=0.556, max_poly_degree=7, device=torch.device("cpu"))
+        seen.add(_digest(out.betas))
+    assert len(seen) == 1, seen
+
+
+def test_stable_sum_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.policy_linalg import stable_mean, stable_sum
+
+    # A float32 field-map volume's sum of squares moved at 2 threads and its mean at 6
+    # (ds006947, 12-04): ATen splits a reduction's partial sums by thread count.
+    torch.manual_seed(0)
+    x = torch.rand(28, 96, 96) * 3000
+    seen, plain = set(), set()
+    for n in (1, 2, 3, 4, 6):
+        torch.set_num_threads(n)
+        seen.add((float(stable_sum(x * x)), float(stable_mean(x)), _digest(stable_sum(x, dim=0))))
+        plain.add(float((x * x).sum()))
+    assert len(seen) == 1, seen
+    assert len(plain) > 1  # the test still sees the effect it guards against
+
+
+def test_affine_point_gradient_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.processing.affine import _points_through_matrices
+
+    # ffs_allineate's Adam polish: the matrix gradient sums every match point, and
+    # autograd's (B*3, M) @ (M, 4) GEMM split that sum by thread count, so the CPU fit
+    # moved 0.1% (and its resampled image 2-71%) with -device cpu,N (bench 12-04).
+    g = torch.Generator().manual_seed(0)
+    mats0 = torch.randn(12, 3, 4, generator=g)
+    homog = torch.randn(40000, 4, generator=g)
+    up = torch.randn(12, 40000, 3, generator=g)
+    seen, plain = set(), set()
+    for n in (1, 2, 3, 4, 6):
+        torch.set_num_threads(n)
+        mats = mats0.clone().requires_grad_()
+        (_points_through_matrices(mats, homog) * up).sum().backward()
+        seen.add(_digest(mats.grad))
+        old = mats0.clone().requires_grad_()
+        (torch.einsum("bij,mj->bmi", old, homog) * up).sum().backward()
+        plain.add(_digest(old.grad))
+    assert len(seen) == 1, seen
+    assert len(plain) > 1  # the test still sees the effect it guards against
+
+
+def test_stable_elementwise_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.policy_linalg import stable_elementwise
+
+    # ffs_physio's slice phases: torch.atan2 of a (500, 700) array gave 6 answers over
+    # 1-8 threads (SIMD chunk bodies vs scalar chunk tails, the tails moving with the
+    # thread count, 12-05).
+    g = torch.Generator().manual_seed(0)
+    a, b = torch.randn(500, 700, generator=g), torch.randn(500, 700, generator=g)
+    seen, plain = set(), set()
+    for n in (1, 2, 3, 4, 6, 8):
+        torch.set_num_threads(n)
+        seen.add(_digest(stable_elementwise(torch.atan2, a, b)))
+        plain.add(_digest(torch.atan2(a, b)))
+    assert len(seen) == 1, seen
+    assert len(plain) > 1  # the test still sees the effect it guards against
+
+
+def test_eigh_top_matches_eigh_and_any_thread_count(restore_threads):
+    from fastfuncstuff.policy_linalg import eigh_top
+
+    # ffs_physio's constant-modulus search: a threaded LAPACK eigh of the 1769^2
+    # temporal Gram moved with the thread count; the top-k solver must not, and must
+    # agree with a full eigh.
+    g = torch.Generator().manual_seed(0)
+    a = torch.randn(3000, 800, generator=g, dtype=torch.float64)
+    gram = (a * torch.logspace(0, -2, 800, dtype=torch.float64)).T @ a
+    w_ref, v_ref = torch.linalg.eigh(gram)
+    w_ref, v_ref = w_ref.flip(0)[:20], v_ref.flip(1)[:, :20]
+    seen = set()
+    for n in (1, 2, 3, 4, 6):
+        torch.set_num_threads(n)
+        w, v = eigh_top(gram, 20)
+        seen.add(_digest(v))
+    torch.testing.assert_close(w, w_ref, rtol=1e-10, atol=0)
+    assert (v * v_ref).sum(0).abs().min() > 1 - 1e-10
+    assert len(seen) == 1, seen

@@ -60,6 +60,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.utils import to_linalg_f64
 
 __all__ = [
@@ -165,21 +166,21 @@ def fit_gaussian_gamma_mixture(
         log_norm = torch.logsumexp(stacked, dim=0)  # (K, V)
         resp = torch.exp(stacked - log_norm.unsqueeze(0))  # (3, K, V)
 
-        ll = log_norm.mean(dim=1)
+        ll = plinalg.stable_mean(log_norm, dim=1)
         converged = converged | ((ll - prev_ll).abs() < tol)
         prev_ll = ll
         if bool(converged.all()):
             break
 
         # ---- M step ----
-        nk = resp.sum(dim=2).clamp(min=_EPS)  # (3, K)
+        nk = plinalg.stable_sum(resp, dim=2).clamp(min=_EPS)  # (3, K)
         pi = (nk / float(v)).T.clamp(min=_EPS)
         pi = pi / pi.sum(dim=1, keepdim=True)
 
         r_n, r_p, r_m = resp[0], resp[1], resp[2]
 
-        mu_n = (r_n * x).sum(dim=1, keepdim=True) / nk[0].unsqueeze(1)
-        var_n = (r_n * (x - mu_n) ** 2).sum(dim=1, keepdim=True) / nk[0].unsqueeze(1)
+        mu_n = plinalg.stable_sum(r_n * x, dim=1, keepdim=True) / nk[0].unsqueeze(1)
+        var_n = plinalg.stable_sum(r_n * (x - mu_n) ** 2, dim=1, keepdim=True) / nk[0].unsqueeze(1)
         var_n = var_n.clamp(min=_VAR_FLOOR)
 
         # Tail classes are fitted by moment matching on the side of the map they live on.
@@ -188,9 +189,9 @@ def fit_gaussian_gamma_mixture(
             xs = x if sign > 0 else -x
             pos = (xs > 0).to(x.dtype)
             w = r * pos
-            wn = w.sum(dim=1, keepdim=True).clamp(min=_EPS)
-            m = (w * xs).sum(dim=1, keepdim=True) / wn
-            s = (w * (xs - m) ** 2).sum(dim=1, keepdim=True) / wn
+            wn = plinalg.stable_sum(w, dim=1, keepdim=True).clamp(min=_EPS)
+            m = plinalg.stable_sum(w * xs, dim=1, keepdim=True) / wn
+            s = plinalg.stable_sum(w * (xs - m) ** 2, dim=1, keepdim=True) / wn
 
             # Separation: an activation class must stand clear of the background, or it is
             # just modelling the background a second time.
@@ -282,7 +283,7 @@ def batch_mixture_zscores(
                 "pi_noise": float(fit["pi_noise"][i]),
                 "pi_pos": float(fit["pi_pos"][i]),
                 "pi_neg": float(fit["pi_neg"][i]),
-                "mixing_signal": float(p_signal[i].mean()),
+                "mixing_signal": float(plinalg.stable_mean(p_signal[i])),
                 "converged": bool(fit["converged"][i]),
                 "data_centre": float(fit["centre"][i]),
                 "data_scale": float(fit["scale"][i]),

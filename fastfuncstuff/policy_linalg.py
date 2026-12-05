@@ -54,10 +54,12 @@ _NEVER_SPLIT = {"unique_rows"}
 # Each lane must get a few matrices, or the split is all overhead.
 _MIN_PER_LANE = 4
 # A call that runs natively below this much work (batch x m x n x min(m, n)) runs on
-# one thread: under ~1 ms there, threads buy almost nothing, and MKL threading inside
-# even a (146, 5) SVD changed its bits with the thread count (GitHub issue #3). A
-# split call is one-thread already, so small calls now agree at any thread count.
-_ONE_THREAD_MAX_WORK = 4e6
+# one thread, so its bits do not move with the thread count: MKL threading inside
+# even a (146, 5) SVD changed them (GitHub issue #3), and ffs_ica's (240, 240) eigh
+# moved its components (bench sweep 12-04). Threads buy little here: eigh 240^2
+# 19 vs 8 ms on 1 vs 4 threads, 1000^2 0.20 vs 0.12 s, 1769^2 1.5 vs 1.65 s. Above
+# it they do (a 100000 x 240 SVD 2.8 vs 1.4 s), and such calls are left threaded.
+_ONE_THREAD_MAX_WORK = 1e9
 
 # cuSOLVER's batched SVD is a batched Jacobi only while both sides are <= 32;
 # past that torch loops one gesvd per matrix at 0.4-1 ms each, whatever the
@@ -380,9 +382,11 @@ def _routed(op: str, fn, *args, **kwargs):
     return type(result)([x.to(home) if isinstance(x, torch.Tensor) else x for x in result])
 
 
-# A CPU product with at least this many output rows (and more than one column) gave the
-# same bits at every thread count tried; MKL splits over rows there, never the inner sum.
-_STABLE_ROWS = 64
+# stable_mm cuts the output's long side into at most this many blocks, of at least
+# _MM_MIN_ROWS rows: a function of the shape alone, never of the thread count.
+_MM_BLOCKS = 64
+_MM_MIN_ROWS = 64
+_MM_KSPLIT_MIN = 8192  # one row block with an inner sum this long splits the sum instead
 
 
 @contextmanager
@@ -407,22 +411,228 @@ def _blas_one_thread():
 def stable_mm(a, b):
     """``a @ b`` (2-D) whose CPU result does not depend on the thread count.
 
-    MKL splits the inner sum across threads when the output has few rows (a GEMV, k
-    regressors by V voxels, a whitening group of a few voxels), so those products moved
-    with the thread count and REML betas with them (GitHub issue #3). Instead: a product
-    with many output rows runs as is; one whose columns are the long side runs
-    transposed, so they become the rows; one small both ways is cheap, and runs on one
-    thread. Same arithmetic, no extra precision or copies.
+    MKL splits the inner sum across threads for many shapes, not only few-row ones: 80
+    of 180 float64 shapes tried moved with the thread count, up to 20000 x 5000 @
+    5000 x 64 (6-core Xeon, 12-04), so betas moved with it (GitHub issue #3, the bench
+    thread sweeps). Instead the output's long side is cut into blocks sized by the shape
+    alone, and each block is one single-threaded GEMM, the blocks spread over the lane
+    pool. Every element is then summed by the same kernel in the same order at any
+    thread count. Same arithmetic, no extra precision.
     """
-    if a.device.type != "cpu":
+    if a.device.type != "cpu" or torch.compiler.is_compiling():
         return a @ b
-    rows, cols = a.shape[0], b.shape[1]
-    if rows >= _STABLE_ROWS and cols > 1:
-        return a @ b
-    if cols >= _STABLE_ROWS and rows > 1:
-        return (b.T @ a.T).T
+    if b.shape[1] > a.shape[0]:  # the long side becomes the rows
+        return stable_mm(b.T, a.T).T
+    rows = a.shape[0]
+    step = max(_MM_MIN_ROWS, -(-rows // _MM_BLOCKS))
+    starts = list(range(0, rows, step))
+    if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+        with _blas_one_thread():  # out= has no autograd; same blocks, concatenated
+            return torch.cat([a[i : i + step] @ b for i in starts])
+    inference = torch.is_inference_mode_enabled()
+    lanes = torch.get_num_threads()
+    serial = lanes == 1 or getattr(_in_lane, "active", False)
+    k = a.shape[1]
+    if len(starts) == 1 and k >= _MM_KSPLIT_MIN:
+        # Too few rows to share out (FastICA's (40, V) @ (V, 40) every iteration): cut the
+        # inner sum into _MM_BLOCKS fixed chunks as one batched GEMM -- ATen hands each
+        # batch member to one thread -- and add the partial products in chunk order.
+        n = b.shape[1]
+        step_k = k // _MM_BLOCKS
+        cut = step_k * _MM_BLOCKS
+        a3 = a[:, :cut].reshape(rows, _MM_BLOCKS, step_k).permute(1, 0, 2)
+        parts = torch.bmm(a3, b[:cut].reshape(_MM_BLOCKS, step_k, n))
+        with _blas_one_thread():
+            out = parts.sum(0)
+            if cut < k:
+                out = out + a[:, cut:] @ b[cut:]
+        return out
+    out = torch.empty((rows, b.shape[1]), dtype=torch.result_type(a, b))
+
+    def block(i: int) -> None:
+        with _modes(inference, False):
+            torch.matmul(a[i : i + step], b, out=out[i : i + step])
+
+    if len(starts) == 1 or serial:
+        with _blas_one_thread():
+            for i in starts:
+                block(i)
+    else:
+        list(_lane_pool(lanes).map(block, starts))
+    return out
+
+
+_EW_MIN_BLOCK = 1 << 15  # elements; at most _MM_BLOCKS blocks above that
+
+
+def stable_elementwise(fn, *xs: torch.Tensor) -> torch.Tensor:
+    """``fn(*xs)`` for an elementwise ``fn`` whose CPU result does not depend on the
+    thread count.
+
+    ATen's vectorised kernels (SLEEF ``atan2``, ``exp``, complex ``mul``/``angle``)
+    finish each thread's chunk with scalar code that rounds differently, and the chunk
+    ends move with the thread count: ``atan2`` of a (500, 700) array gave 6 answers over
+    1-8 threads (ffs_physio slice phases, 12-05). Here the flattened inputs are cut into
+    fixed blocks, each run whole on one lane, so every element takes the same path at
+    any count. Lanes and the serial path are both one thread, so a block of any size is
+    computed whole by one thread."""
+    xs = torch.broadcast_tensors(*xs)
+    if (
+        xs[0].device.type != "cpu"
+        or torch.compiler.is_compiling()
+        or (torch.is_grad_enabled() and any(x.requires_grad for x in xs))
+    ):
+        return fn(*xs)
+    flat = [x.reshape(-1) for x in xs]
+    n = flat[0].numel()
+    step = max(_EW_MIN_BLOCK, (-(-n // _MM_BLOCKS) + 4095) // 4096 * 4096)
+    starts = list(range(0, n, step))
     with _blas_one_thread():
-        return a @ b
+        first = fn(*(f[:step] for f in flat))
+    out = torch.empty(n, dtype=first.dtype)
+    out[: first.numel()] = first
+    inference = torch.is_inference_mode_enabled()
+
+    def block(i: int) -> None:
+        with _modes(inference, False):
+            out[i : i + step] = fn(*(f[i : i + step] for f in flat))
+
+    lanes = torch.get_num_threads()
+    rest = starts[1:]
+    if lanes == 1 or getattr(_in_lane, "active", False) or len(rest) < 2:
+        with _blas_one_thread():
+            for i in rest:
+                block(i)
+    else:
+        list(_lane_pool(lanes).map(block, rest))
+    return out.reshape(xs[0].shape)
+
+
+def eigh_top(g: torch.Tensor, k: int, tol: float = 1e-12, max_iter: int = 300):
+    """Top ``k`` eigenpairs of a symmetric PSD ``g`` (n, n), largest first:
+    ``(values (k,), vectors (n, k))``, the same at any CPU thread count.
+
+    A threaded LAPACK eigh tridiagonalises in thread-dependent order (ffs_physio's
+    1769^2 temporal Gram, 12-05). Block subspace iteration with Rayleigh-Ritz on 2k
+    vectors uses only stable_mm and small one-thread factorisations: on that Gram
+    (lam21/lam20 ~ 0.89) it converges in 34 iterations to 2e-15 in the eigenvalues,
+    0.12 s at 6 threads and 0.23 s at 1 against 0.38 s and 0.95 s for a full eigh.
+    Converged means every kept pair's residual |g x - w x| < tol * w_max; otherwise,
+    and for a matrix too small to gain, a full eigh on one thread."""
+    n = g.shape[0]
+    p = min(n, max(2 * k, k + 20))
+    if g.device.type != "cpu" or 3 * p >= n:
+        with _blas_one_thread():
+            w, v = torch.linalg.eigh(g)
+        return w.flip(0)[:k], v.flip(1)[:, :k]
+    gen = torch.Generator().manual_seed(0)
+    v, _ = qr(torch.randn(n, p, generator=gen, dtype=g.dtype))
+    for _ in range(max_iter):
+        gv = stable_mm(g, v)
+        h = stable_mm(v.T, gv)
+        w, u = eigh(0.5 * (h + h.T))
+        w, u = w.flip(0)[:k], u.flip(1)[:, :k]
+        x = stable_mm(v, u)
+        res = (stable_mm(gv, u) - x * w).norm(dim=0).max()
+        if res <= tol * w[0].abs().clamp_min(torch.finfo(g.dtype).tiny):
+            return w, x
+        v, _ = qr(gv)
+    with _blas_one_thread():
+        w, v = torch.linalg.eigh(g)
+    return w.flip(0)[:k], v.flip(1)[:, :k]
+
+
+_BLOCKED_MIN = 1 << 16  # below this a one-thread reduction costs less than the split
+
+
+def _reduce_args(x: torch.Tensor, args, kwargs):
+    """(dim, keepdim, dtype) of a ``sum``/``mean`` call, or None for a form not handled
+    here (a tuple or non-last dim, an unknown keyword)."""
+    if len(args) > 2 or set(kwargs) - {"dim", "keepdim", "dtype"}:
+        return None
+    bound = dict(zip(("dim", "keepdim"), args, strict=False), **kwargs)
+    dim, keepdim, dtype = bound.get("dim"), bool(bound.get("keepdim", False)), bound.get("dtype")
+    if dim is not None and (not isinstance(dim, int) or dim not in (-1, x.dim() - 1)):
+        return None
+    return dim, keepdim, dtype
+
+
+def _blocked_eligible(x: torch.Tensor, red) -> bool:
+    # Decided by shape, dtype and autograd alone -- never the thread count -- so every
+    # thread count takes the same path and gets the same bits.
+    return (
+        red is not None
+        and x.is_floating_point()
+        and x.dim() >= 1
+        and x.numel() >= _BLOCKED_MIN
+        and x.shape[-1] >= 64
+        and not (torch.is_grad_enabled() and x.requires_grad)
+        and not torch.compiler.is_compiling()
+    )
+
+
+def _blocked_last_sum(x: torch.Tensor, dtype) -> torch.Tensor:
+    """Sum over the last axis, parallel and in a fixed order: each row of length C is
+    viewed (no copy) as an (A, B) block with A >= B ~ sqrt(C); ATen splits a reduction
+    across threads by its largest dimension, which here is never the reduced one, so each
+    length-B partial is summed whole by one thread whatever the count. The A partials
+    and the C - A*B tail are then added on one thread."""
+    c = x.shape[-1]
+    xr = x.reshape(-1, c)
+    rows = xr.shape[0]
+    b = math.isqrt(c)
+    a = c // b
+    blocks = xr.as_strided((rows, a, b), (xr.stride(0), b * xr.stride(1), xr.stride(1)))
+    part = blocks.sum(2, dtype=dtype)  # (rows, a), threaded over rows x a
+    with _blas_one_thread():
+        out = part.sum(1)
+        if a * b < c:
+            out = out + xr[:, a * b :].sum(1, dtype=dtype)
+    return out.reshape(x.shape[:-1])
+
+
+def stable_sum(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    """``x.sum(...)`` whose CPU result does not depend on the thread count.
+
+    ATen splits a reduction's partial sums by thread count: a float32 volume's mean
+    moved at 6 threads and its sum of squares at 2 (ds006947 field map, 12-04), and a
+    blipflip scale taken from it moved the whole fit. A full or last-axis sum of a large
+    float tensor runs threaded in fixed-size blocks (:func:`_blocked_last_sum`; 27 us
+    against 18 us for the plain threaded sum of a 258k volume at 6 threads, 51 us on one
+    thread); anything else runs on one thread."""
+    if x.device.type != "cpu":
+        return x.sum(*args, **kwargs)
+    red = _reduce_args(x, args, kwargs)
+    if _blocked_eligible(x, red):
+        dim, keepdim, dtype = red
+        if dim is None:
+            out = _blocked_last_sum(x.reshape(1, -1), dtype).reshape(())
+            return out.reshape((1,) * x.dim()) if keepdim else out
+        out = _blocked_last_sum(x, dtype)
+        return out.unsqueeze(-1) if keepdim else out
+    with _blas_one_thread():
+        return x.sum(*args, **kwargs)
+
+
+def stable_mean(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    """``x.mean(...)`` that does not depend on the thread count (:func:`stable_sum`)."""
+    if x.device.type != "cpu":
+        return x.mean(*args, **kwargs)
+    red = _reduce_args(x, args, kwargs)
+    if _blocked_eligible(x, red):
+        dim = red[0]
+        n = x.numel() if dim is None else x.shape[-1]
+        return stable_sum(x, *args, **kwargs) / n
+    with _blas_one_thread():
+        return x.mean(*args, **kwargs)
+
+
+def stable_var(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    """``x.var(...)`` on one CPU thread (:func:`stable_sum`)."""
+    if x.device.type != "cpu":
+        return x.var(*args, **kwargs)
+    with _blas_one_thread():
+        return x.var(*args, **kwargs)
 
 
 def xt_y(x, y):
