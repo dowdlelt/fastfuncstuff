@@ -79,7 +79,9 @@ def create_parser():
         required=True,
         metavar="SPEC",
         help="Source region: a label/annot/mgz/gii per hemisphere (lh.X found from rh.X and "
-        "back), one file on the merged mesh, or a name in the subject's label/ with -fs_subj",
+        "back), one file on the merged mesh, a name in the subject's label/ with -fs_subj, "
+        "or 'cortex' for every masked vertex (whole-cortex fits: the target then defaults "
+        "to the whole cortex too, each vertex barred from its own neighbourhood)",
     )
     roi = parser.add_argument_group("regions")
     roi.add_argument(
@@ -94,7 +96,7 @@ def create_parser():
         default=None,
         metavar="SPEC",
         help="Target region, as -source; 'cortex' for every masked vertex outside the "
-        "source. Default: cortex",
+        "source (all of them when -source is cortex). Default: cortex",
     )
     roi.add_argument("-target_label", nargs="+", default=None, metavar="L", help="As -source_label")
     roi.add_argument(
@@ -148,6 +150,25 @@ def create_parser():
     )
     model.add_argument(
         "-save_profile", action="store_true", help="Also write the r-by-size profile"
+    )
+    model.add_argument(
+        "-pooling",
+        choices=("auto", "geodesic", "heat"),
+        default="auto",
+        help="How a centre pools its source.  geodesic: Gaussian of exact mesh distance "
+        "(Haak 2013), needs the source-by-source distance matrix.  heat: every centre at "
+        "once by diffusion along the mesh, nothing source-by-source -- a whole hemisphere "
+        "as source.  auto: geodesic while the matrix fits in 2 GB (~23k source vertices)",
+    )
+    model.add_argument(
+        "-exclude_radius",
+        type=float,
+        default=None,
+        metavar="MM",
+        help="Bar each target from centres nearer than MM + 3 sigma, straight-line through "
+        "the volume (the data's own blur and shared voxels across a sulcus would "
+        "otherwise make a vertex's neighbourhood its best CF).  Needs heat pooling.  "
+        "Default: 10 when source and target overlap, else 0",
     )
     fig = parser.add_argument_group("figures")
     fig.add_argument(
@@ -314,8 +335,13 @@ def main(argv: list[str] | None = None) -> int:
             mask &= load_merged_vertex_map(mask_spec, sample) > 0
         # A constant vertex correlates as 0/0; it must never be a source or a target.
         mask &= data.std(1) > 0
-        source = _region(args.source, args.source_label, sample, args.fs_subj) & mask
-        if args.target in (None, "cortex"):
+        if args.source == "cortex":
+            source = mask.copy()
+        else:
+            source = _region(args.source, args.source_label, sample, args.fs_subj) & mask
+        if args.target in (None, "cortex") and args.source == "cortex":
+            target = mask.copy()
+        elif args.target in (None, "cortex"):
             target = mask & ~source
         else:
             target = _region(args.target, args.target_label, sample, args.fs_subj) & mask & ~source
@@ -344,7 +370,8 @@ def main(argv: list[str] | None = None) -> int:
         if order is None:
             order = auto_polort(n * tr) if tr > 0 else 2
         nuisance.append(torch.as_tensor(legendre_polynomials(n, order), dtype=torch.float32))
-    rows = np.r_[s_idx, t_idx]
+    same = np.array_equal(s_idx, t_idx)  # whole-cortex: one copy serves both roles
+    rows = s_idx if same else np.r_[s_idx, t_idx]
     # Projected block by block into one device array: the whole cortex is ~2 GB and
     # a one-shot projection would hold the input, its transpose and the result.
     projected = torch.empty((len(rows), data.shape[1]), dtype=torch.float32, device=device)
@@ -353,14 +380,31 @@ def main(argv: list[str] | None = None) -> int:
         block = torch.as_tensor(data[rows[r0 : r0 + 32768]]).to(device)
         projected[r0 : r0 + len(block)] = project_nuisance_per_run(block, nuisance, run_starts)
     del data, block
-    src_ts, tgt_ts = projected[: len(s_idx)], projected[len(s_idx) :]
+    src_ts = projected[: len(s_idx)]
+    tgt_ts = src_ts if same else projected[len(s_idx) :]
 
+    overlap = bool(np.intersect1d(s_idx, t_idx).size)
+    exclude = args.exclude_radius if args.exclude_radius is not None else (10.0 if overlap else 0.0)
+    pooling = args.pooling
+    if pooling == "auto":
+        pooling = "heat" if (exclude > 0 or 4 * len(s_idx) ** 2 > 2 * 1024**3) else "geodesic"
+    if pooling == "geodesic" and exclude > 0:
+        parser.error("-exclude_radius (and overlapping source and target) need -pooling heat")
     t0 = time.time()
-    distances = roi_distances(vertices, faces, s_idx, limit=TRUNCATE_SIGMAS * hi)
-    if verb:
-        print(f"  geodesic distances across the source: {time.time() - t0:.1f} s")
+    if pooling == "heat":
+        from fastfuncstuff.topography.heat_pooling import HeatPooling
 
-    kw = {"source_group": s_group, "target_group": t_group}
+        distances = HeatPooling(vertices, faces, s_idx, sigmas, device=device)
+    else:
+        distances = roi_distances(vertices, faces, s_idx, limit=TRUNCATE_SIGMAS * hi)
+        if verb:
+            print(f"  geodesic distances across the source: {time.time() - t0:.1f} s")
+    if verb and pooling == "heat":
+        print("  heat pooling over the mesh"
+              + (f", targets barred within {exclude:g} mm + 3 sigma" if exclude else ""))  # fmt: skip
+
+    kw = {"source_group": s_group, "target_group": t_group, "exclude_radius": exclude,
+          "target_positions": vertices[t_idx] if exclude else None}  # fmt: skip
     fit = fit_connective_fields(
         src_ts, tgt_ts, distances, sigmas, device=device, verbose=verb > 0, **kw
     )

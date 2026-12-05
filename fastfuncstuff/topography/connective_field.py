@@ -100,6 +100,11 @@ def _refine_sigma(profile: np.ndarray, sigmas: np.ndarray) -> np.ndarray:
     k = profile.argmax(1)
     out = sigmas[k].astype(np.float64)
     inner = (k > 0) & (k < len(sigmas) - 1)
+    if len(sigmas) >= 3:
+        # A neighbour with no admissible centre (-inf, all excluded) has no parabola.
+        kk = np.clip(k, 1, len(sigmas) - 2)
+        rr = np.arange(len(k))
+        inner &= np.isfinite(profile[rr, kk - 1]) & np.isfinite(profile[rr, kk + 1])
     if len(sigmas) < 3 or not inner.any():
         return out
     rows = np.flatnonzero(inner)
@@ -128,6 +133,8 @@ def fit_connective_fields(
     columns: np.ndarray | None = None,
     device: torch.device | None = None,
     verbose: bool = True,
+    target_positions: np.ndarray | None = None,
+    exclude_radius: float = 0.0,
 ) -> ConnectiveFieldFit:
     """Grid-search a connective field for every target row.
 
@@ -138,8 +145,26 @@ def fit_connective_fields(
     V2 in one hemisphere pools its own V1, not the other one's. ``centres`` limits
     the candidate centres to those source rows (default: all); ``columns`` limits
     the fit to those timepoints (a cross-validation fold's training runs).
+
+    ``distances`` may instead be a :class:`HeatPooling`, which pools every centre
+    at once by diffusion and never forms the distance matrix (whole-hemisphere
+    sources). Only then can ``exclude_radius`` (mm) bar a target from centres
+    nearer than ``exclude_radius + 3 sigma`` to it, measured straight through
+    ``target_positions`` -- through the volume, as the data were sampled, so the
+    two banks of a sulcus that share voxels exclude each other too. A target
+    group of -1 (subcortex) is scored against every group's centres.
     """
     device = device or torch.device("cpu")
+    from fastfuncstuff.topography.heat_pooling import HeatPooling
+
+    if isinstance(distances, HeatPooling):
+        return _fit_heat(distances, source, target, np.asarray(sigmas, np.float64),
+                         source_group=source_group, target_group=target_group, centres=centres,
+                         columns=columns, device=device, verbose=verbose,
+                         target_positions=target_positions,
+                         exclude_radius=exclude_radius)  # fmt: skip
+    if exclude_radius > 0:
+        raise ValueError("exclude_radius needs heat pooling")
     sig = np.asarray(sigmas, np.float64)
     n_sig = len(sig)
     sig_t = torch.as_tensor(sig, dtype=torch.float32, device=device)
@@ -192,7 +217,12 @@ def fit_connective_fields(
                 profile_centre[rows] = torch.where(better, ids[at].T, profile_centre[rows])
             bar.update(nc)
     bar.close()
+    return _finish(profile, profile_centre, sig)
 
+
+def _finish(profile: torch.Tensor, profile_centre: torch.Tensor, sig: np.ndarray):
+    """Best size per target from the per-size profile, refined between grid points."""
+    n_t = profile.shape[0]
     prof = profile.cpu().numpy()
     prof_c = profile_centre.cpu().numpy()
     covered = np.isfinite(prof).any(1)
@@ -208,6 +238,72 @@ def fit_connective_fields(
     )
 
 
+def _fit_heat(pool, source, target, sig, *, source_group, target_group, centres, columns,
+              device, verbose, target_positions, exclude_radius):  # fmt: skip
+    """The grid search of :func:`fit_connective_fields` over heat-pooled centres.
+
+    One level per size: the source smoothed to sigma_j, standardised, and every
+    target block correlated with every admissible centre in one GEMM, keeping the
+    best centre. The (targets x centres) scores are only ever one block deep.
+    """
+    src = torch.as_tensor(source, dtype=torch.float32)
+    pool.bind(src)
+    y_all = _standardised_copy(target, columns, device)
+    n_s = src.shape[0]
+    n_t, n_sig = y_all.shape[0], len(sig)
+    if pool.shape[0] != n_s:
+        raise ValueError(f"heat pooling has {pool.shape[0]} source rows, the source {n_s}")
+    sg = np.zeros(n_s, np.int64) if source_group is None else np.asarray(source_group)
+    tg = np.zeros(n_t, np.int64) if target_group is None else np.asarray(target_group)
+    cand = np.arange(n_s) if centres is None else np.asarray(centres, np.int64)
+    excl = exclude_radius > 0
+    if excl and target_positions is None:
+        raise ValueError("exclude_radius needs target_positions")
+    tpos = torch.as_tensor(target_positions, dtype=torch.float32, device=device) if excl else None
+    cpos_all = torch.as_tensor(pool.positions, dtype=torch.float32, device=device)
+    plan = []
+    for g in np.unique(sg[cand]):
+        c_rows = cand[sg[cand] == g]
+        t_rows = np.flatnonzero((tg == g) | (tg < 0))
+        if len(t_rows):
+            plan.append(
+                (torch.as_tensor(c_rows, device=device), torch.as_tensor(t_rows, device=device))
+            )
+    profile = torch.full((n_t, n_sig), -torch.inf, device=device)
+    profile_centre = torch.zeros((n_t, n_sig), dtype=torch.int64, device=device)
+    total = n_sig * sum(len(t) for _, t in plan)
+    bar = tqdm(total=total, desc="CF heat grid", unit="target", leave=True,
+               disable=not verbose or total < 4096)  # fmt: skip
+    for j, level in pool.levels(src, columns):
+        p = _standardise(level)
+        del level
+        radius = exclude_radius + TRUNCATE_SIGMAS * float(sig[j])
+        for c_rows, t_rows in plan:
+            pc = p[c_rows]
+            cpos = cpos_all[c_rows]
+            nc = len(c_rows)
+            # scores, distances and the mask: ~12 bytes per (target, centre)
+            avail = get_available_memory(device)
+            tc = int(max(64, min(len(t_rows), avail // (2 * 12 * max(nc, 1)))))
+            for t0 in range(0, len(t_rows), tc):
+                rows = t_rows[t0 : t0 + tc]
+                r = y_all[rows] @ pc.T
+                if excl:
+                    assert tpos is not None
+                    r.masked_fill_(torch.cdist(tpos[rows], cpos) < radius, -torch.inf)
+                best, at = r.max(dim=1)
+                del r
+                cur = profile[rows, j]
+                better = best > cur
+                profile[rows, j] = torch.where(better, best, cur)
+                profile_centre[rows, j] = torch.where(better, c_rows[at], profile_centre[rows, j])
+                bar.update(len(rows))
+            del pc
+        del p
+    bar.close()
+    return _finish(profile, profile_centre, sig)
+
+
 def pooled_source(
     source: torch.Tensor | np.ndarray,
     distances: np.ndarray,
@@ -216,14 +312,24 @@ def pooled_source(
     *,
     device: torch.device | None = None,
     chunk: int = 4096,
+    columns: np.ndarray | None = None,
 ) -> torch.Tensor:
     """``(n_targets, T)`` each target's source pooled by its CF, weights summing to one.
 
     In source units, so a fitted beta is a gain. Targets without a fit (centre < 0)
-    get zeros.
+    get zeros. ``columns`` selects timepoints (heat pooling reads them from its
+    bound levels rather than smoothing a copy).
     """
     device = device or torch.device("cpu")
-    s = torch.as_tensor(source, dtype=torch.float32).to(device)
+    from fastfuncstuff.topography.heat_pooling import HeatPooling
+
+    if isinstance(distances, HeatPooling):
+        src = torch.as_tensor(source, dtype=torch.float32)
+        return distances.pooled(src, centre, sigma, columns=columns)
+    s = torch.as_tensor(source, dtype=torch.float32)
+    if columns is not None:
+        s = s[:, torch.as_tensor(columns, device=s.device)]
+    s = s.to(device)
     n_t = len(centre)
     out = torch.zeros((n_t, s.shape[1]), dtype=torch.float32, device=device)
     for t0 in range(0, n_t, chunk):
@@ -268,6 +374,21 @@ def inherit_source_maps(
     out = np.full((len(centre), maps.shape[1]), np.nan)
     ok = centre >= 0
     if not ok.any():
+        return out
+    from fastfuncstuff.topography.heat_pooling import HeatPooling
+
+    if isinstance(distances, HeatPooling):
+        # Weighted mean under the kernel: pool w * map and w, then divide.
+        w = (
+            np.ones(len(maps))
+            if weights is None
+            else np.clip(np.asarray(weights, np.float64), 0, None)
+        )
+        stack = np.c_[w[:, None] * np.nan_to_num(maps), w]
+        pooled = distances.pooled(torch.as_tensor(stack, dtype=torch.float32), centre[ok],
+                                  sigma[ok]).double().cpu().numpy()  # fmt: skip
+        den = pooled[:, -1:]
+        out[ok] = np.where(den > 0, pooled[:, :-1] / np.where(den > 0, den, 1.0), np.nan)
         return out
     d = torch.as_tensor(distances[centre[ok]], dtype=torch.float64)
     w = _cf_weights(d, torch.as_tensor(sigma[ok], dtype=torch.float64)).numpy()
@@ -345,14 +466,13 @@ def fit_gains(
     device = device or torch.device("cpu")
     src = torch.as_tensor(source, dtype=torch.float32)
     tgt = torch.as_tensor(target, dtype=torch.float32)
-    if columns is not None:
-        src = src[:, torch.as_tensor(columns, device=src.device)]
     n_t = tgt.shape[0]
     out = np.full(n_t, np.nan)
-    step = _target_chunk(src.shape[1], device)
+    step = _target_chunk(src.shape[1] if columns is None else len(columns), device)
     for t0 in range(0, n_t, step):
         t1 = min(n_t, t0 + step)
-        p = pooled_source(src, distances, centre[t0:t1], sigma[t0:t1], device=device)
+        p = pooled_source(src, distances, centre[t0:t1], sigma[t0:t1], device=device,
+                          columns=columns)  # fmt: skip
         y = tgt[t0:t1]
         if columns is not None:
             y = y[:, torch.as_tensor(columns, device=y.device)]
@@ -394,15 +514,14 @@ def cross_validate_connective_fields(
         gain = fit_gains(
             source, target, distances, fit.centre, fit.sigma, columns=train, device=device
         )
-        te = torch.as_tensor(test, device=source.device)
-        src_te = source[:, te]
         step = _target_chunk(len(test), device)
         for t0 in range(0, n_t, step):
             t1 = min(n_t, t0 + step)
             g = torch.as_tensor(np.nan_to_num(gain[t0:t1]), dtype=torch.float32, device=device)
             pred = g[:, None] * pooled_source(
-                src_te, distances, fit.centre[t0:t1], fit.sigma[t0:t1], device=device
-            )
+                source, distances, fit.centre[t0:t1], fit.sigma[t0:t1], device=device,
+                columns=test,
+            )  # fmt: skip
             y = target[t0:t1][:, torch.as_tensor(test, device=target.device)].to(device)
             for key, val in (
                 ("res", ((y - pred) ** 2).sum(1)),
