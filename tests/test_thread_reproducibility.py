@@ -230,3 +230,24 @@ def test_stable_elementwise_same_at_any_thread_count(restore_threads):
         plain.add(_digest(torch.atan2(a, b)))
     assert len(seen) == 1, seen
     assert len(plain) > 1  # the test still sees the effect it guards against
+
+
+def test_eigh_top_matches_eigh_and_any_thread_count(restore_threads):
+    from fastfuncstuff.policy_linalg import eigh_top
+
+    # ffs_physio's constant-modulus search: a threaded LAPACK eigh of the 1769^2
+    # temporal Gram moved with the thread count; the top-k solver must not, and must
+    # agree with a full eigh.
+    g = torch.Generator().manual_seed(0)
+    a = torch.randn(3000, 800, generator=g, dtype=torch.float64)
+    gram = (a * torch.logspace(0, -2, 800, dtype=torch.float64)).T @ a
+    w_ref, v_ref = torch.linalg.eigh(gram)
+    w_ref, v_ref = w_ref.flip(0)[:20], v_ref.flip(1)[:, :20]
+    seen = set()
+    for n in (1, 2, 3, 4, 6):
+        torch.set_num_threads(n)
+        w, v = eigh_top(gram, 20)
+        seen.add(_digest(v))
+    torch.testing.assert_close(w, w_ref, rtol=1e-10, atol=0)
+    assert (v * v_ref).sum(0).abs().min() > 1 - 1e-10
+    assert len(seen) == 1, seen

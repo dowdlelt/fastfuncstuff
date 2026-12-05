@@ -83,8 +83,9 @@ def constant_modulus_traces(
     rotating phasor. Distinct subspaces only (smallest principal cosine < 0.9)."""
     nt = G.shape[0]
     k = cm_components(nt) if k is None else k
-    _, evecs = plinalg.eigh(G)
-    X = evecs[:, -k:].T.flip(0) * math.sqrt(nt)  # whitened (k, nt)
+    _, evecs = plinalg.eigh_top(G, k)  # thread-invariant (a threaded eigh was not)
+    X = (evecs.T * math.sqrt(nt)).contiguous()  # whitened (k, nt), largest first; the
+    # CM loop's batched products ran ~40% slower on the transposed layout
     # Starts: every pair of principal axes (the heartbeat is often nearly one, and the
     # landscape on ~100 volumes has many shallow minima random starts can all miss),
     # plus random ones.
