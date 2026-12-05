@@ -125,8 +125,8 @@ def _reduce_to_topk(data: torch.Tensor, k: int) -> torch.Tensor:
     # MIGP's incremental SVD needs float64; MPS has none, so run on CPU and
     # return the reduced result to the original device.
     d64 = to_linalg_f64(data)
-    row_mean = d64.mean(dim=1, keepdim=True)
-    cov = (d64 @ d64.T - V * (row_mean @ row_mean.T)) / float(V)
+    row_mean = plinalg.stable_mean(d64, dim=1, keepdim=True)
+    cov = (plinalg.stable_mm(d64, d64.T) - V * (row_mean @ row_mean.T)) / float(V)
     evals, evecs = plinalg.eigh(cov)
     evecs = evecs.flip(1)[:, :k_eff]
     max_idx = evecs.abs().argmax(dim=0)

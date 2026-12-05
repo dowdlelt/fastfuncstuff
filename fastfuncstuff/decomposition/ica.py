@@ -594,7 +594,7 @@ class FastICA:
                 chunk = min(n_samp, 200_000)
                 sq_sum = torch.zeros(x.shape[0], 1, device=x.device, dtype=x.dtype)
                 for j in range(0, n_samp, chunk):
-                    sq_sum += x[:, j : j + chunk].pow(2).sum(dim=1, keepdim=True)
+                    sq_sum += plinalg.stable_sum(x[:, j : j + chunk].pow(2), dim=1, keepdim=True)
                 g_prime_mean = 1.0 - sq_sum / n_samp
                 return x, g_prime_mean
 
@@ -624,7 +624,7 @@ class FastICA:
                 chunk = min(n_samp, 200_000)
                 sq_sum = torch.zeros(x.shape[0], 1, device=x.device, dtype=x.dtype)
                 for j in range(0, n_samp, chunk):
-                    sq_sum += x[:, j : j + chunk].pow(2).sum(dim=1, keepdim=True)
+                    sq_sum += plinalg.stable_sum(x[:, j : j + chunk].pow(2), dim=1, keepdim=True)
                 g_prime_mean = 3.0 * sq_sum / n_samp
                 x.pow_(3)
                 return x, g_prime_mean
@@ -643,7 +643,7 @@ class FastICA:
                 chunk = min(n_samp, 200_000)
                 x_sum = torch.zeros(x.shape[0], 1, device=x.device, dtype=x.dtype)
                 for j in range(0, n_samp, chunk):
-                    x_sum += x[:, j : j + chunk].sum(dim=1, keepdim=True)
+                    x_sum += plinalg.stable_sum(x[:, j : j + chunk], dim=1, keepdim=True)
                 g_prime_mean = x_sum / n_samp  # E[u], not 2*E[u]
                 x.pow_(2).mul_(3.0)  # g(u) = 3*u^2
                 return x, g_prime_mean
@@ -695,8 +695,8 @@ class FastICA:
         # = sum_t sum_v (mixing_[t, k] * components_[k, v])^2
         # = sum_v (mixing_[:, k]^2.sum()) * (components_[k, v]^2)
         # = (mixing_^2).sum(0) * (components_^2).sum(1)
-        mix_sq_sum = (self.mixing_**2).sum(dim=0)  # (K,)
-        comp_sq_sum = (self.components_**2).sum(dim=1)  # (K,)
+        mix_sq_sum = plinalg.stable_sum(self.mixing_**2, dim=0)  # (K,)
+        comp_sq_sum = plinalg.stable_sum(self.components_**2, dim=1)  # (K,)
         variance_explained = mix_sq_sum * comp_sq_sum
 
         # Compute ratios
@@ -838,8 +838,10 @@ class InfoMaxICA:
         self.mean_ = X.mean(dim=0, keepdim=True)
         X = X - self.mean_
 
-        row_mean = X.mean(dim=1, keepdim=True)
-        cov_t = (X @ X.T - n_features * (row_mean @ row_mean.T)) / float(n_features)
+        row_mean = plinalg.stable_mean(X, dim=1, keepdim=True)
+        cov_t = (plinalg.stable_mm(X, X.T) - n_features * (row_mean @ row_mean.T)) / float(
+            n_features
+        )
 
         # float64 eigh on the CPU: the (T,T) covariance is small and float64
         # runs at 1/64 rate on a consumer card.  Results return to the device.

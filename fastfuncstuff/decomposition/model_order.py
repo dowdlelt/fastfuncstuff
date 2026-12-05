@@ -689,7 +689,7 @@ def parallel_analysis_order(
     n = int(max(T + 1, min(int(n_samples), V)))
     hi = (T - 2) if k_max is None else min(int(k_max), T - 2)
 
-    G = (X.T @ X).cpu().double() / V
+    G = plinalg.stable_mm(X.T, X).cpu().double() / V
     w, U = plinalg.eigh(G)
     observed = w.flip(0).clamp_min(0).numpy()
     U = U.flip(1).to(device, torch.float32)  # (T, T) temporal eigenvectors

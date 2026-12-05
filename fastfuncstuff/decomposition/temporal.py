@@ -328,7 +328,7 @@ def temporal_ica(
     # signal direction. Instead we whiten explicitly (per-channel centering) and
     # reuse only the core solver.
     x = tcs.T.contiguous()  # (K_sica, T_total)
-    x = x - x.mean(dim=1, keepdim=True)
+    x = x - plinalg.stable_mean(x, dim=1, keepdim=True)
     if variance_normalize:
         # Per-run variance normalization (HCP ComputeGroupTICA.m:87): divide each
         # run's block by its own per-component std, then restore the global
@@ -345,7 +345,7 @@ def temporal_ica(
             off += length
 
     # PCA whitening of the channel covariance; keep the top n_components dims.
-    cov = (x @ x.T) / float(t_total)  # (K_sica, K_sica)
+    cov = plinalg.stable_mm(x, x.T) / float(t_total)  # (K_sica, K_sica)
     evals, evecs = plinalg.eigh(to_factor_f64(cov))
     # to_factor_f64 lands on the CPU on Metal and on consumer CUDA cards alike.
     evals = evals.flip(0).to(x)
