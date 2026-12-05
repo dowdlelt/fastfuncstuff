@@ -213,3 +213,20 @@ def test_affine_point_gradient_same_at_any_thread_count(restore_threads):
         plain.add(_digest(old.grad))
     assert len(seen) == 1, seen
     assert len(plain) > 1  # the test still sees the effect it guards against
+
+
+def test_stable_elementwise_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.policy_linalg import stable_elementwise
+
+    # ffs_physio's slice phases: torch.atan2 of a (500, 700) array gave 6 answers over
+    # 1-8 threads (SIMD chunk bodies vs scalar chunk tails, the tails moving with the
+    # thread count, 12-05).
+    g = torch.Generator().manual_seed(0)
+    a, b = torch.randn(500, 700, generator=g), torch.randn(500, 700, generator=g)
+    seen, plain = set(), set()
+    for n in (1, 2, 3, 4, 6, 8):
+        torch.set_num_threads(n)
+        seen.add(_digest(stable_elementwise(torch.atan2, a, b)))
+        plain.add(_digest(torch.atan2(a, b)))
+    assert len(seen) == 1, seen
+    assert len(plain) > 1  # the test still sees the effect it guards against

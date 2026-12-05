@@ -462,6 +462,52 @@ def stable_mm(a, b):
     return out
 
 
+_EW_MIN_BLOCK = 1 << 15  # elements; at most _MM_BLOCKS blocks above that
+
+
+def stable_elementwise(fn, *xs: torch.Tensor) -> torch.Tensor:
+    """``fn(*xs)`` for an elementwise ``fn`` whose CPU result does not depend on the
+    thread count.
+
+    ATen's vectorised kernels (SLEEF ``atan2``, ``exp``, complex ``mul``/``angle``)
+    finish each thread's chunk with scalar code that rounds differently, and the chunk
+    ends move with the thread count: ``atan2`` of a (500, 700) array gave 6 answers over
+    1-8 threads (ffs_physio slice phases, 12-05). Here the flattened inputs are cut into
+    fixed blocks, each run whole on one lane, so every element takes the same path at
+    any count. Lanes and the serial path are both one thread, so a block of any size is
+    computed whole by one thread."""
+    xs = torch.broadcast_tensors(*xs)
+    if (
+        xs[0].device.type != "cpu"
+        or torch.compiler.is_compiling()
+        or (torch.is_grad_enabled() and any(x.requires_grad for x in xs))
+    ):
+        return fn(*xs)
+    flat = [x.reshape(-1) for x in xs]
+    n = flat[0].numel()
+    step = max(_EW_MIN_BLOCK, (-(-n // _MM_BLOCKS) + 4095) // 4096 * 4096)
+    starts = list(range(0, n, step))
+    with _blas_one_thread():
+        first = fn(*(f[:step] for f in flat))
+    out = torch.empty(n, dtype=first.dtype)
+    out[: first.numel()] = first
+    inference = torch.is_inference_mode_enabled()
+
+    def block(i: int) -> None:
+        with _modes(inference, False):
+            out[i : i + step] = fn(*(f[i : i + step] for f in flat))
+
+    lanes = torch.get_num_threads()
+    rest = starts[1:]
+    if lanes == 1 or getattr(_in_lane, "active", False) or len(rest) < 2:
+        with _blas_one_thread():
+            for i in rest:
+                block(i)
+    else:
+        list(_lane_pool(lanes).map(block, rest))
+    return out.reshape(xs[0].shape)
+
+
 _BLOCKED_MIN = 1 << 16  # below this a one-thread reduction costs less than the split
 
 
