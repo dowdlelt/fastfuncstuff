@@ -466,6 +466,14 @@ def stable_mean(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         return x.mean(*args, **kwargs)
 
 
+def stable_var(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    """``x.var(...)`` on one CPU thread (:func:`stable_sum`)."""
+    if x.device.type != "cpu":
+        return x.var(*args, **kwargs)
+    with _blas_one_thread():
+        return x.var(*args, **kwargs)
+
+
 def xt_y(x, y):
     """``x.T @ y.T`` for a design ``x`` (T, k) and voxel rows ``y`` (V, T): shape (k, V),
     computed as ``(y @ x).T`` so the voxels are the rows (:func:`stable_mm`)."""

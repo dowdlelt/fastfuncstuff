@@ -29,6 +29,8 @@ import scipy.linalg
 import torch
 from torch import Tensor
 
+from fastfuncstuff import policy_linalg as plinalg
+
 from .segment import apply_affine_pts, fudge_factor, sample_tpm_prior
 
 # spm_affine_priors.m: mean and inverse covariance of the 6 zoom/shear parameters
@@ -274,7 +276,7 @@ def register_to_tpm(
             q = h1[g] * prior
             sq = q.sum(dim=1, keepdim=True) + eps
             if check:
-                ll1 = float(torch.log(sq).sum())
+                ll1 = float(plinalg.stable_sum(torch.log(sq)))
             h0 = torch.full((256, n_tissue), eps, dtype=torch.float64, device=dev)
             h0.index_add_(0, g, q / sq)
             p_joint = (h0 + eps) / (h0 + eps).sum()
@@ -294,8 +296,9 @@ def register_to_tpm(
         (dy,) = torch.autograd.grad(torch.log(mi).sum(), y)  # (n, 3) = dmi/mi per sample
         xh = torch.cat([s.coords[keep], torch.ones_like(s.coords[keep, :1])], dim=1)
         a = (dy.to(torch.float64)[:, :, None] * xh[:, None, :]).reshape(-1, 12)
-        alpha = (a.T @ a).cpu().numpy()
-        beta = -a.sum(dim=0).cpu().numpy()
+        # Thread-invariant sums over the samples (MKL/ATen split them by thread count).
+        alpha = plinalg.stable_mm(a.T, a).cpu().numpy()
+        beta = -plinalg.stable_sum(a, dim=0).cpu().numpy()
         r = _jacobian_params(tpm_affine, p, subj_affine)
         alpha = r.T @ alpha @ r
         beta = r.T @ beta
@@ -379,9 +382,9 @@ def affine_to_tpm(
     ll3_str = ""
     if coarse.coords.numel() > 0:
         w = coarse.g.to(torch.float64)
-        wsum = float(w.sum())
+        wsum = float(plinalg.stable_sum(w))
         com_ijk = (
-            ((coarse.coords * w[:, None]).sum(dim=0) / wsum).cpu().numpy()
+            (plinalg.stable_sum(coarse.coords * w[:, None], dim=0) / wsum).cpu().numpy()
             if wsum > 0
             else coarse.coords.mean(dim=0).cpu().numpy()
         )
