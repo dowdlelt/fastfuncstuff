@@ -1953,7 +1953,7 @@ def fit_segment(
                 ),
                 wp,
             )
-            nll = -torch.log((tissue_lik[sl] * pw).sum(dim=1).clamp_min(1e-40)).sum()
+            nll = -plinalg.stable_sum(torch.log((tissue_lik[sl] * pw).sum(dim=1).clamp_min(1e-40)))
             if want_grad:
                 nll.backward()
             elif tot is not None:
