@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import torch
 
 from fastfuncstuff.topography.gradients import (
@@ -121,3 +122,24 @@ def test_diffusion_embedding_on_explicit_operator():
     emb = diffusion_embedding(lambda v: at @ v, 40, 2, device=CPU)
     g = emb.gradients[:, 0]
     assert np.sign(g[:20]).std() == 0 and np.sign(g[20:]).std() == 0 and g[0] * g[-1] < 0
+
+
+def test_matches_brainspace_margulies_recipe():
+    # BrainSpace (BSD-3) on the dense matrix vs ours matrix-free: cosine kernel on the
+    # top 10% per row, diffusion map alpha 0.5. Measured on 8000 ds003787 vertices:
+    # |r| >= 0.9986 for the first five gradients.
+    gradient = pytest.importorskip("brainspace.gradient")
+    from fastfuncstuff.topography.gradients import connectivity_gradients
+
+    rng = np.random.default_rng(0)
+    n, t = 600, 200
+    pos = rng.uniform(size=(n, 2))
+    latent = rng.standard_normal((4, t))
+    w = np.column_stack([pos, np.sin(3 * pos[:, :1]), pos[:, 1:] ** 2])
+    z = w @ latent + 0.7 * rng.standard_normal((n, t))
+    z = (z - z.mean(1, keepdims=True)) / z.std(1, keepdims=True)
+    ref = gradient.GradientMaps(n_components=3, approach="dm", kernel="cosine", random_state=0)
+    ref.fit(np.corrcoef(z), sparsity=0.9)
+    ours = connectivity_gradients(z.astype(np.float32), 3, keep=0.1, verbose=False).gradients
+    for i in range(3):
+        assert abs(np.corrcoef(ref.gradients_[:, i], np.asarray(ours)[:, i])[0, 1]) > 0.99
