@@ -171,6 +171,15 @@ def create_parser():
         "-save_profile", action="store_true", help="Also write the r-by-size profile"
     )
     model.add_argument(
+        "-cross_run",
+        action="store_true",
+        help="Also fit each target run against the NEXT run's source (runs rotated by one): "
+        "only what the stimulus drives survives a change of run, so xrun_r is the "
+        "stimulus-locked coupling and r - xrun_r what is shared within a run beyond it. "
+        "Needs runs of equal length showing the same stimulus sequence (not checked). "
+        "Writes xrun_r, xrun_sigma and xrun_shift (mm between the two fits' centres)",
+    )
+    model.add_argument(
         "-pooling",
         choices=("auto", "geodesic", "heat"),
         default="auto",
@@ -513,12 +522,34 @@ def main(argv: list[str] | None = None) -> int:
         src_ts, tgt_ts, distances, sigmas, device=device, verbose=verb > 0, **kw
     )
     gain = fit_gains(src_ts, tgt_ts, distances, fit.centre, fit.sigma, device=device)
+    xrun = None
+    if args.cross_run:
+        if len(lengths) < 2 or len(set(lengths)) != 1:
+            parser.error("-cross_run needs two or more runs of equal length")
+        # Rolling the target by one run pairs target run k with source run k+1; the
+        # source, and so its bound pooling levels, is unchanged.
+        tgt_x = torch.roll(tgt_ts, shifts=int(lengths[0]), dims=1)
+        xrun = fit_connective_fields(
+            src_ts, tgt_x, distances, sigmas, device=device, verbose=verb > 0, **kw
+        )
+        del tgt_x
 
     maps: dict[str, np.ndarray] = {
         "r": fit.r,
         "sigma": fit.sigma,
         "gain": gain,
     }
+    if xrun is not None:
+        both = (fit.centre >= 0) & (xrun.centre >= 0)
+        pos = vertices[s_idx]
+        shift = np.full(len(fit.r), np.nan)
+        shift[both] = np.linalg.norm(pos[fit.centre[both]] - pos[xrun.centre[both]], axis=1)
+        maps |= {"xrun_r": xrun.r, "xrun_sigma": xrun.sigma, "xrun_shift": shift}
+        if verb:
+            ok = np.isfinite(fit.r) & np.isfinite(xrun.r)
+            print(f"  cross-run: median r {np.median(xrun.r[ok]):.3f} (within-run "
+                  f"{np.median(fit.r[ok]):.3f}), median centre shift "
+                  f"{np.nanmedian(shift):.1f} mm")  # fmt: skip
     folds = run_folds(run_starts, sum(lengths), args.cv)
     if folds:
         held = cross_validate_connective_fields(

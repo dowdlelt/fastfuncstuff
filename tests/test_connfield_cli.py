@@ -22,9 +22,12 @@ def _sheet(nx: int, ny: int):
     return vertices, np.asarray(faces, np.int32)
 
 
-def test_recovers_planted_fields_per_hemisphere(tmp_path):
-    from fastfuncstuff.cli.connfield import main
+def _planted_runs(tmp_path, locked: float = 0.0):
+    """Paired-hemisphere runs whose right-half targets pool known left-half spots.
 
+    ``locked`` is the share of the source's variance that repeats identically in every
+    run, as a stimulus would; the rest is drawn afresh per run.
+    """
     nx, ny, n_tps, n_runs = 24, 14, 120, 3
     v, f = _sheet(nx, ny)
     save_gifti_surface(tmp_path / "mesh.surf.gii", v, f)
@@ -44,8 +47,10 @@ def test_recovers_planted_fields_per_hemisphere(tmp_path):
                            for t in targets])  # fmt: skip
         sigma = np.where(v[targets, 0] < 18, 1.5, 3.0)
         planted[hemi] = (targets, centre, sigma)
+        stim = rng.standard_normal((source.sum(), n_tps))
         for run in range(n_runs):
-            src = smooth[source][:, source] @ rng.standard_normal((source.sum(), n_tps))
+            fresh = rng.standard_normal((source.sum(), n_tps))
+            src = smooth[source][:, source] @ (np.sqrt(locked) * stim + np.sqrt(1 - locked) * fresh)
             series = np.zeros((len(v), n_tps))
             series[source] = src
             w = np.exp(-(d[centre][:, source] ** 2) / (2 * sigma[:, None] ** 2))
@@ -61,6 +66,13 @@ def test_recovers_planted_fields_per_hemisphere(tmp_path):
         save_gifti_data(tmp_path / f"{hemi}.x.shape.gii", v[:, 0], meta=meta)
         save_gifti_data(tmp_path / f"{hemi}.y.shape.gii", v[:, 1], meta=meta)
 
+    return v, runs, planted
+
+
+def test_recovers_planted_fields_per_hemisphere(tmp_path):
+    from fastfuncstuff.cli.connfield import main
+
+    v, runs, planted = _planted_runs(tmp_path)
     out = tmp_path / "out" / "cf"
     rois = str(tmp_path / "lh.rois.shape.gii")
     argv = ["-input", *runs["lh"], "-prefix", str(out), "-source", rois, "-source_label", "1",
@@ -115,3 +127,31 @@ def test_volume_targets_take_the_label_nearest_each_bold_voxel(tmp_path):
     _save_volume_bucket(str(tmp_path / "b.nii.gz"), {"r": np.array([0.5, 0.7])}, flat2, grid)
     out = np.asarray(nib.load(tmp_path / "b.nii.gz").dataobj)
     assert out[2, 1, 1, 0] == np.float32(0.5) and out[4, 3, 2, 0] == np.float32(0.7)
+
+
+def test_cross_run_keeps_only_stimulus_locked_coupling(tmp_path):
+    # Fresh source per run: the within-run fit finds the CF, the rotated-run fit
+    # cannot. A source repeated identically every run: both find the same CF.
+    from fastfuncstuff.cli.connfield import main
+
+    for locked in (0.0, 1.0):
+        d = tmp_path / f"locked{locked:g}"
+        d.mkdir()
+        v, runs, planted = _planted_runs(d, locked)
+        rois = str(d / "lh.rois.shape.gii")
+        out = d / "out" / "cf"
+        argv = ["-input", *runs["lh"], "-prefix", str(out), "-source", rois,
+                "-source_label", "1", "-target", rois, "-target_label", "2",
+                "-sigma_range", "0.5", "6", "12", "-cv", "none", "-cross_run",
+                "-device", "cpu", "-verb", "0"]  # fmt: skip
+        assert main(argv) == 0
+        targets = planted["lh"][0]
+        r = load_gifti_data(f"{out}_r.lh.func.gii")[0][targets]
+        xr = load_gifti_data(f"{out}_xrun_r.lh.func.gii")[0][targets]
+        shift = load_gifti_data(f"{out}_xrun_shift.lh.func.gii")[0][targets]
+        assert np.median(r) > 0.8
+        if locked == 0.0:
+            assert np.median(xr) < 0.4 * np.median(r)
+        else:
+            assert np.median(xr) > 0.9 * np.median(r)
+            assert np.median(shift) <= 1.0
