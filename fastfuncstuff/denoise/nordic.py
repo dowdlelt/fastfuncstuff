@@ -1611,7 +1611,11 @@ def _estimate_nordic_lambda(
     """
     n_patch = int(np.prod(kernel_size))
     # Batched: (10, n_patch, n_timepoints)
-    rnd = torch.randn((10, n_patch, n_timepoints), dtype=torch.float32, device=device)
+    # Seeded on the CPU: unseeded, lambda moved ~0.05% run to run (1417.4 vs 1418.1),
+    # so no two runs of the same input agreed. The CPU stream is the same on every device.
+    gen = torch.Generator().manual_seed(0)
+    rnd = torch.randn((10, n_patch, n_timepoints), dtype=torch.float32, generator=gen)
+    rnd = rnd.to(device)
     svals = plinalg.svdvals(rnd)  # (10, min(n_patch, n_timepoints))
     base = float(svals[:, 0].mean().item())
     if is_complex:
