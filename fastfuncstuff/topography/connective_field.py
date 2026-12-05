@@ -51,8 +51,36 @@ class ConnectiveFieldFit:
 def _standardise(x: torch.Tensor) -> torch.Tensor:
     """Rows to zero mean and unit norm, so a dot product is a correlation."""
     x = x - x.mean(dim=1, keepdim=True)
+    return _unit_rows_(x)
+
+
+def _unit_rows_(x: torch.Tensor) -> torch.Tensor:
     norm = torch.linalg.vector_norm(x, dim=1, keepdim=True)
-    return x / torch.where(norm > 0, norm, torch.ones_like(norm))
+    return x.div_(torch.where(norm > 0, norm, torch.ones_like(norm)))
+
+
+def _standardised_copy(x, columns, device: torch.device) -> torch.Tensor:
+    """One standardised float32 copy of ``x[:, columns]`` on ``device``, never more.
+
+    A whole-cortex target set is ~2 GB on the device; slicing, moving and
+    standardising out of place would hold three or four of it at once.
+    """
+    x = torch.as_tensor(x, dtype=torch.float32)
+    if columns is not None:
+        x = x[:, torch.as_tensor(columns, device=x.device)]  # a copy
+        x = x.to(device)
+    else:
+        moved = x.to(device)
+        x = moved.clone() if moved.data_ptr() == x.data_ptr() else moved
+    x.sub_(x.mean(dim=1, keepdim=True))
+    return _unit_rows_(x)
+
+
+def _rows(t: torch.Tensor, rows: np.ndarray) -> torch.Tensor:
+    """``t[rows]``, as a view when the rows are one contiguous run (no copy)."""
+    if len(rows) and rows[-1] - rows[0] + 1 == len(rows):
+        return t[int(rows[0]) : int(rows[-1]) + 1]
+    return t[torch.as_tensor(rows, device=t.device)]
 
 
 def _weights(d: torch.Tensor, sigmas: torch.Tensor) -> torch.Tensor:
@@ -97,6 +125,7 @@ def fit_connective_fields(
     source_group: np.ndarray | None = None,
     target_group: np.ndarray | None = None,
     centres: np.ndarray | None = None,
+    columns: np.ndarray | None = None,
     device: torch.device | None = None,
     verbose: bool = True,
 ) -> ConnectiveFieldFit:
@@ -107,14 +136,15 @@ def fit_connective_fields(
     (n_source, n_source) geodesic matrix, ``inf`` where unreachable. A centre is only
     scored against targets of the same group (hemisphere) when groups are given:
     V2 in one hemisphere pools its own V1, not the other one's. ``centres`` limits
-    the candidate centres to those source rows (default: all).
+    the candidate centres to those source rows (default: all); ``columns`` limits
+    the fit to those timepoints (a cross-validation fold's training runs).
     """
     device = device or torch.device("cpu")
     sig = np.asarray(sigmas, np.float64)
     n_sig = len(sig)
     sig_t = torch.as_tensor(sig, dtype=torch.float32, device=device)
-    s_all = _standardise(torch.as_tensor(source, dtype=torch.float32).to(device))
-    y_all = _standardise(torch.as_tensor(target, dtype=torch.float32).to(device))
+    s_all = _standardised_copy(source, columns, device)
+    y_all = _standardised_copy(target, columns, device)
     n_s, n_time = s_all.shape
     n_t = y_all.shape[0]
     if distances.shape != (n_s, n_s):
@@ -125,7 +155,6 @@ def fit_connective_fields(
 
     profile = torch.full((n_t, n_sig), -torch.inf, device=device)
     profile_centre = torch.zeros((n_t, n_sig), dtype=torch.int64, device=device)
-    avail = get_available_memory(device)
     groups = [g for g in np.unique(tg) if (sg[cand] == g).any()]
     total = sum(int((sg[cand] == g).sum()) for g in groups)
     bar = tqdm(
@@ -134,11 +163,13 @@ def fit_connective_fields(
     for g in groups:
         s_rows = np.flatnonzero(sg == g)
         c_rows = cand[sg[cand] == g]
-        t_rows = torch.as_tensor(np.flatnonzero(tg == g), device=device)
-        s_g = s_all[torch.as_tensor(s_rows, device=device)]
-        y_g = y_all[t_rows]
-        n_tg = len(t_rows)
+        t_np = np.flatnonzero(tg == g)
+        t_rows = torch.as_tensor(t_np, device=device)
+        s_g = _rows(s_all, s_rows)
+        y_g = _rows(y_all, t_np)
+        n_tg = len(t_np)
         t_chunk = min(n_tg, 65536)
+        avail = get_available_memory(device)
         per_centre = bytes_per_centre_connective_field(len(s_rows), n_time, n_sig, t_chunk)
         c_chunk = int(max(1, min(len(c_rows), avail // max(per_centre, 1))))
         # Distances between this group's centres and its source rows only: the
@@ -272,3 +303,123 @@ def inherited_prf_size(
     var_x = m[:, 2] - m[:, 0] ** 2
     var_y = m[:, 3] - m[:, 1] ** 2
     return np.sqrt(np.clip(m[:, 4] + 0.5 * (var_x + var_y), 0, None))
+
+
+@dataclass
+class HeldOut:
+    """Out-of-sample quality of the CF model, over every held-out fold."""
+
+    r2: np.ndarray  # (n_targets,) 1 - SS_res / SS_tot of the pooled source, gain from training
+    r: np.ndarray  # (n_targets,) correlation of the held-out prediction with the data
+
+
+def run_folds(run_starts: Sequence[int], n_time: int, scheme: str) -> list[np.ndarray]:
+    """Held-out timepoint indices per fold: ``loro`` (one run each) or ``halves`` (odd/even runs)."""
+    ends = [*run_starts[1:], n_time]
+    runs = [np.arange(a, b) for a, b in zip(run_starts, ends, strict=True)]
+    if len(runs) < 2 or scheme == "none":
+        return []
+    if scheme == "loro":
+        return runs
+    if scheme == "halves":
+        return [np.concatenate(runs[0::2]), np.concatenate(runs[1::2])]
+    raise ValueError(f"unknown cross-validation scheme {scheme!r}")
+
+
+def _target_chunk(n_time: int, device: torch.device) -> int:
+    """Targets per streamed block: pooled source, data, prediction and products (float32)."""
+    return int(max(256, get_available_memory(device) // (4 * 6 * max(n_time, 1))))
+
+
+def fit_gains(
+    source: torch.Tensor | np.ndarray,
+    target: torch.Tensor | np.ndarray,
+    distances: np.ndarray,
+    centre: np.ndarray,
+    sigma: np.ndarray,
+    *,
+    columns: np.ndarray | None = None,
+    device: torch.device | None = None,
+) -> np.ndarray:
+    """Least-squares gain of each target on its pooled source, streamed over targets."""
+    device = device or torch.device("cpu")
+    src = torch.as_tensor(source, dtype=torch.float32)
+    tgt = torch.as_tensor(target, dtype=torch.float32)
+    if columns is not None:
+        src = src[:, torch.as_tensor(columns, device=src.device)]
+    n_t = tgt.shape[0]
+    out = np.full(n_t, np.nan)
+    step = _target_chunk(src.shape[1], device)
+    for t0 in range(0, n_t, step):
+        t1 = min(n_t, t0 + step)
+        p = pooled_source(src, distances, centre[t0:t1], sigma[t0:t1], device=device)
+        y = tgt[t0:t1]
+        if columns is not None:
+            y = y[:, torch.as_tensor(columns, device=y.device)]
+        y = y.to(device)
+        pp = (p * p).sum(1)
+        g = (p * y).sum(1) / pp.clamp_min(torch.finfo(p.dtype).tiny)
+        out[t0:t1] = torch.where(pp > 0, g, torch.nan).cpu().numpy()
+    return out
+
+
+def cross_validate_connective_fields(
+    source: torch.Tensor,
+    target: torch.Tensor,
+    distances: np.ndarray,
+    sigmas: Sequence[float] | np.ndarray,
+    folds: list[np.ndarray],
+    *,
+    device: torch.device | None = None,
+    verbose: bool = True,
+    **fit_kwargs,
+) -> HeldOut:
+    """Refit on all runs but one fold, predict the fold, pool the errors.
+
+    Fold-local throughout: the grid search, the size refinement and the gain all
+    see only the training runs. Nuisance must already have been removed run by run,
+    which is fold-safe because each run's projection uses only that run. The
+    held-out pass streams targets in blocks, so a whole-cortex target set never
+    needs more than the one standardised copy the grid search holds.
+    """
+    device = device or torch.device("cpu")
+    n_t, n_time = target.shape
+    acc = {k: np.zeros(n_t) for k in ("res", "tot", "xy", "xx", "yy")}
+    for k, test in enumerate(folds):
+        train = np.setdiff1d(np.arange(n_time), test)
+        fit = fit_connective_fields(
+            source, target, distances, sigmas, columns=train, device=device, verbose=False,
+            **fit_kwargs,
+        )  # fmt: skip
+        gain = fit_gains(
+            source, target, distances, fit.centre, fit.sigma, columns=train, device=device
+        )
+        te = torch.as_tensor(test, device=source.device)
+        src_te = source[:, te]
+        step = _target_chunk(len(test), device)
+        for t0 in range(0, n_t, step):
+            t1 = min(n_t, t0 + step)
+            g = torch.as_tensor(np.nan_to_num(gain[t0:t1]), dtype=torch.float32, device=device)
+            pred = g[:, None] * pooled_source(
+                src_te, distances, fit.centre[t0:t1], fit.sigma[t0:t1], device=device
+            )
+            y = target[t0:t1][:, torch.as_tensor(test, device=target.device)].to(device)
+            for key, val in (
+                ("res", ((y - pred) ** 2).sum(1)),
+                ("tot", (y * y).sum(1)),
+                ("xy", (pred * y).sum(1)),
+                ("xx", (pred * pred).sum(1)),
+                ("yy", (y * y).sum(1)),
+            ):
+                acc[key][t0:t1] += val.double().cpu().numpy()
+        if verbose:
+            print(f"  CV fold {k + 1}/{len(folds)} done")
+    # Data are mean-free within each run after the nuisance projection, so these
+    # uncentred sums are the centred ones.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r2 = 1 - acc["res"] / acc["tot"]
+        r = acc["xy"] / np.sqrt(acc["xx"] * acc["yy"])
+    bad = acc["tot"] <= 0
+    r2[bad] = np.nan
+    r[bad] = np.nan
+    return HeldOut(r2=r2, r=r)

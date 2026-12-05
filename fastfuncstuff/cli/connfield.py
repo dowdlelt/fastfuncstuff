@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""ffs_connfield -- connective-field models on the cortical surface (Haak et al. 2013).
+
+Each target vertex is modelled as a Gaussian pool of a source region's activity,
+the Gaussian laid along the source cortex. The fitted centre and size say where in
+the source a target vertex draws from and over how many mm; with a pRF map of the
+source, the centre carries its visual-field position over to the target, so
+retinotopy can be read from data without a mapping stimulus.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter
+
+_EPILOG = """\
+examples:
+  # V1 -> V2/V3 on fmriprep-style per-hemisphere surface runs (partners found by name)
+  ffs_connfield -input run-0{1,2,3}.lh.func.gii -prefix cf/sub01 \\
+      -source lh.ROIs_V1-4.mgz -source_label 1 \\
+      -target lh.ROIs_V1-4.mgz -target_label 2 3
+
+  # Inherit the V1 pRF map: positions, eccentricity, angle and a CF-implied pRF size
+  ffs_connfield ... -source_prf x=lh.x.mgz y=lh.y.mgz sigma=lh.sigma.mgz weight=lh.vexpl.mgz
+
+  # Volumes already in register with a FreeSurfer subject: sample the ribbon first
+  ffs_connfield -input rest_run-0*.nii.gz -fs_subj sub01 -prefix cf/rest \\
+      -source V1_exvivo.thresh -target cortex
+
+outputs (one .lh / .rh GIfTI pair per map, zero outside the targets):
+  {prefix}_r          correlation of the target with its best pooled source
+  {prefix}_sigma      CF size, mm of source cortex (refined between grid sizes)
+  {prefix}_centre     the source vertex the CF is centred on (that hemisphere's numbering)
+  {prefix}_gain       regression gain of the target on its pooled source
+  {prefix}_cv_r2      held-out R^2 (-cv), the honest measure of fit; r is optimistic
+  {prefix}_cv_r       held-out correlation
+  with -source_prf:   _x _y _ecc _angle (degrees, atan2(y, x)) and _prf_sigma
+  {prefix}_profile    with -save_profile: best r at every grid size, one column each
+
+notes:
+  * Shared noise inflates CF size. Global signal, motion and physiology are common
+    to the whole source, and a large Gaussian averages it best, so sizes grow and
+    centres blur when the data are not cleaned. Compare -cv_r2 between denoising
+    choices rather than trusting r.
+  * r is the maximum over every candidate and is optimistic: with thousands of
+    centres some correlation is always found. -cv_r2 above zero is the referee.
+  * A CF centre is only searched in the target's own hemisphere unless -cross_hemi.
+"""
+
+
+def create_parser():
+    from fastfuncstuff.cli_utils import (
+        add_device_arg,
+        add_hemi_pairing_args,
+        add_ribbon_sampling_args,
+        add_verbose_arg,
+    )
+
+    parser = FfsArgumentParser(
+        description="ffs_connfield - connective-field models: target vertices as Gaussian "
+        "pools of a source region, laid along the cortex.",
+        epilog=_EPILOG,
+        formatter_class=FfsHelpFormatter,
+    )
+    req = parser.add_argument_group("required arguments")
+    req.add_argument(
+        "-input", nargs="+", required=True, help="Surface (GIfTI) runs, or volumes with -fs_subj"
+    )
+    req.add_argument("-prefix", required=True, help="Output prefix")
+    req.add_argument(
+        "-source",
+        required=True,
+        metavar="SPEC",
+        help="Source region: a label/annot/mgz/gii per hemisphere (lh.X found from rh.X and "
+        "back), one file on the merged mesh, or a name in the subject's label/ with -fs_subj",
+    )
+    roi = parser.add_argument_group("regions")
+    roi.add_argument(
+        "-source_label",
+        nargs="+",
+        default=None,
+        metavar="L",
+        help="Keep only these values (or annot names) of -source. Default: every nonzero",
+    )
+    roi.add_argument(
+        "-target",
+        default=None,
+        metavar="SPEC",
+        help="Target region, as -source; 'cortex' for every masked vertex outside the "
+        "source. Default: cortex",
+    )
+    roi.add_argument("-target_label", nargs="+", default=None, metavar="L", help="As -source_label")
+    roi.add_argument(
+        "-mask",
+        default=None,
+        help="Vertex mask; vertices outside it are neither source nor target. Default: the "
+        "sampled ribbon's coverage mask when there is one",
+    )
+    roi.add_argument(
+        "-source_prf",
+        nargs="+",
+        default=None,
+        metavar="KEY=FILE",
+        help="Source pRF maps to inherit: x= and y= (degrees) are required; sigma= adds the "
+        "CF-implied pRF size; weight= (e.g. variance explained) down-weights unreliable "
+        "source vertices in the average",
+    )
+    model = parser.add_argument_group("model")
+    model.add_argument(
+        "-sigma_range",
+        nargs=3,
+        type=float,
+        default=[0.5, 20.0, 20],
+        metavar=("LO", "HI", "N"),
+        help="CF sizes searched, mm, log-spaced. The low end is about one vertex of a "
+        "FreeSurfer mesh; raise HI for areas far up the hierarchy",
+    )
+    model.add_argument(
+        "-polort",
+        type=int,
+        default=None,
+        help="Legendre drift order per run. Default: 1 + floor(run duration / 150 s)",
+    )
+    model.add_argument(
+        "-tr",
+        type=float,
+        default=None,
+        help="TR in seconds, for the default -polort. Default: the input metadata",
+    )
+    model.add_argument(
+        "-cv",
+        choices=["loro", "halves", "none"],
+        default="loro",
+        help="Held-out evaluation: leave-one-run-out, odd/even halves, or none. Each fold "
+        "is a full refit",
+    )
+    model.add_argument(
+        "-cross_hemi",
+        action="store_true",
+        help="Let a CF centre sit in either hemisphere's source (off: same hemisphere only)",
+    )
+    model.add_argument(
+        "-save_profile", action="store_true", help="Also write the r-by-size profile"
+    )
+    proc = parser.add_argument_group("processing")
+    add_device_arg(proc)
+    add_verbose_arg(proc, default=1)
+    surf = parser.add_argument_group("surface input")
+    add_ribbon_sampling_args(surf, tool="the connective-field fit")
+    add_hemi_pairing_args(surf, tool="the connective-field fit")
+    return parser
+
+
+def _select(values: np.ndarray, names: dict[int, str], wanted: list[str] | None) -> np.ndarray:
+    if not wanted:
+        return values > 0
+    keep = []
+    by_name = {v.lower(): k for k, v in names.items()}
+    for w in wanted:
+        if w.lstrip("-").isdigit():
+            keep.append(int(w))
+        elif w.lower() in by_name:
+            keep.append(by_name[w.lower()])
+        else:
+            raise ValueError(f"label {w!r} not found (have: {', '.join(names.values()) or 'ints'})")
+    return np.isin(values, keep)
+
+
+def _region(spec: str, labels: list[str] | None, sample, subject: str | None) -> np.ndarray:
+    from fastfuncstuff.processing.ribbon_sample import load_merged_vertex_map
+    from fastfuncstuff.surface.labels import read_labels
+
+    path = spec
+    if not os.path.exists(spec) and subject:
+        from fastfuncstuff.processing.surface_projection import resolve_subject
+        from fastfuncstuff.surface.labels import roi_files
+
+        found = roi_files([spec], "lh", resolve_subject(subject))
+        if not found:
+            raise FileNotFoundError(f"{spec}: no such file, nor lh.{spec} in {subject}/label")
+        path = found[0]
+    values = load_merged_vertex_map(path, sample, labels=True)
+    names = {}
+    if path.endswith(".annot"):
+        names = read_labels(path)[1]
+    return _select(values, names, labels)
+
+
+def _output_meta(sample, run_meta: dict[str, str], out_dir: Path) -> dict[str, str]:
+    """The merged-mesh metadata of the runs, with geometry pointers valid from ``out_dir``."""
+    from fastfuncstuff.processing.ribbon_sample import MERGED_HEMIS_KEY
+
+    run_dir = Path(sample.runs[0]).resolve().parent
+    bounds = []
+    for part in sample.hemis:
+        part = dict(part)
+        if part.get("geometry"):
+            part["geometry"] = os.path.relpath(run_dir / part["geometry"], out_dir.resolve())
+        bounds.append(part)
+    keep = ("mesh_fingerprint", "space", "subject")
+    meta = {k: v for k, v in run_meta.items() if k in keep}
+    meta[MERGED_HEMIS_KEY] = json.dumps(bounds)
+    return meta
+
+
+def main(argv: list[str] | None = None) -> int:
+    import torch
+
+    from fastfuncstuff.cli_utils import (
+        pair_hemisphere_inputs,
+        parse_prefix,
+        remove_hemi_merge,
+        sample_input_to_ribbon,
+        setup_device,
+        split_ribbon_outputs,
+    )
+    from fastfuncstuff.design.builder import legendre_polynomials
+    from fastfuncstuff.design.polort import auto_polort
+    from fastfuncstuff.design.prf import project_nuisance_per_run
+    from fastfuncstuff.io.gifti import (
+        gifti_header,
+        load_gifti_data,
+        load_gifti_surface,
+        save_gifti_data,
+    )
+    from fastfuncstuff.processing.ribbon_sample import load_merged_vertex_map
+    from fastfuncstuff.surface.geodesic import roi_distances
+    from fastfuncstuff.topography.connective_field import (
+        TRUNCATE_SIGMAS,
+        cross_validate_connective_fields,
+        fit_connective_fields,
+        fit_gains,
+        inherit_source_maps,
+        inherited_prf_size,
+        run_folds,
+    )
+
+    parser = create_parser()
+    args = parser.parse_args(argv)
+    verb = args.verb
+    t_start = time.time()
+    stem = parse_prefix(args.prefix).stem
+    out_dir = Path(stem).parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lo, hi, n_sig = args.sigma_range
+    if not (0 < lo < hi) or n_sig < 1:
+        parser.error("-sigma_range needs 0 < LO < HI and N >= 1")
+    sigmas = np.geomspace(lo, hi, int(n_sig))
+    prf_maps = {}
+    for item in args.source_prf or []:
+        key, _, path = item.partition("=")
+        if key not in ("x", "y", "sigma", "weight") or not path:
+            parser.error(f"-source_prf {item!r}: expected x=, y=, sigma= or weight=FILE")
+        prf_maps[key] = path
+    if prf_maps and not {"x", "y"} <= set(prf_maps):
+        parser.error("-source_prf needs both x= and y=")
+
+    # tf32 off: neighbouring centres differ in r by less than TF32's rounding, which
+    # would make the chosen centre jitter between them.
+    device = setup_device(args.device, tf32=False)
+    sample = sample_input_to_ribbon(args, parser, args.input, stem, device=device)
+    merged_here = False
+    if sample is None:
+        sample = pair_hemisphere_inputs(args, parser, args.input, stem, mask=args.mask)
+        merged_here = sample is not None and not args.hemi_dir
+    if sample is None:
+        parser.error("-input must be surface runs on a merged mesh: per-hemisphere GIfTI "
+                     "(partners found by name), or volumes with -fs_subj")  # fmt: skip
+    if not sample.geometry:
+        parser.error("no mesh found beside the surface runs: their metadata must name a geometry")
+
+    try:
+        vertices, faces, _ = load_gifti_surface(sample.geometry)
+        run_meta = gifti_header(sample.runs[0]).meta
+        series = [np.asarray(load_gifti_data(run)[0], np.float32) for run in sample.runs]
+        n_vertices = series[0].shape[0]
+        lengths = [s.shape[1] for s in series]
+        run_starts = list(np.cumsum([0, *lengths[:-1]]))
+        data = np.concatenate(series, axis=1)
+        del series
+
+        mask = np.ones(n_vertices, bool)
+        mask_spec = args.mask or sample.mask
+        if mask_spec:
+            mask &= load_merged_vertex_map(mask_spec, sample) > 0
+        # A constant vertex correlates as 0/0; it must never be a source or a target.
+        mask &= data.std(1) > 0
+        source = _region(args.source, args.source_label, sample, args.fs_subj) & mask
+        if args.target in (None, "cortex"):
+            target = mask & ~source
+        else:
+            target = _region(args.target, args.target_label, sample, args.fs_subj) & mask & ~source
+        prf = {k: load_merged_vertex_map(p, sample) for k, p in prf_maps.items()}
+    except (FileNotFoundError, ValueError) as error:
+        parser.error(str(error))
+    s_idx, t_idx = np.flatnonzero(source), np.flatnonzero(target)
+    if len(s_idx) == 0 or len(t_idx) == 0:
+        parser.error(f"empty region: {len(s_idx)} source and {len(t_idx)} target vertices")
+
+    hemi_of = np.zeros(n_vertices, np.int64)
+    for k, part in enumerate(sample.hemis):
+        hemi_of[int(part["start"]) : int(part["stop"])] = k
+    s_group = None if args.cross_hemi else hemi_of[s_idx]
+    t_group = None if args.cross_hemi else hemi_of[t_idx]
+    if verb:
+        print(f"[ffs_connfield] {len(s_idx)} source, {len(t_idx)} target vertices, "
+              f"{len(lengths)} run(s), {sum(lengths)} timepoints, {len(sigmas)} sizes "
+              f"{lo:g}-{hi:g} mm, device {device}")  # fmt: skip
+
+    # Drift out run by run, before anything is compared across runs or folds.
+    tr = args.tr or float(run_meta.get("TR_seconds", 0) or 0)
+    nuisance = []
+    for n in lengths:
+        order = args.polort
+        if order is None:
+            order = auto_polort(n * tr) if tr > 0 else 2
+        nuisance.append(torch.as_tensor(legendre_polynomials(n, order), dtype=torch.float32))
+    rows = np.r_[s_idx, t_idx]
+    # Projected block by block into one device array: the whole cortex is ~2 GB and
+    # a one-shot projection would hold the input, its transpose and the result.
+    projected = torch.empty((len(rows), data.shape[1]), dtype=torch.float32, device=device)
+    nuisance = [q.to(device) for q in nuisance]
+    for r0 in range(0, len(rows), 32768):
+        block = torch.as_tensor(data[rows[r0 : r0 + 32768]]).to(device)
+        projected[r0 : r0 + len(block)] = project_nuisance_per_run(block, nuisance, run_starts)
+    del data, block
+    src_ts, tgt_ts = projected[: len(s_idx)], projected[len(s_idx) :]
+
+    t0 = time.time()
+    distances = roi_distances(vertices, faces, s_idx, limit=TRUNCATE_SIGMAS * hi)
+    if verb:
+        print(f"  geodesic distances across the source: {time.time() - t0:.1f} s")
+
+    kw = {"source_group": s_group, "target_group": t_group}
+    fit = fit_connective_fields(
+        src_ts, tgt_ts, distances, sigmas, device=device, verbose=verb > 0, **kw
+    )
+    gain = fit_gains(src_ts, tgt_ts, distances, fit.centre, fit.sigma, device=device)
+
+    maps: dict[str, np.ndarray] = {
+        "r": fit.r,
+        "sigma": fit.sigma,
+        "gain": gain,
+    }
+    folds = run_folds(run_starts, sum(lengths), args.cv)
+    if folds:
+        held = cross_validate_connective_fields(
+            src_ts, tgt_ts, distances, sigmas, folds, device=device, verbose=verb > 1, **kw
+        )
+        maps["cv_r2"], maps["cv_r"] = held.r2, held.r
+    elif args.cv != "none" and verb:
+        print("  -cv skipped: one run gives no held-out data")
+
+    # Centre as a vertex number of its own hemisphere's mesh, which is what any
+    # viewer of the split .lh/.rh files can look up.
+    centre_vertex = s_idx[np.maximum(fit.centre, 0)]
+    starts = np.array([int(p["start"]) for p in sample.hemis])
+    maps["centre"] = np.where(fit.centre >= 0, centre_vertex - starts[hemi_of[centre_vertex]], -1)
+    if prf:
+        w = prf["weight"][s_idx] if "weight" in prf else None
+        xy = inherit_source_maps(
+            np.c_[prf["x"][s_idx], prf["y"][s_idx]], distances, fit.centre, fit.sigma, w
+        )
+        maps["x"], maps["y"] = xy[:, 0], xy[:, 1]
+        maps["ecc"] = np.hypot(xy[:, 0], xy[:, 1])
+        maps["angle"] = np.degrees(np.arctan2(xy[:, 1], xy[:, 0]))
+        if "sigma" in prf:
+            maps["prf_sigma"] = inherited_prf_size(
+                prf["x"][s_idx], prf["y"][s_idx], prf["sigma"][s_idx], distances, fit.centre,
+                fit.sigma, w,
+            )  # fmt: skip
+
+    meta = _output_meta(sample, run_meta, out_dir)
+    meta["tool"] = "ffs_connfield"
+    meta["source"] = args.source
+    for name, values in maps.items():
+        full = np.zeros(n_vertices, np.float32)
+        full[t_idx] = np.nan_to_num(np.asarray(values, np.float64), nan=0.0)
+        save_gifti_data(f"{stem}_{name}.func.gii", full, meta=meta, time_series=False)
+    if args.save_profile:
+        full = np.zeros((n_vertices, len(sigmas)), np.float32)
+        full[t_idx] = np.nan_to_num(fit.profile, neginf=0.0)
+        save_gifti_data(f"{stem}_profile.func.gii", full, meta=meta, time_series=False)
+    (Path(f"{stem}_sigmas.1D")).write_text("\n".join(f"{s:.6g}" for s in sigmas) + "\n")
+    split_ribbon_outputs(stem, verbose=verb > 1)
+    if merged_here:
+        remove_hemi_merge(sample, verbose=verb > 1)
+
+    if verb:
+        good = np.isfinite(fit.r)
+        msg = f"  median r {np.median(fit.r[good]):.3f}, median sigma {np.median(fit.sigma[good]):.2f} mm"
+        if "cv_r2" in maps:
+            msg += f", median held-out R2 {np.nanmedian(maps['cv_r2']):.3f}"
+        print(msg)
+        print(
+            f"[ffs_connfield] done in {time.time() - t_start:.1f} s -> {stem}_*.{{lh,rh}}.func.gii"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

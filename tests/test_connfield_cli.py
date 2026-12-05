@@ -1,0 +1,83 @@
+"""ffs_connfield end to end: paired-hemisphere GIfTI runs in, per-hemisphere maps out."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from fastfuncstuff.io.gifti import (
+    load_gifti_data,
+    mesh_fingerprint,
+    save_gifti_data,
+    save_gifti_surface,
+)
+
+
+def _sheet(nx: int, ny: int):
+    vertices = np.array([[x, y, 0.0] for y in range(ny) for x in range(nx)], np.float32)
+    faces = []
+    for y in range(ny - 1):
+        for x in range(nx - 1):
+            a = y * nx + x
+            faces += [[a, a + 1, a + nx], [a + 1, a + nx + 1, a + nx]]
+    return vertices, np.asarray(faces, np.int32)
+
+
+def test_recovers_planted_fields_per_hemisphere(tmp_path):
+    from fastfuncstuff.cli.connfield import main
+
+    nx, ny, n_tps, n_runs = 24, 14, 120, 3
+    v, f = _sheet(nx, ny)
+    save_gifti_surface(tmp_path / "mesh.surf.gii", v, f)
+    meta = {"TR_seconds": "1.0", "geometry": "mesh.surf.gii",
+            "mesh_fingerprint": mesh_fingerprint(f, len(v))}  # fmt: skip
+    source = v[:, 0] < 12  # left half is the source, right half the targets
+    planted = {}
+    rng = np.random.default_rng(0)
+    d = np.linalg.norm(v[:, None, :2] - v[None, :, :2], axis=-1)
+    smooth = np.exp(-(d**2) / 2.0)
+    runs = {"lh": [], "rh": []}
+    for hemi in ("lh", "rh"):
+        targets = np.flatnonzero(~source)
+        # Each target pools a source spot; the spot moves with the target's row, so
+        # the right answer differs between targets and is known.
+        centre = np.array([np.flatnonzero(source & (v[:, 1] == v[t, 1]) & (v[:, 0] == 6))[0]
+                           for t in targets])  # fmt: skip
+        sigma = np.where(v[targets, 0] < 18, 1.5, 3.0)
+        planted[hemi] = (targets, centre, sigma)
+        for run in range(n_runs):
+            src = smooth[source][:, source] @ rng.standard_normal((source.sum(), n_tps))
+            series = np.zeros((len(v), n_tps))
+            series[source] = src
+            w = np.exp(-(d[centre][:, source] ** 2) / (2 * sigma[:, None] ** 2))
+            w[d[centre][:, source] > 3 * sigma[:, None]] = 0
+            y = (w / w.sum(1, keepdims=True)) @ src
+            series[targets] = y + 0.3 * y.std() * rng.standard_normal(y.shape)
+            series += 100 + np.linspace(0, 3, n_tps)  # baseline and drift to remove
+            path = tmp_path / f"run-{run}.{hemi}.func.gii"
+            save_gifti_data(path, series.astype(np.float32), meta=meta, time_series=True)
+            runs[hemi].append(str(path))
+        save_gifti_data(tmp_path / f"{hemi}.rois.shape.gii",
+                        np.where(source, 1, 2).astype(np.float32), meta=meta)  # fmt: skip
+        save_gifti_data(tmp_path / f"{hemi}.x.shape.gii", v[:, 0], meta=meta)
+        save_gifti_data(tmp_path / f"{hemi}.y.shape.gii", v[:, 1], meta=meta)
+
+    out = tmp_path / "out" / "cf"
+    rois = str(tmp_path / "lh.rois.shape.gii")
+    argv = ["-input", *runs["lh"], "-prefix", str(out), "-source", rois, "-source_label", "1",
+            "-target", rois, "-target_label", "2", "-sigma_range", "0.5", "6", "12",
+            "-source_prf", f"x={tmp_path / 'lh.x.shape.gii'}", f"y={tmp_path / 'lh.y.shape.gii'}",
+            "-device", "cpu", "-verb", "0"]  # fmt: skip
+    assert main(argv) == 0
+
+    for hemi in ("lh", "rh"):
+        targets, centre, sigma = planted[hemi]
+        got_centre = load_gifti_data(f"{out}_centre.{hemi}.func.gii")[0].astype(int)[targets]
+        got_sigma = load_gifti_data(f"{out}_sigma.{hemi}.func.gii")[0][targets]
+        cv = load_gifti_data(f"{out}_cv_r2.{hemi}.func.gii")[0][targets]
+        x = load_gifti_data(f"{out}_x.{hemi}.func.gii")[0][targets]
+        # Centres are numbered on the hemisphere's own mesh.
+        err = np.linalg.norm(v[got_centre, :2] - v[centre, :2], axis=1)
+        assert np.median(err) <= 1.0
+        assert np.median(got_sigma[sigma == 3.0]) > 1.5 * np.median(got_sigma[sigma == 1.5])
+        assert np.median(cv) > 0.5
+        assert np.median(np.abs(x - 6)) < 1.0  # the inherited x of the planted column
