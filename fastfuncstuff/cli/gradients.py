@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -99,6 +100,26 @@ def create_parser():
         default=None,
         help="Keep each region voxel's k most similar neighbours before the eigenmaps (default: full graph)",
     )
+    f = parser.add_argument_group("figures")
+    f.add_argument(
+        "-figures",
+        default=None,
+        metavar="FS_SUBJ",
+        help="Draw each map on this FreeSurfer subject's inflated surface with "
+        "ffs_util_surfplot ({prefix}_<map>.png). Surface and volume outputs; CIFTI needs "
+        "fsLR meshes, not yet supported",
+    )
+    f.add_argument(
+        "-figure_rois", nargs="+", default=None, help="ROI borders for the figures (-rois)"
+    )
+    f.add_argument("-figure_maps", type=int, default=3, help="How many maps to draw")
+    f.add_argument(
+        "-figure_views",
+        nargs="+",
+        default=None,
+        help="Views (ffs_util_surfplot -views). Default: lateral medial for gradients, "
+        "medial posterior ventral for -connectopic",
+    )
     d = parser.add_argument_group("data")
     d.add_argument("-mask", default=None, help="Rows to use (required for volume input)")
     d.add_argument(
@@ -140,7 +161,12 @@ def main(argv: list[str] | None = None) -> int:
         orient_signs,
         procrustes_align,
     )
-    from fastfuncstuff.topography.series import load_row_region, load_row_series, save_row_maps
+    from fastfuncstuff.topography.series import (
+        load_row_region,
+        load_row_series,
+        row_groups,
+        save_row_maps,
+    )
 
     parser = create_parser()
     args = parser.parse_args(argv)
@@ -169,14 +195,26 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(str(error))
         if roi.sum() < k + 2:
             parser.error(f"the region has {int(roi.sum())} usable rows; need more than {k + 1}")
-        sim = eta2_similarity(
-            series.data[roi], series.data[~roi], device=device, verbose=args.verb > 0
-        )
-        maps, evals = laplacian_eigenmaps(sim, k, knn=args.knn)
-        maps = orient_signs(maps)
+        # Each hemisphere's (or structure's) part of the region is mapped on its own:
+        # mapped jointly, the first map is just which side a voxel is on.
+        groups = row_groups(series)
+        maps = np.zeros((int(roi.sum()), k))
+        roi_rows = np.flatnonzero(roi)
+        evals_all = []
+        for g in np.unique(groups[roi]):
+            part = roi & (groups == g)
+            if part.sum() < k + 2:
+                continue
+            sim = eta2_similarity(
+                series.data[part], series.data[~roi], device=device, verbose=args.verb > 0
+            )
+            got, evals = laplacian_eigenmaps(sim, k, knn=args.knn)
+            maps[np.isin(roi_rows, np.flatnonzero(part))] = orient_signs(got)
+            evals_all.append(evals)
         names = [f"connectopic_{i + 1}" for i in range(k)]
-        written = save_row_maps(series, maps, stem, names, rows=np.flatnonzero(roi))
-        np.savetxt(f"{stem}_eigenvalues.1D", evals, fmt="%.6g", header="Laplacian eigenvalue")
+        written = save_row_maps(series, maps, stem, names, rows=roi_rows)
+        np.savetxt(f"{stem}_eigenvalues.1D", np.array(evals_all), fmt="%.6g",
+                   header="Laplacian eigenvalues, one row per hemisphere/structure")  # fmt: skip
     else:
         need = 2 * 8 * n_rows * max(1, round(args.keep * n_rows))
         from fastfuncstuff.memory import get_available_memory
@@ -198,7 +236,44 @@ def main(argv: list[str] | None = None) -> int:
         written = save_row_maps(series, grads, stem, names)
         np.savetxt(f"{stem}_eigenvalues.1D", np.c_[emb.eigenvalues, emb.explained], fmt="%.6g",
                    header="eigenvalue share_of_kept")  # fmt: skip
-    if series.kind == "surface" and not getattr(args, "hemi_dir", None):
+    if args.figures:
+        if series.kind == "cifti":
+            print("  -figures: CIFTI output needs fsLR meshes; skipped", file=sys.stderr)
+        else:
+            from fastfuncstuff.topography.figures import Panel, render_panels, render_sphere_maps
+
+            bucket = next(p for p in written if p.endswith((".lh.func.gii", ".nii.gz")))
+            shown = names[: args.figure_maps]
+            if args.connectopic and series.kind == "surface" and not args.figure_views:
+                # A region's maps on the sphere, aimed at the region: the inflated
+                # whole-hemisphere view leaves it a few pixels wide.
+                rois = args.figure_rois or [args.connectopic]
+                subset = args.roi_label if not args.figure_rois else None
+                tmp = save_row_maps(
+                    series, maps, f"{stem}_figure_tmp", names, rows=roi_rows, fill=np.nan
+                )
+                try:
+                    written.append(render_sphere_maps(
+                        tmp[0], args.figures, f"{stem}_maps.png", shown, rois=rois,
+                        roi_subset=subset, center="rois",
+                        title=f"{Path(stem).name}: connectopic maps of {Path(args.connectopic).name}",
+                    ))  # fmt: skip
+                finally:
+                    for path in tmp:
+                        Path(path).unlink(missing_ok=True)
+            else:
+                # Gradients and connectopic maps are signed with an arbitrary origin: a
+                # diverging map centred on zero reads as "which end", which is the point.
+                views = args.figure_views or (
+                    ["medial", "posterior", "ventral"]
+                    if args.connectopic
+                    else ["lateral", "medial"]
+                )
+                panels = [Panel(n, cmap="RdBu_r") for n in shown]
+                written += render_panels(
+                    bucket, args.figures, stem, panels, rois=args.figure_rois, views=views
+                )
+
         remove_hemi_merge(series.template, verbose=False)
     if args.verb:
         print(f"[ffs_gradients] done in {time.time() - t0:.1f} s -> {', '.join(written)}")

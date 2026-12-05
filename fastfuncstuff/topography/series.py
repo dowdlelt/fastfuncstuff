@@ -162,12 +162,17 @@ def save_row_maps(
     names: list[str],
     *,
     rows: np.ndarray | None = None,
+    fill: float = 0.0,
 ) -> list[str]:
-    """Write ``(n_rows or len(rows), k)`` maps in the input's form; zero elsewhere."""
+    """Write ``(n_rows or len(rows), k)`` maps in the input's form; ``fill`` elsewhere.
+
+    Figures want NaN outside the region (a colour window taken over zeros collapses);
+    the deliverable keeps 0, which every reader handles.
+    """
     values = np.asarray(values, np.float32)
     values = values[:, None] if values.ndim == 1 else values
     which = series.rows if rows is None else series.rows[rows]
-    full = np.zeros((series.n_full, values.shape[1]), np.float32)
+    full = np.full((series.n_full, values.shape[1]), fill, np.float32)
     full[which] = values
     if series.kind == "cifti":
         from fastfuncstuff.io.cifti import save_cifti_scalars
@@ -194,8 +199,7 @@ def save_row_maps(
                 if b.get("geometry"):
                     b["geometry"] = os.path.relpath(run_dir / b["geometry"], out_dir)
             meta["merged_hemis"] = json.dumps(bounds)
-        meta["labels"] = " ".join(names)
-        save_gifti_data(f"{stem}.func.gii", full, meta=meta, time_series=False)
+        save_gifti_data(f"{stem}.func.gii", full, meta=meta, time_series=False, names=names)
         return split_ribbon_outputs(stem, verbose=False)
     from fastfuncstuff.io.afni import save_nifti
 
@@ -204,6 +208,21 @@ def save_row_maps(
     path = f"{stem}.nii.gz"
     save_nifti(vol, path, reference_img=series.template, brick_labels=names)
     return [path]
+
+
+def row_groups(series: RowSeries) -> np.ndarray:
+    """Which hemisphere (surface) or structure (CIFTI) each row belongs to; volumes are one group."""
+    if series.kind == "surface":
+        out = np.zeros(series.n_full, np.int64)
+        for k, part in enumerate(series.template.hemis):  # ty: ignore[missing-attribute]
+            out[int(part["start"]) : int(part["stop"])] = k
+        return out[series.rows]
+    if series.kind == "cifti":
+        out = np.zeros(series.n_full, np.int64)
+        for k, (_, rows, _) in enumerate(series.template.brain_models.iter_structures()):  # ty: ignore[missing-attribute]
+            out[rows] = k
+        return out[series.rows]
+    return np.zeros(len(series.rows), np.int64)
 
 
 def as_tensor(series: RowSeries, device: torch.device) -> torch.Tensor:

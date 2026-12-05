@@ -293,13 +293,15 @@ def eta2_similarity(
     gram = torch.zeros((n_r, n_r), dtype=torch.float64, device=device)
     rsum = torch.zeros(n_r, dtype=torch.float64, device=device)
     step = int(max(256, get_available_memory(device) // (8 * (3 * n_r + out.shape[1]))))
-    for o0 in tqdm(
-        range(0, n_o, step), desc="fingerprints", leave=True, disable=not verbose or n_o < 4 * step
-    ):
-        o = _standardise(out[o0 : o0 + step].to(device)).double()
-        f = r @ o.T  # (n_r, block): correlations
-        gram += f @ f.T
-        rsum += f.sum(1)
+    r32 = r.float()
+    for o0 in tqdm(range(0, n_o, step), desc="fingerprints", leave=True,
+                   disable=not verbose or n_o < 4 * step):  # fmt: skip
+        o = _standardise(out[o0 : o0 + step].to(device))
+        # float32 products, float64 accumulation: consumer GPUs run float64 GEMMs at
+        # 1/64 rate (48 s -> ~1 s for V1 against a whole fsnative cortex).
+        f = r32 @ o.T  # (n_r, block): correlations
+        gram += (f @ f.T).double()
+        rsum += f.sum(1).double()
     sq = torch.diagonal(gram)
     num = 0.5 * (sq[:, None] + sq[None, :] - 2 * gram)
     grand = (rsum[:, None] + rsum[None, :]) / (2 * n_o)
