@@ -149,6 +149,28 @@ def create_parser():
     model.add_argument(
         "-save_profile", action="store_true", help="Also write the r-by-size profile"
     )
+    fig = parser.add_argument_group("figures")
+    fig.add_argument(
+        "-figures",
+        default=None,
+        metavar="FS_SUBJ",
+        help="Draw the maps on this FreeSurfer subject's sphere with ffs_util_prfplot "
+        "({prefix}_maps.png): angle, eccentricity, held-out R2 and CF size with -source_prf, "
+        "else CF size and R2",
+    )
+    fig.add_argument(
+        "-figure_rois",
+        nargs="+",
+        default=None,
+        help="ROI borders for the figure. Default: the -source and -target files",
+    )
+    fig.add_argument(
+        "-figure_r2_min",
+        type=float,
+        default=5.0,
+        metavar="PCT",
+        help="Colour only vertices with held-out R2 at or above this (percent)",
+    )
     proc = parser.add_argument_group("processing")
     add_device_arg(proc)
     add_verbose_arg(proc, default=1)
@@ -388,10 +410,37 @@ def main(argv: list[str] | None = None) -> int:
         full = np.zeros((n_vertices, len(sigmas)), np.float32)
         full[t_idx] = np.nan_to_num(fit.profile, neginf=0.0)
         save_gifti_data(f"{stem}_profile.func.gii", full, meta=meta, time_series=False)
+    # One labelled bucket of everything, in the names ffs_util_prfplot and the viewer
+    # read (angle 0-360 counter-clockwise from the right horizontal meridian, r2 a
+    # fraction): the held-out R2 is the r2, since r is optimistic.
+    r2 = np.clip(maps["cv_r2"] if "cv_r2" in maps else maps["r"] ** 2, 0, None)
+    bucket = {"r2": r2, "cf_sigma": maps["sigma"],
+              "cf_r": maps["r"], "cf_gain": maps["gain"]}  # fmt: skip
+    if "x" in maps:
+        bucket = {"angle": np.mod(maps["angle"], 360.0), "eccentricity": maps["ecc"], **bucket,
+                  "x": maps["x"], "y": maps["y"]}  # fmt: skip
+        if "prf_sigma" in maps:
+            bucket["prf_sigma"] = maps["prf_sigma"]
+    full = np.zeros((n_vertices, len(bucket)), np.float32)
+    full[t_idx] = np.nan_to_num(np.stack([np.asarray(v, np.float64) for v in bucket.values()], 1))
+    save_gifti_data(f"{stem}_bucket.func.gii", full, meta=meta, time_series=False,
+                    names=list(bucket))  # fmt: skip
     (Path(f"{stem}_sigmas.1D")).write_text("\n".join(f"{s:.6g}" for s in sigmas) + "\n")
     split_ribbon_outputs(stem, verbose=verb > 1)
     if merged_here:
         remove_hemi_merge(sample, verbose=verb > 1)
+    if args.figures:
+        from fastfuncstuff.topography.figures import render_sphere_maps
+
+        rois = args.figure_rois or list(dict.fromkeys(
+            [p for p in (args.source, args.target) if p and os.path.exists(p)]))  # fmt: skip
+        shown = ["angle", "eccentricity", "r2", "cf_sigma"] if "x" in maps else ["cf_sigma", "r2"]
+        png = render_sphere_maps(
+            f"{stem}_bucket.lh.func.gii", args.figures, f"{stem}_maps.png", shown, rois=rois or None,
+            r2_min=args.figure_r2_min, title=f"{Path(stem).name}: connective fields from {Path(args.source).name}",
+        )  # fmt: skip
+        if verb:
+            print(f"  figure: {png}")
 
     if verb:
         good = np.isfinite(fit.r)
