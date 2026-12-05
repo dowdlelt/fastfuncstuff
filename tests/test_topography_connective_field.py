@@ -2,6 +2,8 @@ import numpy as np
 import torch
 
 from fastfuncstuff.topography.connective_field import (
+    compare_conditions,
+    condition_blocks,
     default_sigmas,
     fit_connective_fields,
     inherit_source_maps,
@@ -99,3 +101,33 @@ def test_inherited_maps_and_mixture_size():
     # themselves, i.e. sigma of the CF when the map is the identity.
     size = inherited_prf_size(xy[:, 0], xy[:, 1], np.zeros(len(xy)), d, centre, np.array([3.0]))
     assert abs(size[0] - 3.0) < 0.15  # truncation at 3 sigma trims the tails slightly
+
+
+def test_condition_blocks_split_at_runs_and_labels():
+    labels = np.array([1, 1, 2, 2, 0, 1, 1, 1, 2])
+    block_of, block_label = condition_blocks(labels, [0, 6])
+    assert list(block_of) == [0, 0, 1, 1, -1, 2, 3, 3, 4]  # run 2 starts mid-stretch at 6
+    assert list(block_label) == [1, 2, 1, 1, 2]
+
+
+def test_condition_comparison_finds_changed_size_only():
+    # Half the targets pool a narrow field in condition 1 and a wide one in
+    # condition 2; the rest keep one size. Only the first half should be flagged.
+    xy, d = _sheet(step=1.25, size=20)
+    src = _source(d, 480, seed=5)
+    labels = np.tile(np.repeat([1, 2], 30), 8)  # 16 blocks of 30, 2 runs of 240
+    rng = np.random.default_rng(5)
+    interior = np.flatnonzero(((xy > 6) & (xy < 14)).all(1))
+    centres = rng.choice(interior, 24, replace=False)
+    s1 = np.r_[np.full(12, 1.5), np.full(12, 3.0)]
+    s2 = np.r_[np.full(12, 5.0), np.full(12, 3.0)]
+    y = np.where(
+        labels == 1, _targets(src, d, centres, s1, 0.4, 5), _targets(src, d, centres, s2, 0.4, 6)
+    )
+    cmp = compare_conditions(src, y, d, default_sigmas(0.5, 10, 14), labels, [0, 240], xy,
+                             n_perm=40, device=CPU, verbose=False)  # fmt: skip
+    assert np.median(cmp.log_sigma_ratio[:12]) > np.log(2)
+    assert np.all(cmp.p_sigma[:12] <= 0.05)
+    assert np.median(cmp.p_sigma[12:]) > 0.2
+    # Measured 2 of 12 unchanged targets at p <= 0.05 (0.6 expected): allow 3.
+    assert int((cmp.p_sigma[12:] <= 0.05).sum()) <= 3

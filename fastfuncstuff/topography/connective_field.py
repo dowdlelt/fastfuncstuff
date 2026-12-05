@@ -542,3 +542,105 @@ def cross_validate_connective_fields(
     r2[bad] = np.nan
     r[bad] = np.nan
     return HeldOut(r2=r2, r=r)
+
+
+@dataclass
+class ConditionComparison:
+    """Two conditions' CFs per target, and permutation p-values for their difference."""
+
+    fits: tuple[ConnectiveFieldFit, ConnectiveFieldFit]
+    log_sigma_ratio: np.ndarray  # (n_targets,) log(sigma_b / sigma_a)
+    centre_shift: np.ndarray  # (n_targets,) mm between the two centres, straight line
+    r_change: np.ndarray  # (n_targets,) r_b - r_a
+    p_sigma: np.ndarray  # (n_targets,) two-sided, from the block-label permutations
+    p_shift: np.ndarray  # (n_targets,) one-sided (a shift is never negative)
+    p_r: np.ndarray  # (n_targets,) two-sided
+    n_perm: int
+
+
+def condition_blocks(
+    labels: np.ndarray, run_starts: Sequence[int]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Blocks of a per-timepoint label vector: maximal same-label stretches within a run.
+
+    Returns ``(block_of, block_label)``: each timepoint's block (-1 where the label
+    is 0, excluded) and each block's label.
+    """
+    labels = np.asarray(labels, np.int64)
+    edges = np.zeros(len(labels), bool)
+    edges[0] = True
+    edges[1:] = labels[1:] != labels[:-1]
+    edges[np.asarray(run_starts, np.int64)] = True
+    block = np.cumsum(edges) - 1
+    first = np.flatnonzero(edges)
+    lab = labels[first]
+    keep = lab != 0
+    renum = np.full(len(lab), -1, np.int64)
+    renum[keep] = np.arange(int(keep.sum()))
+    return renum[block], lab[keep]
+
+
+def compare_conditions(
+    source: torch.Tensor | np.ndarray,
+    target: torch.Tensor | np.ndarray,
+    distances,
+    sigmas: Sequence[float] | np.ndarray,
+    labels: np.ndarray,
+    run_starts: Sequence[int],
+    source_positions: np.ndarray,
+    *,
+    n_perm: int = 200,
+    seed: int = 0,
+    device: torch.device | None = None,
+    verbose: bool = True,
+    **fit_kwargs,
+) -> ConditionComparison:
+    """Does a target's CF differ between two conditions of one dataset?
+
+    Each condition's CF is fitted on its own timepoints (``labels`` 1 and 2; 0 is
+    left out). The null shuffles the condition labels between blocks -- the
+    stretches of one label within a run -- and refits, so it keeps the blocks' own
+    autocorrelation and lengths; a block design's exchangeable unit. Every
+    permutation is two more grid fits, which heat pooling serves from the source's
+    cached levels. Per-target p-values: ``(1 + #exceed) / (1 + n_perm)``.
+    """
+    device = device or torch.device("cpu")
+    labels = np.asarray(labels, np.int64)
+    present = sorted(set(np.unique(labels)) - {0})
+    if present != [1, 2]:
+        raise ValueError(f"condition labels must be 1 and 2 (0 = left out), got {present}")
+    block_of, block_label = condition_blocks(labels, run_starts)
+    if min(int((block_label == 1).sum()), int((block_label == 2).sum())) < 2:
+        raise ValueError("each condition needs at least two blocks to permute")
+    pos = np.asarray(source_positions, np.float64)
+
+    def fit_pair(blabel: np.ndarray):
+        per_t = np.where(block_of >= 0, blabel[np.maximum(block_of, 0)], 0)
+        return tuple(
+            fit_connective_fields(source, target, distances, sigmas, device=device,
+                                  verbose=False, columns=np.flatnonzero(per_t == c),
+                                  **fit_kwargs)
+            for c in (1, 2)
+        )  # fmt: skip
+
+    def stats(a: ConnectiveFieldFit, b: ConnectiveFieldFit):
+        ok = (a.centre >= 0) & (b.centre >= 0)
+        shift = np.full(len(a.r), np.nan)
+        shift[ok] = np.linalg.norm(pos[a.centre[ok]] - pos[b.centre[ok]], axis=1)
+        return np.log(b.sigma / a.sigma), shift, b.r - a.r
+
+    obs = fit_pair(block_label)
+    d_sig, d_shift, d_r = stats(*obs)
+    exceed = np.zeros((3, len(d_r)))
+    rng = np.random.default_rng(seed)
+    for _ in tqdm(range(n_perm), desc="CF condition null", leave=True,
+                  disable=not verbose or n_perm < 2):  # fmt: skip
+        n_sig, n_shift, n_r = stats(*fit_pair(rng.permutation(block_label)))
+        with np.errstate(invalid="ignore"):
+            exceed[0] += np.abs(n_sig) >= np.abs(d_sig)
+            exceed[1] += n_shift >= d_shift
+            exceed[2] += np.abs(n_r) >= np.abs(d_r)
+    p = (1.0 + exceed) / (1.0 + n_perm)
+    bad = ~np.isfinite(d_shift)
+    p[:, bad] = np.nan
+    return ConditionComparison(obs, d_sig, d_shift, d_r, p[0], p[1], p[2], n_perm)

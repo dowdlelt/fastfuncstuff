@@ -155,3 +155,26 @@ def test_cross_run_keeps_only_stimulus_locked_coupling(tmp_path):
         else:
             assert np.median(xr) > 0.9 * np.median(r)
             assert np.median(shift) <= 1.0
+
+
+def test_conditions_with_no_difference_flag_few_targets(tmp_path):
+    # The planted CFs are the same in both "conditions" (alternating 20-volume
+    # blocks), so the block-label null should find nothing beyond chance.
+    from fastfuncstuff.cli.connfield import main
+
+    v, runs, planted = _planted_runs(tmp_path)
+    labels = np.tile(np.repeat([1, 2], 20), 9)  # 3 runs x 120 volumes
+    cond = tmp_path / "cond.1D"
+    np.savetxt(cond, labels, fmt="%d")
+    rois = str(tmp_path / "lh.rois.shape.gii")
+    out = tmp_path / "out" / "cf"
+    argv = ["-input", *runs["lh"], "-prefix", str(out), "-source", rois, "-source_label", "1",
+            "-target", rois, "-target_label", "2", "-sigma_range", "0.5", "6", "12",
+            "-cv", "none", "-conditions", str(cond), "-condition_perms", "39",
+            "-device", "cpu", "-verb", "0"]  # fmt: skip
+    assert main(argv) == 0
+    targets = planted["lh"][0]
+    p = load_gifti_data(f"{out}_cond_p_sigma.lh.func.gii")[0][targets]
+    shift = load_gifti_data(f"{out}_cond_centre_shift.lh.func.gii")[0][targets]
+    assert np.mean(p <= 0.05) < 0.15
+    assert np.median(shift) <= 1.5  # both conditions find the same centre

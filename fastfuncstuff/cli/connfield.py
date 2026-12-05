@@ -171,6 +171,25 @@ def create_parser():
         "-save_profile", action="store_true", help="Also write the r-by-size profile"
     )
     model.add_argument(
+        "-conditions",
+        default=None,
+        metavar="FILE",
+        help="Compare two conditions within this dataset: a text file of one label per "
+        "BOLD volume, all runs end to end -- 1 and 2 for the conditions, 0 to leave a "
+        "volume out. Labels mark the BOLD volumes as given, so shift them for the "
+        "hemodynamic lag yourself (a block's response starts ~5 s after its onset). "
+        "Each condition gets its own CF; the null shuffles labels between blocks "
+        "(same-label stretches within a run) and refits. Writes c1_*/c2_* maps and "
+        "cond_log_sigma_ratio, cond_centre_shift, cond_r_change with their p-values",
+    )
+    model.add_argument(
+        "-condition_perms",
+        type=int,
+        default=200,
+        metavar="N",
+        help="Block-label permutations for -conditions; the smallest p is 1/(N+1)",
+    )
+    model.add_argument(
         "-cross_run",
         action="store_true",
         help="Also fit each target run against the NEXT run's source (runs rotated by one): "
@@ -539,6 +558,31 @@ def main(argv: list[str] | None = None) -> int:
         "sigma": fit.sigma,
         "gain": gain,
     }
+    if args.conditions:
+        from fastfuncstuff.topography.connective_field import compare_conditions
+
+        labels = np.loadtxt(args.conditions, ndmin=1).astype(np.int64).ravel()
+        if len(labels) != sum(lengths):
+            parser.error(f"-conditions: {len(labels)} labels, the runs {sum(lengths)} volumes")
+        try:
+            cmp = compare_conditions(src_ts, tgt_ts, distances, sigmas, labels, run_starts,
+                                     vertices[s_idx], n_perm=args.condition_perms,
+                                     device=device, verbose=verb > 0, **kw)  # fmt: skip
+        except ValueError as error:
+            parser.error(f"-conditions: {error}")
+        for c, cf in zip(("c1", "c2"), cmp.fits, strict=True):
+            maps[f"{c}_r"], maps[f"{c}_sigma"] = cf.r, cf.sigma
+            if prf:
+                w = prf["weight"][s_idx] if "weight" in prf else None
+                xy = inherit_source_maps(np.c_[prf["x"][s_idx], prf["y"][s_idx]], distances,
+                                         cf.centre, cf.sigma, w)  # fmt: skip
+                maps[f"{c}_x"], maps[f"{c}_y"] = xy[:, 0], xy[:, 1]
+        maps |= {"cond_log_sigma_ratio": cmp.log_sigma_ratio, "cond_centre_shift": cmp.centre_shift,
+                 "cond_r_change": cmp.r_change, "cond_p_sigma": cmp.p_sigma,
+                 "cond_p_shift": cmp.p_shift, "cond_p_r": cmp.p_r}  # fmt: skip
+        if verb:
+            print(f"  conditions: {int(np.sum(cmp.p_sigma <= 0.05))} targets with p_sigma <= "
+                  f"0.05 of {np.isfinite(cmp.p_sigma).sum()} ({cmp.n_perm} permutations)")  # fmt: skip
     if xrun is not None:
         both = (fit.centre >= 0) & (xrun.centre >= 0)
         pos = vertices[s_idx]
