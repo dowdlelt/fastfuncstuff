@@ -190,6 +190,16 @@ def create_parser():
         help="Block-label permutations for -conditions; the smallest p is 1/(N+1)",
     )
     model.add_argument(
+        "-condition_exchange",
+        choices=("blocks", "position"),
+        default="blocks",
+        help="What the -conditions null may swap.  blocks: any block with any other.  "
+        "position: only blocks at the same position within their runs -- exact when "
+        "every run shows the same stimulus sequence (the free shuffle also mixes "
+        "stimulus content and turns conservative); needs each condition at each "
+        "position in some run",
+    )
+    model.add_argument(
         "-cross_run",
         action="store_true",
         help="Also fit each target run against the NEXT run's source (runs rotated by one): "
@@ -567,6 +577,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             cmp = compare_conditions(src_ts, tgt_ts, distances, sigmas, labels, run_starts,
                                      vertices[s_idx], n_perm=args.condition_perms,
+                                     exchange=args.condition_exchange,
                                      device=device, verbose=verb > 0, **kw)  # fmt: skip
         except ValueError as error:
             parser.error(f"-conditions: {error}")

@@ -105,9 +105,10 @@ def test_inherited_maps_and_mixture_size():
 
 def test_condition_blocks_split_at_runs_and_labels():
     labels = np.array([1, 1, 2, 2, 0, 1, 1, 1, 2])
-    block_of, block_label = condition_blocks(labels, [0, 6])
+    block_of, block_label, position = condition_blocks(labels, [0, 6])
     assert list(block_of) == [0, 0, 1, 1, -1, 2, 3, 3, 4]  # run 2 starts mid-stretch at 6
     assert list(block_label) == [1, 2, 1, 1, 2]
+    assert list(position) == [0, 1, 3, 0, 1]  # the left-out stretch still counts
 
 
 def test_condition_comparison_finds_changed_size_only():

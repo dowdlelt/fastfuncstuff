@@ -560,11 +560,12 @@ class ConditionComparison:
 
 def condition_blocks(
     labels: np.ndarray, run_starts: Sequence[int]
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Blocks of a per-timepoint label vector: maximal same-label stretches within a run.
 
-    Returns ``(block_of, block_label)``: each timepoint's block (-1 where the label
-    is 0, excluded) and each block's label.
+    Returns ``(block_of, block_label, block_position)``: each timepoint's block (-1
+    where the label is 0, excluded), each block's label, and its position within
+    its run (the k-th block of the run, counting left-out stretches too).
     """
     labels = np.asarray(labels, np.int64)
     edges = np.zeros(len(labels), bool)
@@ -574,10 +575,12 @@ def condition_blocks(
     block = np.cumsum(edges) - 1
     first = np.flatnonzero(edges)
     lab = labels[first]
+    run_of = np.searchsorted(np.asarray(run_starts, np.int64), first, side="right") - 1
+    position = np.arange(len(first)) - np.searchsorted(run_of, run_of, side="left")
     keep = lab != 0
     renum = np.full(len(lab), -1, np.int64)
     renum[keep] = np.arange(int(keep.sum()))
-    return renum[block], lab[keep]
+    return renum[block], lab[keep], position[keep]
 
 
 def compare_conditions(
@@ -591,6 +594,7 @@ def compare_conditions(
     *,
     n_perm: int = 200,
     seed: int = 0,
+    exchange: str = "blocks",
     device: torch.device | None = None,
     verbose: bool = True,
     **fit_kwargs,
@@ -600,7 +604,11 @@ def compare_conditions(
     Each condition's CF is fitted on its own timepoints (``labels`` 1 and 2; 0 is
     left out). The null shuffles the condition labels between blocks -- the
     stretches of one label within a run -- and refits, so it keeps the blocks' own
-    autocorrelation and lengths; a block design's exchangeable unit. Every
+    autocorrelation and lengths; a block design's exchangeable unit.
+    ``exchange="position"`` shuffles only among blocks at the same position within
+    their runs: exact when every run shows the same stimulus sequence, where a free
+    shuffle also mixes stimulus content and turns conservative (ds003787 bars,
+    stimulus-balanced pseudo-conditions: 2.4% at p <= 0.05). Every
     permutation is two more grid fits, which heat pooling serves from the source's
     cached levels. Per-target p-values: ``(1 + #exceed) / (1 + n_perm)``.
     """
@@ -609,7 +617,14 @@ def compare_conditions(
     present = sorted(set(np.unique(labels)) - {0})
     if present != [1, 2]:
         raise ValueError(f"condition labels must be 1 and 2 (0 = left out), got {present}")
-    block_of, block_label = condition_blocks(labels, run_starts)
+    if exchange not in ("blocks", "position"):
+        raise ValueError(f"exchange must be 'blocks' or 'position', got {exchange!r}")
+    block_of, block_label, block_pos = condition_blocks(labels, run_starts)
+    strata = block_pos if exchange == "position" else np.zeros_like(block_pos)
+    if exchange == "position" and all(
+        len(set(block_label[strata == s])) < 2 for s in np.unique(strata)
+    ):
+        raise ValueError("no block position holds both conditions: nothing to exchange")
     if min(int((block_label == 1).sum()), int((block_label == 2).sum())) < 2:
         raise ValueError("each condition needs at least two blocks to permute")
     pos = np.asarray(source_positions, np.float64)
@@ -635,7 +650,11 @@ def compare_conditions(
     rng = np.random.default_rng(seed)
     for _ in tqdm(range(n_perm), desc="CF condition null", leave=True,
                   disable=not verbose or n_perm < 2):  # fmt: skip
-        n_sig, n_shift, n_r = stats(*fit_pair(rng.permutation(block_label)))
+        shuffled = block_label.copy()
+        for s in np.unique(strata):
+            idx = np.flatnonzero(strata == s)
+            shuffled[idx] = block_label[rng.permutation(idx)]
+        n_sig, n_shift, n_r = stats(*fit_pair(shuffled))
         with np.errstate(invalid="ignore"):
             exceed[0] += np.abs(n_sig) >= np.abs(d_sig)
             exceed[1] += n_shift >= d_shift
