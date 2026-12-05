@@ -251,3 +251,26 @@ def test_eigh_top_matches_eigh_and_any_thread_count(restore_threads):
     torch.testing.assert_close(w, w_ref, rtol=1e-10, atol=0)
     assert (v * v_ref).sum(0).abs().min() > 1 - 1e-10
     assert len(seen) == 1, seen
+
+
+def test_gn_normal_eqs_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.processing.numba_kernels import gn_normal_eqs_cpu
+
+    # ffs_qwarp's Gauss-Newton tiles: with fewer patches than threads (level 0 is one
+    # patch) each patch's voxels were cut into a thread-count number of pieces, so the
+    # partial sums started in different places and the warp moved with -device cpu,N
+    # (84% of the field, 2% of the warped labels, mac8 12-05).
+    g_ = torch.Generator().manual_seed(0)
+    d, b, v, nb = 3, 1, 30000, 8
+    g = torch.randn(d, b, v, generator=g_)
+    hw = torch.rand(d, generator=g_) + 0.5
+    bt = torch.randn(v, nb, generator=g_)
+    scale = torch.rand(b, v, generator=g_) + 0.5
+    omega = torch.rand(b, v, generator=g_)
+    res = torch.randn(b, v, generator=g_)
+    seen = set()
+    for n in (1, 2, 3, 4, 6):
+        torch.set_num_threads(n)
+        h, gr = gn_normal_eqs_cpu(g, hw, bt, scale, omega, res, None)
+        seen.add((_digest(h), _digest(gr)))
+    assert len(seen) == 1, seen
