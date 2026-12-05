@@ -1007,6 +1007,37 @@ def batched_sample_bytes_per_point(interp: str, *, grad: bool = False) -> int:
     return 600 if grad else 80
 
 
+class _PointsThroughMatrices(torch.autograd.Function):
+    """``einsum("bij,mj->bmi", mats, homog)`` whose matrix gradient sums the M points
+    through :func:`plinalg.stable_mm`: autograd's own backward is one GEMM with an
+    M-long inner sum, which MKL splits by thread count (the CPU fit then moved with
+    ``-device cpu,N``)."""
+
+    @staticmethod
+    def forward(ctx, mats: Tensor, homog: Tensor) -> Tensor:
+        ctx.save_for_backward(mats, homog)
+        return torch.einsum("bij,mj->bmi", mats, homog)
+
+    @staticmethod
+    def backward(ctx, grad: Tensor):
+        mats, homog = ctx.saved_tensors
+        g_mats = g_homog = None
+        if ctx.needs_input_grad[0]:
+            b, m, i = grad.shape
+            flat = grad.permute(0, 2, 1).reshape(b * i, m)  # (B*i, M)
+            g_mats = plinalg.stable_mm(flat, homog).reshape(b, i, -1)
+        if ctx.needs_input_grad[1]:
+            g_homog = torch.einsum("bmi,bij->mj", grad, mats)
+        return g_mats, g_homog
+
+
+def _points_through_matrices(mats: Tensor, homog: Tensor) -> Tensor:
+    """(B, i, 4) matrices applied to (M, 4) homogeneous points -> (B, M, i)."""
+    if torch.is_grad_enabled() and (mats.requires_grad or homog.requires_grad):
+        return _PointsThroughMatrices.apply(mats, homog)
+    return torch.einsum("bij,mj->bmi", mats, homog)
+
+
 @lru_cache(maxsize=32)
 def _normalized_grid_constants(
     shape: tuple[int, int, int], device: torch.device, dtype: torch.dtype
@@ -1189,7 +1220,7 @@ def sample_affine_at_points_batched(
         # the einsum emits the grid directly. That also drops the fourth
         # homogeneous component, which nothing downstream ever read.
         norm, lo, hi = _normalized_grid_constants((snz, sny, snx), device, dtype)
-        grid = torch.einsum("bij,mj->bmi", norm @ matrices.to(dtype), homog)  # (B, M, 3)
+        grid = _points_through_matrices(norm @ matrices.to(dtype), homog)  # (B, M, 3)
         vals = _grid_sample_3d(source[None, None], grid.view(1, B, M, 1, 3)).reshape(B, M)
         if zero_outside:
             # AFNI's outval=0 half-voxel border, carried through the same affine
@@ -1198,7 +1229,7 @@ def sample_affine_at_points_batched(
             vals = vals.masked_fill((grid < lo).any(-1) | (grid > hi).any(-1), 0.0)
         return vals
 
-    src = torch.einsum("bij,mj->bmi", matrices.to(dtype), homog)  # (B, M, 4)
+    src = _points_through_matrices(matrices.to(dtype), homog)  # (B, M, 4)
     sx, sy, sz = src[..., 0], src[..., 1], src[..., 2]  # (B, M)
     vals = _separable_resample_3d(source, sx, sy, sz, interp).reshape(B, M)
     if zero_outside:

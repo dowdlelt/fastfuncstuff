@@ -190,3 +190,26 @@ def test_stable_sum_same_at_any_thread_count(restore_threads):
         plain.add(float((x * x).sum()))
     assert len(seen) == 1, seen
     assert len(plain) > 1  # the test still sees the effect it guards against
+
+
+def test_affine_point_gradient_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.processing.affine import _points_through_matrices
+
+    # ffs_allineate's Adam polish: the matrix gradient sums every match point, and
+    # autograd's (B*3, M) @ (M, 4) GEMM split that sum by thread count, so the CPU fit
+    # moved 0.1% (and its resampled image 2-71%) with -device cpu,N (bench 12-04).
+    g = torch.Generator().manual_seed(0)
+    mats0 = torch.randn(12, 3, 4, generator=g)
+    homog = torch.randn(40000, 4, generator=g)
+    up = torch.randn(12, 40000, 3, generator=g)
+    seen, plain = set(), set()
+    for n in (1, 2, 3, 4, 6):
+        torch.set_num_threads(n)
+        mats = mats0.clone().requires_grad_()
+        (_points_through_matrices(mats, homog) * up).sum().backward()
+        seen.add(_digest(mats.grad))
+        old = mats0.clone().requires_grad_()
+        (torch.einsum("bij,mj->bmi", old, homog) * up).sum().backward()
+        plain.add(_digest(old.grad))
+    assert len(seen) == 1, seen
+    assert len(plain) > 1  # the test still sees the effect it guards against
