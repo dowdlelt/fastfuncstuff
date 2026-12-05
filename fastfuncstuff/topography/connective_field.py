@@ -545,42 +545,127 @@ def cross_validate_connective_fields(
 
 
 @dataclass
-class ConditionComparison:
-    """Two conditions' CFs per target, and permutation p-values for their difference."""
+class FactorComparison:
+    """One factor's levels: a CF per level, and tests between every pair of levels.
 
-    fits: tuple[ConnectiveFieldFit, ConnectiveFieldFit]
-    log_sigma_ratio: np.ndarray  # (n_targets,) log(sigma_b / sigma_a)
-    centre_shift: np.ndarray  # (n_targets,) mm between the two centres, straight line
-    r_change: np.ndarray  # (n_targets,) r_b - r_a
-    p_sigma: np.ndarray  # (n_targets,) two-sided, from the block-label permutations
-    p_shift: np.ndarray  # (n_targets,) one-sided (a shift is never negative)
-    p_r: np.ndarray  # (n_targets,) two-sided
-    n_perm: int
+    Pair arrays are ``(n_pairs, n_targets)`` in the order of ``pairs`` (level values,
+    ``a < b``); each difference is level b minus level a. The ``any_*`` p-values test
+    whether the levels differ at all (``None`` with two levels, where the pair is it).
+    """
+
+    name: str
+    levels: list[int]
+    fits: list[ConnectiveFieldFit]
+    pairs: list[tuple[int, int]]
+    log_sigma_ratio: np.ndarray  # log(sigma_b / sigma_a)
+    centre_shift: np.ndarray  # mm between the two centres, straight line
+    r_change: np.ndarray  # r_b - r_a
+    p_sigma: np.ndarray  # two-sided
+    p_shift: np.ndarray
+    p_r: np.ndarray  # two-sided
+    p_any_sigma: np.ndarray | None
+    p_any_shift: np.ndarray | None
+    p_any_r: np.ndarray | None
+    test: str  # "permutation", "exact" (every relabelling) or "runs" (run replicates)
+    n_null: int  # relabellings in the null; 0 for "runs"
+    min_p: float  # the smallest p the test can give
 
 
 def condition_blocks(
     labels: np.ndarray, run_starts: Sequence[int]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Blocks of a per-timepoint label vector: maximal same-label stretches within a run.
+    """Blocks of per-timepoint labels: maximal stretches of one label within a run.
 
+    ``labels`` is (T,) or (T, n_factors); a block ends wherever any factor changes.
     Returns ``(block_of, block_label, block_position)``: each timepoint's block (-1
-    where the label is 0, excluded), each block's label, and its position within
-    its run (the k-th block of the run, counting left-out stretches too).
+    where every factor is 0, excluded), each block's labels -- (n_blocks,) or
+    (n_blocks, n_factors) as given -- and its position within its run (the k-th
+    block of the run, counting left-out stretches too).
     """
     labels = np.asarray(labels, np.int64)
-    edges = np.zeros(len(labels), bool)
+    lab2 = labels.reshape(len(labels), -1)
+    edges = np.zeros(len(lab2), bool)
     edges[0] = True
-    edges[1:] = labels[1:] != labels[:-1]
+    edges[1:] = (lab2[1:] != lab2[:-1]).any(1)
     edges[np.asarray(run_starts, np.int64)] = True
     block = np.cumsum(edges) - 1
     first = np.flatnonzero(edges)
-    lab = labels[first]
+    lab = lab2[first]
     run_of = np.searchsorted(np.asarray(run_starts, np.int64), first, side="right") - 1
     position = np.arange(len(first)) - np.searchsorted(run_of, run_of, side="left")
-    keep = lab != 0
+    keep = (lab != 0).any(1)
     renum = np.full(len(lab), -1, np.int64)
     renum[keep] = np.arange(int(keep.sum()))
-    return renum[block], lab[keep], position[keep]
+    lab = lab[keep] if labels.ndim > 1 else lab[keep, 0]
+    return renum[block], lab, position[keep]
+
+
+def _multiset_permutations(items: np.ndarray):
+    """Every distinct ordering of ``items`` (repeated values give one ordering each)."""
+    values, counts = np.unique(items, return_counts=True)
+    out = np.empty(len(items), items.dtype)
+
+    def rec(i):
+        if i == len(items):
+            yield out.copy()
+            return
+        for k in range(len(values)):
+            if counts[k]:
+                counts[k] -= 1
+                out[i] = values[k]
+                yield from rec(i + 1)
+                counts[k] += 1
+
+    yield from rec(0)
+
+
+def _n_relabellings(labels: np.ndarray, strata: np.ndarray) -> int:
+    from math import factorial
+
+    n = 1
+    for s in np.unique(strata):
+        _, counts = np.unique(labels[strata == s], return_counts=True)
+        m = factorial(int(counts.sum()))
+        for c in counts:
+            m //= factorial(int(c))
+        n *= m
+    return n
+
+
+def _relabellings(labels, strata, n_perm, rng):
+    """``(exact, iterator)``: every distinct relabelling within strata when there are
+    no more than ``n_perm`` of them (the observed one included), else ``n_perm``
+    random ones."""
+    from itertools import product
+
+    groups = [np.flatnonzero(strata == s) for s in np.unique(strata)]
+    if _n_relabellings(labels, strata) <= n_perm:
+
+        def every():
+            for combo in product(*(list(_multiset_permutations(labels[g])) for g in groups)):
+                out = labels.copy()
+                for g, lab in zip(groups, combo, strict=True):
+                    out[g] = lab
+                yield out
+
+        return True, every()
+
+    def random():
+        for _ in range(n_perm):
+            out = labels.copy()
+            for g in groups:
+                out[g] = labels[rng.permutation(g)]
+            yield out
+
+    return False, random()
+
+
+def _spread(values: np.ndarray) -> np.ndarray:
+    """Per-target spread of (K, n_targets) values, or of (K, n_targets, 3) points:
+    the mean distance of each level's value to their mean."""
+    if values.ndim == 2:
+        values = values[..., None]
+    return np.linalg.norm(values - values.mean(0), axis=-1).mean(0)
 
 
 def compare_conditions(
@@ -592,74 +677,221 @@ def compare_conditions(
     run_starts: Sequence[int],
     source_positions: np.ndarray,
     *,
+    names: Sequence[str] | None = None,
     n_perm: int = 200,
     seed: int = 0,
     exchange: str = "blocks",
+    test: str = "permutation",
     device: torch.device | None = None,
     verbose: bool = True,
     **fit_kwargs,
-) -> ConditionComparison:
-    """Does a target's CF differ between two conditions of one dataset?
+) -> list[FactorComparison]:
+    """Does a target's CF differ between the levels of a condition, within one dataset?
 
-    Each condition's CF is fitted on its own timepoints (``labels`` 1 and 2; 0 is
-    left out). The null shuffles the condition labels between blocks -- the
-    stretches of one label within a run -- and refits, so it keeps the blocks' own
-    autocorrelation and lengths; a block design's exchangeable unit.
-    ``exchange="position"`` shuffles only among blocks at the same position within
-    their runs: exact when every run shows the same stimulus sequence, where a free
-    shuffle also mixes stimulus content and turns conservative (ds003787 bars,
-    stimulus-balanced pseudo-conditions: 2.4% at p <= 0.05). Every
-    permutation is two more grid fits, which heat pooling serves from the source's
-    cached levels. Per-target p-values: ``(1 + #exceed) / (1 + n_perm)``.
+    ``labels`` is (T,) for one factor or (T, n_factors), one column per factor
+    (stimulus category, the question asked, ...): positive integers name the levels,
+    0 leaves a timepoint out of that factor. Each level's CF is fitted on its own
+    timepoints, pooled over the other factors' levels, and every pair of levels is
+    compared from those fits.
+
+    ``test="permutation"``: the null shuffles a factor's labels between blocks (the
+    stretches of one joint label within a run) and refits, so it keeps the blocks'
+    own autocorrelation and lengths. A block only trades with blocks at the same
+    levels of every other factor, so their composition stays fixed and cannot
+    masquerade as this factor's effect. ``exchange="position"`` further restricts
+    trades to blocks at the same position within their runs: exact when every run
+    shows the same stimulus sequence, where a free shuffle also mixes stimulus
+    content and turns conservative (ds003787 bars, stimulus-balanced pseudo-
+    conditions: 2.4% at p <= 0.05). When the strata allow no more than ``n_perm``
+    distinct relabellings, all of them are used (an exact test, observed included,
+    p = #(null >= observed) / n); otherwise p = ``(1 + #exceed) / (1 + n_perm)``.
+    Each relabelling costs one grid fit per level, served from heat pooling's cached
+    levels.
+
+    ``test="runs"``: run replicates, for designs where a level fills whole runs and
+    so leaves too few blocks to permute (three runs against three: 20 relabellings,
+    10 distinct |differences|, p >= 0.1). Each run's CF is fitted per level, and the
+    runs are the samples: Welch's t on log sigma and on Fisher-z r, Hotelling's T^2
+    on the centres in their tangent plane, and one-way ANOVAs across levels. Single-
+    run fits are noisier than pooled ones, which these tests account for; the maps'
+    effect sizes come from the pooled fits.
     """
     device = device or torch.device("cpu")
     labels = np.asarray(labels, np.int64)
-    present = sorted(set(np.unique(labels)) - {0})
-    if present != [1, 2]:
-        raise ValueError(f"condition labels must be 1 and 2 (0 = left out), got {present}")
+    lab2 = labels.reshape(len(labels), -1)
+    n_fac = lab2.shape[1]
+    names = list(names) if names is not None else (["cond"] if n_fac == 1 else
+                                                   [f"f{i + 1}" for i in range(n_fac)])  # fmt: skip
+    if len(names) != n_fac:
+        raise ValueError(f"{len(names)} names for {n_fac} factors")
     if exchange not in ("blocks", "position"):
         raise ValueError(f"exchange must be 'blocks' or 'position', got {exchange!r}")
-    block_of, block_label, block_pos = condition_blocks(labels, run_starts)
-    strata = block_pos if exchange == "position" else np.zeros_like(block_pos)
-    if exchange == "position" and all(
-        len(set(block_label[strata == s])) < 2 for s in np.unique(strata)
-    ):
-        raise ValueError("no block position holds both conditions: nothing to exchange")
-    if min(int((block_label == 1).sum()), int((block_label == 2).sum())) < 2:
-        raise ValueError("each condition needs at least two blocks to permute")
+    if test not in ("permutation", "runs"):
+        raise ValueError(f"test must be 'permutation' or 'runs', got {test!r}")
+    if (lab2 < 0).any():
+        raise ValueError("condition labels must be >= 0 (0 = left out)")
     pos = np.asarray(source_positions, np.float64)
+    block_of, block_lab, block_pos = condition_blocks(lab2, run_starts)
+    starts = np.asarray(run_starts, np.int64)
+    run_of_t = np.searchsorted(starts, np.arange(len(lab2)), side="right") - 1
 
-    def fit_pair(blabel: np.ndarray):
-        per_t = np.where(block_of >= 0, blabel[np.maximum(block_of, 0)], 0)
-        return tuple(
-            fit_connective_fields(source, target, distances, sigmas, device=device,
-                                  verbose=False, columns=np.flatnonzero(per_t == c),
-                                  **fit_kwargs)
-            for c in (1, 2)
-        )  # fmt: skip
+    def fit_on(mask):
+        return fit_connective_fields(source, target, distances, sigmas, device=device,
+                                     verbose=False, columns=np.flatnonzero(mask),
+                                     **fit_kwargs)  # fmt: skip
 
-    def stats(a: ConnectiveFieldFit, b: ConnectiveFieldFit):
-        ok = (a.centre >= 0) & (b.centre >= 0)
-        shift = np.full(len(a.r), np.nan)
-        shift[ok] = np.linalg.norm(pos[a.centre[ok]] - pos[b.centre[ok]], axis=1)
-        return np.log(b.sigma / a.sigma), shift, b.r - a.r
+    def centres_xyz(fits):
+        out = np.full((len(fits), len(fits[0].r), pos.shape[1]), np.nan)
+        for i, f in enumerate(fits):
+            ok = f.centre >= 0
+            out[i, ok] = pos[f.centre[ok]]
+        return out
 
-    obs = fit_pair(block_label)
-    d_sig, d_shift, d_r = stats(*obs)
-    exceed = np.zeros((3, len(d_r)))
-    rng = np.random.default_rng(seed)
-    for _ in tqdm(range(n_perm), desc="CF condition null", leave=True,
-                  disable=not verbose or n_perm < 2):  # fmt: skip
-        shuffled = block_label.copy()
-        for s in np.unique(strata):
-            idx = np.flatnonzero(strata == s)
-            shuffled[idx] = block_label[rng.permutation(idx)]
-        n_sig, n_shift, n_r = stats(*fit_pair(shuffled))
-        with np.errstate(invalid="ignore"):
-            exceed[0] += np.abs(n_sig) >= np.abs(d_sig)
-            exceed[1] += n_shift >= d_shift
-            exceed[2] += np.abs(n_r) >= np.abs(d_r)
-    p = (1.0 + exceed) / (1.0 + n_perm)
-    bad = ~np.isfinite(d_shift)
-    p[:, bad] = np.nan
-    return ConditionComparison(obs, d_sig, d_shift, d_r, p[0], p[1], p[2], n_perm)
+    results = []
+    for fi, name in enumerate(names):
+        levels = sorted(int(v) for v in np.unique(lab2[:, fi]) if v != 0)
+        if len(levels) < 2:
+            raise ValueError(f"factor {name!r} needs two or more levels, got {levels}")
+        pairs = [(a, b) for i, a in enumerate(levels) for b in levels[i + 1 :]]
+        # This factor's blocks: those where it is not 0. They trade only within the
+        # other factors' levels (and position, if asked).
+        use = block_lab[:, fi] != 0
+        flab = block_lab[use, fi]
+        others = np.delete(block_lab[use], fi, axis=1)
+        if exchange == "position":
+            others = np.c_[others, block_pos[use]]
+        strata = np.unique(others, axis=0, return_inverse=True)[1].ravel() if others.size else \
+            np.zeros(len(flab), np.int64)  # fmt: skip
+        bmap = np.full(max(len(block_lab), 1), -1, np.int64)
+        bmap[np.flatnonzero(use)] = np.arange(int(use.sum()))
+        t_block = np.where(block_of >= 0, bmap[np.maximum(block_of, 0)], -1)
+
+        def per_level(blabel, t_block=t_block, levels=levels):
+            per_t = np.where(t_block >= 0, blabel[np.maximum(t_block, 0)], 0)
+            return [fit_on(per_t == lv) for lv in levels]
+
+        def stats(fits, pairs=pairs, levels=levels):
+            ix = {lv: i for i, lv in enumerate(levels)}
+            ls = np.log(np.stack([f.sigma for f in fits]))
+            rr = np.stack([f.r for f in fits])
+            xyz = centres_xyz(fits)
+            ia = [ix[a] for a, _ in pairs]
+            ib = [ix[b] for _, b in pairs]
+            pair = (ls[ib] - ls[ia], np.linalg.norm(xyz[ib] - xyz[ia], axis=-1), rr[ib] - rr[ia])
+            return pair, (_spread(ls), _spread(xyz), _spread(rr))
+
+        obs = per_level(flab)
+        (d_sig, d_shift, d_r), (a_sig, a_shift, a_r) = stats(obs)
+        bad = ~np.isfinite(d_shift)
+        if test == "runs":
+            p_pair, p_any = _run_replicate_tests(
+                fit_on, lab2[:, fi], run_of_t, levels, pairs, centres_xyz, _grid_variance(pos)
+            )
+            kind, n_null, min_p = "runs", 0, 0.0
+        else:
+            for lv in levels:
+                if int((flab == lv).sum()) < 2:
+                    raise ValueError(f"factor {name!r} level {lv} needs at least two blocks "
+                                     "to permute (or use the run-replicate test)")  # fmt: skip
+            if all(len(set(flab[strata == s])) < 2 for s in np.unique(strata)):
+                raise ValueError(f"factor {name!r}: no stratum holds two levels; nothing "
+                                 "to exchange")  # fmt: skip
+            exact, perms = _relabellings(flab, strata, n_perm, np.random.default_rng(seed + fi))
+            exceed = np.zeros((3,) + d_r.shape)
+            exceed_any = np.zeros((3,) + a_r.shape)
+            n_null = 0
+            total = _n_relabellings(flab, strata) if exact else n_perm
+            for lab_null in tqdm(perms, total=total, desc=f"CF {name} null", leave=True,
+                                 disable=not verbose or total < 2):  # fmt: skip
+                (n_sig, n_shift, n_r), (m_sig, m_shift, m_r) = stats(per_level(lab_null))
+                with np.errstate(invalid="ignore"):
+                    exceed[0] += np.abs(n_sig) >= np.abs(d_sig)
+                    exceed[1] += n_shift >= d_shift
+                    exceed[2] += np.abs(n_r) >= np.abs(d_r)
+                    exceed_any[0] += m_sig >= a_sig
+                    exceed_any[1] += m_shift >= a_shift
+                    exceed_any[2] += m_r >= a_r
+                n_null += 1
+            if exact:  # the observed labelling is one of the relabellings
+                p_pair, p_any = exceed / n_null, exceed_any / n_null
+                kind, min_p = "exact", 1.0 / n_null
+            else:
+                p_pair, p_any = (1 + exceed) / (1 + n_null), (1 + exceed_any) / (1 + n_null)
+                kind, min_p = "permutation", 1.0 / (1 + n_null)
+        p_pair = np.asarray(p_pair, np.float64)
+        p_pair[:, bad] = np.nan
+        two = len(levels) == 2
+        results.append(FactorComparison(
+            name=name, levels=levels, fits=obs, pairs=pairs,
+            log_sigma_ratio=d_sig, centre_shift=d_shift, r_change=d_r,
+            p_sigma=p_pair[0], p_shift=p_pair[1], p_r=p_pair[2],
+            p_any_sigma=None if two else p_any[0], p_any_shift=None if two else p_any[1],
+            p_any_r=None if two else p_any[2], test=kind, n_null=n_null, min_p=min_p,
+        ))  # fmt: skip
+    return results
+
+
+def _run_replicate_tests(fit_on, flab_t, run_of_t, levels, pairs, centres_xyz, floor):
+    """Per-run fits per level, then runs as samples: Welch t, Hotelling T^2, ANOVA."""
+    from scipy import stats as st
+
+    reps = {}
+    for lv in levels:
+        runs = [r for r in np.unique(run_of_t) if ((run_of_t == r) & (flab_t == lv)).any()]
+        if len(runs) < 2:
+            raise ValueError(f"level {lv} is in {len(runs)} run(s); the run-replicate "
+                             "test needs two or more")  # fmt: skip
+        fits = [fit_on((run_of_t == r) & (flab_t == lv)) for r in runs]
+        reps[lv] = (np.log(np.stack([f.sigma for f in fits])),
+                    np.arctanh(np.clip(np.stack([f.r for f in fits]), -0.999999, 0.999999)),
+                    centres_xyz(fits))  # fmt: skip
+    n_t = reps[levels[0]][0].shape[1]
+    p = np.full((3, len(pairs), n_t), np.nan)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        for k, (a, b) in enumerate(pairs):
+            for m in (0, 1):
+                p[2 * m, k] = st.ttest_ind(reps[a][m], reps[b][m], axis=0, equal_var=False).pvalue
+            p[1, k] = _hotelling_tangent(reps[a][2], reps[b][2], floor)
+        p_any = np.full((3, n_t), np.nan)
+        if len(levels) > 2:
+            for m in (0, 1):
+                p_any[2 * m] = st.f_oneway(*(reps[lv][m] for lv in levels), axis=0).pvalue
+    return p, p_any
+
+
+def _grid_variance(pos: np.ndarray) -> float:
+    """Variance of rounding to the source mesh, h^2 / 12 for vertex spacing h."""
+    from scipy.spatial import KDTree
+
+    if len(pos) < 2:
+        return 1.0
+    dist = KDTree(pos).query(pos, k=2)[0][:, 1]
+    return float(np.median(dist) ** 2 / 12.0)
+
+
+def _hotelling_tangent(xa: np.ndarray, xb: np.ndarray, floor: float) -> np.ndarray:
+    """Two-sample Hotelling T^2 p per target, for (n, n_targets, 3) centre positions.
+
+    The centres lie on a surface, so their pooled covariance is near-singular across
+    it; the test runs in the plane of its two largest axes (p = 2). Centres are mesh
+    vertices, so each axis' variance is at least ``floor``, the rounding's own: runs
+    that agree on a vertex still cannot place a centre finer than the mesh.
+    """
+    from scipy import stats as st
+
+    na, nb = len(xa), len(xb)
+    df = na + nb - 2
+    k = min(2, xa.shape[2])
+    if df < k:
+        return np.full(xa.shape[1], np.nan)
+    ma, mb = xa.mean(0), xb.mean(0)
+    ca, cb = xa - ma, xb - mb
+    cov = (np.einsum("ntp,ntq->tpq", ca, ca) + np.einsum("ntp,ntq->tpq", cb, cb)) / df
+    ok = np.isfinite(cov).all((1, 2))
+    out = np.full(xa.shape[1], np.nan)
+    lam, vec = np.linalg.eigh(cov[ok])
+    lam2 = np.maximum(lam[:, -k:], floor)
+    proj = np.einsum("tpk,tp->tk", vec[:, :, -k:], (mb - ma)[ok])
+    t2 = na * nb / (na + nb) * (proj**2 / lam2).sum(1)
+    out[ok] = st.f.sf((df - k + 1) / (k * df) * t2, k, df - k + 1)
+    return out

@@ -174,13 +174,30 @@ def create_parser():
         "-conditions",
         default=None,
         metavar="FILE",
-        help="Compare two conditions within this dataset: a text file of one label per "
-        "BOLD volume, all runs end to end -- 1 and 2 for the conditions, 0 to leave a "
-        "volume out. Labels mark the BOLD volumes as given, so shift them for the "
-        "hemodynamic lag yourself (a block's response starts ~5 s after its onset). "
-        "Each condition gets its own CF; the null shuffles labels between blocks "
-        "(same-label stretches within a run) and refits. Writes c1_*/c2_* maps and "
-        "cond_log_sigma_ratio, cond_centre_shift, cond_r_change with their p-values",
+        help="Compare conditions within this dataset: a text file of one row per BOLD "
+        "volume, all runs end to end, and one column per factor (e.g. stimulus "
+        "category and the question asked). Positive integers name a factor's levels, "
+        "0 leaves the volume out of that factor; an optional first line of names "
+        "labels the columns (default cond, or f1, f2, ...). Labels mark the BOLD "
+        "volumes as given, so shift them for the hemodynamic lag yourself (a block's "
+        "response starts ~5 s after its onset). Every level gets its own CF, pooled "
+        "over the other factors, and every pair of levels is compared. Writes "
+        "<factor><level>_r/_sigma (and _x/_y with -prf), and per pair <factor>_<a>v<b>_ "
+        "log_sigma_ratio, centre_shift, r_change with p_sigma, p_shift, p_r; with three "
+        "or more levels also <factor>_any_p_sigma/_p_shift/_p_r (do the levels differ "
+        "at all). Pair p-values are not corrected across pairs",
+    )
+    model.add_argument(
+        "-condition_test",
+        choices=("permutation", "runs"),
+        default="permutation",
+        help="How -conditions are tested.  permutation: shuffle a factor's labels "
+        "between blocks (same-label stretches within a run) and refit; blocks trade "
+        "only with blocks at the same levels of the other factors. When the design "
+        "allows no more than -condition_perms relabellings, every one is used (exact). "
+        "runs: each run fitted alone per level, runs as samples (Welch t, Hotelling "
+        "T^2 on the centres, ANOVA) -- for levels that fill whole runs, where too few "
+        "blocks exist to permute (3 runs vs 3 cannot reach p < 0.1)",
     )
     model.add_argument(
         "-condition_perms",
@@ -193,11 +210,11 @@ def create_parser():
         "-condition_exchange",
         choices=("blocks", "position"),
         default="blocks",
-        help="What the -conditions null may swap.  blocks: any block with any other.  "
-        "position: only blocks at the same position within their runs -- exact when "
-        "every run shows the same stimulus sequence (the free shuffle also mixes "
-        "stimulus content and turns conservative); needs each condition at each "
-        "position in some run",
+        help="What the -conditions null may swap.  blocks: any block with any other "
+        "(within the other factors' levels).  position: only blocks at the same "
+        "position within their runs -- exact when every run shows the same stimulus "
+        "sequence (the free shuffle also mixes stimulus content and turns "
+        "conservative); needs two levels at some position",
     )
     model.add_argument(
         "-cross_run",
@@ -291,6 +308,26 @@ def _region(spec: str, labels: list[str] | None, sample, subject: str | None) ->
     if path.endswith(".annot"):
         names = read_labels(path)[1]
     return _select(values, names, labels)
+
+
+def _read_conditions(path: str) -> tuple[np.ndarray, list[str] | None]:
+    """Condition labels, (T,) or (T, n_factors), and the column names if a first line
+    of non-numbers gives them."""
+    with open(path) as fh:
+        lines = [ln.split() for ln in fh if ln.strip() and not ln.lstrip().startswith("#")]
+    names = None
+    try:
+        float(lines[0][0])
+    except ValueError:
+        names, lines = lines[0], lines[1:]
+    labels = np.array([[float(v) for v in ln] for ln in lines])
+    if np.any(labels != np.round(labels)):
+        raise SystemExit(f"ffs_connfield: -conditions {path}: labels must be integers")
+    labels = labels.astype(np.int64)
+    if names is not None and len(names) != labels.shape[1]:
+        raise SystemExit(f"ffs_connfield: -conditions {path}: {len(names)} names, "
+                         f"{labels.shape[1]} columns")  # fmt: skip
+    return (labels[:, 0] if labels.shape[1] == 1 else labels), names
 
 
 def _volume_targets(inputs: list[str], spec: str, labels: list[int] | None):
@@ -571,29 +608,48 @@ def main(argv: list[str] | None = None) -> int:
     if args.conditions:
         from fastfuncstuff.topography.connective_field import compare_conditions
 
-        labels = np.loadtxt(args.conditions, ndmin=1).astype(np.int64).ravel()
+        labels, names = _read_conditions(args.conditions)
         if len(labels) != sum(lengths):
-            parser.error(f"-conditions: {len(labels)} labels, the runs {sum(lengths)} volumes")
+            parser.error(f"-conditions: {len(labels)} rows, the runs {sum(lengths)} volumes")
         try:
-            cmp = compare_conditions(src_ts, tgt_ts, distances, sigmas, labels, run_starts,
-                                     vertices[s_idx], n_perm=args.condition_perms,
-                                     exchange=args.condition_exchange,
-                                     device=device, verbose=verb > 0, **kw)  # fmt: skip
+            factors = compare_conditions(src_ts, tgt_ts, distances, sigmas, labels, run_starts,
+                                         vertices[s_idx], names=names,
+                                         n_perm=args.condition_perms,
+                                         exchange=args.condition_exchange,
+                                         test=args.condition_test,
+                                         device=device, verbose=verb > 0, **kw)  # fmt: skip
         except ValueError as error:
             parser.error(f"-conditions: {error}")
-        for c, cf in zip(("c1", "c2"), cmp.fits, strict=True):
-            maps[f"{c}_r"], maps[f"{c}_sigma"] = cf.r, cf.sigma
-            if prf:
-                w = prf["weight"][s_idx] if "weight" in prf else None
-                xy = inherit_source_maps(np.c_[prf["x"][s_idx], prf["y"][s_idx]], distances,
-                                         cf.centre, cf.sigma, w)  # fmt: skip
-                maps[f"{c}_x"], maps[f"{c}_y"] = xy[:, 0], xy[:, 1]
-        maps |= {"cond_log_sigma_ratio": cmp.log_sigma_ratio, "cond_centre_shift": cmp.centre_shift,
-                 "cond_r_change": cmp.r_change, "cond_p_sigma": cmp.p_sigma,
-                 "cond_p_shift": cmp.p_shift, "cond_p_r": cmp.p_r}  # fmt: skip
-        if verb:
-            print(f"  conditions: {int(np.sum(cmp.p_sigma <= 0.05))} targets with p_sigma <= "
-                  f"0.05 of {np.isfinite(cmp.p_sigma).sum()} ({cmp.n_perm} permutations)")  # fmt: skip
+        w = prf["weight"][s_idx] if prf and "weight" in prf else None
+        for fc in factors:
+            for lv, cf in zip(fc.levels, fc.fits, strict=True):
+                maps[f"{fc.name}{lv}_r"], maps[f"{fc.name}{lv}_sigma"] = cf.r, cf.sigma
+                if prf:
+                    xy = inherit_source_maps(np.c_[prf["x"][s_idx], prf["y"][s_idx]], distances,
+                                             cf.centre, cf.sigma, w)  # fmt: skip
+                    maps[f"{fc.name}{lv}_x"], maps[f"{fc.name}{lv}_y"] = xy[:, 0], xy[:, 1]
+            for k, (a, b) in enumerate(fc.pairs):
+                tag = f"{fc.name}_{a}v{b}"
+                maps |= {f"{tag}_log_sigma_ratio": fc.log_sigma_ratio[k],
+                         f"{tag}_centre_shift": fc.centre_shift[k],
+                         f"{tag}_r_change": fc.r_change[k], f"{tag}_p_sigma": fc.p_sigma[k],
+                         f"{tag}_p_shift": fc.p_shift[k], f"{tag}_p_r": fc.p_r[k]}  # fmt: skip
+            if fc.p_any_sigma is not None:
+                maps |= {f"{fc.name}_any_p_sigma": fc.p_any_sigma,
+                         f"{fc.name}_any_p_shift": fc.p_any_shift,
+                         f"{fc.name}_any_p_r": fc.p_any_r}  # fmt: skip
+            if fc.min_p > 0.05:
+                print(f"[ffs_connfield] WARNING: factor {fc.name!r} allows only {fc.n_null} "
+                      f"relabellings, so no p can fall below {fc.min_p:.3g}; with levels "
+                      "that fill whole runs, try -condition_test runs", file=sys.stderr)  # fmt: skip
+            if verb:
+                how = {"exact": f"all {fc.n_null} relabellings",
+                       "permutation": f"{fc.n_null} permutations",
+                       "runs": "run replicates"}[fc.test]  # fmt: skip
+                for k, (a, b) in enumerate(fc.pairs):
+                    p = fc.p_sigma[k]
+                    print(f"  {fc.name} {a} vs {b}: {int(np.sum(p <= 0.05))} of "
+                          f"{int(np.isfinite(p).sum())} targets with p_sigma <= 0.05 ({how})")  # fmt: skip
     if xrun is not None:
         both = (fit.centre >= 0) & (xrun.centre >= 0)
         pos = vertices[s_idx]

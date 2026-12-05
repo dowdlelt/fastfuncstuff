@@ -174,7 +174,19 @@ def test_conditions_with_no_difference_flag_few_targets(tmp_path):
             "-device", "cpu", "-verb", "0"]  # fmt: skip
     assert main(argv) == 0
     targets = planted["lh"][0]
-    p = load_gifti_data(f"{out}_cond_p_sigma.lh.func.gii")[0][targets]
-    shift = load_gifti_data(f"{out}_cond_centre_shift.lh.func.gii")[0][targets]
+    p = load_gifti_data(f"{out}_cond_1v2_p_sigma.lh.func.gii")[0][targets]
+    shift = load_gifti_data(f"{out}_cond_1v2_centre_shift.lh.func.gii")[0][targets]
     assert np.mean(p <= 0.05) < 0.15
     assert np.median(shift) <= 1.5  # both conditions find the same centre
+
+
+def test_condition_file_names_its_factor_columns(tmp_path):
+    from fastfuncstuff.cli.connfield import _read_conditions
+
+    f = tmp_path / "cond.txt"
+    f.write_text("stim task\n1 2\n# a comment\n3 0\n")
+    labels, names = _read_conditions(str(f))
+    assert names == ["stim", "task"] and labels.tolist() == [[1, 2], [3, 0]]
+    f.write_text("1\n2\n0\n")
+    labels, names = _read_conditions(str(f))
+    assert names is None and labels.tolist() == [1, 2, 0]

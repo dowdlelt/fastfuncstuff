@@ -125,10 +125,100 @@ def test_condition_comparison_finds_changed_size_only():
     y = np.where(
         labels == 1, _targets(src, d, centres, s1, 0.4, 5), _targets(src, d, centres, s2, 0.4, 6)
     )
-    cmp = compare_conditions(src, y, d, default_sigmas(0.5, 10, 14), labels, [0, 240], xy,
-                             n_perm=40, device=CPU, verbose=False)  # fmt: skip
-    assert np.median(cmp.log_sigma_ratio[:12]) > np.log(2)
-    assert np.all(cmp.p_sigma[:12] <= 0.05)
-    assert np.median(cmp.p_sigma[12:]) > 0.2
+    (cmp,) = compare_conditions(src, y, d, default_sigmas(0.5, 10, 14), labels, [0, 240], xy,
+                                n_perm=40, device=CPU, verbose=False)  # fmt: skip
+    assert cmp.test == "permutation" and cmp.pairs == [(1, 2)]
+    assert np.median(cmp.log_sigma_ratio[0, :12]) > np.log(2)
+    assert np.all(cmp.p_sigma[0, :12] <= 0.05)
+    assert np.median(cmp.p_sigma[0, 12:]) > 0.2
     # Measured 2 of 12 unchanged targets at p <= 0.05 (0.6 expected): allow 3.
-    assert int((cmp.p_sigma[12:] <= 0.05).sum()) <= 3
+    assert int((cmp.p_sigma[0, 12:] <= 0.05).sum()) <= 3
+
+
+def test_condition_blocks_end_where_any_factor_changes():
+    labels = np.array([[1, 1], [1, 1], [1, 2], [0, 2], [0, 0], [2, 1]])
+    block_of, block_label, _ = condition_blocks(labels, [0])
+    assert list(block_of) == [0, 0, 1, 2, -1, 3]
+    assert block_label.tolist() == [[1, 1], [1, 2], [0, 2], [2, 1]]
+
+
+def test_small_designs_enumerate_every_relabelling():
+    from fastfuncstuff.topography.connective_field import _relabellings
+
+    labels = np.array([1, 1, 1, 2, 2, 2])  # three runs against three: C(6,3) = 20
+    exact, it = _relabellings(labels, np.zeros(6, np.int64), 200, np.random.default_rng(0))
+    seen = {tuple(x) for x in it}
+    assert exact and len(seen) == 20 and tuple(labels) in seen
+    # Strata multiply: two strata of (1, 2) give 2 x 2.
+    exact, it = _relabellings(np.array([1, 2, 1, 2]), np.array([0, 0, 1, 1]), 200, None)
+    assert exact and len({tuple(x) for x in it}) == 4
+    exact, _ = _relabellings(np.repeat([1, 2], 10), np.zeros(20, np.int64), 200, None)
+    assert not exact
+
+
+def _factorial_targets(n_blocks_per_run=12, block=20, n_runs=2, seed=7):
+    # Factor A (three levels) changes the size of half the targets; factor B
+    # (two levels) does nothing itself but rides with A: A=1 blocks are mostly B=1.
+    xy, d = _sheet(step=1.25, size=20)
+    t = n_blocks_per_run * block * n_runs
+    src = _source(d, t, seed=seed)
+    a_blocks = np.tile(np.arange(n_blocks_per_run) % 3 + 1, n_runs)
+    b_blocks = np.where(a_blocks == 1, 1, 2)
+    b_blocks[::5] = 3 - b_blocks[::5]  # not perfectly confounded, so B can be tested
+    lab = np.repeat(np.c_[a_blocks, b_blocks], block, axis=0)
+    rng = np.random.default_rng(seed)
+    interior = np.flatnonzero(((xy > 6) & (xy < 14)).all(1))
+    centres = rng.choice(interior, 24, replace=False)
+    size = {1: 1.5, 2: 3.0, 3: 5.0}
+    y = np.zeros((24, t))
+    for lv, s in size.items():
+        sig = np.r_[np.full(12, s), np.full(12, 3.0)]
+        y = np.where(lab[:, 0] == lv, _targets(src, d, centres, sig, 0.4, seed + lv), y)
+    return xy, d, src, y, lab, t
+
+
+def test_factors_test_each_level_pair_within_the_other_factor():
+    xy, d, src, y, lab, t = _factorial_targets()
+    fa, fb = compare_conditions(src, y, d, default_sigmas(0.5, 10, 14), lab, [0, t // 2], xy,
+                                names=["stim", "task"], n_perm=40, device=CPU,
+                                verbose=False)  # fmt: skip
+    assert fa.name == "stim" and fa.pairs == [(1, 2), (1, 3), (2, 3)]
+    k13 = fa.pairs.index((1, 3))
+    assert np.median(fa.log_sigma_ratio[k13, :12]) > np.log(2)
+    assert np.all(fa.p_sigma[k13, :12] <= 0.05)
+    assert np.all(fa.p_any_sigma[:12] <= 0.05)
+    assert int((fa.p_any_sigma[12:] <= 0.05).sum()) <= 3
+    # B's marginal fits differ (B=1 is mostly the narrow A=1), but its null keeps
+    # that composition, so B itself is rarely flagged.
+    assert fb.p_any_sigma is None
+    assert np.median(np.abs(fb.log_sigma_ratio[0, :12])) > 0.2
+    assert int((fb.p_sigma[0] <= 0.05).sum()) <= 3  # measured 0; an unstratified null: 8
+
+
+def test_run_replicates_reach_below_the_permutation_floor():
+    # Each condition fills whole runs: 3 runs against 3. A block permutation can
+    # only reach p = 0.05 (all 20 relabellings); the run-replicate t-test reaches
+    # far below it for a real size change, and stays calm where there is none.
+    xy, d = _sheet(step=1.25, size=20)
+    n_run, n_t = 6, 160
+    src = _source(d, n_run * n_t, seed=11)
+    labels = np.repeat([1, 2, 1, 2, 1, 2], n_t)
+    rng = np.random.default_rng(11)
+    interior = np.flatnonzero(((xy > 6) & (xy < 14)).all(1))
+    centres = rng.choice(interior, 24, replace=False)
+    s1 = np.r_[np.full(12, 1.5), np.full(12, 3.0)]
+    s2 = np.r_[np.full(12, 5.0), np.full(12, 3.0)]
+    y = np.where(
+        labels == 1, _targets(src, d, centres, s1, 0.4, 12), _targets(src, d, centres, s2, 0.4, 13)
+    )
+    starts = np.arange(n_run) * n_t
+    sig = default_sigmas(0.5, 10, 14)
+    (perm,) = compare_conditions(src, y, d, sig, labels, starts, xy, n_perm=200, device=CPU,
+                                 verbose=False)  # fmt: skip
+    assert perm.test == "exact" and perm.n_null == 20 and perm.min_p == 0.05
+    (runs,) = compare_conditions(src, y, d, sig, labels, starts, xy, test="runs", device=CPU,
+                                 verbose=False)  # fmt: skip
+    assert runs.test == "runs"
+    assert np.median(runs.p_sigma[0, :12]) < 0.01
+    assert int((runs.p_sigma[0, 12:] <= 0.05).sum()) <= 3
+    assert int((runs.p_shift[0] <= 0.05).sum()) <= 3  # centres never moved
