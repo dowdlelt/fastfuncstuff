@@ -778,6 +778,10 @@ def compose_and_sample_cpu(
 
 
 _GN_BLOCK = 128
+# Tasks a phase with few patches is cut into. A constant, never the thread count: the
+# cut decides where each partial sum starts, so a thread-dependent cut moved the GN
+# step (and the whole warp) with -device cpu,N. 64 keeps 32 threads busy twice over.
+_GN_SPLIT_TASKS = 64
 
 
 # reassoc lets LLVM vectorise the block dot products (and contract fuses them); the
@@ -845,14 +849,13 @@ def gn_normal_eqs_cpu(
     The CPU twin of ``gn_triton``: per patch, each voxel's column vector is formed
     on the stack and folded straight into ``J' W J`` and ``J' W r``. Accumulated in
     float64, so it agrees with the chunked einsum to float32 rounding (and is the
-    closer of the two to a float64 reference). When a phase has fewer patches than
-    threads -- level 0 is one patch -- each patch's voxels are split across threads
-    and the partial tiles summed.
+    closer of the two to a float64 reference). When a phase has few patches -- level
+    0 is one patch -- each patch's voxels are split into a fixed number of pieces and
+    the partial tiles summed in order, so the result is the same at any thread count.
     """
     d, b, v = g.shape
     ncol = d * bt.shape[1]
-    threads = max(1, min(torch.get_num_threads(), numba.get_num_threads()))
-    nsplit = max(1, min(-(-2 * threads // b), v // 4096)) if b < 2 * threads else 1
+    nsplit = max(1, min(-(-_GN_SPLIT_TASKS // b), v // 4096)) if b < _GN_SPLIT_TASKS else 1
     hpart = np.zeros((b, nsplit, ncol, ncol))
     gpart = np.zeros((b, nsplit, ncol))
     mean = (

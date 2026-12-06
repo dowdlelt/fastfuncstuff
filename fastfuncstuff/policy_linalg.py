@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -79,14 +80,43 @@ _CUDA_SVD_OPS = {"svd_batched", "pinv"}
 _lane_thread_setters: list | None = None
 
 
+def _loaded_library_paths() -> str:
+    """Paths of the shared libraries in this process, one per line.
+
+    ``/proc/self/maps`` on Linux; dyld's image list on macOS, which has no /proc. Without
+    the macOS branch the OpenMP setter was never found there, so every one-thread
+    "stable" reduction quietly ran on all threads and moved with the count: ffs_segment's
+    warp CG step size (a sum over a (52, 71, 71, 3) field) gave 4 answers at 1-10 threads
+    on an M4 Max (12-06), and the tissue maps 7.
+    """
+    try:
+        with open("/proc/self/maps") as fh:
+            return fh.read()
+    except OSError:
+        pass
+    if sys.platform != "darwin":
+        return ""
+    import ctypes
+
+    try:
+        dyld = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        dyld._dyld_image_count.restype = ctypes.c_uint32
+        dyld._dyld_get_image_name.restype = ctypes.c_char_p
+        dyld._dyld_get_image_name.argtypes = [ctypes.c_uint32]
+        names = (dyld._dyld_get_image_name(i) for i in range(dyld._dyld_image_count()))
+        return "\n".join(n.decode() for n in names if n)
+    except (OSError, AttributeError):
+        return ""
+
+
 def _thread_local_setters() -> list:
     """Per-thread thread-count setters for the OpenMP runtime and MKL torch loaded.
 
     ``torch.set_num_threads`` is process-wide, so a lane cannot use it without
     shrinking every other caller. But OpenMP's ``nthreads-var`` and MKL's
     ``mkl_set_num_threads_local`` belong to the calling thread. Found by path
-    from ``/proc/self/maps`` so it is the copy torch actually uses; on a host
-    without it (macOS) the list is empty and lanes run as they are.
+    among the loaded libraries (:func:`_loaded_library_paths`) so it is the copy
+    torch actually uses.
     """
     global _lane_thread_setters
     if _lane_thread_setters is not None:
@@ -95,12 +125,10 @@ def _thread_local_setters() -> list:
     import re
 
     setters = []
-    try:
-        with open("/proc/self/maps") as fh:
-            maps = fh.read()
-    except OSError:
-        maps = ""
-    for path in sorted(set(re.findall(r"(/\S*lib(?:gomp|iomp5|omp)[\w.-]*\.so[\w.]*)", maps))):
+    maps = _loaded_library_paths()
+    for path in sorted(
+        set(re.findall(r"(/\S*lib(?:gomp|iomp5|omp)[\w.-]*\.(?:so[\w.]*|dylib))", maps))
+    ):
         try:
             setters.append(
                 ctypes.CDLL(path, mode=os.RTLD_NOLOAD | os.RTLD_LAZY).omp_set_num_threads
@@ -108,7 +136,7 @@ def _thread_local_setters() -> list:
         except (OSError, AttributeError):
             pass
     for path in sorted(
-        set(re.findall(r"(/\S*lib(?:torch_cpu|mkl_rt|mkl_core)[\w.-]*\.so[\w.]*)", maps))
+        set(re.findall(r"(/\S*lib(?:torch_cpu|mkl_rt|mkl_core)[\w.-]*\.(?:so[\w.]*|dylib))", maps))
     ):
         try:
             # The C entry point; lowercase mkl_set_num_threads_local is the

@@ -1344,7 +1344,7 @@ def _global_correlation(
     b_flat, nb = apply_incor_clip(b_flat, base_clip)
     s_flat, ns = apply_incor_clip(s_flat, source_clip)
     wm = _clip_weight(w_flat * (w_flat > 0).float(), nb, ns)
-    sw = wm.sum()
+    sw = plinalg.stable_sum(wm)
     if sw <= 0:
         return 0.0
     # Centred sums with a scale-relative variance floor. The one-pass form
@@ -1352,16 +1352,16 @@ def _global_correlation(
     # noisy covariance over a clamped 1e-20 variance read as a cost of +-500:
     # a zeroed warped source then beat the incumbent or not depending on the
     # BLAS's summation order (passed on AVX512 MKL, failed on a generic path).
-    db = b_flat - (wm * b_flat).sum() / sw
-    ds = s_flat - (wm * s_flat).sum() / sw
-    vxx = (wm * db * db).sum() / sw
-    vyy = (wm * ds * ds).sum() / sw
+    db = b_flat - plinalg.stable_sum(wm * b_flat) / sw
+    ds = s_flat - plinalg.stable_sum(wm * s_flat) / sw
+    vxx = plinalg.stable_sum(wm * db * db) / sw
+    vyy = plinalg.stable_sum(wm * ds * ds) / sw
     eps = torch.finfo(b_flat.dtype).eps
     floor_b = (64 * eps * b_flat.abs().max()) ** 2
     floor_s = (64 * eps * s_flat.abs().max()) ** 2
     if vxx <= floor_b or vyy <= floor_s:
         return 0.0  # a constant image carries no correlation either way
-    vxy = (wm * db * ds).sum() / sw
+    vxy = plinalg.stable_sum(wm * db * ds) / sw
     return float((-vxy / (vxx * vyy).sqrt()).item())
 
 
@@ -2359,8 +2359,12 @@ def _gn_normal_eqs_3d(
     Returns:
         ``hmat`` (B, D*nb, D*nb) and ``grad`` (B, D*nb).
     """
-    mw = (omega * w).sum(-1, keepdim=True) / wsum
-    sw = ((omega * w * w).sum(-1, keepdim=True) / wsum - mw * mw).clamp_min(1e-12).sqrt()
+    mw = plinalg.stable_sum(omega * w, -1, keepdim=True) / wsum
+    sw = (
+        (plinalg.stable_sum(omega * w * w, -1, keepdim=True) / wsum - mw * mw)
+        .clamp_min(1e-12)
+        .sqrt()
+    )
     res = base_hat - (w - mw) / sw  # (B, V)
 
     d, b, v = g.shape
@@ -2370,7 +2374,10 @@ def _gn_normal_eqs_3d(
     # assembling them: they are an outer product of the gradient with the basis,
     # and the mean is linear, so it contracts straight to (B, D, nb). Centring
     # otherwise forces a whole extra pass over the largest tensor qwarp builds.
-    mean_cols = torch.einsum("dbv,vn->bdn", g * omega.unsqueeze(0), bt)
+    # One (B*D, V) @ (V, nb) product; its V-long inner sums through stable_mm, which
+    # cuts them by shape, never by thread count.
+    gw = (g * omega.unsqueeze(0)).permute(1, 0, 2).reshape(b * d, v)
+    mean_cols = plinalg.stable_mm(gw, bt).reshape(b, d, -1)
     mean_cols = (mean_cols * hw.reshape(1, d, 1) / wsum.unsqueeze(-1)).reshape(b, 1, ncol)
 
     return _gn_accumulate(
@@ -2626,7 +2633,7 @@ def _improve_warp_batched(
     if use_penalty:
         with torch.no_grad():
             energy_global = hexahedron_penalty_energy(state.xd, state.yd, state.zd)
-            global_energy_sum = energy_global.sum()
+            global_energy_sum = plinalg.stable_sum(energy_global)
             # Per-patch energy sums via the same summed-area table _filter_patches
             # uses: eight gathers for the whole phase instead of B slice-and-reduce
             # pairs. float64 accumulation because this feeds a penalty compared
@@ -2785,7 +2792,7 @@ def _improve_warp_batched(
             dtype=torch.float32,
         ).view(-1, 1, 1)
         omega = (weight_patches * mask_patches).to(torch.float32)
-        wsum = omega.sum(-1, keepdim=True).clamp_min(1e-12)
+        wsum = plinalg.stable_sum(omega, -1, keepdim=True).clamp_min(1e-12)
         gn_kernel = _make_kernel_1d(
             config.lpa_kernel, min(config.lpa_sigma, (min(nzh, nyh, nxh) - 1) / 2.0), device
         )
@@ -2802,9 +2809,12 @@ def _improve_warp_batched(
             bm = _sm(omega * base_patches) / sw_b
             bs = (_sm(omega * base_patches * base_patches) / sw_b - bm * bm).clamp_min(1e-10).sqrt()
         else:
-            bm = (omega * base_patches).sum(-1, keepdim=True) / wsum
+            bm = plinalg.stable_sum(omega * base_patches, -1, keepdim=True) / wsum
             bs = (
-                ((omega * base_patches * base_patches).sum(-1, keepdim=True) / wsum - bm * bm)
+                (
+                    plinalg.stable_sum(omega * base_patches * base_patches, -1, keepdim=True) / wsum
+                    - bm * bm
+                )
                 .clamp_min(1e-12)
                 .sqrt()
             )
@@ -3234,8 +3244,8 @@ def _improve_warp_batched_multi(
                 energy = hexahedron_penalty_energy(
                     mstate.xd_all[v], mstate.yd_all[v], mstate.zd_all[v]
                 ).reshape(-1)
-                patch_e = energy[flat_idx].sum(dim=1)  # (P,)
-                external_pen[a * P : (a + 1) * P] = energy.sum() - patch_e
+                patch_e = plinalg.stable_sum(energy[flat_idx], dim=-1)  # (P,)
+                external_pen[a * P : (a + 1) * P] = plinalg.stable_sum(energy) - patch_e
 
     # Active-param -> full-param expansion with axis weights (shared).
     expand_mat = torch.zeros(n_active, n_total, device=device)
@@ -4433,7 +4443,9 @@ def _improve_warp_batched_mescaled(
     if use_penalty:
         with torch.no_grad():
             energy_g = hexahedron_penalty_energy(state.xd, state.yd, state.zd).reshape(-1)
-            external_pen = energy_g.sum() - energy_g[phase.gather_idx].sum(-1)
+            external_pen = plinalg.stable_sum(energy_g) - plinalg.stable_sum(
+                energy_g[phase.gather_idx], dim=-1
+            )
 
     global_warp_3ch = torch.stack([state.xd, state.yd, state.zd], dim=0)
     # Per-CHANNEL, per-echo scaling: with two encode axes the laws differ (primary PE is

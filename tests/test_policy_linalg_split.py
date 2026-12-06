@@ -194,13 +194,13 @@ def test_lanes_do_not_open_their_own_thread_teams(monkeypatch):
 
     setters = P._thread_local_setters()
     if not setters:
-        pytest.skip("no OpenMP runtime found in /proc/self/maps")
+        pytest.skip("no OpenMP runtime among the loaded libraries")
     import re
 
-    with open("/proc/self/maps") as fh:
-        path = sorted(set(re.findall(r"(/\S*lib(?:gomp|iomp5|omp)[\w.-]*\.so[\w.]*)", fh.read())))[
-            0
-        ]
+    libs = P._loaded_library_paths()
+    path = sorted(set(re.findall(r"(/\S*lib(?:gomp|iomp5|omp)[\w.-]*\.(?:so[\w.]*|dylib))", libs)))[
+        0
+    ]
     get_max = ctypes.CDLL(path).omp_get_max_threads
 
     def after_real_work():

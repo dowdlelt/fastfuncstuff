@@ -17,6 +17,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.utils import replicate_pad_3d, to_linalg_f64
 
 
@@ -852,12 +853,12 @@ class IncrementalCorrelation:
             y = y.clamp(self._source_clip[0], self._source_clip[1])
 
         self._n_fixed = int(mask.sum().item())
-        self._sw_fixed = float(w.sum().item())
-        self._swx_fixed = float((w * x).sum().item())
-        self._swy_fixed = float((w * y).sum().item())
-        self._swxx_fixed = float((w * x * x).sum().item())
-        self._swyy_fixed = float((w * y * y).sum().item())
-        self._swxy_fixed = float((w * x * y).sum().item())
+        self._sw_fixed = float(plinalg.stable_sum(w).item())
+        self._swx_fixed = float(plinalg.stable_sum(w * x).item())
+        self._swy_fixed = float(plinalg.stable_sum(w * y).item())
+        self._swxx_fixed = float(plinalg.stable_sum(w * x * x).item())
+        self._swyy_fixed = float(plinalg.stable_sum(w * y * y).item())
+        self._swxy_fixed = float(plinalg.stable_sum(w * x * y).item())
 
     def evaluate(self, base_patch: Tensor, source_patch: Tensor, weight_patch: Tensor) -> float:
         mask = weight_patch > 0
@@ -873,15 +874,15 @@ class IncrementalCorrelation:
         if self._source_clip is not None:
             y = y.clamp(self._source_clip[0], self._source_clip[1])
 
-        sw = self._sw_fixed + float(w.sum().item())
+        sw = self._sw_fixed + float(plinalg.stable_sum(w).item())
         if sw <= 0:
             return 0.0
 
-        swx = self._swx_fixed + float((w * x).sum().item())
-        swy = self._swy_fixed + float((w * y).sum().item())
-        swxx = self._swxx_fixed + float((w * x * x).sum().item())
-        swyy = self._swyy_fixed + float((w * y * y).sum().item())
-        swxy = self._swxy_fixed + float((w * x * y).sum().item())
+        swx = self._swx_fixed + float(plinalg.stable_sum(w * x).item())
+        swy = self._swy_fixed + float(plinalg.stable_sum(w * y).item())
+        swxx = self._swxx_fixed + float(plinalg.stable_sum(w * x * x).item())
+        swyy = self._swyy_fixed + float(plinalg.stable_sum(w * y * y).item())
+        swxy = self._swxy_fixed + float(plinalg.stable_sum(w * x * y).item())
 
         xbar = swx / sw
         ybar = swy / sw
@@ -966,12 +967,12 @@ class BatchedIncrementalCorrelation:
         wm = _clip_weight(w * mask.float(), nb, ns)
 
         # Global sums (once)
-        sw_g = wm.sum()
-        swx_g = (wm * b).sum()
-        swy_g = (wm * s).sum()
-        swxx_g = (wm * b * b).sum()
-        swyy_g = (wm * s * s).sum()
-        swxy_g = (wm * b * s).sum()
+        sw_g = plinalg.stable_sum(wm)
+        swx_g = plinalg.stable_sum(wm * b)
+        swy_g = plinalg.stable_sum(wm * s)
+        swxx_g = plinalg.stable_sum(wm * b * b)
+        swyy_g = plinalg.stable_sum(wm * s * s)
+        swxy_g = plinalg.stable_sum(wm * b * s)
 
         # Subtract each patch's contribution (vectorized: gather all patches at once)
         # Use pre-extracted patches if available, otherwise extract from volumes
@@ -1009,12 +1010,12 @@ class BatchedIncrementalCorrelation:
         wpm_all = _clip_weight(wp_all * (wp_all > 0).float(), nbp, nsp)
 
         # (B,) sums over voxel dim
-        self._sw_fixed = sw_g - wpm_all.sum(dim=1)
-        self._swx_fixed = swx_g - (wpm_all * bp_all).sum(dim=1)
-        self._swy_fixed = swy_g - (wpm_all * sp_all).sum(dim=1)
-        self._swxx_fixed = swxx_g - (wpm_all * bp_all * bp_all).sum(dim=1)
-        self._swyy_fixed = swyy_g - (wpm_all * sp_all * sp_all).sum(dim=1)
-        self._swxy_fixed = swxy_g - (wpm_all * bp_all * sp_all).sum(dim=1)
+        self._sw_fixed = sw_g - plinalg.stable_sum(wpm_all, dim=-1)
+        self._swx_fixed = swx_g - plinalg.stable_sum((wpm_all * bp_all), dim=-1)
+        self._swy_fixed = swy_g - plinalg.stable_sum((wpm_all * sp_all), dim=-1)
+        self._swxx_fixed = swxx_g - plinalg.stable_sum((wpm_all * bp_all * bp_all), dim=-1)
+        self._swyy_fixed = swyy_g - plinalg.stable_sum((wpm_all * sp_all * sp_all), dim=-1)
+        self._swxy_fixed = swxy_g - plinalg.stable_sum((wpm_all * bp_all * sp_all), dim=-1)
 
     def evaluate(
         self,

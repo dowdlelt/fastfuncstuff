@@ -192,6 +192,32 @@ def test_stable_sum_same_at_any_thread_count(restore_threads):
     assert len(plain) > 1  # the test still sees the effect it guards against
 
 
+def test_stable_sum_of_a_short_last_axis_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.policy_linalg import stable_sum
+
+    # A (z, y, x, 3) displacement field is too short in its last axis for the blocked
+    # path and falls back to a one-thread sum. On macOS that fallback ran on every
+    # thread (no /proc to find OpenMP's setter by), and ffs_segment's warp CG step size
+    # gave 4 answers over 1-10 threads (M4 Max, 12-06).
+    torch.manual_seed(0)
+    x = torch.randn(52, 71, 71, 3)
+    seen = set()
+    for n in (1, 2, 3, 4, 6, 8):
+        torch.set_num_threads(n)
+        seen.add(float(stable_sum(x)))
+    assert len(seen) == 1, seen
+
+
+def test_one_thread_setter_found_when_torch_uses_openmp():
+    from fastfuncstuff.policy_linalg import _thread_local_setters
+
+    # Without a per-thread setter every one-thread "stable" reduction silently runs on
+    # all threads; it was missing on macOS until 12-06.
+    if "parallel backend: OpenMP" not in torch.__config__.parallel_info():
+        pytest.skip("ATen is not on OpenMP here")
+    assert _thread_local_setters()
+
+
 def test_affine_point_gradient_same_at_any_thread_count(restore_threads):
     from fastfuncstuff.processing.affine import _points_through_matrices
 
@@ -251,3 +277,98 @@ def test_eigh_top_matches_eigh_and_any_thread_count(restore_threads):
     torch.testing.assert_close(w, w_ref, rtol=1e-10, atol=0)
     assert (v * v_ref).sum(0).abs().min() > 1 - 1e-10
     assert len(seen) == 1, seen
+
+
+def test_gn_normal_eqs_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.processing.numba_kernels import gn_normal_eqs_cpu
+
+    # ffs_qwarp's Gauss-Newton tiles: with fewer patches than threads (level 0 is one
+    # patch) each patch's voxels were cut into a thread-count number of pieces, so the
+    # partial sums started in different places and the warp moved with -device cpu,N
+    # (84% of the field, 2% of the warped labels, mac8 12-05).
+    g_ = torch.Generator().manual_seed(0)
+    d, b, v, nb = 3, 1, 30000, 8
+    g = torch.randn(d, b, v, generator=g_)
+    hw = torch.rand(d, generator=g_) + 0.5
+    bt = torch.randn(v, nb, generator=g_)
+    scale = torch.rand(b, v, generator=g_) + 0.5
+    omega = torch.rand(b, v, generator=g_)
+    res = torch.randn(b, v, generator=g_)
+    seen = set()
+    for n in (1, 2, 3, 4, 6):
+        torch.set_num_threads(n)
+        h, gr = gn_normal_eqs_cpu(g, hw, bt, scale, omega, res, None)
+        seen.add((_digest(h), _digest(gr)))
+    assert len(seen) == 1, seen
+
+
+def test_qwarp_global_correlation_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.processing.warp import _global_correlation
+
+    # ffs_qwarp's level-boundary cost readout summed whole volumes with plain .sum(),
+    # whose partial sums ATen splits by thread count: the first call to differ between
+    # 1 and 3 threads on NIREP16 (M4 Max, 12-06), before any warp was fitted.
+    g = torch.Generator().manual_seed(0)
+    base = torch.rand(60, 70, 60, generator=g) * 1000
+    src = base * 0.8 + torch.rand(60, 70, 60, generator=g) * 300
+    w = (torch.rand(60, 70, 60, generator=g) > 0.2).float()
+    seen, plain = set(), set()
+    for n in (1, 2, 3, 4, 6):
+        torch.set_num_threads(n)
+        seen.add(_global_correlation(base, src, w, None, None))
+        plain.add(float((w * base * src).sum()))
+    assert len(seen) == 1, seen
+    assert len(plain) > 1  # the test still sees the effect it guards against
+
+
+def test_qwarp_gn_normal_eqs_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.processing.warp import _gn_normal_eqs_3d
+
+    # The patch moments (.sum(-1)) and the steepest-descent mean (an einsum whose inner
+    # sum runs over every voxel of a patch) both split by thread count: after the
+    # correlation sums were fixed they were what still moved ffs_qwarp's level-0 step
+    # between 1 and 3 threads (NIREP16, M4 Max, 12-06).
+    g_ = torch.Generator().manual_seed(0)
+    b, v, d, nb = 1, 1_000_000, 3, 4
+    w = torch.randn(b, v, generator=g_)
+    g = torch.randn(d, b, v, generator=g_)
+    hw = torch.rand(d, 1, 1, generator=g_) + 0.5
+    bt = torch.randn(v, nb, generator=g_)
+    omega = torch.rand(b, v, generator=g_)
+    wsum = omega.sum(-1, keepdim=True)
+    base_hat = torch.randn(b, v, generator=g_)
+    seen = set()
+    for n in (1, 2, 3, 4, 6):
+        torch.set_num_threads(n)
+        h, gr = _gn_normal_eqs_3d(w, g, hw, bt, omega, wsum, base_hat)
+        seen.add((_digest(h), _digest(gr)))
+    assert len(seen) == 1, seen
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Accelerate's own BLAS threads")
+def test_patch_warp_expansion_same_at_any_accelerate_thread_count():
+    import os
+    import subprocess
+
+    from fastfuncstuff.processing.basis import build_3d_basis_cubic, evaluate_patch_warp_batched
+
+    # Accelerate's GEMM threads are set by VECLIB_MAXIMUM_THREADS (the bench sets it per
+    # thread count), not by torch: a plain (1, 4) @ (4, 8.9M) came out different at 1
+    # than at 3+, which moved ffs_qwarp's level-0 field (NIREP16, M4 Max, 12-06).
+    # Here VECLIB is 1 (conftest); the subprocess runs it at 4.
+    code = (
+        "import hashlib, torch\n"
+        "from fastfuncstuff.processing.basis import build_3d_basis_cubic, evaluate_patch_warp_batched\n"
+        "b = build_3d_basis_cubic(187, 244, 196, torch.device('cpu'), lite=True)\n"
+        "p = torch.randn(1, 3 * b.shape[0], generator=torch.Generator().manual_seed(0)) * 0.1\n"
+        "out = torch.stack(evaluate_patch_warp_batched(b, p, (10.0, 10.0, 10.0)))\n"
+        "print(hashlib.md5(out.numpy().tobytes()).hexdigest())\n"
+    )
+    b = build_3d_basis_cubic(187, 244, 196, torch.device("cpu"), lite=True)
+    p = torch.randn(1, 3 * b.shape[0], generator=torch.Generator().manual_seed(0)) * 0.1
+    here = _digest(torch.stack(evaluate_patch_warp_batched(b, p, (10.0, 10.0, 10.0))))
+    env = {**os.environ, "VECLIB_MAXIMUM_THREADS": "4"}
+    there = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert here == there
