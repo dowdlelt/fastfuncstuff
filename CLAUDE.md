@@ -120,3 +120,4 @@ A change is done when:
 3. The benchmark still passes (or you've documented the threshold delta in the wiki).
 4. The wiki has a note if the *reasoning* is non-obvious.
 5. The commit message tells future-you why.
+6. The tool's results version in `fastfuncstuff/tool_versions.py` is bumped by what the change does to its **numbers**, not by which files it touched: **MAJOR** when the same command line now gives different results on purpose (a new default, an algorithm change, a bug fix that moves outputs), which ages every benchmark run of that tool; **MINOR** for new options or outputs; **PATCH** for refactors, speed-ups and fixes the benchmark does not exercise. Never avoid a shared-module edit to keep runs fresh: changed code of the same major only marks runs *unverified*, and `work -revalidate CHECK` reruns a sample to confirm the numbers held. A revalidation that disagrees means a MAJOR bump was missed. See [[Tool versions]].
