@@ -29,6 +29,8 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from .physio_names import physio_columns, physio_for, physio_kind
+
 OPENNEURO_BUCKET = "openneuro.org"
 _HEADER_BYTES = 65536
 _SKIP_TOP = {"derivatives", "sourcedata", "code", "stimuli", "models"}
@@ -313,28 +315,6 @@ def _multiband(meta: dict[str, Any]) -> int | None:
     return None
 
 
-# Recorded-physio column names seen on OpenNeuro: ppu = Philips peripheral pulse unit
-# (ds007328), rsp (ds003823), belt + EKG (ds004499).
-CARDIAC_KEYS = ("cardiac", "pulse", "puls", "ppg", "ppu", "ecg", "ekg")
-RESP_KEYS = ("resp", "rsp", "belt")
-
-
-def physio_columns(meta: dict[str, Any]) -> list[str]:
-    """A physio sidecar's ``Columns``; a bare string is one column (ds001740, ds000249)."""
-    cols = meta.get("Columns") or []
-    return [cols] if isinstance(cols, str) else [str(c) for c in cols]
-
-
-def physio_kind(name: str) -> str | None:
-    """'cardiac', 'respiratory' or None for a recorded-physio column name."""
-    low = name.lower()
-    if any(k in low for k in CARDIAC_KEYS):
-        return "cardiac"
-    if any(k in low for k in RESP_KEYS):
-        return "respiratory"
-    return None
-
-
 def _physio_columns(src, index: Index, physio: BidsName, cache: dict) -> set[str]:
     meta = _sidecar(src, index, BidsName(physio.rel, physio.entities, "physio", ".json"), cache)
     return {k for c in physio_columns(meta) if (k := physio_kind(c))}
@@ -378,10 +358,10 @@ def census(src) -> dict[str, Any]:
     physio_files = [n for n in index.names if n.suffix == "physio" and n.ext == ".tsv.gz"]
     events_files = [n for n in index.names if n.suffix == "events" and n.ext == ".tsv"]
 
+    func_images = [n for n in images if n.datatype == "func" and n.suffix in _FUNC_SUFFIXES]
     groups: dict[tuple, list[BidsName]] = defaultdict(list)
-    for n in images:
-        if n.datatype == "func" and n.suffix in _FUNC_SUFFIXES:
-            groups[_group_key(n)].append(n)
+    for n in func_images:
+        groups[_group_key(n)].append(n)
 
     acquisitions: list[dict[str, Any]] = []
     for key, members in sorted(groups.items()):
@@ -409,11 +389,7 @@ def census(src) -> dict[str, Any]:
         n_physio = 0
         for rec in recordings:
             rep = next(m for m in mags if rec_key(m) == rec)
-            hits = [
-                p
-                for p in physio_files
-                if all(p.ent.get(k) == v for k, v in rep.entities if k not in {"echo", "part"})
-            ]
+            hits = physio_for(rep, physio_files, func_images)
             if hits:
                 n_physio += 1
                 if not physio_kinds:

@@ -142,3 +142,23 @@ def test_curated_set_without_source_is_refused():
     m = {"dataset_id": "x", "acquisitions": [], "curated": {"set": {"field_T": 3}}}
     with pytest.raises(ValueError, match="source"):
         C.apply_curation(m)
+
+
+def test_physio_named_without_acq_pairs_with_its_one_run_and_never_two():
+    """ds007328 names physio without the bold's acq- (task-rest_run-01_physio beside
+    task-rest_acq-3isoEO_run-01_bold). Paired when it fits one run; when two runs share
+    task and run number, guessing would hand one run the other's heartbeat."""
+    from fastfuncstuff.benchmark.physio_names import physio_for
+
+    d = "sub-1/ses-1/func/"
+    bold = lambda s: C.parse_name(d + f"sub-1_ses-1_task-rest_{s}_bold.nii.gz")  # noqa: E731
+    phys = [C.parse_name(d + f"sub-1_ses-1_task-rest_run-0{r}_physio.tsv.gz") for r in (1, 2)]
+    eo1, ec2 = bold("acq-EO_run-01"), bold("acq-EC_run-02")
+    assert physio_for(eo1, phys, [eo1, ec2]) == [phys[0]]
+    assert physio_for(ec2, phys, [eo1, ec2]) == [phys[1]]
+
+    ec1 = bold("acq-EC_run-01")  # a second run-01 in the session: ambiguous
+    assert physio_for(eo1, phys, [eo1, ec1, ec2]) == []
+
+    exact = C.parse_name(d + "sub-1_ses-1_task-rest_acq-EO_run-01_recording-ppu_physio.tsv.gz")
+    assert physio_for(eo1, [*phys, exact], [eo1, ec1, ec2]) == [exact]

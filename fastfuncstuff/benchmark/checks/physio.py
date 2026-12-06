@@ -27,7 +27,7 @@ import re
 import numpy as np
 from scipy import signal
 
-from ..census import physio_columns, physio_kind
+from ..physio_names import physio_columns, physio_for, physio_kind
 from ..report_spec import Metric, ReportSpec
 from .base import Check, NotApplicableError, UnitResult, ffs_threads, ffs_version, timed
 
@@ -491,14 +491,11 @@ class PhysioCheck(Check):
         ]
         if len(phases) != len(mags):
             phases = []
-        own = {k: v for k, v in first.entities if k not in {"echo", "part"}}
-        physio = [
-            p
-            for p in index.names
-            if p.suffix == "physio"
-            and p.ext == ".tsv.gz"
-            and all(p.ent.get(k) == v for k, v in own.items())
-        ]
+        physio = physio_for(
+            first,
+            [p for p in index.names if p.suffix == "physio" and p.ext == ".tsv.gz"],
+            [b for b in index.names if b.suffix in ("bold", "phase") and b.ext in (".nii", ".nii.gz")],
+        )
         rels: list[str] = []
         for m in mags:
             rels.append(m.rel)
