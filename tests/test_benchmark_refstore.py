@@ -83,6 +83,19 @@ def test_a_big_output_that_refits_in_seconds_is_not_kept(unit, monkeypatch):
     assert prov["store"] == "hit" and _runs(counter) == 3
 
 
+def test_an_entry_whose_files_were_deleted_is_refilled(unit):
+    work, tool, src, counter = unit
+    _, out = _run(work, tool, src, counter)
+    root = work.parents[3] / "refstore"
+    next(root.rglob("out0_out.txt")).unlink()  # cleaned up by hand; meta.json stays
+    out.unlink()
+    _run(work, tool, src, counter)
+    out.unlink()
+    prov: dict = {}
+    _run(work, tool, src, counter, prov=prov)
+    assert prov["store"] == "hit" and _runs(counter) == 2
+
+
 def test_another_unit_with_the_same_input_reuses_the_fit(unit):
     work, tool, src, counter = unit
     _run(work, tool, src, counter)

@@ -222,6 +222,9 @@ def put(
     """Store ``outputs`` under ``key`` (atomic; a concurrent writer that wins is kept).
     Returns False when the fit was too cheap for its size to keep (:func:`worth_storing`)."""
     d = _entry(root, key)
+    if (d / "meta.json").exists() and lookup(root, key) is None:
+        # files deleted by hand (a disk cleanup): replace the entry, or it is never refilled
+        shutil.rmtree(d, ignore_errors=True)
     if (d / "meta.json").exists():
         old = json.loads((d / "meta.json").read_text())
         old["timings"] = {**meta.get("timings", {}), **old.get("timings", {})}
