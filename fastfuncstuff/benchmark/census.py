@@ -313,16 +313,31 @@ def _multiband(meta: dict[str, Any]) -> int | None:
     return None
 
 
+# Recorded-physio column names seen on OpenNeuro: ppu = Philips peripheral pulse unit
+# (ds007328), rsp (ds003823), belt + EKG (ds004499).
+CARDIAC_KEYS = ("cardiac", "pulse", "puls", "ppg", "ppu", "ecg", "ekg")
+RESP_KEYS = ("resp", "rsp", "belt")
+
+
+def physio_columns(meta: dict[str, Any]) -> list[str]:
+    """A physio sidecar's ``Columns``; a bare string is one column (ds001740, ds000249)."""
+    cols = meta.get("Columns") or []
+    return [cols] if isinstance(cols, str) else [str(c) for c in cols]
+
+
+def physio_kind(name: str) -> str | None:
+    """'cardiac', 'respiratory' or None for a recorded-physio column name."""
+    low = name.lower()
+    if any(k in low for k in CARDIAC_KEYS):
+        return "cardiac"
+    if any(k in low for k in RESP_KEYS):
+        return "respiratory"
+    return None
+
+
 def _physio_columns(src, index: Index, physio: BidsName, cache: dict) -> set[str]:
     meta = _sidecar(src, index, BidsName(physio.rel, physio.entities, "physio", ".json"), cache)
-    kinds = set()
-    for c in meta.get("Columns", []) or []:
-        c = str(c).lower()
-        if any(k in c for k in ("cardiac", "pulse", "ppg", "ecg", "ekg", "puls")):
-            kinds.add("cardiac")
-        elif "resp" in c or "belt" in c:
-            kinds.add("respiratory")
-    return kinds
+    return {k for c in physio_columns(meta) if (k := physio_kind(c))}
 
 
 def _group_key(n: BidsName) -> tuple:

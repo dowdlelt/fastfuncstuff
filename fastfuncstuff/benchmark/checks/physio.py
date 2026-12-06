@@ -27,6 +27,7 @@ import re
 import numpy as np
 from scipy import signal
 
+from ..census import physio_columns, physio_kind
 from ..report_spec import Metric, ReportSpec
 from .base import Check, NotApplicableError, UnitResult, ffs_threads, ffs_version, timed
 
@@ -57,9 +58,6 @@ def recording_start(
     return t0, "sidecar StartTime"
 
 
-_CARDIAC_KEYS = ("cardiac", "pulse", "ppg", "ecg", "ekg", "puls")
-
-
 def _recording(tsv: dict, meta: dict, t0: float | None = None, every: bool = False) -> dict:
     """kind -> (times from volume 0, samples) for the first cardiac / respiratory column;
     ``every``: kind -> [(name, times, samples), ...] for all of them."""
@@ -67,14 +65,7 @@ def _recording(tsv: dict, meta: dict, t0: float | None = None, every: bool = Fal
     t0 = float(meta.get("StartTime", 0.0)) if t0 is None else t0
     out: dict = {}
     for name, col in tsv.items():
-        low = name.lower()
-        kind = (
-            "cardiac"
-            if any(k in low for k in _CARDIAC_KEYS)
-            else "respiratory"
-            if "resp" in low or "belt" in low  # ds004499: belt, EKG
-            else None
-        )
+        kind = physio_kind(name)
         if kind and every:
             out.setdefault(kind, []).append((name, t0 + np.arange(col.size) / fs, col))
         elif kind and kind not in out:
@@ -394,7 +385,7 @@ def _replace_na(ln: str) -> str:
 
 
 def _read_physio(path, meta: dict) -> dict[str, np.ndarray]:
-    cols = meta.get("Columns") or []
+    cols = physio_columns(meta)
     if not cols:
         return {}
     # Some BIDS physio TSVs mix text columns ("Inhalation"/"Exhalation", ds006947) with

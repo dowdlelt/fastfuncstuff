@@ -784,3 +784,28 @@ def test_melodic_singular_reference_scores_ffs_alone(tmp_path, monkeypatch):
     assert res.metrics["intrinsic"]["n_comp_ffs_default"] == 4
     assert res.provenance["ref"]["failed"] == "inv(): matrix is singular"
     assert [t[0] for t in res.timings] == ["ffs_default"]
+
+
+def test_physio_reads_vendor_column_names_and_a_bare_string_columns(tmp_path):
+    """Sidecars as published on OpenNeuro: Philips 'ppu'/'resp' (ds007328), BIOPAC-style
+    'ecg'/'rsp' (ds003823), and a split recording whose Columns is the string "cardiac"
+    (ds001740), which was read one character at a time and found no column."""
+    import gzip
+
+    from fastfuncstuff.benchmark.checks.physio import _read_physio, _recording
+
+    p = tmp_path / "x_physio.tsv.gz"
+    with gzip.open(p, "wt") as f:
+        f.write("".join(f"{i}\t{-i}\t0\n" for i in range(50)))
+    for cols, want in (
+        (["resp", "ppu", "trigger"], {"cardiac": "ppu", "respiratory": "resp"}),
+        (["rsp", "ecg", "eda"], {"cardiac": "ecg", "respiratory": "rsp"}),
+    ):
+        rec = _recording(_read_physio(p, {"Columns": cols}), {"SamplingFrequency": 10}, every=True)
+        assert {k: v[0][0] for k, v in rec.items()} == want
+
+    q = tmp_path / "y_recording-cardiac_physio.tsv.gz"
+    with gzip.open(q, "wt") as f:
+        f.write("".join(f"{i}\n" for i in range(50)))
+    rec = _recording(_read_physio(q, {"Columns": "cardiac"}), {"SamplingFrequency": 10})
+    assert list(rec) == ["cardiac"] and rec["cardiac"][1].size == 50
