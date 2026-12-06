@@ -2359,8 +2359,12 @@ def _gn_normal_eqs_3d(
     Returns:
         ``hmat`` (B, D*nb, D*nb) and ``grad`` (B, D*nb).
     """
-    mw = (omega * w).sum(-1, keepdim=True) / wsum
-    sw = ((omega * w * w).sum(-1, keepdim=True) / wsum - mw * mw).clamp_min(1e-12).sqrt()
+    mw = plinalg.stable_sum(omega * w, -1, keepdim=True) / wsum
+    sw = (
+        (plinalg.stable_sum(omega * w * w, -1, keepdim=True) / wsum - mw * mw)
+        .clamp_min(1e-12)
+        .sqrt()
+    )
     res = base_hat - (w - mw) / sw  # (B, V)
 
     d, b, v = g.shape
@@ -2370,7 +2374,10 @@ def _gn_normal_eqs_3d(
     # assembling them: they are an outer product of the gradient with the basis,
     # and the mean is linear, so it contracts straight to (B, D, nb). Centring
     # otherwise forces a whole extra pass over the largest tensor qwarp builds.
-    mean_cols = torch.einsum("dbv,vn->bdn", g * omega.unsqueeze(0), bt)
+    # One (B*D, V) @ (V, nb) product; its V-long inner sums through stable_mm, which
+    # cuts them by shape, never by thread count.
+    gw = (g * omega.unsqueeze(0)).permute(1, 0, 2).reshape(b * d, v)
+    mean_cols = plinalg.stable_mm(gw, bt).reshape(b, d, -1)
     mean_cols = (mean_cols * hw.reshape(1, d, 1) / wsum.unsqueeze(-1)).reshape(b, 1, ncol)
 
     return _gn_accumulate(
@@ -2785,7 +2792,7 @@ def _improve_warp_batched(
             dtype=torch.float32,
         ).view(-1, 1, 1)
         omega = (weight_patches * mask_patches).to(torch.float32)
-        wsum = omega.sum(-1, keepdim=True).clamp_min(1e-12)
+        wsum = plinalg.stable_sum(omega, -1, keepdim=True).clamp_min(1e-12)
         gn_kernel = _make_kernel_1d(
             config.lpa_kernel, min(config.lpa_sigma, (min(nzh, nyh, nxh) - 1) / 2.0), device
         )
@@ -2802,9 +2809,12 @@ def _improve_warp_batched(
             bm = _sm(omega * base_patches) / sw_b
             bs = (_sm(omega * base_patches * base_patches) / sw_b - bm * bm).clamp_min(1e-10).sqrt()
         else:
-            bm = (omega * base_patches).sum(-1, keepdim=True) / wsum
+            bm = plinalg.stable_sum(omega * base_patches, -1, keepdim=True) / wsum
             bs = (
-                ((omega * base_patches * base_patches).sum(-1, keepdim=True) / wsum - bm * bm)
+                (
+                    plinalg.stable_sum(omega * base_patches * base_patches, -1, keepdim=True) / wsum
+                    - bm * bm
+                )
                 .clamp_min(1e-12)
                 .sqrt()
             )

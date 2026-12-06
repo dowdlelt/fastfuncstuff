@@ -319,3 +319,27 @@ def test_qwarp_global_correlation_same_at_any_thread_count(restore_threads):
         plain.add(float((w * base * src).sum()))
     assert len(seen) == 1, seen
     assert len(plain) > 1  # the test still sees the effect it guards against
+
+
+def test_qwarp_gn_normal_eqs_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.processing.warp import _gn_normal_eqs_3d
+
+    # The patch moments (.sum(-1)) and the steepest-descent mean (an einsum whose inner
+    # sum runs over every voxel of a patch) both split by thread count: after the
+    # correlation sums were fixed they were what still moved ffs_qwarp's level-0 step
+    # between 1 and 3 threads (NIREP16, M4 Max, 12-06).
+    g_ = torch.Generator().manual_seed(0)
+    b, v, d, nb = 1, 1_000_000, 3, 4
+    w = torch.randn(b, v, generator=g_)
+    g = torch.randn(d, b, v, generator=g_)
+    hw = torch.rand(d, 1, 1, generator=g_) + 0.5
+    bt = torch.randn(v, nb, generator=g_)
+    omega = torch.rand(b, v, generator=g_)
+    wsum = omega.sum(-1, keepdim=True)
+    base_hat = torch.randn(b, v, generator=g_)
+    seen = set()
+    for n in (1, 2, 3, 4, 6):
+        torch.set_num_threads(n)
+        h, gr = _gn_normal_eqs_3d(w, g, hw, bt, omega, wsum, base_hat)
+        seen.add((_digest(h), _digest(gr)))
+    assert len(seen) == 1, seen
