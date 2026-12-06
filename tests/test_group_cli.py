@@ -352,3 +352,43 @@ def test_default_mask_is_where_every_input_has_data(tmp_path, capsys):
     main(["-setA", *map(str, paths), "-mask", str(full), "-prefix", str(tmp_path / "k"),
           "-device", "cpu", "-verb", "1"])  # fmt: skip
     assert f"{shape[1] * shape[2] + 1} voxels in -mask lack data" in capsys.readouterr().err
+
+
+def test_tfce_output(tmp_path):
+    rng = np.random.default_rng(3)
+    shape = (12, 11, 10)
+    zz, yy, xx = np.mgrid[: shape[0], : shape[1], : shape[2]]
+    blob = np.exp(-((xx - 3) ** 2 + (yy - 3) ** 2 + (zz - 6) ** 2) / (2 * 2.0**2))
+    paths = []
+    for i in range(10):
+        p = tmp_path / f"s{i}.nii.gz"
+        v = rng.standard_normal(shape) + 1.5 * blob
+        save_nifti(v.astype(np.float32), p, affine=np.eye(4))
+        paths.append(str(p))
+    out = tmp_path / "g.nii.gz"
+    main(["-setA", *paths, "-prefix", str(out), "-device", "cpu", "-verb", "0", "-tfce",
+          "-niter", "200"])  # fmt: skip
+    res = nib.load(tmp_path / "g.TFCE.nii.gz")
+    assert read_brick_labels(res) == ["Z_SetA_mean", "TFCE", "TFCE_FWE_Z", "TFCE_FWE_p"]
+    vol = res.get_fdata()
+    z, tf, fz, p = (vol[..., k] for k in range(4))
+    # The FWE z is the FWE p read two-tailed, signed like the enhancement.
+    np.testing.assert_allclose(2 * stats.norm.sf(np.abs(fz)), p, rtol=1e-4, atol=1e-6)
+    assert np.all(np.sign(tf[tf != 0]) == np.sign(z[tf != 0]))
+    assert p[6, 3, 3] <= 0.05
+    assert np.mean(p[blob < 1e-3] <= 0.05) < 0.05
+
+
+def test_tfce_randomise_mode_and_refusals(tmp_path, capsys):
+    a, b = _write_sets(tmp_path, na=8, nb=7, shape=(7, 6, 5))
+    out = tmp_path / "r.nii.gz"
+    main(["-setA", *[f"{p}[1]" for p in a], "-prefix", str(out), "-device", "cpu", "-verb",
+          "0", "-tfce", "-tfce_stat", "t", "-null_residuals", "reduced", "-niter", "50"])  # fmt: skip
+    res = nib.load(tmp_path / "r.TFCE.nii.gz")
+    assert read_brick_labels(res)[0] == "T_SetA_mean"
+    t = nib.load(out).get_fdata()[..., 1]
+    np.testing.assert_allclose(res.get_fdata()[..., 0], t, rtol=1e-5)
+    with pytest.raises(SystemExit):
+        main(["-setA", *[f"{p}[1]" for p in a], "-setB", *[f"{p}[1]" for p in b], "-unpooled",
+              "-prefix", str(tmp_path / "u.nii.gz"), "-device", "cpu", "-verb", "0", "-tfce",
+              "-tfce_stat", "t", "-niter", "20"])  # fmt: skip

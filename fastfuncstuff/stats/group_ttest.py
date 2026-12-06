@@ -431,10 +431,13 @@ class OlsNull:
     seed: int = 0
     permute: bool = False
     x_of_perm: Callable[[np.ndarray], np.ndarray] | None = None
+    residuals: str = "full"
     dof: int = field(init=False)
 
     def __post_init__(self) -> None:
         n, p = self.x.shape
+        if self.residuals not in ("full", "reduced"):
+            raise ValueError(f"residuals must be 'full' or 'reduced', not {self.residuals!r}")
         self.dof = n - p
         self.device = self.y.device
         dev, dt = self.y.device, torch.float32
@@ -443,8 +446,19 @@ class OlsNull:
         self._q = torch.as_tensor(q, dtype=dt, device=dev)  # [N, p]
         self._qw = torch.as_tensor(q @ w, dtype=dt, device=dev)  # [N]
         self._scale = float(np.sqrt(self.c @ np.linalg.solve(self.x.T @ self.x, self.c)))
-        beta = torch.as_tensor(np.linalg.pinv(self.x), dtype=dt, device=dev) @ self.y.to(dt)
-        self._r = self.y.to(dt) - torch.as_tensor(self.x, dtype=dt, device=dev) @ beta
+        # full: residuals of the whole model (3dttest++, ter Braak). reduced: of the
+        # model without the tested effect (Freedman-Lane, randomise), so the null
+        # keeps the effect's own variance; for a one-sample test that is y itself.
+        # The t below needs only ||y*|| = ||r||, which flips and permutations keep.
+        xr = self.x
+        if self.residuals == "reduced":
+            _, sv, vt = np.linalg.svd(self.c[None, :])
+            xr = self.x @ vt[int((sv > 0).sum()) :].T  # columns orthogonal to c
+        if xr.shape[1]:
+            beta = torch.as_tensor(np.linalg.pinv(xr), dtype=dt, device=dev) @ self.y.to(dt)
+            self._r = self.y.to(dt) - torch.as_tensor(xr, dtype=dt, device=dev) @ beta
+        else:
+            self._r = self.y.to(dt).clone()
         self._ss = (self._r * self._r).sum(0)
         rng = np.random.default_rng(self.seed)
         self._signs = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=(self.n_iter, n))

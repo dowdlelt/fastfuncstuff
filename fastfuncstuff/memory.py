@@ -781,6 +781,26 @@ def cluster_fom_batch(
     return int(max(2, min(cap, n)))
 
 
+def bytes_per_volume_tfce(n_voxels: int, n_neighbours: int) -> int:
+    """Per-volume peak of a batched TFCE pass (``stats/tfce.py``).
+
+    Unlike the cluster null, the lowest TFCE steps label about half the map, so the
+    adjacency term dominates. Measured on CUDA at 226k voxels, 32 smooth null maps,
+    with the top-down warm start (its root slots are int64): 70 bytes/voxel at NN1
+    (K=6), 145 at NN3 (K=26) -- 50 + 4 K covers both.
+    """
+    return int(n_voxels * (50 + 4 * n_neighbours))
+
+
+def tfce_batch(
+    n_voxels: int, n_neighbours: int, device: torch.device, cap: int = 1024, source_bytes: int = 0
+) -> int:
+    """Null maps per batch for :func:`bytes_per_volume_tfce` passes."""
+    avail = get_available_memory(device, empty_cache=False)
+    n = avail // max(1, bytes_per_volume_tfce(n_voxels, n_neighbours) + int(source_bytes))
+    return int(max(1, min(cap, n)))
+
+
 def bytes_per_voxel_finite_scan(n_timepoints: int) -> int:
     """Per-voxel peak of a whole-timeseries validity scan (non-finite, all-zero).
 

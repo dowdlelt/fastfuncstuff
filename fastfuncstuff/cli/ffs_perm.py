@@ -234,6 +234,38 @@ def build_parser() -> argparse.ArgumentParser:
         "extent only.  AFNI's viewer only uses extent anyway.",
     )
 
+    tf = p.add_argument_group("TFCE")
+    tf.add_argument(
+        "-tfce",
+        action="store_true",
+        help="Threshold-free cluster enhancement (Smith & Nichols 2009) of the t map "
+        "(the pseudo-t with -vsmooth), with a family-wise p from the max-TFCE "
+        "permutation null.  Adds bricks 'tfce' and 'tfce_fwe' (the FWE p as a t, like "
+        "t_fwe: threshold it at the t of your alpha).  Uses -nn (default 3).",
+    )
+    tf.add_argument(
+        "-tfce_E",
+        type=float,
+        default=0.5,
+        metavar="E",
+        help="Extent exponent (the paper's 0.5 for volumes).",
+    )
+    tf.add_argument(
+        "-tfce_H",
+        type=float,
+        default=2.0,
+        metavar="H",
+        help="Height exponent.",
+    )
+    tf.add_argument(
+        "-tfce_steps",
+        type=int,
+        default=100,
+        metavar="N",
+        help="Integration steps below the largest observed |t|; the step is then "
+        "shared by every permutation.",
+    )
+
     out = p.add_argument_group("Output")
     out.add_argument(
         "-prefix",
@@ -428,6 +460,7 @@ def _build_stat_dataset(
     mask: np.ndarray,
     sidedness_fwe: str,
     pseudo_t_pv: torch.Tensor | None = None,
+    tfce=None,
 ) -> tuple[np.ndarray, list[str], list[int], int]:
     """Assemble the 4D output volume.
 
@@ -488,8 +521,27 @@ def _build_stat_dataset(
         labels += ["t_unc_pseudo", "t_fwe_pseudo"]
         stat_brick_indices += [idx0, idx0 + 1]
 
+    if tfce is not None:
+        bricks += [to_vol(tfce.tfce), to_vol(p_to_t(tfce.p_fwe, pstats.dof, sidedness_fwe))]
+        labels += ["tfce", "tfce_fwe"]
+        stat_brick_indices += [len(labels) - 1]
+
     vol4d = np.stack(bricks, axis=-1)
     return vol4d, labels, stat_brick_indices, int(pstats.dof)
+
+
+def _tfce(pstats, pseudo_t_pv, mask, args, device):
+    """TFCE of the observed row with a max-TFCE null over the other permutations."""
+    from fastfuncstuff.stats.cluster_inference import rows_source
+    from fastfuncstuff.stats.tfce import step_for, tfce_inference
+
+    t = (pseudo_t_pv if pseudo_t_pv is not None else pstats.t).numpy()
+    dev = device or torch.device("cpu")
+    return tfce_inference(
+        t[0], rows_source(t[1:], dev), t.shape[0] - 1, mask, nn=args.nn or 3,
+        E=args.tfce_E, H=args.tfce_H, dh=step_for(t[0], args.tfce_steps), device=dev,
+        verbose=args.verb >= 1,
+    )  # fmt: skip
 
 
 def _accumulate_cluster_null(
@@ -706,6 +758,13 @@ def main() -> None:
         if args.verb >= 1:
             print(f"[ffs_perm] vsmooth + pseudo-t pass: {time.time() - t0:.2f}s", file=sys.stderr)
 
+    tfce = None
+    if args.tfce:
+        t0 = time.time()
+        tfce = _tfce(pstats, pseudo_t_pv, mask, args, device)
+        if args.verb >= 1:
+            print(f"[ffs_perm] TFCE pass: {time.time() - t0:.2f}s", file=sys.stderr)
+
     # ── Build stat dataset ─────────────────────────────────────────────────
     vol4d, labels, stat_brick_indices, dof = _build_stat_dataset(
         test_kind,
@@ -713,6 +772,7 @@ def main() -> None:
         mask,
         sidedness_fwe,
         pseudo_t_pv=pseudo_t_pv,
+        tfce=tfce,
     )
     stat_path = Path(prefix.with_suffix("stats"))
     with spinner(f"Writing {stat_path.name}"):

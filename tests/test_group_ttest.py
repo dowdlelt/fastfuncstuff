@@ -222,3 +222,36 @@ def test_per_brick_specs_reproduce_run_ttest(kind):
         np.testing.assert_allclose(fit.t[0], bricks[sp.brick + 1].data, rtol=1e-10)
     y, x, c = main_test(des, ya, yb)
     np.testing.assert_allclose(specs[0].c, c)
+
+
+def test_reduced_residuals_flip_the_data_like_randomise():
+    """One-sample Freedman-Lane: each null map is the t of the sign-flipped data
+    itself (randomise -1), not of the data minus its mean (3dttest++)."""
+    from fastfuncstuff.stats.group_ttest import OlsNull
+
+    rng = np.random.default_rng(0)
+    y = torch.as_tensor(rng.standard_normal((9, 40)) + 0.8, dtype=torch.float32)
+    x = np.ones((9, 1))
+    for residuals, centre in (("reduced", 0.0), ("full", y.mean(0))):
+        null = OlsNull(y, x, np.array([1.0]), n_iter=5, seed=3, residuals=residuals)
+        t = null.t_maps(0, 5).numpy()
+        for i in range(5):
+            flipped = null._signs[i][:, None] * (y - centre).numpy()
+            np.testing.assert_allclose(t[i], stats.ttest_1samp(flipped, 0).statistic,
+                                       rtol=2e-4, atol=2e-5)  # fmt: skip
+
+
+def test_reduced_residuals_keep_the_covariate_fit_out():
+    # With a covariate, the reduced model is the covariate alone: its residuals are
+    # orthogonal to it but still carry the tested intercept.
+    from fastfuncstuff.stats.group_ttest import OlsNull
+
+    rng = np.random.default_rng(1)
+    age = rng.standard_normal(12)
+    y = torch.as_tensor(
+        2.0 + 1.5 * age[:, None] + rng.standard_normal((12, 30)), dtype=torch.float32
+    )
+    x = np.column_stack([np.ones(12), age - age.mean()])
+    r = OlsNull(y, x, np.array([1.0, 0.0]), n_iter=2, residuals="reduced")._r.numpy()
+    np.testing.assert_allclose((age - age.mean()) @ r, 0, atol=1e-3)
+    assert np.all(np.abs(r.mean(0) - 2.0) < 1.0)

@@ -319,3 +319,13 @@ def test_hemisphere_pairing_falls_back_and_refuses_mixed_lists(tmp_path, mesh, c
         main(["-setA", str(paths["lh"][0]), str(paths["lh"][1]), str(paths["rh"][0]),
               str(paths["rh"][1]), "-prefix", str(tmp_path / "x"), "-device", "cpu"])  # fmt: skip
     assert "-hemi_pair off" in capsys.readouterr().err
+
+
+def test_cli_surface_tfce(tmp_path, mesh):
+    paths = _write_subjects(tmp_path, mesh, 10, effect=1.5)
+    main(["-setA", *map(str, paths), "-labelA", "vis", "-prefix", str(tmp_path / "grp"),
+          "-device", "cpu", "-verb", "0", "-tfce", "-niter", "120"])  # fmt: skip
+    res = load_surface_data(tmp_path / "grp.TFCE.func.gii")
+    assert res.labels == ["Z_vis_mean", "TFCE", "TFCE_FWE_Z", "TFCE_FWE_p"]
+    assert res.values[0, 3] <= 0.05  # the blob's centre survives
+    assert res.values[0, 1] > 0
