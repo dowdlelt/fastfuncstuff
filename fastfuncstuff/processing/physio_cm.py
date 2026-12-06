@@ -146,6 +146,8 @@ def unwrap_around_rate(steps: np.ndarray, tr: float, window_s: float = 60.0) -> 
     angle wanders, commit a whole-cycle offset for the rest of the run: ds001168
     sub-13 locked at 0.97 for 7.5 min, then read 1/TR fast to the end."""
     w = max(3, int(round(window_s / tr)) | 1)
+    # a run shorter than the window: np.convolve(mode="same") returns the longer length
+    w = max(1, min(w, steps.size if steps.size % 2 else steps.size - 1))
     u = np.exp(1j * steps)
     run = np.angle(u.mean())
     local = np.convolve(u, np.ones(w) / w, mode="same")

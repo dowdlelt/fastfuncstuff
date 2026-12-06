@@ -60,7 +60,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_phase_unwrap": "1.0.0",
     "ffs_phasedrift": "1.0.0",
     "ffs_phasereg": "1.0.0",
-    "ffs_physio": "1.0.0",
+    "ffs_physio": "1.0.1",  # 1.0.1: runs under 60 s of volumes crashed
     "ffs_profile": "1.0.0",
     "ffs_pyrf": "1.0.0",
     "ffs_qc_report": "1.0.0",

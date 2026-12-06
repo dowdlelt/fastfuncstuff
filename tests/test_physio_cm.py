@@ -154,9 +154,9 @@ def test_unaliased_short_tr_cardiac_found_via_direct_harmonic_on_cm():
     theta = 2 * np.pi * 1.15 * t[None, None]
     vessel = rng.random(shape) < 0.08
     beat = np.cos(theta) + 0.5 * np.cos(2 * theta - 0.5)
-    mag = (100.0 * (1.0 + 0.04 * beat * vessel[..., None]) + rng.normal(0, 0.3, (*shape, nt))).astype(
-        np.float32
-    )
+    mag = (
+        100.0 * (1.0 + 0.04 * beat * vessel[..., None]) + rng.normal(0, 0.3, (*shape, nt))
+    ).astype(np.float32)
     # Reverse slice times so the slice-time alignment test cannot pass
     st_rev = st[::-1].copy()
     traces = physio.excitation_traces(mag, st_rev, tr, device=CPU)
@@ -178,3 +178,15 @@ def test_excitation_phase_ignores_the_traces_global_phase():
     a = physio_cm.excitation_phase(c, times, tr)
     b = physio_cm.excitation_phase(c * np.exp(1.68j), times, tr)
     np.testing.assert_allclose(a, b, atol=1e-9)
+
+
+def test_unwrap_around_rate_on_a_run_shorter_than_its_window():
+    """60 volumes at TR 1 give 59 steps against a 61-step window; np.convolve's 'same'
+    mode then returns 61 values and ffs_physio crashed on any run under ~60 s of volumes."""
+    from fastfuncstuff.processing.physio_cm import unwrap_around_rate
+
+    for n in (2, 5, 59, 60):
+        steps = np.full(n, 2.9)  # near +pi: a plain unwrap slips here
+        out = unwrap_around_rate(steps, tr=1.0)
+        assert out.shape == (n,)
+        np.testing.assert_allclose(out, 2.9, atol=1e-9)
