@@ -1,0 +1,74 @@
+"""work -revalidate: sample unverified runs by code version, rerun, compare, record."""
+
+from __future__ import annotations
+
+import json
+import math
+
+import pytest
+
+from fastfuncstuff.benchmark import report as R
+from fastfuncstuff.benchmark import revalidate as V
+from fastfuncstuff.benchmark.checks.moco import MocoCheck
+from fastfuncstuff.benchmark.worklist import Worklist
+
+pytest.importorskip("pandas")
+
+
+def test_scores_agree_within_summation_noise_and_never_across_a_verdict():
+    old = {"truth.rms": 1.234567, "truth.ok": 1.0, "truth.nan": math.nan}
+    assert V.scores_agree(old, {**old, "truth.rms": 1.234567 * (1 + 1e-7)})[0]
+    ok, n, worst = V.scores_agree(old, {**old, "truth.rms": 1.25})
+    assert not ok and n == 2 and list(worst) == ["truth.rms"]
+    assert not V.scores_agree(old, {**old, "truth.ok": 0.0})[0]
+    assert not V.scores_agree(old, {**old, "truth.nan": 0.5})[0]  # a score appearing is a change
+
+
+def _unit(wl, uid, sha, rms, device="cpu"):
+    wl.record_metrics(uid, "reference", {"rms_ffs": rms, "rms_ref": 9.0})
+    wl.record_timing(uid, "ffs", device, 1.0, 1)
+    wl.record_provenance(uid, "ffs", {"ffs_sha": sha})
+    wl.finish(uid, "done")
+
+
+def test_pick_one_group_per_code_version_then_compare_records_agreement(tmp_path, monkeypatch):
+    root = tmp_path / "bench"
+    (root / "manifests").mkdir(parents=True)
+    wl = Worklist(root / "worklist.sqlite")
+    keys = [({"sub": f"{i:02d}"}, [f"x{i}"]) for i in range(6)]
+    wl.add_units("moco", "dsA", keys[:3])
+    wl.add_units("moco", "dsB", keys[3:])
+    ids = [wl.claim_next()["id"] for _ in range(6)]
+    # a and a2 share tool code (one group); b is another version; head is current
+    for uid, sha in zip(ids, ("a", "a2", "b", "a", "b", "head"), strict=True):
+        _unit(wl, uid, sha, 1.0)
+    wl.record_timing(ids[0], "ffs", "mps", 1.0, 1)  # an MPS run: not rerunnable here
+    wl.db.execute("DELETE FROM timings WHERE unit_id=? AND device='cpu'", (ids[0],))
+    monkeypatch.setattr(R, "repo_head", lambda: "head")
+    same = {frozenset({"a", "a2"})}
+    monkeypatch.setattr(R, "code_changed", lambda x, y, f: x != y and frozenset({x, y}) not in same)
+    picked = V.pick_units(root, "moco", MocoCheck.report, n=1, devices=("cpu", "cuda"))
+    groups = {"a" if p["from_sha"] in ("a", "a2") else p["from_sha"] for p in picked}
+    assert len(picked) == 2 and groups == {"a", "b"}  # head's run is fresh, not picked
+    assert ids[0] not in {p["unit_id"] for p in picked}  # stored on MPS
+
+    for ds in ("dsA", "dsB"):
+        (root / "manifests" / f"{ds}.yaml").write_text("dataset_id: x\n")
+    out = V.export_set(wl, root, root / "manifests", "moco", picked, "cpu")
+    hs = Worklist(out / "worklist.sqlite")
+    moved = picked[1]["unit_id"]
+    for p in picked:
+        hs.db.execute("UPDATE units SET status='running' WHERE id=?", (p["unit_id"],))
+        _unit(hs, p["unit_id"], "head", 1.5 if p["unit_id"] == moved else 1.0 + 1e-9)
+    hs.close()
+    rows = {r["unit_id"]: r for r in V.compare_and_record(wl, root, out, "moco", MocoCheck.report)}
+    assert rows[picked[0]["unit_id"]]["agree"] and not rows[moved]["agree"]
+    assert "reference.rms_ffs" in rows[moved]["worst"]  # the reference's own score is not compared
+    assert "reference.rms_ref" not in rows[moved]["worst"] and rows[moved]["n"] == 1
+    stored = wl.db.execute("SELECT unit_id, agree, worst FROM revalidations").fetchall()
+    assert {(u, a) for u, a, _ in stored} == {(picked[0]["unit_id"], 1), (moved, 0)}
+    assert json.loads(next(w for u, _, w in stored if u == moved))["reference.rms_ffs"] == [
+        1.0,
+        1.5,
+    ]
+    wl.close()

@@ -531,6 +531,17 @@ def main(argv: list[str] | None = None) -> int:
     act.add_argument("-results", metavar="CHECK", help="Print finished units of CHECK as TSV.")
     act.add_argument("-retry_failed", action="store_true", help="Return failed units to pending.")
     act.add_argument(
+        "-revalidate",
+        metavar="CHECK",
+        help="Rerun up to -n (default 3) units per code version among CHECK's unverified "
+        "runs (tool code changed, MAJOR version not bumped) in their own host set under "
+        "ROOT/hostsets/, compare every ffs score with the stored run, record the outcome "
+        "(agreement makes every run on that code fresh in the report) and ingest the "
+        "reruns. Each unit reruns on the device its stored run used: -device cpu limits it to "
+        "CPU runs, otherwise this machine's GPU runs join. Resumes unfinished sets. Uses "
+        "-threads, -until, -sides.",
+    )
+    act.add_argument(
         "-reset_running",
         action="store_true",
         help="Return units left 'running' by a killed run to pending. Only when no -run is "
@@ -786,6 +797,27 @@ def main(argv: list[str] | None = None) -> int:
             rerun_only=args.rerun_only,
             datasets=tuple(args.datasets),
         )
+    elif args.revalidate:
+        import os
+
+        from .revalidate import revalidate
+
+        if args.threads:
+            from .workers import thread_env
+
+            os.environ.update(thread_env(args.threads))
+        import torch
+
+        kw = {
+            "keep": args.keep,
+            "until": deadline_from(args.until),
+            "ffs_only": args.sides == "ffs",
+        }
+        devs = ("cpu", "cuda") if args.device != "cpu" and torch.cuda.is_available() else ("cpu",)
+        if args.device != "cpu" and torch.backends.mps.is_available():
+            devs = ("cpu", "mps")
+        bad = revalidate(wl, args.root, args.manifests, args.revalidate, args.n or 3, kw, devs)
+        return 1 if bad else 0
     elif args.status:
         for r in wl.status():
             print(f"{r['check_name']:<12} {r['dataset']:<24} {r['status']:<10} {r['n']}")
