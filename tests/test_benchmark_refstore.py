@@ -61,6 +61,28 @@ def test_second_call_is_served_from_the_store(unit):
     assert not stored.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
 
 
+def test_a_big_output_that_refits_in_seconds_is_not_kept(unit, monkeypatch):
+    """The store filled 1.5 TB with 0.7 GB moco series that refit in seconds (12-05).
+    A fit too cheap for its size is refit on the next run; a costly one is kept."""
+    work, tool, src, counter = unit
+    monkeypatch.setattr(refstore, "SMALL_BYTES", 1)  # "abc" -> "ABC" counts as big
+    monkeypatch.setattr(refstore, "SECONDS_PER_GB", 1e15)  # and no fit is slow enough
+    prov: dict = {}
+    _, out = _run(work, tool, src, counter, prov=prov)
+    assert prov["store"].startswith("miss, not kept")
+    out.unlink()  # a rerun on a fresh unit
+    _run(work, tool, src, counter, prov=prov)
+    assert _runs(counter) == 2
+    monkeypatch.setattr(refstore, "SECONDS_PER_GB", 0.0)  # now worth keeping
+    out.unlink()
+    prov = {}
+    _run(work, tool, src, counter, prov=prov)
+    assert prov["store"] == "miss"
+    out.unlink()
+    _run(work, tool, src, counter, prov=prov)
+    assert prov["store"] == "hit" and _runs(counter) == 3
+
+
 def test_another_unit_with_the_same_input_reuses_the_fit(unit):
     work, tool, src, counter = unit
     _run(work, tool, src, counter)

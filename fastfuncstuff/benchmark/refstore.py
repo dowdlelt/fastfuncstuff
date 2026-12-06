@@ -196,13 +196,31 @@ def restore(root: Path, key: str, meta: dict, outputs: list[Path]) -> None:
         _place(d / f, Path(o))
 
 
+SMALL_BYTES = 64 * 1024**2
+"""Outputs up to this size are always stored: a matrix or a mean volume costs nothing."""
+SECONDS_PER_GB = 120.0
+"""Above SMALL_BYTES an entry is kept only when its fit took this long per GB stored.
+
+The store had no eviction and filled the 1.5 TB EPYC volume (2026-12-05): ~95% of it was
+uncompressed motion-corrected series (3dvolreg / mcflirt / niimath ``moco.nii``, ~0.7 GB
+each) that refit in seconds. A reference that cheap is refit on a rerun instead."""
+
+
+def worth_storing(outputs: list[Path], seconds: float | None) -> bool:
+    size = sum(Path(o).stat().st_size for o in outputs)
+    if size <= SMALL_BYTES:
+        return True
+    return seconds is not None and seconds >= SECONDS_PER_GB * size / 1024**3
+
+
 def put(
     root: Path,
     key: str,
     outputs: list[Path],
     meta: dict,
-) -> None:
-    """Store ``outputs`` under ``key`` (atomic; a concurrent writer that wins is kept)."""
+) -> bool:
+    """Store ``outputs`` under ``key`` (atomic; a concurrent writer that wins is kept).
+    Returns False when the fit was too cheap for its size to keep (:func:`worth_storing`)."""
     d = _entry(root, key)
     if (d / "meta.json").exists():
         old = json.loads((d / "meta.json").read_text())
@@ -210,7 +228,9 @@ def put(
         tmp = d / f"meta.json.{os.getpid()}"
         tmp.write_text(json.dumps(old, indent=1))
         tmp.replace(d / "meta.json")
-        return
+        return True
+    if not worth_storing(outputs, max(meta.get("timings", {}).values(), default=None)):
+        return False
     tmp = d.with_name(f"{key}.tmp{os.getpid()}")
     tmp.mkdir(parents=True, exist_ok=True)
     files = []
@@ -224,6 +244,7 @@ def put(
         tmp.rename(d)
     except OSError:  # another worker stored it first
         shutil.rmtree(tmp, ignore_errors=True)
+    return True
 
 
 def _input_files(cmd: list[str], outputs, cwd: Path) -> list[Path]:
@@ -317,12 +338,13 @@ def timed_ref(
             # exited 0 without its outputs (MELODIC's singular-matrix failure): the caller
             # reports it; nothing is stored, so the next run tries again
             return sec
-    put(root, key, outputs, {
+    kept = put(root, key, outputs, {
         "cmd": norm, "version": version, "host": socket.gethostname(),
         "created": time.time(), "timings": {cls: sec},
     })  # fmt: skip
     if provenance is not None:
-        provenance.update(store=how, store_key=key)
+        provenance.update(store=how if kept else f"{how}, not kept (cheap for its size)",
+                          store_key=key)  # fmt: skip
     return sec
 
 
@@ -427,9 +449,9 @@ def harvest(roots: list[Path], store: Path, threads: int | None = None) -> dict[
                 if lookup(store, key) is not None:
                     counts["present"] += 1
                     continue
-                put(store, key, outs, {
+                kept = put(store, key, outs, {
                     "cmd": norm, "version": version_of(cmd), "host": socket.gethostname(),
                     "created": time.time(), "timings": {cls: wall}, "harvested_from": str(work),
                 })  # fmt: skip
-                counts["stored"] += 1
+                counts["stored" if kept else "skipped"] += 1
     return counts
