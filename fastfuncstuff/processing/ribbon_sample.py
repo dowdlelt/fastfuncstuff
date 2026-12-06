@@ -49,6 +49,7 @@ __all__ = [
     "group_hemisphere_files",
     "hemisphere_of",
     "hemisphere_partner",
+    "load_merged_vertex_map",
     "merge_hemisphere_runs",
     "sample_runs_to_ribbon",
     "split_merged_surface",
@@ -615,3 +616,44 @@ def _no_older_than(merged: str, sources: list[str]) -> bool:
     """Is ``merged`` at least as new as every file it was made from?"""
     stamp = Path(merged).stat().st_mtime
     return all(Path(path).stat().st_mtime <= stamp for path in sources)
+
+
+def load_merged_vertex_map(spec: str, sample: RibbonSample, *, labels: bool = False) -> np.ndarray:
+    """A per-vertex map on ``sample``'s merged mesh, from one file per hemisphere or one merged.
+
+    ``spec`` names one hemisphere (``lh.ROIs.mgz``, ``x.lh.func.gii``) and its partner
+    is found beside it, or it already covers the merged mesh. Any format
+    :func:`fastfuncstuff.surface.labels.read_labels` reads: .annot / .label / .mgz /
+    .gii / morph files. ``labels`` returns integers (0 = no label); otherwise the
+    first column as float.
+    """
+    from fastfuncstuff.surface.labels import _per_vertex, read_labels
+
+    def one(path: str, n: int) -> np.ndarray:
+        if labels:
+            values = read_labels(path)[0]
+            # A .label lists vertex ids, so its array stops at the highest one.
+            return (
+                np.pad(values, (0, max(0, n - len(values))))[:n]
+                if path.endswith(".label")
+                else values
+            )
+        return np.asarray(_per_vertex(path), np.float64)
+
+    total = sample.n_vertices
+    if hemisphere_of(spec) is None:
+        values = one(spec, total)
+        if len(values) != total:
+            raise ValueError(f"{spec} has {len(values)} vertices; the merged mesh has {total}")
+        return values
+    parts = []
+    for part in sample.hemis:
+        n = int(part["stop"]) - int(part["start"])
+        path = hemisphere_partner(spec, part["hemi"])
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"{path} (the {part['hemi']} partner of {spec}) does not exist")
+        values = one(path, n)
+        if len(values) != n:
+            raise ValueError(f"{path} has {len(values)} vertices; {part['hemi']} has {n}")
+        parts.append(values)
+    return np.concatenate(parts)
