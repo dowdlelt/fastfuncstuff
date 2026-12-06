@@ -21,6 +21,8 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
+from fastfuncstuff import policy_linalg as plinalg
+
 
 class HermiteCubic:
     """C1 Hermite cubic basis functions on [-1, 1].
@@ -286,19 +288,21 @@ def evaluate_patch_warp_batched(
     y_params = params[:, n_basis : 2 * n_basis]  # (B, n_basis)
     z_params = params[:, 2 * n_basis :]  # (B, n_basis)
 
-    # Batched matmul: (B, n_basis) @ (n_basis, V) -> (B, V)
+    # (B, n_basis) @ (n_basis, V) -> (B, V), through stable_mm on the CPU: a plain @ of
+    # the level-0 field (1 x 8.6M) moved with the thread count on an M4 Max (NIREP16,
+    # 12-06), and every later cost and step with it.
     if do_xyz[0]:
-        xd = dxci * (x_params @ basis)
+        xd = dxci * plinalg.stable_mm(x_params, basis)
     else:
         xd = torch.zeros(B, V, device=basis.device)
 
     if do_xyz[1]:
-        yd = dyci * (y_params @ basis)
+        yd = dyci * plinalg.stable_mm(y_params, basis)
     else:
         yd = torch.zeros(B, V, device=basis.device)
 
     if do_xyz[2]:
-        zd = dzci * (z_params @ basis)
+        zd = dzci * plinalg.stable_mm(z_params, basis)
     else:
         zd = torch.zeros(B, V, device=basis.device)
 

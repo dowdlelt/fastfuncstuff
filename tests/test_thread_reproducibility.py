@@ -343,3 +343,32 @@ def test_qwarp_gn_normal_eqs_same_at_any_thread_count(restore_threads):
         h, gr = _gn_normal_eqs_3d(w, g, hw, bt, omega, wsum, base_hat)
         seen.add((_digest(h), _digest(gr)))
     assert len(seen) == 1, seen
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Accelerate's own BLAS threads")
+def test_patch_warp_expansion_same_at_any_accelerate_thread_count():
+    import os
+    import subprocess
+
+    from fastfuncstuff.processing.basis import build_3d_basis_cubic, evaluate_patch_warp_batched
+
+    # Accelerate's GEMM threads are set by VECLIB_MAXIMUM_THREADS (the bench sets it per
+    # thread count), not by torch: a plain (1, 4) @ (4, 8.9M) came out different at 1
+    # than at 3+, which moved ffs_qwarp's level-0 field (NIREP16, M4 Max, 12-06).
+    # Here VECLIB is 1 (conftest); the subprocess runs it at 4.
+    code = (
+        "import hashlib, torch\n"
+        "from fastfuncstuff.processing.basis import build_3d_basis_cubic, evaluate_patch_warp_batched\n"
+        "b = build_3d_basis_cubic(187, 244, 196, torch.device('cpu'), lite=True)\n"
+        "p = torch.randn(1, 3 * b.shape[0], generator=torch.Generator().manual_seed(0)) * 0.1\n"
+        "out = torch.stack(evaluate_patch_warp_batched(b, p, (10.0, 10.0, 10.0)))\n"
+        "print(hashlib.md5(out.numpy().tobytes()).hexdigest())\n"
+    )
+    b = build_3d_basis_cubic(187, 244, 196, torch.device("cpu"), lite=True)
+    p = torch.randn(1, 3 * b.shape[0], generator=torch.Generator().manual_seed(0)) * 0.1
+    here = _digest(torch.stack(evaluate_patch_warp_batched(b, p, (10.0, 10.0, 10.0))))
+    env = {**os.environ, "VECLIB_MAXIMUM_THREADS": "4"}
+    there = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert here == there
