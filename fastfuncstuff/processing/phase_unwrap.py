@@ -40,7 +40,6 @@ ported to torch (warpkit is MIT; Van et al. 2026, doi:10.1162/IMAG.a.1262).
 
 from __future__ import annotations
 
-import os
 import time
 import warnings
 from collections.abc import Sequence
@@ -245,7 +244,7 @@ def unwrap_reference(
     # One pool for the reference and its anchors: ROMEO releases the GIL around its
     # C++ kernel, and at 1.25 mm whole-brain one volume takes ~20 s, so running the
     # reference first and the anchors after would double the wall time.
-    with ThreadPoolExecutor(min(len(anchors) + 1, os.cpu_count() or 1)) as ex:
+    with ThreadPoolExecutor(min(len(anchors) + 1, max(1, torch.get_num_threads()))) as ex:
         ref_job = ex.submit(_romeo_volume, ref_phase, ref_mag, tes, se_mask, automask_dilation)
         done = list(ex.map(romeo_or_none, anchors))
         u, mask, offset = ref_job.result()

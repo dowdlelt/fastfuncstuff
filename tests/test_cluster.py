@@ -88,3 +88,41 @@ def test_bisided_labels_stay_distinct_past_uint16():
     assert len(sizes) == 70400
     assert int(labels.max()) == 70400
     assert len(np.unique(labels[labels > 0])) == 70400
+
+
+def test_cluster_nulls_stay_inside_the_thread_budget(monkeypatch):
+    """At a 1-thread budget (``-device cpu,1``) no null may fork a pool or widen numba.
+
+    They sized themselves by os.cpu_count(): a 1-thread bench run on a 239-CPU pod
+    forked ~250 workers (2026-12-05)."""
+    import torch
+
+    import fastfuncstuff.processing.numba_kernels as nk
+    from fastfuncstuff.stats import cluster, clustsim
+    from fastfuncstuff.stats.clustsim import ACF, simulate_cluster_null
+
+    def no_pool(*a, **k):
+        raise AssertionError("process pool started at a 1-thread budget")
+
+    monkeypatch.setattr(cluster, "ProcessPoolExecutor", no_pool)
+    monkeypatch.setattr(clustsim, "ProcessPoolExecutor", no_pool)
+    seen = []
+    real = nk.numba_threads
+    monkeypatch.setattr(nk, "numba_threads", lambda n=None: seen.append(n) or real(n))
+
+    rng = np.random.default_rng(0)
+    mask = np.zeros((10, 10, 8), bool)
+    mask[2:8, 2:8, 2:6] = True
+    t = rng.standard_normal((4, int(mask.sum()))).astype(np.float32)
+    prev = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        cluster.accumulate_cluster_null(t, mask, 20, verbose=False, fast=False)
+        cluster.accumulate_cluster_null(t, mask, 20, verbose=False, fast=True)
+        simulate_cluster_null(
+            mask, (3.0, 3.0, 3.0), ACF(0.5, 3.0, 4.0), n_iter=8, seed=1,
+            device=torch.device("cpu"), on_device=False, verbose=False,
+        )  # fmt: skip
+    finally:
+        torch.set_num_threads(prev)
+    assert seen and set(seen) == {1}  # once per progress slice

@@ -252,8 +252,9 @@ def score_configs(
         # processes (not the GPU, not BLAS threads) are what scale. Chunks
         # keep the order; several per worker keep the progress bar moving.
         import multiprocessing as mp
-        import os
         from concurrent.futures import ProcessPoolExecutor
+
+        from ..utils import resolve_cpu_threads
 
         bounds = np.linspace(0, len(specs), 4 * jobs + 1).astype(int)
         chunks = [
@@ -261,7 +262,7 @@ def score_configs(
             for a, b in zip(bounds[:-1], bounds[1:], strict=True)
             if b > a
         ]  # fmt: skip
-        threads = max(1, (os.cpu_count() or 1) // jobs)
+        threads = max(1, resolve_cpu_threads()[0] // jobs)
         with ProcessPoolExecutor(
             max_workers=jobs,
             mp_context=mp.get_context("spawn"),

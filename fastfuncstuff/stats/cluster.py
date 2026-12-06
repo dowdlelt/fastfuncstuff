@@ -18,7 +18,6 @@ null distribution; the cluster-size threshold at false-positive rate
 from __future__ import annotations
 
 import multiprocessing as mp
-import os
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
@@ -520,9 +519,9 @@ def accumulate_cluster_null(
     dof : int
         Degrees of freedom of the underlying t distribution.
     n_jobs : int or None
-        ``fast``: Numba threads (``None`` → all of them).  Otherwise process-pool
-        workers (``None`` → ``os.cpu_count() - 1``, capped at P; ``1`` runs
-        single-process for debuggability).
+        ``fast``: Numba threads.  Otherwise process-pool workers, capped at P
+        (``1`` runs single-process for debuggability).  ``None`` → torch's thread
+        count, which ``-device cpu,N`` sets.
     device : torch.device or None
         On CUDA the null is labelled on the card through the shared
         :func:`cluster_inference.max_fom_null` (extent and, unless ``fast``,
@@ -587,7 +586,7 @@ def accumulate_cluster_null(
         return null
 
     if n_jobs is None:
-        n_jobs = max(1, (os.cpu_count() or 2) - 1)
+        n_jobs = max(1, torch.get_num_threads())  # the thread budget, not the box
     n_jobs = min(n_jobs, n_perms)
 
     if n_jobs <= 1:

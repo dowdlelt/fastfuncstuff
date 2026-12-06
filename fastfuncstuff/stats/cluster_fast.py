@@ -466,6 +466,7 @@ def cluster_extent_null_batch(
     one threaded Numba pass over all perms.
     """
     import numba
+    import torch
 
     nx, ny, nz = mask.shape
     flat = np.flatnonzero(mask.ravel())
@@ -505,12 +506,13 @@ def cluster_extent_null_batch(
     plus_src.sort(key=lambda r: -r[2])
     tc_plus = np.array([r[2] for r in plus_src], dtype=np.float64)
 
-    # get_num_threads() is the pool size (NUMBA_NUM_THREADS) unless something set
-    # it lower, and set_num_threads refuses more than the pool.
+    # numba.get_num_threads() is the pool size (NUMBA_NUM_THREADS, every CPU) unless
+    # something set it lower, and set_num_threads refuses more than the pool. The
+    # default is torch's count, the budget -device cpu,N set.
     from fastfuncstuff.processing.numba_kernels import numba_threads
 
     prev = numba.get_num_threads()
-    n_threads = max(1, min(int(n_threads or prev), prev))
+    n_threads = max(1, min(int(n_threads or torch.get_num_threads()), prev))
     n_perm = t_pv.shape[0]
     with numba_threads(n_threads):
         ext_plus, ext_minus, ext_abs = _null_extents_batch(

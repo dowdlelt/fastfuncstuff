@@ -48,7 +48,6 @@ from __future__ import annotations
 
 import html
 import math
-import os
 import re
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
@@ -607,7 +606,9 @@ def simulate_cluster_null(
         return _simulate_on_device(sim, null, tcrits, n_iter, pthr, nns, sideds, batch, verbose)
 
     if n_jobs is None:
-        n_jobs = max(1, (os.cpu_count() or 2) - 1)
+        # The thread budget (-device cpu,N), not os.cpu_count(): on a 239-CPU pod a
+        # 1-thread run forked ~250 workers (2026-12-05).
+        n_jobs = max(1, torch.get_num_threads())
     n_jobs = min(n_jobs, n_iter)
     if batch is None:
         batch = _plan_batch(sim, n_iter)

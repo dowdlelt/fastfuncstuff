@@ -18,7 +18,6 @@ guess for the other can pick a spuriously bad value for the one held fixed.
 from __future__ import annotations
 
 import itertools
-import os
 from dataclasses import dataclass
 
 import numpy as np
@@ -167,7 +166,7 @@ def grid_search_bsds(
     if worker_threads is not None:
         num_threads = max(1, worker_threads)
     else:
-        num_threads = 1 if on_gpu else max(1, (os.cpu_count() or 1) // n_jobs)
+        num_threads = 1 if on_gpu else max(1, torch.get_num_threads() // n_jobs)
 
     tasks = [(n_states, max_ldim, kwargs) for n_states, max_ldim in combos]
     results = []

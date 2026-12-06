@@ -1839,9 +1839,9 @@ def _strip_flags(argv: list[str], parser, drop: tuple[str, ...]) -> list[str]:
 
 
 def _explore_jobs(jobs: int | None) -> int:
-    import os
+    from ..utils import resolve_cpu_threads
 
-    return max(1, (os.cpu_count() or 2) - 1) if jobs is None else max(1, jobs)
+    return resolve_cpu_threads()[0] if jobs is None else max(1, jobs)
 
 
 def _run_explore(raw: list[str], started: float) -> int:

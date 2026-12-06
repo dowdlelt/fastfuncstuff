@@ -375,13 +375,12 @@ def fit_independent(
     ~20 s compile on first use, though inductor's on-disk cache makes that a
     one-time cost per machine rather than per run.
     """
-    import os
     from concurrent.futures import ProcessPoolExecutor
 
     if len(priors_list) != len(y_list):
         raise ValueError(f"{len(priors_list)} priors against {len(y_list)} datasets")
     if n_workers is None:
-        n_workers = max(1, (os.cpu_count() or 2) // 2)
+        n_workers = max(1, torch.get_num_threads() // 2)
     n_workers = min(n_workers, len(priors_list))
 
     payload = [
