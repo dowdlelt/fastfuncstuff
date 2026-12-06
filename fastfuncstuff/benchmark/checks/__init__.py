@@ -14,6 +14,7 @@ from .clustsim import ClustsimCheck
 from .deconvolve import DeconvolveCheck
 from .fc import FcCheck
 from .fwhm import FwhmCheck
+from .glmsingle import GlmsingleCheck
 from .group import GroupCheck
 from .localacf import LocalAcfCheck
 from .locomoco import LocomocoCheck
@@ -56,6 +57,7 @@ CHECKS: dict[str, type[Check]] = {
         DeconvolveCheck,
         GroupCheck,
         TprojectCheck,
+        GlmsingleCheck,
     )
 }
 
