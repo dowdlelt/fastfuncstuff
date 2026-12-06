@@ -211,8 +211,10 @@ KNOWN: dict[str, str] = {
     # measured eager seconds pass a compile-cost estimate, so the path (and the last
     # bits, ~1e-6 rel) depends on the wall clock; identical at 1 and 3 threads and run to
     # run with FFS_NWARP_NO_COMPILE=1 (2026-12-06).
+    # Accepted (user, 2026-12-06): a 7th-digit difference is not a concern; left as is.
     "ffs_locomoco": "eager-vs-compiled choice by wall clock (processing/locomoco.py shift1d)",
 }
+ACCEPTED = {"ffs_locomoco"}  # known and accepted: xfail without strict
 
 
 def _run(tool: str, argv: list[str], out: Path, n: int) -> subprocess.CompletedProcess:
@@ -251,7 +253,7 @@ def test_tool_gives_the_same_bytes_at_1_and_3_threads(tool, head, tmp_path, requ
     if tool == "ffs_segment" and not Path(os.environ.get("FFS_TPM", "")).is_file():
         pytest.skip("ffs_segment needs FFS_TPM (SPM's tpm/TPM.nii)")
     if tool in KNOWN:
-        request.applymarker(pytest.mark.xfail(reason=KNOWN[tool], strict=True))
+        request.applymarker(pytest.mark.xfail(reason=KNOWN[tool], strict=tool not in ACCEPTED))
     argv = _tools(head)[tool]
     seen = {}
     for n in THREADS:
