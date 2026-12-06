@@ -134,35 +134,35 @@ def record(args: argparse.Namespace) -> int:
 
 
 def compare(args: argparse.Namespace) -> int:
-    """Walk both event streams in step; report the first event that differs.
+    """Report the first event of run A whose twin in run B differs.
 
-    A differing ``out`` whose ``in`` matched: the leak is inside that call (in code that is
-    not itself wrapped). A differing ``in``: the leak is in the caller's own code between
-    the previous event and this call.
+    Events are matched by (entry/exit, function, call number), not position: helpers that
+    run only above one thread (lane pools) add calls of their own without shifting any
+    other function's count. A differing ``out`` whose ``in`` matched: the leak is inside
+    that call (in code that is not itself wrapped). A differing ``in``: the leak is in
+    the caller's own code between the previous matching event and this call.
     """
     a = [json.loads(line) for line in open(args.a)]
-    b = [json.loads(line) for line in open(args.b)]
+    b = {(r["e"], r["f"], r["i"]): r for r in map(json.loads, open(args.b))}
     prev = None
-    for k, (r, s) in enumerate(zip(a, b, strict=False)):
-        if (r["e"], r["f"], r["i"]) != (s["e"], s["f"], s["i"]):
-            print(
-                f"event {k}: call sequences part ({r['f']} vs {s['f']}): control flow already diverged"
-            )
+    shown = 0
+    for k, r in enumerate(a):
+        s = b.get((r["e"], r["f"], r["i"]))
+        if s is None:
+            continue
+        if r["h"] == s["h"]:
+            prev = r
+            continue
+        where = "inside this call" if r["e"] == "out" else "in the caller, before this call"
+        print(f"event {k}: {r['e']:3s} {r['f']} call {r['i']} depth {r['d']} differs -> leak {where}")
+        if prev:
+            print(f"  previous matching event: {prev['e']} {prev['f']} call {prev['i']}")
+        bad = [j for j, (x, y) in enumerate(zip(r["h"], s["h"], strict=False)) if x != y]
+        print(f"  tensors differing: {bad[:10]} of {len(r['h'])}: {[r['h'][j] for j in bad[:3]]}")
+        shown += 1
+        if shown >= args.n:
             break
-        if r["h"] != s["h"]:
-            where = "inside this call" if r["e"] == "out" else "in the caller, before this call"
-            print(
-                f"event {k}: {r['e']:3s} {r['f']} call {r['i']} depth {r['d']} differs -> leak {where}"
-            )
-            if prev:
-                print(f"  previous matching event: {prev['e']} {prev['f']} call {prev['i']}")
-            bad = [j for j, (x, y) in enumerate(zip(r["h"], s["h"], strict=False)) if x != y]
-            print(
-                f"  tensors differing: {bad[:10]} of {len(r['h'])}: {[r['h'][j] for j in bad[:3]]}"
-            )
-            break
-        prev = r
-    else:
+    if not shown:
         print("no differing event")
     print(f"events: {len(a)} vs {len(b)}")
     return 0
