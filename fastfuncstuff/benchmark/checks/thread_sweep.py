@@ -278,10 +278,22 @@ def _copy_slots(n: int, k: int) -> list[list[int]] | None:
 
 
 def _private_gb(proc) -> float:
-    """Resident memory that is not shared (file-backed pages and the libraries every copy
-    maps would otherwise count once per copy, ~0.5 GB each for torch)."""
-    mi = proc.memory_info()
-    return max(mi.rss - getattr(mi, "shared", 0), 0) / 1024**3
+    """This process's share of resident memory, so a tree's sum counts each page once.
+
+    PSS on Linux: rss minus file-backed pages still counted a forked pool's copy-on-write
+    pages once per worker, and a 1-thread group run summed to 920 GB on a 196 GB budget
+    (2026-12-05). USS on macOS (no PSS), else that old rss - shared."""
+    import psutil
+
+    try:
+        fi = proc.memory_full_info()
+        b = getattr(fi, "pss", None)
+        if b is None:
+            b = fi.uss
+        return b / 1024**3
+    except (AttributeError, OSError, psutil.AccessDenied):
+        mi = proc.memory_info()
+        return max(mi.rss - getattr(mi, "shared", 0), 0) / 1024**3
 
 
 def _ram_guard(stop, limit_gb: float, killed: list) -> None:

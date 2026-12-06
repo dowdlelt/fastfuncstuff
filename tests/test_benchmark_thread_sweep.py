@@ -4,6 +4,8 @@ reads the plateau off the timings."""
 from __future__ import annotations
 
 import os
+import sys
+import time
 
 import numpy as np
 import pytest
@@ -231,3 +233,34 @@ def test_ram_guard_kills_the_copy_that_outgrows_the_budget():
         guard.join()
         hog.kill()
     assert killed and killed[0]["gb"] > 0.3 and killed[0]["total_gb"] > limit
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PSS is Linux-only")
+def test_ram_guard_counts_copy_on_write_pages_once():
+    """Forked children share the parent's pages until they write; the guard's per-process
+    sizes must sum to about one copy, not one per child (a forked pool read as 920 GB)."""
+    import psutil
+
+    from fastfuncstuff.benchmark.checks.thread_sweep import _private_gb
+
+    big = np.ones(256 * 1024**2 // 8)  # 256 MB, touched, so resident
+    alone = _private_gb(psutil.Process())
+    r, w = os.pipe()
+    kids = []
+    for _ in range(4):
+        pid = os.fork()
+        if pid == 0:  # child: hold the shared pages until the parent has measured
+            os.close(w)
+            os.read(r, 1)
+            os._exit(0)
+        kids.append(pid)
+    try:
+        time.sleep(0.5)
+        total = sum(_private_gb(psutil.Process(k)) for k in kids) + _private_gb(psutil.Process())
+    finally:
+        os.close(w)
+        for k in kids:
+            os.waitpid(k, 0)
+    assert big[0] == 1.0
+    # Four children add their stacks and little else; per-copy counting added ~3 GB here.
+    assert total - alone < 0.2, f"{total - alone:.2f} GB added by 4 forked children"
