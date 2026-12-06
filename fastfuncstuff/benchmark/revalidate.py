@@ -34,10 +34,27 @@ from pathlib import Path
 # below any change a reader of the report would act on. 0/1 verdicts must match exactly.
 RTOL = 1e-3
 ATOL = 1e-6
+# A score with a pass line also agrees within 1% of that line: a difference metric
+# (ffs minus reference, ~1e-4 against a 0.05 line) has no meaningful relative scale.
+LINE_FRAC = 0.01
 
 
-def scores_agree(old: dict[str, float], new: dict[str, float]) -> tuple[bool, int, dict]:
+def spec_lines(spec) -> dict[str, float]:
+    """Score key -> its pass line, ``{tool}`` keys expanded over the spec's tools."""
+    out = {}
+    for m in spec.metrics:
+        if m.line is None:
+            continue
+        for k in [m.key.format(tool=t) for t in spec.tools] if "{tool}" in m.key else [m.key]:
+            out[k] = abs(float(m.line))
+    return out
+
+
+def scores_agree(
+    old: dict[str, float], new: dict[str, float], lines: dict[str, float] | None = None
+) -> tuple[bool, int, dict]:
     """(all agree, number compared, the five largest moves {score: [old, new]})."""
+    lines = lines or {}
     moves = []
     for k in sorted(old.keys() & new.keys()):
         a, b = old[k], new[k]
@@ -49,7 +66,7 @@ def scores_agree(old: dict[str, float], new: dict[str, float]) -> tuple[bool, in
         if math.isnan(a) or math.isnan(b):
             moves.append((math.inf, k, a, b))
             continue
-        tol = RTOL * max(abs(a), abs(b)) + ATOL
+        tol = max(RTOL * max(abs(a), abs(b)) + ATOL, LINE_FRAC * lines.get(k, 0.0))
         moves.append(((abs(a - b) / tol) if tol else math.inf, k, a, b))
     moves.sort(reverse=True)
     worst = {k: [a, b] for r, k, a, b in moves[:5] if r > 0}
@@ -188,7 +205,7 @@ def compare_and_record(wl, root: Path, out: Path, check: str, spec) -> list[dict
             continue
         old = _ffs_scores(paths[p["host"]], uid, refs)
         new = _ffs_scores(out / "worklist.sqlite", uid, refs)
-        ok, n, worst = scores_agree(old, new)
+        ok, n, worst = scores_agree(old, new, spec_lines(spec))
         rows.append({**p, "to_sha": to_sha.get(uid), "agree": ok, "n": n, "worst": worst})
     with wl._tx():
         wl.db.executemany(

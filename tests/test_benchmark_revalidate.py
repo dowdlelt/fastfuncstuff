@@ -22,6 +22,13 @@ def test_scores_agree_within_summation_noise_and_never_across_a_verdict():
     assert not ok and n == 2 and list(worst) == ["truth.rms"]
     assert not V.scores_agree(old, {**old, "truth.ok": 0.0})[0]
     assert not V.scores_agree(old, {**old, "truth.nan": 0.5})[0]  # a score appearing is a change
+    # a difference score (ffs minus reference) moves on the scale of its pass line
+    diff = {"reference.a_abs_diff": 4.6e-4}
+    assert not V.scores_agree(diff, {"reference.a_abs_diff": 3.7e-4})[0]
+    assert V.scores_agree(diff, {"reference.a_abs_diff": 3.7e-4}, {"reference.a_abs_diff": 0.05})[0]
+    assert not V.scores_agree(diff, {"reference.a_abs_diff": 0.02}, {"reference.a_abs_diff": 0.05})[
+        0
+    ]
 
 
 def _unit(wl, uid, sha, rms, device="cpu"):
