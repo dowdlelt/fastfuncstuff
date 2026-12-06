@@ -192,6 +192,32 @@ def test_stable_sum_same_at_any_thread_count(restore_threads):
     assert len(plain) > 1  # the test still sees the effect it guards against
 
 
+def test_stable_sum_of_a_short_last_axis_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.policy_linalg import stable_sum
+
+    # A (z, y, x, 3) displacement field is too short in its last axis for the blocked
+    # path and falls back to a one-thread sum. On macOS that fallback ran on every
+    # thread (no /proc to find OpenMP's setter by), and ffs_segment's warp CG step size
+    # gave 4 answers over 1-10 threads (M4 Max, 12-06).
+    torch.manual_seed(0)
+    x = torch.randn(52, 71, 71, 3)
+    seen = set()
+    for n in (1, 2, 3, 4, 6, 8):
+        torch.set_num_threads(n)
+        seen.add(float(stable_sum(x)))
+    assert len(seen) == 1, seen
+
+
+def test_one_thread_setter_found_when_torch_uses_openmp():
+    from fastfuncstuff.policy_linalg import _thread_local_setters
+
+    # Without a per-thread setter every one-thread "stable" reduction silently runs on
+    # all threads; it was missing on macOS until 12-06.
+    if "parallel backend: OpenMP" not in torch.__config__.parallel_info():
+        pytest.skip("ATen is not on OpenMP here")
+    assert _thread_local_setters()
+
+
 def test_affine_point_gradient_same_at_any_thread_count(restore_threads):
     from fastfuncstuff.processing.affine import _points_through_matrices
 
