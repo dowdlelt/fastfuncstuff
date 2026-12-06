@@ -386,7 +386,7 @@ def inherit_source_maps(
         )
         stack = np.c_[w[:, None] * np.nan_to_num(maps), w]
         pooled = distances.pooled(torch.as_tensor(stack, dtype=torch.float32), centre[ok],
-                                  sigma[ok]).double().cpu().numpy()  # fmt: skip
+                                  sigma[ok]).cpu().double().numpy()  # fmt: skip
         den = pooled[:, -1:]
         out[ok] = np.where(den > 0, pooled[:, :-1] / np.where(den > 0, den, 1.0), np.nan)
         return out
@@ -530,7 +530,7 @@ def cross_validate_connective_fields(
                 ("xx", (pred * pred).sum(1)),
                 ("yy", (y * y).sum(1)),
             ):
-                acc[key][t0:t1] += val.double().cpu().numpy()
+                acc[key][t0:t1] += val.cpu().double().numpy()
         if verbose:
             print(f"  CV fold {k + 1}/{len(folds)} done")
     # Data are mean-free within each run after the nuisance projection, so these

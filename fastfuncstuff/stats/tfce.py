@@ -138,7 +138,7 @@ def tfce_null(
             t = tfce_batched(source(start, nb), nbr, dh=dh, E=E, H=H, two_sided=two_sided,
                              weight=weight)  # fmt: skip
             peak = t.abs().amax(1) if two_sided else t.amax(1)
-            out[start : start + nb] = peak.double().cpu().numpy()
+            out[start : start + nb] = peak.cpu().double().numpy()
             bar.update(nb)
     finally:
         bar.close()
