@@ -126,6 +126,7 @@ class ClustsimCheck(Check):
         speedup=(("ffs", "ref"),),
         difficulty=("reference.n_mask_voxels", "masked voxels"),
         code=("fastfuncstuff.cli.clustsim", "fastfuncstuff.stats.clustsim", "fastfuncstuff.benchmark.checks.clustsim"),
+        since="fa4ea17e",  # -recipe afni: older runs measured AFNI's kernel crop (~5-6%)
     )  # fmt: skip
 
     def unit_inputs(self, files, index):
