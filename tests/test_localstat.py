@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import torch
 
 from fastfuncstuff.stats.localstat import (
@@ -281,3 +282,20 @@ def test_local_fwhm_tracks_smoothing():
         inner = out[3][6:18, 6:18, 6:18]
         meds.append(float(inner[inner > 0].median()))
     assert meds[1] > meds[0]
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])  # numba lane / torch descent
+def test_acf_fit_cannot_hide_a_spike_below_the_first_sampled_radius(dtype):
+    """A curve sampled only from one voxel out (3 mm) cannot see an exponential with
+    c ~0.1 mm: with a < 0.5 the half max then falls inside that unseen spike and the
+    FWHM read 0.37 mm (ds000030: 14% of voxels against 3dLocalACF's 2%). c is floored
+    at a quarter of the first sampled radius, so the FWHM stays where data can speak."""
+    from fastfuncstuff.stats.localstat import acf_fwhm_batched, fit_acf_batched
+
+    radii = torch.tensor([3.0, 4.0, 4.24, 5.0, 5.83, 6.0], dtype=torch.float64)
+    r = radii.numpy()
+    y = 0.41 * np.exp(-0.5 * r * r / 2.14**2) + 0.59 * np.exp(-r / 0.07)  # the spike fit
+    y = torch.tensor(y, dtype=dtype).view(1, -1)
+    a, b, c, ok = fit_acf_batched(radii.to(dtype), y, torch.ones_like(y), n_iter=50)
+    assert float(c) >= 0.75 - 1e-9
+    assert float(acf_fwhm_batched(a, b, c, 0.5)) > 1.5

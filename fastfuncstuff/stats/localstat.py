@@ -372,6 +372,14 @@ def _acf_model(r: Tensor, a: Tensor, b: Tensor, c: Tensor) -> Tensor:
 # single start lands in a worse-than-global local minimum ~30% of the time. A
 # few cheap restarts (kept per-voxel by lowest cost) reach the global minimum
 # far more reliably; FWHM is what we actually consume and it tightens with it.
+# c's floor as a fraction of the nearest sampled distance. AFNI's 0.05 x seed lands
+# near 0.15 mm on 3 mm voxels: an exponential that short is a spike at r=0 no bin sees,
+# and with a < 0.5 the half max falls inside it (FWHM < 1 mm in 14% of voxels against
+# 3dLocalACF's 2%, ds000030 2026-12-06). 0.25 x r1 cut that to 3% with FWHM r vs AFNI
+# unchanged (0.85); 0.33-0.75 were worse. a and b trade off along a flat ridge and
+# agree less with AFNI either way (a r 0.82 -> 0.64): FWHM is the identifiable output.
+ACF_C_FLOOR_FRAC = 0.25
+
 _LM_STARTS = (
     (0.5, 1.0, 1.0),  # AFNI's own start
     (0.5, 2.0, 1.0),
@@ -430,7 +438,9 @@ def fit_acf_batched(
     # --- bounds (AFNI: a in [.006,.994], b,c in [.05,5.55] * seed) ---
     a_lo, a_hi = 0.006, 0.994
     b_lo, b_hi = (0.05 * b0).view(-1, 1), (5.55 * b0).view(-1, 1)
-    c_lo, c_hi = (0.05 * c0).view(-1, 1), (5.55 * c0).view(-1, 1)
+    c_min = ACF_C_FLOOR_FRAC * float(radii[radii > 0].min()) if bool((radii > 0).any()) else 0.0
+    c_lo = (0.05 * c0).clamp_min(c_min).view(-1, 1)
+    c_hi = torch.maximum((5.55 * c0).view(-1, 1), c_lo)
     b0c = b0.view(-1, 1)
     c0c = c0.view(-1, 1)
 
@@ -444,6 +454,7 @@ def fit_acf_batched(
                 radii.to(torch.float64).contiguous().numpy(), y.contiguous().numpy(),
                 w.to(torch.float64).contiguous().numpy(), b0.contiguous().numpy(),
                 c0.contiguous().numpy(), np.asarray(_LM_STARTS, dtype=np.float64), n_iter,
+                c_min,
             )  # fmt: skip
         fit_t = torch.from_numpy(fit)
         return fit_t[:, 0], fit_t[:, 1], fit_t[:, 2], has_cross

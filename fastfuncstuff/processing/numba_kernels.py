@@ -2610,14 +2610,14 @@ def _acf_cost(r, yv, wv, a, b, c):  # pragma: no cover - compiled
 
 
 @njit(parallel=True, cache=True)
-def acf_lm_fit(r, y, w, b0, c0, starts, n_iter):  # pragma: no cover - compiled
+def acf_lm_fit(r, y, w, b0, c0, starts, n_iter, c_min=0.0):  # pragma: no cover - compiled
     """Bounded multi-start Levenberg-Marquardt fit of a exp(-r^2/2b^2) + (1-a) exp(-r/c),
     one voxel per lane: ``stats/localstat.py:fit_acf_batched``'s torch descent, step for
     step (same bounds, damping schedule, strict-improvement acceptance and lowest-cost
     start), without its dozen (V, K) temporaries per iteration. The 3x3 damped normal
     equations are solved by partial-pivot elimination; an exactly singular system takes
-    no step (torch re-solves the whole batch by least squares there). Returns (V, 4):
-    a, b, c, cost.
+    no step (torch re-solves the whole batch by least squares there). ``c_min`` floors c
+    (localstat.ACF_C_FLOOR_FRAC). Returns (V, 4): a, b, c, cost.
     """
     nv, nk = y.shape
     out = np.zeros((nv, 4))
@@ -2626,7 +2626,8 @@ def acf_lm_fit(r, y, w, b0, c0, starts, n_iter):  # pragma: no cover - compiled
         yv = y[v]
         wv = w[v]
         blo, bhi = 0.05 * b0[v], 5.55 * b0[v]
-        clo, chi = 0.05 * c0[v], 5.55 * c0[v]
+        clo = max(0.05 * c0[v], c_min)
+        chi = max(5.55 * c0[v], clo)
         best = 0.0
         for s in range(starts.shape[0]):
             a = _acf_clip(starts[s, 0], 0.006, 0.994)
