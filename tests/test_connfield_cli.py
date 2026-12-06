@@ -190,3 +190,55 @@ def test_condition_file_names_its_factor_columns(tmp_path):
     f.write_text("1\n2\n0\n")
     labels, names = _read_conditions(str(f))
     assert names is None and labels.tolist() == [1, 2, 0]
+
+
+def test_depths_fit_each_depth_of_every_target(tmp_path):
+    # The same targets pool the same source spots at three depths, wider toward
+    # the pial surface (as draining veins blur). One run of -depths all must give
+    # each depth its own maps, sizes growing with depth and centres agreeing.
+    from fastfuncstuff.cli.connfield import main
+
+    nx, ny, n_tps = 24, 14, 150
+    v, f = _sheet(nx, ny)
+    save_gifti_surface(tmp_path / "mesh.surf.gii", v, f)
+    meta = {"TR_seconds": "1.0", "geometry": "mesh.surf.gii",
+            "mesh_fingerprint": mesh_fingerprint(f, len(v))}  # fmt: skip
+    source = v[:, 0] < 12
+    targets = np.flatnonzero(~source)
+    d = np.linalg.norm(v[:, None, :2] - v[None, :, :2], axis=-1)
+    centre = np.array([np.flatnonzero(source & (v[:, 1] == v[t, 1]) & (v[:, 0] == 6))[0]
+                       for t in targets])  # fmt: skip
+    sizes = {"0.10": 1.0, "0.50": 2.0, "0.90": 3.5}
+    rng = np.random.default_rng(4)
+    smooth = np.exp(-(d**2) / 2.0)
+    for hemi in ("lh", "rh"):
+        for run in range(2):
+            src = smooth[source][:, source] @ rng.standard_normal((source.sum(), n_tps))
+            for tag, sig in sizes.items():
+                series = np.zeros((len(v), n_tps))
+                series[source] = src + 0.05 * src.std() * rng.standard_normal(src.shape)
+                w = np.exp(-(d[centre][:, source] ** 2) / (2 * sig**2))
+                y = (w / w.sum(1, keepdims=True)) @ src
+                series[targets] = y + 0.3 * y.std() * rng.standard_normal(y.shape)
+                save_gifti_data(tmp_path / f"run-{run}.{hemi}.depth-{tag}.func.gii",
+                                (series + 100).astype(np.float32), meta=meta,
+                                time_series=True)  # fmt: skip
+        save_gifti_data(tmp_path / f"{hemi}.rois.shape.gii",
+                        np.where(source, 1, 2).astype(np.float32), meta=meta)  # fmt: skip
+    rois = str(tmp_path / "lh.rois.shape.gii")
+    out = tmp_path / "out" / "cf"
+    argv = ["-input", *(str(tmp_path / f"run-{r}.lh.depth-0.50.func.gii") for r in range(2)),
+            "-depths", "all", "-prefix", str(out), "-source", rois, "-source_label", "1",
+            "-target", rois, "-target_label", "2", "-sigma_range", "0.5", "6", "12",
+            "-device", "cpu", "-verb", "0"]  # fmt: skip
+    assert main(argv) == 0
+    med = []
+    for tag in sizes:
+        sigma = load_gifti_data(f"{out}_sigma.depth-{tag}.rh.func.gii")[0][targets]
+        cv = load_gifti_data(f"{out}_cv_r2.depth-{tag}.rh.func.gii")[0][targets]
+        c = load_gifti_data(f"{out}_centre.depth-{tag}.rh.func.gii")[0][targets]
+        assert np.median(cv) > 0.5
+        assert np.mean(c == centre) > 0.7
+        med.append(np.median(sigma))
+    np.testing.assert_allclose(med, list(sizes.values()), rtol=0.1)  # measured 1%, 2%, 4%
+    assert not list((tmp_path / "out").glob("*_hemi"))  # the per-depth merges are cleaned

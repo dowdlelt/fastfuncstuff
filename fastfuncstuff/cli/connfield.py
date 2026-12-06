@@ -119,6 +119,25 @@ def create_parser():
         "hippocampus). Default: every nonzero",
     )
     roi.add_argument(
+        "-depths",
+        nargs="+",
+        default=None,
+        metavar="D",
+        help="Laminar CFs: fit every target vertex at each cortical depth. -input names one "
+        "depth's files (ffs_nwarp -surf_depth_combine none writes PREFIX...depth-0.30.func.gii); "
+        "'all' finds every depth-* sibling of each run, or list the tags (0.10 0.50 0.90). "
+        "The source is pooled at -source_depth and the target set grows by the number of "
+        "depths -- one fit, one heat operator. Every map is written per depth: "
+        "{prefix}_<map>.depth-<D>.{lh,rh}.func.gii",
+    )
+    roi.add_argument(
+        "-source_depth",
+        default="mean",
+        metavar="D",
+        help="With -depths: the source's depth tag, or 'mean' for the average of the depths "
+        "(the ribbon mean, the source's best SNR)",
+    )
+    roi.add_argument(
         "-mask",
         default=None,
         help="Vertex mask; vertices outside it are neither source nor target. Default: the "
@@ -310,6 +329,35 @@ def _region(spec: str, labels: list[str] | None, sample, subject: str | None) ->
     return _select(values, names, labels)
 
 
+def _depth_siblings(inputs: list[str], wanted: list[str]) -> dict[str, list[str]]:
+    """``{depth tag: runs}``: each input's siblings at the other depths, by file name."""
+    import glob
+    import re
+
+    pat = re.compile(r"depth-(\d+(?:\.\d+)?)")
+    tags_per_run = []
+    for path in inputs:
+        m = list(pat.finditer(path))
+        if not m:
+            raise ValueError(f"-depths: {path} has no depth-<D> in its name")
+        a, b = m[-1].span(1)
+        found = {}
+        for sib in glob.glob(glob.escape(path[: a - 6]) + "depth-*" + glob.escape(path[b:])):
+            mm = list(pat.finditer(sib))
+            if mm and sib[: mm[-1].start(1)] == path[:a] and sib[mm[-1].end(1) :] == path[b:]:
+                found[mm[-1].group(1)] = sib
+        tags_per_run.append(found)
+    common = set.intersection(*(set(f) for f in tags_per_run))
+    tags = sorted(common, key=float) if wanted == ["all"] else list(wanted)
+    missing = [t for t in tags if t not in common]
+    if missing:
+        raise ValueError(f"-depths: depth {missing[0]} missing for some run (found "
+                         f"{sorted(common, key=float)})")  # fmt: skip
+    if not tags:
+        raise ValueError("-depths: no depth found in every run")
+    return {t: [f[t] for f in tags_per_run] for t in tags}
+
+
 def _read_conditions(path: str) -> tuple[np.ndarray, list[str] | None]:
     """Condition labels, (T,) or (T, n_factors), and the column names if a first line
     of non-numbers gives them."""
@@ -454,10 +502,22 @@ def main(argv: list[str] | None = None) -> int:
     # tf32 off: neighbouring centres differ in r by less than TF32's rounding, which
     # would make the chosen centre jitter between them.
     device = setup_device(args.device, tf32=False)
-    sample = sample_input_to_ribbon(args, parser, args.input, stem, device=device)
+    inputs, depth_runs = list(args.input), None
+    if args.depths:
+        if args.fs_subj or args.target_volume:
+            parser.error("-depths reads per-depth surface runs (ffs_nwarp -surf "
+                         "-surf_depth_combine none), not -fs_subj or -target_volume")  # fmt: skip
+        try:
+            depth_runs = _depth_siblings(inputs, args.depths)
+        except ValueError as error:
+            parser.error(str(error))
+        if args.source_depth != "mean" and args.source_depth not in depth_runs:
+            parser.error(f"-source_depth {args.source_depth}: not one of {list(depth_runs)}")
+        inputs = depth_runs[next(iter(depth_runs))]
+    sample = sample_input_to_ribbon(args, parser, inputs, stem, device=device)
     merged_here = False
     if sample is None:
-        sample = pair_hemisphere_inputs(args, parser, args.input, stem, mask=args.mask)
+        sample = pair_hemisphere_inputs(args, parser, inputs, stem, mask=args.mask)
         merged_here = sample is not None and not args.hemi_dir
     if sample is None:
         parser.error("-input must be surface runs on a merged mesh: per-hemisphere GIfTI "
@@ -474,6 +534,37 @@ def main(argv: list[str] | None = None) -> int:
         run_starts = list(np.cumsum([0, *lengths[:-1]]))
         data = np.concatenate(series, axis=1)
         del series
+        depth_data, depth_samples = None, []
+        if depth_runs:
+            import argparse
+
+            depth_data = {}
+            for tag, files in depth_runs.items():
+                if files == inputs:
+                    depth_data[tag] = data
+                    continue
+                a = argparse.Namespace(**vars(args))
+                a.hemi_dir = os.path.join(args.hemi_dir, f"depth-{tag}") if args.hemi_dir else None
+                smp = pair_hemisphere_inputs(
+                    a, parser, files, f"{stem}.depth-{tag}", mask=args.mask
+                )
+                if smp is None:
+                    parser.error(f"-depths: depth {tag}'s runs did not pair as -input's did")
+                if not args.hemi_dir:
+                    depth_samples.append(smp)
+                depth_data[tag] = np.concatenate(
+                    [np.asarray(load_gifti_data(r)[0], np.float32) for r in smp.runs], axis=1
+                )
+                if depth_data[tag].shape != data.shape:
+                    parser.error(f"-depths: depth {tag} is {depth_data[tag].shape}, "
+                                 f"-input {data.shape}")  # fmt: skip
+            if args.source_depth == "mean":
+                acc = np.zeros_like(data)
+                for dd in depth_data.values():
+                    acc += dd
+                data = acc / len(depth_data)
+            else:
+                data = depth_data[args.source_depth]
 
         mask = np.ones(n_vertices, bool)
         mask_spec = args.mask or sample.mask
@@ -481,6 +572,8 @@ def main(argv: list[str] | None = None) -> int:
             mask &= load_merged_vertex_map(mask_spec, sample) > 0
         # A constant vertex correlates as 0/0; it must never be a source or a target.
         mask &= data.std(1) > 0
+        for dd in (depth_data or {}).values():
+            mask &= dd.std(1) > 0
         if args.source == "cortex":
             source = mask.copy()
         else:
@@ -520,6 +613,10 @@ def main(argv: list[str] | None = None) -> int:
     t_group = None if args.cross_hemi else hemi_of[t_idx]
     n_vol = 0 if vol is None else len(vol[0])
     t_pos = vertices[t_idx]
+    n_dep = len(depth_data) if depth_data else 1
+    if n_dep > 1:  # every target vertex once per depth, depth-major
+        t_pos = np.tile(t_pos, (n_dep, 1))
+        t_group = None if t_group is None else np.tile(t_group, n_dep)
     if vol is not None:
         from scipy.spatial import KDTree
 
@@ -536,6 +633,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ffs_connfield] {len(s_idx)} source, {len(t_idx)} target vertices, "
               f"{len(lengths)} run(s), {sum(lengths)} timepoints, {len(sigmas)} sizes "
               f"{lo:g}-{hi:g} mm, device {device}")  # fmt: skip
+        if depth_data:
+            print(f"  {n_dep} depths ({', '.join(depth_data)}) per target; source at "
+                  f"{args.source_depth}")  # fmt: skip
 
     # Drift out run by run, before anything is compared across runs or folds.
     tr = args.tr or float(run_meta.get("TR_seconds", 0) or 0)
@@ -548,6 +648,11 @@ def main(argv: list[str] | None = None) -> int:
     same = np.array_equal(s_idx, t_idx)  # whole-cortex: one copy serves both roles
     vol_rows = n_vertices + np.arange(n_vol)
     rows = np.r_[s_idx, vol_rows] if same else np.r_[s_idx, t_idx, vol_rows]
+    if depth_data:
+        data = np.concatenate([data[s_idx], *(dd[t_idx] for dd in depth_data.values())], 0)
+        depth_tags = list(depth_data)
+        del depth_data
+        same, rows = False, np.arange(len(data))
     # Projected block by block into one device array: the whole cortex is ~2 GB and
     # a one-shot projection would hold the input, its transpose and the result.
     projected = torch.empty((len(rows), data.shape[1]), dtype=torch.float32, device=device)
@@ -692,34 +797,51 @@ def main(argv: list[str] | None = None) -> int:
     meta = _output_meta(sample, run_meta, out_dir)
     meta["tool"] = "ffs_connfield"
     meta["source"] = args.source
-    n_cx = len(t_idx)
+    n_t = len(t_idx)
+    n_cx = n_t * n_dep
     vol_maps = {k: np.asarray(v)[n_cx:] for k, v in maps.items() if k != "centre"}
-    maps = {k: np.asarray(v)[:n_cx] for k, v in maps.items()}
+    all_maps = {k: np.asarray(v)[:n_cx] for k, v in maps.items()}
     fit_r = fit.r
-    fit.r, fit.sigma, fit.profile = fit.r[:n_cx], fit.sigma[:n_cx], fit.profile[:n_cx]
-    for name, values in maps.items():
-        full = np.zeros(n_vertices, np.float32)
-        full[t_idx] = np.nan_to_num(np.asarray(values, np.float64), nan=0.0)
-        save_gifti_data(f"{stem}_{name}.func.gii", full, meta=meta, time_series=False)
-    if args.save_profile:
-        full = np.zeros((n_vertices, len(sigmas)), np.float32)
-        full[t_idx] = np.nan_to_num(fit.profile, neginf=0.0)
-        save_gifti_data(f"{stem}_profile.func.gii", full, meta=meta, time_series=False)
-    # One labelled bucket of everything, in the names ffs_util_prfplot and the viewer
-    # read (angle 0-360 counter-clockwise from the right horizontal meridian, r2 a
-    # fraction): the held-out R2 is the r2, since r is optimistic.
-    r2 = np.clip(maps["cv_r2"] if "cv_r2" in maps else maps["r"] ** 2, 0, None)
-    bucket = {"r2": r2, "cf_sigma": maps["sigma"],
-              "cf_r": maps["r"], "cf_gain": maps["gain"]}  # fmt: skip
-    if "x" in maps:
-        bucket = {"angle": np.mod(maps["angle"], 360.0), "eccentricity": maps["ecc"], **bucket,
-                  "x": maps["x"], "y": maps["y"]}  # fmt: skip
-        if "prf_sigma" in maps:
-            bucket["prf_sigma"] = maps["prf_sigma"]
-    full = np.zeros((n_vertices, len(bucket)), np.float32)
-    full[t_idx] = np.nan_to_num(np.stack([np.asarray(v, np.float64) for v in bucket.values()], 1))
-    save_gifti_data(f"{stem}_bucket.func.gii", full, meta=meta, time_series=False,
-                    names=list(bucket))  # fmt: skip
+    profile = fit.profile[:n_cx]
+    chunks = [("", slice(0, n_t))]
+    if n_dep > 1:
+        chunks = [(f".depth-{t}", slice(k * n_t, (k + 1) * n_t)) for k, t in enumerate(depth_tags)]
+    for suffix, sl in chunks:
+        maps = {k: v[sl] for k, v in all_maps.items()}
+        for name, values in maps.items():
+            full = np.zeros(n_vertices, np.float32)
+            full[t_idx] = np.nan_to_num(np.asarray(values, np.float64), nan=0.0)
+            save_gifti_data(f"{stem}_{name}{suffix}.func.gii", full, meta=meta, time_series=False)
+        if args.save_profile:
+            full = np.zeros((n_vertices, len(sigmas)), np.float32)
+            full[t_idx] = np.nan_to_num(profile[sl], neginf=0.0)
+            save_gifti_data(f"{stem}_profile{suffix}.func.gii", full, meta=meta,
+                            time_series=False)  # fmt: skip
+        # One labelled bucket of everything, in the names ffs_util_prfplot and the
+        # viewer read (angle 0-360 counter-clockwise from the right horizontal
+        # meridian, r2 a fraction): the held-out R2 is the r2, since r is optimistic.
+        r2 = np.clip(maps["cv_r2"] if "cv_r2" in maps else maps["r"] ** 2, 0, None)
+        bucket = {"r2": r2, "cf_sigma": maps["sigma"],
+                  "cf_r": maps["r"], "cf_gain": maps["gain"]}  # fmt: skip
+        if "x" in maps:
+            bucket = {"angle": np.mod(maps["angle"], 360.0), "eccentricity": maps["ecc"],
+                      **bucket, "x": maps["x"], "y": maps["y"]}  # fmt: skip
+            if "prf_sigma" in maps:
+                bucket["prf_sigma"] = maps["prf_sigma"]
+        full = np.zeros((n_vertices, len(bucket)), np.float32)
+        full[t_idx] = np.nan_to_num(
+            np.stack([np.asarray(v, np.float64) for v in bucket.values()], 1)
+        )
+        save_gifti_data(f"{stem}_bucket{suffix}.func.gii", full, meta=meta, time_series=False,
+                        names=list(bucket))  # fmt: skip
+        if verb and n_dep > 1:
+            good = np.isfinite(maps["r"])
+            line = (f"  depth {suffix[7:]}: median r {np.median(maps['r'][good]):.3f}, median "
+                    f"sigma {np.median(maps['sigma'][good]):.2f} mm")  # fmt: skip
+            if "cv_r2" in maps:
+                line += f", median held-out R2 {np.nanmedian(maps['cv_r2']):.3f}"
+            print(line)
+    fig_suffix = chunks[len(chunks) // 2][0]
     if vol is not None:
         _save_volume_bucket(f"{stem}_volume.nii.gz", vol_maps, vol[1], vol[3])
         if verb:
@@ -731,6 +853,8 @@ def main(argv: list[str] | None = None) -> int:
     split_ribbon_outputs(stem, verbose=verb > 1)
     if merged_here:
         remove_hemi_merge(sample, verbose=verb > 1)
+    for smp in depth_samples:
+        remove_hemi_merge(smp, verbose=verb > 1)
     if args.figures:
         from fastfuncstuff.topography.figures import render_sphere_maps
 
@@ -738,15 +862,16 @@ def main(argv: list[str] | None = None) -> int:
             [p for p in (args.source, args.target) if p and os.path.exists(p)]))  # fmt: skip
         shown = ["angle", "eccentricity", "r2", "cf_sigma"] if "x" in maps else ["cf_sigma", "r2"]
         png = render_sphere_maps(
-            f"{stem}_bucket.lh.func.gii", args.figures, f"{stem}_maps.png", shown, rois=rois or None,
+            f"{stem}_bucket{fig_suffix}.lh.func.gii", args.figures, f"{stem}_maps.png", shown, rois=rois or None,
             r2_min=args.figure_r2_min, title=f"{Path(stem).name}: connective fields from {Path(args.source).name}",
         )  # fmt: skip
         if verb:
             print(f"  figure: {png}")
 
     if verb:
-        good = np.isfinite(fit.r)
-        msg = f"  median r {np.median(fit.r[good]):.3f}, median sigma {np.median(fit.sigma[good]):.2f} mm"
+        good = np.isfinite(all_maps["r"])
+        msg = (f"  median r {np.median(all_maps['r'][good]):.3f}, median sigma "
+               f"{np.median(all_maps['sigma'][good]):.2f} mm")  # fmt: skip
         if "cv_r2" in maps:
             msg += f", median held-out R2 {np.nanmedian(maps['cv_r2']):.3f}"
         print(msg)
