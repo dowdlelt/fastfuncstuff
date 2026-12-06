@@ -404,7 +404,7 @@ def test_flag_help_is_the_whole_entry_under_every_spelling():
 def test_write_flag_help_drops_a_removed_flags_stale_file(tmp_path):
     (tmp_path / "ffs_demo").mkdir()
     (tmp_path / "ffs_demo" / "renamedaway.txt").write_text("old")
-    assert write_flag_help(tmp_path, "ffs_demo", _help_parser()) == 5  # 3 flags + -h/-help
+    assert write_flag_help(tmp_path, "ffs_demo", _help_parser()) == 6  # 3 flags, -h/-help, -version
     assert not (tmp_path / "ffs_demo" / "renamedaway.txt").exists()
     assert (tmp_path / "ffs_demo" / "glmdroplast.txt").is_file()
 

@@ -86,6 +86,18 @@ CREATE TABLE IF NOT EXISTS artifacts (
     pruned_at REAL,
     PRIMARY KEY (unit_id, path)
 );
+CREATE TABLE IF NOT EXISTS revalidations (
+    check_name TEXT NOT NULL,        -- work -revalidate: a stored run rerun on newer code
+    unit_id INTEGER NOT NULL,
+    host TEXT NOT NULL,              -- whose stored run was compared ('local' or a host set)
+    from_sha TEXT NOT NULL,          -- the stored run's code
+    to_sha TEXT NOT NULL,            -- the rerun's code
+    agree INTEGER NOT NULL,          -- 1: every ffs score within tolerance
+    n_metrics INTEGER NOT NULL,
+    worst TEXT,                      -- JSON: the scores that moved most, old -> new
+    created_at REAL NOT NULL,
+    PRIMARY KEY (check_name, unit_id, from_sha, to_sha)
+);
 """
 
 

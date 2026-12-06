@@ -445,3 +445,45 @@ def test_full_build_removes_figures_from_the_last_build(tmp_path):
     Worklist(tmp_path / "bench" / "worklist.sqlite").close()
     build_report(tmp_path / "bench", out, checks=None)
     assert not (out / "gone_acc00_old.svg").exists() and (out / "notes").is_dir()
+
+
+def test_only_a_major_version_bump_ages_runs_and_revalidation_clears_the_flag(
+    tmp_path, monkeypatch
+):
+    """Changed tool code alone leaves a run counted but unverified; a different MAJOR
+    results version makes it stale; a revalidation whose reruns agreed makes runs on that
+    code fresh again. A shared-module cleanup must never age every check at once."""
+    from fastfuncstuff import tool_versions as TV
+    from fastfuncstuff.benchmark import report as R
+    from fastfuncstuff.benchmark.checks.moco import MocoCheck
+
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("moco", "dsA", [({"sub": s}, [s]) for s in ("01", "02", "03")])
+    ids = [wl.claim_next()["id"] for _ in range(3)]
+    for uid, sha, ver in zip(ids, ("old", "old", "head"), ("1.0.0", None, "1.0.0"), strict=True):
+        _run(wl, uid, sha, 0.1, "cpu", "EPYC")
+        if ver:
+            wl.record_provenance(uid, "versions", {"ffs_moco": ver})
+    wl.close()
+    monkeypatch.setattr(R, "code_changed", lambda a, b, f: a != b)
+    monkeypatch.setattr(R, "repo_head", lambda: "head")
+    load = lambda: R.load_check(root, "moco", MocoCheck.report.code, include_stale=True)[1]  # noqa: E731
+
+    df = load().set_index("unit_id")
+    assert not df.stale.any()  # 1.0.0 recorded, and a legacy run without a version
+    assert df.unverified.tolist() == [True, True, False]
+
+    monkeypatch.setitem(TV.TOOL_VERSIONS, "ffs_moco", "2.0.0")
+    df = load().set_index("unit_id")
+    assert df.stale.tolist() == [True, True, True]  # head's run recorded 1.0.0 too
+    monkeypatch.setitem(TV.TOOL_VERSIONS, "ffs_moco", "1.3.7")
+
+    wl = Worklist(root / "worklist.sqlite")
+    wl.db.execute(
+        "INSERT INTO revalidations VALUES ('moco', ?, 'local', 'old', 'head', 1, 5, '{}', 0)",
+        (ids[0],),
+    )
+    wl.close()
+    df = load().set_index("unit_id")
+    assert not df.stale.any() and not df.unverified.any()

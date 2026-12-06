@@ -384,6 +384,11 @@ def run(
             from .checks.base import scorer_version
 
             wl.record_provenance(u["id"], "scorer", scorer_version(chk))
+            if spec is not None:  # the results version of each ffs tool the check runs
+                from ..tool_versions import tool_version, tools_of
+
+                if tools := tools_of(spec.code):
+                    wl.record_provenance(u["id"], "versions", {t: tool_version(t) for t in tools})
             wl.record_provenance(u["id"], "run", {"sides": "all" if chk.with_reference else "ffs"})
             from ..benchmark.arch import get_hardware_info
 

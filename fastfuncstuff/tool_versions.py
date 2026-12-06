@@ -1,0 +1,153 @@
+"""Each ffs tool's results version: MAJOR.MINOR.PATCH, bumped by what a change does to
+its numbers, not by which files it touched.
+
+- MAJOR: the same command line gives different results on purpose (a new default, an
+  algorithm change, a bug fix that moves numbers). Benchmark runs of the old major go
+  stale and rerun.
+- MINOR: new options or outputs; results of existing command lines unchanged.
+- PATCH: refactors, speed-ups, fixes outside what the benchmark exercises.
+
+Only a MAJOR bump ages benchmark results, so a shared-module cleanup never has to be
+avoided for fear of staling other tools. The import graph still flags changed code as
+*unverified* until ``ffs_benchmark``'s ``work -revalidate`` reruns a sample and confirms
+the numbers held; one that did not means a MAJOR bump was missed (wiki: Tool versions).
+"""
+
+from __future__ import annotations
+
+TOOL_VERSIONS: dict[str, str] = {
+    "ffs_allineate": "1.0.0",
+    "ffs_autoproc": "1.0.0",
+    "ffs_bbr": "1.0.0",
+    "ffs_benchmark": "1.0.0",
+    "ffs_blipflip": "1.0.0",
+    "ffs_bsds": "1.0.0",
+    "ffs_build_design": "1.0.0",
+    "ffs_clustsim": "1.0.0",
+    "ffs_completion": "1.0.0",
+    "ffs_connfield": "1.0.0",
+    "ffs_dataviz": "1.0.0",
+    "ffs_decompose": "1.0.0",
+    "ffs_deconvolve": "1.0.0",
+    "ffs_denoisatorial": "1.0.0",
+    "ffs_denoise": "1.0.0",
+    "ffs_design_spec": "1.0.0",
+    "ffs_fc": "1.0.0",
+    "ffs_fitbasis": "1.0.0",
+    "ffs_formwarp": "1.0.0",
+    "ffs_gradients": "1.0.0",
+    "ffs_group": "1.0.0",
+    "ffs_hrfopt": "1.0.0",
+    "ffs_hrftdv": "1.0.0",
+    "ffs_hrftdv_plot": "1.0.0",
+    "ffs_ica": "1.0.0",
+    "ffs_info": "1.0.0",
+    "ffs_laminar": "1.0.0",
+    "ffs_laminar_tdv": "1.0.0",
+    "ffs_laminascope": "1.0.0",
+    "ffs_librarian": "1.0.0",
+    "ffs_locomoco": "1.0.0",
+    "ffs_medic": "1.0.0",
+    "ffs_megre": "1.0.0",
+    "ffs_moco": "1.0.0",
+    "ffs_motsim": "1.0.0",
+    "ffs_nordic": "1.0.0",
+    "ffs_nwarp": "1.0.0",
+    "ffs_optiwarp": "1.0.0",
+    "ffs_pathfinder": "1.0.0",
+    "ffs_pcpatch": "1.0.0",
+    "ffs_perm": "1.0.0",
+    "ffs_phase_unwrap": "1.0.0",
+    "ffs_phasedrift": "1.0.0",
+    "ffs_phasereg": "1.0.0",
+    "ffs_physio": "1.0.0",
+    "ffs_profile": "1.0.0",
+    "ffs_pyrf": "1.0.0",
+    "ffs_qc_report": "1.0.0",
+    "ffs_qc_stack": "1.0.0",
+    "ffs_qc_table": "1.0.0",
+    "ffs_qwarp": "1.0.0",
+    "ffs_rbr": "1.0.0",
+    "ffs_reml": "1.0.0",
+    "ffs_ridge": "1.0.0",
+    "ffs_sauna": "1.0.0",
+    "ffs_segment": "1.0.0",
+    "ffs_simulate": "1.0.0",
+    "ffs_slicetime": "1.0.0",
+    "ffs_spatial_xcorr": "1.0.0",
+    "ffs_t2smap": "1.0.0",
+    "ffs_tps": "1.0.0",
+    "ffs_tunewarp": "1.0.0",
+    "ffs_util_3dmath": "1.0.0",
+    "ffs_util_autobox": "1.0.0",
+    "ffs_util_automask": "1.0.0",
+    "ffs_util_b0fmap": "1.0.0",
+    "ffs_util_blursurf": "1.0.0",
+    "ffs_util_complex": "1.0.0",
+    "ffs_util_concalc": "1.0.0",
+    "ffs_util_convert_medic": "1.0.0",
+    "ffs_util_cost": "1.0.0",
+    "ffs_util_eventcheck": "1.0.0",
+    "ffs_util_fwhm": "1.0.0",
+    "ffs_util_gmm": "1.0.0",
+    "ffs_util_localstat": "1.0.0",
+    "ffs_util_mp2rage_denoise": "1.0.0",
+    "ffs_util_noiseceiling": "1.0.0",
+    "ffs_util_outcount": "1.0.0",
+    "ffs_util_pcwarp": "1.0.0",
+    "ffs_util_physio2bids": "1.0.0",
+    "ffs_util_presurf": "1.0.0",
+    "ffs_util_prfplot": "1.0.0",
+    "ffs_util_reface": "1.0.0",
+    "ffs_util_resample": "1.0.0",
+    "ffs_util_shiftcorr": "1.0.0",
+    "ffs_util_spikehunt": "1.0.0",
+    "ffs_util_surf2layers": "1.0.0",
+    "ffs_util_surfmask": "1.0.0",
+    "ffs_util_surfplot": "1.0.0",
+    "ffs_util_tcorr": "1.0.0",
+    "ffs_util_tproject": "1.0.0",
+    "ffs_util_updatedof": "1.0.0",
+    "ffs_util_warpqc": "1.0.0",
+    "ffs_varpart": "1.0.0",
+    "ffs_veinmask": "1.0.0",
+    "ffs_viewer": "1.0.0",
+    "ffs_xval_r2": "1.0.0",
+}
+
+# Runs recorded before versions existed (2026-12-06) count as 1.0.0.
+LEGACY_VERSION = "1.0.0"
+
+
+def tool_version(tool: str) -> str:
+    return TOOL_VERSIONS.get(tool, "0.0.0")
+
+
+def major(version: str | None) -> int:
+    try:
+        return int(str(version).split(".", 1)[0])
+    except ValueError:
+        return 0
+
+
+def _cli_modules() -> dict[str, str]:
+    """CLI module -> tool name, from the repo's pyproject (the benchmark runs from a checkout),
+    else from the installed console scripts."""
+    import tomllib
+    from pathlib import Path
+
+    pp = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    if pp.is_file():
+        scripts = tomllib.loads(pp.read_text()).get("project", {}).get("scripts", {})
+        pairs = scripts.items()
+    else:
+        from importlib.metadata import entry_points
+
+        pairs = ((e.name, e.value) for e in entry_points(group="console_scripts"))
+    return {v.split(":")[0]: k for k, v in pairs if k.startswith("ffs_")}
+
+
+def tools_of(modules: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """The ffs tools whose CLI module is among ``modules`` (a ReportSpec's ``code``)."""
+    by_mod = _cli_modules()
+    return tuple(dict.fromkeys(by_mod[m] for m in modules if m in by_mod))

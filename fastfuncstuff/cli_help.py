@@ -247,6 +247,21 @@ def option_string_value(action: argparse.Action) -> argparse.Action:
     return action
 
 
+class _ToolVersion(argparse.Action):
+    """``-version``: the tool's results version (tool_versions.py) and the package's."""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, **kwargs):
+        kwargs.setdefault("help", "Print this tool's version and exit.")
+        super().__init__(option_strings, dest, nargs=0, default=argparse.SUPPRESS, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from . import __version__
+        from .tool_versions import tool_version
+
+        tool = parser.prog.split()[0]
+        parser.exit(message=f"{tool} {tool_version(tool)} (fastfuncstuff {__version__})\n")
+
+
 class FfsArgumentParser(argparse.ArgumentParser):
     """``ArgumentParser`` that accepts both spellings of every flag it is given.
 
@@ -277,6 +292,8 @@ class FfsArgumentParser(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
         self._ffs_alias_strings: set[str] = set()
         self._ffs_aliases_applied = False
+        if self.prog.startswith("ffs_") and " " not in self.prog:  # tools, not subcommands
+            self.add_argument("-version", action=_ToolVersion)
 
     def add_argument_group(self, title=None, *args, **kwargs):
         if isinstance(title, str):

@@ -34,6 +34,7 @@ PROV_KEYS = {
     "ffs": ("ffs_sha",),
     "scorer": ("check_hash",),  # recorded from 2026-11-28; older units show "?"
     "run": ("sides",),  # "ffs" for an ffs-only run (work -run -sides ffs)
+    "versions": (),  # every key: tool -> results version (tool_versions.py), from 2026-12-06
 }
 
 
@@ -85,7 +86,9 @@ def _read_db(path: Path, check: str, host: str) -> tuple[pd.DataFrame, pd.DataFr
     finally:
         db.close()
     keep = [(s, k) for s, ks in PROV_KEYS.items() for k in ks]
-    prov = prov[[(s, k) in keep for s, k in zip(prov.side, prov.key, strict=False)]]
+    prov = prov[
+        [(s, k) in keep or s == "versions" for s, k in zip(prov.side, prov.key, strict=False)]
+    ]
     prov = prov.assign(col=prov.side + "." + prov.key).pivot_table(
         index="unit_id", columns="col", values="value", aggfunc="first"
     )
@@ -246,6 +249,60 @@ def l3_split(cpus: object, cpu_model: object, n_physical: object, recorded: obje
     return len({c // size for c in phys}) > 1
 
 
+@cache
+def repo_head() -> str | None:
+    if not (REPO / ".git").exists():
+        return None
+    r = subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True, text=True
+    )
+    return r.stdout.strip() or None
+
+
+def revalidated_pairs(root: Path, check: str) -> list[tuple[str, str]]:
+    """(from_sha, to_sha) of every revalidation of ``check`` whose units all agreed: runs on
+    code like from_sha were rerun on code like to_sha and gave the same numbers."""
+    try:
+        db = sqlite3.connect(f"file:{Path(root) / 'worklist.sqlite'}?mode=ro", uri=True)
+        rows = db.execute(
+            "SELECT from_sha, to_sha, MIN(agree), COUNT(*) FROM revalidations WHERE check_name=?"
+            " GROUP BY from_sha, to_sha",
+            (check,),
+        ).fetchall()
+        db.close()
+    except sqlite3.Error:
+        return []
+    return [(f, t) for f, t, ok, n in rows if ok and n]
+
+
+def version_state(
+    sha: str | None,
+    recorded: dict[str, str],
+    tools: tuple[str, ...],
+    files: tuple[str, ...],
+    head: str | None,
+    verified: list[tuple[str, str]],
+) -> tuple[bool, bool]:
+    """(stale, unverified) for one run.
+
+    A run of a different MAJOR results version than its tools' current one is stale
+    (tool_versions.py; a run recorded before versions existed counts as 1.0.0, and
+    ``ReportSpec.since`` still ages runs before a known change). Otherwise it counts, and
+    is fresh when its tool code is the current code or a revalidation showed code like its
+    own reproduces the current code; changed code without a bump is *unverified*, which
+    ``work -revalidate`` confirms or exposes."""
+    from ..tool_versions import LEGACY_VERSION, major, tool_version
+
+    if any(major(recorded.get(t) or LEGACY_VERSION) != major(tool_version(t)) for t in tools):
+        return True, False
+    if not code_changed(sha, head, files):
+        return False, False
+    reproduced = any(
+        not code_changed(sha, f, files) and not code_changed(t, head, files) for f, t in verified
+    )
+    return False, not reproduced
+
+
 def load_check(
     root: Path,
     check: str,
@@ -257,9 +314,11 @@ def load_check(
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """(all runs wide, one row per unit (latest run), timings long over the runs kept).
 
-    By default the report shows the code as it is: runs on tool code that has changed
-    since are dropped from accuracy and timing alike (a unit with only such runs drops
-    out until it is rerun), and so are timings from workers that straddled an L3 domain.
+    By default the report shows the code as it is: runs of an older MAJOR tool version
+    (tool_versions.py, :func:`version_state`) are dropped from accuracy and timing alike
+    (a unit with only such runs drops out until it is rerun), and so are timings from
+    workers that straddled an L3 domain. Runs on changed code of the current major stay,
+    flagged ``unverified`` until a revalidation covers them.
     ``include_stale`` keeps every run, old ones flagged ``stale`` (drawn hollow).
 
     A reference tool's results do not age with our code, so ``ref_tools`` (the spec's
@@ -267,8 +326,8 @@ def load_check(
     (``*_<ref>``) from the unit's latest complete run, and reference-side timings of
     stale runs stay. Pair metrics (ffs against the reference) come from fresh runs only.
 
-    ``stale_scope``: ``imports`` (default, the record) ages a run when any file its tool
-    imports changed; ``entry`` only when the tool's own modules did. A one-line cleanup in
+    ``stale_scope``: which files count as the tool's code: ``imports`` (default) every file
+    its tool imports; ``entry`` only the tool's own modules. A one-line cleanup in
     a shared module (design/matrices.py, qc/render.py) otherwise ages nine checks at once,
     which hides how much of the bench has really been run (12-02).
 
@@ -298,15 +357,42 @@ def load_check(
         files = entry_files(tool_entries)
     else:
         files = code_files(tool_entries)
-    allruns["stale"] = [
-        code_changed(s if isinstance(s, str) else None, head, files) if files else s != head
-        for s in allruns["ffs.ffs_sha"]
-    ]
+    from ..tool_versions import tools_of
+
+    tools = tools_of(tuple(code))
+    if tools and files:
+        cur = repo_head() or head
+        verified = revalidated_pairs(root, check)
+        vcols = [f"versions.{t}" for t in tools]
+        states = [
+            version_state(
+                s if isinstance(s, str) else None,
+                {
+                    t: r[c]
+                    for t, c in zip(tools, vcols, strict=True)
+                    if c in r and isinstance(r[c], str)
+                },
+                tools,
+                files,
+                cur,
+                verified,
+            )
+            for s, (_, r) in zip(allruns["ffs.ffs_sha"], allruns.iterrows(), strict=True)
+        ]
+        allruns["stale"] = [st for st, _ in states]
+        allruns["unverified"] = [uv for _, uv in states]
+    else:
+        allruns["stale"] = [
+            code_changed(s if isinstance(s, str) else None, head, files) if files else s != head
+            for s in allruns["ffs.ffs_sha"]
+        ]
+        allruns["unverified"] = False
     if since:
         old = [
             not contains(s if isinstance(s, str) else None, since) for s in allruns["ffs.ffs_sha"]
         ]
         allruns["stale"] |= np.array(old, bool)
+    allruns["unverified"] = allruns["unverified"].astype(bool) & ~allruns["stale"].astype(bool)
     everything = allruns
     if not include_stale:
         fresh = allruns.loc[~allruns.stale, ["host", "unit_id"]]
@@ -1939,6 +2025,9 @@ def _code_line(df: pd.DataFrame) -> tuple[str, bool]:
     # Hosts score on site, so the judges can differ as well as the code they judge.
     sc = df["scorer.check_hash"].fillna("?").str[:8].value_counts()
     scored = ", ".join(f"{s} ({n})" for s, n in sc.items())
+    n_uv = int(df["unverified"].fillna(False).astype(bool).sum()) if "unverified" in df else 0
+    if n_uv:
+        scored += f"; {n_uv} unit{'s' * (n_uv != 1)} on changed tool code not yet revalidated"
     return f"ffs code: {text}; scorer: {scored}", len(shas) > 1 or len(
         sc.drop("?", errors="ignore")
     ) > 1
