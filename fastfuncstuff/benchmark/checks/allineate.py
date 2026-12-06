@@ -395,8 +395,8 @@ class AllineateCheck(Check):
         epi, _ = self.trim_noise(epi, work, log, res)
         if not self.reuse_prepared(work, mean):
             timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(mean), str(epi)], work, log)
+        tpm = os.environ.get("FFS_TPM")  # provenance names it on a reused strip too
         if not self.reuse_prepared_dir(work, "seg"):
-            tpm = os.environ.get("FFS_TPM")
             if not tpm:
                 raise RuntimeError("FFS_TPM (SPM's tpm/TPM.nii) is needed for the T1 strip")
             seg.parent.mkdir(exist_ok=True)
