@@ -330,32 +330,35 @@ def _region(spec: str, labels: list[str] | None, sample, subject: str | None) ->
 
 
 def _depth_siblings(inputs: list[str], wanted: list[str]) -> dict[str, list[str]]:
-    """``{depth tag: runs}``: each input's siblings at the other depths, by file name."""
-    import glob
-    import re
+    """``{depth tag: runs}``: each input's files at the other depths.
 
-    pat = re.compile(r"depth-(\d+(?:\.\d+)?)")
-    tags_per_run = []
+    Read from what the projector recorded in each file (its ``depth`` and the run's
+    ``depths``), and named by its own :func:`depth_path`, not guessed from names.
+    """
+    from fastfuncstuff.io.gifti import gifti_header
+    from fastfuncstuff.processing.surface_projection import depth_path
+
+    per_run = []
     for path in inputs:
-        m = list(pat.finditer(path))
-        if not m:
-            raise ValueError(f"-depths: {path} has no depth-<D> in its name")
-        a, b = m[-1].span(1)
-        found = {}
-        for sib in glob.glob(glob.escape(path[: a - 6]) + "depth-*" + glob.escape(path[b:])):
-            mm = list(pat.finditer(sib))
-            if mm and sib[: mm[-1].start(1)] == path[:a] and sib[mm[-1].end(1) :] == path[b:]:
-                found[mm[-1].group(1)] = sib
-        tags_per_run.append(found)
-    common = set.intersection(*(set(f) for f in tags_per_run))
-    tags = sorted(common, key=float) if wanted == ["all"] else list(wanted)
+        meta = gifti_header(path).meta
+        if "depth" not in meta or "depths" not in meta:
+            raise ValueError(f"-depths: {path} is not one depth of a per-depth projection "
+                             "(ffs_nwarp -surf -surf_depth_combine none)")  # fmt: skip
+        own = depth_path("", float(meta["depth"]))
+        if not path.endswith(own):
+            raise ValueError(f"-depths: {path} is not named as its depth {meta['depth']}")
+        stem = path[: -len(own)]
+        found = {f"{float(f):.2f}": depth_path(stem, float(f)) for f in meta["depths"].split()}
+        per_run.append({t: p for t, p in found.items() if os.path.exists(p)})
+    common = set.intersection(*(set(f) for f in per_run))
+    tags = sorted(common, key=float) if wanted == ["all"] else [f"{float(w):.2f}" for w in wanted]
     missing = [t for t in tags if t not in common]
     if missing:
         raise ValueError(f"-depths: depth {missing[0]} missing for some run (found "
                          f"{sorted(common, key=float)})")  # fmt: skip
     if not tags:
         raise ValueError("-depths: no depth found in every run")
-    return {t: [f[t] for f in tags_per_run] for t in tags}
+    return {t: [f[t] for f in per_run] for t in tags}
 
 
 def _read_conditions(path: str) -> tuple[np.ndarray, list[str] | None]:
@@ -511,6 +514,11 @@ def main(argv: list[str] | None = None) -> int:
             depth_runs = _depth_siblings(inputs, args.depths)
         except ValueError as error:
             parser.error(str(error))
+        if args.source_depth != "mean":
+            try:
+                args.source_depth = f"{float(args.source_depth):.2f}"
+            except ValueError:
+                parser.error(f"-source_depth {args.source_depth}: a depth or 'mean'")
         if args.source_depth != "mean" and args.source_depth not in depth_runs:
             parser.error(f"-source_depth {args.source_depth}: not one of {list(depth_runs)}")
         inputs = depth_runs[next(iter(depth_runs))]

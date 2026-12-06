@@ -303,6 +303,11 @@ def _voxel_face(source_path: str) -> float:
     return float(np.prod(zooms) ** (2.0 / 3.0))
 
 
+def depth_path(stem: str, fraction: float) -> str:
+    """The file one depth of a per-depth projection is written to."""
+    return f"{stem}.depth-{float(fraction):.2f}.func.gii"
+
+
 def depth_weights(fractions, weights=None) -> np.ndarray:
     """Normalised per-depth weights: equal by default, else ``weights`` (one per depth)."""
     n = len(fractions)
@@ -331,7 +336,7 @@ def output_paths(
             if depth_combine == "mean" or len(fractions) == 1:
                 out.append(f"{stem}.func.gii")
             else:
-                out += [f"{stem}.depth-{float(f):.2f}.func.gii" for f in fractions]
+                out += [depth_path(stem, f) for f in fractions]
             out += [f"{stem}.{n}.shape.gii" for n in ("coverage", "mask", "mean")]
             gstem = f"{geom_prefix or prefix}.{space_name(mesh)}.{hemi}"
             out += [f"{gstem}.{s}.surf.gii" for s in ("white", "pial", "midthickness")]
@@ -539,7 +544,7 @@ def project_to_surface(
         else:
             assert values is not None
             for k, f in enumerate(t.sampling.fractions):
-                path = Path(f"{stem}.depth-{f:.2f}.func.gii")
+                path = Path(depth_path(stem, f))
                 save_gifti_data(path, values[k], {**meta, "depth": f"{f:g}"})
                 written.append(path)
         cover = cov.min(axis=0)  # (K, V) is already the min over frames

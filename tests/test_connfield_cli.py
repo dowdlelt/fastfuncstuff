@@ -220,8 +220,10 @@ def test_depths_fit_each_depth_of_every_target(tmp_path):
                 w = np.exp(-(d[centre][:, source] ** 2) / (2 * sig**2))
                 y = (w / w.sum(1, keepdims=True)) @ src
                 series[targets] = y + 0.3 * y.std() * rng.standard_normal(y.shape)
+                # Named and labelled as the projector writes them (surface_projection).
                 save_gifti_data(tmp_path / f"run-{run}.{hemi}.depth-{tag}.func.gii",
-                                (series + 100).astype(np.float32), meta=meta,
+                                (series + 100).astype(np.float32),
+                                meta={**meta, "depth": tag, "depths": " ".join(sizes)},
                                 time_series=True)  # fmt: skip
         save_gifti_data(tmp_path / f"{hemi}.rois.shape.gii",
                         np.where(source, 1, 2).astype(np.float32), meta=meta)  # fmt: skip
