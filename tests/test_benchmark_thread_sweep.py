@@ -126,6 +126,30 @@ def test_sweep_separates_thread_effects_from_run_noise(tmp_path, monkeypatch, le
     assert kept == {"t001"}
 
 
+@pytest.mark.parametrize(("leaky", "noisy"), [(False, False), (True, False), (False, True)])
+def test_unpacked_sweep_still_tells_thread_effects_from_noise(tmp_path, monkeypatch, leaky, noisy):
+    """FFS_BENCH_THREAD_PACK=0: the solo run is the 1-thread result, one copy per count and a
+    second copy at the first count with room for it, which is the run-to-run repeat."""
+    monkeypatch.setenv("FFS_BENCH_THREAD_LADDER", "1,2,3,4")
+    monkeypatch.setenv("FFS_BENCH_THREAD_PACK", "0")
+    monkeypatch.setenv("FFS_MAX_RAM_GB", "1000")
+    monkeypatch.setattr(thread_sweep, "sweep_cores", lambda *a: 4)
+    monkeypatch.setattr(thread_sweep, "_copy_slots", lambda n, k: None)
+    inner = type("Fake", (_FakeCheck,), {"leaky": leaky, "noisy": noisy, "calls": 0})
+    chk = sweep_check(inner)()
+    m = chk.run({}, {}, tmp_path, "cuda").metrics["threads"]
+    assert "copies_t1" not in m and [m[f"copies_t{n}"] for n in (2, 3, 4)] == [2, 1, 1]
+    assert type(chk).calls == 1 + 2 + 1 + 1  # solo, then two at 2 threads, one at 3 and 4
+    if leaky:
+        assert m["bit_identical"] == 0.0 and m["repeat_max_rel_diff"] == 0.0
+    elif noisy:
+        assert m["repeat_max_rel_diff"] > 0.0
+    else:
+        assert m["bit_identical"] == 1.0
+    assert m["seconds_t1"] == 11.0 and m["plateau_threads"] == 4  # solo time joins the curve
+    assert not any(k.startswith("jobs_per_hour") for k in m)  # no throughput without packing
+
+
 def test_byte_identical_outputs_are_decoded_once(tmp_path, monkeypatch):
     """A kept input that every copy reproduces byte for byte (deconvolve's scaled run)
     must not be decoded per copy: it held EPYC in one Python thread for most of a sweep.

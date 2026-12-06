@@ -36,6 +36,10 @@ import numpy as np
 
 from .base import Check, UnitResult
 
+PACK_ENV = "FFS_BENCH_THREAD_PACK"
+"""``0``: a reproducibility-only sweep. The solo 1-thread run is the baseline, each higher
+count runs one copy, and the first count where two fit runs two (the run-to-run repeat).
+No throughput numbers; about half the wall time of a packed ladder, without contention."""
 LADDER = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32)  # 3: odd splits differ from even ones
 # Highest count swept by default: the 11-30 EPYC blipflip timings were flat from 16 to 32
 # threads and twice as slow at 64 (quota-throttled besides). FFS_BENCH_THREAD_MAX lifts it.
@@ -386,6 +390,8 @@ def run_sweep(chk: Check, inner_run, key: dict, inputs: dict[str, Path], work: P
 
     ladder = thread_ladder()
     budget = ladder[-1]
+    packed = os.environ.get(PACK_ENV, "1").strip() != "0"
+    repeat_due = not packed
     chk.with_reference = False
     ram_env = os.environ.get("FFS_MAX_RAM_GB")
     ram_gb = float(ram_env) if ram_env else ram_budget_gb()
@@ -421,6 +427,12 @@ def run_sweep(chk: Check, inner_run, key: dict, inputs: dict[str, Path], work: P
         for n in ladder:
             k_cores = budget // n
             k = max(1, min(k_cores, int(ram_gb // (per_copy_gb * RAM_MARGIN))))
+            if not packed:
+                if n == 1:  # the solo run is the 1-thread result
+                    continue
+                k_cores = 2 if repeat_due and 2 * n <= budget else 1
+                k = min(k, k_cores)
+                repeat_due = repeat_due and k < 2
             m[f"copies_t{n}"] = float(k)
             if k < k_cores:
                 m[f"ram_limited_t{n}"] = 1.0
@@ -473,13 +485,20 @@ def run_sweep(chk: Check, inner_run, key: dict, inputs: dict[str, Path], work: P
     m["bit_identical"] = float(m["max_rel_diff"] == 0.0)
     m["n_threads_max"] = float(budget)
     m["gb_per_copy"] = per_copy_gb
+    if not packed:
+        m["seconds_t1"] = m["solo_seconds_t1"]
+        seconds = {1: m["solo_seconds_t1"], **seconds}
+        side_seconds = {s_: {1: sec, **side_seconds.get(s_, {})} for s_, sec in
+                        _ffs_seconds(base_res).items()}  # fmt: skip
     m.update(scaling_summary(seconds))
-    m.update(packing_summary(seconds, budget))
+    if packed:
+        m.update(packing_summary(seconds, budget))
     if len(side_seconds) > 1:  # a check timing two ffs tools: each has its own curve
         for side, per in sorted(side_seconds.items()):
             m.update({f"{side}_{k_}": v for k_, v in scaling_summary(per).items()})
-            pk = packing_summary(per, budget)
-            m.update({f"{side}_{k_}": v for k_, v in pk.items() if not k_.startswith("jobs_")})
+            if packed:
+                pk = packing_summary(per, budget)
+                m.update({f"{side}_{k_}": v for k_, v in pk.items() if not k_.startswith("jobs_")})
     res.metrics["threads"] = m
 
     report = work / "thread_sweep.json"
@@ -499,7 +518,7 @@ def run_sweep(chk: Check, inner_run, key: dict, inputs: dict[str, Path], work: P
     res.provenance["threads"] = {
         "ladder": ladder,
         "budget": budget,
-        "packed": True,
+        "packed": packed,
         "worst_output": worst_rel[0],
         "changed_rel": CHANGED_REL,
     }
