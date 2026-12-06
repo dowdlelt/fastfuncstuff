@@ -2633,7 +2633,7 @@ def _improve_warp_batched(
     if use_penalty:
         with torch.no_grad():
             energy_global = hexahedron_penalty_energy(state.xd, state.yd, state.zd)
-            global_energy_sum = energy_global.sum()
+            global_energy_sum = plinalg.stable_sum(energy_global)
             # Per-patch energy sums via the same summed-area table _filter_patches
             # uses: eight gathers for the whole phase instead of B slice-and-reduce
             # pairs. float64 accumulation because this feeds a penalty compared
@@ -3244,8 +3244,8 @@ def _improve_warp_batched_multi(
                 energy = hexahedron_penalty_energy(
                     mstate.xd_all[v], mstate.yd_all[v], mstate.zd_all[v]
                 ).reshape(-1)
-                patch_e = energy[flat_idx].sum(dim=1)  # (P,)
-                external_pen[a * P : (a + 1) * P] = energy.sum() - patch_e
+                patch_e = plinalg.stable_sum(energy[flat_idx], dim=-1)  # (P,)
+                external_pen[a * P : (a + 1) * P] = plinalg.stable_sum(energy) - patch_e
 
     # Active-param -> full-param expansion with axis weights (shared).
     expand_mat = torch.zeros(n_active, n_total, device=device)
@@ -4443,7 +4443,9 @@ def _improve_warp_batched_mescaled(
     if use_penalty:
         with torch.no_grad():
             energy_g = hexahedron_penalty_energy(state.xd, state.yd, state.zd).reshape(-1)
-            external_pen = energy_g.sum() - energy_g[phase.gather_idx].sum(-1)
+            external_pen = plinalg.stable_sum(energy_g) - plinalg.stable_sum(
+                energy_g[phase.gather_idx], dim=-1
+            )
 
     global_warp_3ch = torch.stack([state.xd, state.yd, state.zd], dim=0)
     # Per-CHANNEL, per-echo scaling: with two encode axes the laws differ (primary PE is
