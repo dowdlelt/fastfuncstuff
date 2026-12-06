@@ -1344,7 +1344,7 @@ def _global_correlation(
     b_flat, nb = apply_incor_clip(b_flat, base_clip)
     s_flat, ns = apply_incor_clip(s_flat, source_clip)
     wm = _clip_weight(w_flat * (w_flat > 0).float(), nb, ns)
-    sw = wm.sum()
+    sw = plinalg.stable_sum(wm)
     if sw <= 0:
         return 0.0
     # Centred sums with a scale-relative variance floor. The one-pass form
@@ -1352,16 +1352,16 @@ def _global_correlation(
     # noisy covariance over a clamped 1e-20 variance read as a cost of +-500:
     # a zeroed warped source then beat the incumbent or not depending on the
     # BLAS's summation order (passed on AVX512 MKL, failed on a generic path).
-    db = b_flat - (wm * b_flat).sum() / sw
-    ds = s_flat - (wm * s_flat).sum() / sw
-    vxx = (wm * db * db).sum() / sw
-    vyy = (wm * ds * ds).sum() / sw
+    db = b_flat - plinalg.stable_sum(wm * b_flat) / sw
+    ds = s_flat - plinalg.stable_sum(wm * s_flat) / sw
+    vxx = plinalg.stable_sum(wm * db * db) / sw
+    vyy = plinalg.stable_sum(wm * ds * ds) / sw
     eps = torch.finfo(b_flat.dtype).eps
     floor_b = (64 * eps * b_flat.abs().max()) ** 2
     floor_s = (64 * eps * s_flat.abs().max()) ** 2
     if vxx <= floor_b or vyy <= floor_s:
         return 0.0  # a constant image carries no correlation either way
-    vxy = (wm * db * ds).sum() / sw
+    vxy = plinalg.stable_sum(wm * db * ds) / sw
     return float((-vxy / (vxx * vyy).sqrt()).item())
 
 

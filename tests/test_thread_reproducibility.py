@@ -300,3 +300,22 @@ def test_gn_normal_eqs_same_at_any_thread_count(restore_threads):
         h, gr = gn_normal_eqs_cpu(g, hw, bt, scale, omega, res, None)
         seen.add((_digest(h), _digest(gr)))
     assert len(seen) == 1, seen
+
+
+def test_qwarp_global_correlation_same_at_any_thread_count(restore_threads):
+    from fastfuncstuff.processing.warp import _global_correlation
+
+    # ffs_qwarp's level-boundary cost readout summed whole volumes with plain .sum(),
+    # whose partial sums ATen splits by thread count: the first call to differ between
+    # 1 and 3 threads on NIREP16 (M4 Max, 12-06), before any warp was fitted.
+    g = torch.Generator().manual_seed(0)
+    base = torch.rand(60, 70, 60, generator=g) * 1000
+    src = base * 0.8 + torch.rand(60, 70, 60, generator=g) * 300
+    w = (torch.rand(60, 70, 60, generator=g) > 0.2).float()
+    seen, plain = set(), set()
+    for n in (1, 2, 3, 4, 6):
+        torch.set_num_threads(n)
+        seen.add(_global_correlation(base, src, w, None, None))
+        plain.add(float((w * base * src).sum()))
+    assert len(seen) == 1, seen
+    assert len(plain) > 1  # the test still sees the effect it guards against
