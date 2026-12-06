@@ -162,8 +162,15 @@ class HeatSmoother:
         n_steps: int = 16,
         device=None,
         tol: float = 1e-6,
+        operator: tuple | None = None,
     ):
-        n = np.asarray(vertices).shape[0]
+        """``operator``: a precomputed ``(laplacian, mass)`` already restricted to the
+        smoothed vertices (``cotan_laplacian(v, f, mask)[idx][:, idx]`` and
+        ``vertex_areas(v, f)[idx]``); ``vertices``/``faces``/``mask`` are then unused
+        and the data are those vertices' rows. Lets a grid of widths share one build."""
+        n = len(operator[1]) if operator is not None else np.asarray(vertices).shape[0]
+        if operator is not None:
+            mask = None
         self.mask = np.ones(n, bool) if mask is None else np.asarray(mask, bool)
         self.fwhm = float(fwhm)
         self.n_steps = max(int(n_steps), 4)
@@ -171,8 +178,11 @@ class HeatSmoother:
         self.t = (self.fwhm / ratio) ** 2 / (16.0 * _LN2)
         idx = np.flatnonzero(self.mask)
         self._idx = idx
-        lap = cotan_laplacian(vertices, faces, self.mask)[idx][:, idx]
-        mass = vertex_areas(np.asarray(vertices, np.float64), np.asarray(faces, np.int64))[idx]
+        if operator is not None:
+            lap, mass = operator
+        else:
+            lap = cotan_laplacian(vertices, faces, self.mask)[idx][:, idx]
+            mass = vertex_areas(np.asarray(vertices, np.float64), np.asarray(faces, np.int64))[idx]
         # A masked vertex with no area left (every neighbour outside) keeps its value.
         self._mass = np.maximum(mass, 1e-12)
         dt = self.t / max(self.n_steps, 1)

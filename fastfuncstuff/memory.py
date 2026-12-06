@@ -686,6 +686,22 @@ def bytes_per_voxel_laminar_voxel_gain(n_timepoints: int, n_depths: int, n_lambd
     return 4 * n_timepoints * (6 + 3 * n_depths) + 8 * (4 * n_lambdas + 64)
 
 
+def bytes_per_centre_connective_field(
+    n_source: int, n_timepoints: int, n_sigmas: int, n_targets_chunk: int
+) -> int:
+    """
+    Estimate memory per candidate centre of the connective-field grid search.
+
+    A centre's distance row, its truncated Gaussian weights at every size (plus the
+    exponent and mask temporaries), its pooled source series at every size (twice:
+    standardising makes a copy), and its correlation with one chunk of targets.
+    The source and target series are shared by every centre, so not counted here.
+    """
+    return 4 * (
+        n_source * (1 + 3 * n_sigmas) + 2 * n_sigmas * n_timepoints + 2 * n_sigmas * n_targets_chunk
+    )
+
+
 def bytes_per_voxel_lag_bank(n_timepoints: int, n_cols: int, n_candidates: int) -> int:
     """
     Estimate memory per voxel for scoring a bank of shifted/stretched designs.
