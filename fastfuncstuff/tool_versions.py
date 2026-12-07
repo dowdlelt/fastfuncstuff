@@ -33,7 +33,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_denoise": "1.0.0",
     "ffs_design_spec": "1.0.0",
     "ffs_dynaica": "1.0.0",
-    "ffs_fc": "1.0.0",
+    "ffs_fc": "1.1.0",  # 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
     "ffs_fitbasis": "1.0.0",
     "ffs_formwarp": "1.0.0",
     "ffs_gradients": "1.1.0",  # 1.1.0: within-subject connectopic & gradient permutation testing

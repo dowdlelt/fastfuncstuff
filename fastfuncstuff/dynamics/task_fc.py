@@ -644,6 +644,7 @@ def extract_single_trial_fc(
     weight_mode: str = "hrf",
     hrf_delay_s: float = 5.0,
     remove_evoked: bool = True,
+    keep_by_run: list[np.ndarray] | None = None,
     node_names: list[str] | None = None,
     n_depths: int = 1,
     device: torch.device | None = None,
@@ -680,6 +681,11 @@ def extract_single_trial_fc(
             tr=tr,
             weight_mode="hrf",
         )
+        if keep_by_run is not None:
+            evoked_by_run = [
+                ev * np.asarray(k_r, dtype=np.float32)[:, None]
+                for ev, k_r in zip(evoked_by_run, keep_by_run, strict=True)
+            ]
         work_sessions = remove_evoked_responses(sessions, evoked_by_run, device=dev)
         evoked_removed = True
 
@@ -725,13 +731,22 @@ def extract_single_trial_fc(
                 s1 = min(t_r, int(round((on + hrf_delay_s + max(dur, tr)) / tr)))
                 if s1 > s0:
                     w[s0:s1] = 1.0
+            if keep_by_run is not None:
+                w = w * np.asarray(keep_by_run[r_idx], dtype=np.float32)
             w_sum = float(w.sum())
             if w_sum > 1e-12:
                 w_mat[m_i] = w / w_sum
 
         # Compute (M_r, N, N) weighted edge co-fluctuations in one batched GPU call:
         # C_m = (Z * sqrt(w_m)) @ (Z * sqrt(w_m))^T = sum_t w_m(t) z(t) z(t)^T.
-        z_t = zscore_rows(torch.as_tensor(sess, device=dev, dtype=torch.float32))  # (N, T_r)
+        s_t = torch.as_tensor(sess, device=dev, dtype=torch.float32)  # (N, T_r)
+        if keep_by_run is not None:
+            k_mask = torch.as_tensor(keep_by_run[r_idx], device=dev, dtype=torch.bool)
+            z_t = torch.zeros_like(s_t)
+            if bool(k_mask.any()):
+                z_t[:, k_mask] = zscore_rows(s_t[:, k_mask])
+        else:
+            z_t = zscore_rows(s_t)
         w_t = torch.as_tensor(w_mat, device=dev, dtype=torch.float32)  # (M_r, T_r)
         # Use einsum: (M_r, T_r) x (N, T_r) -> (M_r, N, N) via chunked bmm.
         sqrt_w = torch.sqrt(w_t.clamp_min(0.0))
@@ -985,3 +1000,382 @@ def single_trial_fc_permutation_test(
         depth_delta_z=depth_delta,
         depth_p_fwe=depth_p_fwe,
     )
+
+
+# ---------------------------------------------------------------------------
+# Shared CLI argument registration & contrast runner (used by ffs_fc & ffs_dynaica)
+# ---------------------------------------------------------------------------
+
+
+def add_task_fc_args(
+    parser,
+    *,
+    include_weight_corr: bool = True,
+    include_seed: bool = False,
+):
+    """Register task-weighted FC & within-subject permutation flags on an argument parser."""
+    task = parser.add_argument_group("Task-weighted FC & within-subject permutation")
+    task.add_argument(
+        "-events",
+        nargs="+",
+        default=None,
+        metavar="TSV",
+        help="BIDS events.tsv file(s), one per run, for task-weighted FC & permutation testing.",
+    )
+    if include_weight_corr:
+        task.add_argument(
+            "-weight_corr",
+            nargs="+",
+            default=None,
+            metavar="FILE",
+            help="Custom per-TR weight file(s) (.1D/.tsv/.npy, shape T x C), one per run, instead of -events.",
+        )
+    task.add_argument(
+        "-contrast",
+        nargs="+",
+        default=None,
+        metavar="COND",
+        help="Simple condition contrast: '-contrast A B' (A minus B) or '-contrast A' (A minus rest). "
+        "With -weight_corr, pass 1-based column indices (e.g. '-contrast 1 2').",
+    )
+    task.add_argument(
+        "-contrasts_toml",
+        default=None,
+        metavar="TOML",
+        help="ffs_reml-style [[contrasts]] TOML file (supports wildcards, ALLOTHERS, balance).",
+    )
+    task.add_argument(
+        "-contrast_sym",
+        nargs="+",
+        default=None,
+        metavar="SPEC",
+        help="Inline ffs_reml symbolic contrast(s), e.g. 'stim_vs_nostim: +1*stim__* -1*nostim__*'.",
+    )
+    task.add_argument(
+        "-run_groups",
+        nargs="+",
+        default=None,
+        metavar="GROUP",
+        help="Optional per-run group label (e.g. 'stim stim stim nostim nostim nostim'); "
+        "prefixes trial labels as '<group>__<condition>' for TOML contrasts.",
+    )
+    task.add_argument(
+        "-single_trial",
+        action="store_true",
+        default=False,
+        help="Extract per-trial connectivity vectors (*_trial_fc.npy + *_trials.tsv) and test "
+        "TOML/symbolic contrasts at the trial level (automatic when -contrasts_toml/-contrast_sym is given).",
+    )
+    task.add_argument(
+        "-weight_mode",
+        choices=("hrf", "block"),
+        default="hrf",
+        help="How -events builds condition weights: hrf (canonical HRF >=0, default) or block (HRF-shifted boxcar).",
+    )
+    task.add_argument(
+        "-keep_evoked",
+        action="store_true",
+        default=False,
+        help="Keep mean evoked task response in the series (default: regress it out for background FC).",
+    )
+    task.add_argument(
+        "-n_perm",
+        type=int,
+        default=2000,
+        help="Number of within-subject permutations for task-weighted FC (default: 2000).",
+    )
+    task.add_argument(
+        "-perm_mode",
+        choices=("auto", "block", "shift", "run"),
+        default="auto",
+        help="Within-subject null: auto (default), block (trial/block labels), shift (circular within-run), or run (sign-flip).",
+    )
+    task.add_argument(
+        "-min_shift_s",
+        type=float,
+        default=15.0,
+        help="Minimum circular shift (seconds) for -perm_mode shift (default: 15.0).",
+    )
+    task.add_argument(
+        "-nbs_thresh",
+        type=float,
+        default=2.5,
+        help="Primary |z| threshold for NBS connected-component FWE (default: 2.5).",
+    )
+    task.add_argument(
+        "-alpha",
+        type=float,
+        default=0.05,
+        help="Significance level for FWE / NBS reporting (default: 0.05).",
+    )
+    if include_seed:
+        task.add_argument(
+            "-seed",
+            type=int,
+            default=42,
+            help="Random seed for permutation testing (default: 42).",
+        )
+    return task
+
+
+def run_task_fc_contrasts(
+    args,
+    sessions: list[np.ndarray],
+    *,
+    tr: float,
+    node_names: list[str],
+    prefix: str,
+    device: torch.device,
+    n_depths: int = 1,
+    keep_by_run: list[np.ndarray] | None = None,
+    weight_mats_by_run: list[np.ndarray] | None = None,
+    want_plot: bool = True,
+    verbose: bool = True,
+) -> list[str]:
+    """Run task-weighted / single-trial FC contrasts & write standard outputs.
+
+    Shared by ``ffs_fc`` and ``ffs_dynaica``. ``sessions`` must have original per-run
+    lengths ``(N, T_r)``; when TRs are censored, pass ``keep_by_run`` (boolean masks
+    of length ``T_r``) so censored TRs get zero weight.
+    """
+    import json
+
+    written: list[str] = []
+    want_single_trial = bool(
+        args.single_trial or args.contrasts_toml or args.contrast_sym or args.run_groups
+    )
+
+    def _log(msg: str) -> None:
+        if verbose:
+            print(msg)
+
+    def _save_contrast(
+        t_res: TaskFCContrastResult, tag: str, extra_sum: dict | None = None
+    ) -> None:
+        tri_r, tri_c = np.triu_indices(t_res.n_nodes, k=1)
+        c_npz: dict[str, np.ndarray] = {
+            "fc_a": t_res.fc_a,
+            "fc_b": t_res.fc_b,
+            "delta_z": t_res.delta_z,
+            "z_score": t_res.z_score,
+            "p_uncorr": t_res.p_uncorr,
+            "p_fwe": t_res.p_fwe,
+            "q_fdr": t_res.q_fdr,
+            "nbs_sig_mask": t_res.nbs_sig_mask,
+            "null_max_abs": t_res.null_max_abs,
+            "null_nbs_max_extent": t_res.null_nbs_max_extent,
+        }
+        if t_res.depth_delta_z is not None and t_res.depth_p_fwe is not None:
+            c_npz["depth_delta_z"] = t_res.depth_delta_z
+            c_npz["depth_p_fwe"] = t_res.depth_p_fwe
+        npz_p = f"{prefix}_taskfc_{tag}.npz"
+        np.savez(npz_p, **c_npz)
+        written.append(npz_p)
+
+        order = np.argsort(-np.abs(t_res.z_score[tri_r, tri_c]))
+        tsv_p = f"{prefix}_taskfc_{tag}_edges.tsv"
+        with open(tsv_p, "w") as fh:
+            fh.write("node_i\tnode_j\tdelta_z\tz_score\tp_uncorr\tp_fwe\tq_fdr\tnbs_sig\n")
+            for idx_e in order:
+                i, j = int(tri_r[idx_e]), int(tri_c[idx_e])
+                fh.write(
+                    f"{t_res.node_names[i]}\t{t_res.node_names[j]}\t"
+                    f"{t_res.delta_z[i, j]:.5f}\t{t_res.z_score[i, j]:.4f}\t"
+                    f"{t_res.p_uncorr[i, j]:.6f}\t{t_res.p_fwe[i, j]:.6f}\t"
+                    f"{t_res.q_fdr[i, j]:.6f}\t{int(t_res.nbs_sig_mask[i, j])}\n"
+                )
+        written.append(tsv_p)
+
+        c_sum: dict = {
+            "cond_a": t_res.cond_a,
+            "cond_b": t_res.cond_b,
+            "perm_mode": t_res.perm_mode,
+            "n_perm": t_res.n_perm,
+            "evoked_removed": t_res.evoked_removed,
+            "weight_overlap_frac": round(t_res.weight_overlap_frac, 4),
+            "n_sig_fwe": int((t_res.p_fwe[tri_r, tri_c] <= args.alpha).sum()),
+            "n_sig_fdr": int((t_res.q_fdr[tri_r, tri_c] <= args.alpha).sum()),
+            "n_sig_nbs": int(t_res.nbs_sig_mask[tri_r, tri_c].sum()),
+            "nbs_components": t_res.nbs_components,
+        }
+        if extra_sum:
+            c_sum.update(extra_sum)
+        sum_p = f"{prefix}_taskfc_{tag}_summary.json"
+        with open(sum_p, "w") as fh:
+            json.dump(c_sum, fh, indent=2)
+        written.append(sum_p)
+
+        if want_plot:
+            from fastfuncstuff.viz.dfc_plots import plot_task_fc_contrast
+
+            p_c = str(plot_task_fc_contrast(t_res, f"{prefix}_taskfc_{tag}.png", alpha=args.alpha))
+            written.append(p_c)
+            _log(
+                f"  Wrote contrast figure: {p_c} "
+                f"(FWE={c_sum['n_sig_fwe']}, NBS={c_sum['n_sig_nbs']} edges)"
+            )
+
+    if want_single_trial:
+        if not args.events:
+            raise SystemExit("-single_trial / -contrasts_toml / -contrast_sym require -events")
+        from fastfuncstuff.design.bids_events import parse_bids_events
+
+        if len(args.events) != len(sessions):
+            raise SystemExit(
+                f"-events count ({len(args.events)}) must match -input run count ({len(sessions)})"
+            )
+        all_onsets, durations, cond_names = parse_bids_events(args.events)
+        st_fc = extract_single_trial_fc(
+            sessions,
+            all_onsets,
+            durations,
+            cond_names,
+            tr=tr,
+            run_groups=args.run_groups,
+            weight_mode=args.weight_mode,
+            remove_evoked=not args.keep_evoked,
+            keep_by_run=keep_by_run,
+            node_names=node_names,
+            n_depths=n_depths,
+            device=device,
+        )
+        npy_p = f"{prefix}_trial_fc.npy"
+        np.save(npy_p, st_fc.trial_edges)
+        written.append(npy_p)
+        trials_p = f"{prefix}_trials.tsv"
+        with open(trials_p, "w") as fh:
+            fh.write("trial_idx\trun\trun_group\tcondition\tfull_label\tonset_s\tduration_s\n")
+            for row in st_fc.trials:
+                fh.write(
+                    f"{row['trial_idx']}\t{row['run']}\t{row['run_group']}\t"
+                    f"{row['condition']}\t{row['full_label']}\t{row['onset']:.4f}\t{row['duration']:.4f}\n"
+                )
+        written.append(trials_p)
+        _log(
+            f"  Wrote single-trial FC: {npy_p} "
+            f"({st_fc.trial_edges.shape[0]} trials x {st_fc.trial_edges.shape[1]} edges), "
+            f"labels={st_fc.labels}"
+        )
+
+        specs = parse_fc_contrasts(
+            toml_path=args.contrasts_toml,
+            sym_specs=args.contrast_sym,
+        )
+        for c_spec in specs:
+            _log(
+                f"  Testing contrast '{c_spec.label}' ({c_spec.sym}) with {args.n_perm} permutations..."
+            )
+            t_res = single_trial_fc_permutation_test(
+                st_fc,
+                c_spec,
+                n_perm=args.n_perm,
+                nbs_thresh=args.nbs_thresh,
+                alpha=args.alpha,
+                seed=args.seed,
+                device=device,
+            )
+            if t_res.perm_mode == "trial_across_runs":
+                _log(
+                    f"  Note: '{c_spec.label}' contrasts run-nested groups; permuting trials across runs "
+                    "(within-session trial-exchangeable null)."
+                )
+            tag = c_spec.label.replace(" ", "_")
+            _save_contrast(
+                t_res,
+                tag,
+                extra_sum={
+                    "label": c_spec.label,
+                    "sym": c_spec.sym,
+                    "n_trials": int(st_fc.trial_edges.shape[0]),
+                },
+            )
+        return written
+
+    # Condition-level or weight-column contrast.
+    run_lengths = [int(s.shape[1]) for s in sessions]
+    evoked_by_run: list[np.ndarray] | None = None
+
+    if args.events:
+        from fastfuncstuff.design.bids_events import parse_bids_events
+
+        if len(args.events) != len(sessions):
+            raise SystemExit(
+                f"-events count ({len(args.events)}) must match -input run count ({len(sessions)})"
+            )
+        all_onsets, durations, cond_names = parse_bids_events(args.events)
+        weights_by_cond, evoked_by_run = build_condition_weights_from_events(
+            all_onsets,
+            durations,
+            cond_names,
+            run_lengths,
+            tr=tr,
+            weight_mode=args.weight_mode,
+        )
+        if args.contrast:
+            cond_a = args.contrast[0]
+            cond_b = args.contrast[1] if len(args.contrast) > 1 else None
+        else:
+            cond_a = cond_names[0]
+            cond_b = cond_names[1] if len(cond_names) > 1 else None
+        if cond_a not in weights_by_cond:
+            raise SystemExit(f"Condition {cond_a!r} not in events ({cond_names})")
+        if cond_b is not None and cond_b not in weights_by_cond:
+            raise SystemExit(f"Condition {cond_b!r} not in events ({cond_names})")
+        wa_runs = weights_by_cond[cond_a]
+        wb_runs = weights_by_cond[cond_b] if cond_b is not None else None
+    elif weight_mats_by_run is not None:
+        n_cols = weight_mats_by_run[0].shape[1]
+        c_a = int(args.contrast[0]) - 1 if args.contrast else 0
+        c_b = (
+            int(args.contrast[1]) - 1
+            if (args.contrast and len(args.contrast) > 1)
+            else (1 if n_cols > 1 else None)
+        )
+        cond_a = f"col{c_a + 1}"
+        cond_b = f"col{c_b + 1}" if c_b is not None else None
+        wa_runs = [m[:, c_a] for m in weight_mats_by_run]
+        wb_runs = [m[:, c_b] for m in weight_mats_by_run] if c_b is not None else None
+    else:
+        return written
+
+    # Slice to kept TRs when censored.
+    work_sessions = sessions
+    if keep_by_run is not None:
+        work_sessions = [s[:, k_r] for s, k_r in zip(sessions, keep_by_run, strict=True)]
+        wa_runs = [w[k_r] for w, k_r in zip(wa_runs, keep_by_run, strict=True)]
+        if wb_runs is not None:
+            wb_runs = [w[k_r] for w, k_r in zip(wb_runs, keep_by_run, strict=True)]
+        if evoked_by_run is not None:
+            evoked_by_run = [ev[k_r] for ev, k_r in zip(evoked_by_run, keep_by_run, strict=True)]
+
+    _log(
+        f"  Running task-weighted FC contrast ({cond_a} vs {cond_b or 'rest'}, "
+        f"perm_mode={args.perm_mode}, n_perm={args.n_perm})..."
+    )
+    t_res = task_fc_permutation_test(
+        work_sessions,
+        wa_runs,
+        wb_runs,
+        cond_a=cond_a,
+        cond_b=cond_b,
+        evoked_by_run=evoked_by_run,
+        remove_evoked=not args.keep_evoked,
+        perm_mode=args.perm_mode,
+        n_perm=args.n_perm,
+        min_shift_s=args.min_shift_s,
+        nbs_thresh=args.nbs_thresh,
+        alpha=args.alpha,
+        tr=tr,
+        node_names=node_names,
+        n_depths=n_depths,
+        seed=args.seed,
+        device=device,
+    )
+    if t_res.weight_overlap_frac > 0.35:
+        _log(
+            f"  ⚠  High HRF weight overlap ({t_res.weight_overlap_frac:.2f}) between {cond_a} "
+            f"and {cond_b or 'rest'}; fast event-related designs have less contrast power than block designs."
+        )
+    tag = f"{cond_a}_vs_{cond_b or 'rest'}".replace(" ", "_")
+    _save_contrast(t_res, tag)
+    return written

@@ -335,3 +335,85 @@ def test_six_run_stim_x_three_events_toml_and_single_trial(tmp_path: Path) -> No
     int_sum = json.loads((tmp_path / "stim_study_taskfc_stim_x_E1_vs_E2_summary.json").read_text())
     assert int_sum["perm_mode"] == "trial_within_run"
     assert int_sum["n_sig_fwe"] == 0
+
+
+def test_ffs_fc_events_contrast_and_censor(tmp_path: Path) -> None:
+    """ffs_fc -events computes per-condition CC_<cond>/FZ_<cond> and runs permutation contrasts with -censor."""
+    import nibabel as nib
+
+    from fastfuncstuff.cli.fc import main as fc_main
+
+    rng = np.random.default_rng(77)
+    n_t, tr = 160, 1.0
+    # 6 ROIs packed into a tiny (6, 2, 2) NIfTI volume (4 voxels per ROI).
+    atlas = np.zeros((6, 2, 2), dtype=np.int16)
+    for r in range(6):
+        atlas[r, :, :] = r + 1
+    aff = np.eye(4, dtype=np.float32)
+    atlas_path = tmp_path / "atlas.nii.gz"
+    nib.save(nib.Nifti1Image(atlas, aff), str(atlas_path))
+
+    # Build 4-D functional run with strong A > B coupling on ROIs (0, 1, 2).
+    vol = rng.standard_normal((6, 2, 2, n_t)).astype(np.float32) * 0.4 + 100.0
+    rows = ["onset\tduration\ttrial_type"]
+    for i in range(8):
+        on = 6.0 + 18.0 * i
+        tt = "A" if i % 2 == 0 else "B"
+        rows.append(f"{on:.1f}\t12.0\t{tt}")
+        if tt == "A":
+            s0 = int(on + 4)
+            s1 = min(n_t, int(on + 16))
+            shared = rng.standard_normal(s1 - s0).astype(np.float32) * 2.5
+            vol[0:3, :, :, s0:s1] += shared[None, None, None, :]
+
+    func_path = tmp_path / "run1.nii.gz"
+    nib.save(nib.Nifti1Image(vol, aff), str(func_path))
+    ev_path = tmp_path / "run1_events.tsv"
+    ev_path.write_text("\n".join(rows) + "\n")
+
+    # Censor a few TRs to verify censoring + events alignment.
+    censor = np.ones(n_t, dtype=np.int32)
+    censor[[0, 1, 50, 100]] = 0
+    censor_path = tmp_path / "censor.1D"
+    np.savetxt(censor_path, censor, fmt="%d")
+
+    prefix = tmp_path / "fc_task"
+    rc = fc_main(
+        [
+            "-input",
+            str(func_path),
+            "-atlas",
+            str(atlas_path),
+            "-censor",
+            str(censor_path),
+            "-events",
+            str(ev_path),
+            "-contrast",
+            "A",
+            "B",
+            "-n_perm",
+            "200",
+            "-tr",
+            str(tr),
+            "-plot",
+            "-device",
+            "cpu",
+            "-prefix",
+            str(prefix),
+        ]
+    )
+    assert rc == 0
+
+    # Per-condition weighted FC matrices are written alongside overall CC/FZ.
+    fc_npz = np.load(tmp_path / "fc_task_fc.npz")
+    assert "CC" in fc_npz and "CC_A" in fc_npz and "CC_B" in fc_npz
+    assert "FZ_A" in fc_npz and "FZ_B" in fc_npz
+    assert float(fc_npz["CC_A"][0, 1]) > float(fc_npz["CC_B"][0, 1]) + 0.25
+
+    # Within-subject permutation contrast detects the (0, 1, 2) clique.
+    c_npz = np.load(tmp_path / "fc_task_taskfc_A_vs_B.npz")
+    c_sum = json.loads((tmp_path / "fc_task_taskfc_A_vs_B_summary.json").read_text())
+    assert c_sum["n_sig_fwe"] >= 3
+    assert np.all(c_npz["p_fwe"][:3, :3][np.triu_indices(3, k=1)] < 0.05)
+    assert (tmp_path / "fc_task_taskfc_A_vs_B_edges.tsv").is_file()
+    assert (tmp_path / "fc_task_taskfc_A_vs_B.png").is_file()
