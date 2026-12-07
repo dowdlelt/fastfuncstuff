@@ -1395,6 +1395,11 @@ def _build_hrf_library(
 
     if not args.save_canonical:
         return library, None
+    # File libraries keep their full length (49 s) and the canonical is cut at
+    # -hrf_duration; zero-pad the shorter, since both have returned to baseline.
+    n_t = max(library.shape[1], canonical.shape[1])
+    library = torch.nn.functional.pad(library, (0, n_t - library.shape[1]))
+    canonical = torch.nn.functional.pad(canonical, (0, n_t - canonical.shape[1]))
     return torch.cat([library, canonical], dim=0), library.shape[0]
 
 

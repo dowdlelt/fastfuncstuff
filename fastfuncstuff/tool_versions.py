@@ -38,7 +38,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_formwarp": "1.0.0",
     "ffs_gradients": "1.1.0",  # 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.0",
-    "ffs_hrfopt": "2.0.0",
+    "ffs_hrfopt": "2.0.1",  # 2.0.1: -hrf_mode blend keeps the library's full 49 s
     "ffs_hrftdv": "2.0.0",
     "ffs_hrftdv_plot": "1.0.0",
     "ffs_ica": "1.0.0",
@@ -55,7 +55,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_nordic": "1.0.0",
     "ffs_nwarp": "1.0.0",
     "ffs_optiwarp": "1.0.0",
-    "ffs_pathfinder": "2.0.0",
+    "ffs_pathfinder": "2.0.1",  # 2.0.1: blend keeps the library's full 49 s
     "ffs_pcpatch": "1.0.0",
     "ffs_perm": "1.0.0",
     "ffs_phase_unwrap": "1.0.0",
@@ -64,7 +64,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_physio": "1.0.1",  # 1.0.1: runs under 60 s of volumes crashed
     "ffs_plexica": "1.0.0",
     "ffs_profile": "1.0.0",
-    "ffs_pyrf": "2.0.0",
+    "ffs_pyrf": "2.0.1",  # 2.0.1: -save_canonical crashed on the 49 s library; blend keeps 49 s
     "ffs_qc_report": "1.0.0",
     "ffs_qc_stack": "1.0.0",
     "ffs_qc_table": "1.0.0",

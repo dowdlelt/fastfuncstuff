@@ -1119,9 +1119,12 @@ def create_blend_library(
     same order) and appends the pool curves farthest from it and from each other
     (:func:`select_spread`), so index maps into the library keep their meaning.
     """
+    # A file library keeps its full length (49 s), longer than ``duration``; the pool
+    # spans the same window so the library's undershoot tail is compared, not cut.
+    lib = library.detach().cpu().double()
     pool, _ = create_pighs_library(
         n_hrfs=max(50 * n_extra, 1000),
-        duration=duration,
+        duration=max(duration, lib.shape[1] * microtime_dt),
         microtime_dt=microtime_dt,
         stim_duration=stim_duration,
         seed=seed,
@@ -1129,11 +1132,11 @@ def create_blend_library(
         pool_factor=1,
         **pighs_kwargs,
     )
-    lib = library.detach().cpu().double()
-    n_t = min(lib.shape[1], pool.shape[1])
-    pool_np = pool[:, :n_t].double().numpy()
-    picks = select_spread(pool_np, n_extra, existing=lib[:, :n_t].numpy())
-    out = torch.cat([lib[:, :n_t], torch.as_tensor(pool_np[picks])], 0)
+    n_t = lib.shape[1]
+    pool_np = pool.double().numpy()
+    pool_np = np.pad(pool_np, ((0, 0), (0, max(0, n_t - pool_np.shape[1]))))[:, :n_t]
+    picks = select_spread(pool_np, n_extra, existing=lib.numpy())
+    out = torch.cat([lib, torch.as_tensor(pool_np[picks])], 0)
     return out.to(device=device or library.device, dtype=library.dtype)
 
 

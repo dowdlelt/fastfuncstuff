@@ -1174,7 +1174,7 @@ def test_pighs_reaches_the_librarys_fast_end():
     from fastfuncstuff.design.shifted_hrf import build_shape_library
 
     lib, _ = build_shape_library("library", 0.1, 32.0)
-    pighs, _ = build_shape_library("pighs", 0.1, 32.0, n_hrfs=60)
+    pighs, _ = build_shape_library("pighs", 0.1, lib.shape[1] * 0.1, n_hrfs=60)
     best = ((_unit(lib) @ _unit(pighs).T).max(1)) ** 2
     assert best.min() > 0.83 and np.median(best) > 0.9
 
