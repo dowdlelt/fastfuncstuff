@@ -236,10 +236,10 @@ def test_dynaica_cli_task_fc_end_to_end(tmp_path: Path) -> None:
         ]
     )
     assert rc == 0
-    assert (tmp_path / "task_test_taskfc_contrast.npz").is_file()
-    assert (tmp_path / "task_test_taskfc_edges.tsv").is_file()
-    assert (tmp_path / "task_test_taskfc_contrast.png").is_file()
-    summary = json.loads((tmp_path / "task_test_taskfc_summary.json").read_text())
+    assert (tmp_path / "task_test_taskfc_col1_vs_col2.npz").is_file()
+    assert (tmp_path / "task_test_taskfc_col1_vs_col2_edges.tsv").is_file()
+    assert (tmp_path / "task_test_taskfc_col1_vs_col2.png").is_file()
+    summary = json.loads((tmp_path / "task_test_taskfc_col1_vs_col2_summary.json").read_text())
     assert summary["n_sig_fwe"] >= 3
     assert summary["n_sig_nbs"] >= 3
 

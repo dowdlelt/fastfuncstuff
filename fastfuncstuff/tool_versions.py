@@ -32,7 +32,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_denoisatorial": "1.0.0",
     "ffs_denoise": "3.0.0",
     "ffs_design_spec": "1.0.0",
-    "ffs_dynaica": "1.0.0",
+    "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.0",  # 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
     "ffs_fitbasis": "1.0.0",
     "ffs_formwarp": "1.0.0",
