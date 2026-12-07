@@ -7,8 +7,11 @@ is cleaned per run on the uncensored TRs, then correlated:
   * ROI x ROI matrices: Pearson r (CC) and Fisher z (FZ) always; partial
     correlation (PC, PCB) with -part_corr; a Ledoit-Wolf shrunk correlation (LW,
     and PC_LW) with -shrink lw, which stays invertible with more ROIs than TRs.
-  * per-TR weighted correlation (-weight_corr): one matrix set per weight column.
-    A condition's block or HRF regressor as the weight is a task-weighted FC.
+  * per-TR weighted correlation (-weight_corr) or BIDS events (-events): one
+    matrix set per weight column or event condition (CC_<cond>, FZ_<cond>).
+    Pair with -contrast, -contrasts_toml, or -contrast_sym for within-subject
+    GPU permutation testing (max-stat FWE + NBS) with automatic evoked removal
+    and optional single-trial FC (-single_trial).
   * whole-brain maps (-wb_corr / -wb_z): every voxel against every ROI and seed.
   * edge time series (-edge): the co-fluctuation amplitude RSS(t) per TR, and with
     -edge_ts every z_i(t) z_j(t) product streamed to a .npy.
@@ -271,6 +274,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip the text .netcc (the .npz is always written). For very large atlases.",
     )
+    from fastfuncstuff.dynamics.task_fc import add_task_fc_args
+
+    add_task_fc_args(p, include_weight_corr=False, include_seed=True)
     add_device_arg(p)
     p.add_argument("-quiet", action="store_true", help="Suppress progress output.")
     return p
@@ -479,11 +485,34 @@ def _run(args, verbose: bool) -> int:
     clean = cleaner.apply(raw, device=device)
 
     weight_sets: list[tuple[str, np.ndarray | None]] = [("", None)]
+    weight_cols_full: np.ndarray | None = None
     if args.weight_corr:
-        w = _read_columns(args.weight_corr, n_t, "-weight_corr")[cleaner.keep]
+        weight_cols_full = _read_columns(args.weight_corr, n_t, "-weight_corr")
+        w = weight_cols_full[cleaner.keep]
         if (w < 0).any():
             raise ValueError("-weight_corr weights must be non-negative")
         weight_sets = [(f"_W{k + 1}", w[:, k]) for k in range(w.shape[1])]
+    elif args.events:
+        from fastfuncstuff.design.bids_events import parse_bids_events
+        from fastfuncstuff.dynamics.task_fc import build_condition_weights_from_events
+
+        if len(args.events) != len(run_lengths):
+            raise ValueError(
+                f"-events count ({len(args.events)}) must match -input run count ({len(run_lengths)})"
+            )
+        all_onsets, durations, cond_names = parse_bids_events(args.events)
+        w_by_cond, _ = build_condition_weights_from_events(
+            all_onsets,
+            durations,
+            cond_names,
+            run_lengths,
+            tr=tr,
+            weight_mode=args.weight_mode,
+        )
+        for cname in cond_names:
+            w_cat = np.concatenate(w_by_cond[cname], axis=0)[cleaner.keep]
+            safe_tag = cname.replace(" ", "_")
+            weight_sets.append((f"_{safe_tag}", w_cat))
 
     # -- matrices -----------------------------------------------------------------
     mats: dict[str, np.ndarray] = {}
@@ -591,6 +620,50 @@ def _run(args, verbose: bool) -> int:
         f"{stem}_fc.npz", ids=np.asarray(ids), names=np.asarray(names), **mats, **mats_runs
     )
     written.append(f"{stem}_fc.npz")
+
+    # -- task-weighted FC contrasts & within-subject permutation testing ---------
+    want_task_test = bool(
+        args.contrast
+        or args.contrasts_toml
+        or args.contrast_sym
+        or args.single_trial
+        or args.run_groups
+    )
+    if want_task_test and (args.events or weight_cols_full is not None):
+        from fastfuncstuff.dynamics.task_fc import run_task_fc_contrasts
+
+        clean_np = clean.cpu().numpy()
+        sessions_full: list[np.ndarray] = []
+        keep_by_run: list[np.ndarray] = []
+        w_mats_by_run: list[np.ndarray] | None = [] if weight_cols_full is not None else None
+        kept_pos = 0
+        for r_start, t_r in zip(run_starts, run_lengths, strict=True):
+            k_r = np.asarray(cleaner.keep[r_start : r_start + t_r], dtype=bool)
+            n_k = int(k_r.sum())
+            sess_r = np.zeros((clean_np.shape[0], t_r), dtype=np.float32)
+            sess_r[:, k_r] = clean_np[:, kept_pos : kept_pos + n_k]
+            kept_pos += n_k
+            sessions_full.append(sess_r)
+            keep_by_run.append(k_r)
+            if w_mats_by_run is not None and weight_cols_full is not None:
+                w_mats_by_run.append(
+                    weight_cols_full[r_start : r_start + t_r].astype(np.float32, copy=False)
+                )
+
+        written.extend(
+            run_task_fc_contrasts(
+                args,
+                sessions_full,
+                tr=tr,
+                node_names=names,
+                prefix=stem,
+                device=device,
+                keep_by_run=keep_by_run if not cleaner.keep.all() else None,
+                weight_mats_by_run=w_mats_by_run,
+                want_plot=bool(args.plot),
+                verbose=verbose,
+            )
+        )
 
     table = {"roi": ids, "name": names, "n_voxels": sizes}
     if args.graph:

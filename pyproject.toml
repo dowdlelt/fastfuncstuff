@@ -103,6 +103,8 @@ bench = [
 ffs_autoproc = "fastfuncstuff.cli.autoproc:main"
 # Analysis tools
 ffs_bsds = "fastfuncstuff.cli.bsds:main"
+ffs_dynaica = "fastfuncstuff.cli.dynaica:main"
+ffs_plexica = "fastfuncstuff.cli.plexica:main"
 ffs_build_design = "fastfuncstuff.cli.build_design:main"
 ffs_design_spec = "fastfuncstuff.cli.design_spec:main"
 ffs_clustsim = "fastfuncstuff.cli.clustsim:main"
