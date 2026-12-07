@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 
 import numpy as np
@@ -69,6 +70,9 @@ def test_plateau_is_fewest_threads_near_the_best():
     assert s["speedup_best"] == pytest.approx(100 / 28)
 
 
+_CALLS_LOCK = threading.Lock()
+
+
 class _FakeCheck(Check):
     """Writes an output whose last bits depend on the thread count when ``leaky``."""
 
@@ -81,13 +85,17 @@ class _FakeCheck(Check):
         n = int(os.environ["FFS_NUM_THREADS"])
         assert device == f"cpu,{n}"
         assert not self.with_reference
-        type(self).calls += 1
+        # Copies run concurrently: take this call's number under the lock, or two
+        # copies can both read the counter after both increments and write equal noise.
+        with _CALLS_LOCK:
+            type(self).calls += 1
+            call_no = type(self).calls
         work.mkdir(parents=True)
         x = np.linspace(1, 2, 50)
         if self.leaky and n > 1:
             x = x + 1e-7 * (n % 3)
         if self.noisy:
-            x = x + 1e-6 * type(self).calls
+            x = x + 1e-6 * call_no
         out = work / "params.1D"
         np.savetxt(out, x)
         (work / "log.txt").write_text(f"threads {n}\n")
