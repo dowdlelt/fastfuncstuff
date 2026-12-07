@@ -266,6 +266,18 @@ def scan_study(host: str, study_dir: Path) -> tuple[dict, list[dict]]:
 def design(paths: list[Path]) -> dict:
     """Timing summary of a task's events files: durations, block vs event, spacing, jitter,
     conditions and repeats. Empty when there are none."""
+
+    def read(path: Path) -> str:
+        try:
+            return path.read_text(errors="replace")
+        except OSError:
+            return ""
+
+    return design_texts(read(p) for p in paths)
+
+
+def design_texts(texts) -> dict:
+    """design() over the contents of events files."""
     import numpy as np
 
     durs: list[float] = []
@@ -275,11 +287,8 @@ def design(paths: list[Path]) -> dict:
     conds_in_run: list[int] = []
     cond_counts: dict[str, int] = defaultdict(int)
     n_zero = n_bad = 0
-    for path in paths:
-        try:
-            lines = path.read_text(errors="replace").splitlines()
-        except OSError:
-            continue
+    for text in texts:
+        lines = text.splitlines()
         if not lines:
             continue
         head = lines[0].split("\t")
@@ -299,14 +308,15 @@ def design(paths: list[Path]) -> dict:
                 dv = float(f[col["duration"]]) if "duration" in col else float("nan")
             except (ValueError, IndexError):
                 dv = float("nan")
-            label = f[tt].strip() if tt is not None and tt < len(f) else ""
+            label = f[tt].strip() if tt is not None and tt < len(f) else "(no trial_type)"
             if label.lower() in ("n/a", "", "nan") and tt is not None:
                 label = "n/a"
             ons.append(o)
             ds.append(dv)
             cond_counts[label] += 1
             labels.append(label)
-        if not ons:
+        if not ons:  # header only, or onsets all n/a (times in other columns)
+            n_bad += 1
             continue
         conds_in_run.append(len(set(labels)))
         order = np.argsort(ons)
@@ -320,7 +330,11 @@ def design(paths: list[Path]) -> dict:
         end = o[-1] + (dv[-1] if np.isfinite(dv[-1]) else 0)
         run_len.append(end)
     if not per_run:
-        return {"events_parsed": 0, "events_unreadable": n_bad} if n_bad else {}
+        return (
+            {"design": "events unusable", "events_parsed": 0, "events_unreadable": n_bad}
+            if n_bad
+            else {}
+        )
     d = np.asarray(durs) if durs else np.asarray([np.nan])
     isi = np.asarray(isis) if isis else np.asarray([np.nan])
     med = float(np.nanmedian(d))
@@ -524,10 +538,162 @@ def apply_aliases(row: dict, names: dict[str, str]) -> dict:
     return row
 
 
+# -- OpenNeuro (bench census manifests + sampled events from the public bucket) ----------
+
+EVENTS_PER_TASK = 12  # events files fetched per task: spread over subjects, a few kB each
+
+
+def bench_use(worklist: Path) -> dict[str, str]:
+    """dataset -> 'check:done/total;...' over the bench worklist and every host set beside it
+    (units exported to EPYC or a Mac finish there, not in the main list). Read-only."""
+    import sqlite3
+
+    dbs = [worklist, *sorted((worklist.parent / "hostsets").glob("*/worklist.sqlite"))]
+    status: dict[tuple, set[str]] = defaultdict(set)  # (dataset, check, unit) -> statuses
+    for path in dbs:
+        if not path.exists():
+            continue
+        try:
+            db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+            rows = db.execute("SELECT dataset, check_name, unit_key, status FROM units").fetchall()
+            db.close()
+        except sqlite3.Error:
+            continue
+        for ds, check, key, st in rows:
+            status[(ds, check, key)].add(st)
+    count: dict[tuple, list[int]] = defaultdict(lambda: [0, 0])
+    for (ds, check, _key), sts in status.items():
+        c = count[(ds, check)]
+        c[0] += "done" in sts
+        c[1] += 1
+    out: dict[str, list[str]] = defaultdict(list)
+    for (ds, check), (done, total) in sorted(count.items()):
+        out[ds].append(f"{check}:{done}/{total}")
+    return {k: ";".join(v) for k, v in out.items()}
+
+
+def _sample_events(ds_id: str, cache: Path) -> dict[tuple, list[str]]:
+    """(ses_label, task, acq) -> events texts, EVENTS_PER_TASK per task, cached on disk."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from fastfuncstuff.benchmark.census import S3Source
+
+    d = cache / ds_id
+    listing = d / "listing.json"
+    src = S3Source(ds_id)
+    if listing.exists():
+        names = json.loads(listing.read_text())
+    else:
+        names = sorted(k for k in src.list_files() if k.endswith("_events.tsv"))
+        d.mkdir(parents=True, exist_ok=True)
+        listing.write_text(json.dumps(names))
+    groups: dict[tuple, list[str]] = defaultdict(list)
+    for rel in names:
+        ent, _ = entities(rel.rsplit("/", 1)[-1])
+        if "task" in ent:
+            groups[(_ses_label(ent), ent["task"], ent.get("acq", ""))].append(rel)
+    out: dict[tuple, list[str]] = {}
+    for key, rels in groups.items():
+        step = max(1, len(rels) // EVENTS_PER_TASK)
+        texts = []
+        for rel in rels[::step][:EVENTS_PER_TASK]:
+            f = d / rel.replace("/", "__")
+            if not f.exists():
+                try:
+                    f.write_bytes(src.read(rel))
+                except OSError:
+                    continue
+            texts.append(f.read_text(errors="replace"))
+        out[key] = texts
+    return out
+
+
+def scan_openneuro(
+    manifests: Path, worklist: Path, fetch: bool, only: str | None = None
+) -> tuple[list[dict], list[dict]]:
+    import yaml
+
+    use = bench_use(worklist)
+    datasets, acqs = [], []
+    for mf in sorted(manifests.glob("ds[0-9]*.yaml")):
+        m = yaml.safe_load(mf.read_text())
+        ds_id = m.get("dataset_id", mf.stem)
+        if only and only.lower() not in ds_id.lower():
+            continue
+        print(f"on   {ds_id}", file=sys.stderr, flush=True)
+        sampled: dict[tuple, list[str]] = {}
+        if fetch:
+            try:
+                sampled = _sample_events(ds_id, CENSUS / "openneuro_events")
+            except Exception as e:  # offline or throttled: the manifest facts still stand
+                print(f"     events not fetched: {e}", file=sys.stderr)
+        func, mods, fields = [], set(), set()
+        for a in m.get("acquisitions") or []:
+            ent = a.get("entities") or {}
+            ses = _ses_label({k: str(v) for k, v in ent.items()})
+            task, acqn = str(ent.get("task", "")), str(ent.get("acq", ""))
+            suffix = a.get("suffix", "")
+            mods.add(suffix)
+            if a.get("field_T"):
+                fields.add(a["field_T"])
+            row = {
+                "key": f"openneuro:{ds_id}|{a.get('id')}",
+                "study": ds_id, "host": "openneuro", "ses_label": ses, "datatype": "func",
+                "suffix": suffix, "task": task, "acq": acqn, "dir": ent.get("dir", ""),
+                "n_sub": a.get("n_subjects"), "n_runs": a.get("n_runs"),
+                "echoes": len(a.get("te_ms") or []) if len(a.get("te_ms") or []) > 1 else "",
+                "parts": "phase" if "phase" in (a.get("offers") or []) else "",
+                "vols_median": a.get("n_vols"), "vox_mm": "x".join(map(str, a.get("voxel_mm") or [])),
+                "matrix": "x".join(map(str, a.get("matrix") or [])), "tr_s": a.get("tr_s"),
+                "te_ms": a.get("te_ms"), "mb": a.get("multiband"),
+                "inplane_accel": a.get("inplane_accel"), "pe_dir": a.get("pe_dir"),
+                "field_T": a.get("field_T"),
+                "scanner": " ".join(str(a[k]) for k in ("manufacturer", "model") if a.get(k)),
+                "events_files": a.get("n_runs_events"), "physio_files": a.get("n_runs_physio"),
+                "acq_type": a.get("acq_type"), "gb": a.get("gb"),
+                "offers": a.get("offers"), "bids": True, "sample": a.get("sampled"),
+            }  # fmt: skip
+            if task and suffix in FUNC_SUFFIX - {"sbref"}:
+                texts = sampled.get((ses, task, acqn)) or [
+                    t
+                    for (_s, tk, aq), ts in sampled.items()
+                    if (tk, aq) == (task, acqn)
+                    for t in ts
+                ]  # a manifest acquisition without a session spans all of them
+                if not texts:  # events often omit the acq- label their bold files carry
+                    texts = [t for (_s, tk, _aq), ts in sampled.items() if tk == task for t in ts]
+                if texts:
+                    row.update(design_texts(texts))
+                    row["design_sampled_files"] = len(texts)
+                func.append(row)
+            acqs.append(row)
+        cur = m.get("curated") or {}
+        datasets.append({
+            "key": f"openneuro:{ds_id}", "name": ds_id, "host": "openneuro",
+            "path": (m.get("source") or {}).get("uri", ""), "level": "raw",
+            "title": m.get("name", ""), "license": m.get("license", ""),
+            "n_sub": m.get("n_subjects"), "size_gb": m.get("gb_total"),
+            "n_func_runs": sum(int(r["n_runs"] or 0) for r in func),
+            "tasks": {r["task"] for r in func if r["task"]},
+            "runs_per_task": ";".join(f"{t}:{n}" for t, n in sorted(_runs_per_task(func).items())),
+            "modalities": mods | set((m.get("anat") or {}).keys()) | set((m.get("fmap") or {}).keys()),
+            "field_T": fields, "offers": m.get("offers"),
+            "multiecho": any(r["echoes"] for r in func),
+            "phase": "phase" in (m.get("offers") or []),
+            "events": any(r["events_files"] for r in func),
+            "physio": any(r["physio_files"] for r in func),
+            "derivatives_online": m.get("derivatives"),
+            "bench_use": use.get(ds_id, ""),
+            "curated_exclusions": ";".join(str(x) for x in (cur.get("exclude") or [])) if isinstance(cur, dict) else "",
+            "origin": "openneuro", "useful": "yes",
+            "newest": m.get("census_date", ""),
+        })  # fmt: skip
+    return datasets, acqs
+
+
 # -- merge + write ------------------------------------------------------------------------
 
 
-def merge(path: Path, rows: list[dict]) -> list[dict]:
+def merge(path: Path, rows: list[dict], partial: bool = False) -> list[dict]:
     old = {}
     if path.exists():
         with path.open() as f:
@@ -542,6 +708,9 @@ def merge(path: Path, rows: list[dict]) -> list[dict]:
                     r[h] = prev[h]
         out.append(r)
     for r in old.values():  # gone from disk: kept, marked, so hand notes are not lost
+        if partial:  # not scanned this time (-only, or another roots file): untouched
+            out.append(r)
+            continue
         r["level"] = (
             r.get("level", "") + " (missing)" if "missing" not in r.get("level", "") else r["level"]
         )
@@ -612,6 +781,11 @@ def main(argv=None) -> int:
     p.add_argument("-wiki", type=Path, help="Write the markdown summary here.")
     p.add_argument("-only", help="Only studies whose name contains this (quick test).")
     p.add_argument(
+        "-no_fetch",
+        action="store_true",
+        help="OpenNeuro rows from the manifests only; no events sampled from the bucket.",
+    )
+    p.add_argument(
         "-render",
         action="store_true",
         help="No scan: re-apply aliases.tsv to the CSVs and rewrite -wiki (after hand edits).",
@@ -649,6 +823,15 @@ def main(argv=None) -> int:
                 if row := scan_freesurfer(host, study, raw_subjects):
                     print(f"fs   {study}", file=sys.stderr, flush=True)
                     datasets.append(row)
+        if level == "openneuro":
+            if args.only and not args.only.lower().startswith("ds"):
+                continue
+            rows_ds, rows_acq = scan_openneuro(
+                root, root.parent / "worklist.sqlite", not args.no_fetch, args.only
+            )
+            datasets += rows_ds
+            acqs += rows_acq
+            continue
         if level == "processed":
             for study, d, pipe in find_outputs(root):
                 if args.only and args.only.lower() not in study.lower():
@@ -656,8 +839,9 @@ def main(argv=None) -> int:
                 print(f"proc {d}", file=sys.stderr, flush=True)
                 datasets.append(scan_output(host, root, study, d, pipe, raw_by_name))
     datasets = [apply_aliases(r, aliases(CENSUS / "aliases.tsv")) for r in datasets]
-    datasets = merge(CENSUS / "datasets.csv", datasets)
-    acqs = merge(CENSUS / "acquisitions.csv", acqs)
+    partial = bool(args.only) or args.roots != CENSUS / "roots.tsv"
+    datasets = merge(CENSUS / "datasets.csv", datasets, partial)
+    acqs = merge(CENSUS / "acquisitions.csv", acqs, partial)
     write_csv(CENSUS / "datasets.csv", datasets, ["name", "level", "pipeline", "host", "path"])
     write_csv(
         CENSUS / "acquisitions.csv", acqs, ["study", "ses_label", "datatype", "suffix", "task"]
