@@ -2,8 +2,9 @@
 
 A unit is one session: every run of one task (up to MAX_RUNS), motion corrected with
 ffs_moco to one base volume so the runs line up, then fitted by GLMsingle in one call and
-by the three ffs tools in sequence. GLMsingle's stage banners split its wall time into the
-same three parts (assets/run_glmsingle_python.py).
+by ffs_single in one call (ffs_hrfopt -> ffs_denoise -> ffs_ridge in one process). Both
+report the same three stage times (GLMsingle's from its stage banners,
+assets/run_glmsingle_python.py; ffs_single's from its timings file).
 
 Both sides get the same design: per-run events TSVs written here with onsets snapped to
 the TR grid and every trial given the session's stimulus duration (GLMsingle takes one
@@ -202,17 +203,17 @@ def score(ref: Path, ffs: Path, runs: list[Path], mask: Path) -> dict[str, float
                                   "fov_share": float(fov.sum() / max(brain.sum(), 1))}  # fmt: skip
 
     gi = load(ref / "hrf_index_B.nii.gz")[fov]
-    fi = load(Path(f"{ffs}/hrfopt_hrf_index.nii.gz"))
+    fi = load(Path(f"{ffs}_hrfopt_hrf_index.nii.gz"))
     fi = (fi[..., 0] if fi.ndim == 4 else fi)[fov] - 1
     d = np.abs(gi - fi)
     m["hrf_same"] = float(np.mean(d == 0))
     m["hrf_within1"] = float(np.mean(d <= 1))
     m["r2_b_r"] = _pearson(
-        load(ref / "r2_B.nii.gz")[fov], load(Path(f"{ffs}/hrfopt_insample_r2.nii.gz"))[fov]
+        load(ref / "r2_B.nii.gz")[fov], load(Path(f"{ffs}_hrfopt_insample_r2.nii.gz"))[fov]
     )
 
     pc_ref = int((ref / "pcnum.txt").read_text().split()[0])
-    meta = json.loads(Path(f"{ffs}/denoise_denoise_metadata.json").read_text())
+    meta = json.loads(Path(f"{ffs}_denoise_denoise_metadata.json").read_text())
     pc_ffs = next(
         (meta[k] for k in ("optimal_pcs", "n_pcs", "pcnum", "optimal_n_pcs") if k in meta), None
     )
@@ -220,7 +221,7 @@ def score(ref: Path, ffs: Path, runs: list[Path], mask: Path) -> dict[str, float
     m["pcnum_ffs"] = None if pc_ffs is None else float(pc_ffs)
     m["pcnum_absdiff"] = None if pc_ffs is None else float(abs(pc_ref - int(pc_ffs)))
     gp = load(ref / "noisepool.nii.gz") > 0
-    fp = load(Path(f"{ffs}/denoise_noise_pool_mask.nii.gz")) > 0
+    fp = load(Path(f"{ffs}_denoise_noise_pool_mask.nii.gz")) > 0
     m["noisepool_dice"] = float(2 * (gp & fp).sum() / max(gp.sum() + fp.sum(), 1))
 
     for t, g, f in (
@@ -229,7 +230,7 @@ def score(ref: Path, ffs: Path, runs: list[Path], mask: Path) -> dict[str, float
         ("d", "betas_D", "ridge_single_trial_betas"),
     ):
         G = load(ref / f"{g}.nii.gz")[fov]
-        F = load(Path(f"{ffs}/{f}.nii.gz"))[fov]
+        F = load(Path(f"{ffs}_{f}.nii.gz"))[fov]
         if G.shape != F.shape:
             m[f"trials_mismatch_{t}"] = float(F.shape[-1] - G.shape[-1])
             continue
@@ -248,7 +249,7 @@ def score(ref: Path, ffs: Path, runs: list[Path], mask: Path) -> dict[str, float
         m[f"beta_scale_{t}"] = float(np.median((G * F).sum(1)[ok] / ff[ok]))
         del G, F, Gz, Fz, Gc, Fc
     gf = load(ref / "fracvalue_D.nii.gz")[fov]
-    fv = load(Path(f"{ffs}/ridge_optimal_frac.nii.gz"))[fov]
+    fv = load(Path(f"{ffs}_ridge_optimal_frac.nii.gz"))[fov]
     m["frac_r"] = _pearson(gf, fv)
     m["frac_same"] = float(np.mean(np.abs(gf - fv) <= 0.026))  # one 0.05 grid step / 2
     return m
@@ -266,11 +267,11 @@ class GlmsingleCheck(Check):
         summary="Single-trial betas on a whole session (runs motion corrected to one base): "
         "ffs_hrfopt, ffs_denoise and ffs_ridge against GLMsingle's types B, C and D, same "
         "design, drift order and unscaled data; judged inside the field of view of every run.",
-        tools={"ref": "GLMsingle (Python)", "ffs": "ffs_hrfopt + ffs_denoise + ffs_ridge"},
+        tools={"ref": "GLMsingle (Python)", "ffs": "ffs_single (hrfopt, denoise, ridge)"},
         timing={"ref_hrf": "GLMsingle type B", "ffs_hrfopt": "ffs_hrfopt",
                 "ref_denoise": "GLMsingle GLMdenoise + type C", "ffs_denoise": "ffs_denoise",
                 "ref_ridge": "GLMsingle type D", "ffs_ridge": "ffs_ridge",
-                "ref": "GLMsingle (all)", "ffs": "ffs (three tools)"},
+                "ref": "GLMsingle (all)", "ffs": "ffs_single (all)"},
         references=("ref", "ref_hrf", "ref_denoise", "ref_ridge"),
         metrics=(
             Metric("reference.hrf_same", "HRF choice, same as GLMsingle (share of voxels)", better="higher"),
@@ -285,7 +286,8 @@ class GlmsingleCheck(Check):
         ),
         speedup=(("ffs_hrfopt", "ref_hrf"), ("ffs_denoise", "ref_denoise"), ("ffs_ridge", "ref_ridge"), ("ffs", "ref")),
         difficulty=("reference.n_trials", "trials"),
-        code=("fastfuncstuff.cli.hrfopt", "fastfuncstuff.cli.denoise", "fastfuncstuff.cli.ridge",
+        code=("fastfuncstuff.cli.single", "fastfuncstuff.cli.hrfopt", "fastfuncstuff.cli.denoise",
+              "fastfuncstuff.cli.ridge",
               "fastfuncstuff.benchmark.checks.glmsingle"),
     )  # fmt: skip
 
@@ -436,19 +438,16 @@ class GlmsingleCheck(Check):
         common = ["-input", *map(str, runs), "-events", *map(str, ev_files), "-tr", f"{tr:g}"]
         if len(degs) == 1:
             common += ["-polort", str(degs.pop())]
-        dev = ["-device", device]
-        t_h = timed(["ffs_hrfopt", *common, "-prefix", str(ffs / "hrfopt"), "-hrf_mode", "library",
-                     "-select", "full", "-single_trials", *dev], work, log, timeout_s=self.timeout_s)  # fmt: skip
-        t_d = timed(["ffs_denoise", *common, "-prefix", str(ffs / "denoise"), "-single_trials",
-                     "-hrf_opt", str(ffs / "hrfopt"), "-cv_metric", "sse", "-pcstop", "1.05",
-                     "-max_comps", "10", "-brainthresh", "99", "0.1", *dev],
-                    work, log, timeout_s=self.timeout_s)  # fmt: skip
-        t_r = timed(["ffs_ridge", *common, "-prefix", str(ffs / "ridge"), "-single_trials",
-                     "-cv_metric", "sse", "-hrf_opt", str(ffs / "hrfopt"), "-denoise",
-                     str(ffs / "denoise"), "-autoscale", *dev], work, log, timeout_s=self.timeout_s)  # fmt: skip
+        stem = ffs / "single"
+        # One call, as GLMsingle is one call; its stage times come from ffs_single's own
+        # timings file, the total is the command's wall time (process start included).
+        t_all = timed([sys.executable, "-m", "fastfuncstuff.cli.single", *common, "-prefix",
+                       str(stem), "-device", device], work, log, timeout_s=self.timeout_s)  # fmt: skip
+        st = json.loads(Path(f"{stem}_timings.json").read_text())
         d0, th = device.split(",")[0], ffs_threads(device)
-        res.timings += [("ffs_hrfopt", d0, t_h, th), ("ffs_denoise", d0, t_d, th),
-                        ("ffs_ridge", d0, t_r, th), ("ffs", d0, t_h + t_d + t_r, th)]  # fmt: skip
+        res.timings += [("ffs_hrfopt", d0, float(st["hrfopt"]), th),
+                        ("ffs_denoise", d0, float(st["denoise"]), th),
+                        ("ffs_ridge", d0, float(st["ridge"]), th), ("ffs", d0, t_all, th)]  # fmt: skip
 
         metrics: dict[str, float | None] = {
             "n_runs": float(len(runs)), "n_trials": float(design.n_trials),
@@ -456,9 +455,9 @@ class GlmsingleCheck(Check):
             "lock_share": design.lock_share, "tr_s": tr,
         }  # fmt: skip
         if self.with_reference:
-            metrics.update(score(ref, ffs, runs, mask))
+            metrics.update(score(ref, stem, runs, mask))
         res.metrics["reference"] = metrics
-        kept = ffs / "denoise_denoise_metadata.json"
+        kept = Path(f"{stem}_denoise_denoise_metadata.json")
         res.artifacts += [(p, "regenerable") for p in ffs.iterdir() if p.is_file() and p != kept]
         res.artifacts += [(kept, "keep"), (mask, "keep"),
                           (mean, "regenerable"), (base, "regenerable"), (log, "keep")]  # fmt: skip
