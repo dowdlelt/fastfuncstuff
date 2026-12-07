@@ -70,6 +70,9 @@ class ComplexDecompositionResult:
     rotation: str | None = None
     tr: float = 1.0
     dominant_freq_hz: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.float64))
+    # Exact closed-form fraction of each component's variance in the quadrature (phase-lagged)
+    # part after optimal global phase rotation: 0 = pure standing wave, 0.5 = pure traveling wave.
+    phase_r2_share: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.float64))
     n_iter: int = 0
     converged: bool = True
     depth_propagation: DepthPropagationResult | None = None
@@ -252,6 +255,30 @@ def complex_promax(
     return rotated, t_mat.to(loadings_fk.device).to(loadings_fk.dtype)
 
 
+def compute_phase_r2_share(loadings: np.ndarray) -> np.ndarray:
+    """Exact fraction of each component's variance explained by spatial phase lags.
+
+    Rotates each complex loading ``a_k`` by the optimal global phase
+    ``theta_0 = 0.5 * angle(sum(a_k^2))`` maximizing the zero-lag standing-wave
+    energy ``sum(Re(a_k e^{-i theta_0})^2)``. The remaining imaginary energy
+    ``sum(Im(a_k e^{-i theta_0})^2) / sum(|a_k|^2)`` lies in ``[0, 0.5]``:
+    ``0`` for a pure zero-lag standing wave and ``0.5`` for a pure circular
+    traveling wave.
+    """
+    k = int(loadings.shape[0])
+    if not np.iscomplexobj(loadings):
+        return np.zeros(k, dtype=np.float64)
+    out = np.zeros(k, dtype=np.float64)
+    for ci in range(k):
+        a = np.asarray(loadings[ci], dtype=np.complex128)
+        theta0 = 0.5 * float(np.angle(np.sum(a * a)))
+        a_rot = a * np.exp(-1j * theta0)
+        e_re = float(np.sum(np.real(a_rot) ** 2))
+        e_im = float(np.sum(np.imag(a_rot) ** 2))
+        out[ci] = e_im / max(e_re + e_im, 1e-12)
+    return out
+
+
 def _dominant_frequencies(scores: np.ndarray, tr: float) -> np.ndarray:
     """Dominant frequency (Hz) of each component timecourse ``scores (T, K)``."""
     n_t, n_k = scores.shape
@@ -329,6 +356,7 @@ def fit_cpca(
         rotation=rotate,
         tr=float(tr),
         dominant_freq_hz=_dominant_frequencies(scores_np, tr),
+        phase_r2_share=compute_phase_r2_share(loadings_np),
         n_iter=1,
         converged=True,
     )
@@ -463,6 +491,7 @@ def fit_complex_ica(
         rotation=None,
         tr=float(tr),
         dominant_freq_hz=_dominant_frequencies(scores_np, tr),
+        phase_r2_share=compute_phase_r2_share(loadings_np),
         n_iter=n_iter,
         converged=converged,
     )
@@ -549,6 +578,7 @@ def fit_tica(
         rotation=None,
         tr=float(tr),
         dominant_freq_hz=_dominant_frequencies(scores_np, tr),
+        phase_r2_share=compute_phase_r2_share(loadings_np),
         n_iter=1,
         converged=True,
     )

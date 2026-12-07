@@ -62,6 +62,34 @@ def _is_gifti(path: str) -> bool:
     return path.lower().endswith(".gii")
 
 
+def _parse_comp_selector(spec: str, n_comps: int) -> list[int]:
+    """Parse a component selector into 0-based indices.
+
+    Accepts a single integer count ``"5"`` (top 5: ``[0, 1, 2, 3, 4]``) or an
+    explicit 1-based comma/range list like ``"1,3,8"`` or ``"2..5"``.
+    """
+    s = str(spec).strip()
+    if s.isdigit():
+        return list(range(min(int(s), n_comps)))
+    out: list[int] = []
+    for part in s.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ".." in part or "-" in part:
+            sep = ".." if ".." in part else "-"
+            a_s, b_s = part.split(sep, 1)
+            a, b = int(a_s), int(b_s)
+            for idx1 in range(min(a, b), max(a, b) + 1):
+                if 1 <= idx1 <= n_comps and (idx1 - 1) not in out:
+                    out.append(idx1 - 1)
+        else:
+            idx1 = int(part)
+            if 1 <= idx1 <= n_comps and (idx1 - 1) not in out:
+                out.append(idx1 - 1)
+    return out
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = FfsArgumentParser(prog="ffs_plexica", description=__doc__, formatter_class=FfsHelpFormatter)
 
@@ -185,6 +213,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "-no_plot", dest="plot", action="store_false", help="Disable PNG figure output."
     )
     viz.add_argument(
+        "-plots",
+        nargs="+",
+        choices=("all", "summary", "cards", "depths"),
+        default=["all"],
+        help="Which figure subsets to generate when -plot is on: all (default), summary, cards, depths.",
+    )
+    viz.add_argument(
         "-movie",
         action="store_true",
         default=False,
@@ -192,9 +227,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     viz.add_argument(
         "-movie_comps",
-        type=int,
-        default=3,
-        help="Number of top components to render as phase-delay movies (default: 3).",
+        type=str,
+        default="3",
+        help="Components to render as wave movies: count (e.g. '3') or 1-based list/range (e.g. '1,3,8' or '2..5').",
     )
     viz.add_argument(
         "-movie_frames",
@@ -211,9 +246,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     viz.add_argument(
         "-plot_comps",
-        type=int,
-        default=5,
-        help="Number of top components to render as full Magnitude+Phase+Timecourse+FFT cards (default: 5).",
+        type=str,
+        default="5",
+        help="Components to render as full Magnitude+Phase+Timecourse+FFT cards: count ('5') or 1-based list ('1,3,8').",
     )
     viz.add_argument(
         "-views",
@@ -451,12 +486,16 @@ def main(argv: list[str] | None = None) -> int:
             phase_spread.append(0.0)
 
     # Save summary JSON.
+    phase_r2 = (
+        res.phase_r2_share.tolist() if res.phase_r2_share.size else [0.0] * res.loadings.shape[0]
+    )
     summary = {
         "method": res.method,
         "rotation": res.rotation,
         "n_components": int(res.loadings.shape[0]),
         "tr": tr,
         "explained_variance_ratio": res.explained_variance_ratio.tolist(),
+        "phase_r2_share": [round(float(v), 4) for v in phase_r2],
         "dominant_freq_hz": res.dominant_freq_hz.tolist(),
         "phase_spread": phase_spread,
         "converged": res.converged,
@@ -470,6 +509,11 @@ def main(argv: list[str] | None = None) -> int:
         json.dump(summary, fh, indent=2)
 
     # Visuals & movies.
+    plot_sets = set(args.plots)
+    want_summary = "all" in plot_sets or "summary" in plot_sets
+    want_cards = "all" in plot_sets or "cards" in plot_sets
+    want_depths = "all" in plot_sets or "depths" in plot_sets
+
     if args.plot:
         from fastfuncstuff.viz.dfc_plots import (
             plot_plexica_summary,
@@ -478,15 +522,17 @@ def main(argv: list[str] | None = None) -> int:
             render_depth_strip_figure,
         )
 
-        p_sum = plot_plexica_summary(res, f"{prefix}_summary.png")
-        print(f"  Wrote summary figure: {p_sum}")
-        n_plot = min(int(args.plot_comps), res.loadings.shape[0])
+        if want_summary:
+            p_sum = plot_plexica_summary(res, f"{prefix}_summary.png")
+            print(f"  Wrote summary figure: {p_sum}")
 
-        if depth_data is not None and hemispheres is not None:
+        plot_indices = _parse_comp_selector(args.plot_comps, res.loadings.shape[0])
+
+        if depth_data is not None and hemispheres is not None and (want_cards or want_depths):
             unpacked_mag = depth_data.unpack_vertex_depth(res.magnitude)
             unpacked_ph = depth_data.unpack_vertex_depth(res.phase)
             dp = res.depth_propagation
-            for ci in range(n_plot):
+            for ci in plot_indices:
                 mid_d = depth_data.n_depths // 2
                 mag_h = {h: arr[:, mid_d, ci] for h, arr in unpacked_mag.items()}
                 ph_h = {h: arr[:, mid_d, ci] for h, arr in unpacked_ph.items()}
@@ -499,21 +545,22 @@ def main(argv: list[str] | None = None) -> int:
                         for info in depth_data.hemis
                     }
                 tag = f" [{dp.classification[ci]}]" if dp is not None else ""
-                render_complex_surface_figure(
-                    hemispheres,
-                    mag_h,
-                    ph_h,
-                    f"{prefix}_comp{ci + 1:02d}_surface.png",
-                    title=(
-                        f"Component {ci + 1} ({res.explained_variance_ratio[ci] * 100:.1f}% var | "
-                        f"phase spread={phase_spread[ci]:.2f}){tag}"
-                    ),
-                    views=args.views,
-                    lag_slope_by_hemi=lag_h,
-                    score_k=res.scores[:, ci],
-                    tr=tr,
-                )
-                if depth_data.n_depths >= 2:
+                if want_cards:
+                    render_complex_surface_figure(
+                        hemispheres,
+                        mag_h,
+                        ph_h,
+                        f"{prefix}_comp{ci + 1:02d}_surface.png",
+                        title=(
+                            f"Component {ci + 1} ({res.explained_variance_ratio[ci] * 100:.1f}% var | "
+                            f"phase R² share={phase_r2[ci] * 100:.1f}%){tag}"
+                        ),
+                        views=args.views,
+                        lag_slope_by_hemi=lag_h,
+                        score_k=res.scores[:, ci],
+                        tr=tr,
+                    )
+                if want_depths and depth_data.n_depths >= 2:
                     mag_vd = {h: arr[:, :, ci] for h, arr in unpacked_mag.items()}
                     ph_vd = {h: arr[:, :, ci] for h, arr in unpacked_ph.items()}
                     render_depth_strip_figure(
@@ -524,10 +571,10 @@ def main(argv: list[str] | None = None) -> int:
                         f"{prefix}_comp{ci + 1:02d}_depths.png",
                         title=f"Component {ci + 1} Across Cortical Depths",
                     )
-        elif vol_img is not None and vol_mask is not None:
+        elif vol_img is not None and vol_mask is not None and want_cards:
             v_mag = np.zeros(vol_img.shape[:3], dtype=np.float32)
             v_ph = np.zeros(vol_img.shape[:3], dtype=np.float32)
-            for ci in range(n_plot):
+            for ci in plot_indices:
                 v_mag.fill(0.0)
                 v_ph.fill(0.0)
                 v_mag[vol_mask] = res.magnitude[ci]
@@ -542,15 +589,15 @@ def main(argv: list[str] | None = None) -> int:
                     tr=tr,
                     title=(
                         f"Component {ci + 1} ({res.explained_variance_ratio[ci] * 100:.1f}% var | "
-                        f"dom={res.dominant_freq_hz[ci]:.3f} Hz | phase spread={phase_spread[ci]:.2f})"
+                        f"phase R² share={phase_r2[ci] * 100:.1f}% | dom={res.dominant_freq_hz[ci]:.3f} Hz)"
                     ),
                 )
 
     if args.movie and np.iscomplexobj(res.loadings):
         from fastfuncstuff.viz.dfc_plots import render_phase_wave_movie
 
-        n_mov = min(int(args.movie_comps), res.loadings.shape[0])
-        for ci in range(n_mov):
+        movie_indices = _parse_comp_selector(args.movie_comps, res.loadings.shape[0])
+        for ci in movie_indices:
             frames, angles = reconstruct_phase_cycle(res.loadings[ci], n_frames=args.movie_frames)
             if depth_data is not None and hemispheres is not None:
                 mid_d = depth_data.n_depths // 2

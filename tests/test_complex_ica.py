@@ -215,3 +215,19 @@ def test_cortical_depth_data_pack_unpack_roundtrip() -> None:
     assert unpacked["rh"].shape == (5, 3, 2)
     assert np.all(unpacked["lh"][2] == 0)
     assert np.all(unpacked["rh"][1] == 0)
+
+
+def test_phase_r2_share_distinguishes_standing_vs_traveling_wave() -> None:
+    """Zero-lag standing wave has phase_r2_share ~ 0; full 2*pi traveling wave has ~ 0.5."""
+    n_v, n_t = 60, 200
+    t = np.arange(n_t, dtype=np.float64)
+    # 1) Pure standing wave (all voxels in phase).
+    standing = np.cos(2.0 * np.pi * 0.05 * t)[None, :].repeat(n_v, axis=0).astype(np.float32)
+    res_stand = fit_cpca(standing, n_components=1, device=torch.device("cpu"))
+    assert res_stand.phase_r2_share[0] < 0.02
+
+    # 2) Pure circular traveling wave spanning [0, 2*pi).
+    phi = np.linspace(0.0, 2.0 * np.pi, n_v, endpoint=False)
+    traveling = np.cos(2.0 * np.pi * 0.05 * t[None, :] - phi[:, None]).astype(np.float32)
+    res_trav = fit_cpca(traveling, n_components=1, device=torch.device("cpu"))
+    assert res_trav.phase_r2_share[0] > 0.45

@@ -307,6 +307,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "-no_plot", dest="plot", action="store_false", help="Disable PNG figure output."
     )
     viz.add_argument(
+        "-plots",
+        nargs="+",
+        choices=("all", "dashboard", "surfaces", "contrast"),
+        default=["all"],
+        help="Which figure subsets to generate when -plot is on: all (default), dashboard, surfaces, contrast.",
+    )
+    viz.add_argument(
         "-movie",
         action="store_true",
         default=False,
@@ -523,13 +530,19 @@ def main(argv: list[str] | None = None) -> int:
     with open(f"{prefix}_summary.json", "w") as fh:
         json.dump(summary, fh, indent=2)
 
+    plot_sets = set(args.plots)
+    want_dash = "all" in plot_sets or "dashboard" in plot_sets
+    want_surf = "all" in plot_sets or "surfaces" in plot_sets
+    want_contrast_plot = "all" in plot_sets or "contrast" in plot_sets
+
     if args.plot:
         from fastfuncstuff.viz.dfc_plots import plot_dynaica_dashboard, render_state_surface_gallery
 
-        dash = plot_dynaica_dashboard(res, f"{prefix}_dashboard.png")
-        print(f"  Wrote dashboard figure: {dash}")
+        if want_dash:
+            dash = plot_dynaica_dashboard(res, f"{prefix}_dashboard.png")
+            print(f"  Wrote dashboard figure: {dash}")
 
-        if hemispheres is not None and roi_labels_by_hemi is not None:
+        if want_surf and hemispheres is not None and roi_labels_by_hemi is not None:
             # Paint each state's node strength (window) or leading eigenvector (LEiDA) onto cortex.
             state_maps_by_hemi: list[dict[str, np.ndarray]] = []
             state_titles: list[str] = []
@@ -676,7 +689,7 @@ def main(argv: list[str] | None = None) -> int:
             }
             with open(f"{prefix}_taskfc_{tag}_summary.json", "w") as fh:
                 json.dump(c_sum, fh, indent=2)
-            if args.plot:
+            if args.plot and want_contrast_plot:
                 from fastfuncstuff.viz.dfc_plots import plot_task_fc_contrast
 
                 p_c = plot_task_fc_contrast(t_res, f"{prefix}_taskfc_{tag}.png", alpha=args.alpha)
@@ -821,7 +834,7 @@ def main(argv: list[str] | None = None) -> int:
         with open(f"{prefix}_taskfc_summary.json", "w") as fh:
             json.dump(tfc_summary, fh, indent=2)
 
-        if args.plot:
+        if args.plot and want_contrast_plot:
             from fastfuncstuff.viz.dfc_plots import plot_task_fc_contrast
 
             p_tfc = plot_task_fc_contrast(t_res, f"{prefix}_taskfc_contrast.png", alpha=args.alpha)
