@@ -3338,52 +3338,62 @@ def main():
             # Collect all betas: (n_pc_counts, n_voxels, n_trials) on CPU
             all_st_betas = torch.zeros(n_pc_counts, n_voxels_st, n_trials_st)
 
-            pc_range = range(n_pc_counts)
-            for n_pcs in tqdm(pc_range, desc="  Fitting PC counts", disable=not args.verb >= 1):
-                # Build nuisance: polynomials + first n_pcs per run
-                nuisance_blocks = []
+            # Every PC count's single-trial betas. The nuisance sets are nested (one more
+            # component per run each count), so they come from one fit per HRF group plus
+            # rank-one updates (glm/nested_nuisance.py); an ill-conditioned design falls
+            # back to refitting each count.
+            from fastfuncstuff.glm.nested_nuisance import betas_over_nested_nuisance
+
+            def _refit(n_pcs: int, design_2d: torch.Tensor, rows) -> torch.Tensor:
+                blocks = []
                 for run_idx in range(n_runs):
                     run_nuisance = nuisance_per_run[run_idx]
                     if n_pcs > 0:
-                        pcs = noise_pcs_per_run[run_idx][:, :n_pcs]
-                        run_nuisance = torch.cat([run_nuisance, pcs], dim=1)
-                    nuisance_blocks.append(run_nuisance)
-                nuisance_design = torch.block_diag(*nuisance_blocks)
-
-                # Fit GLM and extract single-trial betas
-                if not per_voxel_st:
-                    # Standard 2D path
-                    full_design = torch.cat([st_design, nuisance_design], dim=1)
-                    task_indices = list(range(st_design.shape[1]))  # trials + stim vectors
-                    glm_results = fit_glm(
-                        cv_data,
-                        full_design,
-                        tr=args.tr,
-                        max_poly_degree=-1,  # block-diag nuisance already has per-run constants
-                        device=device,
-                        verbose=False,
-                        task_indices=task_indices,
-                    )
-                    assert glm_results.betas is not None  # set by fit_glm above
-                    all_st_betas[n_pcs] = glm_results.betas[:, :n_trials_st].cpu()
-                else:
-                    # Per-voxel HRF path: group by HRF index
-                    task_indices = list(range(n_trials_st + n_stim_vec_cols))
-                    for hrf_idx in unique_hrfs:
-                        voxel_mask = hrf_indices_dev == hrf_idx
-                        group_design_2d = st_design[hrf_idx]  # (n_tp, n_trials + n_vec)
-                        full_design = torch.cat([group_design_2d, nuisance_design], dim=1)
-                        glm_results = fit_glm(
-                            cv_data[voxel_mask],
-                            full_design,
-                            tr=args.tr,
-                            max_poly_degree=-1,  # block-diag nuisance has per-run constants
-                            device=device,
-                            verbose=False,
-                            task_indices=task_indices,
+                        run_nuisance = torch.cat(
+                            [run_nuisance, noise_pcs_per_run[run_idx][:, :n_pcs]], dim=1
                         )
-                        assert glm_results.betas is not None  # set by fit_glm above
-                        all_st_betas[n_pcs, voxel_mask] = glm_results.betas[:, :n_trials_st].cpu()
+                    blocks.append(run_nuisance)
+                full_design = torch.cat([design_2d, torch.block_diag(*blocks)], dim=1)
+                glm_results = fit_glm(
+                    cv_data if rows is None else cv_data[rows],
+                    full_design,
+                    tr=args.tr,
+                    max_poly_degree=-1,  # block-diag nuisance already has per-run constants
+                    device=device,
+                    verbose=False,
+                    task_indices=list(range(design_2d.shape[1])),  # trials + stim vectors
+                )
+                assert glm_results.betas is not None  # set by fit_glm above
+                return glm_results.betas[:, :n_trials_st].cpu()
+
+            groups = (
+                [(st_design[h], hrf_indices_dev == h) for h in unique_hrfs]
+                if per_voxel_st
+                else [(st_design, None)]
+            )
+            n_refit = 0
+            for design_2d, rows in tqdm(
+                groups, desc="  Fitting PC counts", disable=not args.verb >= 1
+            ):
+                betas = betas_over_nested_nuisance(
+                    cv_data if rows is None else cv_data[rows],
+                    design_2d,
+                    nuisance_per_run,
+                    noise_pcs_per_run,
+                    run_starts,
+                    n_pc_counts,
+                    n_trials_st,
+                    device=device,
+                )
+                if betas is None:
+                    n_refit += 1
+                    betas = torch.stack([_refit(n, design_2d, rows) for n in range(n_pc_counts)])
+                if rows is None:
+                    all_st_betas[:] = betas
+                else:
+                    all_st_betas[:, rows.cpu()] = betas
+            if n_refit:
+                print(f"  {n_refit} HRF group(s) refit per count (ill-conditioned design)")
 
             # Batch beta-space CV across all PC counts at once
             print("  Computing beta-space CV R² for all PC counts (batch)...")

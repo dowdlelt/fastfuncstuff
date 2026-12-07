@@ -30,7 +30,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_decompose": "1.0.0",
     "ffs_deconvolve": "1.0.0",
     "ffs_denoisatorial": "1.0.0",
-    "ffs_denoise": "2.0.0",
+    "ffs_denoise": "2.0.1",
     "ffs_design_spec": "1.0.0",
     "ffs_fc": "1.0.0",
     "ffs_fitbasis": "1.0.0",
