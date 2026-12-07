@@ -2243,3 +2243,27 @@ def test_auto_cost_recovers_a_shift_on_an_inverted_contrast_pair():
                             autocrop=False, adam_iters_2x=40, adam_iters_1x=60, verb=0)  # fmt: skip
     matrix, _ = allineate(base, source, config=cfg)
     assert abs(float(matrix[0, 3]) - 2.0) < 0.6  # base voxel -> source voxel: x + 2
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+def test_blok_segment_sums_match_cpu_and_repeat():
+    """CUDA blok sums are segment reductions over points sorted by blok: the same value
+    as the CPU's index_add, and bit-identical run to run (atomics were not)."""
+    from fastfuncstuff.processing.cost_blok import (
+        assign_bloks_points,
+        local_pearson_value_batched_prepared,
+        prepare_local_pearson_batched,
+    )
+
+    g = torch.Generator().manual_seed(1)
+    coords = torch.rand(20000, 3, generator=g) * 60.0
+    base = torch.rand(20000, generator=g)
+    warped = base[None] * torch.linspace(-1, 1, 7)[:, None] + 0.3 * torch.rand(7, 20000, generator=g)
+    vals = {}
+    for dev in ("cpu", "cuda"):
+        bs = assign_bloks_points(coords.to(dev), "tohd", 6.0, device=torch.device(dev))
+        prep = prepare_local_pearson_batched(base.to(dev), None, bs)
+        vals[dev] = [local_pearson_value_batched_prepared(prep, warped.to(dev)) for _ in range(3)]
+    assert all(torch.equal(v, vals["cuda"][0]) for v in vals["cuda"])
+    torch.testing.assert_close(vals["cuda"][0].cpu(), vals["cpu"][0], rtol=1e-4, atol=1e-5)

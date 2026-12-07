@@ -385,6 +385,20 @@ class BatchedLocalPearsonBase:
     count: Tensor
     score_weight: Tensor
     blokset: BlokSet
+    # CUDA: points pre-sorted by blok, so every blok sum is a segment reduction --
+    # deterministic, and 2x faster than index_add's atomics (whose float order changes
+    # every run, which flipped near-tied coarse candidates). ``gather`` reads the
+    # warped values in that order; ``lengths`` are the per-blok point counts.
+    gather: Tensor | None = None
+    lengths: Tensor | None = None
+
+
+def _segment_sum(vals: Tensor, lengths: Tensor) -> Tensor:
+    """Sums of consecutive runs of ``lengths`` along the last axis of ``vals``."""
+    if vals.dim() == 1:
+        return torch.segment_reduce(vals, "sum", lengths=lengths)
+    lens = lengths.expand(*vals.shape[:-1], -1).contiguous()
+    return torch.segment_reduce(vals, "sum", lengths=lens, axis=vals.dim() - 1)
 
 
 def prepare_local_pearson_batched(
@@ -396,12 +410,24 @@ def prepare_local_pearson_batched(
     device = base.device
     idx = blokset.index.to(device)
     valid = idx >= 0
-    bi = idx[valid]
-    b = base.reshape(-1)[valid]
-    w = torch.ones_like(b) if weight is None else weight.reshape(-1)[valid]
     nblok = blokset.nblok
+    gather = lengths = None
+    if device.type == "cuda":
+        pos = valid.nonzero().squeeze(1)
+        order = torch.argsort(idx[pos], stable=True)
+        gather = pos[order]
+        bi = idx[gather]
+        lengths = torch.bincount(bi, minlength=nblok)
+        b = base.reshape(-1)[gather]
+        w = torch.ones_like(b) if weight is None else weight.reshape(-1)[gather]
+    else:
+        bi = idx[valid]
+        b = base.reshape(-1)[valid]
+        w = torch.ones_like(b) if weight is None else weight.reshape(-1)[valid]
 
     def _seg(vals: Tensor) -> Tensor:
+        if lengths is not None:
+            return _segment_sum(vals, lengths)
         return torch.zeros(nblok, dtype=vals.dtype, device=device).index_add(0, bi, vals)
 
     wb = w * b
@@ -421,6 +447,8 @@ def prepare_local_pearson_batched(
         count=_seg(torch.ones_like(w)),
         score_weight=torch.ones_like(sw) if weight is None else sw,
         blokset=blokset,
+        gather=gather,
+        lengths=lengths,
     )
 
 
@@ -431,11 +459,14 @@ def local_pearson_value_batched_prepared(
 ) -> Tensor:
     """Evaluate warped candidates using prepared base-only reductions."""
     B = warped_batch.shape[0]
-    yb = warped_batch.reshape(B, -1)[:, prepared.valid]
+    flat = warped_batch.reshape(B, -1)
+    yb = flat[:, prepared.valid] if prepared.gather is None else flat[:, prepared.gather]
     wy = prepared.weight[None, :] * yb
     nblok = prepared.blokset.nblok
 
     def _seg_batch(vals: Tensor) -> Tensor:
+        if prepared.lengths is not None:
+            return _segment_sum(vals, prepared.lengths)
         return torch.zeros(B, nblok, dtype=vals.dtype, device=vals.device).index_add(
             1, prepared.blok_index, vals
         )
