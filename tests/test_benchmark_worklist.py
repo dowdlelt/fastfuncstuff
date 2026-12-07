@@ -697,3 +697,32 @@ def test_disk_reserve_shrinks_the_cache_cap_and_stops_the_run(tmp_path, monkeypa
     assert W.disk_low(tmp_path) is not None
     monkeypatch.setenv("FFS_BENCH_DISK_RESERVE_GB", str(50 / 1e9))
     assert W.disk_low(tmp_path) is None
+
+
+def test_watch_finds_roots_and_summarises_a_finished_check(tmp_path):
+    import io
+
+    from fastfuncstuff.benchmark.watch import Watch, find_worklists
+
+    hs = tmp_path / "hostsets"
+    a = Worklist(hs / "epycA" / "worklist.sqlite")
+    Worklist(hs / "epycB" / "worklist.sqlite").close()
+    a.add_units("moco", "dsA", [({"sub": f"{i}"}, []) for i in range(3)])
+    a.add_units("fwhm", "dsA", [({"sub": "0"}, [])])
+    u = a.claim_next(check="fwhm")
+    a.finish(u["id"])  # finished before the watch starts: in the table, no bar
+    assert set(find_worklists([hs])) == {"epycA", "epycB"}
+    assert set(find_worklists([hs / "epycA"])) == {"epycA"}
+
+    out = io.StringIO()
+    w = Watch([hs], out=out)
+    assert w.tick() == [] and set(w.bars) == {("epycA", "moco")}
+    for status in ("done", "done", "failed"):
+        u = a.claim_next(check="moco")
+        a.finish(
+            u["id"], status, "Traceback ...\nRuntimeError: boom" if status == "failed" else None
+        )
+    (line,) = w.tick()
+    assert "2 done, 1 failed" in line and "RuntimeError: boom" in line
+    assert w.idle() and w.tick() == []  # said once
+    w.close()

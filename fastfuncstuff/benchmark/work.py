@@ -528,6 +528,17 @@ def main(argv: list[str] | None = None) -> int:
         "unit's age (a hung tool shows here), and an ETA at the current number of workers. "
         "Read-only; safe beside a running -run.",
     )
+    act.add_argument(
+        "-watch",
+        nargs="*",
+        type=Path,
+        metavar="DIR",
+        help="Progress bars until the work is done: the -progress table of each worklist, "
+        "a bar per check with work left, a summary line as each finishes. DIR is a bench "
+        "root or a folder of them (a hostsets folder); default -root. Read-only; run it "
+        "beside the scripts that do the running.",
+    )
+    p.add_argument("-interval", type=float, default=10.0, help="Seconds between -watch polls.")
     act.add_argument("-results", metavar="CHECK", help="Print finished units of CHECK as TSV.")
     act.add_argument("-retry_failed", action="store_true", help="Return failed units to pending.")
     act.add_argument(
@@ -711,6 +722,11 @@ def main(argv: list[str] | None = None) -> int:
         counts = harvest(args.harvest_refstore, store, threads=cpu_threads())
         print(f"reference store {store}: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
         return 0
+
+    if args.watch is not None:  # read-only, and may name several roots
+        from .watch import watch
+
+        return watch(args.watch or [args.root], args.interval)
 
     from .worklist import Worklist
 
