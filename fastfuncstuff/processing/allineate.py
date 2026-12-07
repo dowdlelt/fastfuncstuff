@@ -430,6 +430,45 @@ def _recording_movie(recorder, device: torch.device):
 _pivot: ContextVar[Tensor | None] = ContextVar("_ffs_allineate_pivot", default=None)
 
 
+@contextmanager
+def _deterministic_scatter():
+    """Deterministic CUDA scatters for one alignment, then the caller's setting back.
+
+    The blok sums and joint histograms are index_add_ deposits, whose float atomics sum
+    in a different order every run. Near-tied coarse candidates then trade places and
+    the fit lands a different basin: ds002702 3534 found one of two equally scored poses
+    run to run (12-07), while the CPU repeated bit for bit. Only the choices are wrapped
+    (the start and the coarse search): there the deterministic index_add measured no
+    slower, while over the refinement it made lpc+ZZ 1.5x slower, for differences inside
+    one basin. grid_sample's backward has no deterministic CUDA kernel; it warns and did
+    not move the result."""
+    import warnings
+
+    was, warn_only = (
+        torch.are_deterministic_algorithms_enabled(),
+        torch.is_deterministic_algorithms_warn_only_enabled(),
+    )
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message=".*does not have a deterministic implementation"
+            )
+            yield
+    finally:
+        torch.use_deterministic_algorithms(was, warn_only=warn_only)
+
+
+def _deterministic(fn):
+    """``fn`` run under :func:`_deterministic_scatter`."""
+
+    def run(*args, **kwargs):
+        with _deterministic_scatter():
+            return fn(*args, **kwargs)
+
+    return run
+
+
 def _grid_centre(shape: tuple[int, ...], device: torch.device) -> Tensor:
     nz, ny, nx = shape[-3:]
     return torch.tensor([(nx - 1) / 2.0, (ny - 1) / 2.0, (nz - 1) / 2.0], device=device)
@@ -4237,10 +4276,11 @@ def _align(
         save_weight_path=None if full_to_work is not None else save_weight_path,
         force_cross_grid=full_to_work is not None,
     )
-    setup, config, other_start = _header_or_cmass_start(
-        setup, base, base_header, source_native, source_header, config, device, verb,
-        force_cross_grid=full_to_work is not None,
-    )  # fmt: skip
+    with _deterministic_scatter():
+        setup, config, other_start = _header_or_cmass_start(
+            setup, base, base_header, source_native, source_header, config, device, verb,
+            force_cross_grid=full_to_work is not None,
+        )  # fmt: skip
     if info is not None and other_start is not None:
         info["start"] = "cmass" if config.cmass else "headers"
     base_opt, source_opt, weight_opt = setup.base_opt, setup.source_opt, setup.weight_opt
@@ -4323,7 +4363,7 @@ def _align(
     elif sample is not None:
         # Blok costs: joint (translation+rotation) subsampled coarse search, at
         # full resolution (no decimation) — see _coarse_search_joint.
-        trial_params_list = _coarse_search_joint(
+        trial_params_list = _deterministic(_coarse_search_joint)(
             base_opt, source_opt, sample, ctx, config, bounds, device, verb
         )
         # The coarse pass allocates in far bigger blocks than the refinement
@@ -4360,7 +4400,7 @@ def _align(
             # Its own grid, its own centre: the two centres correspond under the
             # decimation, so scaling the translations back by ds_factor stays exact.
             with _pivot_at(base_ds.shape, device):
-                best_list = _coarse_search(
+                best_list = _deterministic(_coarse_search)(
                     base_ds,
                     source_ds,
                     weight_ds,
@@ -4380,7 +4420,7 @@ def _align(
 
             del base_ds, source_ds, weight_ds
         else:
-            best_list = _coarse_search(
+            best_list = _deterministic(_coarse_search)(
                 base_opt,
                 source_opt,
                 weight_opt,
