@@ -281,6 +281,7 @@ def render_complex_surface_figure(
     lag_slope_by_hemi: dict[str, np.ndarray] | None = None,
     score_k: np.ndarray | None = None,
     tr: float = 1.0,
+    phase_cmap: str = "twilight",
 ) -> Path:
     """Dual cortical surface figure: Magnitude + Phase (+ Depth Lag Slope) + Timecourse & FFT."""
     from fastfuncstuff.surface.render import render_figure
@@ -304,7 +305,7 @@ def render_complex_surface_figure(
     )
 
     phase_scenes = _make_hemi_scenes(
-        hemispheres, phase_by_hemi, keep_by_hemi, _cmap_lut("twilight"), -np.pi, np.pi, views
+        hemispheres, phase_by_hemi, keep_by_hemi, _cmap_lut(phase_cmap), -np.pi, np.pi, views
     )
     phase_img = np.asarray(
         render_figure(phase_scenes, views, width=width, background=(18, 18, 22)).convert("RGB")
@@ -312,7 +313,7 @@ def render_complex_surface_figure(
 
     panels = [
         ("Magnitude", mag_img, "inferno", (mag_thr, mag_hi)),
-        ("Phase (rad, + = lagging)", phase_img, "twilight", (-np.pi, np.pi)),
+        ("Phase (rad, + = lagging)", phase_img, phase_cmap, (-np.pi, np.pi)),
     ]
 
     if lag_slope_by_hemi is not None:
@@ -371,16 +372,79 @@ def render_complex_surface_figure(
     return out_path
 
 
-def _canonical_ras(vol: np.ndarray, affine: np.ndarray | None) -> np.ndarray:
-    """Reorient a 3-D volume to closest canonical RAS so Sagittal/Coronal/Axial are upright."""
+def _canonical_ras_with_affine(
+    vol: np.ndarray, affine: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reorient a 3-D volume AND its affine to closest canonical RAS."""
     if affine is None:
-        return vol
+        return vol, np.eye(4, dtype=np.float64)
     import nibabel as nib
 
-    ornt = nib.orientations.io_orientation(affine)
+    aff = np.asarray(affine, dtype=np.float64)
+    ornt = nib.orientations.io_orientation(aff)
     ras = nib.orientations.axcodes2ornt(("R", "A", "S"))
     xfm = nib.orientations.ornt_transform(ornt, ras)
-    return nib.orientations.apply_orientation(vol, xfm)
+    vol_ras = nib.orientations.apply_orientation(vol, xfm)
+    inv_aff = nib.orientations.inv_ornt_aff(xfm, vol.shape)
+    aff_ras = aff @ inv_aff
+    return vol_ras, aff_ras
+
+
+def _canonical_ras(vol: np.ndarray, affine: np.ndarray | None) -> np.ndarray:
+    """Reorient a 3-D volume to closest canonical RAS so Sagittal/Coronal/Axial are upright."""
+    return _canonical_ras_with_affine(vol, affine)[0]
+
+
+def _slice_plane_mm(
+    vol_ras: np.ndarray,
+    aff_ras: np.ndarray,
+    world_xyz: np.ndarray,
+) -> tuple[list[tuple[str, np.ndarray, tuple[float, float, float, float]]], tuple[int, int, int]]:
+    """Extract Sagittal, Coronal, and Axial 2-D slices at ``world_xyz`` (mm) with physical extents.
+
+    Each entry is ``(label, img_2d, (left_mm, right_mm, bottom_mm, top_mm))`` with
+    ``origin='lower'`` so two grids of different resolutions (e.g. 0.7 mm T1 underlay
+    and 1.6 mm EPI overlay) composite in exact millimeter space without resampling either.
+    """
+    ijk = np.linalg.solve(aff_ras[:3, :3], world_xyz - aff_ras[:3, 3])
+    nx, ny, nz = vol_ras.shape
+    cx = int(np.clip(round(float(ijk[0])), 0, nx - 1))
+    cy = int(np.clip(round(float(ijk[1])), 0, ny - 1))
+    cz = int(np.clip(round(float(ijk[2])), 0, nz - 1))
+
+    # Diagonal voxel sizes & origins in canonical RAS.
+    dx, dy, dz = float(aff_ras[0, 0]), float(aff_ras[1, 1]), float(aff_ras[2, 2])
+    ox, oy, oz = float(aff_ras[0, 3]), float(aff_ras[1, 3]), float(aff_ras[2, 3])
+    x0, x1 = ox - 0.5 * dx, ox + (nx - 0.5) * dx
+    y0, y1 = oy - 0.5 * dy, oy + (ny - 0.5) * dy
+    z0, z1 = oz - 0.5 * dz, oz + (nz - 0.5) * dz
+
+    # With origin='lower': row axis = vertical (S or A), col axis = horizontal (A or R).
+    slices = [
+        (f"Sagittal (x={world_xyz[0]:+.0f}mm)", vol_ras[cx, :, :].T, (y0, y1, z0, z1)),
+        (f"Coronal (y={world_xyz[1]:+.0f}mm)", vol_ras[:, cy, :].T, (x0, x1, z0, z1)),
+        (f"Axial (z={world_xyz[2]:+.0f}mm)", vol_ras[:, :, cz].T, (x0, x1, y0, y1)),
+    ]
+    return slices, (cx, cy, cz)
+
+
+def _ras_boxes_overlap(
+    shape_a: tuple[int, int, int],
+    aff_a: np.ndarray,
+    shape_b: tuple[int, int, int],
+    aff_b: np.ndarray,
+) -> bool:
+    """Return True if two canonical RAS volumes overlap in scanner millimeter space."""
+    for ax in range(3):
+        a0 = float(aff_a[ax, 3])
+        a1 = a0 + shape_a[ax] * float(aff_a[ax, ax])
+        b0 = float(aff_b[ax, 3])
+        b1 = b0 + shape_b[ax] * float(aff_b[ax, ax])
+        lo_a, hi_a = min(a0, a1), max(a0, a1)
+        lo_b, hi_b = min(b0, b1), max(b0, b1)
+        if hi_a < lo_b or hi_b < lo_a:
+            return False
+    return True
 
 
 def render_complex_volume_figure(
@@ -390,19 +454,23 @@ def render_complex_volume_figure(
     *,
     affine: np.ndarray | None = None,
     bg_vol: np.ndarray | None = None,
+    bg_affine: np.ndarray | None = None,
     score_k: np.ndarray | None = None,
     tr: float = 1.0,
     title: str = "Complex Component (Volume)",
     mag_percentile: float = 78.0,
+    phase_cmap: str = "twilight",
 ) -> Path:
-    """3-plane canonical RAS volume figure: Magnitude + Phase + Timecourse & FFT."""
+    """3-plane canonical RAS volume figure: Magnitude + Phase + Timecourse & FFT.
+
+    Supports a high-resolution anatomical underlay (``bg_vol`` + ``bg_affine``)
+    composited in exact scanner RAS millimeters without resampling the component map.
+    """
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    vol_mag = _canonical_ras(vol_mag, affine)
-    vol_phase = _canonical_ras(vol_phase, affine)
-    if bg_vol is not None:
-        bg_vol = _canonical_ras(bg_vol, affine)
+    vol_mag, aff_f = _canonical_ras_with_affine(vol_mag, affine)
+    vol_phase, _ = _canonical_ras_with_affine(vol_phase, affine)
 
     nz = vol_mag[vol_mag > 0]
     mag_thr = float(np.percentile(nz, mag_percentile)) if nz.size else 0.0
@@ -411,15 +479,30 @@ def render_complex_volume_figure(
         mag_hi = mag_thr + 1e-4
 
     if nz.size:
-        cx, cy, cz = [int(c) for c in np.unravel_index(int(np.argmax(vol_mag)), vol_mag.shape)]
+        pk_ijk = np.array(
+            np.unravel_index(int(np.argmax(vol_mag)), vol_mag.shape), dtype=np.float64
+        )
     else:
-        cx, cy, cz = [s // 2 for s in vol_mag.shape]
+        pk_ijk = np.array([s // 2 for s in vol_mag.shape], dtype=np.float64)
+    world_xyz = aff_f[:3, :3] @ pk_ijk + aff_f[:3, 3]
 
-    bg_norm = None
+    mag_sl, _ = _slice_plane_mm(vol_mag, aff_f, world_xyz)
+    ph_sl, _ = _slice_plane_mm(vol_phase, aff_f, world_xyz)
+
+    bg_sl = None
     if bg_vol is not None:
-        bg_pos = bg_vol[bg_vol > 0]
-        hi_bg = float(np.percentile(bg_pos, 98.5)) if bg_pos.size else 1.0
-        bg_norm = np.clip(bg_vol / max(hi_bg, 1e-6), 0.0, 1.0)
+        bg_ras, aff_b = _canonical_ras_with_affine(
+            bg_vol, bg_affine if bg_affine is not None else affine
+        )
+        if _ras_boxes_overlap(vol_mag.shape, aff_f, bg_ras.shape, aff_b):
+            bg_pos = bg_ras[bg_ras > 0]
+            hi_bg = float(np.percentile(bg_pos, 98.5)) if bg_pos.size else 1.0
+            bg_norm = np.clip(bg_ras / max(hi_bg, 1e-6), 0.0, 1.0)
+            bg_sl, _ = _slice_plane_mm(bg_norm, aff_b, world_xyz)
+        else:
+            print(
+                "  ⚠️  -plot_underlay does not overlap functional volume in scanner RAS; skipping underlay"
+            )
 
     has_tc = score_k is not None
     n_rows = 3 if has_tc else 2
@@ -428,34 +511,42 @@ def render_complex_volume_figure(
     gs = fig.add_gridspec(n_rows, 1, height_ratios=ratios, hspace=0.28)
     fig.suptitle(title, color="#f2f2f2", fontsize=12.5, fontweight="bold", y=0.995)
 
-    def _slices(v: np.ndarray) -> list[tuple[str, np.ndarray]]:
-        return [
-            (f"Sagittal (x={cx})", np.rot90(v[cx, :, :])),
-            (f"Coronal (y={cy})", np.rot90(v[:, cy, :])),
-            (f"Axial (z={cz})", np.rot90(v[:, :, cz])),
-        ]
-
-    bg_sl = _slices(bg_norm) if bg_norm is not None else None
-    mag_sl = _slices(vol_mag)
-    ph_sl = _slices(vol_phase)
-
     for row_i, (row_title, sl_list, cmap_name, vmin, vmax) in enumerate(
         [
             ("Magnitude", mag_sl, "inferno", mag_thr, mag_hi),
-            ("Phase (rad, + = lagging)", ph_sl, "twilight", -np.pi, np.pi),
+            ("Phase (rad, + = lagging)", ph_sl, phase_cmap, -np.pi, np.pi),
         ]
     ):
         gs_row = gs[row_i, 0].subgridspec(1, 3, wspace=0.06)
         im_last = None
-        for col_i, (sname, sl) in enumerate(sl_list):
+        for col_i, (sname, sl, f_ext) in enumerate(sl_list):
             ax = fig.add_subplot(gs_row[0, col_i], facecolor="#0c0c10")
             if bg_sl is not None:
-                ax.imshow(bg_sl[col_i][1], cmap="gray", vmin=0.0, vmax=1.0, interpolation="nearest")
+                _, bsl, b_ext = bg_sl[col_i]
+                ax.imshow(
+                    bsl,
+                    cmap="gray",
+                    vmin=0.0,
+                    vmax=1.0,
+                    origin="lower",
+                    extent=b_ext,
+                    interpolation="bilinear",
+                )
             mask_sl = mag_sl[col_i][1] >= mag_thr
             masked = np.ma.masked_where(~mask_sl, sl)
             im_last = ax.imshow(
-                masked, cmap=cmap_name, vmin=vmin, vmax=vmax, alpha=0.88, interpolation="nearest"
+                masked,
+                cmap=cmap_name,
+                vmin=vmin,
+                vmax=vmax,
+                alpha=0.86,
+                origin="lower",
+                extent=f_ext,
+                interpolation="nearest",
             )
+            ax.set_xlim(f_ext[0], f_ext[1])
+            ax.set_ylim(f_ext[2], f_ext[3])
+            ax.set_aspect("equal")
             ax.set_axis_off()
             if row_i == 0:
                 ax.set_title(sname, color="#cccccc", fontsize=9)
@@ -502,6 +593,7 @@ def render_depth_strip_figure(
     view: str = "lateral",
     width: int = 900,
     mag_percentile: float = 70.0,
+    phase_cmap: str = "twilight",
 ) -> Path:
     """One row per cortical depth showing magnitude-masked phase on the cortex."""
     from fastfuncstuff.surface.render import render_figure
@@ -514,7 +606,7 @@ def render_depth_strip_figure(
     mag_thr = (
         float(np.percentile(all_mag[all_mag > 0], mag_percentile)) if np.any(all_mag > 0) else 0.0
     )
-    lut = _cmap_lut("twilight")
+    lut = _cmap_lut(phase_cmap)
 
     fig, axes = plt.subplots(n_d, 1, figsize=(10.0, 3.1 * n_d), facecolor="#121216")
     if n_d == 1:
@@ -539,11 +631,11 @@ def render_depth_strip_figure(
     return out_path
 
 
-def _draw_phase_dial(ax, angle_rad: float) -> None:
-    """Compact polar phase-angle dial colored with ``twilight`` at the current wave angle."""
+def _draw_phase_dial(ax, angle_rad: float, *, phase_cmap: str = "twilight") -> None:
+    """Compact polar phase-angle dial colored with ``phase_cmap`` at the current wave angle."""
     ax.set_facecolor("#18181e")
     theta = np.linspace(0.0, 2.0 * np.pi, 180)
-    cmap = plt.get_cmap("twilight")
+    cmap = plt.get_cmap(phase_cmap)
     # Color ring around unit circle.
     for i in range(theta.size - 1):
         c = cmap(((theta[i] + np.pi) % (2.0 * np.pi)) / (2.0 * np.pi))
@@ -580,8 +672,10 @@ def render_phase_wave_movie(
     volume_mask: np.ndarray | None = None,
     affine: np.ndarray | None = None,
     bg_vol: np.ndarray | None = None,
+    bg_affine: np.ndarray | None = None,
     score_k: np.ndarray | None = None,
     tr: float = 1.0,
+    phase_cmap: str = "twilight",
     views: list[str] | None = None,
     width: int = 800,
     fps: int = 12,
@@ -604,7 +698,7 @@ def render_phase_wave_movie(
 
     def _add_bottom_curves(fig, gs_row, angle_rad: float) -> None:
         gs_bot = gs_row.subgridspec(1, 3, width_ratios=[0.55, 1.45, 1.0], wspace=0.26)
-        _draw_phase_dial(fig.add_subplot(gs_bot[0, 0]), angle_rad)
+        _draw_phase_dial(fig.add_subplot(gs_bot[0, 0]), angle_rad, phase_cmap=phase_cmap)
         ax_tc = fig.add_subplot(gs_bot[0, 1])
         ax_fft = fig.add_subplot(gs_bot[0, 2])
         assert score_k is not None and score_phase is not None and t_sec is not None
@@ -660,41 +754,32 @@ def render_phase_wave_movie(
         amp = np.max(np.abs(frames_2d), axis=0)
         amp_vol = np.zeros(volume_shape, dtype=np.float32)
         amp_vol[volume_mask] = amp
-        amp_ras = _canonical_ras(amp_vol, affine)
+        amp_ras, aff_f = _canonical_ras_with_affine(amp_vol, affine)
         if np.any(amp_ras > 0):
-            cx, cy, cz = [int(c) for c in np.unravel_index(int(np.argmax(amp_ras)), amp_ras.shape)]
+            pk_ijk = np.array(
+                np.unravel_index(int(np.argmax(amp_ras)), amp_ras.shape), dtype=np.float64
+            )
         else:
-            cx, cy, cz = [s // 2 for s in amp_ras.shape]
+            pk_ijk = np.array([s // 2 for s in amp_ras.shape], dtype=np.float64)
+        world_xyz = aff_f[:3, :3] @ pk_ijk + aff_f[:3, 3]
 
-        bg_ras = None
+        bg_sl = None
         if bg_vol is not None:
-            b = _canonical_ras(bg_vol, affine)
-            b_pos = b[b > 0]
-            hi_b = float(np.percentile(b_pos, 98.5)) if b_pos.size else 1.0
-            bg_ras = np.clip(b / max(hi_b, 1e-6), 0.0, 1.0)
+            b_ras, aff_b = _canonical_ras_with_affine(
+                bg_vol, bg_affine if bg_affine is not None else affine
+            )
+            if _ras_boxes_overlap(amp_ras.shape, aff_f, b_ras.shape, aff_b):
+                b_pos = b_ras[b_ras > 0]
+                hi_b = float(np.percentile(b_pos, 98.5)) if b_pos.size else 1.0
+                b_norm = np.clip(b_ras / max(hi_b, 1e-6), 0.0, 1.0)
+                bg_sl, _ = _slice_plane_mm(b_norm, aff_b, world_xyz)
 
         vol = np.zeros(volume_shape, dtype=np.float32)
         for fi in range(n_frames):
             vol.fill(0.0)
             vol[volume_mask] = frames_2d[fi]
-            v_ras = _canonical_ras(vol, affine)
-            slices = [
-                (
-                    "Sagittal",
-                    np.rot90(v_ras[cx, :, :]),
-                    np.rot90(bg_ras[cx, :, :]) if bg_ras is not None else None,
-                ),
-                (
-                    "Coronal",
-                    np.rot90(v_ras[:, cy, :]),
-                    np.rot90(bg_ras[:, cy, :]) if bg_ras is not None else None,
-                ),
-                (
-                    "Axial",
-                    np.rot90(v_ras[:, :, cz]),
-                    np.rot90(bg_ras[:, :, cz]) if bg_ras is not None else None,
-                ),
-            ]
+            v_ras, _ = _canonical_ras_with_affine(vol, affine)
+            f_sl, _ = _slice_plane_mm(v_ras, aff_f, world_xyz)
             if has_tc:
                 fig = plt.figure(figsize=(10.6, 6.4), dpi=100, facecolor="#121216")
                 gs = fig.add_gridspec(2, 1, height_ratios=[1.55, 1.0], hspace=0.28)
@@ -704,9 +789,18 @@ def render_phase_wave_movie(
             else:
                 fig, axes = plt.subplots(1, 3, figsize=(9.6, 3.4), dpi=100, facecolor="#121216")
 
-            for ax, (sname, sl, bsl) in zip(axes, slices, strict=True):
-                if bsl is not None:
-                    ax.imshow(bsl, cmap="gray", vmin=0.0, vmax=1.0, interpolation="nearest")
+            for col_i, (ax, (sname, sl, f_ext)) in enumerate(zip(axes, f_sl, strict=True)):
+                if bg_sl is not None:
+                    _, bsl, b_ext = bg_sl[col_i]
+                    ax.imshow(
+                        bsl,
+                        cmap="gray",
+                        vmin=0.0,
+                        vmax=1.0,
+                        origin="lower",
+                        extent=b_ext,
+                        interpolation="bilinear",
+                    )
                 masked = np.ma.masked_where(np.abs(sl) < thr, sl)
                 ax.imshow(
                     masked,
@@ -714,8 +808,13 @@ def render_phase_wave_movie(
                     vmin=-vmax,
                     vmax=vmax,
                     alpha=0.88,
+                    origin="lower",
+                    extent=f_ext,
                     interpolation="nearest",
                 )
+                ax.set_xlim(f_ext[0], f_ext[1])
+                ax.set_ylim(f_ext[2], f_ext[3])
+                ax.set_aspect("equal")
                 ax.set_axis_off()
                 ax.set_title(sname, color="#cccccc", fontsize=9)
             fig.suptitle(

@@ -35,7 +35,7 @@ from pathlib import Path
 
 import numpy as np
 
-from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter
+from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter, suggest
 from fastfuncstuff.cli_utils import (
     add_device_arg,
     parse_prefix,
@@ -60,6 +60,84 @@ def _is_nifti(path: str) -> bool:
 
 def _is_gifti(path: str) -> bool:
     return path.lower().endswith(".gii")
+
+
+def _resolve_underlay(
+    spec: str | None, fs_subj: str | None
+) -> tuple[np.ndarray, np.ndarray, str] | None:
+    """Resolve ``-plot_underlay`` to ``(volume_3d, affine, label)`` or ``None`` (use mean EPI).
+
+    Accepts ``"auto"`` (uses FreeSurfer ``brain`` / ``T1`` when ``-fs_subj`` is given, else EPI),
+    ``"epi"``, a direct volume path (NIfTI / MGZ / AFNI), or a FreeSurfer ``mri/`` shorthand
+    (``brain``, ``T1``, ``T2``, ``orig``, ``norm``, ``nu``, ``brainmask``).
+    """
+    if not spec or spec.lower() == "epi":
+        return None
+
+    def _load_vol(p: Path) -> tuple[np.ndarray, np.ndarray, str]:
+        if p.suffix.lower() in (".mgz", ".mgh"):
+            import nibabel as nib
+
+            img = nib.MGHImage.from_filename(str(p))
+            data = np.asarray(img.dataobj, dtype=np.float32)
+            if data.ndim == 4:
+                data = data.mean(axis=-1)
+            return data, np.asarray(img.affine, dtype=np.float64), str(p)
+        from fastfuncstuff.io.afni import load_nifti
+
+        img = load_nifti(str(p))
+        data = np.asarray(img.dataobj, dtype=np.float32)
+        if data.ndim == 4:
+            data = data.mean(axis=-1)
+        return data, np.asarray(img.affine, dtype=np.float64), str(p)
+
+    def _find_fs_vol(name: str) -> Path | None:
+        if not fs_subj:
+            return None
+        root = Path(fs_subj)
+        candidates = [
+            root / "mri" / f"{name}.mgz",
+            root / "mri" / f"{name}.mgh",
+            root / "mri" / f"{name}.nii.gz",
+            root / "mri" / f"{name}.nii",
+            root / "SUMA" / f"{name}.nii.gz",
+            root / "SUMA" / f"{name}.nii",
+        ]
+        for c in candidates:
+            if c.is_file():
+                return c
+        mri_dir = root / "mri"
+        if mri_dir.is_dir():
+            low = name.lower()
+            for f in mri_dir.iterdir():
+                if f.is_file() and f.stem.lower() == low and f.suffix.lower() in (".mgz", ".mgh"):
+                    return f
+        return None
+
+    if spec.lower() == "auto":
+        if not fs_subj:
+            return None
+        for name in ("brain", "T1", "norm", "orig"):
+            found = _find_fs_vol(name)
+            if found is not None:
+                return _load_vol(found)
+        return None
+
+    direct = Path(spec)
+    if direct.is_file():
+        return _load_vol(direct)
+
+    found = _find_fs_vol(spec)
+    if found is not None:
+        return _load_vol(found)
+
+    if fs_subj:
+        raise FileNotFoundError(
+            f"-plot_underlay '{spec}' not found as a file or under {fs_subj}/{{mri,SUMA}}/"
+        )
+    raise FileNotFoundError(
+        f"-plot_underlay '{spec}' not found (pass a volume path or provide -fs_subj for shorthands like brain/T1/T2)"
+    )
 
 
 def _parse_comp_selector(spec: str, n_comps: int) -> list[int]:
@@ -249,6 +327,30 @@ def _build_parser() -> argparse.ArgumentParser:
         type=str,
         default="5",
         help="Components to render as full Magnitude+Phase+Timecourse+FFT cards: count ('5') or 1-based list ('1,3,8').",
+    )
+    suggest(
+        viz.add_argument(
+            "-plot_underlay",
+            type=str,
+            default="auto",
+            metavar="FILE|NAME",
+            help=(
+                "Anatomical underlay for volume figures/movies (composited in scanner RAS mm "
+                "without upsampling components): 'auto' (FreeSurfer brain/T1 if -fs_subj given, "
+                "else mean EPI), 'epi', a volume path, or a FreeSurfer shorthand (brain, T1, T2, orig, norm)."
+            ),
+        ),
+        ["auto", "epi", "brain", "T1", "T2", "orig", "norm", "brainmask"],
+    )
+    suggest(
+        viz.add_argument(
+            "-plot_phase_cmap",
+            type=str,
+            default="twilight",
+            metavar="CMAP",
+            help="Cyclic colormap for phase maps & movie phase dial (default: twilight; e.g. hsv, twilight_shifted).",
+        ),
+        ["twilight", "hsv", "twilight_shifted"],
     )
     viz.add_argument(
         "-views",
@@ -514,6 +616,14 @@ def main(argv: list[str] | None = None) -> int:
     want_cards = "all" in plot_sets or "cards" in plot_sets
     want_depths = "all" in plot_sets or "depths" in plot_sets
 
+    plot_bg_vol = vol_mean_bg
+    plot_bg_affine = vol_img.affine if vol_img is not None else None
+    if vol_img is not None and (args.plot or args.movie):
+        resolved_bg = _resolve_underlay(args.plot_underlay, args.fs_subj)
+        if resolved_bg is not None:
+            plot_bg_vol, plot_bg_affine, bg_label = resolved_bg
+            print(f"  Using plot underlay: {bg_label} {plot_bg_vol.shape}")
+
     if args.plot:
         from fastfuncstuff.viz.dfc_plots import (
             plot_plexica_summary,
@@ -559,6 +669,7 @@ def main(argv: list[str] | None = None) -> int:
                         lag_slope_by_hemi=lag_h,
                         score_k=res.scores[:, ci],
                         tr=tr,
+                        phase_cmap=args.plot_phase_cmap,
                     )
                 if want_depths and depth_data.n_depths >= 2:
                     mag_vd = {h: arr[:, :, ci] for h, arr in unpacked_mag.items()}
@@ -570,6 +681,7 @@ def main(argv: list[str] | None = None) -> int:
                         depth_data.depth_names,
                         f"{prefix}_comp{ci + 1:02d}_depths.png",
                         title=f"Component {ci + 1} Across Cortical Depths",
+                        phase_cmap=args.plot_phase_cmap,
                     )
         elif vol_img is not None and vol_mask is not None and want_cards:
             v_mag = np.zeros(vol_img.shape[:3], dtype=np.float32)
@@ -584,9 +696,11 @@ def main(argv: list[str] | None = None) -> int:
                     v_ph,
                     f"{prefix}_comp{ci + 1:02d}_volume.png",
                     affine=vol_img.affine,
-                    bg_vol=vol_mean_bg,
+                    bg_vol=plot_bg_vol,
+                    bg_affine=plot_bg_affine,
                     score_k=res.scores[:, ci],
                     tr=tr,
+                    phase_cmap=args.plot_phase_cmap,
                     title=(
                         f"Component {ci + 1} ({res.explained_variance_ratio[ci] * 100:.1f}% var | "
                         f"phase R² share={phase_r2[ci] * 100:.1f}% | dom={res.dominant_freq_hz[ci]:.3f} Hz)"
@@ -617,6 +731,7 @@ def main(argv: list[str] | None = None) -> int:
                     views=args.views,
                     fps=args.movie_fps,
                     fmt=args.movie_fmt,
+                    phase_cmap=args.plot_phase_cmap,
                     title=f"ffs_plexica C{ci + 1} ({res.dominant_freq_hz[ci]:.3f} Hz)",
                 )
                 print(f"  Wrote phase-wave movie: {mpath}")
@@ -628,11 +743,13 @@ def main(argv: list[str] | None = None) -> int:
                     volume_shape=vol_img.shape[:3],
                     volume_mask=vol_mask,
                     affine=vol_img.affine,
-                    bg_vol=vol_mean_bg,
+                    bg_vol=plot_bg_vol,
+                    bg_affine=plot_bg_affine,
                     score_k=res.scores[:, ci],
                     tr=tr,
                     fps=args.movie_fps,
                     fmt=args.movie_fmt,
+                    phase_cmap=args.plot_phase_cmap,
                     title=f"ffs_plexica C{ci + 1} ({res.dominant_freq_hz[ci]:.3f} Hz)",
                 )
                 print(f"  Wrote phase-wave movie: {mpath}")
