@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 # Every thread-count knob a reference or ffs reads. FFS_NUM_THREADS outranks OMP_NUM_THREADS
@@ -204,11 +205,23 @@ def thread_env(threads: int) -> dict[str, str]:
     return {v: str(threads) for v in THREAD_VARS}
 
 
-def launch(argv: list[str], workers: int | None, threads: int, device: str, max_units: int) -> int:
+def launch(
+    argv: list[str],
+    workers: int | None,
+    threads: int,
+    device: str,
+    max_units: int,
+    worklist: Path | None = None,
+) -> int:
     """Start the workers as child processes of this one and wait for them all.
 
     ``argv`` is the ``-run`` command line minus the pool flags; each child gets it back with
-    ``-workers 1`` and its share of ``max_units``. Output lines are prefixed ``wN``."""
+    ``-workers 1`` and its share of ``max_units``. Output lines are prefixed ``wN``.
+
+    With ``worklist`` the pool also governs memory: when its workers together pass the RAM
+    budget, the biggest one is stopped before the host's OOM killer takes the whole pod,
+    its unit is set aside, and a fresh worker takes the slot. Units set aside are rerun one
+    at a time once the pool is done; one that is too big even alone is left failed."""
     from ..utils import cgroup_cpu_quota
 
     if device.startswith(("cuda", "mps")) and (workers or 0) > 1:
@@ -234,26 +247,51 @@ def launch(argv: list[str], workers: int | None, threads: int, device: str, max_
     # The MATLAB guard and ffs's chunk sizing (FFS_MAX_RAM_GB) are per process; split the
     # pool's RAM between workers so n of them cannot together outgrow the machine.
     worker_gb = ram_gb / n
-    matlab_gb = min(float(os.environ.get("FFS_MATLAB_MAX_GB") or 160) / n, worker_gb)
     print(
         f"{n} workers x {threads} threads, {worker_gb:.1f} GB each (quota {quota or 'none'}, "
         f"{len(cores)} cores in {len(domains)} L3 domains, {ram_gb:.0f} GB for the pool)",
         flush=True,
     )
-
-    procs = []
+    pool = _Pool(argv, threads, ram_gb, worklist)
     for i, cpus in enumerate(slots):
+        pool.spawn(i, cpus, share, worker_gb, n)
+    rc = pool.wait()
+    if pool.set_aside:
+        ids = sorted(pool.set_aside)
+        print(f"rerunning {len(ids)} unit(s) stopped for memory, one at a time: {ids}", flush=True)
+        pool.reopen(ids)
+        pool.spawn(0, slots[0], len(ids), ram_gb, 1, ["-unit_ids", *map(str, ids)], alone=True)
+        rc = pool.wait() or rc
+    return rc
+
+
+GOVERN_EVERY_S = 2.0
+
+
+class _Pool:
+    """The running workers and the memory governor over them."""
+
+    def __init__(self, argv: list[str], threads: int, ram_gb: float, worklist: Path | None):
+        self.argv, self.threads, self.ram_gb, self.worklist = argv, threads, ram_gb, worklist
+        self.procs: dict[int, tuple[subprocess.Popen, threading.Thread, list, int, float, int]] = {}
+        self.set_aside: set[int] = set()
+        self.slot: dict[int, int] = {}  # worker pid -> its wN
+        self.alone = False
+
+    def spawn(self, i, cpus, share, worker_gb, n, extra=(), alone=False) -> None:
+        self.alone = alone
+        matlab_gb = min(float(os.environ.get("FFS_MATLAB_MAX_GB") or 160) / n, worker_gb)
         env = {
             **os.environ,
-            **thread_env(threads),
+            **thread_env(self.threads),
             "FFS_MATLAB_MAX_GB": f"{matlab_gb:g}",
             "FFS_MAX_RAM_GB": f"{worker_gb:.1f}",
             "FFS_BENCH_WORKER": f"{i}/{n}",
             "FFS_BENCH_CPUS": ",".join(map(str, cpus)),
             "PYTHONUNBUFFERED": "1",
         }
-        cmd = [sys.executable, "-m", "fastfuncstuff.benchmark.work", *argv,
-               "-workers", "1", "-threads", str(threads), "-max_units", str(share)]  # fmt: skip
+        cmd = [sys.executable, "-m", "fastfuncstuff.benchmark.work", *self.argv, *extra,
+               "-workers", "1", "-threads", str(self.threads), "-max_units", str(share)]  # fmt: skip
         p = subprocess.Popen(
             cmd,
             env=env,
@@ -264,12 +302,122 @@ def launch(argv: list[str], workers: int | None, threads: int, device: str, max_
         print(f"w{i}: pid {p.pid} cpus {env['FFS_BENCH_CPUS']}", flush=True)
         t = threading.Thread(target=_relay, args=(p, f"w{i} "), daemon=True)
         t.start()
-        procs.append((p, t))
-    rc = 0
-    for p, t in procs:
-        rc = p.wait() or rc
+        self.procs[p.pid] = (p, t, cpus, share, worker_gb, n)
+        self.slot[p.pid] = i
+
+    def wait(self) -> int:
+        rc = 0
+        while self.procs:
+            for pid, (p, t, *_rest) in list(self.procs.items()):
+                if p.poll() is not None:
+                    t.join()
+                    rc = p.returncode or rc
+                    del self.procs[pid]
+            if self.procs and self.worklist is not None:
+                self._govern()
+            time.sleep(GOVERN_EVERY_S)
+        return rc
+
+    def _govern(self) -> None:
+        use = {pid: tree_rss_gb(pid) for pid in self.procs}
+        total = sum(use.values())
+        if total <= self.ram_gb:
+            return
+        pid = max(use, key=lambda k: use[k])
+        p, t, cpus, share, worker_gb, n = self.procs.pop(pid)
+        unit = self._running_unit(p.pid)
+        stop_tree(pid)
+        p.wait()
         t.join()
-    return rc
+        i = self.slot[pid]
+        others = len(self.procs)
+        if unit is not None:
+            if others and not self.alone:
+                self.set_aside.add(unit)
+                why = (f"memory: stopped by the pool at {total:.0f} GB (this unit {use[pid]:.0f} GB, "
+                       f"{others} others running; budget {self.ram_gb:.0f} GB); rerun alone")  # fmt: skip
+            else:
+                why = (f"memory: {use[pid]:.0f} GB alone, over the pool's {self.ram_gb:.0f} GB "
+                       "budget (FFS_BENCH_RAM_GB)")  # fmt: skip
+            self._finish(unit, why)
+            print(f"w{i} STOPPED unit {unit}: {why}", flush=True)
+        if not self.alone:  # a fresh worker in the slot; a stopped unit is never re-claimed
+            self.spawn(i, cpus, share, worker_gb, n)
+
+    def _db(self):
+        import sqlite3
+
+        return sqlite3.connect(self.worklist, timeout=30, isolation_level=None)
+
+    def _running_unit(self, pid: int) -> int | None:
+        from .worklist import worker_id
+
+        host = worker_id().split(":")[0]
+        db = self._db()
+        try:
+            row = db.execute(
+                "SELECT id FROM units WHERE status='running' AND claimed_by=?", (f"{host}:{pid}",)
+            ).fetchone()
+        finally:
+            db.close()
+        return row[0] if row else None
+
+    def _finish(self, unit: int, why: str) -> None:
+        db = self._db()
+        try:
+            db.execute(
+                "UPDATE units SET status='failed', finished_at=?, error=? WHERE id=?",
+                (time.time(), why, unit),
+            )
+        finally:
+            db.close()
+
+    def reopen(self, ids: list[int]) -> None:
+        db = self._db()
+        try:
+            db.executemany(
+                "UPDATE units SET status='pending', claimed_by=NULL WHERE id=? AND status='failed'",
+                [(i,) for i in ids],
+            )
+        finally:
+            db.close()
+
+
+def _tree(pid: int) -> list:
+    import psutil
+
+    try:
+        root = psutil.Process(pid)
+        return [root, *root.children(recursive=True)]
+    except psutil.NoSuchProcess:
+        return []
+
+
+def tree_rss_gb(pid: int) -> float:
+    """Resident memory of a process and all its descendants (the tools a worker runs)."""
+    import psutil
+
+    total = 0
+    for q in _tree(pid):
+        try:
+            total += q.memory_info().rss
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return total / 1024**3
+
+
+def stop_tree(pid: int) -> None:
+    """SIGKILL a worker and every process under it, by PID (never a process group: the
+    pool's group is the user's shell session on some hosts)."""
+    import psutil
+
+    procs = _tree(pid)
+    for q in reversed(procs):  # leaves first, so nothing is re-parented and missed
+        try:
+            q.kill()
+        except psutil.NoSuchProcess:
+            pass
+    psutil.wait_procs(procs, timeout=10)
 
 
 def _relay(p: subprocess.Popen, prefix: str) -> None:

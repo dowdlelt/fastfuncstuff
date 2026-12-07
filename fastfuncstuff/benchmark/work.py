@@ -12,6 +12,7 @@ score -> record -> prune regenerable outputs and downloaded inputs. ``-keep`` sk
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -248,7 +249,7 @@ def trim_cache(
     return freed
 
 
-def _start_prefetch(wl, manifests, cache: Path, check, checks, rerun_only, datasets):
+def _start_prefetch(wl, manifests, cache: Path, check, checks, rerun_only, datasets, ids=()):
     """Download the next unit's inputs in a thread while this one computes.
 
     The runner otherwise alternates download and compute: tonight's physio step spent 59 of
@@ -264,6 +265,7 @@ def _start_prefetch(wl, manifests, cache: Path, check, checks, rerun_only, datas
         rerun_only=rerun_only,
         prefer=cached_units(wl, cache),
         datasets=datasets,
+        ids=ids,
         peek=True,
     )
     if nxt is None:
@@ -300,6 +302,7 @@ def run(
     ffs_only: bool = False,
     rerun_only: bool = False,
     datasets: tuple[str, ...] = (),
+    ids: tuple[int, ...] = (),
 ) -> int:
     import time
 
@@ -331,10 +334,11 @@ def run(
             rerun_only=rerun_only,
             prefer=cached_units(wl, cache),
             datasets=datasets,
+            ids=ids,
         )
         if u is None:
             break
-        prefetch = _start_prefetch(wl, manifests, cache, check, checks, rerun_only, datasets)
+        prefetch = _start_prefetch(wl, manifests, cache, check, checks, rerun_only, datasets, ids)
         started = time.time()
         key = json.loads(u["unit_key"])
         label = f"[{u['id']}] {u['check_name']} {u['dataset']} {' '.join(f'{k}-{v}' for k, v in key.items())}"
@@ -670,6 +674,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("-check", help="Only run units of this check (with -run).")
     p.add_argument("-max_units", type=int, default=10**9, help="Stop after this many units.")
+    # The pool's own: a worker that reruns, alone, the units it stopped for memory.
+    p.add_argument("-unit_ids", type=int, nargs="+", help=argparse.SUPPRESS)
     p.add_argument("-device", default="cuda", help="ffs device for -run (cpu, cuda, cuda,N, mps).")
     p.add_argument("-keep", action="store_true", help="Do not prune regenerable outputs.")
     p.add_argument(
@@ -785,8 +791,12 @@ def main(argv: list[str] | None = None) -> int:
         child += ["-keep"] if args.keep else []
         child += ["-sides", args.sides]
         child += ["-rerun_only"] if args.rerun_only else []
+        child += ["-datasets", *args.datasets] if args.datasets else []
         wl.close()
-        return launch(child, args.workers or None, args.threads, args.device, args.max_units)
+        return launch(
+            child, args.workers or None, args.threads, args.device, args.max_units,
+            worklist=args.root / "worklist.sqlite",
+        )  # fmt: skip
     elif args.run:
         import os
 
@@ -812,6 +822,7 @@ def main(argv: list[str] | None = None) -> int:
             ffs_only=args.sides == "ffs",
             rerun_only=args.rerun_only,
             datasets=tuple(args.datasets),
+            ids=tuple(args.unit_ids or ()),
         )
     elif args.revalidate:
         import os

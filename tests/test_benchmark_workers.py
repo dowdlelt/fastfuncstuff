@@ -424,3 +424,68 @@ def test_ram_workers_fits_the_pool_to_memory(monkeypatch):
     assert ram_workers(5.0) == 1
     monkeypatch.setenv("FFS_BENCH_GB_PER_WORKER", "8")
     assert ram_workers(112.0) == 14
+
+
+def test_pool_workers_keep_the_dataset_filter(tmp_path, monkeypatch):
+    """-run -workers N -datasets X: every worker gets -datasets (12-07 the pool dropped
+    it, so a step meant for small sessions claimed four big ones together and the pod died)."""
+    from fastfuncstuff.benchmark import work, workers
+
+    Worklist(tmp_path / "worklist.sqlite").close()
+    seen = {}
+    monkeypatch.setattr(
+        workers, "launch", lambda argv, *a, **k: seen.setdefault("argv", argv) and 0
+    )
+    work.main(["-root", str(tmp_path), "-run", "-device", "cpu", "-workers", "2",
+               "-threads", "1", "-datasets", "dsA", "dsB"])  # fmt: skip
+    argv = seen["argv"]
+    assert argv[argv.index("-datasets") + 1 :][:2] == ["dsA", "dsB"]
+
+
+def test_claim_by_unit_ids(tmp_path):
+    wl = Worklist(tmp_path / "w.sqlite")
+    wl.add_units("glmsingle", "dsA", [({"sub": f"{i}"}, []) for i in range(4)])
+    assert wl.claim_next(ids=[3])["id"] == 3
+    assert wl.claim_next(ids=[3]) is None
+
+
+def test_governor_stops_the_biggest_worker_and_sets_its_unit_aside(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    from fastfuncstuff.benchmark import workers
+    from fastfuncstuff.benchmark.worklist import worker_id
+
+    path = tmp_path / "w.sqlite"
+    wl = Worklist(path)
+    wl.add_units("glmsingle", "dsA", [({"sub": f"{i}"}, []) for i in range(2)])
+    host = worker_id().split(":")[0]
+    sleepers = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+                for _ in range(2)]  # fmt: skip
+    for unit, p in zip((1, 2), sleepers, strict=True):
+        wl.db.execute("UPDATE units SET status='running', claimed_by=? WHERE id=?",
+                      (f"{host}:{p.pid}", unit))  # fmt: skip
+    gb = {sleepers[0].pid: 30.0, sleepers[1].pid: 50.0}
+    monkeypatch.setattr(workers, "tree_rss_gb", lambda pid: gb[pid])
+    pool = workers._Pool([], 1, 60.0, path)
+    respawned = []
+    monkeypatch.setattr(pool, "spawn", lambda i, *a, **k: respawned.append(i))
+    for i, p in enumerate(sleepers):
+        t = workers.threading.Thread(target=lambda: None)
+        t.start()
+        pool.procs[p.pid] = (p, t, [i], 1, 30.0, 2)
+        pool.slot[p.pid] = i
+    try:
+        pool._govern()  # 80 GB > 60: the 50 GB worker goes, and only it
+        assert sleepers[1].poll() is not None and sleepers[0].poll() is None
+        row = wl.db.execute("SELECT status, error FROM units WHERE id=2").fetchone()
+        assert row[0] == "failed" and row[1].startswith("memory:") and "rerun alone" in row[1]
+        assert pool.set_aside == {2} and respawned == [1]
+        pool._govern()  # 30 GB now fits: nothing more stopped
+        assert sleepers[0].poll() is None
+        pool.reopen([2])
+        assert wl.claim_next(ids=[2])["id"] == 2
+    finally:
+        for p in sleepers:
+            p.kill()
+            p.wait()

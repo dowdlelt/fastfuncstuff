@@ -169,6 +169,7 @@ class Worklist:
         rerun_only: bool = False,
         prefer: Iterable[int] = (),
         datasets: Iterable[str] = (),
+        ids: Iterable[int] = (),
         peek: bool = False,
     ) -> sqlite3.Row | None:
         """Atomically take the next pending unit (optionally of one check / dataset).
@@ -192,6 +193,9 @@ class Worklist:
         if names_ds := list(datasets):  # e.g. the local-only datasets no other host has
             where.append(f"dataset IN ({','.join('?' * len(names_ds))})")
             args += names_ds
+        if only := list(ids):  # the pool's units to rerun alone after a memory stop
+            where.append(f"id IN ({','.join('?' * len(only))})")
+            args += only
         if rerun_only:
             where.append("finished_at IS NOT NULL")
         if known_checks is not None:
