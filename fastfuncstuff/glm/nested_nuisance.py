@@ -104,7 +104,7 @@ def betas_over_nested_nuisance(
         B = (y @ X0d).T.contiguous()  # k x chunk
         for n, (ainv, added) in enumerate(steps):
             for sl, xq, q in added:
-                B -= torch.outer(xq, y[:, sl] @ q)
+                B.addr_(xq, y[:, sl] @ q, alpha=-1.0)  # in place: no k x chunk temporary
             out[n, c0:c1].copy_((ainv @ B).T, non_blocking=pin)
     if pin:
         torch.cuda.synchronize(dev)

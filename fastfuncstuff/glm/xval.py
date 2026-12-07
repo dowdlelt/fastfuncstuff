@@ -2067,6 +2067,29 @@ def single_trial_cv_helper(
         is_sse = metric == "sse"
         if is_sse:
             sse_accum = torch.zeros(n_variants, n_voxels, device="cpu")
+            # SSE by (run, condition) sums: every term of GLMsingle's calcbadness for a
+            # fold is a sum over its test runs' trials of one condition, so two
+            # index_adds per chunk replace gathering every test trial for every variant
+            # (38 s of a 92 s ffs_ridge run on the CPU, 12-07).
+            run_list = sorted(all_run_ids)
+            run_pos = {r: i for i, r in enumerate(run_list)}
+            n_runs_cv = len(run_list)
+            run_idx_dev = torch.tensor(
+                [run_pos[int(r)] for r in trial_run_ids.tolist()], device=device
+            )
+            rc_key = run_idx_dev * n_conditions + cond_ids_dev
+            n_keys = n_runs_cv * n_conditions
+            rc_count = torch.bincount(rc_key, minlength=n_keys).to(torch.float32)
+            rc_count = rc_count.view(n_runs_cv, n_conditions)
+            sse_folds = []
+            for _train_runs, test_runs in cv_splits:
+                tm = torch.zeros(n_runs_cv, dtype=torch.bool, device=device)
+                for r in test_runs:
+                    if int(r) in run_pos:
+                        tm[run_pos[int(r)]] = True
+                if bool(tm.any()):
+                    m_test = rc_count[tm].sum(0)  # (n_cond,) test trials per condition
+                    sse_folds.append((tm, m_test, total_count - m_test))
         else:
             # Sufficient statistics for cod/corr/corr2 over the concatenated test
             # trials — replaces materialising the full predicted/actual matrices,
@@ -2086,6 +2109,30 @@ def single_trial_cv_helper(
 
             # Uploaded once per chunk instead of once per (fold, chunk)
             betas_chunk = beta_variants[:, chunk_slice, :].to(device)
+
+            if is_sse:
+                shape4 = (n_variants, n_chunk, n_runs_cv, n_conditions)
+                rc_sum = torch.zeros(n_variants, n_chunk, n_keys, device=device)
+                rc_sum.index_add_(2, rc_key, betas_chunk)
+                rc_sq = torch.zeros(n_variants, n_chunk, n_keys, device=device)
+                rc_sq.index_add_(2, rc_key, betas_chunk * betas_chunk)
+                rc_sum, rc_sq = rc_sum.view(shape4), rc_sq.view(shape4)
+                ref = betas_chunk[int(test_variant_idx)]  # (n_chunk, n_trials)
+                ref1 = torch.zeros(n_chunk, n_keys, device=device).index_add_(1, rc_key, ref)
+                ref2 = torch.zeros(n_chunk, n_keys, device=device).index_add_(1, rc_key, ref * ref)
+                ref1 = ref1.view(n_chunk, n_runs_cv, n_conditions)
+                ref2 = ref2.view(n_chunk, n_runs_cv, n_conditions)
+                tot, tot_sq = rc_sum.sum(2), rc_sq.sum(2)  # (n_var, n_chunk, n_cond)
+                sse = torch.zeros(n_variants, n_chunk, device=device)
+                for tm, m_test, n_train in sse_folds:
+                    s_train = tot - rc_sum[:, :, tm].sum(2)
+                    ss_train = tot_sq - rc_sq[:, :, tm].sum(2)
+                    r1 = ref1[:, tm].sum(1)  # (n_chunk, n_cond)
+                    r2 = ref2[:, tm].sum(1)
+                    sse += (n_train * r2 - 2.0 * s_train * r1 + m_test * ss_train).sum(-1)
+                sse_accum[:, chunk_slice] += sse.cpu()
+                del betas_chunk, rc_sum, rc_sq, ref, ref1, ref2, tot, tot_sq, sse
+                continue
 
             total_sum = torch.zeros(n_variants, n_chunk, n_conditions, device=device).index_add_(
                 2, cond_ids_dev, betas_chunk
