@@ -42,6 +42,32 @@ from fastfuncstuff.memory import estimate_chunk_size
 from fastfuncstuff.utils import cpu_if_mps
 
 
+def autoscale_to_ols(chosen: torch.Tensor, ols: torch.Tensor, n_trials: int) -> torch.Tensor:
+    """Undo ridge shrinkage GLMsingle's way: per voxel, regress the unregularized (OLS)
+    trial betas on the chosen ridge betas with a scale and an offset, and apply that line
+    to the ridge betas; a negative scale leaves them as they are.
+
+    chosen, ols: (n_voxels, n_cols), the first ``n_trials`` columns trials; any later
+    (stimulus vector) columns pass through. Fitting the time series instead (the old
+    -autoscale) left betas 0.7-1.5x off GLMsingle's (bench, 12-06).
+    """
+    x = chosen[:, :n_trials]
+    y = ols[:, :n_trials].to(x.dtype)
+    xm = x.mean(1, keepdim=True)
+    ym = y.mean(1, keepdim=True)
+    sxx = ((x - xm) ** 2).sum(1)
+    a = torch.where(
+        sxx > 0, ((x - xm) * (y - ym)).sum(1) / sxx.clamp_min(1e-30), torch.ones_like(sxx)
+    )
+    b = ym[:, 0] - a * xm[:, 0]
+    keep = a < 0
+    a = torch.where(keep, torch.ones_like(a), a)
+    b = torch.where(keep, torch.zeros_like(b), b)
+    out = chosen.clone()
+    out[:, :n_trials] = x * a[:, None] + b[:, None]
+    return out
+
+
 def _gpu_interp_fracs(
     newlen_flipped: torch.Tensor,
     log_alphagrid: torch.Tensor,

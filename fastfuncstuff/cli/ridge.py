@@ -237,8 +237,9 @@ Notes:
         "-autoscale",
         action="store_true",
         default=True,
-        help="Apply GLMsingle-style post-hoc scaling to undo ridge shrinkage bias (default: True). "
-        "Recommended to keep enabled.",
+        help="Undo ridge shrinkage GLMsingle's way (default: on): per voxel, map the chosen"
+        " ridge betas onto the OLS (frac 1) trial betas with a scale and an offset. -ridge_fracs"
+        " must end at 1.",
     )
     ridge_opts.add_argument(
         "-no_autoscale",
@@ -791,7 +792,7 @@ def main():
 
         # ========== SINGLE-TRIAL BETA-SPACE CV PATH ==========
         from fastfuncstuff.glm.outputs import save_single_trial_results
-        from fastfuncstuff.glm.ridge import _fit_ridge_multiple_fracs
+        from fastfuncstuff.glm.ridge import _fit_ridge_multiple_fracs, autoscale_to_ols
         from fastfuncstuff.glm.xval import (
             compute_r2_metric,
             generate_cv_splits,
@@ -1012,15 +1013,11 @@ def main():
                 # Extract final betas at optimal fraction for this chunk
                 vox_idx = torch.arange(chunk, device=device)
                 chunk_final = chunk_coefs[:, chunk_best_idx, vox_idx].T  # (chunk, n_cols)
+                if args.autoscale:  # against the OLS fit (frac 1, the last)
+                    chunk_final = autoscale_to_ols(
+                        chunk_final, chunk_coefs[:, -1, :].T, n_trial_cols
+                    )
                 del chunk_coefs
-
-                # Apply autoscale if requested
-                if args.autoscale:
-                    data_chunk_dev = data_chunk.to(device)
-                    predicted = chunk_final @ design_clean_dev.T
-                    numer = (data_chunk_dev * predicted).sum(dim=1)
-                    denom = (predicted * predicted).sum(dim=1) + 1e-10
-                    chunk_final = chunk_final * (numer / denom).unsqueeze(1)
 
                 final_betas[c0:c1] = chunk_final.cpu()
 
@@ -1199,13 +1196,10 @@ def main():
                     chunk_voxel_range = torch.arange(chunk_size_actual, device=device)
                     chunk_final_betas = chunk_coefs[:, chunk_best_idx, chunk_voxel_range].T
 
-                    # Autoscale if requested
-                    if args.autoscale:
-                        predicted = chunk_final_betas @ design_clean_group.T
-                        numer = (chunk_data_clean.to(device) * predicted).sum(dim=1)
-                        denom = (predicted * predicted).sum(dim=1) + 1e-10
-                        scale_factors = numer / denom
-                        chunk_final_betas *= scale_factors.unsqueeze(1)
+                    if args.autoscale:  # against the OLS fit (frac 1, the last)
+                        chunk_final_betas = autoscale_to_ols(
+                            chunk_final_betas, chunk_coefs[:, -1, :].T, n_trial_cols
+                        )
 
                     final_betas[chunk_voxel_idx_dev] = chunk_final_betas
                     if _group_q is not None:

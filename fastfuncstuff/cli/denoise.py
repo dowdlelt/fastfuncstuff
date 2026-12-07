@@ -22,6 +22,7 @@ For help:
     ffs_denoise -help
 """
 
+import argparse
 import json
 import sys
 from dataclasses import dataclass
@@ -116,6 +117,32 @@ except ImportError as e:
     print(f"ERROR: Could not import fastfuncstuff: {e}")
     print("Make sure fastfuncstuff is installed: pip install -e .")
     sys.exit(1)
+
+
+def _r2_threshold_arg(v: str) -> str | float:
+    if v.strip().lower() == "auto":
+        return "auto"
+    try:
+        return float(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected 'auto' or a number, got {v!r}") from None
+
+
+def _resolve_r2_threshold(args, r2) -> None:
+    """Turn ``-r2_threshold auto`` into a number from ``r2`` (once); downstream code reads
+    ``args.r2_threshold`` as a float either way."""
+    if not hasattr(args, "r2_threshold_mode"):
+        args.r2_threshold_mode = "auto" if args.r2_threshold == "auto" else "fixed"
+    if args.r2_threshold != "auto" or r2 is None:
+        return
+    from fastfuncstuff.stats.tail_threshold import tail_threshold
+
+    thr, mus, sds = tail_threshold(r2.detach().float().cpu().numpy())
+    args.r2_threshold = float(thr)
+    print(
+        f"  R² threshold (auto, two-Gaussian tail): {thr:.4f}"
+        f"  [bulk {mus[0]:.4f} ± {sds[0]:.4f}, tail {mus[1]:.4f} ± {sds[1]:.4f}]"
+    )
 
 
 def create_parser():
@@ -326,17 +353,28 @@ Notes:
     trial_opts = parser.add_argument_group("Single-trial betas")
     pool_opts.add_argument(
         "-r2_threshold",
-        type=float,
-        default=0.05,
-        help="Cross-validated R² threshold splitting the brain in two.\n"
+        type=_r2_threshold_arg,
+        default="auto",
+        help="R² threshold splitting the brain in two (the R² of -pool_r2).\n"
         "  below     the NOISE POOL. The task does not explain these voxels, so whatever they"
         " share is nuisance, and the components are extracted from them.\n"
         "  at/above  the CRITERIA voxels, where denoising is judged.\n"
-        "R² here is condition-level (never single-trial), COD metric, 0-1 scale. Typical values"
-        " are 0.01-0.10 depending on data quality; GLMsingle picks it automatically with a GMM"
-        " (findtailthreshold).\n"
+        "  auto      (default) learned per dataset: where a two-Gaussian mixture fitted to"
+        " the R² of every voxel crosses 50/50 (GLMsingle's findtailthreshold). A fixed number"
+        " moved the PC count from 8 to 0 between 0.05 and 0.0 on one session (12-06).\n"
+        "Or a number on the 0-1 scale (0.05 was the old default).\n"
         "On unmasked data set -brainthresh, -mask or -automask FIRST: background voxels score"
         " R²≈0, fall below any threshold, and flood the pool.",
+    )
+    pool_opts.add_argument(
+        "-pool_r2",
+        choices=["onoff", "xval"],
+        default="onoff",
+        help="Which R² picks the noise pool and the criteria voxels.\n"
+        "  onoff  (default) in-sample R² of one assumed response (the GLMsingle canonical)"
+        " to every trial, nuisance projected out: GLMsingle's type-A model. Cheap, and it"
+        " does not depend on how the conditions are split.\n"
+        "  xval   cross-validated R² of the condition-level design (leave one run out).",
     )
     pool_opts.add_argument(
         "-zero_event",
@@ -2859,6 +2897,26 @@ def main():
         )
         print(f"  Selection stage uses {args.cv_blur} mm blurred data; final fit does not.")
 
+    # Noise pool / criteria R² and its threshold (-pool_r2, -r2_threshold auto)
+    pool_r2_source = None
+    if args.pool_r2 == "onoff":
+        from fastfuncstuff.glm.onoff import onoff_r2
+
+        onoff_design, _ = build_task_design_from_args(
+            hrf_model_name="GLMSINGLE", is_fir_model=False, fir_bot=None, fir_top=None,
+            n_basis=None, all_onsets=all_onsets, stim_durations=model_durations,
+            n_conditions=n_conditions, n_timepoints=n_timepoints, run_starts=run_starts,
+            tr=args.tr, microtime_dt=args.microtime_dt, device=device,
+            microtime_offset=args.microtime_offset,
+        )  # fmt: skip
+        assert onoff_design is not None
+        pool_r2_source = onoff_r2(cv_data, onoff_design.sum(1), nuisance_per_run, run_starts)
+        print(f"On-off R² (noise pool / criteria): median {pool_r2_source.nanmedian().item():.4f}")
+    _resolve_r2_threshold(args, pool_r2_source)
+    if args.r2_threshold == "auto" and not args.single_trials:
+        print("ERROR: -r2_threshold auto with -pool_r2 xval needs -single_trials; give a number")
+        sys.exit(1)
+
     # Fit denoising model
     if args.single_trials:
         # ========== SINGLE-TRIAL BETA-SPACE CV PATH ==========
@@ -3062,17 +3120,21 @@ def main():
         # 2. Compute initial cross-validated R² for noise pool selection
         # Project out nuisance (polynomials) from both data and design, then
         # cross-validate with condition-level design (same approach as non-single-trial path)
-        print()
-        print(
-            "Computing cross-validated R² with condition-level design for noise pool selection..."
-        )
-        print("  (project-first nuisance removal, per run)")
-        if per_voxel_st:
-            print(f"  Computing per-HRF-group R² ({len(unique_hrfs)} groups)...")
-        initial_r2 = condition_xval_r2(verbose=per_voxel_st)
-
-        print(f"  Initial xval R²: mean={initial_r2.mean():.4f}, median={initial_r2.median():.4f}")
-        print(f"  R² range: [{initial_r2.min().item():.4f}, {initial_r2.max().item():.4f}]")
+        if pool_r2_source is not None:
+            initial_r2 = pool_r2_source.to(device)
+        else:
+            print()
+            print(
+                "Computing cross-validated R² with condition-level design for noise pool selection..."
+            )
+            print("  (project-first nuisance removal, per run)")
+            if per_voxel_st:
+                print(f"  Computing per-HRF-group R² ({len(unique_hrfs)} groups)...")
+            initial_r2 = condition_xval_r2(verbose=per_voxel_st)
+            print(
+                f"  Initial xval R²: mean={initial_r2.nanmean():.4f}, median={initial_r2.nanmedian():.4f}"
+            )
+            _resolve_r2_threshold(args, initial_r2)
 
         # 3. Select noise pool (R² < threshold)
         print()
@@ -3667,16 +3729,17 @@ def main():
         output_files["initial_criteria_mask"] = f"{args.prefix}_initial_criteria_mask{_nii_ext}"
         print(f"  Saved: initial criteria mask ({criteria_mask.sum().item():,} voxels)")
 
-        # Save initial cross-validated R² (before denoising)
+        # Save the R² that picked the noise pool (before denoising)
         initial_r2_vol = _to_vol(initial_r2.cpu().numpy())
+        _r2_key = f"initial_{args.pool_r2}_r2"
         save_nifti(
             initial_r2_vol,
-            output_path=f"{args.prefix}_initial_xval_r2{_nii_ext}",
+            output_path=f"{args.prefix}_{_r2_key}{_nii_ext}",
             affine=affine,
             header=nifti_header,
         )
-        output_files["initial_xval_r2"] = f"{args.prefix}_initial_xval_r2{_nii_ext}"
-        print("  Saved: initial cross-validated R²")
+        output_files[_r2_key] = f"{args.prefix}_{_r2_key}{_nii_ext}"
+        print(f"  Saved: {_r2_key}")
 
         # Save optimization metric map if different from COD
         if final_r2_metric is not None:
@@ -3710,6 +3773,8 @@ def main():
         metadata = {
             "optimal_pcs": int(optimal_pcs),
             "r2_threshold": args.r2_threshold,
+            "r2_threshold_mode": args.r2_threshold_mode,
+            "pool_r2": args.pool_r2,
             "n_noise_voxels": int(n_noise),
             "noise_fraction": float(noise_fraction),
             "pc_selection_curve": r2_by_pc.cpu().tolist(),
@@ -3952,6 +4017,7 @@ def main():
         print(f"Fitting denoising model with per-voxel HRFs ({len(designs_by_hrf)} unique HRFs)...")
 
         results = fit_denoising_model(
+            initial_r2=pool_r2_source,
             data=cv_data,
             designs_by_hrf=designs_by_hrf,
             hrf_indices=hrf_indices,
@@ -4005,6 +4071,7 @@ def main():
     else:
         # Single HRF for all voxels (standard pipeline)
         results = fit_denoising_model(
+            initial_r2=pool_r2_source,
             data=cv_data,
             design_matrix=task_design,
             run_starts=run_starts,
