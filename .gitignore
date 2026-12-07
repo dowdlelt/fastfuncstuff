@@ -113,3 +113,6 @@ wiki/
 
 # Per-developer scratch: notebooks, figures, throwaway scripts (never tracked)
 scratch/
+
+# personal data census (scripts/data_census.py): local paths, never committed
+census/
