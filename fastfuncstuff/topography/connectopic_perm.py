@@ -34,6 +34,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.connectivity.edge import zscore_rows
 from fastfuncstuff.design.spec import ContrastSpec, resolve_contrast_row
 from fastfuncstuff.dynamics.task_fc import (
@@ -140,7 +141,7 @@ def compress_outside_target(
     # Gram matrix in time (T_tot x T_tot) when T_tot < N_out (always true for fMRI).
     gram = (y_all.T @ y_all).to(lin_dev).to(torch.float64)
     gram = 0.5 * (gram + gram.T)
-    evals, evecs = torch.linalg.eigh(gram)
+    evals, evecs = plinalg.eigh(gram)
     idx = torch.argsort(evals, descending=True)[:k]
     s = torch.sqrt(evals[idx].clamp_min(0.0))  # (K,)
     # Target time courses (K, T_tot) = diag(s) @ V_k^T.

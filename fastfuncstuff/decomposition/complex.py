@@ -30,6 +30,7 @@ import torch
 from scipy.stats import spearmanr
 from torch import Tensor
 
+from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.dynamics.hilbert import analytic_signal, depth_fractions
 from fastfuncstuff.memory import get_available_memory
 from fastfuncstuff.utils import linalg_device
@@ -154,7 +155,7 @@ def _complex_svd_gram(
 
         gram_f64 = gram.to(lin_dev).to(torch.complex128)
         gram_f64 = 0.5 * (gram_f64 + gram_f64.conj().T)
-        evals, evecs = torch.linalg.eigh(gram_f64)
+        evals, evecs = plinalg.eigh(gram_f64)
         idx = torch.argsort(evals, descending=True)[:k]
         evals_k = evals[idx].clamp_min(0.0)
         s = torch.sqrt(evals_k)
@@ -162,7 +163,7 @@ def _complex_svd_gram(
         # V^H = diag(1/s) @ U^H @ Z_tf  (K, F)
         inv_s = torch.where(s > 1e-12, 1.0 / s.clamp_min(1e-12), torch.zeros_like(s))
         vh_k = inv_s.to(dev).to(cdtype).unsqueeze(1) * (u_k.conj().T @ z_tf)
-        return u_k, s.to(torch.float64).cpu(), vh_k, max(total_var, 1e-30)
+        return u_k, s.cpu().to(torch.float64), vh_k, max(total_var, 1e-30)
 
     # Tall case (T > F): form G = Z^H @ Z (F x F).
     bytes_per_row = max(1, n_f * elem_bytes * 4)
@@ -176,7 +177,7 @@ def _complex_svd_gram(
 
     gram_f64 = gram.to(lin_dev).to(torch.complex128)
     gram_f64 = 0.5 * (gram_f64 + gram_f64.conj().T)
-    evals, evecs = torch.linalg.eigh(gram_f64)
+    evals, evecs = plinalg.eigh(gram_f64)
     idx = torch.argsort(evals, descending=True)[:k]
     evals_k = evals[idx].clamp_min(0.0)
     s = torch.sqrt(evals_k)
@@ -184,7 +185,7 @@ def _complex_svd_gram(
     vh_k = v_k.conj().T
     inv_s = torch.where(s > 1e-12, 1.0 / s.clamp_min(1e-12), torch.zeros_like(s))
     u_k = (z_tf @ v_k) * inv_s.to(dev).to(cdtype).unsqueeze(0)
-    return u_k, s.to(torch.float64).cpu(), vh_k, max(total_var, 1e-30)
+    return u_k, s.cpu().to(torch.float64), vh_k, max(total_var, 1e-30)
 
 
 def complex_varimax(
@@ -209,7 +210,7 @@ def complex_varimax(
     r0 = torch.eye(n_k, device=lin_dev, dtype=torch.complex128) + torch.as_tensor(
         eps, device=lin_dev, dtype=torch.complex128
     )
-    u0, _, vh0 = torch.linalg.svd(r0, full_matrices=False)
+    u0, _, vh0 = plinalg.svd(r0, full_matrices=False)
     r_mat = u0 @ vh0
     d_prev = 0.0
 
@@ -218,7 +219,7 @@ def complex_varimax(
         mag2 = (lam * lam.conj()).real  # (F, K)
         col_mean = mag2.mean(dim=0, keepdim=True)  # (1, K)
         b = lam * (mag2 - gamma * col_mean)
-        u, s, vh = torch.linalg.svd(a.conj().T @ b, full_matrices=False)
+        u, s, vh = plinalg.svd(a.conj().T @ b, full_matrices=False)
         r_mat = u @ vh
         d_cur = float(s.sum().item())
         if it >= 5 and d_prev > 0.0 and abs(d_cur - d_prev) / max(d_cur, 1e-12) < tol:
@@ -245,7 +246,7 @@ def complex_promax(
     q = a * (mag ** (power - 1.0))
     # Least-squares fit A @ T ≈ Q.
     gram = a.conj().T @ a + 1e-12 * torch.eye(a.shape[1], device=lin_dev, dtype=torch.complex128)
-    t_mat = torch.linalg.solve(gram, a.conj().T @ q)
+    t_mat = plinalg.solve(gram, a.conj().T @ q)
     # Normalize columns of T^{-1}^H so rotated factors retain unit scale.
     col_norm = torch.sqrt(
         torch.real(torch.sum(t_mat.conj() * t_mat, dim=0, keepdim=True))
@@ -340,7 +341,7 @@ def fit_cpca(
         else:
             loadings_fk, _ = complex_promax(loadings_fk, power=promax_power)
         lin_dev = linalg_device(loadings_fk.device)
-        pinv_l = torch.linalg.pinv(loadings_fk.to(lin_dev).to(torch.complex128))
+        pinv_l = plinalg.pinv(loadings_fk.to(lin_dev).to(torch.complex128))
         scores_tk = (z_tf.to(lin_dev).to(torch.complex128) @ pinv_l.T).to(z_tf.dtype)
 
     exp_var_ratio = (s_cpu.numpy() ** 2) / total_var
@@ -368,7 +369,7 @@ def _symmetric_hermitian_decorrelate(w: Tensor) -> Tensor:
     w64 = w.to(lin_dev).to(torch.complex128)
     wwh = w64 @ w64.conj().T
     wwh = 0.5 * (wwh + wwh.conj().T)
-    evals, evecs = torch.linalg.eigh(wwh)
+    evals, evecs = plinalg.eigh(wwh)
     inv_sqrt = torch.rsqrt(evals.clamp_min(1e-12))
     mat = (evecs * inv_sqrt.unsqueeze(0)) @ evecs.conj().T
     return (mat @ w64).to(w.device).to(w.dtype)
@@ -554,7 +555,7 @@ def fit_tica(
         offset += t_r
     c_lag = c_lag * (float(n_t) / max(float(n_pairs), 1.0))
 
-    evals, evecs = torch.linalg.eigh(c_lag)
+    evals, evecs = plinalg.eigh(c_lag)
     # Sort by absolute autocorrelation (largest slow modes first).
     idx = torch.argsort(evals.abs(), descending=True)[:k_out]
     evals_k = evals[idx].cpu().numpy()

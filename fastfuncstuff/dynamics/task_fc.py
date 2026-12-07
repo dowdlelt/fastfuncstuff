@@ -34,6 +34,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from torch import Tensor
 
+from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.connectivity.edge import zscore_rows
 from fastfuncstuff.design.spec import (
     ContrastSpec,
@@ -161,7 +162,7 @@ def remove_evoked_responses(
         ones = torch.ones((x.shape[0], 1), device=dev, dtype=torch.float32)
         design = torch.cat([ones, x], dim=1)  # (T, C+1)
         # Orthonormal basis via SVD in float64 on CPU/CUDA (safe for rank-deficient designs).
-        u, s, _ = torch.linalg.svd(design.to(torch.float64), full_matrices=False)
+        u, s, _ = plinalg.svd(design.to(torch.float64), full_matrices=False)
         keep = s > 1e-6 * s[0].clamp_min(1e-12)
         q = u[:, keep].to(torch.float32)  # (T, r)
         resid = y - (y @ q) @ q.T

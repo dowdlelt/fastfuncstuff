@@ -26,6 +26,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.connectivity.edge import rss as compute_edge_rss
 from fastfuncstuff.connectivity.edge import zscore_rows
 from fastfuncstuff.dynamics.hilbert import _tukey_window, instantaneous_phase
@@ -212,7 +213,7 @@ def sliding_window_fc(
             c64 = corr.to(lin_dev).to(torch.float64)
             # Small ridge floor guarantees invertibility even if shrink_lw == 0.
             reg = 1e-4 * torch.eye(n_nodes, device=lin_dev, dtype=torch.float64).unsqueeze(0)
-            prec = torch.linalg.inv(c64 + reg)
+            prec = plinalg.inv(c64 + reg)
             p_diag = torch.diagonal(prec, dim1=1, dim2=2).clamp_min(1e-12)
             p_inv = torch.rsqrt(p_diag)
             pcorr = -prec * p_inv.unsqueeze(2) * p_inv.unsqueeze(1)
