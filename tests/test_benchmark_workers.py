@@ -128,6 +128,10 @@ def test_hostset_export_run_ingest_round_trip(tmp_path, capsys):
     hs.prune(u["id"], under=out / "cache")
     assert not cached.exists()
     hs.close()
+    # a link left dangling by pruning (melodic_IC.nii.gz -> pruned zmaps) must not stop ingest
+    ica = out / "units" / "moco" / u["dataset"] / "unit1" / "ica.ica"
+    ica.mkdir(parents=True)
+    (ica / "melodic_IC.nii.gz").symlink_to("ffs_outputs/zmaps.nii.gz")
 
     for _ in range(2):  # re-ingest replaces, never duplicates
         dest = ingest(wl, root, out)

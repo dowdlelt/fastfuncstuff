@@ -243,6 +243,8 @@ def ingest(wl: Worklist, root: Path, src: Path) -> Path:
             src,
             dest,
             dirs_exist_ok=True,
+            # melodic's FSL-style names link into outputs that pruning may have removed
+            ignore_dangling_symlinks=True,
             ignore=shutil.ignore_patterns("cache"),
             copy_function=_link_or_copy,
         )
