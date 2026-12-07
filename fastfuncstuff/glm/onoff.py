@@ -28,14 +28,17 @@ def onoff_r2(
     """
     n_vox, n_tp = data.shape
     dev = data.device
-    dt = accum_dtype(dev)  # float64 except on MPS; nuisance-projected data has mean ~0
+    # The data stay float32: after the nuisance projection they are centred, and float32
+    # sums over a run are good to ~1e-6 in R²; a float64 copy cost 9 s of CPU on 720k voxels.
+    dt = data.dtype if data.dtype in (torch.float32, torch.float64) else torch.float32
     reg = regressor.reshape(-1).to(dev).to(dt)
     bounds = list(run_starts) + [n_tp]
     xs, qs = [], []
     for r, nuis in enumerate(nuisance_per_run):
         x = reg[bounds[r] : bounds[r + 1]]
         if nuis.shape[1]:
-            q, _ = plinalg.qr(nuis.to(dev).to(dt))
+            q, _ = plinalg.qr(nuis.to(dev).to(accum_dtype(dev)))
+            q = q.to(dt)
             x = x - q @ (q.T @ x)
         else:
             q = None

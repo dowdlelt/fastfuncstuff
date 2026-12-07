@@ -14,6 +14,7 @@ import numpy as np
 MAX_VALUES = 1_000_000  # fit on a fixed random subset above this many values
 N_GRID = 500
 N_STARTS = 3
+N_BINS = 16384
 
 
 def robust_range(x: np.ndarray) -> tuple[float, float]:
@@ -36,20 +37,22 @@ def robust_range(x: np.ndarray) -> tuple[float, float]:
             return float(lo), float(hi)
 
 
-def _em(x: np.ndarray, mu: np.ndarray, iters: int = 500, tol: float = 1e-10):
+def _em(c: np.ndarray, n: np.ndarray, mu: np.ndarray, iters: int = 1000, tol: float = 1e-12):
+    """Weighted EM over bin centres ``c`` with counts ``n``."""
+    tot = n.sum()
     w = np.array([0.5, 0.5])
-    var = np.full(2, x.var() / 4 + 1e-12)
+    var = np.full(2, float((n * (c - (n * c).sum() / tot) ** 2).sum() / tot) / 4 + 1e-12)
     prev = -np.inf
     for _ in range(iters):
-        logp = -0.5 * ((x[:, None] - mu) ** 2 / var + np.log(2 * np.pi * var)) + np.log(w)
+        logp = -0.5 * ((c[:, None] - mu) ** 2 / var + np.log(2 * np.pi * var)) + np.log(w)
         m = logp.max(1, keepdims=True)
         ll_i = m[:, 0] + np.log(np.exp(logp - m).sum(1))
-        r = np.exp(logp - ll_i[:, None])
+        r = np.exp(logp - ll_i[:, None]) * n[:, None]
         nk = r.sum(0) + 1e-300
-        w = nk / len(x)
-        mu = (r * x[:, None]).sum(0) / nk
-        var = np.maximum((r * (x[:, None] - mu) ** 2).sum(0) / nk, 1e-12)
-        ll = float(ll_i.mean())
+        w = nk / tot
+        mu = (r * c[:, None]).sum(0) / nk
+        var = np.maximum((r * (c[:, None] - mu) ** 2).sum(0) / nk, 1e-12)
+        ll = float((ll_i * n).sum() / tot)
         if ll - prev < tol:
             break
         prev = ll
@@ -57,11 +60,18 @@ def _em(x: np.ndarray, mu: np.ndarray, iters: int = 500, tol: float = 1e-10):
 
 
 def fit_two_gaussians(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(weights, means, variances) of the best of N_STARTS EM fits, means ascending."""
+    """(weights, means, variances) of the best of N_STARTS EM fits, means ascending.
+
+    Fitted to a histogram of N_BINS bins: a 1-D mixture needs no more, and EM over
+    720k raw values took 18 s of a 54 s ffs_denoise run (12-07)."""
     x = np.asarray(x, dtype=np.float64).ravel()
+    n, edges = np.histogram(x, bins=N_BINS)
+    c = 0.5 * (edges[1:] + edges[:-1])
+    keep = n > 0
+    c, n = c[keep], n[keep].astype(np.float64)
     best = None
     for q in ((25, 75), (10, 90), (50, 99)):
-        fit = _em(x, np.percentile(x, q).astype(np.float64))
+        fit = _em(c, n, np.percentile(x, q).astype(np.float64))
         if best is None or fit[3] > best[3]:
             best = fit
     assert best is not None
