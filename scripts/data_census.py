@@ -501,6 +501,29 @@ def scan_freesurfer(host: str, d: Path, studies: dict[str, set[str]]) -> dict | 
     }  # fmt: skip
 
 
+def aliases(path: Path) -> dict[str, str]:
+    """census/aliases.tsv: other-name<TAB>study, for processed or FreeSurfer folders named
+    differently from their raw study (TASKFORCE -> PROJECT_TASKFORCE)."""
+    if not path.exists():
+        return {}
+    pairs = (
+        ln.split("\t")
+        for ln in path.read_text().splitlines()
+        if "\t" in ln and not ln.startswith("#")
+    )
+    return {a.strip(): b.strip() for a, b in pairs}
+
+
+def apply_aliases(row: dict, names: dict[str, str]) -> dict:
+    parts = row["name"] if isinstance(row["name"], str) else ";".join(row["name"])
+    row["name"] = ";".join(dict.fromkeys(names.get(n, n) for n in parts.split(";")))
+    if row.get("subject") in names:  # a FreeSurfer folder named outright
+        row["name"] = names[row["subject"]]
+    if row.get("level") == "processed" and not row.get("raw"):
+        row["raw"] = names.get(row["name"], "")
+    return row
+
+
 # -- merge + write ------------------------------------------------------------------------
 
 
@@ -548,7 +571,12 @@ def wiki(datasets: list[dict], acqs: list[dict], out: Path) -> None:
 
     raw = [r for r in datasets if r["level"].startswith(("raw", "other"))]
     proc = [r for r in datasets if r["level"].startswith("processed")]
-    func = [a for a in acqs if a["suffix"] in FUNC_SUFFIX - {"sbref"}]
+    dropped = {
+        r["name"]
+        for r in datasets
+        if r.get("level") in ("raw", "other") and r.get("useful") == "no"
+    }
+    func = [a for a in acqs if a["suffix"] in FUNC_SUFFIX - {"sbref"} and a["study"] not in dropped]
     text = f"""---
 generated: {time.strftime("%Y-%m-%d %H:%M")}
 ---
@@ -583,8 +611,23 @@ def main(argv=None) -> int:
     p.add_argument("-roots", type=Path, default=CENSUS / "roots.tsv")
     p.add_argument("-wiki", type=Path, help="Write the markdown summary here.")
     p.add_argument("-only", help="Only studies whose name contains this (quick test).")
+    p.add_argument(
+        "-render",
+        action="store_true",
+        help="No scan: re-apply aliases.tsv to the CSVs and rewrite -wiki (after hand edits).",
+    )
     args = p.parse_args(argv)
     CENSUS.mkdir(exist_ok=True)
+    if args.render:
+        names = aliases(CENSUS / "aliases.tsv")
+        with (CENSUS / "datasets.csv").open() as f:
+            datasets = [apply_aliases(r, names) for r in csv.DictReader(f)]
+        with (CENSUS / "acquisitions.csv").open() as f:
+            acqs = list(csv.DictReader(f))
+        write_csv(CENSUS / "datasets.csv", datasets, ["name", "level", "pipeline", "host", "path"])
+        if args.wiki:
+            wiki(datasets, acqs, args.wiki)
+        return 0
     roots = [ln.split("\t") for ln in args.roots.read_text().splitlines()
              if ln.strip() and not ln.startswith("#")]  # fmt: skip
     datasets, acqs = [], []
@@ -612,6 +655,7 @@ def main(argv=None) -> int:
                     continue
                 print(f"proc {d}", file=sys.stderr, flush=True)
                 datasets.append(scan_output(host, root, study, d, pipe, raw_by_name))
+    datasets = [apply_aliases(r, aliases(CENSUS / "aliases.tsv")) for r in datasets]
     datasets = merge(CENSUS / "datasets.csv", datasets)
     acqs = merge(CENSUS / "acquisitions.csv", acqs)
     write_csv(CENSUS / "datasets.csv", datasets, ["name", "level", "pipeline", "host", "path"])
