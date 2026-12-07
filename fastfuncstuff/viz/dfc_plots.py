@@ -371,20 +371,38 @@ def render_complex_surface_figure(
     return out_path
 
 
+def _canonical_ras(vol: np.ndarray, affine: np.ndarray | None) -> np.ndarray:
+    """Reorient a 3-D volume to closest canonical RAS so Sagittal/Coronal/Axial are upright."""
+    if affine is None:
+        return vol
+    import nibabel as nib
+
+    ornt = nib.orientations.io_orientation(affine)
+    ras = nib.orientations.axcodes2ornt(("R", "A", "S"))
+    xfm = nib.orientations.ornt_transform(ornt, ras)
+    return nib.orientations.apply_orientation(vol, xfm)
+
+
 def render_complex_volume_figure(
     vol_mag: np.ndarray,
     vol_phase: np.ndarray,
     out_path: str | Path,
     *,
+    affine: np.ndarray | None = None,
     bg_vol: np.ndarray | None = None,
     score_k: np.ndarray | None = None,
     tr: float = 1.0,
     title: str = "Complex Component (Volume)",
     mag_percentile: float = 78.0,
 ) -> Path:
-    """3-plane orthogonal volume figure: Magnitude + Magnitude-masked Phase + Timecourse & FFT."""
+    """3-plane canonical RAS volume figure: Magnitude + Phase + Timecourse & FFT."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    vol_mag = _canonical_ras(vol_mag, affine)
+    vol_phase = _canonical_ras(vol_phase, affine)
+    if bg_vol is not None:
+        bg_vol = _canonical_ras(bg_vol, affine)
 
     nz = vol_mag[vol_mag > 0]
     mag_thr = float(np.percentile(nz, mag_percentile)) if nz.size else 0.0
@@ -521,6 +539,36 @@ def render_depth_strip_figure(
     return out_path
 
 
+def _draw_phase_dial(ax, angle_rad: float) -> None:
+    """Compact polar phase-angle dial colored with ``twilight`` at the current wave angle."""
+    ax.set_facecolor("#18181e")
+    theta = np.linspace(0.0, 2.0 * np.pi, 180)
+    cmap = plt.get_cmap("twilight")
+    # Color ring around unit circle.
+    for i in range(theta.size - 1):
+        c = cmap(((theta[i] + np.pi) % (2.0 * np.pi)) / (2.0 * np.pi))
+        ax.plot(
+            [np.cos(theta[i]), np.cos(theta[i + 1])],
+            [np.sin(theta[i]), np.sin(theta[i + 1])],
+            color=c,
+            lw=3.2,
+        )
+    # Sweeping needle.
+    ax.plot(
+        [0.0, 0.85 * np.cos(angle_rad)], [0.0, 0.85 * np.sin(angle_rad)], color="#ffffff", lw=2.2
+    )
+    ax.scatter(
+        [0.85 * np.cos(angle_rad)], [0.85 * np.sin(angle_rad)], s=32, color="#ff6b6b", zorder=5
+    )
+    ax.set_xlim(-1.25, 1.25)
+    ax.set_ylim(-1.25, 1.25)
+    ax.set_aspect("equal")
+    ax.set_axis_off()
+    ax.set_title(
+        f"Phase {np.degrees(angle_rad):5.1f}°", color="#e6e6e6", fontsize=9, fontweight="bold"
+    )
+
+
 def render_phase_wave_movie(
     frames_2d: np.ndarray,
     angles: np.ndarray,
@@ -530,22 +578,43 @@ def render_phase_wave_movie(
     hemi_map_fn=None,
     volume_shape: tuple[int, int, int] | None = None,
     volume_mask: np.ndarray | None = None,
+    affine: np.ndarray | None = None,
+    bg_vol: np.ndarray | None = None,
+    score_k: np.ndarray | None = None,
+    tr: float = 1.0,
     views: list[str] | None = None,
     width: int = 800,
     fps: int = 12,
     fmt: str | None = None,
     title: str = "Traveling Wave",
 ) -> str:
-    """Render a looping 0 -> 2*pi phase-delay movie (surface or 3-plane volume) as MP4/GIF."""
+    """Render an all-in-one looping 0 -> 2*pi wave movie (maps + phase dial + timecourse + FFT)."""
     fmt = fmt or default_movie_format()
     dest = movie_path(str(out_prefix), fmt)
     Path(dest).parent.mkdir(parents=True, exist_ok=True)
 
     vmax = float(np.percentile(np.abs(frames_2d), 98.5)) or 1.0
-    thr = float(np.percentile(np.abs(frames_2d), 45.0))
+    thr = float(np.percentile(np.abs(frames_2d), 55.0))
     lut = _cmap_lut(DIVERGING)
     n_frames = int(frames_2d.shape[0])
+    has_tc = score_k is not None
+    score_phase = np.mod(np.angle(score_k), 2.0 * np.pi) if score_k is not None else None
+    t_sec = np.arange(score_k.size, dtype=np.float64) * tr if score_k is not None else None
     rgb_frames: list[np.ndarray] = []
+
+    def _add_bottom_curves(fig, gs_row, angle_rad: float) -> None:
+        gs_bot = gs_row.subgridspec(1, 3, width_ratios=[0.55, 1.45, 1.0], wspace=0.26)
+        _draw_phase_dial(fig.add_subplot(gs_bot[0, 0]), angle_rad)
+        ax_tc = fig.add_subplot(gs_bot[0, 1])
+        ax_fft = fig.add_subplot(gs_bot[0, 2])
+        assert score_k is not None and score_phase is not None and t_sec is not None
+        _draw_timecourse_and_fft(ax_tc, ax_fft, score_k, tr, dark=True)
+        # Highlight TRs whose instantaneous phase is near the current movie angle.
+        dphi = np.abs(np.angle(np.exp(1j * (score_phase - angle_rad))))
+        hit = dphi < (np.pi / max(n_frames / 2.0, 6.0))
+        if np.any(hit):
+            real_s = np.real(score_k) - np.real(score_k).mean()
+            ax_tc.scatter(t_sec[hit], real_s[hit], s=14, color="#ff6b6b", zorder=5)
 
     if hemispheres is not None and hemi_map_fn is not None:
         from fastfuncstuff.surface.render import render_figure
@@ -562,43 +631,100 @@ def render_phase_wave_movie(
                     scenes, views, width=width, supersample=1, background=(18, 18, 22)
                 ).convert("RGB")
             )
-            fig, ax = plt.subplots(figsize=(8.0, 5.2), dpi=100, facecolor="#121216")
-            ax.imshow(surf_img)
-            ax.set_axis_off()
-            deg = float(np.degrees(angles[fi]))
-            ax.set_title(
-                f"{title}  |  phase = {deg:5.1f}°", color="#f0f0f0", fontsize=11, fontweight="bold"
-            )
+            if has_tc:
+                fig = plt.figure(figsize=(10.2, 7.2), dpi=100, facecolor="#121216")
+                gs = fig.add_gridspec(2, 1, height_ratios=[2.1, 1.0], hspace=0.22)
+                ax = fig.add_subplot(gs[0, 0])
+                ax.imshow(surf_img)
+                ax.set_axis_off()
+                ax.set_title(
+                    f"{title}  |  phase = {np.degrees(angles[fi]):5.1f}°",
+                    color="#f0f0f0",
+                    fontsize=11,
+                    fontweight="bold",
+                )
+                _add_bottom_curves(fig, gs[1, 0], float(angles[fi]))
+            else:
+                fig, ax = plt.subplots(figsize=(8.0, 5.2), dpi=100, facecolor="#121216")
+                ax.imshow(surf_img)
+                ax.set_axis_off()
+                ax.set_title(
+                    f"{title}  |  phase = {np.degrees(angles[fi]):5.1f}°",
+                    color="#f0f0f0",
+                    fontsize=11,
+                    fontweight="bold",
+                )
             rgb_frames.append(_fig_to_rgb(fig))
             plt.close(fig)
     elif volume_shape is not None and volume_mask is not None:
-        # Center on the peak-amplitude voxel of this component.
         amp = np.max(np.abs(frames_2d), axis=0)
         amp_vol = np.zeros(volume_shape, dtype=np.float32)
         amp_vol[volume_mask] = amp
-        if np.any(amp_vol > 0):
-            cx, cy, cz = [int(c) for c in np.unravel_index(int(np.argmax(amp_vol)), volume_shape)]
+        amp_ras = _canonical_ras(amp_vol, affine)
+        if np.any(amp_ras > 0):
+            cx, cy, cz = [int(c) for c in np.unravel_index(int(np.argmax(amp_ras)), amp_ras.shape)]
         else:
-            cx, cy, cz = volume_shape[0] // 2, volume_shape[1] // 2, volume_shape[2] // 2
+            cx, cy, cz = [s // 2 for s in amp_ras.shape]
+
+        bg_ras = None
+        if bg_vol is not None:
+            b = _canonical_ras(bg_vol, affine)
+            b_pos = b[b > 0]
+            hi_b = float(np.percentile(b_pos, 98.5)) if b_pos.size else 1.0
+            bg_ras = np.clip(b / max(hi_b, 1e-6), 0.0, 1.0)
+
         vol = np.zeros(volume_shape, dtype=np.float32)
         for fi in range(n_frames):
             vol.fill(0.0)
             vol[volume_mask] = frames_2d[fi]
-            fig, axes = plt.subplots(1, 3, figsize=(9.6, 3.4), dpi=100, facecolor="#121216")
+            v_ras = _canonical_ras(vol, affine)
             slices = [
-                ("Sagittal", np.rot90(vol[cx, :, :])),
-                ("Coronal", np.rot90(vol[:, cy, :])),
-                ("Axial", np.rot90(vol[:, :, cz])),
+                (
+                    "Sagittal",
+                    np.rot90(v_ras[cx, :, :]),
+                    np.rot90(bg_ras[cx, :, :]) if bg_ras is not None else None,
+                ),
+                (
+                    "Coronal",
+                    np.rot90(v_ras[:, cy, :]),
+                    np.rot90(bg_ras[:, cy, :]) if bg_ras is not None else None,
+                ),
+                (
+                    "Axial",
+                    np.rot90(v_ras[:, :, cz]),
+                    np.rot90(bg_ras[:, :, cz]) if bg_ras is not None else None,
+                ),
             ]
-            for ax, (sname, sl) in zip(axes, slices, strict=True):
-                ax.imshow(sl, cmap=DIVERGING, vmin=-vmax, vmax=vmax, interpolation="nearest")
+            if has_tc:
+                fig = plt.figure(figsize=(10.6, 6.4), dpi=100, facecolor="#121216")
+                gs = fig.add_gridspec(2, 1, height_ratios=[1.55, 1.0], hspace=0.28)
+                gs_top = gs[0, 0].subgridspec(1, 3, wspace=0.06)
+                axes = [fig.add_subplot(gs_top[0, i], facecolor="#0c0c10") for i in range(3)]
+                _add_bottom_curves(fig, gs[1, 0], float(angles[fi]))
+            else:
+                fig, axes = plt.subplots(1, 3, figsize=(9.6, 3.4), dpi=100, facecolor="#121216")
+
+            for ax, (sname, sl, bsl) in zip(axes, slices, strict=True):
+                if bsl is not None:
+                    ax.imshow(bsl, cmap="gray", vmin=0.0, vmax=1.0, interpolation="nearest")
+                masked = np.ma.masked_where(np.abs(sl) < thr, sl)
+                ax.imshow(
+                    masked,
+                    cmap=DIVERGING,
+                    vmin=-vmax,
+                    vmax=vmax,
+                    alpha=0.88,
+                    interpolation="nearest",
+                )
                 ax.set_axis_off()
                 ax.set_title(sname, color="#cccccc", fontsize=9)
-            deg = float(np.degrees(angles[fi]))
             fig.suptitle(
-                f"{title}  |  phase = {deg:5.1f}°", color="#f0f0f0", fontsize=11, fontweight="bold"
+                f"{title}  |  phase = {np.degrees(angles[fi]):5.1f}°",
+                color="#f0f0f0",
+                fontsize=11,
+                fontweight="bold",
+                y=0.98,
             )
-            fig.tight_layout()
             rgb_frames.append(_fig_to_rgb(fig))
             plt.close(fig)
     else:
