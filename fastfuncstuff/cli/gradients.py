@@ -100,6 +100,70 @@ def create_parser():
         default=None,
         help="Keep each region voxel's k most similar neighbours before the eigenmaps (default: full graph)",
     )
+    perm = parser.add_argument_group("connectopic task contrasts & within-subject permutation")
+    perm.add_argument(
+        "-events",
+        nargs="+",
+        default=None,
+        metavar="TSV",
+        help="With -connectopic: BIDS events.tsv file(s), one per run, for task-weighted connectopic permutation testing",
+    )
+    perm.add_argument(
+        "-contrasts_toml",
+        default=None,
+        metavar="TOML",
+        help="ffs_reml-style [[contrasts]] TOML file (wildcards, ALLOTHERS, balance)",
+    )
+    perm.add_argument(
+        "-contrast_sym",
+        nargs="+",
+        default=None,
+        metavar="SPEC",
+        help="Inline ffs_reml symbolic contrast(s), e.g. 'stim_vs_nostim: +1*stim__* -1*nostim__*'",
+    )
+    perm.add_argument(
+        "-run_groups",
+        nargs="+",
+        default=None,
+        metavar="GROUP",
+        help="Per-run group label (e.g. 'stim stim stim nostim nostim nostim') for TOML contrasts",
+    )
+    perm.add_argument(
+        "-single_trial",
+        action="store_true",
+        default=False,
+        help="Extract per-trial Nyström connectopic maps (*_trial_connectopic.npz) and test contrasts at the trial level",
+    )
+    perm.add_argument(
+        "-weight_mode",
+        choices=("hrf", "block"),
+        default="hrf",
+        help="Condition weight mode: hrf (default) or block",
+    )
+    perm.add_argument(
+        "-keep_evoked",
+        action="store_true",
+        default=False,
+        help="Keep mean evoked task responses (default: project out for background connectopic mapping)",
+    )
+    perm.add_argument(
+        "-perm_mode",
+        choices=("auto", "block", "shift", "run"),
+        default="auto",
+        help="Within-subject null for non-single-trial contrasts (default: auto)",
+    )
+    perm.add_argument(
+        "-n_perm",
+        type=int,
+        default=1000,
+        help="Number of permutations (default: 1000)",
+    )
+    perm.add_argument(
+        "-max_target_dims",
+        type=int,
+        default=100,
+        help="Target-brain SVD dimensions for connectopic permutation testing (default: 100)",
+    )
     f = parser.add_argument_group("figures")
     f.add_argument(
         "-figures",
@@ -215,6 +279,138 @@ def main(argv: list[str] | None = None) -> int:
         written = save_row_maps(series, maps, stem, names, rows=roi_rows)
         np.savetxt(f"{stem}_eigenvalues.1D", np.array(evals_all), fmt="%.6g",
                    header="Laplacian eigenvalues, one row per hemisphere/structure")  # fmt: skip
+
+        # Optional within-subject connectopic permutation testing (condition-weighted or single-trial TOML).
+        if args.events:
+            import json
+
+            from fastfuncstuff.design.bids_events import parse_bids_events
+            from fastfuncstuff.dynamics.task_fc import (
+                build_condition_weights_from_events,
+                parse_fc_contrasts,
+            )
+            from fastfuncstuff.topography.connectopic_perm import (
+                connectopic_permutation_test,
+                extract_single_trial_connectopic,
+                single_trial_connectopic_permutation_test,
+            )
+            from fastfuncstuff.viz.dfc_plots import plot_connectopic_contrast
+
+            starts = list(series.run_starts) + [n_time]
+            run_lengths = [starts[i + 1] - starts[i] for i in range(len(series.run_starts))]
+            if len(args.events) != len(run_lengths):
+                parser.error(
+                    f"-events count ({len(args.events)}) must match run count ({len(run_lengths)})"
+                )
+            all_onsets, durations, cond_names = parse_bids_events(args.events)
+            tr_val = float(args.tr or getattr(series, "tr", None) or 1.0)
+            roi_runs = [
+                series.data[roi_rows, starts[i] : starts[i + 1]].astype(np.float32, copy=False)
+                for i in range(len(run_lengths))
+            ]
+            out_rows = np.flatnonzero(~roi)
+            outside_runs = [
+                series.data[out_rows, starts[i] : starts[i + 1]].astype(np.float32, copy=False)
+                for i in range(len(run_lengths))
+            ]
+
+            if args.single_trial or args.contrasts_toml or args.contrast_sym:
+                st_conn = extract_single_trial_connectopic(
+                    roi_runs,
+                    outside_runs,
+                    all_onsets,
+                    durations,
+                    cond_names,
+                    tr=tr_val,
+                    run_groups=args.run_groups,
+                    n_components=k,
+                    knn=args.knn,
+                    max_target_dims=args.max_target_dims,
+                    weight_mode=args.weight_mode,
+                    remove_evoked=not args.keep_evoked,
+                    device=device,
+                )
+                np.savez(
+                    f"{stem}_trial_connectopic.npz",
+                    trial_maps=st_conn.trial_maps,
+                    g_ref=st_conn.g_ref,
+                )
+                specs = parse_fc_contrasts(
+                    toml_path=args.contrasts_toml, sym_specs=args.contrast_sym
+                )
+                for c_spec in specs:
+                    c_res = single_trial_connectopic_permutation_test(
+                        st_conn, c_spec, n_perm=args.n_perm, device=device
+                    )
+                    tag = c_spec.label.replace(" ", "_")
+                    written += save_row_maps(
+                        series,
+                        c_res.delta_g,
+                        f"{stem}_conn_{tag}_delta",
+                        [f"delta_g{i + 1}" for i in range(k)],
+                        rows=roi_rows,
+                    )
+                    written += save_row_maps(
+                        series,
+                        c_res.p_fwe_map,
+                        f"{stem}_conn_{tag}_pfwe",
+                        [f"pfwe_g{i + 1}" for i in range(k)],
+                        rows=roi_rows,
+                        fill=1.0,
+                    )
+                    with open(f"{stem}_conn_{tag}_summary.json", "w") as fh:
+                        json.dump(
+                            {
+                                "label": c_spec.label,
+                                "sym": c_spec.sym,
+                                "perm_mode": c_res.perm_mode,
+                                "n_perm": c_res.n_perm,
+                                "global_disparity": c_res.global_disparity,
+                                "p_global_disparity": c_res.p_global_disparity,
+                                "grad_dissimilarity": c_res.grad_dissimilarity.tolist(),
+                                "p_grad_dissimilarity": c_res.p_grad_dissimilarity.tolist(),
+                            },
+                            fh,
+                            indent=2,
+                        )
+                    plot_connectopic_contrast(c_res, f"{stem}_conn_{tag}.png")
+            else:
+                weights_by_cond, evoked_by_run = build_condition_weights_from_events(
+                    all_onsets,
+                    durations,
+                    cond_names,
+                    run_lengths,
+                    tr=tr_val,
+                    weight_mode=args.weight_mode,
+                )
+                cond_a = cond_names[0]
+                cond_b = cond_names[1] if len(cond_names) > 1 else None
+                c_res = connectopic_permutation_test(
+                    roi_runs,
+                    outside_runs,
+                    weights_by_cond[cond_a],
+                    weights_by_cond[cond_b] if cond_b is not None else None,
+                    cond_a=cond_a,
+                    cond_b=cond_b,
+                    n_components=k,
+                    knn=args.knn,
+                    max_target_dims=args.max_target_dims,
+                    evoked_by_run=evoked_by_run,
+                    remove_evoked=not args.keep_evoked,
+                    perm_mode=args.perm_mode,
+                    n_perm=args.n_perm,
+                    tr=tr_val,
+                    device=device,
+                )
+                tag = f"{cond_a}_vs_{cond_b or 'rest'}"
+                written += save_row_maps(
+                    series,
+                    c_res.delta_g,
+                    f"{stem}_conn_{tag}_delta",
+                    [f"delta_g{i + 1}" for i in range(k)],
+                    rows=roi_rows,
+                )
+                plot_connectopic_contrast(c_res, f"{stem}_conn_{tag}.png")
     else:
         need = 2 * 8 * n_rows * max(1, round(args.keep * n_rows))
         from fastfuncstuff.memory import get_available_memory
@@ -236,6 +432,128 @@ def main(argv: list[str] | None = None) -> int:
         written = save_row_maps(series, grads, stem, names)
         np.savetxt(f"{stem}_eigenvalues.1D", np.c_[emb.eigenvalues, emb.explained], fmt="%.6g",
                    header="eigenvalue share_of_kept")  # fmt: skip
+
+        # Optional within-subject whole-brain gradient permutation testing.
+        if args.events:
+            import json
+
+            from fastfuncstuff.design.bids_events import parse_bids_events
+            from fastfuncstuff.dynamics.task_fc import (
+                build_condition_weights_from_events,
+                parse_fc_contrasts,
+            )
+            from fastfuncstuff.topography.connectopic_perm import (
+                extract_single_trial_gradients,
+                gradient_permutation_test,
+                single_trial_gradient_permutation_test,
+            )
+            from fastfuncstuff.viz.dfc_plots import plot_connectopic_contrast
+
+            starts = list(series.run_starts) + [n_time]
+            run_lengths = [starts[i + 1] - starts[i] for i in range(len(series.run_starts))]
+            if len(args.events) != len(run_lengths):
+                parser.error(
+                    f"-events count ({len(args.events)}) must match run count ({len(run_lengths)})"
+                )
+            all_onsets, durations, cond_names = parse_bids_events(args.events)
+            tr_val = float(args.tr or getattr(series, "tr", None) or 1.0)
+            all_runs = [
+                series.data[:, starts[i] : starts[i + 1]].astype(np.float32, copy=False)
+                for i in range(len(run_lengths))
+            ]
+
+            if args.single_trial or args.contrasts_toml or args.contrast_sym:
+                st_grad = extract_single_trial_gradients(
+                    all_runs,
+                    all_onsets,
+                    durations,
+                    cond_names,
+                    tr=tr_val,
+                    run_groups=args.run_groups,
+                    n_components=k,
+                    g_ref=grads,
+                    weight_mode=args.weight_mode,
+                    remove_evoked=not args.keep_evoked,
+                    device=device,
+                )
+                np.savez(
+                    f"{stem}_trial_gradients.npz",
+                    trial_maps=st_grad.trial_maps,
+                    g_ref=st_grad.g_ref,
+                )
+                specs = parse_fc_contrasts(
+                    toml_path=args.contrasts_toml, sym_specs=args.contrast_sym
+                )
+                for c_spec in specs:
+                    c_res = single_trial_gradient_permutation_test(
+                        st_grad, c_spec, n_perm=args.n_perm, device=device
+                    )
+                    tag = c_spec.label.replace(" ", "_")
+                    written += save_row_maps(
+                        series,
+                        c_res.delta_g,
+                        f"{stem}_grad_{tag}_delta",
+                        [f"delta_g{i + 1}" for i in range(k)],
+                    )
+                    written += save_row_maps(
+                        series,
+                        c_res.p_fwe_map,
+                        f"{stem}_grad_{tag}_pfwe",
+                        [f"pfwe_g{i + 1}" for i in range(k)],
+                        fill=1.0,
+                    )
+                    with open(f"{stem}_grad_{tag}_summary.json", "w") as fh:
+                        json.dump(
+                            {
+                                "label": c_spec.label,
+                                "sym": c_spec.sym,
+                                "perm_mode": c_res.perm_mode,
+                                "n_perm": c_res.n_perm,
+                                "global_disparity": c_res.global_disparity,
+                                "p_global_disparity": c_res.p_global_disparity,
+                                "grad_dissimilarity": c_res.grad_dissimilarity.tolist(),
+                                "p_grad_dissimilarity": c_res.p_grad_dissimilarity.tolist(),
+                                "delta_range": c_res.delta_range.tolist(),
+                                "p_delta_range": c_res.p_delta_range.tolist(),
+                            },
+                            fh,
+                            indent=2,
+                        )
+                    plot_connectopic_contrast(c_res, f"{stem}_grad_{tag}.png")
+            else:
+                weights_by_cond, evoked_by_run = build_condition_weights_from_events(
+                    all_onsets,
+                    durations,
+                    cond_names,
+                    run_lengths,
+                    tr=tr_val,
+                    weight_mode=args.weight_mode,
+                )
+                cond_a = cond_names[0]
+                cond_b = cond_names[1] if len(cond_names) > 1 else None
+                c_res = gradient_permutation_test(
+                    all_runs,
+                    weights_by_cond[cond_a],
+                    weights_by_cond[cond_b] if cond_b is not None else None,
+                    cond_a=cond_a,
+                    cond_b=cond_b,
+                    n_components=k,
+                    g_ref=grads,
+                    evoked_by_run=evoked_by_run,
+                    remove_evoked=not args.keep_evoked,
+                    perm_mode=args.perm_mode,
+                    n_perm=args.n_perm,
+                    tr=tr_val,
+                    device=device,
+                )
+                tag = f"{cond_a}_vs_{cond_b or 'rest'}"
+                written += save_row_maps(
+                    series,
+                    c_res.delta_g,
+                    f"{stem}_grad_{tag}_delta",
+                    [f"delta_g{i + 1}" for i in range(k)],
+                )
+                plot_connectopic_contrast(c_res, f"{stem}_grad_{tag}.png")
     if args.figures:
         if series.kind == "cifti":
             print("  -figures: CIFTI output needs fsLR meshes; skipped", file=sys.stderr)
