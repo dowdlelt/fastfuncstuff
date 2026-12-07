@@ -201,6 +201,73 @@ def plot_plexica_summary(result, out_path: str | Path, *, max_comps: int = 6) ->
     return out_path
 
 
+def _draw_timecourse_and_fft(
+    ax_tc,
+    ax_fft,
+    score_k: np.ndarray,
+    tr: float,
+    *,
+    dark: bool = True,
+) -> None:
+    """Plot zero-lag component timecourse Re(s_k) and its FFT power spectrum."""
+    fg = "#e6e6e6" if dark else _INK
+    fg2 = "#a8a8a8" if dark else _INK2
+    bg = "#18181e" if dark else _SURFACE
+    ax_tc.set_facecolor(bg)
+    ax_fft.set_facecolor(bg)
+    for ax in (ax_tc, ax_fft):
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            ax.spines[side].set_color(fg2)
+            ax.spines[side].set_linewidth(0.8)
+        ax.tick_params(colors=fg2, labelsize=8)
+
+    real_s = np.real(score_k).astype(np.float64)
+    real_s = real_s - real_s.mean()
+    n_t = real_s.size
+    t_sec = np.arange(n_t, dtype=np.float64) * tr
+
+    ax_tc.plot(t_sec, real_s, color="#5aa9ff" if dark else "#2a78d6", lw=1.1)
+    if np.iscomplexobj(score_k):
+        env = np.abs(score_k)
+        ax_tc.fill_between(t_sec, -env, env, color="#5aa9ff" if dark else "#2a78d6", alpha=0.14)
+    ax_tc.axhline(0.0, color=fg2, lw=0.6, ls="--", alpha=0.6)
+    ax_tc.set_xlim(t_sec[0], t_sec[-1] if n_t > 1 else 1.0)
+    ax_tc.set_xlabel("Time (s)", color=fg2, fontsize=8.5)
+    ax_tc.set_ylabel("Amplitude", color=fg2, fontsize=8.5)
+    ax_tc.set_title(
+        "Timecourse (zero-lag Re(s) + envelope)", color=fg, fontsize=9.5, fontweight="bold"
+    )
+
+    freqs = np.fft.rfftfreq(n_t, d=tr)
+    power = np.abs(np.fft.rfft(real_s)) ** 2
+    if power.size > 1:
+        power[0] = 0.0
+    p_norm = power / max(float(power.max()), 1e-12)
+    ax_fft.plot(freqs, p_norm, color="#3dd6a3" if dark else "#1baf7a", lw=1.2)
+    ax_fft.fill_between(freqs, 0.0, p_norm, color="#3dd6a3" if dark else "#1baf7a", alpha=0.22)
+    if freqs.size > 1:
+        pk = int(np.argmax(power))
+        f_pk = float(freqs[pk])
+        ax_fft.axvline(f_pk, color="#ff6b6b", ls="--", lw=1.1)
+        per_str = f" ({1.0 / f_pk:.1f}s)" if f_pk > 1e-4 else ""
+        ax_fft.text(
+            f_pk,
+            0.92,
+            f" {f_pk:.3f} Hz{per_str}",
+            color="#ff8585" if dark else "#c92a2a",
+            fontsize=8,
+            fontweight="bold",
+            va="top",
+        )
+    ax_fft.set_xlim(0.0, float(freqs[-1]) if freqs.size else 0.5)
+    ax_fft.set_ylim(0.0, 1.08)
+    ax_fft.set_xlabel("Frequency (Hz)", color=fg2, fontsize=8.5)
+    ax_fft.set_ylabel("Norm. Power", color=fg2, fontsize=8.5)
+    ax_fft.set_title("FFT Power Spectrum", color=fg, fontsize=9.5, fontweight="bold")
+
+
 def render_complex_surface_figure(
     hemispheres: dict,
     mag_by_hemi: dict[str, np.ndarray],
@@ -212,8 +279,10 @@ def render_complex_surface_figure(
     width: int = 1200,
     mag_percentile: float = 70.0,
     lag_slope_by_hemi: dict[str, np.ndarray] | None = None,
+    score_k: np.ndarray | None = None,
+    tr: float = 1.0,
 ) -> Path:
-    """Dual cortical surface figure: Magnitude + Magnitude-masked Phase (+ Depth Lag Slope)."""
+    """Dual cortical surface figure: Magnitude + Phase (+ Depth Lag Slope) + Timecourse & FFT."""
     from fastfuncstuff.surface.render import render_figure
 
     out_path = Path(out_path)
@@ -266,12 +335,17 @@ def render_complex_surface_figure(
         )
         panels.append(("Cross-Depth Lag Slope (s/ribbon)", lag_img, DIVERGING, (-lag_max, lag_max)))
 
-    fig, axes = plt.subplots(len(panels), 1, figsize=(11.0, 4.2 * len(panels)), facecolor="#121216")
-    if len(panels) == 1:
-        axes = [axes]
+    has_tc = score_k is not None
+    n_rows = len(panels) + (1 if has_tc else 0)
+    ratios = [1.0] * len(panels) + ([0.52] if has_tc else [])
+    fig = plt.figure(
+        figsize=(11.2, 4.1 * len(panels) + (2.4 if has_tc else 0.0)), facecolor="#121216"
+    )
+    gs = fig.add_gridspec(n_rows, 1, height_ratios=ratios, hspace=0.26)
     fig.suptitle(title, color="#f2f2f2", fontsize=13, fontweight="bold", y=0.995)
 
-    for ax, (label, img, cmap_obj, (vmin, vmax)) in zip(axes, panels, strict=True):
+    for row_i, (label, img, cmap_obj, (vmin, vmax)) in enumerate(panels):
+        ax = fig.add_subplot(gs[row_i, 0])
         ax.imshow(img)
         ax.set_axis_off()
         ax.set_title(label, color="#e6e6e6", fontsize=10.5, pad=4)
@@ -281,6 +355,118 @@ def render_complex_surface_figure(
         sm.set_clim(vmin, vmax)
         cb = fig.colorbar(sm, ax=ax, fraction=0.022, pad=0.01)
         cb.ax.yaxis.set_tick_params(color="#cccccc", labelcolor="#cccccc", labelsize=8)
+
+    if has_tc:
+        gs_bot = gs[len(panels), 0].subgridspec(1, 2, width_ratios=[1.45, 1.0], wspace=0.22)
+        _draw_timecourse_and_fft(
+            fig.add_subplot(gs_bot[0, 0]),
+            fig.add_subplot(gs_bot[0, 1]),
+            score_k,
+            tr,
+            dark=True,
+        )
+
+    fig.savefig(out_path, dpi=160, bbox_inches="tight", facecolor="#121216")
+    plt.close(fig)
+    return out_path
+
+
+def render_complex_volume_figure(
+    vol_mag: np.ndarray,
+    vol_phase: np.ndarray,
+    out_path: str | Path,
+    *,
+    bg_vol: np.ndarray | None = None,
+    score_k: np.ndarray | None = None,
+    tr: float = 1.0,
+    title: str = "Complex Component (Volume)",
+    mag_percentile: float = 78.0,
+) -> Path:
+    """3-plane orthogonal volume figure: Magnitude + Magnitude-masked Phase + Timecourse & FFT."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    nz = vol_mag[vol_mag > 0]
+    mag_thr = float(np.percentile(nz, mag_percentile)) if nz.size else 0.0
+    mag_hi = float(np.percentile(nz, 99.0)) if nz.size else 1.0
+    if mag_hi <= mag_thr:
+        mag_hi = mag_thr + 1e-4
+
+    if nz.size:
+        cx, cy, cz = [int(c) for c in np.unravel_index(int(np.argmax(vol_mag)), vol_mag.shape)]
+    else:
+        cx, cy, cz = [s // 2 for s in vol_mag.shape]
+
+    bg_norm = None
+    if bg_vol is not None:
+        bg_pos = bg_vol[bg_vol > 0]
+        hi_bg = float(np.percentile(bg_pos, 98.5)) if bg_pos.size else 1.0
+        bg_norm = np.clip(bg_vol / max(hi_bg, 1e-6), 0.0, 1.0)
+
+    has_tc = score_k is not None
+    n_rows = 3 if has_tc else 2
+    ratios = [1.0, 1.0, 0.72] if has_tc else [1.0, 1.0]
+    fig = plt.figure(figsize=(11.5, 9.2 if has_tc else 6.8), facecolor="#121216")
+    gs = fig.add_gridspec(n_rows, 1, height_ratios=ratios, hspace=0.28)
+    fig.suptitle(title, color="#f2f2f2", fontsize=12.5, fontweight="bold", y=0.995)
+
+    def _slices(v: np.ndarray) -> list[tuple[str, np.ndarray]]:
+        return [
+            (f"Sagittal (x={cx})", np.rot90(v[cx, :, :])),
+            (f"Coronal (y={cy})", np.rot90(v[:, cy, :])),
+            (f"Axial (z={cz})", np.rot90(v[:, :, cz])),
+        ]
+
+    bg_sl = _slices(bg_norm) if bg_norm is not None else None
+    mag_sl = _slices(vol_mag)
+    ph_sl = _slices(vol_phase)
+
+    for row_i, (row_title, sl_list, cmap_name, vmin, vmax) in enumerate(
+        [
+            ("Magnitude", mag_sl, "inferno", mag_thr, mag_hi),
+            ("Phase (rad, + = lagging)", ph_sl, "twilight", -np.pi, np.pi),
+        ]
+    ):
+        gs_row = gs[row_i, 0].subgridspec(1, 3, wspace=0.06)
+        im_last = None
+        for col_i, (sname, sl) in enumerate(sl_list):
+            ax = fig.add_subplot(gs_row[0, col_i], facecolor="#0c0c10")
+            if bg_sl is not None:
+                ax.imshow(bg_sl[col_i][1], cmap="gray", vmin=0.0, vmax=1.0, interpolation="nearest")
+            mask_sl = mag_sl[col_i][1] >= mag_thr
+            masked = np.ma.masked_where(~mask_sl, sl)
+            im_last = ax.imshow(
+                masked, cmap=cmap_name, vmin=vmin, vmax=vmax, alpha=0.88, interpolation="nearest"
+            )
+            ax.set_axis_off()
+            if row_i == 0:
+                ax.set_title(sname, color="#cccccc", fontsize=9)
+            if col_i == 0:
+                ax.text(
+                    0.02,
+                    0.96,
+                    row_title,
+                    transform=ax.transAxes,
+                    color="#f0f0f0",
+                    fontsize=8.5,
+                    fontweight="bold",
+                    va="top",
+                    bbox={"facecolor": "#121216", "alpha": 0.65, "edgecolor": "none", "pad": 2},
+                )
+        if im_last is not None:
+            cax = fig.add_axes((0.92, 0.66 if row_i == 0 else 0.37, 0.015, 0.22))
+            cb = fig.colorbar(im_last, cax=cax)
+            cb.ax.yaxis.set_tick_params(color="#cccccc", labelcolor="#cccccc", labelsize=8)
+
+    if has_tc:
+        gs_bot = gs[2, 0].subgridspec(1, 2, width_ratios=[1.45, 1.0], wspace=0.22)
+        _draw_timecourse_and_fft(
+            fig.add_subplot(gs_bot[0, 0]),
+            fig.add_subplot(gs_bot[0, 1]),
+            score_k,
+            tr,
+            dark=True,
+        )
 
     fig.savefig(out_path, dpi=160, bbox_inches="tight", facecolor="#121216")
     plt.close(fig)
@@ -386,7 +572,14 @@ def render_phase_wave_movie(
             rgb_frames.append(_fig_to_rgb(fig))
             plt.close(fig)
     elif volume_shape is not None and volume_mask is not None:
-        cx, cy, cz = volume_shape[0] // 2, volume_shape[1] // 2, volume_shape[2] // 2
+        # Center on the peak-amplitude voxel of this component.
+        amp = np.max(np.abs(frames_2d), axis=0)
+        amp_vol = np.zeros(volume_shape, dtype=np.float32)
+        amp_vol[volume_mask] = amp
+        if np.any(amp_vol > 0):
+            cx, cy, cz = [int(c) for c in np.unravel_index(int(np.argmax(amp_vol)), volume_shape)]
+        else:
+            cx, cy, cz = volume_shape[0] // 2, volume_shape[1] // 2, volume_shape[2] // 2
         vol = np.zeros(volume_shape, dtype=np.float32)
         for fi in range(n_frames):
             vol.fill(0.0)

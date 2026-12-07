@@ -85,6 +85,13 @@ def _build_parser() -> argparse.ArgumentParser:
     surf = p.add_argument_group("Surfaces & cortical depths")
     add_ribbon_args(surf, hemi=True)
     surf.add_argument(
+        "-voxels",
+        action="store_true",
+        default=False,
+        help="Keep decomposition in native 3-D voxel space (including WM, CSF, deep GM) "
+        "even when -fs_subj is passed.",
+    )
+    surf.add_argument(
         "-depths",
         type=int,
         default=3,
@@ -203,6 +210,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Movie container (default: mp4 when ffmpeg is available, else gif).",
     )
     viz.add_argument(
+        "-plot_comps",
+        type=int,
+        default=5,
+        help="Number of top components to render as full Magnitude+Phase+Timecourse+FFT cards (default: 5).",
+    )
+    viz.add_argument(
         "-views",
         nargs="+",
         default=["lateral", "medial"],
@@ -263,10 +276,11 @@ def main(argv: list[str] | None = None) -> int:
     depth_data = None
     vol_img = None
     vol_mask = None
+    vol_mean_bg = None
     surf_inputs = None
     tr = float(args.tr) if args.tr is not None else 1.0
 
-    if _is_nifti(first) and hemispheres is not None:
+    if _is_nifti(first) and hemispheres is not None and not args.voxels:
         print(
             f"  Sampling {len(args.input)} volume run(s) across {args.depths} {args.depth_method} cortical depths..."
         )
@@ -291,14 +305,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.tr is None:
             zooms = vol_img.header.get_zooms()
             tr = float(zooms[3]) if len(zooms) > 3 and zooms[3] > 0 else 1.0
+        d0 = np.asarray(vol_img.dataobj, dtype=np.float32)
+        vol_mean_bg = np.nanmean(d0, axis=-1).astype(np.float32)
         if args.mask:
             m_img = load_nifti(args.mask)
             vol_mask = np.asarray(m_img.dataobj) > 0
         else:
-            d0 = np.asarray(vol_img.dataobj, dtype=np.float32)
             vol_mask = (np.std(d0, axis=-1) > 1e-6) & np.isfinite(d0).all(axis=-1)
-        runs = []
-        for path in args.input:
+        runs = [d0[vol_mask]]
+        for path in args.input[1:]:
             img = load_nifti(path)
             arr = np.asarray(img.dataobj, dtype=np.float32)
             runs.append(arr[vol_mask])
@@ -420,6 +435,21 @@ def main(argv: list[str] | None = None) -> int:
                 reference_img=args.input[0],
             )
 
+    # Compute per-component circular phase spread (0 = zero-lag stationary, ->1 = broad traveling wave).
+    phase_spread = []
+    for ci in range(res.loadings.shape[0]):
+        mag_c = res.magnitude[ci]
+        thr = float(np.percentile(mag_c, 75.0)) if mag_c.size else 0.0
+        sel = mag_c >= thr
+        if np.any(sel) and np.iscomplexobj(res.loadings):
+            w = mag_c[sel]
+            r_len = float(
+                np.abs(np.sum(w * np.exp(1j * res.phase[ci, sel]))) / max(float(w.sum()), 1e-12)
+            )
+            phase_spread.append(round(1.0 - r_len, 4))
+        else:
+            phase_spread.append(0.0)
+
     # Save summary JSON.
     summary = {
         "method": res.method,
@@ -428,6 +458,7 @@ def main(argv: list[str] | None = None) -> int:
         "tr": tr,
         "explained_variance_ratio": res.explained_variance_ratio.tolist(),
         "dominant_freq_hz": res.dominant_freq_hz.tolist(),
+        "phase_spread": phase_spread,
         "converged": res.converged,
         "n_iter": res.n_iter,
     }
@@ -443,24 +474,24 @@ def main(argv: list[str] | None = None) -> int:
         from fastfuncstuff.viz.dfc_plots import (
             plot_plexica_summary,
             render_complex_surface_figure,
+            render_complex_volume_figure,
             render_depth_strip_figure,
         )
 
         p_sum = plot_plexica_summary(res, f"{prefix}_summary.png")
         print(f"  Wrote summary figure: {p_sum}")
+        n_plot = min(int(args.plot_comps), res.loadings.shape[0])
 
         if depth_data is not None and hemispheres is not None:
             unpacked_mag = depth_data.unpack_vertex_depth(res.magnitude)
             unpacked_ph = depth_data.unpack_vertex_depth(res.phase)
             dp = res.depth_propagation
-            # Render top 3 components on the cortical surface.
-            for ci in range(min(3, res.loadings.shape[0])):
+            for ci in range(n_plot):
                 mid_d = depth_data.n_depths // 2
                 mag_h = {h: arr[:, mid_d, ci] for h, arr in unpacked_mag.items()}
                 ph_h = {h: arr[:, mid_d, ci] for h, arr in unpacked_ph.items()}
                 lag_h = None
                 if dp is not None:
-                    # Expand vertex lag slope back to per-hemi (V_h,).
                     full_slope = np.zeros(depth_data.n_vertices, dtype=np.float32)
                     full_slope[depth_data.valid_mask] = dp.vertex_lag_slope_s[ci]
                     lag_h = {
@@ -473,9 +504,14 @@ def main(argv: list[str] | None = None) -> int:
                     mag_h,
                     ph_h,
                     f"{prefix}_comp{ci + 1:02d}_surface.png",
-                    title=f"Component {ci + 1} ({res.explained_variance_ratio[ci] * 100:.1f}% var){tag}",
+                    title=(
+                        f"Component {ci + 1} ({res.explained_variance_ratio[ci] * 100:.1f}% var | "
+                        f"phase spread={phase_spread[ci]:.2f}){tag}"
+                    ),
                     views=args.views,
                     lag_slope_by_hemi=lag_h,
+                    score_k=res.scores[:, ci],
+                    tr=tr,
                 )
                 if depth_data.n_depths >= 2:
                     mag_vd = {h: arr[:, :, ci] for h, arr in unpacked_mag.items()}
@@ -488,6 +524,26 @@ def main(argv: list[str] | None = None) -> int:
                         f"{prefix}_comp{ci + 1:02d}_depths.png",
                         title=f"Component {ci + 1} Across Cortical Depths",
                     )
+        elif vol_img is not None and vol_mask is not None:
+            v_mag = np.zeros(vol_img.shape[:3], dtype=np.float32)
+            v_ph = np.zeros(vol_img.shape[:3], dtype=np.float32)
+            for ci in range(n_plot):
+                v_mag.fill(0.0)
+                v_ph.fill(0.0)
+                v_mag[vol_mask] = res.magnitude[ci]
+                v_ph[vol_mask] = res.phase[ci]
+                render_complex_volume_figure(
+                    v_mag,
+                    v_ph,
+                    f"{prefix}_comp{ci + 1:02d}_volume.png",
+                    bg_vol=vol_mean_bg,
+                    score_k=res.scores[:, ci],
+                    tr=tr,
+                    title=(
+                        f"Component {ci + 1} ({res.explained_variance_ratio[ci] * 100:.1f}% var | "
+                        f"dom={res.dominant_freq_hz[ci]:.3f} Hz | phase spread={phase_spread[ci]:.2f})"
+                    ),
+                )
 
     if args.movie and np.iscomplexobj(res.loadings):
         from fastfuncstuff.viz.dfc_plots import render_phase_wave_movie
