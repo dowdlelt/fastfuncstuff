@@ -23,7 +23,7 @@ import sys
 import time
 from pathlib import Path
 
-from fastfuncstuff.cli_help import FfsArgumentParser
+from fastfuncstuff.cli_help import FfsArgumentParser, add_device_arg
 
 
 def create_parser() -> FfsArgumentParser:
@@ -52,9 +52,7 @@ def create_parser() -> FfsArgumentParser:
         "-max_comps", type=int, default=10, help="Most noise components tried (default: 10)."
     )
     p.add_argument("-pcstop", type=float, default=1.05, help="ffs_denoise -pcstop (default: 1.05).")
-    p.add_argument(
-        "-device", default="cuda", help="cuda, cuda,N, cpu, cpu,N or mps (default: cuda)."
-    )
+    add_device_arg(p)
     return p  # fmt: skip
 
 
@@ -85,8 +83,13 @@ def main(argv: list[str] | None = None) -> None:
     if len(args.input) != len(args.events):
         raise SystemExit(f"ffs_single: {len(args.input)} runs but {len(args.events)} events files")
     Path(args.prefix).parent.mkdir(parents=True, exist_ok=True)
-    common = ["-input", *args.input, "-events", *args.events, "-device", args.device]
-    for flag, val in (("-tr", args.tr), ("-polort", args.polort), ("-mask", args.mask)):
+    common = ["-input", *args.input, "-events", *args.events]
+    for flag, val in (
+        ("-device", args.device),
+        ("-tr", args.tr),
+        ("-polort", args.polort),
+        ("-mask", args.mask),
+    ):
         if val is not None:
             common += [flag, str(val)]
     if args.do_scale:

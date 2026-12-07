@@ -259,13 +259,14 @@ class TestCliUtilsCoreFunctions:
     def test_no_cli_hand_rolls_device_parsing(self):
         """Guard: -device must be resolved by the canonical parser, everywhere.
 
-        ffs_benchmark is exempt — it forwards the raw spec string to the
-        sub-tools it invokes rather than resolving a device of its own.
+        ffs_benchmark and ffs_single are exempt — they forward the raw spec
+        string to the sub-tools they invoke rather than resolving a device of
+        their own.
         """
         cli_dir = Path(__file__).resolve().parent.parent / "fastfuncstuff" / "cli"
         offenders = []
         for path in sorted(cli_dir.glob("*.py")):
-            if path.stem in {"__init__", "benchmark"}:
+            if path.stem in {"__init__", "benchmark", "single"}:
                 continue
             src = path.read_text()
             if '"-device"' not in src:

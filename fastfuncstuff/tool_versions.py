@@ -72,7 +72,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_rbr": "1.0.0",
     "ffs_reml": "1.0.0",
     "ffs_ridge": "3.0.0",
-    "ffs_single": "2.0.0",
+    "ffs_single": "2.0.1",  # 2.0.1: -device via the shared parser; default auto, not cuda
     "ffs_sauna": "1.0.0",
     "ffs_segment": "1.0.0",
     "ffs_simulate": "1.0.0",
