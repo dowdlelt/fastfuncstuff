@@ -32,10 +32,11 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_denoisatorial": "1.0.0",
     "ffs_denoise": "1.0.0",
     "ffs_design_spec": "1.0.0",
+    "ffs_dynaica": "1.0.0",
     "ffs_fc": "1.0.0",
     "ffs_fitbasis": "1.0.0",
     "ffs_formwarp": "1.0.0",
-    "ffs_gradients": "1.0.0",
+    "ffs_gradients": "1.1.0",  # 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.0",
     "ffs_hrfopt": "1.0.0",
     "ffs_hrftdv": "1.0.0",
@@ -61,6 +62,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_phasedrift": "1.0.0",
     "ffs_phasereg": "1.0.0",
     "ffs_physio": "1.0.1",  # 1.0.1: runs under 60 s of volumes crashed
+    "ffs_plexica": "1.0.0",
     "ffs_profile": "1.0.0",
     "ffs_pyrf": "1.0.0",
     "ffs_qc_report": "1.0.0",
