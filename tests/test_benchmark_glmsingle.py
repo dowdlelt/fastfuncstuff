@@ -80,3 +80,10 @@ def test_grid_factor_finds_the_coarsest_locking_grid(tmp_path):
     assert grid_factor(half, 2.0) == 2  # onsets at TR/2: resample to 1 s
     with pytest.raises(NotApplicableError, match="no grid"):
         grid_factor(odd, 2.0)
+
+
+def test_design_rejects_a_run_without_trials(tmp_path):
+    a = _events(tmp_path, "a.tsv", [(4, 1, "x"), (8, 1, "y"), (12, 1, "x")])
+    late = _events(tmp_path, "b.tsv", [(300, 1, "x")])  # past the run's end: no trials here
+    with pytest.raises(NotApplicableError, match="no trials"):
+        select_design([a, late], 2.0, [100, 100], {})

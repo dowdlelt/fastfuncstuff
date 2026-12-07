@@ -174,6 +174,8 @@ def select_design(
             sorted((round(o / tr) * tr, c) for o, _, c in ev if 0 <= round(o / tr) < nt - 1)
         )
     for i, ev in enumerate(runs, 1):
+        if not ev:  # GLMsingle rejects an all-zero design ("must consist of 0s and 1s")
+            raise NotApplicableError(f"run {i} has no trials")
         if len({o for o, _ in ev}) < len(ev):  # GLMsingle allows one onset per TR
             raise NotApplicableError(f"two trials on one TR in run {i} (design faster than the TR)")
     in_runs = Counter(c for ev in runs for c in {c for _, c in ev})
