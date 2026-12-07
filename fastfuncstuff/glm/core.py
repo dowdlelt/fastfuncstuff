@@ -291,6 +291,26 @@ def ols_betas(
     return linalg_lstsq(design.to(ld), data.T.to(ld)).solution.T.to(data.device)
 
 
+def ols_explained_ss(
+    design: torch.Tensor, data: torch.Tensor, cholesky_L: torch.Tensor
+) -> torch.Tensor:
+    """``b'X'y`` per voxel (the sum of squares an OLS fit of ``data`` (V, T) on ``design``
+    explains), without forming the prediction: the residual sum of squares is ``y'y``
+    minus this, and ``y'y`` does not change with the design, so a caller fitting many
+    designs to the same data computes it once.
+
+    ``X'y`` is formed without TF32: unlike a residual, ``y'y - b'X'y`` is first-order in
+    the error of ``X'y``, and TF32's ~1e-3 moved the best HRF in 1.3% of voxels on CUDA
+    (12-07). Summed in float32: 1e-7 per term is plenty, and float64 is slow on GPUs."""
+    from fastfuncstuff.utils import full_fp32_matmul
+
+    ld = _linalg_device(data.device)
+    with full_fp32_matmul():
+        xty = plinalg.xt_y(design.to(ld), data.to(ld))  # (n_regressors, n_voxels)
+    b = plinalg.cholesky_solve(xty, cholesky_L.to(ld))
+    return (b * xty).sum(0).to(data.device)
+
+
 def fit_glm_chunk(
     data: torch.Tensor,
     design: torch.Tensor,

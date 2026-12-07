@@ -1121,9 +1121,9 @@ def main():
         # so in-sample R² is a fair comparison metric.
         from tqdm import tqdm
 
-        from fastfuncstuff.glm.core import design_cholesky, ols_betas
+        from fastfuncstuff.glm.core import design_cholesky, ols_betas, ols_explained_ss
         from fastfuncstuff.glm.ridge import create_single_trial_design
-        from fastfuncstuff.glm.xval import compute_qr_projectors, compute_r2_metric
+        from fastfuncstuff.glm.xval import _cod_ratio, compute_qr_projectors, compute_r2_metric
 
         print()
         print("=" * 70)
@@ -1238,6 +1238,18 @@ def main():
             canonical_betas[c0:c1] = chunk_betas[:, :n_trials].cpu()
         del canonical_design, canonical_design_dev, canonical_chol
 
+        # The data's own sums of squares do not change with the HRF: once, so each HRF needs only b'X'y (no prediction, no full pass
+        # over the data per HRF; ~1 s of every 2 s per HRF on the CPU, 12-07).
+        ss_y_all = torch.empty(n_voxels, dtype=torch.float64)
+        ss_tot_all = torch.empty(n_voxels, dtype=torch.float64)
+        for c0 in range(0, n_voxels, chunk_size):
+            c1 = min(c0 + chunk_size, n_voxels)
+            y = projected_data[c0:c1].to(device)
+            ss_y_all[c0:c1] = (y * y).sum(1).cpu().double()
+            yc = y - y.mean(1, keepdim=True)
+            ss_tot_all[c0:c1] = (yc * yc).sum(1).cpu().double()
+            del y, yc
+
         print(f"  Evaluating {n_hrfs} HRFs (in-sample R² on projected data)...")
         for hrf_idx in tqdm(range(n_hrfs), desc="HRF evaluation"):
             projected_st_design, _, _, _ = _projected_st_design(hrf_library[hrf_idx])
@@ -1256,11 +1268,9 @@ def main():
                 c1 = min(c0 + chunk_size, n_voxels)
                 chunk_data = projected_data[c0:c1].to(device)
 
-                chunk_betas = ols_betas(proj_design_dev, chunk_data, cholesky_L=chol_L)
-                chunk_pred = (proj_design_dev @ chunk_betas.T).T
-                chunk_r2 = compute_r2_metric(chunk_data, chunk_pred, metric="cod")
-
-                fit_r2_all[c0:c1, hrf_idx] = chunk_r2.cpu()
+                ss_fit = ols_explained_ss(proj_design_dev, chunk_data, chol_L).cpu().double()
+                ss_res = (ss_y_all[c0:c1] - ss_fit).clamp_min(0)
+                fit_r2_all[c0:c1, hrf_idx] = _cod_ratio(ss_res, ss_tot_all[c0:c1]).float()
 
             if args.verb >= 1 and hrf_idx % 5 == 0:
                 col_r2 = fit_r2_all[:, hrf_idx]

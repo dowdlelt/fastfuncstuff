@@ -37,7 +37,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_formwarp": "1.0.0",
     "ffs_gradients": "1.0.0",
     "ffs_group": "1.0.0",
-    "ffs_hrfopt": "1.0.0",
+    "ffs_hrfopt": "1.0.1",
     "ffs_hrftdv": "1.0.0",
     "ffs_hrftdv_plot": "1.0.0",
     "ffs_ica": "1.0.0",
