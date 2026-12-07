@@ -49,3 +49,14 @@ def test_autoscale_to_ols_undoes_shrinkage():
     torch.testing.assert_close(out, ols, rtol=1e-4, atol=1e-4)
     flipped = autoscale_to_ols(-ridge, ols, 50)  # a negative scale leaves betas as they are
     torch.testing.assert_close(flipped, -ridge)
+
+
+def test_library_hrfs_keep_their_undershoot():
+    # The library file runs 50.1 s; cutting it at 32 s dropped a -2% undershoot that
+    # GLMsingle keeps, and flipped HRF choices on back-to-back trials (ds006947).
+    from fastfuncstuff.design.hrf import get_hrf_library
+
+    lib = get_hrf_library("library", microtime_dt=0.1, hrf_duration=32.0, device=CPU)
+    assert lib.shape[1] == 501 and float(lib[:, 320:].min()) < -0.01
+    longer = get_hrf_library("library", microtime_dt=0.1, hrf_duration=60.0, device=CPU)
+    assert longer.shape[1] == 600 and torch.equal(longer[:, :501], lib)  # longer only pads

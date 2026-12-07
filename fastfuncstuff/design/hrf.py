@@ -124,6 +124,23 @@ def _normalize_hrf_to_unit_peak(hrf: np.ndarray) -> np.ndarray:
     return hrf
 
 
+def _file_curve_at(curve: np.ndarray, microtime_dt: float, hrf_duration: float) -> np.ndarray:
+    """A curve read from a file (0.1 s samples) at ``microtime_dt``, never shorter than the
+    file: ``hrf_duration`` only pads. Cutting the library's 50.1 s curves at 32 s dropped
+    a -2% undershoot that GLMsingle keeps; on back-to-back trials the tails add up and
+    flipped near-tied HRF choices (ds006947, 12-07)."""
+    duration = max(float(hrf_duration), len(curve) * _HRF_FILE_RESOLUTION)
+    if abs(microtime_dt - _HRF_FILE_RESOLUTION) > 1e-6:
+        return _resample_hrf(
+            curve,
+            source_dt=_HRF_FILE_RESOLUTION,
+            target_dt=microtime_dt,
+            target_duration=duration,
+        )
+    n_samples = int(np.ceil(round(duration / _HRF_FILE_RESOLUTION, 6)))
+    return np.pad(curve, (0, max(0, n_samples - len(curve))))[:n_samples]
+
+
 def load_canonical_hrf_library(
     microtime_dt: float = 0.1,
     hrf_duration: float = 32.0,
@@ -216,18 +233,7 @@ def load_canonical_hrf_library(
         # Normalize at source resolution (0.1s)
         hrf_normalized = _normalize_hrf_to_unit_peak(hrf_raw)
 
-        # Resample only if target resolution differs from native 0.1s
-        if abs(microtime_dt - _HRF_FILE_RESOLUTION) > 1e-6:
-            hrf_final = _resample_hrf(
-                hrf_normalized,
-                source_dt=_HRF_FILE_RESOLUTION,
-                target_dt=microtime_dt,
-                target_duration=hrf_duration,
-            )
-        else:
-            # Native resolution - just truncate to duration
-            n_samples = int(np.ceil(hrf_duration / _HRF_FILE_RESOLUTION))
-            hrf_final = hrf_normalized[:n_samples]
+        hrf_final = _file_curve_at(hrf_normalized, microtime_dt, hrf_duration)
 
         hrfs_processed.append(hrf_final)
 
@@ -291,18 +297,7 @@ def load_canonical_hrf_basic(
     # Normalize at source resolution (0.1s)
     hrf_normalized = _normalize_hrf_to_unit_peak(hrf_raw)
 
-    # Resample only if target resolution differs from native 0.1s
-    if abs(microtime_dt - _HRF_FILE_RESOLUTION) > 1e-6:
-        hrf_final = _resample_hrf(
-            hrf_normalized,
-            source_dt=_HRF_FILE_RESOLUTION,
-            target_dt=microtime_dt,
-            target_duration=hrf_duration,
-        )
-    else:
-        # Native resolution - just truncate to duration
-        n_samples = int(np.ceil(hrf_duration / _HRF_FILE_RESOLUTION))
-        hrf_final = hrf_normalized[:n_samples]
+    hrf_final = _file_curve_at(hrf_normalized, microtime_dt, hrf_duration)
 
     return to_tensor(hrf_final, device=device, dtype=torch.float32)
 
