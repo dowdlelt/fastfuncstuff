@@ -68,3 +68,15 @@ def test_plan_groups_runs_by_session():
     assert key["sub"] == "01" and key["n_runs"] == 3
     assert sum(i.endswith("_bold.nii.gz") for i in inputs) == 3
     assert sum(i.endswith("_events.tsv") for i in inputs) == 3
+
+
+def test_grid_factor_finds_the_coarsest_locking_grid(tmp_path):
+    from fastfuncstuff.benchmark.checks.glmsingle import grid_factor
+
+    on_tr = [_events(tmp_path, f"a{i}.tsv", [(k * 4.0, 1, "x") for k in range(10)]) for i in range(2)]
+    half = [_events(tmp_path, f"h{i}.tsv", [(k * 4.0 + 1.0, 1, "x") for k in range(10)]) for i in range(2)]
+    odd = [_events(tmp_path, f"o{i}.tsv", [(k * 4.0 + 0.37, 1, "x") for k in range(10)]) for i in range(2)]
+    assert grid_factor(on_tr, 2.0) == 1
+    assert grid_factor(half, 2.0) == 2  # onsets at TR/2: resample to 1 s
+    with pytest.raises(NotApplicableError, match="no grid"):
+        grid_factor(odd, 2.0)

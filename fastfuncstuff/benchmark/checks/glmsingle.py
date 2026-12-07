@@ -57,6 +57,7 @@ MIN_RUNS = 2
 MAX_RUNS = 10
 LOCK_TOL_FRAC = 0.1  # an onset within 10% of a TR of the grid counts as locked
 LOCK_SHARE = 0.9  # ... and this share of onsets must be
+GRID_FACTORS = (1, 2, 3, 4)  # TR/k grids tried for onsets between volumes
 DUR_SHARE = 0.9  # one duration must cover this share of trials (GLMsingle: one stimdur)
 FOV_FRAC = 0.7
 DRIVER = Path(__file__).resolve().parents[1] / "assets" / "run_glmsingle_python.py"
@@ -101,10 +102,8 @@ class GsDesign:
     lock_share: float
 
 
-def select_design(
-    events: list[Path], tr: float, nts: list[int], curated: dict | None = None
-) -> GsDesign:
-    """The shared GLMsingle design, or NotApplicableError when the session is not one."""
+def _read_trials(events: list[Path], curated: dict | None) -> list[list[tuple[float, float, str]]]:
+    """Per run: (onset, duration, condition) of every non-baseline event."""
     trials: list[list[tuple[float, float, str]]] = []
     for p in events:
         with open(p, newline="") as f:
@@ -126,6 +125,35 @@ def select_design(
                 continue
             ev.append((o, d if d == d else 0.0, c))
         trials.append(ev)
+    return trials
+
+
+def _lock_share(onsets: np.ndarray, grid: float) -> float:
+    return float(np.mean(np.abs(onsets - np.round(onsets / grid) * grid) <= LOCK_TOL_FRAC * grid))
+
+
+def grid_factor(events: list[Path], tr: float, curated: dict | None = None) -> int:
+    """The smallest k (GRID_FACTORS) whose grid TR/k the onsets lock to; 1 = the TR itself.
+    k > 1 means the runs are resampled to TR/k first, as GLMsingle's users do for designs
+    whose onsets fall between volumes (ds004496 coco: half a TR)."""
+    on = np.array([o for ev in _read_trials(events, curated) for o, _, _ in ev])
+    if on.size == 0:
+        raise NotApplicableError("no events")
+    for k in GRID_FACTORS:
+        if _lock_share(on, tr / k) >= LOCK_SHARE:
+            return k
+    raise NotApplicableError(
+        f"onsets lock to no grid down to TR/{GRID_FACTORS[-1]} "
+        f"({_lock_share(on, tr):.0%} within {LOCK_TOL_FRAC:.0%} of the TR)"
+    )
+
+
+def select_design(
+    events: list[Path], tr: float, nts: list[int], curated: dict | None = None
+) -> GsDesign:
+    """The shared GLMsingle design on a grid of ``tr`` (the TR, or TR/k after
+    resampling), or NotApplicableError when the session is not one."""
+    trials = _read_trials(events, curated)
     allev = [e for ev in trials for e in ev]
     if not allev:
         raise NotApplicableError("no events")
@@ -380,9 +408,12 @@ class GlmsingleCheck(Check):
             img, _ = self.trim_noise(p, sub, log, res)
             trimmed.append(img)
         nts = [int(nib.Nifti1Image.from_filename(str(p)).shape[3]) for p in trimmed]
-        design = select_design(events, tr, nts, self.curation.get("events_columns") or {})
-        ev_files = write_events(design, work / "design")
-        degs = {glmsingle_polydeg(nt, tr) for nt in nts}
+        cols = self.curation.get("events_columns") or {}
+        k = grid_factor(events, tr, cols)
+        slice_times = meta.get("SliceTiming")
+        if k > 1 and not slice_times:
+            raise NotApplicableError(f"onsets on a TR/{k} grid but no SliceTiming to resample with")
+        select_design(events, tr / k, [nt * k for nt in nts], cols)  # fail before moco
 
         # Line the runs up: every run to one steady volume of the first.
         prep = work / "prep"
@@ -397,6 +428,25 @@ class GlmsingleCheck(Check):
                    "-device", device], work, log, timeout_s=self.timeout_s)  # fmt: skip
             runs.append(out)
             res.artifacts.append((out, "regenerable"))
+        if k > 1:
+            # Onsets between volumes: slice-time correct to the start of each TR (-tzero 0,
+            # so the onsets need no offset) and resample to TR/k; both tools fit that.
+            st = prep / "slicetimes.txt"
+            st.write_text("".join(f"{float(t):.6f}\n" for t in slice_times))
+            fine = []
+            for i, p in enumerate(runs, 1):
+                out = prep / f"run-{i:02d}_tr{k}.nii"
+                timed(["ffs_slicetime", "-input", str(p), "-tpattern", str(st), "-tzero", "0",
+                       "-resample", f"{tr / k:g}", "-prefix", str(out), "-device", device],
+                      work, log, timeout_s=self.timeout_s)  # fmt: skip
+                fine.append(out)
+                res.artifacts.append((out, "regenerable"))
+            runs = fine
+            tr = tr / k
+            nts = [int(nib.Nifti1Image.from_filename(str(p)).shape[3]) for p in runs]
+        design = select_design(events, tr, nts, cols)
+        ev_files = write_events(design, work / "design")
+        degs = {glmsingle_polydeg(nt, tr) for nt in nts}
         mean, mask = prep / "mean.nii", prep / "mask.nii"
         timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(mean), str(runs[0])], work, log)
         timed(["3dAutomask", "-overwrite", "-prefix", str(mask), str(mean)], work, log)
@@ -452,7 +502,7 @@ class GlmsingleCheck(Check):
         metrics: dict[str, float | None] = {
             "n_runs": float(len(runs)), "n_trials": float(design.n_trials),
             "n_conditions": float(len(design.conditions)), "stimdur_s": design.stimdur,
-            "lock_share": design.lock_share, "tr_s": tr,
+            "lock_share": design.lock_share, "tr_s": tr, "grid_factor": float(k),
         }  # fmt: skip
         if self.with_reference:
             metrics.update(score(ref, stem, runs, mask))
