@@ -2228,3 +2228,18 @@ def test_cli_allineate_fast_preserves_zz_pure_cost_finish():
     assert cfg_plain_fast.powell_maxfev == 0
     assert cfg_zz_fast.powell_maxfev == 500
     assert cfg_zz_nopol.powell_maxfev == 0
+
+
+def test_auto_cost_recovers_a_shift_on_an_inverted_contrast_pair():
+    """-cost auto (lpc+ZZ search, pure lpc finish) lands an inverted-contrast pair, the
+    EPI-to-T1 case it is the default for."""
+    g = torch.Generator().manual_seed(4)
+    tex = torch.nn.functional.avg_pool3d(torch.rand(1, 1, 32, 32, 32, generator=g), 5, 1, 2)[0, 0]
+    ball = _sphere_volume((32, 32, 32), center=(16, 16, 16), radius=11)
+    base = ball * (1.0 + 4.0 * tex)
+    moved = torch.roll(base, shifts=2, dims=2)  # +2 voxels along x
+    source = ball.roll(2, 2) * (1.0 + 4.0 * moved.max() - 4.0 * moved)
+    cfg = AffineAlignConfig(dof="rigid", cost="auto", ov=0.4, coarse_range=6.0, coarse_step=3.0,
+                            autocrop=False, adam_iters_2x=40, adam_iters_1x=60, verb=0)  # fmt: skip
+    matrix, _ = allineate(base, source, config=cfg)
+    assert abs(float(matrix[0, 3]) - 2.0) < 0.6  # base voxel -> source voxel: x + 2

@@ -249,7 +249,7 @@ def _resolve_ov(args: argparse.Namespace) -> float:
     """
     if args.ov is not None:
         return args.ov
-    return 0.4 if args.cost.lower().startswith(("lpa+", "lpc+")) else 0.0
+    return 0.4 if args.cost.lower().startswith(("lpa+", "lpc+", "auto")) else 0.0
 
 
 def parse_args(
@@ -409,6 +409,7 @@ Examples:
             "lpc+",
             "lpa+ZZ",
             "lpc+ZZ",
+            "auto",
             "lps",
             "lpsc",
             "mi",
@@ -429,6 +430,9 @@ Examples:
         "lpa+ZZ/lpc+ZZ=search with the combination, then finish on the pure "
         "cost (AFNI's most robust pair: lpc+ZZ for EPI-to-T1, lpa+ZZ for "
         "T1-to-T1); "
+        "auto=search as lpa+ZZ, then refine on pure lpc or lpa by the sign of the local "
+        "correlation at the best pose (about the speed of lpc; lpc+ZZ can take twice as "
+        "long). If a fit looks wrong, try -cost lpc+ZZ or lpa+ZZ; "
         "mi/nmi=(normalized) mutual information; je=joint entropy; "
         "hel=Hellinger; cru/cra/crm=correlation ratio "
         "(unsym/additive/multiplicative). "

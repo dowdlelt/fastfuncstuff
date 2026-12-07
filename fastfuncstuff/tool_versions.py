@@ -16,7 +16,7 @@ the numbers held; one that did not means a MAJOR bump was missed (wiki: Tool ver
 from __future__ import annotations
 
 TOOL_VERSIONS: dict[str, str] = {
-    "ffs_allineate": "1.0.0",
+    "ffs_allineate": "1.1.0",
     "ffs_autoproc": "1.0.0",
     "ffs_bbr": "1.0.0",
     "ffs_benchmark": "1.0.0",

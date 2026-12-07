@@ -540,6 +540,11 @@ _COMBO_COSTS = {
     "lpa+": ("lpa", _MICHO_LPA, False),
     "lpc+zz": ("lpc", _MICHO_LPC, True),
     "lpa+zz": ("lpa", _MICHO_LPA, True),
+    # -cost auto: search like lpc+ZZ, refine on pure lpc; a weak fit is refitted on pure
+    # lpa from the same search (allineate). "auto-lpc"/"auto-lpa" (internal) fix the finish.
+    "auto": ("lpc", _MICHO_LPC, True),
+    "auto-lpc": ("lpc", _MICHO_LPC, True),
+    "auto-lpa": ("lpc", _MICHO_LPC, True),
 }
 
 
@@ -555,6 +560,13 @@ def _parse_cost(name: str) -> tuple[str, tuple[float, float, float, float] | Non
     if key in _COMBO_COSTS:
         return _COMBO_COSTS[key]
     return name, None, False
+
+
+def _auto_finish(ctx: CostContext, cost: str) -> None:
+    """-cost auto after its search: drop the combination (and its overlap term), whose
+    price is paid in every refinement step, and refine on pure lpc (lpa for auto-lpa)."""
+    ctx.micho, ctx.micho_zfinal, ctx.ov_weight = None, False, 0.0
+    ctx.name = "lpa" if cost.lower() == "auto-lpa" else "lpc"
 
 
 def _base_cost(name: str) -> str:
@@ -3815,6 +3827,15 @@ def allineate(
             save_cost_trace_path,
             info,
         )
+        if config.cost.lower() == "auto":
+            # A weak lpc fit gets the lpa finish too: on 18 review units (12-07) lpa beat
+            # every lpc fit under the weak-fit line and no lpc fit above it. The start
+            # rescue then refits with whichever finish won.
+            config = replace(config, cost="auto-lpc")
+            if info.get("own_score", 1.0) < _WEAK_FIT_COST:
+                matrix, warped, info, config = _auto_lpa(
+                    base, source, config, base_header, source_header, matrix, warped, info
+                )
         matrix, warped, info = _rescue_weak_start(
             base, source, config, base_header, source_header, matrix, warped, info
         )
@@ -3874,6 +3895,28 @@ def allineate(
             if moved < config.reanchor_tol_mm:
                 break
         return matrix, warped
+
+
+def _auto_lpa(base, source, config, base_header, source_header, matrix, warped, info):
+    """-cost auto on a weak lpc fit: refit with the same lpc+ZZ search and a pure lpa
+    finish; keep the fit with the larger |local r| on one yardstick. lpc only accepts
+    inverse contrast, which keeps the search out of same-contrast wrong basins (ds002702
+    slab); lpa finishes better on EPI with little GM-WM contrast (ds000210, ds003357)."""
+    if config.verb >= 1:
+        print(f"  -cost auto: weak lpc fit ({info.get('own_score', 0.0):.4f}), refitting on lpa")
+    info2: dict = {}
+    m2, w2 = _align(
+        base, source, replace(config, cost="auto-lpa"), base_header, source_header,
+        None, None, None, None, info2,
+    )  # fmt: skip
+    scores = info2["score"]([matrix, m2]) if "score" in info2 else None
+    keep_lpa = scores is not None and scores[1] > scores[0]
+    if config.verb >= 1 and scores is not None:
+        print(f"  -cost auto: |local r| lpc fit {scores[0]:.4f}, lpa fit {scores[1]:.4f} "
+              f"-> keeping {'lpa' if keep_lpa else 'lpc'}")  # fmt: skip
+    if keep_lpa:
+        return m2, w2, info2, replace(config, cost="auto-lpa")
+    return matrix, warped, info, config
 
 
 def _rescue_weak_start(base, source, config, base_header, source_header, matrix, warped, info):
@@ -4350,6 +4393,10 @@ def _align(
             )
             trial_params_list = [p.cpu().numpy().copy() for p in best_list]
 
+    auto = config.cost.lower().startswith("auto")
+    if auto:
+        _auto_finish(ctx, config.cost)
+
     if movie is not None and config.twopass:
         movie.stage("coarse")
         n_trials = len(trial_params_list)
@@ -4389,6 +4436,8 @@ def _align(
         if verb >= 1:
             print(f"  Saved cost trace: {save_cost_trace_path} ({len(cost_trace.rows)} steps)")
 
+    if auto:  # the second rung keeps the pure finish
+        config = replace(config, cost=f"auto-{ctx.name}")
     best_t = torch.tensor(best_params_phys, dtype=torch.float32, device=device)
     final_matrix = _residual_to_final(_p2m_fns()[0](best_t), setup, full_to_work)
 
@@ -4430,6 +4479,8 @@ def _align(
             save_automask_path=save_automask_path,
             save_weight_path=save_weight_path,
         )
+        if auto:
+            _auto_finish(setup.ctx, config.cost)
         if movie is not None:
             movie.set_map(lambda m, stp=setup: _residual_to_final(m, stp, None))
             movie.set_prefix("base grid")
