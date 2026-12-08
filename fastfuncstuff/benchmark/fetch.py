@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import threading
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -40,8 +41,9 @@ def fetch(manifest: dict, rels: list[str], cache_dir: Path) -> tuple[dict[str, P
         dest = Path(cache_dir) / manifest["dataset_id"] / rel
         if not dest.exists():
             dest.parent.mkdir(parents=True, exist_ok=True)
-            # Per-process name: parallel workers may fetch the same file; the rename is atomic.
-            part = dest.with_name(f"{dest.name}.part{os.getpid()}")
+            # Per-process and per-thread: parallel workers, and a worker's prefetch of the next
+            # unit, may fetch a file units share (a stimulus set); the rename is atomic.
+            part = dest.with_name(f"{dest.name}.part{os.getpid()}-{threading.get_ident()}")
             url = f"{src._host}/{urllib.parse.quote(src.prefix + rel)}"
             download(url, part)
             part.replace(dest)

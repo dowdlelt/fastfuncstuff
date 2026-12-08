@@ -117,6 +117,38 @@ def test_local_fetch_never_offers_originals_for_pruning(tmp_path):
     assert paths[rel] == root / rel and downloaded == []
 
 
+def test_two_threads_fetch_a_shared_file(tmp_path, monkeypatch):
+    """The runner's prefetch of the next unit overlaps the current unit's fetch; units that
+    share a file (ds004496's stimulus set) once lost it to one shared .part name."""
+    import threading
+
+    from fastfuncstuff.benchmark import fetch as F
+
+    both_writing = threading.Barrier(2)
+
+    def fake_download(url, dest, parts=0):
+        open(dest, "wb").write(b"stim")
+        both_writing.wait(timeout=10)
+
+    monkeypatch.setattr(F, "download", fake_download)
+    m = {"dataset_id": "dsX", "source": {"kind": "s3", "uri": "s3://bucket/dsX"}}
+    errors = []
+
+    def go():
+        try:
+            F.fetch(m, ["stimuli/a.mat"], tmp_path / "cache")
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=go) for _ in range(2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert errors == []
+    assert open(tmp_path / "cache/dsX/stimuli/a.mat", "rb").read() == b"stim"
+
+
 def test_reml_events_to_stim_times(tmp_path):
     """Fixed durations -> BLOCK(d,1), varying -> married dmBLOCK, n/a and singletons dropped."""
     from fastfuncstuff.benchmark.checks.reml import _conditions, _stim_args
