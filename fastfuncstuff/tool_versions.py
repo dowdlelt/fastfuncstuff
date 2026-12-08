@@ -20,7 +20,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_autoproc": "1.0.0",
     "ffs_bbr": "1.0.0",
     "ffs_benchmark": "1.0.0",
-    "ffs_blipflip": "1.0.0",
+    "ffs_blipflip": "2.0.0",  # 2.0: thread-stable sums (132a40ca) moved fields 5-10% vs runs before 12-04
     "ffs_bsds": "1.0.0",
     "ffs_build_design": "1.0.0",
     "ffs_clustsim": "1.0.0",
