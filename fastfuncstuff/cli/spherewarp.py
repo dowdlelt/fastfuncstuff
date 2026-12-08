@@ -73,7 +73,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("-hemi", nargs="+", default=["lh", "rh"], choices=["lh", "rh"])
     p.add_argument("-template", default="fsaverage",
                    help="'fsaverage' (FreeSurfer's folding atlas), a folding-atlas .tif, "
-                   "'group', or 'subject:DIR'.")  # fmt: skip
+                   "'group', 'subject:DIR', or a group.?h.<tag>.template.npz written by "
+                   "an earlier -template group run (e.g. built without a held-out subject).")  # fmt: skip
     p.add_argument("-init", default="sphere.reg", choices=["sphere.reg", "sphere"],
                    help="Sphere to start from: FreeSurfer's registration (refine it) or "
                    "the unregistered sphere (rigid search, then the full warp).")  # fmt: skip
@@ -91,6 +92,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("-strain_scale", type=float, default=1.0,
                    help="Multiplies every level's strain weight: lower aligns harder and "
                    "distorts more.")  # fmt: skip
+    p.add_argument("-max_level", type=int, default=5, choices=[2, 3, 4, 5],
+                   help="Finest control icosphere: 5 warps down to ~4 mm (sphere) detail, 4 to "
+                   "~8 mm, 3 to ~15 mm. A hard cap on how local the warp can be.")  # fmt: skip
+    p.add_argument("-shape_weight", type=float, default=1.0,
+                   help="Multiplies the shape (angle) term of the strain energy against the "
+                   "areal term. Higher keeps triangles' shape at some cost in alignment.")  # fmt: skip
     p.add_argument("-iters", type=int, default=None, help="Iterations per level (default 150).")
     p.add_argument("-group_rounds", type=int, default=3,
                    help="Template refinements for -template group.")  # fmt: skip
@@ -122,13 +129,15 @@ def main(argv: list[str] | None = None) -> int:
     is_atlas = args.template == "fsaverage" or args.template.endswith(".tif")
     if extras and is_atlas:
         raise SystemExit("ffs_spherewarp: FreeSurfer's atlas has only folding; -extra channels "
-                         "need -template group or subject:DIR")  # fmt: skip
+                         "need -template group, subject:DIR or a group template .npz")  # fmt: skip
     if is_atlas and list(args.channels) != list(sw.FOLDING_CHANNELS):
         raise SystemExit(f"ffs_spherewarp: the folding atlas matches {list(sw.FOLDING_CHANNELS)}")
     if args.template == "group" and len(args.subject) < 3:
         raise SystemExit("ffs_spherewarp: -template group needs at least 3 subjects")
     levels = [replace(lv, strain=lv.strain * args.strain_scale,
-                      iters=args.iters or lv.iters) for lv in sw.DEFAULT_LEVELS]  # fmt: skip
+                      iters=args.iters or lv.iters)
+              for lv in sw.DEFAULT_LEVELS if lv.control <= args.max_level]  # fmt: skip
+    mu = sw.MU * args.shape_weight
     os.makedirs(args.prefix, exist_ok=True)
     cmd = " ".join(["ffs_spherewarp", *(argv if argv is not None else sys.argv[1:])])
 
@@ -143,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.template == "group":
             results, template, group_log = sw.register_group(
                 [mv for _, mv, _ in loaded], levels, rounds=args.group_rounds, device=device,
-                channel_weights=weights, strain_space=args.strain_space,
+                channel_weights=weights, strain_space=args.strain_space, mu=mu,
                 rotation_search=args.init == "sphere",
             )  # fmt: skip
             np.savez_compressed(os.path.join(args.prefix, f"group.{hemi}.{args.tag}.template.npz"),
@@ -153,7 +162,8 @@ def main(argv: list[str] | None = None) -> int:
             template = _single_template(args.template, hemi, args.channels, extras)
             results = [
                 sw.register(template, mv, levels, channel_weights=weights, device=device,
-                            strain_space=args.strain_space, rotation_search=args.init == "sphere")
+                            strain_space=args.strain_space, rotation_search=args.init == "sphere",
+                            mu=mu)
                 for _, mv, _ in loaded
             ]  # fmt: skip
         elapsed = time.time() - t0
@@ -215,6 +225,14 @@ def _single_template(spec: str, hemi: str, channels, extras):
         ex = {k: v.format(subject=name, subject_dir=d, hemi=hemi) for k, v in extras.items()}
         mv, _ = sw.load_subject(d, hemi, channels, ex, sphere="sphere.reg", grid_level=6)
         return sw.TemplateData(names=mv.names, mean=mv.data, mask=mv.mask, grid_level=6)
+    if spec.endswith(".npz"):
+        z = np.load(spec.replace("?h", hemi))
+        missing = set(channels) | set(extras)
+        missing -= set(z["names"].tolist())
+        if missing:
+            raise SystemExit(f"ffs_spherewarp: template {spec} has no channel(s) {sorted(missing)}")
+        return sw.TemplateData(names=list(z["names"]), mean=z["mean"], variance=z["variance"],
+                               mask=z["mask"], grid_level=6)  # fmt: skip
     raise SystemExit(f"ffs_spherewarp: unknown -template {spec!r}")
 
 
