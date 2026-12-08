@@ -1115,9 +1115,10 @@ def test_existing_design_spec_is_never_clobbered(tmp_path: Path):
     assert "# my edit" not in dest.read_text()
 
 
-def test_task_without_events_falls_back_to_flags_with_a_todo(tmp_path: Path):
-    """No events → no spec to build. The script must say so rather than emit a
-    command that looks like it works."""
+def test_task_without_events_skips_the_glm_with_a_todo(tmp_path: Path):
+    """No events → no spec to build. The script says so and skips that GLM: a live
+    command with a placeholder glob failed ffs_reml and, under set -e, killed the
+    whole script after preprocessing had finished."""
     from fastfuncstuff.autoproc.bids import scan_subject
     from fastfuncstuff.autoproc.glm import write_design_specs
 
@@ -1132,9 +1133,19 @@ def test_task_without_events_falls_back_to_flags_with_a_todo(tmp_path: Path):
     s = write_script(plan, str(tmp_path / "wd"), bids_root=str(tmp_path))
     assert "TODO task-floc" in s
     assert "-spec stage11" not in s
-    # The registry still drives the fallback flags, transform modifier and all.
-    assert "-ortvec_glob 'stage02.moco.*task-floc*.motion.1D' motion" in s
+    assert "stage12 task-floc: no events TSV -- GLM skipped" in s
+    # The template is there to fill in, but nothing runs ffs_reml for this task.
+    assert "# ffs_reml" in s
+    assert not re.search(r"^\s*ffs_reml\b", s, flags=re.M)
+    # The registry still drives the template's flags, transform modifier and all.
+    assert re.search(
+        r"^#\s+-ortvec_glob 'stage02\.moco\.\*task-floc\*\.motion\.1D' motion", s, flags=re.M
+    )
     assert "motion_deriv:deriv" in s
+    if shutil.which("bash"):
+        script = tmp_path / "proc.sh"
+        script.write_text(s)
+        subprocess.run(["bash", "-n", str(script)], check=True)
 
 
 # ---------------------------------------------------------------------------
@@ -2781,9 +2792,10 @@ def test_glm_blur_per_task_overrides_the_dataset_wide_one():
         "X",
         [Session("01", [_run("01", "img", "1"), _run("01", "loc", "2"), _run("01", "rest", "3")])],
     )
+    ev = ["/bids/task_events.tsv"]  # a task without events gets no GLM at all
 
     both = write_script(
-        build_plan(subj, Options(run_glm=True, glm_blur=3.0, sep_glm_blur={"img": 6.0})),
+        build_plan(subj, Options(run_glm=True, glm_blur=3.0, sep_glm_blur={"img": 6.0}, events=ev)),
         "wd",
         bids_root="/bids",
     )
@@ -2795,7 +2807,7 @@ def test_glm_blur_per_task_overrides_the_dataset_wide_one():
     # No bare -glm_blur: the tasks nothing names are not smoothed at all, and
     # their buckets carry no token (they are the plain fit).
     only = write_script(
-        build_plan(subj, Options(run_glm=True, sep_glm_blur={"img": 6.0})),
+        build_plan(subj, Options(run_glm=True, sep_glm_blur={"img": 6.0}, events=ev)),
         "wd",
         bids_root="/bids",
     )
@@ -2833,7 +2845,8 @@ def test_stage12_guard_makes_skip_stats_real():
     """skip_stats sat in the preamble switching nothing: stage12 always refit and
     silently replaced the previous buckets. Now it guards like every other stage."""
     subj = Subject("X", [Session("01", [_run("01", "foo", "1"), _run("01", "bar", "2")])])
-    sh = write_script(build_plan(subj, Options(run_glm=True)), "wd", bids_root="/bids")
+    ev = ["/bids/task_events.tsv"]  # a task without events gets no GLM at all
+    sh = write_script(build_plan(subj, Options(run_glm=True, events=ev)), "wd", bids_root="/bids")
 
     assert "skip_stats=1" in sh  # still declared...
     for task in ("foo", "bar"):  # ...and now read, once per task
@@ -2848,7 +2861,7 @@ def test_stage12_guard_makes_skip_stats_real():
     # The guard keys on the tagged name, so changing -glm_blur refits without a
     # toggle flip -- a different bucket is a different question, not a re-run.
     blurred = write_script(
-        build_plan(subj, Options(run_glm=True, glm_blur=4.0)), "wd", bids_root="/bids"
+        build_plan(subj, Options(run_glm=True, glm_blur=4.0, events=ev)), "wd", bids_root="/bids"
     )
     assert '[ ! -f "stage12.blur4.stats-reml.task-foo.nii$GLM_FMT" ]' in blurred
 

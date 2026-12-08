@@ -17,7 +17,7 @@ from __future__ import annotations
 
 TOOL_VERSIONS: dict[str, str] = {
     "ffs_allineate": "1.1.2",
-    "ffs_autoproc": "1.0.0",
+    "ffs_autoproc": "1.0.1",
     "ffs_bbr": "1.0.0",
     "ffs_benchmark": "1.0.0",
     "ffs_blipflip": "2.0.0",  # 2.0: thread-stable sums (132a40ca) moved fields 5-10% vs runs before 12-04

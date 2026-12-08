@@ -5792,61 +5792,77 @@ def _stage_stats(plan: Plan, bids_root: str | None) -> str:
         # Same guard every other stage has, and the toggle it reads was already in
         # the preamble -- it just had nothing to switch. Editing the design TOML
         # and re-running the script is the common case, so say what to flip.
-        out.append(f'if [ "$skip_stats" -ne 1 ] || [ ! -f "{rbuck}" ]; then')
         common = _glm_common(plan, task, stem, blur)
+        if not resolved:
+            out += _stats_no_events(plan, task, prs, finals, common, bids_root)
+            continue
+        out.append(f'if [ "$skip_stats" -ne 1 ] || [ ! -f "{rbuck}" ]; then')
         if _censoring_on(opt):
             out.append(_concat_censor(task, prs))
-        if resolved:
-            spec = spec_path(task, opt)
-            _, skipped = nuisance_specs(task, opt)
-            out.append(f"# task-{task}: model = {spec} (edit that, not this command).")
-            if skipped:
-                out.append(
-                    f"# NOTE -glm_ortvec {' '.join(skipped)} skipped: the stage that writes "
-                    "those regressors is not in this pipeline."
-                )
-            out.append(_ffs("ffs_reml", [f"-input {finals}", f"-spec {spec}", *common], indent=""))
-            out.append(_stats_guard_close(task))
-            out += _phasereg_glm(plan, task, prs, spec, tag, blur)
-            continue
-        out.append(
-            f"# TODO task-{task}: no events TSV found when this script was written, so no"
-            "\n#      design spec could be built. The -events value below is a PLACEHOLDER"
-            "\n#      GLOB that ffs_reml will not expand — replace it with the real file(s),"
-            "\n#      or write a spec with `ffs_design_spec stub` and swap in -spec."
-        )
-        ort_parts = []
-        for name, entry in config.GLM_ORTVEC.items():
-            if name not in opt.glm_ortvec:
-                continue
-            req = entry.get("requires")
-            if req and not getattr(opt, req, False):
-                continue
-            label = (
-                name if entry.get("transform", "none") == "none" else f"{name}:{entry['transform']}"
+        spec = spec_path(task, opt)
+        _, skipped = nuisance_specs(task, opt)
+        out.append(f"# task-{task}: model = {spec} (edit that, not this command).")
+        if skipped:
+            out.append(
+                f"# NOTE -glm_ortvec {' '.join(skipped)} skipped: the stage that writes "
+                "those regressors is not in this pipeline."
             )
-            ort_parts.append(f"-ortvec_glob '{entry['pattern'].format(task=task)}' {label}")
-        out.append(
-            _ffs(
-                "ffs_reml",
-                [
-                    f"-input {finals}",
-                    f"-events {_events_args(task, prs, bids_root, opt)}",
-                    *(
-                        f"-event_filter_{f.action} {shlex.quote(f.column)} "
-                        + " ".join(shlex.quote(v) for v in f.values)
-                        for f in opt.event_filters.get(task, [])
-                    ),
-                    *ort_parts,
-                    "-polort 3",
-                    *common,
-                ],
-                indent="",
-            )
-        )
+        out.append(_ffs("ffs_reml", [f"-input {finals}", f"-spec {spec}", *common], indent=""))
         out.append(_stats_guard_close(task))
+        out += _phasereg_glm(plan, task, prs, spec, tag, blur)
     out.append("fi")
     return "\n".join(out) + "\n"
+
+
+def _stats_no_events(
+    plan: Plan,
+    task: str,
+    prs: list[PlanRun],
+    finals: str,
+    common: list[str],
+    bids_root: str | None,
+) -> list[str]:
+    """stage12 for a task with no events TSV: report the skip and leave the
+    command commented out as a template to fill in.
+
+    A live command with a placeholder -events glob failed in ffs_reml and, under
+    ``set -e``, ended the script after preprocessing had finished, taking every
+    later stage with it for a task that never had a design.
+    """
+    opt = plan.options
+    ort_parts = []
+    for name, entry in config.GLM_ORTVEC.items():
+        if name not in opt.glm_ortvec:
+            continue
+        req = entry.get("requires")
+        if req and not getattr(opt, req, False):
+            continue
+        label = name if entry.get("transform", "none") == "none" else f"{name}:{entry['transform']}"
+        ort_parts.append(f"-ortvec_glob '{entry['pattern'].format(task=task)}' {label}")
+    cmd = _ffs(
+        "ffs_reml",
+        [
+            f"-input {finals}",
+            f"-events {_events_args(task, prs, bids_root, opt)}",
+            *(
+                f"-event_filter_{f.action} {shlex.quote(f.column)} "
+                + " ".join(shlex.quote(v) for v in f.values)
+                for f in opt.event_filters.get(task, [])
+            ),
+            *ort_parts,
+            "-polort 3",
+            *common,
+        ],
+        indent="",
+    )
+    return [
+        f"# TODO task-{task}: no events TSV found when this script was written, so no"
+        "\n#      design spec could be built and the GLM is skipped. To fit it, uncomment"
+        "\n#      the command below, replace the PLACEHOLDER -events glob with the real"
+        "\n#      file(s), or write a spec with `ffs_design_spec stub` and swap in -spec.",
+        f'echo "stage12 task-{task}: no events TSV -- GLM skipped (see the TODO in the script)."',
+        "\n".join(f"# {line}" for line in cmd.splitlines()),
+    ]
 
 
 def _glm_common(plan: Plan, task: str, stem: str, blur: float | None) -> list[str]:
