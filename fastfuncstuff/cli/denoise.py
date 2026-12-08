@@ -2217,8 +2217,9 @@ def main():
         hrf_opt_prefix=args.hrf_opt or None,
     )
 
-    # Setup device
-    device = setup_device(args.device)
+    # No TF32: the PC search's raw-scale products (BOLD in the thousands against designs
+    # orthogonal to the run means) lost half its curve on CUDA (GLMsingle bench unit 6883).
+    device = setup_device(args.device, tf32=False)
     print(f"  Device: {device}")
 
     # ==========================================================================
