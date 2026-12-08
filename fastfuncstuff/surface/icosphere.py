@@ -179,6 +179,21 @@ class Icosphere:
         vals = values[tri]  # (N, 3, C)
         return (vals * w[..., None]).sum(dim=1)
 
+    def upsample_weights(self, coarse: int, fine: int | None = None, device=None):
+        """``(idx, w)`` (V_fine, 3): the coarse corners and weights of every fine vertex.
+
+        ``(values[idx] * w[..., None]).sum(1)`` upsamples; a gather is cheaper than a
+        sparse product on a GPU and differentiable the same way.
+        """
+        import torch
+
+        fine = self.level if fine is None else fine
+        v, fs = self.tensors(device or "cpu", torch.float64)
+        pts = v[: self.n_vertices(fine)]
+        face = self.locate(pts, coarse)
+        w = self.barycentric(pts, face, coarse)
+        return fs[coarse][face], w.to(torch.float32)
+
     def upsample_matrix(self, coarse: int, fine: int | None = None, device=None):
         """Sparse (V_fine, V_coarse) barycentric interpolation from ``coarse`` to ``fine``."""
         import torch

@@ -41,14 +41,24 @@ from .icosphere import Icosphere, icosphere, mean_spacing_mm
 
 __all__ = [
     "DEFAULT_LEVELS",
+    "FOLDING_CHANNELS",
     "Level",
     "MovingData",
+    "NativeHemi",
     "SphereWarpResult",
     "TemplateData",
     "apply_to_points",
+    "load_subject",
+    "native_registered_sphere",
+    "read_vertex_values",
     "register",
+    "register_group",
     "strain_energy",
+    "template_from_atlas",
+    "template_from_group",
     "triangle_distortion",
+    "unbias",
+    "warped_channels",
 ]
 
 #: Strain moduli from Robinson 2018 (kappa : mu = 4 : 1, k = 2), tuned there for HCP.
@@ -134,7 +144,7 @@ def _compose(ico: Icosphere, a, b, level: int):
     return _sample_field(ico, a, b, level)
 
 
-def _exp(ico: Icosphere, vel, level: int, steps: int = 6):
+def _exp(ico: Icosphere, vel, level: int, steps: int = 4):
     """``exp(vel)`` by scaling and squaring; ``vel`` tangent at the grid vertices."""
     v, _ = ico.tensors(vel.device, vel.dtype)
     x = v[: ico.n_vertices(level)]
@@ -211,17 +221,44 @@ def _strain_terms(ref_tri, def_tri, ref_area, outward_ref, outward_def):
     wsum = ref_area.sum()
     energy = (w * ref_area).sum() / wsum
     fold = ((0.1 - j_signed).clamp_min(0.0) ** 2 * ref_area).sum() / wsum
-    return energy, fold, int((j_signed <= 0).sum())
+    return energy, fold, (j_signed <= 0).sum()  # a tensor: no GPU sync per iteration
 
 
 # -- preparation --------------------------------------------------------------------
-def _smoother(level: int, fwhm: float):
-    from .smooth import HeatSmoother
+_OPERATORS: dict = {}
 
-    ico = icosphere(level)
+
+def _smooth(level: int, data: np.ndarray, fwhm: float, mask: np.ndarray | None, device=None):
+    """Heat-kernel smoothing of grid data on a radius-100 icosphere, inside ``mask``.
+
+    The cotan Laplacian and mass are built once per (grid, mask) and shared by every
+    level; on a torch device each step is a batched CG solve, which took the ico7
+    moving grid's four smoothings from 73 s (CPU factorisations) to about a second.
+    """
+    from .smooth import HeatSmoother, cotan_laplacian, vertex_areas
+
     if fwhm <= 0:
-        return None
-    return HeatSmoother(ico.vertices[: ico.n_vertices(level)] * 100.0, ico.faces[level], fwhm)
+        return np.asarray(data, np.float64).copy()
+    ico = icosphere(level)
+    v = ico.vertices[: ico.n_vertices(level)] * 100.0
+    f = ico.faces[level]
+    keep = np.ones(len(v), bool) if mask is None else np.asarray(mask, bool)
+    key = (level, hash(keep.tobytes()))
+    if key not in _OPERATORS:
+        idx = np.flatnonzero(keep)
+        lap = cotan_laplacian(v, f, keep)[idx][:, idx]
+        _OPERATORS[key] = (lap, vertex_areas(v, f)[idx])
+    sm = HeatSmoother(v, f, fwhm, mask=keep, operator=_OPERATORS[key], device=device)
+    out = np.asarray(data, np.float64).copy()
+    idx = np.flatnonzero(keep)
+    if device is not None:
+        import torch
+
+        res = sm(torch.as_tensor(np.asarray(data, np.float32)[idx], device=device))
+        out[idx] = res.cpu().numpy()
+    else:
+        out[idx] = sm(np.asarray(data)[idx])
+    return out
 
 
 def _zscore(x: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -231,7 +268,7 @@ def _zscore(x: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return (x - mu) / sd, sd
 
 
-def _prepare_level(template, moving, level: Level, cache: dict):
+def _prepare_level(template, moving, level: Level, cache: dict, device=None):
     """Smoothed, z-scored channels and per-vertex weights for one level."""
     key = level.fwhm
     if key in cache:
@@ -240,26 +277,13 @@ def _prepare_level(template, moving, level: Level, cache: dict):
         np.ones(len(template.mean), bool) if template.mask is None else template.mask.astype(bool)
     )
     mmask = np.ones(len(moving.data), bool) if moving.mask is None else moving.mask.astype(bool)
-    st = _smoother(template.grid_level, level.fwhm)
-    sm = _smoother(moving.grid_level, level.fwhm)
-    t = st(template.mean) if st else template.mean.copy()
-    m = moving.data.copy()
-    if sm:
-        # Smooth inside the cortex only, so medial-wall values never bleed in.
-        from .smooth import HeatSmoother
-
-        ico = icosphere(moving.grid_level)
-        sm = HeatSmoother(
-            ico.vertices[: ico.n_vertices(moving.grid_level)] * 100.0,
-            ico.faces[moving.grid_level],
-            level.fwhm,
-            mask=mmask,
-        )
-        m = sm(m)
+    t = _smooth(template.grid_level, template.mean, level.fwhm, None, device)
+    # The moving data are smoothed inside the cortex only: no medial-wall bleed.
+    m = _smooth(moving.grid_level, moving.data, level.fwhm, mmask, device)
     t, tsd = _zscore(np.asarray(t, np.float64), tmask)
     m, _ = _zscore(np.asarray(m, np.float64), mmask)
     if template.variance is not None:
-        var = st(template.variance) if st else template.variance
+        var = _smooth(template.grid_level, template.variance, level.fwhm, None, device)
         var = np.asarray(var, np.float64) / (tsd**2)
         prec = 1.0 / np.maximum(var, 1e-6)
         # Precision weights keep their pattern but not their extremes: the atlas's
@@ -364,12 +388,12 @@ def register(
         outward_ref_a = _unit(ref_tri.mean(1))  # sphere orientation judges anatomy flips
 
     for li, level in enumerate(levels):
-        t_np, m_np, p_np = _prepare_level(template, moving, level, cache)
+        t_np, m_np, p_np = _prepare_level(template, moving, level, cache, device)
         t = torch.as_tensor(t_np, device=device)
         m = torch.as_tensor(m_np, device=device)
         prec = torch.as_tensor(p_np, device=device)
         cw = torch.as_tensor(_channel_weights(template.names, level, base), device=device)
-        up = tico.upsample_matrix(level.control, gl, device=device).to(device)
+        up_idx, up_w = tico.upsample_weights(level.control, gl, device=device)
         n_ctrl = tico.n_vertices(level.control)
         vel_c = torch.zeros(n_ctrl, 3, device=device, requires_grad=True)
         spacing = mean_spacing_mm(level.control) / 100.0
@@ -379,9 +403,18 @@ def register(
         )
 
         def evaluate(
-            vel_c, want_terms=False, up=up, phi=phi, m=m, t=t, prec=prec, cw=cw, level=level
+            vel_c,
+            want_terms=False,
+            up_idx=up_idx,
+            up_w=up_w,
+            phi=phi,
+            m=m,
+            t=t,
+            prec=prec,
+            cw=cw,
+            level=level,
         ):
-            vel = _tangent(torch.sparse.mm(up, vel_c), x)
+            vel = _tangent((vel_c[up_idx] * up_w[..., None]).sum(1), x)
             e = _exp(tico, vel, gl)
             y = _compose(tico, phi, e, gl)
             md = mico.sample(torch.cat([m, mmask], 1), y, ml)
@@ -408,24 +441,33 @@ def register(
             _, d0, _, _, _, _ = evaluate(vel_c, True)
         bar = tqdm(range(level.iters), desc=f"spherewarp ico{level.control} fwhm {level.fwhm:g}",
                    leave=True, disable=not verbose)  # fmt: skip
-        for _ in bar:
+        best = float("inf")
+        it = 0
+        for it in bar:
             opt.zero_grad()
             loss = evaluate(vel_c)
             loss.backward()
             opt.step()
             sched.step()
-            if verbose and _ % 25 == 0:
-                bar.set_postfix(loss=f"{loss.item():.4f}")
+            # Plateau check every 25 iterations (one host sync each): stop a level once
+            # it gains less than 0.05% of its loss over the last 25 steps.
+            if it % 25 == 24:
+                cur = loss.item()
+                if verbose:
+                    bar.set_postfix(loss=f"{cur:.4f}")
+                if best - cur < 5e-4 * abs(cur):
+                    break
+                best = cur
         with torch.no_grad():
             loss, d1, energy, nflip, e, y = evaluate(vel_c, True)
-            vel = _tangent(torch.sparse.mm(up, vel_c), x)
+            vel = _tangent((vel_c[up_idx] * up_w[..., None]).sum(1), x)
             e_inv = _exp(tico, -vel, gl)
             phi = y
             phi_inv = _compose(tico, e_inv, phi_inv, gl)
             step_mm = float(torch.arccos((e * x).sum(-1).clamp(-1, 1)).max()) * 100.0
         history.append(dict(level=li, control=level.control, fwhm=level.fwhm,
                             data_before=float(d0), data_after=float(d1),
-                            strain=float(energy), flipped=nflip, max_step_mm=step_mm))  # fmt: skip
+                            strain=float(energy), flipped=int(nflip), iterations=it + 1, max_step_mm=step_mm))  # fmt: skip
         if verbose:
             print(f"  level {li}: data {float(d0):.4f} -> {float(d1):.4f}, strain "
                   f"{float(energy):.2e}, flipped {nflip}, max step {step_mm:.1f} mm")  # fmt: skip
@@ -473,7 +515,7 @@ def _search_rotation(template, moving, level, cache, tico, mico, x, tmask, mmask
     import torch
 
     coarse = Level(control=level.control, fwhm=max(level.fwhm, 30.0), weights=level.weights)
-    t_np, m_np, p_np = _prepare_level(template, moving, coarse, cache)
+    t_np, m_np, p_np = _prepare_level(template, moving, coarse, cache, device)
     t = torch.as_tensor(t_np, device=device)
     m = torch.as_tensor(np.concatenate([m_np, mmask.cpu().numpy()], 1), device=device)
     prec = torch.as_tensor(p_np, device=device)
@@ -536,6 +578,8 @@ class NativeHemi:
     centre: np.ndarray  # (3,)
     radius: float
     sphere_path: str
+    curv: np.ndarray | None = None  # folding, for figure underlays
+    inflated: np.ndarray | None = None  # (V, 3), for figures
 
 
 def read_vertex_values(path: str, n_vertices: int | None = None) -> np.ndarray:
@@ -610,8 +654,20 @@ def load_subject(
         anat=look.interpolate(mid).astype(np.float32),
         grid_level=grid_level,
     )
-    native = NativeHemi(faces=sf, sphere=sv, centre=centre, radius=radius,
-                        sphere_path=os.path.join(surf, f"{hemi}.{sphere}"))  # fmt: skip
+    infl = os.path.join(surf, f"{hemi}.inflated")
+    native = NativeHemi(
+        faces=sf,
+        sphere=sv,
+        centre=centre,
+        radius=radius,
+        sphere_path=os.path.join(surf, f"{hemi}.{sphere}"),
+        curv=read_vertex_values(os.path.join(surf, f"{hemi}.curv"), n)
+        if os.path.exists(os.path.join(surf, f"{hemi}.curv"))
+        else None,
+        inflated=np.asarray(nfs.read_geometry(infl)[0], np.float64)
+        if os.path.exists(infl)
+        else None,
+    )
     return moving, native
 
 

@@ -230,7 +230,7 @@ def _through(result: SphereWarpResult, fld: np.ndarray, pts: np.ndarray) -> np.n
 
 
 def _curv_from(moving, native: NativeHemi):
-    return getattr(native, "curv", None)
+    return native.curv
 
 
 def _flipped(sphere: np.ndarray, faces: np.ndarray) -> int:
