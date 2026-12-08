@@ -2461,6 +2461,8 @@ def main():
         args.Obuck,
         args.Obeta,
         args.Onuisance,
+        args.Oerrts,
+        args.Ofitts,
         getattr(args, "Rlklhd", None),
     ]
     if args.save_per_run_polort and not args.save_clean:
@@ -2469,7 +2471,7 @@ def main():
     if not any(outputs):
         print("ERROR: At least one output option must be specified")
         print("       Use -Rbuck, -Rbeta, -Rnuisance, -Rvar, -Rfitts, -Rerrts, -Rwherr,")
-        print("       -Obuck, -Obeta, or -Onuisance")
+        print("       -Obuck, -Obeta, -Onuisance, -Oerrts or -Ofitts")
         sys.exit(1)
 
     print_header(args)
