@@ -18,7 +18,8 @@ groups, sampled inside the automask from the default fit's screen R2 and labelle
 voxel (``groups.nii.gz``; 1 core, 2 edge, 3 null), and every reference metric is reported
 per group:
 - core: screen R2 above SCREEN_CORE, the voxels the screen keeps (capped at N_CORE);
-- edge: a sample of the band SCREEN_EDGE..SCREEN_CORE, the margin where both tools'
+- edge: the voxels of the band SCREEN_EDGE..SCREEN_CORE nearest the threshold (a random
+  draw is all noise: ~99% of a brain sits within 0.02 of zero), the margin where both tools'
   numerical corners showed up before (float underflow at tiny exponents, receptive fields
   off the screen, infinite gains);
 - null: a sample below SCREEN_EDGE, where both tools should find nothing.
@@ -182,8 +183,9 @@ def downsample(movie: np.ndarray, target: int = APERTURE_PX) -> np.ndarray:
 
 
 def sample_groups(screen: np.ndarray, brain: np.ndarray, seed: int) -> np.ndarray:
-    """Group label per voxel (0 = not sent to analyzePRF), each group a stable random
-    sample of its screen-R2 band inside the brain mask, capped at GROUP_CAP."""
+    """Group label per voxel (0 = not sent to analyzePRF), each group its screen-R2 band
+    inside the brain mask capped at GROUP_CAP: a stable random sample for core and null,
+    the highest screens for edge."""
     rng = np.random.default_rng(seed)
     ok = brain & np.isfinite(screen)
     bands = {
@@ -194,7 +196,10 @@ def sample_groups(screen: np.ndarray, brain: np.ndarray, seed: int) -> np.ndarra
     labels = np.zeros(screen.shape, np.int8)
     for g, band in bands.items():
         idx = np.flatnonzero(band)
-        if idx.size > GROUP_CAP[g]:
+        if idx.size > GROUP_CAP[g] and g == "edge":
+            top = np.argsort(-screen.flat[idx], kind="stable")[: GROUP_CAP[g]]
+            idx = np.sort(idx[top])
+        elif idx.size > GROUP_CAP[g]:
             idx = np.sort(rng.choice(idx, GROUP_CAP[g], replace=False))
         labels.flat[idx] = GROUPS[g]
     return labels
@@ -308,7 +313,7 @@ class PyrfCheck(Check):
             Metric("reference.ffs_worse3_edge", "Edge: share where ffs is worse by > 3 R2 points", better="lower"),
             Metric("reference.r2_ffs_median_null", "Null: ffs median R2 (percent)", better="lower"),
             Metric("reference.r2_ref_median_null", "Null: analyzePRF median R2 (percent)", better="lower"),
-            Metric("intrinsic.xval_r2_core_ffs_default", "Core: ffs_pyrf default, median held-out R2", better="higher"),
+            Metric("intrinsic.xval_r2_core_ffs_default", "Core: ffs_pyrf default, median held-out R2 (%)", better="higher"),
         ),
         speedup=(("ffs", "ref"),),
         difficulty=("reference.n_core", "core voxels"),
@@ -490,7 +495,10 @@ class PyrfCheck(Check):
                                             "n_brain": float(brain.sum())}  # fmt: skip
         dflt_maps = read_bricks(_bucket(dflt / "prf"), ["xval_r2"], index)
         res.metrics["intrinsic"] = {
-            "xval_r2_core_ffs_default": _median(dflt_maps["xval_r2"][glabels == GROUPS["core"]])
+            # the bucket stores a fraction; percent, like every other R2 here
+            "xval_r2_core_ffs_default": _median(
+                100 * dflt_maps["xval_r2"][glabels == GROUPS["core"]]
+            )
         }
 
         ref = work / "ref"

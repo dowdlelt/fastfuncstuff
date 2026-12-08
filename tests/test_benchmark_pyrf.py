@@ -110,6 +110,9 @@ def test_groups_follow_screen_bands_inside_the_brain():
     assert np.all(screen[null] <= -0.05)
     for g, m in (("core", core), ("edge", edge), ("null", null)):
         assert m.sum() == GROUP_CAP[g]  # every band here is bigger than its cap
+    # edge takes the band's voxels nearest the core threshold, not a random draw
+    band = brain & (screen > -0.05) & (screen <= 0.1)
+    assert screen[edge].min() >= screen[band & ~edge].max()
     # the same unit draws the same voxels on any host
     assert np.array_equal(labels, sample_groups(screen, brain, seed=7))
     assert not np.array_equal(labels, sample_groups(screen, brain, seed=8))
