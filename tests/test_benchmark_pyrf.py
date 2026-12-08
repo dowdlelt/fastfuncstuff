@@ -15,6 +15,7 @@ from fastfuncstuff.benchmark.checks.pyrf import (
     group_metrics,
     run_aperture_rel,
     sample_groups,
+    write_stable_mat,
 )
 
 
@@ -134,3 +135,13 @@ def test_group_metrics_separate_the_groups():
     assert m["nonfinite_ref_core"] == 1 and m["nonfinite_ffs_core"] == 0
     assert m["ang_circ_r_core"] == pytest.approx(1.0)
     assert m["n_null"] == 0 and m["dr2_median_null"] is None
+
+
+def test_stable_mat_keeps_bytes_only_for_the_same_data(tmp_path):
+    p = tmp_path / "in.mat"
+    write_stable_mat(p, {"x": np.arange(5.0)})
+    first = p.read_bytes()
+    write_stable_mat(p, {"x": np.arange(5.0)})
+    assert p.read_bytes() == first  # header time would otherwise change the store key
+    write_stable_mat(p, {"x": np.arange(6.0)})  # new voxels must reach analyzePRF
+    assert p.read_bytes() != first and not (tmp_path / "in.mat.tmp").exists()

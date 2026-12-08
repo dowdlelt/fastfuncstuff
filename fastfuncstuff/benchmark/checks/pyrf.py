@@ -205,6 +205,19 @@ def sample_groups(screen: np.ndarray, brain: np.ndarray, seed: int) -> np.ndarra
     return labels
 
 
+def write_stable_mat(path: Path, contents: dict) -> None:
+    """savemat, keeping an existing file whose data are identical: the 128-byte header
+    carries a creation time, and the reference store keys on the file's bytes."""
+    import scipy.io as sio
+
+    tmp = path.with_name(path.name + ".tmp")
+    sio.savemat(tmp, contents, do_compression=False)
+    if path.is_file() and path.read_bytes()[128:] == tmp.read_bytes()[128:]:
+        tmp.unlink()
+    else:
+        tmp.replace(path)
+
+
 def _median(x: np.ndarray) -> float | None:
     x = x[np.isfinite(x)]
     return float(np.median(x)) if x.size else None
@@ -378,7 +391,6 @@ class PyrfCheck(Check):
         self, key: dict[str, Any], inputs: dict[str, Path], work: Path, device: str
     ) -> UnitResult:
         import nibabel as nib
-        import scipy.io as sio
 
         recipe = self.curation.get("aperture")
         if not recipe:
@@ -509,9 +521,8 @@ class PyrfCheck(Check):
             scell = np.empty((len(data), 1), dtype=object)
             for i, (d, a) in enumerate(zip(data, apertures, strict=True)):
                 cell[i, 0], scell[i, 0] = d, a
-            if not apr_in.exists():
-                sio.savemat(apr_in, {"stimulus": scell, "data": cell, "tr": tr,
-                                     "maxpolydeg": float(degree)}, do_compression=False)  # fmt: skip
+            write_stable_mat(apr_in, {"stimulus": scell, "data": cell, "tr": tr,
+                                      "maxpolydeg": float(degree)})  # fmt: skip
             workers = prf_workers()
             os.environ.setdefault("FFS_PRF_WORKERS", str(workers))
             prov: dict = {"tool": "analyzePRF (MATLAB)", "version": analyzeprf_version(),
