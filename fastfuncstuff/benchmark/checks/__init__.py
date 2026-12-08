@@ -23,6 +23,7 @@ from .moco import MocoCheck
 from .nordic import NordicCheck
 from .nwarp import NwarpCheck
 from .physio import PhysioCheck
+from .pyrf import PyrfCheck
 from .qwarp import QwarpCheck
 from .reml import RemlCheck
 from .segment import SegmentCheck
@@ -58,6 +59,7 @@ CHECKS: dict[str, type[Check]] = {
         GroupCheck,
         TprojectCheck,
         GlmsingleCheck,
+        PyrfCheck,
     )
 }
 

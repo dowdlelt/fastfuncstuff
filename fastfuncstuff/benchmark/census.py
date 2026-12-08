@@ -611,6 +611,12 @@ _CURATED_TEMPLATE: dict[str, Any] = {
     # acquisition id -> how the stimulus is modelled when the events file cannot say it
     # (ds004645 checker: one 240 s row, the stimulus is a 0.05 Hz contrast oscillation)
     "stimulus_models": {},
+    # acquisition id -> where the pRF stimulus apertures are (BIDS has no aperture file):
+    # {"variable": "stim", "files": [...], "events_column": "condition", "events_prefix":
+    # "stimuli/"} picks each run's file by its events.tsv, or {"variable": "stimulus",
+    # "file": "derivatives/.../sub-{sub}_ses-{ses}_task-prf_run-{run}_aperture.mat"} names
+    # it by the run's entities. Paths are relative to the dataset root.
+    "apertures": {},
     # which events.tsv column is which, when the BIDS names are absent or wrong:
     # {"onset": "event_onset", "duration": "duration", "trial_type": "stimulus"}. A trial_type
     # of null models every row as one condition. Unset keys fall back to the aliases a check
@@ -683,6 +689,7 @@ def unit_curation(manifest: dict[str, Any], acq: str | None) -> dict[str, Any]:
         },
         "noise_volumes": None if nv is None else int(nv),
         "stimulus_model": (cur["stimulus_models"] or {}).get(acq),
+        "aperture": (cur["apertures"] or {}).get(acq),
         "sidecar_files": list(cur["sidecar_files"] or []),
         "events_columns": {
             **(cur["events_columns"] or {}),

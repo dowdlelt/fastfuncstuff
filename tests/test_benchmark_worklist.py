@@ -224,7 +224,7 @@ def test_unit_curation_and_read_meta_overrides(tmp_path):
         "noise_volumes": 3, "noise_volumes_acquisitions": {"task-b_bold": 0}}}  # fmt: skip
     a, b = unit_curation(m, "task-a_bold"), unit_curation(m, "task-b_bold")
     assert a == {"sidecar": {"RepetitionTime": 1.184}, "noise_volumes": 3,
-                 "stimulus_model": None, "sidecar_files": [], "events_columns": {},
+                 "stimulus_model": None, "aperture": None, "sidecar_files": [], "events_columns": {},
                  "source": "dataset owner"}  # fmt: skip
     assert b["noise_volumes"] == 0
     side = tmp_path / "run_bold.json"
