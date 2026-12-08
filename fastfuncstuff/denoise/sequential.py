@@ -90,7 +90,12 @@ from fastfuncstuff.utils import (
 
 
 def _qr_projector(matrix: torch.Tensor) -> torch.Tensor:
-    """QR on a native backend, returning the reusable projector in place."""
+    """QR on a native backend, returning the reusable projector in place.
+
+    All-zero columns (a short run's drift block padded to the longest run's width) are
+    dropped first, as in ``glm/xval.py:compute_qr_projectors``: QR returns them as
+    arbitrary unit vectors, which would project extra directions out of the run."""
+    matrix = matrix[:, matrix.abs().sum(dim=0) > 1e-10]
     qr_device = cpu_if_mps(matrix.device, "qr")
     Q, _ = plinalg.qr(matrix.to(qr_device))
     return Q.to(matrix.device)

@@ -27,10 +27,10 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_completion": "1.0.0",
     "ffs_connfield": "1.0.0",
     "ffs_dataviz": "1.0.0",
-    "ffs_decompose": "1.0.0",
+    "ffs_decompose": "2.0.0",  # 2.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_deconvolve": "1.0.0",
     "ffs_denoisatorial": "1.0.0",
-    "ffs_denoise": "3.0.0",
+    "ffs_denoise": "4.0.0",  # 4.0: short runs lost 2 extra directions to zero-padded drift columns before PCA
     "ffs_design_spec": "1.0.0",
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.0",  # 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
@@ -55,7 +55,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_nordic": "1.0.0",
     "ffs_nwarp": "1.0.0",
     "ffs_optiwarp": "1.0.0",
-    "ffs_pathfinder": "2.0.1",  # 2.0.1: blend keeps the library's full 49 s
+    "ffs_pathfinder": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_pcpatch": "1.0.0",
     "ffs_perm": "1.0.0",
     "ffs_phase_unwrap": "1.0.0",
@@ -64,7 +64,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_physio": "1.0.1",  # 1.0.1: runs under 60 s of volumes crashed
     "ffs_plexica": "1.0.0",
     "ffs_profile": "1.0.0",
-    "ffs_pyrf": "2.0.1",  # 2.0.1: -save_canonical crashed on the 49 s library; blend keeps 49 s
+    "ffs_pyrf": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_qc_report": "1.0.0",
     "ffs_qc_stack": "1.0.0",
     "ffs_qc_table": "1.0.0",
@@ -72,7 +72,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_rbr": "1.0.0",
     "ffs_reml": "1.0.0",
     "ffs_ridge": "3.0.0",
-    "ffs_single": "2.0.1",  # 2.0.1: -device via the shared parser; default auto, not cuda
+    "ffs_single": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_sauna": "1.0.0",
     "ffs_segment": "1.0.0",
     "ffs_simulate": "1.0.0",

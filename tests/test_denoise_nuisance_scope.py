@@ -116,3 +116,28 @@ def test_held_out_cleaning_changes_the_score():
     base, _ = cross_validate_noise_pcs(nuisance=poly, **kw)
     test, _ = cross_validate_noise_pcs(nuisance=poly, test_nuisance=full, **kw)
     assert abs(float(np.median(test[:, 0]) - np.median(base[:, 0]))) > 0.05
+
+
+def test_zero_padded_nuisance_gives_the_same_noise_pcs():
+    """A short run's drift block is zero-padded to the longest run's width. QR turns the
+    zero columns into arbitrary unit vectors, so the projection removed extra directions
+    from that run's noise pool and its PCs changed (GLMsingle bench unit 6844: a 24-volume
+    run's trial beta grew 3x with the PC count)."""
+    from fastfuncstuff.denoise.sequential import extract_noise_pcs_per_run
+
+    g = torch.Generator().manual_seed(1)
+    T, V = 24, 300
+    Y = torch.randn(V, T, generator=g, dtype=torch.float64)
+    poly = torch.stack([torch.ones(T), torch.linspace(-1, 1, T)], 1).double()
+    padded = torch.cat([poly, torch.zeros(T, 2, dtype=torch.float64)], 1)
+    pool = torch.ones(V, dtype=torch.bool)
+
+    def pcs(nuis):
+        (out,) = extract_noise_pcs_per_run(
+            Y, [0], pool, max_components=5, nuisance_per_run=[nuis], device=CPU
+        )
+        return out
+
+    a, b = pcs(poly), pcs(padded)
+    r = torch.stack([torch.corrcoef(torch.stack([a[:, k], b[:, k]]))[0, 1].abs() for k in range(5)])
+    torch.testing.assert_close(r, torch.ones(5, dtype=r.dtype), rtol=0, atol=1e-6)
