@@ -64,6 +64,10 @@ class SparseRows:
 
     def __init__(self, b: list[_Block], bt: list[_Block], n: int, device: torch.device):
         self.b_blocks, self.bt_blocks, self.n, self.device = b, bt, n, device
+        # One copy stream for the matrix's life. The caching allocator pools blocks per
+        # stream, so a fresh stream per product stranded every streamed block in a pool
+        # nothing reused: reserved memory climbed to the card's size and flushed.
+        self._copy = None
 
     @property
     def resident(self) -> bool:
@@ -76,7 +80,9 @@ class SparseRows:
     def _product(self, blocks: list[_Block], x: torch.Tensor) -> torch.Tensor:
         out = torch.empty((self.n, x.shape[1]), dtype=x.dtype, device=x.device)
         stream = self.device.type == "cuda" and not self.resident
-        copy = torch.cuda.Stream(self.device) if stream else None
+        if stream and self._copy is None:
+            self._copy = torch.cuda.Stream(self.device)
+        copy = self._copy
 
         def fetch(blk: _Block):
             if not stream:
@@ -90,6 +96,7 @@ class SparseRows:
             return (*parts, done)
 
         nxt = fetch(blocks[0])
+        used = None
         for j, blk in enumerate(blocks):
             crow, cols, vals, done = nxt
             if done is not None:
@@ -97,11 +104,19 @@ class SparseRows:
                 for t in (crow, cols, vals):  # keep the copies alive until the product ran
                     t.record_stream(torch.cuda.current_stream(self.device))
             if j + 1 < len(blocks):
+                if used is not None:
+                    # Two blocks in flight at most: the host otherwise queues every copy
+                    # before the first product frees its block, and the whole matrix
+                    # ends up on the device anyway.
+                    used.synchronize()
                 nxt = fetch(blocks[j + 1])
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)  # "sparse CSR support is in beta"
                 m = torch.sparse_csr_tensor(crow, cols, vals, size=(blk.r1 - blk.r0, self.n))
             out[blk.r0 : blk.r1] = m @ x
+            if stream:
+                used = torch.cuda.Event()
+                used.record(torch.cuda.current_stream(self.device))
         return out
 
     def affinity(self, x: torch.Tensor) -> torch.Tensor:

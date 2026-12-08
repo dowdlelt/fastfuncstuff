@@ -36,7 +36,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_fc": "1.1.0",  # 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
     "ffs_fitbasis": "1.0.0",
     "ffs_formwarp": "1.0.0",
-    "ffs_gradients": "1.1.0",  # 1.1.0: within-subject connectopic & gradient permutation testing
+    "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.0",
     "ffs_hrfopt": "2.0.2",  # 2.0.2: LORO -metric corr/corr2 scored as COD
     "ffs_hrftdv": "2.0.0",
