@@ -753,3 +753,99 @@ def load_subject(
         for h in hemis
         if (surf / f"{h}.white").exists()
     }
+
+
+@dataclass
+class FoldingAtlas:
+    """A FreeSurfer registration template (``average/?h.folding.atlas.*.tif``).
+
+    ``mris_register`` matches a subject to this, so it *defines* fsaverage space.
+    Three fields, coarse to fine -- inflated-surface mean curvature, sulc, curv --
+    each with a mean and a variance on a (theta, phi) grid: rows are azimuth
+    ``atan2(y, x)`` over [0, 2 pi), columns polar angle ``acos(z)`` over [0, pi].
+    """
+
+    mean: np.ndarray  # (3, rows, cols)
+    variance: np.ndarray  # (3, rows, cols)
+    names: tuple[str, ...] = ("inflated.H", "sulc", "curv")
+
+    def sample(self, directions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """``(mean, variance)`` (N, 3) at unit ``directions`` (N, 3), bilinear."""
+        return _sample_mrisp(self.mean, directions), _sample_mrisp(self.variance, directions)
+
+
+def read_folding_atlas(path: str | os.PathLike) -> FoldingAtlas:
+    """Read a FreeSurfer MRISP template: frames are (mean, variance, dof) per field.
+
+    The frames are 32-bit floats stored under an integer sample format, so they are
+    read as int32 and reinterpreted. Field identity was checked against fsaverage:
+    sampled at its sphere, the three fields correlate best with ``lh.inflated.H``
+    (0.80), ``lh.sulc`` (0.94) and ``lh.curv`` (0.77).
+
+    The strips are read in file order (FreeSurfer tags them bottom-left). Pillow flips these frames upside down
+    (it honours an orientation it infers), which silently scrambles the atlas.
+    """
+    frames = _read_tiff_frames(path)
+    if len(frames) % 3:
+        raise ValueError(f"{path}: {len(frames)} frames, expected 3 per field")
+    arr = np.stack(frames)  # (3 * n_fields, rows, cols)
+    return FoldingAtlas(mean=arr[0::3], variance=arr[1::3])
+
+
+def _sample_mrisp(grid: np.ndarray, directions: np.ndarray) -> np.ndarray:
+    """Bilinear read of (k, rows, cols) theta/phi images: theta wraps, phi clamps."""
+    d = np.asarray(directions, np.float64)
+    d = d / np.linalg.norm(d, axis=1, keepdims=True)
+    k, rows, cols = grid.shape
+    theta = np.mod(np.arctan2(d[:, 1], d[:, 0]), 2 * np.pi)
+    phi = np.arccos(np.clip(d[:, 2], -1.0, 1.0))
+    # Pixel centres sit at (i + 0.5) / n of the range, as FreeSurfer bins them.
+    u = theta / (2 * np.pi) * rows - 0.5
+    w = phi / np.pi * cols - 0.5
+    u0 = np.floor(u).astype(np.int64)
+    w0 = np.floor(w).astype(np.int64)
+    fu, fw = u - u0, w - w0
+    i0, i1 = np.mod(u0, rows), np.mod(u0 + 1, rows)
+    j0, j1 = np.clip(w0, 0, cols - 1), np.clip(w0 + 1, 0, cols - 1)
+    out = (
+        grid[:, i0, j0] * ((1 - fu) * (1 - fw))
+        + grid[:, i1, j0] * (fu * (1 - fw))
+        + grid[:, i0, j1] * ((1 - fu) * fw)
+        + grid[:, i1, j1] * (fu * fw)
+    )
+    return out.T.astype(np.float32)
+
+
+def _read_tiff_frames(path: str | os.PathLike) -> list[np.ndarray]:
+    """Every page of a 32-bit TIFF (raw or deflate) as float32, rows in file order."""
+    import struct
+    import zlib
+
+    raw = Path(path).read_bytes()
+    end = {b"II": "<", b"MM": ">"}[raw[:2]]
+    (ifd,) = struct.unpack(end + "I", raw[4:8])
+    sizes = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8}
+    codes = {1: "B", 3: "H", 4: "I", 8: "h", 9: "i"}
+    frames = []
+    while ifd:
+        (n,) = struct.unpack(end + "H", raw[ifd : ifd + 2])
+        tags: dict[int, list[int]] = {}
+        for k in range(n):
+            e = ifd + 2 + 12 * k
+            tag, typ, cnt = struct.unpack(end + "HHI", raw[e : e + 8])
+            size = sizes.get(typ, 1) * cnt
+            at = e + 8 if size <= 4 else struct.unpack(end + "I", raw[e + 8 : e + 12])[0]
+            if typ in codes:
+                tags[tag] = list(struct.unpack(end + codes[typ] * cnt, raw[at : at + size]))
+        comp = tags.get(259, [1])[0]
+        if comp not in (1, 8, 32946) or tags.get(258, [32])[0] != 32:
+            raise ValueError(f"{path}: only raw or deflate 32-bit TIFF frames are supported")
+        width, height = tags[256][0], tags[257][0]
+        strips = [raw[o : o + c] for o, c in zip(tags[273], tags[279], strict=True)]
+        if comp != 1:
+            strips = [zlib.decompress(b) for b in strips]
+        data = b"".join(strips)
+        a = np.frombuffer(data, dtype=end + "i4", count=width * height)
+        frames.append(a.view(end + "f4").astype(np.float32).reshape(height, width))
+        (ifd,) = struct.unpack(end + "I", raw[ifd + 2 + 12 * n : ifd + 6 + 12 * n])
+    return frames
