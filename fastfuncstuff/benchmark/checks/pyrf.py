@@ -64,6 +64,8 @@ SCREEN_EDGE = -0.05
 GROUPS = {"core": 1, "edge": 2, "null": 3}
 GROUP_CAP = {"core": 12000, "edge": 3000, "null": 500}  # ~1 h of analyzePRF on 6 workers
 R2_GOOD = 20.0  # percent, both fits, before positions are compared
+# both tools bound the exponent at 0.001; a fit there sits where the objective is flat
+EXPT_FLOOR = 0.002
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 DRIVER_SH = ASSETS / "run_analyzeprf.sh"
@@ -218,6 +220,11 @@ def write_stable_mat(path: Path, contents: dict) -> None:
         tmp.replace(path)
 
 
+def _finite_mean(x: np.ndarray) -> float | None:
+    x = x[np.isfinite(x)]
+    return float(x.mean()) if x.size else None
+
+
 def _median(x: np.ndarray) -> float | None:
     x = x[np.isfinite(x)]
     return float(np.median(x)) if x.size else None
@@ -239,8 +246,9 @@ def group_metrics(
 ) -> dict[str, float | None]:
     """Per-group agreement of two fits on the same voxels (all arrays per fitted voxel).
 
-    ``ffs``/``ref`` hold ``angle`` (deg), ``eccentricity`` and ``rfsize`` (pixels) and
-    ``finite`` (every parameter finite). R2 values are the evaluator's, in percent."""
+    ``ffs``/``ref`` hold ``angle`` (deg), ``eccentricity`` and ``rfsize`` (pixels),
+    ``finite`` (every parameter finite) and optionally ``exponent`` (its share at the bound
+    is reported); ``ffs`` may hold ``converged``. R2 values are the evaluator's, in percent."""
     out: dict[str, float | None] = {}
     for g, code in GROUPS.items():
         m = labels == code
@@ -248,6 +256,13 @@ def group_metrics(
         out[f"n_{g}"] = float(n)
         out[f"nonfinite_ffs_{g}"] = float((~ffs["finite"][m]).sum())
         out[f"nonfinite_ref_{g}"] = float((~ref["finite"][m]).sum())
+        for side, d in (("ffs", ffs), ("ref", ref)):
+            if "exponent" in d:
+                out[f"expt_floor_{side}_{g}"] = (
+                    float((np.abs(d["exponent"][m]) <= EXPT_FLOOR).mean()) if n else None
+                )
+        if "converged" in ffs:
+            out[f"converged_ffs_{g}"] = _finite_mean(ffs["converged"][m])
         both = m & np.isfinite(r2_ffs) & np.isfinite(r2_ref)
         d = r2_ffs[both] - r2_ref[both]
         nb = max(int(both.sum()), 1)
@@ -321,9 +336,15 @@ class PyrfCheck(Check):
             Metric("reference.ffs_better_core", "Core: share where ffs is better by > 0.5 R2 points", better="higher"),
             Metric("reference.ang_circ_r_core", "Core: polar angle, circular r", better="higher"),
             Metric("reference.rfsize_logr_core", "Core: pRF size, r of logs", better="higher"),
+            Metric("reference.expt_floor_ffs_core", "Core: ffs share with the exponent at its bound", better="lower"),
+            Metric("reference.expt_floor_ref_core", "Core: analyzePRF share with the exponent at its bound", better="lower"),
+            Metric("reference.converged_ffs_core", "Core: ffs share converged", better="higher"),
             Metric("reference.dr2_median_edge", "Edge: median R2 difference (points)", better="none", line=0.0, line_label="0"),
             Metric("reference.ffs_worse_edge", "Edge: share where ffs is worse by > 0.5 R2 points", better="lower"),
             Metric("reference.ffs_worse3_edge", "Edge: share where ffs is worse by > 3 R2 points", better="lower"),
+            Metric("reference.expt_floor_ffs_edge", "Edge: ffs share with the exponent at its bound", better="lower"),
+            Metric("reference.expt_floor_ref_edge", "Edge: analyzePRF share with the exponent at its bound", better="lower"),
+            Metric("reference.converged_ffs_edge", "Edge: ffs share converged", better="higher"),
             Metric("reference.r2_ffs_median_null", "Null: ffs median R2 (percent)", better="lower"),
             Metric("reference.r2_ref_median_null", "Null: analyzePRF median R2 (percent)", better="lower"),
             Metric("intrinsic.xval_r2_core_ffs_default", "Core: ffs_pyrf default, median held-out R2 (%)", better="higher"),
@@ -571,18 +592,19 @@ class PyrfCheck(Check):
         hrf = o["hrf"].ravel().astype(np.float64)
         ref_raw = rp[:, [0, 1, 2, 4]]  # row, col, sigma, n (gain refitted by the evaluator)
         f = read_bricks(_bucket(par_prefix), ["x", "y", "sigma", "exponent", "angle",
-                                              "eccentricity", "rfsize"], index)  # fmt: skip
+                                              "eccentricity", "rfsize", "gn_converged"], index)  # fmt: skip
         resmx = max(apertures[0].shape[:2])
         ffs_raw = ev.ffs_to_raw(f["x"], f["y"], f["sigma"], f["exponent"], resmx)
         series = np.concatenate(data, axis=1)
         r2_ffs = ev.score_params(ffs_raw, series, apertures, hrf, degree)
         r2_ref = ev.score_params(ref_raw, series, apertures, hrf, degree)
         ffs = {"angle": f["angle"], "eccentricity": f["eccentricity"], "rfsize": f["rfsize"],
-               "finite": np.isfinite(ffs_raw).all(1)}  # fmt: skip
+               "finite": np.isfinite(ffs_raw).all(1), "exponent": f["exponent"],
+               "converged": f["gn_converged"]}  # fmt: skip
         ref = {"angle": o["ang"].ravel().astype(np.float64),
                "eccentricity": o["ecc"].ravel().astype(np.float64),
                "rfsize": o["rfsize"].ravel().astype(np.float64),
-               "finite": np.isfinite(rp).all(1)}  # fmt: skip
+               "finite": np.isfinite(rp).all(1), "exponent": rp[:, 4]}  # fmt: skip
         out = group_metrics(glabels, r2_ffs, r2_ref, ffs, ref)
         out["apr_elapsed_s"] = float(np.squeeze(o["elapsed"]))
         out["apr_workers"] = float(np.squeeze(o["nworkers"]))
