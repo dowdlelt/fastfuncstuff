@@ -146,8 +146,8 @@ def qc_figure(
     if reference_sphere is not None:
         ref = native_distortion(native.sphere, reference_sphere, native.faces)
 
-    fig = plt.figure(figsize=(18, 13), dpi=110)
-    gs = fig.add_gridspec(3, 6, hspace=0.25, wspace=0.05)
+    fig = plt.figure(figsize=(18, 10.5), dpi=110)
+    gs = fig.add_gridspec(3, 6, hspace=0.18, wspace=0.05, height_ratios=[1.0, 0.62, 1.0])
     views = ("lateral", "medial")
     row1 = [(tz, f"template {ch}"), (bz, f"start (r={r_before:.3f})"),
             (az, f"spherewarp (r={r_after:.3f})")]  # fmt: skip
@@ -193,8 +193,8 @@ def qc_figure(
         ax.set_ylim(ext[2], ext[3])
         ax.set_axis_off()
         if vi == 0:
-            ax.set_title("template lat/lon on subject sphere: start (grey), warped (orange)",
-                         fontsize=11, loc="left")  # fmt: skip
+            ax.set_title("template lat/lon: start (grey), warped (orange)", fontsize=11,
+                         loc="left")  # fmt: skip
 
     stats = {}
     for k, (vals, lab, rng) in enumerate(((flj, "areal log2 J", (-2.5, 2.5)),
@@ -214,8 +214,14 @@ def qc_figure(
         ax.set_title(f"{lab} per native triangle (vs start sphere)", fontsize=11, loc="left")
         ax.legend(fontsize=9, frameon=False)
     flips = int(_flipped(final_sphere, native.faces))
+    ref_flips = (
+        ""
+        if reference_sphere is None
+        else (f" ({reference_name}: {_flipped(reference_sphere, native.faces)})")
+    )
     fig.suptitle(f"{title}  {hemi}  |  {ch}: r {r_before:.3f} -> {r_after:.3f}  |  "
-                 f"flipped native triangles {flips}", fontsize=14, x=0.02, ha="left")  # fmt: skip
+                 f"flipped native triangles {flips}{ref_flips}", fontsize=14, x=0.02,
+                 ha="left", y=0.995)  # fmt: skip
     fig.savefig(path, bbox_inches="tight", facecolor="white")
     plt.close(fig)
     stats.update(channel=ch, r_start=r_before, r_final=r_after, flipped=flips,
