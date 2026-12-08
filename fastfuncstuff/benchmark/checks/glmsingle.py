@@ -47,9 +47,7 @@ from .base import (
     cpu_threads,
     ffs_threads,
     ffs_version,
-    first_steady_volume,
     timed,
-    volume_means,
 )
 from .reml import event_columns, is_baseline
 
@@ -420,16 +418,7 @@ class GlmsingleCheck(Check):
         # Line the runs up: every run to one steady volume of the first.
         prep = work / "prep"
         prep.mkdir(exist_ok=True)
-        base = prep / "base.nii"
-        b0 = first_steady_volume(volume_means(trimmed[0]))
-        timed(["3dbucket", "-overwrite", "-prefix", str(base), f"{trimmed[0]}[{b0}]"], work, log)
-        runs = []
-        for i, p in enumerate(trimmed, 1):
-            out = prep / f"run-{i:02d}.nii"
-            timed(["ffs_moco", "-input", str(p), "-base", str(base), "-prefix", str(out),
-                   "-device", device], work, log, timeout_s=self.timeout_s)  # fmt: skip
-            runs.append(out)
-            res.artifacts.append((out, "regenerable"))
+        runs = self.align_runs(trimmed, prep, work, log, res, device)
         if k > 1:
             # Onsets between volumes: slice-time correct to the start of each TR (-tzero 0,
             # so the onsets need no offset) and resample to TR/k; both tools fit that.
@@ -512,7 +501,7 @@ class GlmsingleCheck(Check):
         kept = Path(f"{stem}_denoise_denoise_metadata.json")
         res.artifacts += [(p, "regenerable") for p in ffs.iterdir() if p.is_file() and p != kept]
         res.artifacts += [(kept, "keep"), (mask, "keep"),
-                          (mean, "regenerable"), (base, "regenerable"), (log, "keep")]  # fmt: skip
+                          (mean, "regenerable"), (prep / "base.nii", "regenerable"), (log, "keep")]  # fmt: skip
         res.artifacts += [(p, "keep") for p in ev_files]
         res.provenance["ffs"] = {
             "tool": "ffs_hrfopt+ffs_denoise+ffs_ridge",

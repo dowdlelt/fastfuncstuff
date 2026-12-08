@@ -392,6 +392,23 @@ class Check:
             out.append(dst)
         return out[0], tuple(out[1:])
 
+    def align_runs(
+        self, images: list[Path], prep: Path, work: Path, log: Path, res: UnitResult, device: str
+    ) -> list[Path]:
+        """Motion correct every run with ffs_moco to one steady volume of the first, so a
+        session's runs line up voxel for voxel; both tools then fit the aligned copies."""
+        base = prep / "base.nii"  # artifact of the caller, with its other prep files
+        b0 = first_steady_volume(volume_means(images[0]))
+        timed(["3dbucket", "-overwrite", "-prefix", str(base), f"{images[0]}[{b0}]"], work, log)
+        runs = []
+        for i, p in enumerate(images, 1):
+            out = prep / f"run-{i:02d}.nii"
+            timed(["ffs_moco", "-input", str(p), "-base", str(base), "-prefix", str(out),
+                   "-device", device], work, log, timeout_s=self.timeout_s)  # fmt: skip
+            runs.append(out)
+            res.artifacts.append((out, "regenerable"))
+        return runs
+
     # -- planning ----------------------------------------------------------
 
     def qualifies(self, manifest: dict, acq: dict) -> bool:
