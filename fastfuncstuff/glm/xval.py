@@ -1242,11 +1242,16 @@ def compute_xval_r2(
         print("  Note: the test sets do not cover every run; R² is over the tested runs only.")
 
     # Determine effective r2_method
+    # The streaming accumulators hold SS_res and the moments of the data, which give COD
+    # and SSE; a correlation needs the prediction's moments too, so it takes the slow path.
+    fast_metric = metric in ("cod", "sse")
     if r2_method == "auto":
-        use_fast_r2 = is_loro
+        use_fast_r2 = is_loro and fast_metric
     elif r2_method == "fast":
         if not is_loro:
             raise ValueError("r2_method='fast' requires LORO (each timepoint tested exactly once)")
+        if not fast_metric:
+            raise ValueError(f"r2_method='fast' scores cod or sse, not '{metric}'")
         use_fast_r2 = True
     elif r2_method == "slow":
         use_fast_r2 = False
@@ -1814,8 +1819,8 @@ def compute_xval_r2(
         mean_actual = sum_act / n_pts
         ss_tot = sum_sq_act - n_pts * (mean_actual**2)
 
-        # R² = 1 - SS_res / SS_tot
-        r2_final = _cod_ratio(ss_res, ss_tot).float()
+        # R² = 1 - SS_res / SS_tot, or SS_res itself for metric='sse'
+        r2_final = ss_res.float() if metric == "sse" else _cod_ratio(ss_res, ss_tot).float()
 
         # Free accumulators
         del ss_res_accumulator, sum_actual, sum_sq_actual, count_timepoints

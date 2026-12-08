@@ -239,3 +239,27 @@ def test_slow_path_ignores_never_tested_timepoints():
         f"slow path median {slow.median():.4f} vs fast {fast.median():.4f} -- "
         "the untested run is still in the denominator"
     )
+
+
+@pytest.mark.parametrize("metric", ["sse", "corr", "corr2"])
+def test_loro_honours_the_metric(metric):
+    """The LORO fast path returned COD whatever ``metric`` said, so -cv_metric sse
+    scored a higher-is-better R² as a lower-is-better SSE and picked the worst PC count
+    (ffs_denoise -cv_design condition on GLMsingle bench unit 6844)."""
+    data, design, run_starts = _three_run_problem()
+    data = data + 0.5 * torch.randn_like(data)  # an imperfect fit, so the metrics differ
+    splits = [([1, 2], [0]), ([0, 2], [1]), ([0, 1], [2])]
+    kw = dict(design_matrix=design, run_starts=run_starts, stim_indices=[0, 1],
+              nuisance_indices=[], cv_splits=splits, device=torch.device("cpu"), verbose=False)  # fmt: skip
+    auto = compute_xval_r2(data=data, metric=metric, **kw)["r2"]
+    slow = compute_xval_r2(data=data, metric=metric, r2_method="slow", **kw)["r2"]
+    torch.testing.assert_close(auto, slow, rtol=1e-4, atol=1e-5)
+    if metric == "sse":  # by hand: held-out residuals of a fit on the other runs
+        sse = torch.zeros(data.shape[0], dtype=torch.float64)
+        bounds = run_starts + [data.shape[1]]
+        for train, (test,) in splits:
+            tr = torch.cat([torch.arange(bounds[r], bounds[r + 1]) for r in train])
+            te = torch.arange(bounds[test], bounds[test + 1])
+            b = torch.linalg.lstsq(design[tr].double(), data[:, tr].T.double()).solution
+            sse += ((data[:, te].T.double() - design[te].double() @ b) ** 2).sum(0)
+        torch.testing.assert_close(auto.double(), sse, rtol=1e-4, atol=1e-5)

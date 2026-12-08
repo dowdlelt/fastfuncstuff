@@ -28,7 +28,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_connfield": "1.0.0",
     "ffs_dataviz": "1.0.0",
     "ffs_decompose": "2.0.0",  # 2.0: short-run noise PCs (ffs_denoise 4.0)
-    "ffs_deconvolve": "1.0.0",
+    "ffs_deconvolve": "1.0.1",  # 1.0.1: LORO -cv_metric corr/corr2/sse scored as COD
     "ffs_denoisatorial": "1.0.0",
     "ffs_denoise": "4.0.0",  # 4.0: short runs lost 2 directions to zero-padded drift before PCA; no TF32 on CUDA
     "ffs_design_spec": "1.0.0",
@@ -38,7 +38,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_formwarp": "1.0.0",
     "ffs_gradients": "1.1.0",  # 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.0",
-    "ffs_hrfopt": "2.0.1",  # 2.0.1: -hrf_mode blend keeps the library's full 49 s
+    "ffs_hrfopt": "2.0.2",  # 2.0.2: LORO -metric corr/corr2 scored as COD
     "ffs_hrftdv": "2.0.0",
     "ffs_hrftdv_plot": "1.0.0",
     "ffs_ica": "1.0.0",
@@ -115,7 +115,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_varpart": "1.0.0",
     "ffs_veinmask": "1.0.0",
     "ffs_viewer": "1.0.0",
-    "ffs_xval_r2": "1.0.0",
+    "ffs_xval_r2": "1.0.1",  # 1.0.1: LORO -metric corr/corr2 scored as COD
 }
 
 # Runs recorded before versions existed (2026-12-06) count as 1.0.0.
