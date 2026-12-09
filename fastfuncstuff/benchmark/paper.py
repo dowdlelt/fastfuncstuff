@@ -298,18 +298,20 @@ def _arch_mark(ax, x, y, arch, s=26):
                linewidths=0.6 if filled else 1.2, zorder=3)  # fmt: skip
 
 
-def _dist(ax, v, yy, col, filled, step, rng) -> None:
-    """Points (at most 400, jittered) and a box: IQR, median tick, 5th-95th whiskers."""
+def _dist(ax, v, yy, col, filled, step, rng, pcol=None) -> None:
+    """Points (at most 400, jittered; pcol colours each) and a box: IQR, median tick,
+    5th-95th whiskers."""
     import matplotlib.pyplot as plt
 
-    pts = rng.choice(v, 400, replace=False) if len(v) > 400 else v
-    ax.scatter(pts, yy + rng.uniform(-0.32, 0.32, len(pts)) * step, s=3, lw=0, alpha=0.35,
-               color=col, zorder=2, rasterized=True)  # fmt: skip
+    keep = rng.choice(len(v), 400, replace=False) if len(v) > 400 else np.arange(len(v))
+    ax.scatter(v[keep], yy + rng.uniform(-0.32, 0.32, len(keep)) * step, s=3 if pcol is None else 4,
+               lw=0, alpha=0.35 if pcol is None else 0.7, rasterized=True, zorder=2,
+               color=col if pcol is None else np.asarray(pcol)[keep])  # fmt: skip
     q5, q25, q50, q75, q95 = np.percentile(v, [5, 25, 50, 75, 95])
     h = min(0.5 * step, 0.16)
     ax.hlines(yy, q5, q25, color=col, lw=0.9, zorder=3)
     ax.hlines(yy, q75, q95, color=col, lw=0.9, zorder=3)
-    ax.add_patch(plt.Rectangle((q25, yy - h / 2), q75 - q25, h, facecolor=col if filled else "white",
+    ax.add_patch(plt.Rectangle((q25, yy - h / 2), q75 - q25, h, facecolor=col if filled else "white" if pcol is None else "none",
                                edgecolor=col, alpha=0.55 if filled else 1, lw=1, zorder=3))  # fmt: skip
     ax.vlines(q50, yy - h / 2, yy + h / 2, color=INK, lw=1.3, zorder=4)
 
@@ -536,7 +538,7 @@ def oracle_table(root: Path, data: dict) -> pd.DataFrame:
             for r in d.to_dict("records"):
                 tool = str(r["tool"] or "")
                 rows.append({"panel": k, "row": tissue + _short(tool or spec.timing.get("ffs")),
-                             "unit_id": r["unit_id"], "value": r["value"],
+                             "unit_id": r["unit_id"], "value": r["value"], "dataset": r["dataset"],
                              "role": _role(str(r["suffix"]), tool or "ffs_")})  # fmt: skip
     return pd.DataFrame(rows)
 
@@ -553,6 +555,11 @@ def fig_oracle(orc: pd.DataFrame, data: dict, out: Path, stem: str, ncol: int = 
     fig, axs = plt.subplots(nrow, ncol, figsize=(11.0, 2.5 * nrow + 0.5), squeeze=False)
     rng = np.random.default_rng(0)
     order = {"baseline": 0, "reference": 1, "ffs": 2}
+    import matplotlib as mpl
+
+    names = sorted(orc.dataset.dropna().unique()) if "dataset" in orc else []
+    cmap = mpl.colormaps["tab20"]  # deliberately many hues: one per dataset, fixed by name
+    dcol = {d: mpl.colors.to_hex(cmap(i % 20)) for i, d in enumerate(names)}
     for k, ax in enumerate(axs.flat):
         g = orc[orc.panel == k] if len(orc) else orc
         if g.empty:
@@ -573,8 +580,17 @@ def fig_oracle(orc: pd.DataFrame, data: dict, out: Path, stem: str, ncol: int = 
                 ax.scatter(
                     [med], [i], s=26, color=col, zorder=4, edgecolors="white", linewidths=0.6
                 )
-            else:
-                _dist(ax, h.value.to_numpy(float), i, col, True, 1.0, rng)
+            else:  # points by dataset: a failure confined to one dataset shows as one colour
+                _dist(
+                    ax,
+                    h.value.to_numpy(float),
+                    i,
+                    col,
+                    False,
+                    1.0,
+                    rng,
+                    h.dataset.map(dcol).to_numpy(),
+                )
         ax.set_yticks(range(len(rows)), rows, fontsize=6.2)
         ax.set_ylim(len(rows) - 0.5, -0.5)
         if keys is not None:
