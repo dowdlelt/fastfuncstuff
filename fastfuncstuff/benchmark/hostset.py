@@ -192,11 +192,13 @@ def _link_or_copy(src: str, dst: str) -> None:
     shutil.copy2(src, dst)
 
 
-def submit(root: Path, out: Path) -> Path:
+def submit(root: Path, out: Path, checks: tuple[str, ...] = ()) -> Path:
     """Write what a host sends back: its worklist (every score, timing and provenance row)
     plus the ``keep`` files, the small set a new judge would need. ``host`` files (warp
     fields) and the input cache stay behind. ``work -ingest OUT`` reads it like the full
-    set. Returns OUT."""
+    set. With ``checks``, only those checks' files go (the worklist is always whole): ingest
+    merges into the host's earlier copy, so a rerun of one check need not resend the rest.
+    Returns OUT."""
     import sqlite3
 
     root, out = Path(root), Path(out)
@@ -213,6 +215,8 @@ def submit(root: Path, out: Path) -> Path:
     for a in src.db.execute("SELECT path, retention FROM artifacts WHERE pruned_at IS NULL"):
         f = Path(a["path"])
         if "/units/" not in a["path"] or not f.is_file():
+            continue
+        if checks and a["path"].split("/units/", 1)[1].split("/", 1)[0] not in checks:
             continue
         if a["retention"] != "keep":
             left += f.stat().st_size

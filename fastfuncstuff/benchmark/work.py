@@ -648,7 +648,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Units per acquisition with -plan (default 1); per check with "
         "-export_hostset (default 2).",
     )
-    p.add_argument("-checks", nargs="+", default=[], help="Checks for -export_hostset or -report.")
+    p.add_argument(
+        "-checks",
+        nargs="+",
+        default=[],
+        help="Checks for -export_hostset or -report; with -submit, send only their files.",
+    )
     p.add_argument(
         "-tools",
         nargs="+",
@@ -763,7 +768,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.submit:
         from .hostset import submit
 
-        submit(args.root, args.submit)
+        submit(args.root, args.submit, tuple(args.checks))
     elif args.ingest:
         from .hostset import ingest
 

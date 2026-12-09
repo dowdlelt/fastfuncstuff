@@ -387,6 +387,39 @@ def test_submit_sends_keep_files_and_leaves_host_outputs(tmp_path):
     assert res["truth.dice_mean_ants"] == 0.7
 
 
+def test_submit_of_one_check_keeps_the_others_on_reingest(tmp_path):
+    """A rerun of one check resent the whole set (epyc7-submit4: 24 GB for 31 MB of fwhm).
+    -submit -checks sends only that check's files, and ingest merges, so the other
+    checks' files from the earlier submit survive."""
+    from fastfuncstuff.benchmark.hostset import export_hostset, ingest, submit
+
+    root, man = tmp_path / "bench", tmp_path / "bench" / "manifests"
+    man.mkdir(parents=True)
+    _manifest(man, "dsA", "s3")
+    wl = Worklist(root / "worklist.sqlite")
+    for c in ("fwhm", "melodic"):
+        wl.add_units(c, "dsA", [({"sub": "01"}, ["x"])])
+    out = export_hostset(
+        wl, man, tmp_path / "hs", ["fwhm", "melodic"], 1, "srv", include_pending=True
+    )
+    hs = Worklist(out / "worklist.sqlite")
+    files = {}
+    while (u := hs.claim_next()) is not None:
+        unit = out / "units" / u["check_name"] / "dsA" / f"unit{u['id']:06d}"
+        unit.mkdir(parents=True)
+        (unit / "keep.txt").write_text("x")
+        hs.record_artifact(u["id"], unit / "keep.txt", "keep")
+        hs.finish(u["id"], "done")
+        files[u["check_name"]] = (unit / "keep.txt").relative_to(out)
+    hs.close()
+
+    dest = ingest(wl, root, submit(out, tmp_path / "submit1"))
+    slim = submit(out, tmp_path / "submit2", ("fwhm",))
+    assert (slim / files["fwhm"]).exists() and not (slim / files["melodic"]).exists()
+    ingest(wl, root, slim)
+    assert (dest / files["melodic"]).exists() and (dest / files["fwhm"]).exists()
+
+
 def _l3_sysfs(tmp_path, n_cores, per_l3):
     """1-thread cores, ``per_l3`` to an L3 (an EPYC CCD), with an L2 index to skip past."""
     for c in range(n_cores):
