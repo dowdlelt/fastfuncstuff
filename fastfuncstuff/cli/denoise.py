@@ -3350,9 +3350,10 @@ def main():
                 for run_idx in range(n_runs):
                     run_nuisance = nuisance_per_run[run_idx]
                     if n_pcs > 0:
-                        run_nuisance = torch.cat(
-                            [run_nuisance, noise_pcs_per_run[run_idx][:, :n_pcs]], dim=1
-                        )
+                        # PCs live with the data (host memory when it does not fit
+                        # the card); the drift block is built on the compute device.
+                        pcs = noise_pcs_per_run[run_idx][:, :n_pcs].to(run_nuisance.device)
+                        run_nuisance = torch.cat([run_nuisance, pcs], dim=1)
                     blocks.append(run_nuisance)
                 full_design = torch.cat([design_2d, torch.block_diag(*blocks)], dim=1)
                 glm_results = fit_glm(
@@ -3483,7 +3484,7 @@ def main():
         for run_idx in range(n_runs):
             run_nuisance = nuisance_per_run[run_idx]
             if optimal_pcs > 0:
-                pcs = noise_pcs_per_run[run_idx][:, :optimal_pcs]
+                pcs = noise_pcs_per_run[run_idx][:, :optimal_pcs].to(run_nuisance.device)
                 run_nuisance = torch.cat([run_nuisance, pcs], dim=1)
             nuisance_blocks.append(run_nuisance)
         nuisance_design_final = torch.block_diag(*nuisance_blocks)

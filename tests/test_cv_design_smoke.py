@@ -57,7 +57,7 @@ def _make_dataset(tmp_path: Path, onsets_per_run, condition_names):
     return inputs, onset_files
 
 
-def _run_denoise(monkeypatch, tmp_path, inputs, onset_files, extra):
+def _run_denoise(monkeypatch, tmp_path, inputs, onset_files, extra, device="cpu"):
     prefix = str(tmp_path / "out")
     argv = [
         "ffs_denoise",
@@ -72,7 +72,7 @@ def _run_denoise(monkeypatch, tmp_path, inputs, onset_files, extra):
         "-prefix",
         prefix,
         "-device",
-        "cpu",
+        device,
         "-max_comps",
         "2",
         "-min_noise_voxels",
@@ -204,3 +204,23 @@ def test_hrfopt_condition_selection_still_emits_single_trials(monkeypatch, tmp_p
     meta = json.loads(Path(f"{prefix}_metadata.json").read_text())
     assert meta["cv_design"] == "condition"
     assert meta["single_trials"] is True
+
+
+@pytest.mark.gpu
+def test_host_resident_data_refits_with_pcs_on_cuda(monkeypatch, tmp_path):
+    """Data too big for the card stays in host memory and its noise PCs come back
+    there too, while the drift block is built on CUDA. The final refit
+    concatenated the two and died on a device mismatch (12-run, 7.6 GB dataset)."""
+    import torch
+
+    from fastfuncstuff import cli_utils
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    monkeypatch.setattr(cli_utils, "estimate_device_strategy", lambda **kw: True)
+    names = ["a", "b"]
+    onsets_per_run = [{"a": [10.0, 40.0], "b": [25.0, 55.0]}] * N_RUNS
+    inputs, onset_files = _make_dataset(tmp_path, onsets_per_run, names)
+    extra = ["-single_trials", "-cv_design", "single", "-pcstop", "-2"]
+    prefix = _run_denoise(monkeypatch, tmp_path, inputs, onset_files, extra, device="cuda")
+    assert Path(f"{prefix}_run01_selected_PCs.txt").exists()
