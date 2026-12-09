@@ -1,4 +1,4 @@
-"""CPU-only unit tests for Wave-2 benchmark checks (fwhm, clustsim, localacf, nwarp, bbr, deconvolve, group)."""
+"""CPU-only unit tests for Wave-2 benchmark checks (fwhm, clustsim, localacf, nwarp, deconvolve, group)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import pytest
 def test_wave2_checks_registered_with_valid_specs():
     from fastfuncstuff.benchmark.checks import CHECKS
 
-    expected = {"fwhm", "clustsim", "localacf", "nwarp", "bbr", "deconvolve", "group"}
+    expected = {"fwhm", "clustsim", "localacf", "nwarp", "deconvolve", "group"}
     assert expected <= set(CHECKS)
     for name in expected:
         cls = CHECKS[name]
@@ -342,62 +342,6 @@ def test_nwarp_boundary_distances_with_reference(tmp_path, monkeypatch):
     assert m["nn_label_hd95_mm"] == pytest.approx(float(hd_sh[0]))
     assert m["nn_label_msd_mm"] == pytest.approx(float(msd_sh[0]))
     assert m["nn_label_hd95_mm"] >= 2.0
-
-
-def test_bbr_ffs_only_run(tmp_path, monkeypatch):
-    from fastfuncstuff.benchmark.checks import bbr as bbr_mod
-    from fastfuncstuff.benchmark.checks.bbr import BbrCheck
-
-    epi = tmp_path / "epi.nii.gz"
-    t1 = tmp_path / "t1.nii.gz"
-    nib.save(nib.Nifti1Image(np.ones((16, 16, 16, 6), np.float32), np.eye(4)), epi)
-    nib.save(nib.Nifti1Image(np.ones((16, 16, 16), np.float32), np.eye(4)), t1)
-
-    mask = np.zeros((16, 16, 16), np.uint8)
-    mask[1:15, 1:15, 1:15] = 1
-    wm = np.zeros((16, 16, 16), np.float32)
-    wm[3:13, 3:13, 3:13] = 0.5
-    wm[5:11, 5:11, 5:11] = 1.0
-    epi_good = np.where(wm > 0.7, 50.0, np.where(mask > 0, 120.0, 0.0)).astype(np.float32)
-
-    cmds: list[list[str]] = []
-
-    def fake_timed(cmd, cwd, log, **kw):
-        cmds.append(list(cmd))
-        prog = cmd[0]
-        pref = cmd[cmd.index("-prefix") + 1] if "-prefix" in cmd else ""
-        if prog == "3dTstat":
-            nib.save(nib.Nifti1Image(epi_good, np.eye(4)), pref)
-        elif prog == "ffs_segment":
-            nib.save(
-                nib.Nifti1Image(np.ones((16, 16, 16), np.float32), np.eye(4)),
-                f"{pref}_brain.nii.gz",
-            )
-            nib.save(nib.Nifti1Image(mask, np.eye(4)), f"{pref}_brainmask.nii.gz")
-            nib.save(nib.Nifti1Image(1.0 - wm, np.eye(4)), f"{pref}_c1.nii.gz")
-            nib.save(nib.Nifti1Image(wm, np.eye(4)), f"{pref}_c2.nii.gz")
-            nib.save(nib.Nifti1Image(np.zeros_like(wm), np.eye(4)), f"{pref}_c3.nii.gz")
-        elif prog == "ffs_allineate":
-            nib.save(nib.Nifti1Image(epi_good, np.eye(4)), pref)
-            with open(cmd[cmd.index("-1Dmatrix_save") + 1], "w") as f:
-                f.write("1 0 0 0 0 1 0 0 0 0 1 0\n")
-        elif prog == "ffs_bbr":
-            nib.save(nib.Nifti1Image(epi_good, np.eye(4)), f"{pref}_epi_in_anat.nii.gz")
-            with open(f"{pref}_epi2anat.aff12.1D", "w") as f:
-                f.write("1 0 0 0 0 1 0 0 0 0 1 0\n")
-        return 0.2
-
-    monkeypatch.setenv("FFS_TPM", str(tmp_path / "TPM.nii"))
-    monkeypatch.setattr(bbr_mod, "timed", fake_timed)
-    chk = BbrCheck()
-    chk.curation = {}
-    chk.with_reference = False
-    monkeypatch.setattr(chk, "trim_noise", lambda img, w, l, r: (img, ()))
-    res = chk.run({}, {"epi.nii.gz": epi, "t1.nii.gz": t1}, tmp_path / "bbr_w", "cpu")
-    assert all(c[0] != "epi_reg" for c in cmds)
-    assert [t[0] for t in res.timings] == ["ffs", "ffs_tissue"]
-    assert res.metrics["truth"]["aligned_ffs"] == 1.0
-    assert res.metrics["truth"]["delta_wm_contrast_ffs"] == pytest.approx(0.0)
 
 
 def test_deconvolve_design_gate_and_ffs_only(tmp_path, monkeypatch):

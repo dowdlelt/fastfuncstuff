@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from .allineate import AllineateCheck
 from .base import Check, UnitResult
-from .bbr import BbrCheck
 from .blipflip import BlipflipCheck
 from .clustsim import ClustsimCheck
 from .deconvolve import DeconvolveCheck
@@ -54,7 +53,6 @@ CHECKS: dict[str, type[Check]] = {
         ClustsimCheck,
         LocalAcfCheck,
         NwarpCheck,
-        BbrCheck,
         DeconvolveCheck,
         GroupCheck,
         TprojectCheck,
