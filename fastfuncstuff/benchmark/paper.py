@@ -37,6 +37,12 @@ WIN, TIE, LOSS = "#2370cd", "#c9c9c9", "#ec4647"  # diverging pair, neutral midp
 INK, INK2 = "#191919", "#666666"
 FIELD = {"3 T": "#84b9f3", "7 T": "#2370cd", "≥ 9.4 T": "#0e3d7e"}  # ordinal blue
 FAST_TOOLS = ("niimath", "ANTs")
+FAMILIES = {  # panel c, by kind of tool
+    "Preprocessing and registration": ("moco", "slicetime", "blipflip", "allineate", "nwarp",
+                                       "warp_pair", "warp_mni", "locomoco", "segment"),
+    "GLM and statistics": ("reml", "deconvolve", "fc", "group", "fwhm", "clustsim", "localacf", "tproject"),
+    "Models and denoising": ("pyrf", "melodic", "nordic", "glmsingle", "physio"),
+}  # fmt: skip
 
 
 def _bold(ax, letter: str, title: str, **kw) -> None:
@@ -292,11 +298,12 @@ def fig_speed(sp: pd.DataFrame, size: pd.Series, out: Path, stem: str) -> dict:
     med = med[med.n >= 3]
     rows = med.groupby(["check", "pair", "fast"]).med.max().reset_index()
     rows = rows.sort_values(["fast", "med"], ascending=[False, False]).reset_index(drop=True)
-    fig = plt.figure(figsize=(11.0, 0.42 * len(rows) + 1.6))
-    gs = fig.add_gridspec(
-        3, 2, width_ratios=[1.6, 1], height_ratios=[1, 1, 0.4], wspace=0.25, hspace=0.25
-    )
-    ax, ax_b, ax_c = fig.add_subplot(gs[:, 0]), fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[1, 1])
+    top_h = 0.42 * len(rows) + 1.2
+    fig = plt.figure(figsize=(11.0, top_h + 4.2))
+    outer = fig.add_gridspec(2, 1, height_ratios=[top_h, 3.6], hspace=0.12)
+    top = outer[0].subgridspec(2, 2, width_ratios=[1.6, 1], height_ratios=[1, 1.4], wspace=0.25)
+    ax, ax_b = fig.add_subplot(top[:, 0]), fig.add_subplot(top[0, 1])
+    bottom = outer[1].subgridspec(1, len(FAMILIES), wspace=0.3)
     y = {(r.check, r.pair): i + (0 if r.fast else 1) for i, r in rows.iterrows()}
     for i, k in enumerate(y.values()):  # alternate shading, to follow a row across
         if i % 2 == 0:
@@ -367,30 +374,34 @@ def fig_speed(sp: pd.DataFrame, size: pd.Series, out: Path, stem: str) -> dict:
                                                        ffs_s=("ffs_s", "median")).reset_index()  # fmt: skip
     tt = tt[tt.n >= 3]
     lim = (0.3, max(tt.ref_s.max(), tt.ffs_s.max()) * 2)
-    for k in (1, 10, 100):
-        ax_c.plot(
-            lim, (lim[0] / k, lim[1] / k), color=INK2 if k == 1 else "#bbbbbb", lw=0.7, zorder=1
-        )
-        ax_c.text(
-            lim[1] / 1.15, lim[1] / k / 1.1, f"{k}×", fontsize=6, color=INK2, ha="right", va="top"
-        )
-    for _, g in tt.groupby(["check", "pair"]):
-        ax_c.plot(
-            g.ref_s, g.ffs_s, color="#cccccc", lw=0.6, zorder=1
-        )  # one comparison, its machines
-        for _, r in g.iterrows():
-            _arch_mark(ax_c, r.ref_s, r.ffs_s, r.ffs_arch, s=16)
-    # name each check once, where its reference takes longest, and only where time is at stake
-    for _, r in tt.loc[tt.groupby("check").ref_s.idxmax()].iterrows():
-        if r.ref_s >= 30:
-            ax_c.annotate(r.check, (r.ref_s, r.ffs_s), xytext=(3, 2), textcoords="offset points",
-                          fontsize=5.5, color=INK2)  # fmt: skip
-    ax_c.set(xscale="log", yscale="log", xlim=lim, ylim=lim, xlabel="reference time per unit (s)",
-             ylabel="ffs time per unit (s)")  # fmt: skip
-    ax_c.set_box_aspect(1)
-    ax_c.set_anchor("N")
-    R._grid(ax_c)
-    _bold(ax_c, "c", "What a speed-up is worth")
+    for k, (family, checks) in enumerate(FAMILIES.items()):
+        axc = fig.add_subplot(bottom[0, k])
+        for f in (1, 10, 100):
+            axc.plot(
+                lim, (lim[0] / f, lim[1] / f), color=INK2 if f == 1 else "#bbbbbb", lw=0.7, zorder=1
+            )
+            axc.text(
+                lim[1] / 1.15,
+                lim[1] / f / 1.1,
+                f"{f}×",
+                fontsize=6,
+                color=INK2,
+                ha="right",
+                va="top",
+            )
+        sub = tt[tt.check.isin(checks)]
+        for _, g in sub.groupby(["check", "pair"]):
+            axc.plot(g.ref_s, g.ffs_s, color="#cccccc", lw=0.6, zorder=1)  # a comparison's machines
+            for _, r in g.iterrows():
+                _arch_mark(axc, r.ref_s, r.ffs_s, r.ffs_arch, s=16)
+        for _, r in sub.loc[sub.groupby("check").ref_s.idxmax()].iterrows():  # name each check once
+            axc.annotate(r.check, (r.ref_s, r.ffs_s), xytext=(3, 2), textcoords="offset points",
+                         fontsize=6.5, color=INK2)  # fmt: skip
+        axc.set(xscale="log", yscale="log", xlim=lim, ylim=lim, xlabel="reference time per unit (s)",
+                ylabel="ffs time per unit (s)" if k == 0 else "")  # fmt: skip
+        axc.set_box_aspect(1)
+        R._grid(axc)
+        _bold(axc, f"c{k + 1}", family)
     R._save(fig, out, stem, med)
     return {"stem": stem, "fixed": fixed}
 
