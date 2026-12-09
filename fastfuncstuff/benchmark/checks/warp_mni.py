@@ -135,6 +135,8 @@ class WarpMniCheck(Check):
     sampling = "depth"
     reference = "AFNI @SSwarper; antsRegistration rigid+affine+SyN"
     report = ReportSpec(
+        # e494c2ac: formwarp's arm became ANTs' SyN flags; older runs timed the legacy engine
+        since="e494c2ac",
         summary="Subject T1 to the MNI152 2009 template: @SSwarper and ANTs SyN against the ffs chain "
         "(ffs_allineate, then each ffs warp tool); DKT31 manual labels follow each warp.",
         tools={"sswarper": "@SSwarper", "ants": "ANTs SyN", "fireants": "FireANTs SyN",

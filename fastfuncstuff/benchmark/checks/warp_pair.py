@@ -231,6 +231,8 @@ class WarpPairCheck(QwarpCheck):
     description = "Nonlinear warp family on one pair: ANTs SyN / 3dQwarp vs every ffs warp tool"
     reference = "antsRegistration SyN (every pair), AFNI 3dQwarp (every 4th)"
     report = ReportSpec(
+        # e494c2ac: formwarp's arm became ANTs' SyN flags; older runs timed the legacy engine
+        since="e494c2ac",
         summary="NIREP16 brain to brain, from one shared affine: ANTs SyN (every pair) and 3dQwarp "
         "(every 4th) against every ffs warp tool; manual labels judge the overlap.",
         tools={"affine": "affine only", "ants": "ANTs SyN", "3dqwarp": "3dQwarp", "qwarp": "ffs_qwarp",
