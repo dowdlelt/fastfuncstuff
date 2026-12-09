@@ -1,4 +1,4 @@
-"""Command-line interface for ffs_spherewarp — spherical (cortical surface) registration.
+"""Command-line interface for ffs_spherewarp (EXPERIMENTAL) — spherical (cortical surface) registration.
 
 Warps a FreeSurfer subject's sphere onto a template, MSM's problem solved with a
 continuous, GPU-first optimiser (see ``surface/spherewarp.py``). The output is a new
@@ -34,6 +34,9 @@ import numpy as np
 from fastfuncstuff.cli_help import FfsArgumentParser, add_device_arg
 
 _DESCRIPTION = """\
+EXPERIMENTAL: validated on one study only; FreeSurfer's own sphere.reg stays the
+default everywhere else.
+
 Spherical registration of FreeSurfer hemispheres: a smooth, invertible warp of each
 subject's sphere onto a template, written as a new registered sphere
 (PREFIX/SUBJECT.?h.sphere.TAG.reg) that any tool taking ?h.sphere.reg can use.
