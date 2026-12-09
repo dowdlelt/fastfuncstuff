@@ -29,7 +29,7 @@ from . import report as R
 # all-pairs for colour-blind readers, a fourth does not; the two CPUs differ by fill.
 ARCH = {
     "EPYC 9555 (CPU)": ("server CPU (EPYC 9555)", "#257de0", "s", True),
-    "Xeon W-2133 (CPU)": ("desktop CPU (Xeon W-2133)", "#257de0", "s", False),
+    "Xeon W-2133 (CPU)": ("desktop CPU (Xeon W-2133)", "#257de0", "^", False),
     "RTX 5070 Ti (CUDA)": ("consumer GPU (RTX 5070 Ti)", "#f47230", "o", True),
     "Apple M4 Max (MPS)": ("laptop GPU (Apple M4 Max)", "#00b894", "D", True),
 }
@@ -39,10 +39,21 @@ FIELD = {"3 T": "#84b9f3", "7 T": "#2370cd", "≥ 9.4 T": "#0e3d7e"}  # ordinal 
 FAST_TOOLS = ("niimath", "ANTs")
 FAMILIES = {  # panel c, by kind of tool
     "Preprocessing and registration": ("moco", "slicetime", "blipflip", "allineate", "nwarp",
-                                       "warp_pair", "warp_mni", "locomoco", "segment"),
+                                       "warp_pair", "warp_mni", "locomoco"),
     "GLM and statistics": ("reml", "deconvolve", "fc", "group", "fwhm", "clustsim", "localacf", "tproject"),
-    "Models and denoising": ("pyrf", "melodic", "nordic", "glmsingle", "physio"),
+    "Models, segmentation and denoising": ("pyrf", "melodic", "nordic", "glmsingle", "segment"),
 }  # fmt: skip
+# Categorical slots in their validated order; at most eight tools a panel (FAMILIES)
+TOOL_COLORS = (
+    "#257de0",
+    "#f47230",
+    "#00b894",
+    "#f2a600",
+    "#ee7fac",
+    "#008a17",
+    "#6a4ce2",
+    "#ec4647",
+)
 
 
 def _bold(ax, letter: str, title: str, **kw) -> None:
@@ -369,16 +380,17 @@ def fig_speed(sp: pd.DataFrame, size: pd.Series, out: Path, stem: str) -> dict:
     R._grid(ax_b)
     _bold(ax_b, "b", "ffs_moco vs niimath, by run size", pad=30)
 
-    # c: what a speed-up is worth: the same comparisons by how long a unit takes at all
-    tt = sp.groupby(["check", "pair", "ffs_arch"]).agg(n=("speedup", "size"), ref_s=("ref_s", "median"),
-                                                       ffs_s=("ffs_s", "median")).reset_index()  # fmt: skip
+    # c: what a speed-up is worth: each check's headline comparison by time per unit;
+    # colour is the tool, shape the machine
+    tt = sp[R.headline_pairs(sp)].groupby(["check", "pair", "ffs_arch"]).agg(
+        n=("speedup", "size"), ref_s=("ref_s", "median"), ffs_s=("ffs_s", "median")).reset_index()  # fmt: skip
     tt = tt[tt.n >= 3]
     lim = (0.3, max(tt.ref_s.max(), tt.ffs_s.max()) * 2)
     for k, (family, checks) in enumerate(FAMILIES.items()):
         axc = fig.add_subplot(bottom[0, k])
         for f in (1, 10, 100):
             axc.plot(
-                lim, (lim[0] / f, lim[1] / f), color=INK2 if f == 1 else "#bbbbbb", lw=0.7, zorder=1
+                lim, (lim[0] / f, lim[1] / f), color=INK2 if f == 1 else "#cccccc", lw=0.7, zorder=1
             )
             axc.text(
                 lim[1] / 1.15,
@@ -390,18 +402,27 @@ def fig_speed(sp: pd.DataFrame, size: pd.Series, out: Path, stem: str) -> dict:
                 va="top",
             )
         sub = tt[tt.check.isin(checks)]
-        for _, g in sub.groupby(["check", "pair"]):
-            axc.plot(g.ref_s, g.ffs_s, color="#cccccc", lw=0.6, zorder=1)  # a comparison's machines
-            for _, r in g.iterrows():
-                _arch_mark(axc, r.ref_s, r.ffs_s, r.ffs_arch, s=16)
-        for _, r in sub.loc[sub.groupby("check").ref_s.idxmax()].iterrows():  # name each check once
-            axc.annotate(r.check, (r.ref_s, r.ffs_s), xytext=(3, 2), textcoords="offset points",
-                         fontsize=6.5, color=INK2)  # fmt: skip
+        order = [c for c in checks if c in set(sub.check)]
+        for _, r in sub.iterrows():
+            axc.scatter(r.ref_s, r.ffs_s, marker=ARCH[r.ffs_arch][2], s=30, zorder=3, lw=0.6,
+                        color=TOOL_COLORS[order.index(r.check)], edgecolors="white")  # fmt: skip
+        names = sub.drop_duplicates("check").set_index("check").pair.map(_short)
+        axc.legend(handles=[Line2D([], [], ls="", marker="o", ms=5, color=TOOL_COLORS[i], label=names[c])
+                            for i, c in enumerate(order)],
+                   loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=1, fontsize=6)  # fmt: skip
         axc.set(xscale="log", yscale="log", xlim=lim, ylim=lim, xlabel="reference time per unit (s)",
                 ylabel="ffs time per unit (s)" if k == 0 else "")  # fmt: skip
         axc.set_box_aspect(1)
         R._grid(axc)
         _bold(axc, f"c{k + 1}", family)
+        if k == 0:  # machines, by shape, once for the row
+            leg = axc.legend(handles=[Line2D([], [], ls="", marker=mk, ms=5, color=INK2, label=n)
+                                      for n, _, mk, _ in ARCH.values()],
+                             loc="upper left", fontsize=5.5, title="machine", title_fontsize=6)  # fmt: skip
+            axc.add_artist(leg)
+            axc.legend(handles=[Line2D([], [], ls="", marker="o", ms=5, color=TOOL_COLORS[i], label=names[c])
+                                for i, c in enumerate(order)],
+                       loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=1, fontsize=6)  # fmt: skip
     R._save(fig, out, stem, med)
     return {"stem": stem, "fixed": fixed}
 
@@ -493,9 +514,9 @@ def build_paper(root: Path, out: Path) -> Path:
         "against niimath or ANTs; fewer than three units on a machine are left out. <b>b</b> Against "
         f"niimath -moco, by run size (quintile medians): ffs pays a fixed start-up ({fixed}: Python, "
         "imports, device set-up) that niimath does not, so it loses on short runs and wins on long ones. "
-        "<b>c</b> Median time per unit of each comparison on each machine (grey lines join a comparison's "
-        "machines; diagonals mark 1×, 10×, 100×): a speed-up matters where the reference takes minutes, "
-        "not where both finish in seconds.",
+        "<b>c</b> Median time per unit of each check's headline comparison, by tool family: colour is the "
+        "tool, shape the machine; diagonals mark 1×, 10×, 100×. A speed-up matters where the reference "
+        "takes minutes, not where both finish in seconds.",
     ]
     page = jinja2.Template(PAGE).render(
         built=time.strftime("%Y-%m-%d %H:%M"), sources=html.escape(", ".join(h for h, _ in R.worklist_files(root))),
