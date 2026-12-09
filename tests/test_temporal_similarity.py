@@ -28,8 +28,30 @@ def test_tracker_matches_global_topk_across_chunks():
 def test_nan_scores_are_never_kept():
     tracker = TopVoxelTracker(3)
     score = torch.tensor([float("nan"), 0.1, float("nan"), 0.2, 0.3])
-    tracker.add(score, torch.arange(5), torch.zeros(5, 2))
+    tracker.add(score, torch.arange(5), torch.randn(5, 2))
     assert sorted(tracker.index.tolist()) == [1, 3, 4]
+
+
+def test_voxels_without_signal_never_win_on_sse():
+    """Zero padding has all-zero betas and an SSE of 0, the best possible score.
+    It filled the whole top-N on unmasked real data and every correlation was NaN."""
+    tracker = TopVoxelTracker(3, higher_is_better=False)
+    ols = torch.randn(6, 8)
+    ols[:4] = 0.0  # four empty voxels, more than n_keep
+    score = torch.tensor([0.0, 0.0, 0.0, 0.0, 5.0, 7.0])
+    tracker.add(score, torch.arange(6), ols)
+    assert sorted(tracker.index.tolist()) == [4, 5]
+
+
+def test_constant_voxels_do_not_turn_the_summary_nan():
+    rng = np.random.default_rng(2)
+    betas = rng.normal(size=(200, 30))
+    betas[:50] = 0.0
+    runs = np.repeat([0, 1], 15)
+    r = temporal_similarity(betas, runs, np.arange(30), max_lag=3)
+    assert np.isfinite(r.lag_mean).all() and np.isfinite(r.between_run_mean)
+    clean = temporal_similarity(betas[50:], runs, np.arange(30), max_lag=3)
+    np.testing.assert_allclose(r.matrix, clean.matrix)
 
 
 def test_shared_slow_noise_shows_as_positive_short_lag_correlation():

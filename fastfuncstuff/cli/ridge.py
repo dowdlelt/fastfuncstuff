@@ -1335,7 +1335,7 @@ def main():
             header=nifti_header,
         )
         print(f"  {args.prefix}_optimal_frac{_nii_ext}")
-        if similarity_tracker is not None and similarity_tracker.ols is not None:
+        if similarity_tracker is not None and len(similarity_tracker.index) > 1:
             from fastfuncstuff.glm.outputs import extract_onset_times_from_design
             from fastfuncstuff.glm.temporal_similarity import (
                 plot_temporal_similarity,

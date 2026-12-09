@@ -32,12 +32,18 @@ class TopVoxelTracker:
     def add(self, score: torch.Tensor, voxel_index: torch.Tensor, ols: torch.Tensor) -> None:
         score = torch.nan_to_num(score.detach().float().cpu() * self.sign, nan=-torch.inf)
         ols = ols.detach().float().cpu()
+        # A voxel with no signal (zero padding outside the brain, when no -mask is
+        # given) has identical betas on every trial and a "perfect" SSE of 0, so it
+        # outranked every real voxel and the similarity matrix came out all NaN.
+        flat = ~torch.isfinite(ols).all(dim=1) | (ols.amax(dim=1) == ols.amin(dim=1))
+        score = score.masked_fill(flat, -torch.inf)
         if self.ols is None:
             self.ols = ols.new_empty((0, ols.shape[1]))
         all_score = torch.cat([self.score, score])
         all_index = torch.cat([self.index, voxel_index.detach().cpu().long()])
         all_ols = torch.cat([self.ols, ols])
         keep = torch.topk(all_score, min(self.n_keep, len(all_score))).indices
+        keep = keep[torch.isfinite(all_score[keep])]
         self.score, self.index, self.ols = all_score[keep], all_index[keep], all_ols[keep]
 
 
@@ -61,9 +67,14 @@ def temporal_similarity(
     structure.
     """
     b = np.asarray(betas, dtype=np.float64)[:, order]
+    # A constant or non-finite voxel carries no pattern and would make every
+    # correlation NaN; it is dropped rather than allowed to poison the means.
+    b = b[np.isfinite(b).all(axis=1)]
     sd = b.std(axis=1, keepdims=True)
-    z = (b - b.mean(axis=1, keepdims=True)) / np.where(sd > 0, sd, 1.0)
-    c = np.corrcoef(z.T)
+    b, sd = b[sd[:, 0] > 0], sd[sd[:, 0] > 0]
+    z = (b - b.mean(axis=1, keepdims=True)) / sd
+    with np.errstate(invalid="ignore", divide="ignore"):
+        c = np.corrcoef(z.T) if len(z) > 1 else np.full((b.shape[1],) * 2, np.nan)
     runs = np.asarray(run_ids)[order]
     same_run = runs[:, None] == runs[None, :]
     pos = np.arange(len(order))
