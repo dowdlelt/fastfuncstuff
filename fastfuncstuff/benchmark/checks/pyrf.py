@@ -259,7 +259,7 @@ def group_metrics(
         for side, d in (("ffs", ffs), ("ref", ref)):
             if "exponent" in d:
                 out[f"expt_floor_{side}_{g}"] = (
-                    float((np.abs(d["exponent"][m]) <= EXPT_FLOOR).mean()) if n else None
+                    float((d["exponent"][m] <= EXPT_FLOOR).mean()) if n else None
                 )
         if "converged" in ffs:
             out[f"converged_ffs_{g}"] = _finite_mean(ffs["converged"][m])
@@ -604,7 +604,9 @@ class PyrfCheck(Check):
         ref = {"angle": o["ang"].ravel().astype(np.float64),
                "eccentricity": o["ecc"].ravel().astype(np.float64),
                "rfsize": o["rfsize"].ravel().astype(np.float64),
-               "finite": np.isfinite(rp).all(1), "exponent": rp[:, 4]}  # fmt: skip
+               "finite": np.isfinite(rp).all(1),
+               # its expt is posrect(n, 0.001): a raw n below the bound, negative too, is at it
+               "exponent": o["expt"].ravel().astype(np.float64)}  # fmt: skip
         out = group_metrics(glabels, r2_ffs, r2_ref, ffs, ref)
         out["apr_elapsed_s"] = float(np.squeeze(o["elapsed"]))
         out["apr_workers"] = float(np.squeeze(o["nworkers"]))

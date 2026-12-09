@@ -135,7 +135,7 @@ def test_group_metrics_separate_the_groups():
     assert m["nonfinite_ref_core"] == 1 and m["nonfinite_ffs_core"] == 0
     assert "expt_floor_ffs_core" not in m  # only reported when exponents are given
     ffs["exponent"] = np.r_[np.full(5, 0.001), np.full(35, 0.5)]
-    ref["exponent"] = np.r_[np.full(5, -0.001), np.full(35, 0.5)]  # analyzePRF's sign is free
+    ref["exponent"] = np.r_[np.full(5, 0.001), np.full(35, 0.5)]  # analyzePRF expt, posrect'd
     ffs["converged"] = np.r_[np.zeros(20), np.ones(20)]
     m = group_metrics(labels, r2_ffs, r2_ref, ffs, ref)
     assert m["expt_floor_ffs_core"] == m["expt_floor_ref_core"] == 0.25
