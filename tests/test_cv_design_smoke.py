@@ -207,20 +207,33 @@ def test_hrfopt_condition_selection_still_emits_single_trials(monkeypatch, tmp_p
 
 
 @pytest.mark.gpu
-def test_host_resident_data_refits_with_pcs_on_cuda(monkeypatch, tmp_path):
-    """Data too big for the card stays in host memory and its noise PCs come back
-    there too, while the drift block is built on CUDA. The final refit
-    concatenated the two and died on a device mismatch (12-run, 7.6 GB dataset)."""
+def test_single_chain_on_cuda_with_host_resident_data(monkeypatch, tmp_path):
+    """Data too big for the card stays in host memory, and pieces derived from it
+    (noise PCs, the per-voxel beta buffer) stay there too, while designs and fits
+    live on CUDA. ffs_single on a 12-run, 7.6 GB dataset died twice in ffs_denoise's
+    final refit on that mix. This runs the whole chain, per-voxel HRFs included."""
     import torch
 
     from fastfuncstuff import cli_utils
+    from fastfuncstuff.cli import single
 
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
     monkeypatch.setattr(cli_utils, "estimate_device_strategy", lambda **kw: True)
-    names = ["a", "b"]
     onsets_per_run = [{"a": [10.0, 40.0], "b": [25.0, 55.0]}] * N_RUNS
-    inputs, onset_files = _make_dataset(tmp_path, onsets_per_run, names)
-    extra = ["-single_trials", "-cv_design", "single", "-pcstop", "-2"]
-    prefix = _run_denoise(monkeypatch, tmp_path, inputs, onset_files, extra, device="cuda")
-    assert Path(f"{prefix}_run01_selected_PCs.txt").exists()
+    inputs, _ = _make_dataset(tmp_path, onsets_per_run, ["a", "b"])
+    events = []
+    for run, onsets in enumerate(onsets_per_run):
+        rows = sorted((t, c) for c, ts in onsets.items() for t in ts)
+        path = tmp_path / f"run{run + 1}_events.tsv"
+        path.write_text(
+            "onset\tduration\ttrial_type\n" + "".join(f"{t}\t4.0\t{c}\n" for t, c in rows)
+        )
+        events.append(str(path))
+    prefix = tmp_path / "chain" / "s"
+    single.main(
+        ["-input", *inputs, "-events", *events, "-prefix", str(prefix), "-tr", str(TR)]
+        + ["-device", "cuda", "-max_comps", "2", "-pcstop", "-2"]
+        + ["-hrfopt_opts", "-n_hrfs 3", "-denoise_opts", "-min_noise_voxels 10 -plots no"]
+    )
+    assert Path(f"{prefix}_ridge_single_trial_betas.nii.gz").exists()

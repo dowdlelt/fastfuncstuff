@@ -1661,6 +1661,7 @@ def write_partial_r2_with_labels(
 
 def condition_average_betas(betas: torch.Tensor, trial_condition_ids: torch.Tensor) -> torch.Tensor:
     """``(n_voxels, n_conditions)`` mean single-trial beta per condition (0 where none)."""
+    trial_condition_ids = trial_condition_ids.to(betas.device)  # betas may be host-resident
     n_conditions = int(trial_condition_ids.max().item()) + 1
     out = torch.zeros(betas.shape[0], n_conditions, dtype=torch.float32, device=betas.device)
     for c in range(n_conditions):

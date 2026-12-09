@@ -3556,7 +3556,11 @@ def main():
                     task_indices=task_indices_final,
                 )
                 assert glm_results_final.betas is not None  # set by fit_glm above
-                final_betas[voxel_mask] = glm_results_final.betas[:, :n_trial_cols]
+                # final_betas lives with the data (host memory when it does not fit
+                # the card); the mask and the fit come back on the compute device.
+                final_betas[voxel_mask.to(final_betas.device)] = glm_results_final.betas[
+                    :, :n_trial_cols
+                ].to(final_betas.device)
             assert glm_results_final.r2 is not None  # set by fit_glm above
             print(f"  Complete. Mean R² = {glm_results_final.r2.mean().item():.3f}")
 
@@ -3564,7 +3568,7 @@ def main():
         print()
         print("  Per-run beta diagnostics:")
         for run_idx in range(n_runs):
-            run_trial_mask = trial_run_ids == run_idx
+            run_trial_mask = (trial_run_ids == run_idx).to(final_betas.device)
             n_run_trials = run_trial_mask.sum().item()
             run_betas = final_betas[:, run_trial_mask]
             run_mean = run_betas.mean().item()
