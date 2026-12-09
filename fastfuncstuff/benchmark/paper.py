@@ -292,9 +292,11 @@ def fig_speed(sp: pd.DataFrame, size: pd.Series, out: Path, stem: str) -> dict:
     med = med[med.n >= 3]
     rows = med.groupby(["check", "pair", "fast"]).med.max().reset_index()
     rows = rows.sort_values(["fast", "med"], ascending=[False, False]).reset_index(drop=True)
-    fig, (ax, ax_b) = plt.subplots(
-        1, 2, figsize=(11.0, 0.42 * len(rows) + 1.6), gridspec_kw={"width_ratios": [1.6, 1], "wspace": 0.25}
-    )  # fmt: skip
+    fig = plt.figure(figsize=(11.0, 0.42 * len(rows) + 1.6))
+    gs = fig.add_gridspec(
+        3, 2, width_ratios=[1.6, 1], height_ratios=[1, 1, 0.4], wspace=0.25, hspace=0.25
+    )
+    ax, ax_b, ax_c = fig.add_subplot(gs[:, 0]), fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[1, 1])
     y = {(r.check, r.pair): i + (0 if r.fast else 1) for i, r in rows.iterrows()}
     for i, k in enumerate(y.values()):  # alternate shading, to follow a row across
         if i % 2 == 0:
@@ -359,6 +361,36 @@ def fig_speed(sp: pd.DataFrame, size: pd.Series, out: Path, stem: str) -> dict:
     ax_b.set_xticks([2e7, 5e7, 1e8, 2e8, 5e8], ["20M", "50M", "100M", "200M", "500M"])
     R._grid(ax_b)
     _bold(ax_b, "b", "ffs_moco vs niimath, by run size", pad=30)
+
+    # c: what a speed-up is worth: the same comparisons by how long a unit takes at all
+    tt = sp.groupby(["check", "pair", "ffs_arch"]).agg(n=("speedup", "size"), ref_s=("ref_s", "median"),
+                                                       ffs_s=("ffs_s", "median")).reset_index()  # fmt: skip
+    tt = tt[tt.n >= 3]
+    lim = (0.3, max(tt.ref_s.max(), tt.ffs_s.max()) * 2)
+    for k in (1, 10, 100):
+        ax_c.plot(
+            lim, (lim[0] / k, lim[1] / k), color=INK2 if k == 1 else "#bbbbbb", lw=0.7, zorder=1
+        )
+        ax_c.text(
+            lim[1] / 1.15, lim[1] / k / 1.1, f"{k}×", fontsize=6, color=INK2, ha="right", va="top"
+        )
+    for _, g in tt.groupby(["check", "pair"]):
+        ax_c.plot(
+            g.ref_s, g.ffs_s, color="#cccccc", lw=0.6, zorder=1
+        )  # one comparison, its machines
+        for _, r in g.iterrows():
+            _arch_mark(ax_c, r.ref_s, r.ffs_s, r.ffs_arch, s=16)
+    # name each check once, where its reference takes longest, and only where time is at stake
+    for _, r in tt.loc[tt.groupby("check").ref_s.idxmax()].iterrows():
+        if r.ref_s >= 30:
+            ax_c.annotate(r.check, (r.ref_s, r.ffs_s), xytext=(3, 2), textcoords="offset points",
+                          fontsize=5.5, color=INK2)  # fmt: skip
+    ax_c.set(xscale="log", yscale="log", xlim=lim, ylim=lim, xlabel="reference time per unit (s)",
+             ylabel="ffs time per unit (s)")  # fmt: skip
+    ax_c.set_box_aspect(1)
+    ax_c.set_anchor("N")
+    R._grid(ax_c)
+    _bold(ax_c, "c", "What a speed-up is worth")
     R._save(fig, out, stem, med)
     return {"stem": stem, "fixed": fixed}
 
@@ -449,7 +481,10 @@ def build_paper(root: Path, out: Path) -> Path:
         "reference runs on the same host's CPU. Each check's longest-running comparison plus every one "
         "against niimath or ANTs; fewer than three units on a machine are left out. <b>b</b> Against "
         f"niimath -moco, by run size (quintile medians): ffs pays a fixed start-up ({fixed}: Python, "
-        "imports, device set-up) that niimath does not, so it loses on short runs and wins on long ones.",
+        "imports, device set-up) that niimath does not, so it loses on short runs and wins on long ones. "
+        "<b>c</b> Median time per unit of each comparison on each machine (grey lines join a comparison's "
+        "machines; diagonals mark 1×, 10×, 100×): a speed-up matters where the reference takes minutes, "
+        "not where both finish in seconds.",
     ]
     page = jinja2.Template(PAGE).render(
         built=time.strftime("%Y-%m-%d %H:%M"), sources=html.escape(", ".join(h for h, _ in R.worklist_files(root))),
