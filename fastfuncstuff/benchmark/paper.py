@@ -293,20 +293,32 @@ def fig_speed(sp: pd.DataFrame, size: pd.Series, out: Path, stem: str) -> dict:
     rows = med.groupby(["check", "pair", "fast"]).med.max().reset_index()
     rows = rows.sort_values(["fast", "med"], ascending=[False, False]).reset_index(drop=True)
     fig, (ax, ax_b) = plt.subplots(
-        1,
-        2,
-        figsize=(11.0, 0.25 * len(rows) + 1.6),
-        gridspec_kw={"width_ratios": [1.5, 1], "wspace": 0.25},
-    )
+        1, 2, figsize=(11.0, 0.42 * len(rows) + 1.6), gridspec_kw={"width_ratios": [1.6, 1], "wspace": 0.25}
+    )  # fmt: skip
     y = {(r.check, r.pair): i + (0 if r.fast else 1) for i, r in rows.iterrows()}
     for i, k in enumerate(y.values()):  # alternate shading, to follow a row across
         if i % 2 == 0:
             ax.axhspan(k - 0.5, k + 0.5, color="#f1f1f1", lw=0, zorder=0)
-    offs = {a: (k - 1.5) * 0.17 for k, a in enumerate(ARCH)}
-    for _, r in med.iterrows():
-        yy = y[(r.check, r.pair)] + offs[r.ffs_arch]
-        ax.hlines(yy, r.lo, r.hi, color=ARCH[r.ffs_arch][1], lw=1.1, alpha=0.6, zorder=2)
-        _arch_mark(ax, r.med, yy, r.ffs_arch)
+    rng = np.random.default_rng(0)
+    for (check, pair), g in med.groupby(["check", "pair"]):
+        lanes = [a for a in ARCH if a in set(g.ffs_arch)]  # the row's machines share its height
+        step = 0.8 / len(lanes)
+        for k, arch in enumerate(lanes):
+            yy = y[(check, pair)] - 0.4 + step * (k + 0.5)
+            v = sp.loc[
+                (sp.check == check) & (sp.pair == pair) & (sp.ffs_arch == arch), "speedup"
+            ].to_numpy()
+            col, filled = ARCH[arch][1], ARCH[arch][3]
+            pts = rng.choice(v, 400, replace=False) if len(v) > 400 else v
+            ax.scatter(pts, yy + rng.uniform(-0.32, 0.32, len(pts)) * step, s=3, lw=0, alpha=0.35,
+                       color=col, zorder=2, rasterized=True)  # fmt: skip
+            q5, q25, q50, q75, q95 = np.percentile(v, [5, 25, 50, 75, 95])
+            h = min(0.5 * step, 0.16)
+            ax.hlines(yy, q5, q25, color=col, lw=0.9, zorder=3)
+            ax.hlines(yy, q75, q95, color=col, lw=0.9, zorder=3)
+            ax.add_patch(plt.Rectangle((q25, yy - h / 2), q75 - q25, h, facecolor=col if filled else "white",
+                                       edgecolor=col, alpha=0.55 if filled else 1, lw=1, zorder=3))  # fmt: skip
+            ax.vlines(q50, yy - h / 2, yy + h / 2, color=INK, lw=1.3, zorder=4)
     where = {"warp_mni": "  (to MNI)", "warp_pair": "  (brain to brain)"}
     labels = [_short(p) + where.get(c, "") for c, p in y]
     ax.set_yticks(list(y.values()), labels, fontsize=6.6)
@@ -316,10 +328,10 @@ def fig_speed(sp: pd.DataFrame, size: pd.Series, out: Path, stem: str) -> dict:
     ax.axvline(1, color=INK, lw=0.7, zorder=1)
     ax.set_xscale("log")
     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}×"))
-    ax.set_xlabel("speed-up: reference time / ffs time, same unit and host (median, IQR)")
+    ax.set_xlabel("speed-up: reference time / ffs time, same unit and host")
     R._grid(ax, "x")
     _bold(ax, "a", "Speed-up per comparison (bold: niimath, ANTs)", pad=30)
-    ax.legend(handles=[Line2D([], [], ls="", marker=mk, ms=5, color=c, markerfacecolor=c if f else "white",
+    ax.legend(handles=[Line2D([], [], ls="", marker="s", ms=6, color=c, markerfacecolor=c if f else "white",
                               label=n) for n, c, mk, f in ARCH.values()],
               loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=2, fontsize=6.5)  # fmt: skip
 
@@ -337,6 +349,8 @@ def fig_speed(sp: pd.DataFrame, size: pd.Series, out: Path, stem: str) -> dict:
         _arch_mark(ax_b, b.x, b.m, arch, s=22)
         fixed[arch] = float(np.polyfit(g["size"], g.ffs_s, 1)[1])
     ax_b.axhline(1, color=INK, lw=0.7)
+    ax_b.set_box_aspect(1)
+    ax_b.set_anchor("N")
     ax_b.set(xscale="log", yscale="log", xlabel="run size (voxels × volumes)",
              ylabel="speed-up over niimath -moco")  # fmt: skip
     ax_b.set_yticks([0.25, 0.5, 1, 2, 4], ["0.25×", "0.5×", "1×", "2×", "4×"])
@@ -430,7 +444,8 @@ def build_paper(root: Path, out: Path) -> Path:
         "results version held. <b>b</b> Where a judge exists that neither tool optimises (manual labels, "
         "the tissue judge, agreement of a corrected blip-up/down pair, motion-locked variance left, "
         "MELODIC against itself), the share of units where ffs is better, tied or worse.",
-        "<b>a</b> Median speed-up per comparison and hardware class (bars: interquartile range); the "
+        "<b>a</b> Speed-up of every unit (points) per comparison and hardware class; boxes span the "
+        "interquartile range with the median marked, whiskers the 5th to 95th percentile. The "
         "reference runs on the same host's CPU. Each check's longest-running comparison plus every one "
         "against niimath or ANTs; fewer than three units on a machine are left out. <b>b</b> Against "
         f"niimath -moco, by run size (quintile medians): ffs pays a fixed start-up ({fixed}: Python, "
