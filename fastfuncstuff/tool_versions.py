@@ -17,7 +17,7 @@ from __future__ import annotations
 
 TOOL_VERSIONS: dict[str, str] = {
     "ffs_allineate": "1.1.2",
-    "ffs_autoproc": "1.0.0",
+    "ffs_autoproc": "1.0.1",
     "ffs_bbr": "1.0.0",
     "ffs_benchmark": "1.0.0",
     "ffs_blipflip": "2.0.0",  # 2.0: thread-stable sums (132a40ca) moved fields 5-10% vs runs before 12-04
@@ -36,7 +36,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_fc": "1.1.0",  # 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
     "ffs_fitbasis": "1.0.0",
     "ffs_formwarp": "1.0.0",
-    "ffs_gradients": "1.1.0",  # 1.1.0: within-subject connectopic & gradient permutation testing
+    "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.0",
     "ffs_hrfopt": "2.0.2",  # 2.0.2: LORO -metric corr/corr2 scored as COD
     "ffs_hrftdv": "2.0.0",
@@ -70,7 +70,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qc_table": "1.0.0",
     "ffs_qwarp": "1.0.0",
     "ffs_rbr": "1.0.0",
-    "ffs_reml": "1.0.0",
+    "ffs_reml": "1.0.1",
     "ffs_ridge": "3.0.0",
     "ffs_single": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_sauna": "1.0.0",
@@ -78,6 +78,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_simulate": "1.0.0",
     "ffs_slicetime": "1.0.0",
     "ffs_spatial_xcorr": "1.0.0",
+    "ffs_spherewarp": "1.1.0",
     "ffs_t2smap": "1.0.0",
     "ffs_tps": "1.0.0",
     "ffs_tunewarp": "1.0.0",
