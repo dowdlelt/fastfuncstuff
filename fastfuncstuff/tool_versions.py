@@ -72,7 +72,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_rbr": "1.0.0",
     "ffs_reml": "1.0.2",
     "ffs_ridge": "3.0.1",
-    "ffs_single": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
+    "ffs_single": "3.1.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_sauna": "1.0.0",
     "ffs_segment": "1.0.0",
     "ffs_simulate": "1.0.0",
