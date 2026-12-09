@@ -210,7 +210,7 @@ class RemlCheck(Check):
         references=("ref",),
         metrics=(
             Metric("reference.reml_coef_min_r", "REML betas, lowest r over conditions", better="higher"),
-            Metric("reference.reml_tstat_min_r", "REML t, lowest r over conditions", better="higher"),
+            Metric("reference.reml_tstat_min_r", "REML t, lowest r over conditions", better="higher", line=0.99, headline=True),
             Metric("reference.reml_fstat_full_r", "REML full-model F, r", better="higher"),
             Metric("reference.reml_tstat_dice", "REML |t| > 3.1, lowest Dice", better="higher",
                    note="Overlap of the suprathreshold voxels: the agreement a thresholded map shows."),

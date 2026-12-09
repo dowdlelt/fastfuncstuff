@@ -89,7 +89,7 @@ class NordicCheck(Check):
         references=("raw", "ref"),
         metrics=(
             Metric("intrinsic.tsnr_{tool}", "Median tSNR", better="higher", log=True),
-            Metric("reference.ts_median_r", "Denoised series, median r with MATLAB", better="higher"),
+            Metric("reference.ts_median_r", "Denoised series, median r with MATLAB", better="higher", line=0.98, headline=True),
             Metric("reference.gfactor_r", "g-factor map, r with MATLAB", better="higher"),
         ),
         speedup=(("ffs", "ref"), ("ffs_default", "ref")),

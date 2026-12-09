@@ -322,7 +322,7 @@ class AllineateCheck(Check):
                    "ffs vs align_epi_anat (ref aligned), RMS displacement (mm)",
                    better="lower", line=2.0, line_label="2 mm", log=True,
                    note="RMS distance between the two affines over the T1's brain voxels, "
-                   "restricted to units where align_epi_anat passed the tissue judge."),
+                   "restricted to units where align_epi_anat passed the tissue judge.", headline=True),
             Metric("reference.affine_rms_mm", "ffs vs align_epi_anat, RMS displacement (mm)",
                    better="none", log=True,
                    note="Context only: RMS distance across all units including ref failures."),
@@ -330,7 +330,10 @@ class AllineateCheck(Check):
         speedup=(("ffs", "ref"), ("ffs", "ref_niimath"), ("ffs_lpa", "ref")),
         difficulty=("data.epi_extent_min_mm", "EPI extent along its thinnest axis (mm)"),
         code=("fastfuncstuff.cli.allineate", "fastfuncstuff.benchmark.checks.allineate"),
-        since="233a9541",  # -cost lpc+ZZ back to lpc
+        since="233a9541",  # -cost lpc+ZZ back to lpc,
+        judged=(
+            ("truth.aligned_{tool}", "ffs", "ref", 0.0),
+        ),
     )  # fmt: skip
 
     def _run_arms(self, brain, mean, work, log, res, threads) -> dict[str, Path]:

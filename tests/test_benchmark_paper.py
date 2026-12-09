@@ -1,46 +1,45 @@
-"""The short report's tallies: a tie is within the row's tolerance, wins follow ``better``."""
+"""The short report's tallies read the specs: a tie is within the judged tolerance, wins
+follow the metric's ``better``, and the headline share is ``failures()`` against ``line``."""
 
 import pandas as pd
 import pytest
 
 from fastfuncstuff.benchmark import paper
+from fastfuncstuff.benchmark.report_spec import Metric, ReportSpec
 
 
 def _units(**cols):
     n = len(next(iter(cols.values())))
     return pd.DataFrame(
-        {"unit_id": range(n), "dataset": ["a", "b"] * (n // 2) + ["a"] * (n % 2),
-         "unverified": False, **cols}
+        {"unit_id": range(n), "dataset": "a", "stale": False, "unverified": False, **cols}
+    )
+
+
+def test_judged_lower_is_better_with_ties():
+    spec = ReportSpec(
+        summary="", tools={"ffs": "ffs_moco", "volreg": "3dvolreg"}, timing={},
+        metrics=(Metric("realdata.motion_r2_{tool}", "variance left", better="lower"),),
+        judged=(("realdata.motion_r2_{tool}", "ffs", "volreg", 0.002),),
     )  # fmt: skip
-
-
-def test_judged_lower_is_better_with_ties(monkeypatch):
-    # motion-locked variance: lower is better; |diff| <= 0.002 is a tie
     df = _units(**{
         "realdata.motion_r2_ffs": [0.10, 0.10, 0.20, 0.101],
         "realdata.motion_r2_volreg": [0.20, 0.05, 0.20, 0.10],
     })  # fmt: skip
-    monkeypatch.setattr(paper, "JUDGED", (paper.Judged(
-        "moco", "realdata.motion_r2_{tool}", "ffs", "volreg", "lower", 0.002, "x"),))  # fmt: skip
-    t = paper.judged_table({"moco": (None, df, None)}).iloc[0]
+    t = paper.judged_table({"moco": (spec, df, None)}).iloc[0]
     assert (t.win, t.tie, t.loss) == pytest.approx((0.25, 0.5, 0.25))
+    assert list(t.losers.unit_id) == [1]
 
 
-def test_judged_relative_tie(monkeypatch):
-    # tSNR 1% relative tie: 100 vs 100.5 ties, 100 vs 90 is a win for the higher ffs
-    df = _units(
-        **{"intrinsic.tsnr_median_ffs": [100.5, 100.0], "intrinsic.tsnr_median_ants": [100.0, 90.0]}
-    )
-    monkeypatch.setattr(paper, "JUDGED", (paper.Judged(
-        "locomoco", "intrinsic.tsnr_median_{tool}", "ffs", "ants", "higher", 0.01, "x", rel=True),))  # fmt: skip
-    t = paper.judged_table({"locomoco": (None, df, None)}).iloc[0]
-    assert (t.win, t.tie, t.loss) == pytest.approx((0.5, 0.5, 0.0))
-
-
-def test_parity_share_respects_direction(monkeypatch):
-    df = _units(**{"reference.aff12_max_trans_mm": [0.1, 0.5, 0.6, None]})
-    monkeypatch.setattr(paper, "PARITY", (paper.Parity(
-        "moco", "reference.aff12_max_trans_mm", "<=", 0.5, "x"),))  # fmt: skip
-    t = paper.parity_table({"moco": (None, df, None)}).iloc[0]
-    assert t.n == 3  # a missing score is not a pass or a fail
-    assert t.share == pytest.approx(2 / 3)
+def test_headline_share_against_line_and_lower_is_better_rate():
+    spec = ReportSpec(
+        summary="", tools={}, timing={"ffs": "ffs_x", "ref": "refx"},
+        metrics=(Metric("reference.trans_mm", "translation", line=0.5, headline=True),
+                 Metric("truth.wrong", "wrong", kind="rate", better="lower", headline=True)),
+    )  # fmt: skip
+    df = _units(**{"reference.trans_mm": [0.1, 0.5, 0.6, None], "truth.wrong": [0, 0, 1, 0]})
+    t = paper.parity_table({"x": (spec, df, None)}).set_index("label")
+    trans = t.loc["ffs_x vs refx: translation ≤ 0.5"]
+    assert trans.n == 3  # a missing score is neither a pass nor a fail
+    assert trans.share == pytest.approx(2 / 3)
+    # a lower-is-better rate fails only where it is 1 (the old report counted every 0)
+    assert t.loc["ffs_x vs refx: wrong"].share == pytest.approx(3 / 4)

@@ -81,7 +81,7 @@ class FcCheck(Check):
         references=("ref",),
         metrics=(
             Metric("reference.cc_max_abs_diff", "Largest |r difference|", log=True),
-            Metric("reference.fz_max_abs_diff", "Largest |Fisher z difference|", log=True),
+            Metric("reference.fz_max_abs_diff", "Largest |Fisher z difference|", log=True, line=0.001, headline=True),
             Metric("intrinsic.default_vs_parity_r", "ffs defaults vs parity, r", better="none",
                    note="How far ffs's own cleaning moves the matrix; a difference, not an error."),
         ),

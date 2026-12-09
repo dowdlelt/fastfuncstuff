@@ -106,7 +106,7 @@ class GroupCheck(Check):
         references=("ref", "ref_clustsim"),
         metrics=(
             Metric("reference.twosamp_t_max_diff", "Two-sample+cov Tstat, max |Δ| vs 3dttest++",
-                   better="lower", line=1e-4, line_label="1e-4"),
+                   better="lower", line=1e-4, line_label="1e-4", headline=True),
             Metric("reference.welch_z_max_diff", "Two-sample Welch Zscr, max |Δ| vs 3dttest++",
                    better="lower", line=1e-4, line_label="1e-4"),
             Metric("reference.paired_t_max_diff", "Paired Tstat, max |Δ| vs 3dttest++",

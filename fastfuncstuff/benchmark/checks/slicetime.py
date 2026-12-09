@@ -28,7 +28,7 @@ class SlicetimeCheck(Check):
         timing={"ref": "3dTshift", "ffs": "ffs_slicetime"},
         references=("ref",),
         metrics=(
-            Metric("reference.median_r", "Voxel time series, median r with 3dTshift", better="higher"),
+            Metric("reference.median_r", "Voxel time series, median r with 3dTshift", better="higher", line=0.999, headline=True),
             Metric("reference.frac_above_0.99", "Share of voxels with r > 0.99", better="higher"),
         ),
         speedup=(("ffs", "ref"),),

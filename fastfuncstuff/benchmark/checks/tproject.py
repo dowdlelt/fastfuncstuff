@@ -85,7 +85,7 @@ class TprojectCheck(Check):
         references=("ref",),
         metrics=(
             Metric("reference.voxel_r_p01", "Voxel r with 3dTproject, 1st percentile",
-                   better="higher", line=0.999, line_label="0.999"),
+                   better="higher", line=0.999, line_label="0.999", headline=True),
             Metric("reference.voxel_r_median", "Voxel r with 3dTproject, median",
                    better="higher"),
             # No line: on unscaled runs float32 rounding against a large mean reaches a

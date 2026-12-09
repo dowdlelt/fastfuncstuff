@@ -118,11 +118,14 @@ class SegmentCheck(Check):
         metrics=(
             Metric("truth.gm_dice_{tool}", "GM Dice with the manual labels", better="higher"),
             Metric("truth.wm_dice_{tool}", "WM Dice with the manual labels", better="higher"),
-            Metric("reference.gm_dice", "GM Dice with SPM", better="higher"),
+            Metric("reference.gm_dice", "GM Dice with SPM", better="higher", line=0.95, headline=True),
             Metric("reference.csf_dice", "CSF Dice with SPM", better="higher"),
         ),
         speedup=(("ffs", "ref"),),
         code=("fastfuncstuff.cli.segment", "fastfuncstuff.benchmark.checks.segment"),
+        judged=(
+            ("truth.gm_dice_{tool}", "ffs", "ref", 0.01),
+        ),
     )  # fmt: skip
     timeout_s = 3 * 3600.0
 

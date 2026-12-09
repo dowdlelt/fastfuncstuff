@@ -47,7 +47,7 @@ class LocalAcfCheck(Check):
             Metric("reference.fwhm_r", "Local FWHM map, r with 3dLocalACF",
                    better="higher", line=0.95, line_label="0.95"),
             Metric("reference.fwhm_med_abs_diff_mm", "Local FWHM |Δ| median (mm)",
-                   better="lower", line=0.25, line_label="0.25 mm"),
+                   better="lower", line=0.25, line_label="0.25 mm", headline=True),
             Metric("reference.a_r", "Local ACF a map, r with 3dLocalACF", better="higher"),
             Metric("reference.c_r", "Local ACF c map, r with 3dLocalACF", better="higher"),
         ),

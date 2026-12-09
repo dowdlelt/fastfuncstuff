@@ -146,7 +146,7 @@ class MocoCheck(Check):
         metrics=(
             Metric("reference.aff12_max_trans_mm", "Largest translation difference (mm)",
                    line=0.5, line_label="gate", log=True,
-                   note="Over all volumes, between the two tools' base-to-source matrices."),
+                   note="Over all volumes, between the two tools' base-to-source matrices.", headline=True),
             Metric("reference.aff12_max_rot", "Largest rotation-block difference",
                    line=0.05, line_label="gate", log=True,
                    note="Largest element difference of the matrices' 3x3 blocks."),
@@ -162,6 +162,11 @@ class MocoCheck(Check):
         ),
         speedup=(("ffs", "ref"), ("ffs", "ref_niimath"), ("ffs", "ref_mcflirt")),
         code=("fastfuncstuff.cli.moco", "fastfuncstuff.benchmark.checks.moco"),
+        judged=(
+            ("realdata.motion_r2_{tool}", "ffs", "mcflirt", 0.002),
+            ("realdata.motion_r2_{tool}", "ffs", "volreg", 0.002),
+            ("realdata.motion_r2_{tool}", "ffs", "niimath", 0.002),
+        ),
     )  # fmt: skip
 
     def unit_inputs(self, files, index):

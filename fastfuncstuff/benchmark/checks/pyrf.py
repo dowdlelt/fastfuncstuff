@@ -332,7 +332,7 @@ class PyrfCheck(Check):
         references=("ref",),
         metrics=(
             Metric("reference.dr2_median_core", "Core: median R2 difference, ffs - analyzePRF (points)", better="none", line=0.0, line_label="0"),
-            Metric("reference.ffs_worse_core", "Core: share where ffs is worse by > 0.5 R2 points", better="lower"),
+            Metric("reference.ffs_worse_core", "Core: share where ffs is worse by > 0.5 R2 points", better="lower", line=0.05, headline=True),
             Metric("reference.ffs_better_core", "Core: share where ffs is better by > 0.5 R2 points", better="higher"),
             Metric("reference.ang_circ_r_core", "Core: polar angle, circular r", better="higher"),
             Metric("reference.rfsize_logr_core", "Core: pRF size, r of logs", better="higher"),

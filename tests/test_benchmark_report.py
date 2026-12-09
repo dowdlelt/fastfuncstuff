@@ -209,7 +209,7 @@ def test_stale_marker_ignores_benchmark_check_modules(tmp_path, monkeypatch):
 
 
 def test_new_synthesis_figures_and_ecdf(tmp_path):
-    """Cover overview dashboard (>30x unclipped), >12-dataset ECDF+caterpillar, paired,
+    """Cover >12-dataset ECDF+caterpillar, paired,
     pareto, warp_mni cohort figure, and fresh percentage in build_section."""
     import json
 
@@ -218,7 +218,6 @@ def test_new_synthesis_figures_and_ecdf(tmp_path):
 
     from fastfuncstuff.benchmark.report import (
         fig_metric,
-        fig_overview_dashboard,
         fig_paired,
         fig_pareto,
         fig_warp_mni_cohort,
@@ -246,7 +245,7 @@ def test_new_synthesis_figures_and_ecdf(tmp_path):
     for ext in ("svg", "pdf", "csv"):
         assert (out / f"ecdf_test.{ext}").stat().st_size > 0
 
-    # 2. Overview dashboard with >30x speedup (verifying no 16x clipping)
+    # 2. build_section on a toy worklist
     root = tmp_path / "bench"
     wl = Worklist(root / "worklist.sqlite")
     wl.add_units("toy", "dsA", [({"sub": s}, ["x"]) for s in ("01", "02", "03")])
@@ -257,10 +256,6 @@ def test_new_synthesis_figures_and_ecdf(tmp_path):
     s = build_section(root, "toy", SPEC, out)
     assert s is not None
     assert s["row"]["fresh"] == "100%"
-    dash = fig_overview_dashboard([s], s["speedups"], out, "dash_test")
-    assert dash == "dash_test"
-    dash_csv = pd.read_csv(out / "dash_test.csv")
-    assert dash_csv["best_speedup"].max() == pytest.approx(50.0)
 
     # 3. Paired + Pareto on toy multi-tool spec
     _, df, tim = load_check(root, "toy")

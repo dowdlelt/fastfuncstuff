@@ -258,6 +258,10 @@ class WarpPairCheck(QwarpCheck):
         speedup=(("ffs_qwarp", "ref_3dqwarp"), ("ffs_qwarp_afni", "ref_3dqwarp"), ("ffs_formwarp", "ref"), ("ffs_optiwarp_hs", "ref"),
                  ("ffs_optiwarp", "ref")),
         code=("fastfuncstuff.cli.qwarp", "fastfuncstuff.cli.optiwarp", "fastfuncstuff.cli.formwarp", "fastfuncstuff.benchmark.checks.warp_pair"),
+        judged=(
+            ("truth.dice_mean_{tool}", "formwarp", "ants", 0.005),
+            ("truth.dice_mean_{tool}", "optiwarp_hs", "ants", 0.005),
+        ),
     )  # fmt: skip
     timeout_s = 4 * 3600.0
     ffs_only_ok = True  # the reference is the slow part; ffs judges need no ref output

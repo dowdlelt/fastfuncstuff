@@ -308,7 +308,7 @@ class GlmsingleCheck(Check):
             Metric("reference.noisepool_dice", "Noise pool Dice", better="higher"),
             Metric("reference.beta_spatial_r_b", "Type B trial betas, median spatial r", better="higher"),
             Metric("reference.beta_spatial_r_c", "Type C trial betas, median spatial r", better="higher"),
-            Metric("reference.beta_spatial_r_d", "Type D trial betas, median spatial r", better="higher"),
+            Metric("reference.beta_spatial_r_d", "Type D trial betas, median spatial r", better="higher", line=0.95, headline=True),
             Metric("reference.beta_scale_d", "Type D betas, scale GLMsingle / ffs", better="none", line=1.0, line_label="1"),
             Metric("reference.frac_r", "Ridge fraction map, r", better="higher"),
         ),

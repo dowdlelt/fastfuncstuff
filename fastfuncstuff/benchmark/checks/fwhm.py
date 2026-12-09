@@ -174,7 +174,7 @@ class FwhmCheck(Check):
         references=("ref",),
         metrics=(
             Metric("reference.acf_fwhm_rel_diff", "ACF FWHM relative difference vs 3dFWHMx",
-                   better="lower", line=0.05, line_label="5%"),
+                   better="lower", line=0.05, line_label="5%", headline=True),
             Metric("reference.acf_a_abs_diff", "ACF Gaussian weight a, |Δ| vs 3dFWHMx",
                    better="lower", line=0.05, line_label="0.05"),
             Metric("reference.acf_b_rel_diff", "ACF Gaussian σ b, relative diff vs 3dFWHMx",

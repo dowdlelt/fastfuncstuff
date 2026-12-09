@@ -224,6 +224,9 @@ class LocomocoCheck(Check):
         ),
         speedup=(("ffs", "ref"),),
         code=("fastfuncstuff.cli.locomoco", "fastfuncstuff.benchmark.checks.locomoco"),
+        judged=(
+            ("intrinsic.tsnr_median_{tool}", "ffs", "ants", 0.1),
+        ),
     )  # fmt: skip
 
     def qualifies(self, manifest, acq):

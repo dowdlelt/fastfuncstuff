@@ -25,6 +25,7 @@ class Metric:
     kind: str = "value"  # value | rate (a 0/1 per unit, drawn as the share of units)
     log: bool = False
     note: str = ""  # one sentence for the caption: what the metric measures
+    headline: bool = False  # the check's parity metric in ``work -paper``, judged by ``line``
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,10 @@ class ReportSpec:
     # Commit from which the check's own arguments hold (e.g. a changed -cost): runs on
     # commits that do not contain it are stale too. Check modules are outside ``code``.
     since: str | None = None
+    # (metric key with {tool}, ffs tool, reference tool, tie): ffs against the reference on
+    # a judge neither optimises (labels, tissue contrast), tallied better/tied/worse by
+    # ``work -paper``; the direction is the metric's ``better``, |difference| <= tie ties.
+    judged: tuple[tuple[str, str, str, float], ...] = ()
     extra: dict[str, str] = field(default_factory=dict)  # free notes for the section
 
 

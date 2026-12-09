@@ -202,7 +202,9 @@ def fundamental_rate(t: np.ndarray, x: np.ndarray, band: tuple[float, float], n_
     xd = np.nan_to_num(x - np.nanmean(x))
     sos = signal.butter(3, [0.5 * band[0], hi], btype="band", fs=fs, output="sos")
     xb = signal.sosfiltfilt(sos, xd)
-    f, P = signal.welch(xb, fs=fs, nperseg=min(xb.size, int(fs * 30)), nfft=max(xb.size, int(fs * 120)))
+    f, P = signal.welch(
+        xb, fs=fs, nperseg=min(xb.size, int(fs * 30)), nfft=max(xb.size, int(fs * 120))
+    )
     logp = np.log(P + 1e-30 * P.max())
     # searched a little past the band so a maximum AT its edge (a belt's slow baseline
     # wander rising into 6/min) is not taken for a peak
@@ -221,13 +223,19 @@ def fundamental_rate(t: np.ndarray, x: np.ndarray, band: tuple[float, float], n_
     return 60.0 * float(grid[peak][int(np.argmax(score[peak]))])
 
 
-def windowed_agreement(pk: np.ndarray, t: np.ndarray, x: np.ndarray, band, n_harm: int, win: float = 90.0):
+def windowed_agreement(
+    pk: np.ndarray, t: np.ndarray, x: np.ndarray, band, n_harm: int, win: float = 90.0
+):
     """(median relative rate error, fundamentals) of a beat train against the trace's own
     fundamental in windows of ``win`` seconds, so a heart rate that changes during the scan
     (2899: 60 -> 100/min) is judged against the spectrum of the same stretch."""
     edges = np.arange(t[0], t[-1], win)
     if edges.size < 2 or t[-1] - edges[-1] < 0.5 * win:
-        edges = np.r_[edges[:-1] if edges.size > 1 else edges, t[-1]] if edges.size > 1 else np.r_[t[0], t[-1]]
+        edges = (
+            np.r_[edges[:-1] if edges.size > 1 else edges, t[-1]]
+            if edges.size > 1
+            else np.r_[t[0], t[-1]]
+        )
     else:
         edges = np.r_[edges, t[-1]]
     errs, f0s = [], []
@@ -250,7 +258,12 @@ def train_quality(pk: np.ndarray, lo: float, hi: float, tol: float) -> dict:
     doubled beat does); ``coverage``: share of [lo, hi] spanned by plausible intervals;
     ``good``: per-interval mask; ``rate``: median rate (per min)."""
     if pk.size < 6:
-        return {"rcv": np.inf, "coverage": 0.0, "good": np.zeros(max(pk.size - 1, 0), bool), "rate": np.nan}
+        return {
+            "rcv": np.inf,
+            "coverage": 0.0,
+            "good": np.zeros(max(pk.size - 1, 0), bool),
+            "rate": np.nan,
+        }
     ibi = np.diff(pk)
     k = min(15, ibi.size)
     pad = np.pad(ibi, k // 2, mode="edge")
@@ -304,10 +317,16 @@ def read_beats(
         for lab, p in list(reads):
             if p.size >= 12:
                 q0, q1 = train_quality(p[0::2], lo, hi, tol), train_quality(p[1::2], lo, hi, tol)
-                reads.append((f"{lab} (every other)", p[0::2] if q0["rcv"] <= q1["rcv"] else p[1::2]))
+                reads.append(
+                    (f"{lab} (every other)", p[0::2] if q0["rcv"] <= q1["rcv"] else p[1::2])
+                )
         for lab, p in reads:
             q = train_quality(p, lo, hi, tol)
-            err = min(windowed_agreement(p, t, r_, band, n_harm)[0] for r_ in refs) if p.size >= 6 else float("inf")
+            err = (
+                min(windowed_agreement(p, t, r_, band, n_harm)[0] for r_ in refs)
+                if p.size >= 6
+                else float("inf")
+            )
             pool.append({"label": lab, "peaks": p, "spec_rate": f0, "rate_err": err,
                          "agree": bool(err <= RATE_AGREE), **q})  # fmt: skip
     if not pool:
@@ -459,7 +478,7 @@ class PhysioCheck(Check):
         tools={},
         timing={"ffs": "ffs_physio"},
         metrics=(
-            Metric("truth.card_right", "Cardiac rate right", better="higher", kind="rate"),
+            Metric("truth.card_right", "Cardiac rate right", better="higher", kind="rate", headline=True),
             Metric("truth.card_wrong", "Cardiac rate confidently wrong", kind="rate"),
             Metric("truth.card_rate_abs_err_per_min", "Cardiac rate |error| (per min)", log=True),
             Metric("truth.card_plv", "Cardiac phase locking with the recording", better="higher"),
@@ -494,7 +513,11 @@ class PhysioCheck(Check):
         physio = physio_for(
             first,
             [p for p in index.names if p.suffix == "physio" and p.ext == ".tsv.gz"],
-            [b for b in index.names if b.suffix in ("bold", "phase") and b.ext in (".nii", ".nii.gz")],
+            [
+                b
+                for b in index.names
+                if b.suffix in ("bold", "phase") and b.ext in (".nii", ".nii.gz")
+            ],
         )
         rels: list[str] = []
         for m in mags:

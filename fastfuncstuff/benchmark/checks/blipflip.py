@@ -115,6 +115,9 @@ class BlipflipCheck(Check):
         ),
         speedup=(("ffs_workhard", "ref"), ("ffs", "ref")),
         code=("fastfuncstuff.cli.blipflip", "fastfuncstuff.benchmark.checks.blipflip"),
+        judged=(
+            ("consistency.updown_nrms_{tool}", "ffs_workhard", "topup", 0.005),
+        ),
     )  # fmt: skip
 
     def plan(self, manifest, index, n):

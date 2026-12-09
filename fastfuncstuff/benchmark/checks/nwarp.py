@@ -91,7 +91,7 @@ class NwarpCheck(Check):
         references=("ref",),
         metrics=(
             Metric("reference.wsinc5_4d_r", "4D BOLD wsinc5 chain, r with 3dNwarpApply",
-                   better="higher", line=0.999, line_label="0.999"),
+                   better="higher", line=0.999, line_label="0.999", headline=True),
             Metric("reference.wsinc5_4d_nrms", "4D BOLD wsinc5 chain, NRMS vs 3dNwarpApply",
                    better="lower", line=0.02, line_label="2%"),
             Metric("reference.inv_aff_r", "Inverse chain (INV aff + WARPINV) wsinc5, r with 3dNwarpApply",

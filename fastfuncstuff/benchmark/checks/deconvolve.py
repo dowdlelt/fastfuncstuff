@@ -103,7 +103,7 @@ class DeconvolveCheck(Check):
         references=("ref",),
         metrics=(
             Metric("reference.iresp_temporal_r_median", "Estimated HRF timecourse, median r with 3dDeconvolve",
-                   better="higher", line=0.95, line_label="0.95"),
+                   better="higher", line=0.95, line_label="0.95", headline=True),
             Metric("reference.iresp_temporal_r_min_cond", "Worst condition's median temporal r",
                    better="higher", line=0.95, line_label="0.95"),
             Metric("reference.iresp_spatial_mid_r_min", "Mid-lag HRF spatial map, lowest r across conditions",

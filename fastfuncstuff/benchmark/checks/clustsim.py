@@ -112,7 +112,7 @@ class ClustsimCheck(Check):
         metrics=(
             Metric("reference.nn1_bisided_rel_diff_med",
                    "NN1 bi-sided cluster threshold, median relative diff",
-                   better="lower", line=0.05, line_label="5%"),
+                   better="lower", line=0.05, line_label="5%", headline=True),
             Metric("reference.nn2_bisided_rel_diff_med",
                    "NN2 bi-sided cluster threshold, median relative diff",
                    better="lower", line=0.05, line_label="5%"),

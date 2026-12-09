@@ -126,6 +126,9 @@ class MelodicCheck(Check):
         speedup=(("ffs", "ref"), ("ffs_default", "ref")),
         difficulty=("intrinsic.n_comp_ref", "MELODIC components"),
         code=("fastfuncstuff.cli.ica", "fastfuncstuff.benchmark.checks.melodic"),
+        judged=(
+            ("reference.matched_r_median_{tool}", "ffs", "ref_repeat", 0.01),
+        ),
     )  # fmt: skip
 
     def unit_inputs(self, files, index):
