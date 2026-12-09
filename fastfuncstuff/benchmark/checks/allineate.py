@@ -82,6 +82,7 @@ from .base import (
 ARGS = ["-rigid", "-cost", "lpc", "-source_automask", "-final", "wsinc5"]
 # lpa (|local r|) as a second ffs arm: on contrast-free short-TR EPI lpc has no inverse
 # contrast to find and slid ds006947 slabs 23-72 mm off; lpa landed on the header pose (12-04).
+NIIMATH_LPC = ["-cost", "lpc", "-source_automask"]  # niimath on align_epi_anat's (and ffs's) cost
 ARGS_LPA = ["-rigid", "-cost", "lpa", "-source_automask", "-final", "wsinc5"]
 
 # align_epi_anat.py as afni_proc.py writes it (db_mod.py, align block) plus the options
@@ -295,11 +296,13 @@ class AllineateCheck(Check):
         summary="Mean EPI to the subject's stripped T1w, rigid: ffs_allineate -rigid against "
         "align_epi_anat.py -rigid_body (lpc+ZZ -giant_move, -partial_* where the EPI covers part "
         "of the brain).",
-        tools={"ref": "align_epi_anat.py", "niimath": "niimath -allineate", "ffs": "ffs_allineate",
+        tools={"ref": "align_epi_anat.py", "niimath": "niimath -allineate",
+               "niimath_lpc": "niimath -allineate -cost lpc", "ffs": "ffs_allineate",
                "ffs_lpa": "ffs_allineate -cost lpa", "header": "headers (no fit)"},
-        timing={"ref": "align_epi_anat.py", "ref_niimath": "niimath -allineate", "ffs": "ffs_allineate",
+        timing={"ref": "align_epi_anat.py", "ref_niimath": "niimath -allineate",
+                "ref_niimath_lpc": "niimath -allineate -cost lpc", "ffs": "ffs_allineate",
                 "ffs_lpa": "ffs_allineate -cost lpa"},
-        references=("ref", "niimath", "ref_niimath", "header"),
+        references=("ref", "niimath", "ref_niimath", "niimath_lpc", "ref_niimath_lpc", "header"),
         metrics=(
             Metric("truth.aligned_{tool}", "Aligned (tissue judge)", better="higher", kind="rate",
                    note=f"EPI's bright voxels inside the brain (> {IN_BRAIN_MIN:g}) and GM brighter "
@@ -327,7 +330,7 @@ class AllineateCheck(Check):
                    better="none", log=True,
                    note="Context only: RMS distance across all units including ref failures."),
         ),
-        speedup=(("ffs", "ref"), ("ffs", "ref_niimath"), ("ffs_lpa", "ref")),
+        speedup=(("ffs", "ref"), ("ffs", "ref_niimath"), ("ffs", "ref_niimath_lpc"), ("ffs_lpa", "ref")),
         difficulty=("data.epi_extent_min_mm", "EPI extent along its thinnest axis (mm)"),
         code=("fastfuncstuff.cli.allineate", "fastfuncstuff.benchmark.checks.allineate"),
         since="233a9541",  # -cost lpc+ZZ back to lpc,
@@ -337,31 +340,35 @@ class AllineateCheck(Check):
     )  # fmt: skip
 
     def _run_arms(self, brain, mean, work, log, res, threads) -> dict[str, Path]:
-        """Extra references this host has, rigid like the others and otherwise at their
-        defaults (niimath: -cost fast, cubic output), writing plain NIfTI so gzip stays out
-        of the timing. Each leaves al.nii on the T1 grid and al.aff12.1D (RAI, base->source)."""
+        """Extra references this host has, rigid like the others, writing plain NIfTI so gzip
+        stays out of the timing: niimath at its defaults (-cost fast, cubic output), and again
+        with align_epi_anat's and ffs's cost (lpc, source automask), so its speed is also
+        judged on the same problem. Each leaves al.nii on the T1 grid and al.aff12.1D (RAI,
+        base->source)."""
         import nibabel as nib
 
         sides: dict[str, Path] = {}
-        for arm in available(NIIMATH):
-            d = work / arm.name
+        variants = [(arm, name, extra) for arm in available(NIIMATH)
+                    for name, extra in ((arm.name, []), (f"{arm.name}_lpc", NIIMATH_LPC))]  # fmt: skip
+        for arm, name, extra in variants:
+            d = work / name
             d.mkdir(exist_ok=True)
             outs = [d / "al.nii", d / "al.json"]
             cmd = [str(arm.path()), str(mean), "-gz", "0", "-p", str(threads), "-allineate",
-                   str(brain), "-warp", "shr", "-savemat", str(outs[1]), str(outs[0])]  # fmt: skip
+                   str(brain), "-warp", "shr", *extra, "-savemat", str(outs[1]), str(outs[0])]  # fmt: skip
             t = timed_ref(
                 cmd, outs, work, log, version=arm.version(), threads=threads,
                 provenance=res.provenance.setdefault(f"ref_store_{arm.name}", {}),
                 timeout_s=self.timeout_s,
             )  # fmt: skip
             if t is not None:
-                res.timings.append((f"ref_{arm.name}", "cpu", t, threads))
+                res.timings.append((f"ref_{name}", "cpu", t, threads))
             write_aff12(d / "al.aff12.1D", niimath_json_to_aff12(
                 outs[1], nib.load(str(brain)).affine, nib.load(str(mean)).affine))  # fmt: skip
-            res.provenance[f"ref_{arm.name}"] = {"tool": arm.name, "version": arm.version(),
-                                                 "args": cmd[1:]}  # fmt: skip
+            res.provenance[f"ref_{name}"] = {"tool": arm.name, "version": arm.version(),
+                                             "args": cmd[1:]}  # fmt: skip
             res.artifacts.append((outs[1], "keep"))
-            sides[arm.name] = d
+            sides[name] = d
         return sides
 
     def unit_inputs(self, files, index):
