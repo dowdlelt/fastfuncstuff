@@ -37,6 +37,7 @@ WIN, TIE, LOSS = "#2370cd", "#c9c9c9", "#ec4647"  # diverging pair, neutral midp
 INK, INK2 = "#191919", "#666666"
 FIELD = {"3 T": "#84b9f3", "7 T": "#2370cd", "≥ 9.4 T": "#0e3d7e"}  # ordinal blue
 FAST_TOOLS = ("niimath", "ANTs")
+WHERE = {"warp_mni": "  (to MNI)", "warp_pair": "  (brain to brain)"}  # same pair, two checks
 FAMILIES = {  # panel c, by kind of tool
     "Preprocessing and registration": ("moco", "slicetime", "blipflip", "allineate", "nwarp",
                                        "warp_pair", "warp_mni", "locomoco"),
@@ -339,8 +340,7 @@ def fig_speed(sp: pd.DataFrame, size: pd.Series, out: Path, stem: str) -> dict:
             ax.add_patch(plt.Rectangle((q25, yy - h / 2), q75 - q25, h, facecolor=col if filled else "white",
                                        edgecolor=col, alpha=0.55 if filled else 1, lw=1, zorder=3))  # fmt: skip
             ax.vlines(q50, yy - h / 2, yy + h / 2, color=INK, lw=1.3, zorder=4)
-    where = {"warp_mni": "  (to MNI)", "warp_pair": "  (brain to brain)"}
-    labels = [_short(p) + where.get(c, "") for c, p in y]
+    labels = [_short(p) + WHERE.get(c, "") for c, p in y]
     ax.set_yticks(list(y.values()), labels, fontsize=6.6)
     for t, fast in zip(ax.get_yticklabels(), rows.fast, strict=True):
         t.set_fontweight("bold" if fast else "normal")
@@ -427,6 +427,68 @@ def fig_speed(sp: pd.DataFrame, size: pd.Series, out: Path, stem: str) -> dict:
     return {"stem": stem, "fixed": fixed}
 
 
+def fig_per_tool(sp: pd.DataFrame, out: Path, stem: str, ncol: int = 5) -> str:
+    """Every unit's ffs time against its reference time, a panel per comparison: fig 3c
+    unpooled, so where a tool's speed-up grows or shrinks with the size of the job shows."""
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
+
+    sp = sp[sp.ffs_arch.isin(ARCH)]
+    fam = [c for cs in FAMILIES.values() for c in cs]
+    panels = (sp.groupby(["check", "pair", "fast"]).size().reset_index()
+              .assign(o=lambda d: d.check.map({c: i for i, c in enumerate(fam)}).fillna(99))
+              .sort_values(["o", "fast"]))  # fmt: skip
+    nrow = -(-len(panels) // ncol)
+    fig, axs = plt.subplots(nrow, ncol, figsize=(11.0, 2.15 * nrow + 0.6), squeeze=False)
+    rng = np.random.default_rng(0)
+    for ax, (_, p) in zip(axs.flat, panels.iterrows(), strict=False):
+        g = sp[(sp.check == p.check) & (sp.pair == p.pair)]
+        t = np.concatenate([g.ref_s, g.ffs_s])
+        lo, hi = t[t > 0].min() / 1.6, t.max() * 1.6
+        pad = max(1.0, 30 / (hi / lo)) ** 0.5  # at least 1.5 decades, so major ticks show
+        lim = (lo / pad, hi * pad)
+        for f in (1, 10, 100):
+            ax.plot(
+                lim, (lim[0] / f, lim[1] / f), color=INK2 if f == 1 else "#cccccc", lw=0.7, zorder=1
+            )
+            if lim[1] / lim[0] > f * 3:  # only diagonals that cross the panel visibly
+                ax.text(lim[1] / 1.15, lim[1] / f / 1.15, f"{f}×", fontsize=5.5, color=INK2,
+                        ha="right", va="top")  # fmt: skip
+        for arch in (a for a in ARCH if a in set(g.ffs_arch)):
+            h = g[g.ffs_arch == arch]
+            h = h.iloc[rng.choice(len(h), 500, replace=False)] if len(h) > 500 else h
+            _, col, mk, filled = ARCH[arch]
+            ax.scatter(h.ref_s, h.ffs_s, marker=mk, s=9, alpha=0.6, rasterized=True, zorder=2,
+                       facecolors=col if filled else "none", edgecolors=col if not filled else "none",
+                       linewidths=0.7)  # fmt: skip
+        ax.set(xscale="log", yscale="log", xlim=lim, ylim=lim)
+        ax.set_box_aspect(1)
+        for axis in (ax.xaxis, ax.yaxis):
+            axis.set_major_locator(LogLocator(numticks=4))
+            axis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+            axis.set_minor_formatter(NullFormatter())
+        ax.tick_params(labelsize=6)
+        R._grid(ax)
+        ax.set_title(_short(p.pair) + WHERE.get(p.check, ""), fontsize=6.6, loc="left",
+                     fontweight="bold" if p.fast else "normal")  # fmt: skip
+    for ax in axs.flat[len(panels) :]:
+        ax.set_visible(False)
+    fig.supxlabel("reference time per unit (s)", fontsize=8, y=0.01)
+    fig.supylabel("ffs time per unit (s)", fontsize=8, x=0.01)
+    fig.legend(handles=[Line2D([], [], ls="", marker=mk, ms=5, color=c, markerfacecolor=c if f else "white",
+                               label=n) for n, c, mk, f in ARCH.values()],
+               loc="upper center", ncol=4, fontsize=7, frameon=False)  # fmt: skip
+    fig.tight_layout(rect=(0.02, 0.02, 1, 1 - 0.35 / fig.get_figheight()))
+    R._save(
+        fig,
+        out,
+        stem,
+        sp[["check", "pair", "ffs_arch", "unit_id", "dataset", "ref_s", "ffs_s", "speedup"]],
+    )
+    return stem
+
+
 def struggles(par: pd.DataFrame, jud: pd.DataFrame, sp: pd.DataFrame) -> list[dict]:
     """Every shortfall with the units behind it, worst first."""
 
@@ -471,6 +533,8 @@ th{background:#f6f6f6}td.u{font-family:ui-monospace,monospace;font-size:.9em;col
 <figure><img src="{{agree}}.svg"><figcaption>{{caps[1]}}</figcaption></figure>
 <h2>3. Faster than the established tools and the fast modern ones</h2>
 <figure><img src="{{speed}}.svg"><figcaption>{{caps[2]}}</figcaption></figure>
+<h2>4. Every unit, tool by tool</h2>
+<figure><img src="{{per_tool}}.svg"><figcaption>{{caps[3]}}</figcaption></figure>
 <h2>Where ffs still struggles</h2>
 <table><tr><th>check</th><th>what</th><th>units (id, dataset), worst first</th></tr>
 {% for s in struggles %}<tr><td>{{s.check}}</td><td>{{s.what}}</td><td class="u">{{s.units}}</td></tr>{% endfor %}</table>
@@ -491,6 +555,7 @@ def build_paper(root: Path, out: Path) -> Path:
     var = fig_variety(root, data, out, "fig1_variety")
     agree = fig_agreement(par, jud, out, "fig2_agreement")
     speed = fig_speed(sp, run_sizes(root, data), out, "fig3_speed")
+    per_tool = fig_per_tool(sp, out, "fig4_per_tool")
     a = var["acq"]
     hours = sum(float(t.seconds.sum()) for _, _, t in data.values()) / 3600
     tiles = [(f"{var['units']:,}", f"units scored, {var['checks']} checks"), (str(var["datasets"]), "datasets"),
@@ -517,10 +582,14 @@ def build_paper(root: Path, out: Path) -> Path:
         "<b>c</b> Median time per unit of each check's headline comparison, by tool family: colour is the "
         "tool, shape the machine; diagonals mark 1×, 10×, 100×. A speed-up matters where the reference "
         "takes minutes, not where both finish in seconds.",
+        "Figure 3c unit by unit: ffs time against the reference's for every unit, one panel per comparison "
+        "(bold: niimath, ANTs), each on its own scale; colour and shape are the machine, diagonals 1×, 10×, "
+        "100×. Points further right are bigger jobs, so a cloud that bends towards the diagonal is a "
+        "speed-up that shrinks with size, one that bends away a speed-up that grows.",
     ]
     page = jinja2.Template(PAGE).render(
         built=time.strftime("%Y-%m-%d %H:%M"), sources=html.escape(", ".join(h for h, _ in R.worklist_files(root))),
-        tiles=tiles, variety=var["stem"], agree=agree, speed=speed["stem"], caps=caps,
+        tiles=tiles, variety=var["stem"], agree=agree, speed=speed["stem"], per_tool=per_tool, caps=caps,
         struggles=struggles(par, jud, sp),
     )  # fmt: skip
     (out / "index.html").write_text(page)
