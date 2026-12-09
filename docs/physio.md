@@ -8,8 +8,8 @@
 > one dataset, and respiration from magnitude alone at long TR is unreliable (*Limits*).
 > Wiki: *Constant-modulus cardiac start*, *Slice-time alignment of the heartbeat*.
 
-Cardiac and respiratory noise regressors for 2-D (multiband) EPI, estimated from the
-images themselves. No pulse oximeter or respiratory belt is needed. The output plugs
+Cardiac and respiratory noise regressors for 2-D (multiband) EPI, and in beta for 3D EPI
+with phase (*3D EPI (beta)*), estimated from the images themselves. No pulse oximeter or respiratory belt is needed. The output plugs
 into the GLM the way recorded-physio regressors do (RETROICOR, RVT, and optionally
 PhysIO's full set), and `ffs_autoproc -physio` runs it for every run.
 
@@ -282,6 +282,12 @@ excitation, 0.18 s where one-at-a-time took 1.5 s; the constant-modulus search 0
 
 ## 3D EPI (beta)
 
+> **Beta, no recordings yet.** Checked on 8 multi-echo 3D runs at 7 T against same-session
+> 2D runs and internal consistency only. The heartbeat was found in 4 of the 5 runs at
+> TR ≤ 1.72 s, each within a few per minute of the same-session 2D heart rate. Wiki: *Partition-encode field sampling in 3D EPI*.
+
+### How it works in 3D
+
 3D EPI has no slice timing, but it is filled shot by shot along the partition (kz) axis, so
 each kz line is acquired at its own moment in the TR. A field change between shots puts a
 phase 2π·TE·Δf(t) on that line. ffs_physio transforms the complex image along the partition
@@ -290,6 +296,44 @@ line's field is the TE slope of its phase (the intercept, phase that does not gr
 is dropped). Lines of one CAIPI cell (Rz rows, finished in S consecutive shots; Stirnberg &
 Stöcker 2020) share a time, and the cells step across the volume, so the run becomes a field
 trace at cells/TR: 5–24 Hz on the protocols tested, against one sample per TR.
+
+The evidence that the partition axis carries timing at all is figure 7: at the breathing
+rhythm, a field that is static within a volume would give one temporal phase on every kz
+line. Instead the phase advances across kz by the amount the fill timing predicts
+(3.91 rad measured, 3.71 predicted from the 2D breathing rate on this run), identically on
+all three echoes, with amplitude growing in proportion to TE. A phase-coding artefact
+would not scale with TE; a coil or reconstruction effect would not follow the breathing.
+
+![The breathing rhythm advances across the partition lines](physio/fig7_3d_kz.png)
+
+*Figure 7. E02Da run 1 (TR 3.5 s, 1.25 mm). Top left: spectrum over volumes, the line
+marks breathing's alias. Top middle: its amplitude per kz line, growing with TE across echoes.
+Top right: its angle per kz line, a steady advance across the volume, the same on every
+echo (bottom right: echo differences near zero wherever the amplitude is not). Bottom
+left: the same component in the complex plane, coloured by kz. `ffs_physio -kz_plot`
+draws this figure for any run.*
+
+Reading every cell at its own time stitches the run into one field trace (figure 8), at
+cells/TR instead of 1/TR. Breathing is a clean waveform in all seven runs shown, at the
+true rate rather than its alias, and agrees with the same-session 2D rate where there is one.
+
+![Stitched per-cell field traces](physio/fig8_3d_traces.png)
+
+*Figure 8. Field change at each cell's acquisition time, 40 s of each run (dots = cells,
+grey = volume starts), and the spectrum of the whole trace in breaths per minute (red =
+peak, green = the same-session 2D rate where there is one). The trace runs straight
+through volume boundaries: that continuity is how the fill direction is read.*
+
+Removing breathing leaves the heartbeat where the TR allows it (figure 9).
+
+![Field trace and the heartbeat beneath breathing](physio/fig9_3d_heartbeat.png)
+
+*Figure 9. Orange: field trace. Blue: the same with breathing removed (×3). At TR 1.71 s
+(16 cells, 9.4 Hz) a heartbeat at 76/min remains (2D same session: 76–78). At TR 3.5 s
+the 1/TR lines and their breathing sidebands cover the cardiac band, and the detector
+reports untestable instead of guessing.*
+
+### Using it in 3D
 
 ```sh
 ffs_physio -input e1.nii.gz e2.nii.gz e3.nii.gz -phase p1.nii.gz p2.nii.gz p3.nii.gz \
@@ -318,7 +362,9 @@ ffs_physio -input e1.nii.gz e2.nii.gz e3.nii.gz -phase p1.nii.gz p2.nii.gz p3.ni
   from the magnitudes, here from phase alone; locomoco's whole-brain flow matched it at
   r 0.87 with the same amplitude (one run). A diagnostic, not a correction.
 
-**Tested on** 8 multi-echo 3D runs at 7 T (OHBMPILOT; TR 1.1–3.5 s, 1.25–2 mm, Rz 3–6), with
+### Tested on
+
+8 multi-echo 3D runs at 7 T (OHBMPILOT; TR 1.1–3.5 s, 1.25–2 mm, Rz 3–6), with
 no recordings. The checks available were same-session 2D runs (ffs_physio on multi-echo 2D)
 and internal consistency:
 
@@ -335,6 +381,37 @@ and internal consistency:
 
 The 2D runs are different runs of the same session, so rates can differ by a few per minute.
 Wiki: *Partition-encode field sampling in 3D EPI* (method, prior art, what failed).
+
+### Does it help the data?
+
+The regressors were added to a GLM on the motion-corrected middle echo, on top of
+Legendre drift, six motion parameters and their derivatives (and the task, where there
+was one). The null is the same model with *another run's* physio regressors,
+length-matched: they share the rates' rough range but not the timing.
+
+![Unique variance from 3D physio, against a wrong-timing null](physio/fig10_3d_variance.png)
+
+*Figure 10. Percentage of brain voxels where each group explains significant unique
+variance (F test, p < 0.001; chance is 0.1 %), and the tSNR gain. Cardiac reaches 5–24 %
+of voxels in every run where it was found, against ~0 for the null; respiration under 1 to 28 %.
+RVT is weaker and its null is not always near zero (B20R1).*
+
+![Where 3D physio explains variance](physio/fig11_3d_maps.png)
+
+*Figure 11. Partial R² maximum-intensity projections, each panel thresholded at its own
+p = 0.001. Cardiac follows the large vessels and ventricles, as recorded cardiac does;
+respiration is broad, often brightest at the brain's edge.*
+
+On the two task runs (E02Da, 3.5 s, category localizer), adding the physio regressors
+changed the task betas by about −2 %, so they remove noise, not task. Run 1 gained
+22–46 % more voxels at |t| > 4 across contrasts; run 2 −6 to +17 %. Run-to-run agreement of the t maps rose for three contrasts and fell for
+objects > others. With two runs this is a sign, not a result.
+
+![Task results with and without the 3D physio regressors](physio/fig12_3d_task.png)
+
+*Figure 12. Left: voxels with |t| > 4 per contrast, without (grey) and with (orange)
+physio. Right: voxel correlation of each contrast's t map between run 1 and run 2. Bottom:
+intact > scrambled, run 1, two axial slices, without and with physio.*
 
 ## Limits
 
