@@ -298,6 +298,22 @@ def _arch_mark(ax, x, y, arch, s=26):
                linewidths=0.6 if filled else 1.2, zorder=3)  # fmt: skip
 
 
+def _dist(ax, v, yy, col, filled, step, rng) -> None:
+    """Points (at most 400, jittered) and a box: IQR, median tick, 5th-95th whiskers."""
+    import matplotlib.pyplot as plt
+
+    pts = rng.choice(v, 400, replace=False) if len(v) > 400 else v
+    ax.scatter(pts, yy + rng.uniform(-0.32, 0.32, len(pts)) * step, s=3, lw=0, alpha=0.35,
+               color=col, zorder=2, rasterized=True)  # fmt: skip
+    q5, q25, q50, q75, q95 = np.percentile(v, [5, 25, 50, 75, 95])
+    h = min(0.5 * step, 0.16)
+    ax.hlines(yy, q5, q25, color=col, lw=0.9, zorder=3)
+    ax.hlines(yy, q75, q95, color=col, lw=0.9, zorder=3)
+    ax.add_patch(plt.Rectangle((q25, yy - h / 2), q75 - q25, h, facecolor=col if filled else "white",
+                               edgecolor=col, alpha=0.55 if filled else 1, lw=1, zorder=3))  # fmt: skip
+    ax.vlines(q50, yy - h / 2, yy + h / 2, color=INK, lw=1.3, zorder=4)
+
+
 def fig_speed(sp: pd.DataFrame, size: pd.Series, out: Path, stem: str) -> dict:
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
@@ -329,17 +345,7 @@ def fig_speed(sp: pd.DataFrame, size: pd.Series, out: Path, stem: str) -> dict:
             v = sp.loc[
                 (sp.check == check) & (sp.pair == pair) & (sp.ffs_arch == arch), "speedup"
             ].to_numpy()
-            col, filled = ARCH[arch][1], ARCH[arch][3]
-            pts = rng.choice(v, 400, replace=False) if len(v) > 400 else v
-            ax.scatter(pts, yy + rng.uniform(-0.32, 0.32, len(pts)) * step, s=3, lw=0, alpha=0.35,
-                       color=col, zorder=2, rasterized=True)  # fmt: skip
-            q5, q25, q50, q75, q95 = np.percentile(v, [5, 25, 50, 75, 95])
-            h = min(0.5 * step, 0.16)
-            ax.hlines(yy, q5, q25, color=col, lw=0.9, zorder=3)
-            ax.hlines(yy, q75, q95, color=col, lw=0.9, zorder=3)
-            ax.add_patch(plt.Rectangle((q25, yy - h / 2), q75 - q25, h, facecolor=col if filled else "white",
-                                       edgecolor=col, alpha=0.55 if filled else 1, lw=1, zorder=3))  # fmt: skip
-            ax.vlines(q50, yy - h / 2, yy + h / 2, color=INK, lw=1.3, zorder=4)
+            _dist(ax, v, yy, ARCH[arch][1], ARCH[arch][3], step, rng)
     labels = [_short(p) + WHERE.get(c, "") for c, p in y]
     ax.set_yticks(list(y.values()), labels, fontsize=6.6)
     for t, fast in zip(ax.get_yticklabels(), rows.fast, strict=True):
@@ -489,6 +495,113 @@ def fig_per_tool(sp: pd.DataFrame, out: Path, stem: str, ncol: int = 5) -> str:
     return stem
 
 
+# Scores against a judge neither tool optimises: (check, metric keys, title, x label). A
+# key without {tool} is the ffs tool's alone (physio has no reference tool, the recording is
+# the judge); None is warp_mni's cohort file.
+ORACLE = (
+    ("warp_pair", ("truth.dice_mean_{tool}",), "Brain to brain (NIREP16)", "label Dice, manual labels"),
+    ("warp_mni", None, "Brain to MNI (Mindboggle101)", "pairwise DKT31 Dice in MNI"),
+    ("segment", ("truth.gm_dice_{tool}", "truth.wm_dice_{tool}"), "Segmentation", "Dice with manual labels"),
+    ("physio", ("truth.card_plv",), "Cardiac phase, from BOLD alone", "phase locking with the pulse recording"),
+    ("physio", ("truth.resp_plv",), "Respiratory phase, from BOLD alone", "phase locking with the belt"),
+    ("blipflip", ("consistency.updown_nrms_{tool}",), "Distortion correction", "corrected up vs down, nRMS"),
+    ("moco", ("realdata.motion_r2_{tool}",), "Motion correction", "motion-locked variance left (R²)"),
+    ("locomoco", ("intrinsic.tsnr_median_{tool}",), "Slice-wise motion (locomoco)", "tSNR, brain median"),
+    ("allineate", ("truth.edge_r_{tool}",), "EPI to T1", "edge agreement with the T1 (r)"),
+    ("melodic", ("reference.matched_r_median_{tool}",), "ICA", "matched |r| with MELODIC, median"),
+)  # fmt: skip
+BASELINE = {"affine", "raw", "moco", "header"}  # no correction: the floor each tool starts from
+ROLE = {"ffs": "#257de0", "reference": "#4d4d4d", "baseline": "#b3b3b3"}
+
+
+def oracle_table(root: Path, data: dict) -> pd.DataFrame:
+    """unit_id, panel, row, role, value for every ORACLE score; warp_mni's cohort adds a
+    median and 5th percentile per tool (it keeps no per-pair scores)."""
+    rows = []
+    for k, (check, keys, _, _) in enumerate(ORACLE):
+        if check not in data:
+            continue
+        spec, df, _ = data[check]
+        if keys is None:
+            cohs = sorted((Path(root) / "units" / check / "Mindboggle101").glob("cohort_*.json"))
+            for tool, sc in (json.loads(cohs[-1].read_text())["scores"] if cohs else {}).items():
+                for q in ("median", "p05"):
+                    rows.append({"panel": k, "row": spec.tools.get(tool, tool), "unit_id": q,
+                                 "value": sc[f"pair_dice_{q}"], "role": _role(tool, spec.tools.get(tool, tool))})  # fmt: skip
+            continue
+        better = {m.key: m for m in spec.metrics}
+        for key in keys:
+            d = R.metric_long(df, better[key], spec)
+            tissue = (key.split(".")[1].split("_")[0].upper() + ": ") if len(keys) > 1 else ""
+            for r in d.to_dict("records"):
+                tool = str(r["tool"] or "")
+                rows.append({"panel": k, "row": tissue + _short(tool or spec.timing.get("ffs")),
+                             "unit_id": r["unit_id"], "value": r["value"],
+                             "role": _role(str(r["suffix"]), tool or "ffs_")})  # fmt: skip
+    return pd.DataFrame(rows)
+
+
+def _role(suffix: str, name: str) -> str:
+    return "baseline" if suffix in BASELINE else "ffs" if name.startswith("ffs_") else "reference"
+
+
+def fig_oracle(orc: pd.DataFrame, data: dict, out: Path, stem: str, ncol: int = 5) -> str:
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
+    nrow = -(-len(ORACLE) // ncol)
+    fig, axs = plt.subplots(nrow, ncol, figsize=(11.0, 2.5 * nrow + 0.5), squeeze=False)
+    rng = np.random.default_rng(0)
+    order = {"baseline": 0, "reference": 1, "ffs": 2}
+    for k, ax in enumerate(axs.flat):
+        g = orc[orc.panel == k] if len(orc) else orc
+        if g.empty:
+            ax.set_visible(False)
+            continue
+        check, keys, title, xlabel = ORACLE[k]
+        rows = (g.groupby("row").role.first().map(order).reset_index()
+                .sort_values(["role", "row"]).row.tolist())  # fmt: skip
+        for i, h in enumerate(g[g.row == n] for n in rows):
+            col = ROLE[h.role.iloc[0]]
+            if i % 2 == 0:
+                ax.axhspan(i - 0.5, i + 0.5, color="#f1f1f1", lw=0, zorder=0)
+            if keys is None:  # cohort summary: median dot, whisker down to the 5th percentile
+                med, p05 = (
+                    float(h.loc[h.unit_id == q, "value"].iloc[0]) for q in ("median", "p05")
+                )
+                ax.hlines(i, p05, med, color=col, lw=1.2, zorder=3)
+                ax.scatter(
+                    [med], [i], s=26, color=col, zorder=4, edgecolors="white", linewidths=0.6
+                )
+            else:
+                _dist(ax, h.value.to_numpy(float), i, col, True, 1.0, rng)
+        ax.set_yticks(range(len(rows)), rows, fontsize=6.2)
+        ax.set_ylim(len(rows) - 0.5, -0.5)
+        if keys is not None:
+            m = next(m for m in data[check][0].metrics if m.key == keys[0])
+            arrow = "  (← better)" if m.better == "lower" else "  (better →)"
+        else:
+            arrow = "  (better →)"
+        if check == "physio":  # the rate the check is judged on, beside the locking it rests on
+            df = data[check][1]
+            col = "truth.card_right" if "card" in keys[0] else "truth.resp_right"
+            v = pd.to_numeric(df.get(col), errors="coerce").dropna()
+            if len(v):
+                ax.text(0.02, 0.04, f"{v.mean():.0%} of {len(v)} runs right", transform=ax.transAxes,
+                        fontsize=6, color=INK2)  # fmt: skip
+        ax.set_xlabel(xlabel + arrow, fontsize=6.5)
+        ax.tick_params(axis="x", labelsize=6)
+        R._grid(ax, "x")
+        ax.set_title(title, fontsize=7.2, loc="left", fontweight="bold")
+    fig.legend(handles=[Line2D([], [], ls="", marker="s", ms=6, color=c, label=n) for n, c in
+                        (("ffs", ROLE["ffs"]), ("reference tool", ROLE["reference"]),
+                         ("no correction", ROLE["baseline"]))],
+               loc="upper center", ncol=3, fontsize=7, frameon=False)  # fmt: skip
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.3 / fig.get_figheight()), w_pad=1.2)
+    R._save(fig, out, stem, orc)
+    return stem
+
+
 def struggles(par: pd.DataFrame, jud: pd.DataFrame, sp: pd.DataFrame) -> list[dict]:
     """Every shortfall with the units behind it, worst first."""
 
@@ -533,7 +646,9 @@ th{background:#f6f6f6}td.u{font-family:ui-monospace,monospace;font-size:.9em;col
 <figure><img src="{{agree}}.svg"><figcaption>{{caps[1]}}</figcaption></figure>
 <h2>3. Faster than the established tools and the fast modern ones</h2>
 <figure><img src="{{speed}}.svg"><figcaption>{{caps[2]}}</figcaption></figure>
-<h2>4. Every unit, tool by tool</h2>
+<h2>4. Better by an independent judge</h2>
+<figure><img src="{{oracle}}.svg"><figcaption>{{caps[4]}}</figcaption></figure>
+<h2>5. Every unit, tool by tool</h2>
 <figure><img src="{{per_tool}}.svg"><figcaption>{{caps[3]}}</figcaption></figure>
 <h2>Where ffs still struggles</h2>
 <table><tr><th>check</th><th>what</th><th>units (id, dataset), worst first</th></tr>
@@ -555,7 +670,8 @@ def build_paper(root: Path, out: Path) -> Path:
     var = fig_variety(root, data, out, "fig1_variety")
     agree = fig_agreement(par, jud, out, "fig2_agreement")
     speed = fig_speed(sp, run_sizes(root, data), out, "fig3_speed")
-    per_tool = fig_per_tool(sp, out, "fig4_per_tool")
+    oracle = fig_oracle(oracle_table(root, data), data, out, "fig4_oracle")
+    per_tool = fig_per_tool(sp, out, "fig5_per_tool")
     a = var["acq"]
     hours = sum(float(t.seconds.sum()) for _, _, t in data.values()) / 3600
     tiles = [(f"{var['units']:,}", f"units scored, {var['checks']} checks"), (str(var["datasets"]), "datasets"),
@@ -586,10 +702,16 @@ def build_paper(root: Path, out: Path) -> Path:
         "(bold: niimath, ANTs), each on its own scale; colour and shape are the machine, diagonals 1×, 10×, "
         "100×. Points further right are bigger jobs, so a cloud that bends towards the diagonal is a "
         "speed-up that shrinks with size, one that bends away a speed-up that grows.",
+        "Scores against a judge neither tool optimises, every unit a point (boxes: interquartile range "
+        "and median, whiskers 5th to 95th percentile). Blue ffs, dark gray the reference tools, light "
+        "gray no correction (affine only, raw data, headers). Brain to MNI: the Mindboggle101 cohort "
+        "keeps only summaries, the median pairwise Dice (dot) and its 5th percentile (whisker). Physio: "
+        "ffs_physio finds the cardiac and respiratory phase from the BOLD data alone; the recording "
+        "judges it, and the share of runs whose rate is right is printed beside it.",
     ]
     page = jinja2.Template(PAGE).render(
         built=time.strftime("%Y-%m-%d %H:%M"), sources=html.escape(", ".join(h for h, _ in R.worklist_files(root))),
-        tiles=tiles, variety=var["stem"], agree=agree, speed=speed["stem"], per_tool=per_tool, caps=caps,
+        tiles=tiles, variety=var["stem"], agree=agree, speed=speed["stem"], per_tool=per_tool, oracle=oracle, caps=caps,
         struggles=struggles(par, jud, sp),
     )  # fmt: skip
     (out / "index.html").write_text(page)
