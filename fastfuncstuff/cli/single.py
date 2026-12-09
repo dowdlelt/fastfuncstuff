@@ -172,6 +172,21 @@ def _stage(module: str, argv: list[str]) -> float:
 
 def main(argv: list[str] | None = None) -> None:
     args, extras = create_parser().parse_known_args(argv)
+    # Checked before anything runs: an unexpanded pattern (fish has no {01..12})
+    # reaches here as one literal name and otherwise shows up only as a count mismatch.
+    missing = [f for f in [*args.input, *args.events] if not Path(f.split("[")[0]).exists()]
+    if missing:
+        raise SystemExit(
+            "ffs_single: no such file: "
+            + " ".join(missing)
+            + (
+                "\n  (a shell pattern that was not expanded?)"
+                if any("{" in f or "*" in f for f in missing)
+                else ""
+            )
+        )
+    if len(args.input) != len(args.events):
+        raise SystemExit(f"ffs_single: {len(args.input)} runs but {len(args.events)} events files")
     parsers = _stage_parsers()
     passed = route_extra_flags(extras, parsers)
     for stage in STAGES:
@@ -182,8 +197,6 @@ def main(argv: list[str] | None = None) -> None:
         passed[stage] += own
         if passed[stage]:
             print(f"ffs_single: ffs_{stage} also gets: {shlex.join(passed[stage])}")
-    if len(args.input) != len(args.events):
-        raise SystemExit(f"ffs_single: {len(args.input)} runs but {len(args.events)} events files")
     Path(args.prefix).parent.mkdir(parents=True, exist_ok=True)
     common = ["-input", *args.input, "-events", *args.events]
     for flag, val in (

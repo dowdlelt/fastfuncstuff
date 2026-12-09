@@ -18,7 +18,10 @@ def _run(monkeypatch, tmp_path, *extra):
         return 0.0
 
     monkeypatch.setattr(single, "_stage", fake_stage)
-    base = ["-input", "a.nii", "-events", "a.tsv", "-prefix", str(tmp_path / "s")]
+    (tmp_path / "a.nii").touch()
+    (tmp_path / "a.tsv").touch()
+    base = ["-input", str(tmp_path / "a.nii"), "-events", str(tmp_path / "a.tsv")]
+    base += ["-prefix", str(tmp_path / "s")]
     single.main([*base, *extra])
     return calls
 
@@ -63,3 +66,15 @@ def test_unknown_and_wiring_flags_are_refused(monkeypatch, tmp_path, parsers):
 def test_negative_value_and_twin_spelling(parsers):
     routed = single.route_extra_flags(["-round-durations", "-1"], parsers)
     assert routed["ridge"] == ["-round-durations", "-1"]
+
+
+def test_unexpanded_pattern_is_named_before_anything_runs(monkeypatch, tmp_path):
+    """fish passes run-{01..12}.nii.gz through literally; the old message was only
+    '1 runs but 12 events files', after the flag routing had already printed."""
+    monkeypatch.setattr(single, "_stage", lambda *a: pytest.fail("a stage ran"))
+    (tmp_path / "e.tsv").touch()
+    lit = str(tmp_path / "run-{01..12}.nii.gz")
+    with pytest.raises(SystemExit, match=r"no such file: .*run-\{01\.\.12\}[\s\S]*not expanded"):
+        single.main(
+            ["-input", lit, "-events", str(tmp_path / "e.tsv"), "-prefix", str(tmp_path / "p")]
+        )
