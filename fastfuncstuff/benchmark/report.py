@@ -55,7 +55,14 @@ def short_gpu(name: str | None) -> str:
     return re.sub(r"^(NVIDIA\s+)?(GeForce\s+)?", "", name).strip()
 
 
+# Before arch.py asked sysctl, macOS runs recorded the bare "arm" platform.processor()
+# gives; every such run came from the one Mac in the bench, an M4 Max.
+_BARE_ARM = "Apple M4 Max"
+
+
 def arch_label(device: str, cpu_model: str | None, gpu: str | None) -> str:
+    gpu = _BARE_ARM if gpu == "arm" else gpu
+    cpu_model = _BARE_ARM if cpu_model == "arm" else cpu_model
     if device == "cuda":
         return f"{short_gpu(gpu)} (CUDA)"
     if device == "mps":
