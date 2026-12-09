@@ -582,6 +582,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Write the accuracy and timing report (index.html, SVG/PDF figures, CSVs) to DIR, "
         "from this worklist and every ingested host set; -checks limits it.",
     )
+    act.add_argument(
+        "-paper",
+        metavar="DIR",
+        help="Write the short report to DIR: three figures (data variety and units tested, "
+        "agreement, speed-up per hardware class) and a table of where ffs still struggles, "
+        "from current tool code only.",
+    )
     p.add_argument(
         "-stale_scope",
         choices=("imports", "entry"),
@@ -874,6 +881,10 @@ def main(argv: list[str] | None = None) -> int:
                 args.stale_scope,
             )
         )
+    elif args.paper:
+        from .paper import build_paper
+
+        print(build_paper(args.root, Path(args.paper)))
     elif args.results:
         from .hostset import hostsets
 
