@@ -360,10 +360,37 @@ def estimate_fwhmx_run(
         leave=False,
         disable=not progress or len(chunks) < 2,
     )
+    on_cpu = device.type == "cpu"
+    if on_cpu:  # fused numba passes: the torch forms below are memory-bound on the CPU
+        from fastfuncstuff.processing.numba_kernels import fwhm_moments, numba_threads
+
+        mask_np = mask.numpy()
+        count = int(mask_np.sum())
+        pairs = [
+            int((mask[tuple(_shift(ax, 1))] & mask[tuple(_shift(ax, 0))]).sum()) for ax in range(3)
+        ]
+        moments = []
     for t0 in bar1:
         t1 = min(n_time, t0 + tchunk)
         vol = _scatter(resid_2d[:, t0:t1], mask, (t1 - t0, s0, s1, s2), device)
-        n_bricks += _classic_accumulate(vol, mask, (v0, v1, v2), log_s, n_s)
+        if on_cpu:
+            with numba_threads():
+                mom = torch.from_numpy(fwhm_moments(vol.numpy(), mask_np))
+            mean = mom[:, 0] / max(count, 1)
+            fvar = (mom[:, 1] - mom[:, 0] ** 2 / max(count, 1)) / max(count - 1, 1)
+            moments.append((mean, fvar))
+            for ax, width in enumerate((v0, v1, v2)):
+                n_p = pairs[ax]
+                if n_p < 6:
+                    continue
+                dvar = (mom[:, 3 + 2 * ax] - mom[:, 2 + 2 * ax] ** 2 / n_p) / (n_p - 1)
+                arr = _forman_fwhm(fvar, dvar, width)
+                good = arr[torch.isfinite(arr) & (arr > 0)]
+                log_s[ax] += float(torch.log(good).sum())
+                n_s[ax] += good.numel()
+            n_bricks += int((fvar > 0).sum())
+        else:
+            n_bricks += _classic_accumulate(vol, mask, (v0, v1, v2), log_s, n_s)
         del vol
 
     classic = tuple(float(np.exp(log_s[i] / n_s[i])) if n_s[i] else 0.0 for i in range(3))
@@ -395,22 +422,17 @@ def estimate_fwhmx_run(
     for t0 in chunks:
         t1 = min(n_time, t0 + tchunk)
         vol = _scatter(resid_2d[:, t0:t1], mask, (t1 - t0, s0, s1, s2), device)
-        _, vd, fvar, _count = _spatial_mean_demean(vol, mask)
-        del vol
-        valid_t = fvar > 0
-        inv_fvar = torch.where(valid_t, 1.0 / fvar.clamp_min(1e-30), torch.zeros_like(fvar))
-        nout += int(valid_t.sum().item())
-        if device.type == "cpu":
-            # The fused kernel: the torch loop below is memory-bound on the CPU (4x slower).
-            from fastfuncstuff.processing.numba_kernels import acf_offset_sums, numba_threads
+        if on_cpu:
+            from fastfuncstuff.processing.numba_kernels import acf_offset_sums
 
-            with numba_threads():
-                s_acc += torch.from_numpy(
-                    acf_offset_sums(
-                        vd.contiguous().numpy(), inv_fvar.numpy(), offsets.cpu().numpy()
-                    )
-                )
+            mean, fvar = moments[t0 // tchunk]
+            valid_t = fvar > 0
+            inv_fvar = torch.where(valid_t, 1.0 / fvar.clamp_min(1e-30), torch.zeros_like(fvar))
+            nout += int(valid_t.sum())
             if first:
+                kmin, kmax = _row_extents(mask_np)
+                maskf = mask_np.astype(np.float32)
+                offs_np = offsets.cpu().numpy()
                 for oi, (o0, o1, o2) in enumerate(offs_list):
                     a0, a1 = max(0, -o0), s0 - max(0, o0)
                     b0, b1 = max(0, -o1), s1 - max(0, o1)
@@ -418,10 +440,21 @@ def estimate_fwhmx_run(
                     mc = mask[a0:a1, b0:b1, c0:c1]
                     ms = mask[a0 + o0 : a1 + o0, b0 + o1 : b1 + o1, c0 + o2 : c1 + o2]
                     nacf[oi] = (mc & ms).sum()
+            with numba_threads():
+                s_acc += torch.from_numpy(
+                    acf_offset_sums(
+                        vol.numpy(), maskf, mean.numpy(), inv_fvar.numpy(), offs_np, kmin, kmax
+                    )
+                )
             bar2.update(n_off)
             first = False
-            del vd
+            del vol
             continue
+        _, vd, fvar, _count = _spatial_mean_demean(vol, mask)
+        del vol
+        valid_t = fvar > 0
+        inv_fvar = torch.where(valid_t, 1.0 / fvar.clamp_min(1e-30), torch.zeros_like(fvar))
+        nout += int(valid_t.sum().item())
         for oi, (o0, o1, o2) in enumerate(offs_list):
             a0, a1 = max(0, -o0), s0 - max(0, o0)
             b0, b1 = max(0, -o1), s1 - max(0, o1)
@@ -463,6 +496,23 @@ def estimate_fwhmx_run(
         n_subbricks=n_bricks,
         acf_fwhm_axes=axes_fwhm,
     )
+
+
+def _shift(axis: int, hi: int) -> list[slice]:
+    """Slices of a 3-D mask for the forward-difference pair along ``axis``: hi=1 the
+    upper voxel, hi=0 the lower."""
+    sl = [slice(None)] * 3
+    sl[axis] = slice(1, None) if hi else slice(0, -1)
+    return sl
+
+
+def _row_extents(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """First and one-past-last mask voxel along the last axis of each (i, j) row; an
+    empty row gets an empty range."""
+    any_ = mask.any(axis=2)
+    kmin = np.where(any_, mask.argmax(axis=2), mask.shape[2]).astype(np.int64)
+    kmax = np.where(any_, mask.shape[2] - mask[:, :, ::-1].argmax(axis=2), 0).astype(np.int64)
+    return kmin, kmax
 
 
 def _scatter(chunk: Tensor, mask: Tensor, shape: tuple[int, int, int, int], device) -> Tensor:

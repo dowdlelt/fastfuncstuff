@@ -2510,38 +2510,82 @@ def _cg_pair(bvec, max_iter, tol, taps_s, taps_w, a, b, cc, td, t1, t2, a1, a2, 
 
 
 @njit(parallel=True, cache=True)
-def acf_offset_sums(vd, w, offs):  # pragma: no cover - compiled
-    """Spatial ACF sums for 3dFWHMx: ``out[o] = sum_t w[t] * sum_v vd[t,v] * vd[t,v+offs[o]]``.
+def fwhm_moments(vol, mask):  # pragma: no cover - compiled
+    """Per sub-brick sums for 3dFWHMx's classic FWHM, in one pass and no temporaries.
 
-    ``vd`` (T, s0, s1, s2) float32, demeaned and zero outside the mask; ``w`` (T,) float64.
-    The torch form multiplies the whole box per offset into a temporary and is memory-
-    bound; here each offset runs along the contiguous axis of its overlap box (SIMD), with
-    no temporaries, parallel over offsets. 4x the torch loop on 4 CPU threads, on a full
-    box with nothing to skip (2026-12-02). Rows sum in float32, the run in float64.
+    ``vol`` (T, s0, s1, s2) float32, zero outside ``mask`` (s0, s1, s2) bool. Returns
+    ``(T, 8)`` float64: masked sum and sum of squares, then for each axis the sum and sum
+    of squares of the forward difference over pairs with both voxels in the mask. Row
+    sums in float64, as the torch form accumulates.
     """
-    T, s0, s1, s2 = vd.shape
+    T, s0, s1, s2 = vol.shape
+    out = np.zeros((T, 8))
+    for t in prange(T):  # ty: ignore[not-iterable]  # numba prange
+        f1 = f2 = d0 = q0 = d1 = q1 = d2 = q2 = 0.0
+        for i in range(s0):
+            for j in range(s1):
+                for k in range(s2):
+                    if not mask[i, j, k]:
+                        continue
+                    v = vol[t, i, j, k]
+                    f1 += v
+                    f2 += v * v
+                    if i + 1 < s0 and mask[i + 1, j, k]:
+                        d = vol[t, i + 1, j, k] - v
+                        d0 += d
+                        q0 += d * d
+                    if j + 1 < s1 and mask[i, j + 1, k]:
+                        d = vol[t, i, j + 1, k] - v
+                        d1 += d
+                        q1 += d * d
+                    if k + 1 < s2 and mask[i, j, k + 1]:
+                        d = vol[t, i, j, k + 1] - v
+                        d2 += d
+                        q2 += d * d
+        out[t, 0], out[t, 1], out[t, 2], out[t, 3] = f1, f2, d0, q0
+        out[t, 4], out[t, 5], out[t, 6], out[t, 7] = d1, q1, d2, q2
+    return out
+
+
+@njit(parallel=True, cache=True, fastmath={"reassoc"})
+def acf_offset_sums(vol, maskf, mean, w, offs, kmin, kmax):  # pragma: no cover - compiled
+    """Spatial ACF sums for 3dFWHMx: ``out[o] = sum_t w[t] * sum_v vd[t,v] * vd[t,v+offs[o]]``
+    with ``vd = vol - mean*mask``. Parallel over sub-bricks, every offset while one
+    demeaned volume sits in cache: an offset-outer loop re-reads each volume from memory
+    once per offset (2x slower, 2026-12-09), and the torch form (a temporary per offset)
+    4x slower again. Rows sum in float32, ``reassoc`` so they vectorise; the run in float64. Demeans in a per-brick buffer, ``vol - mean*mask``, so
+    no demeaned 4-D copy is made. ``kmin``/``kmax`` bound each (i, j) row's mask voxels:
+    outside them the buffer is zero, so the products skipped there are exactly zero.
+    """
+    T, s0, s1, s2 = vol.shape
     n = offs.shape[0]
-    out = np.zeros(n)
-    for o in prange(n):  # ty: ignore[not-iterable]  # numba prange
-        o0, o1, o2 = offs[o, 0], offs[o, 1], offs[o, 2]
-        a0, a1 = max(0, -o0), s0 - max(0, o0)
-        b0, b1 = max(0, -o1), s1 - max(0, o1)
-        c0, c1 = max(0, -o2), s2 - max(0, o2)
-        tot = 0.0
-        for t in range(T):
-            wt = w[t]
-            if wt == 0.0:
-                continue
+    part = np.zeros((T, n))
+    for t in prange(T):  # ty: ignore[not-iterable]  # numba prange
+        wt = w[t]
+        if wt == 0.0:
+            continue
+        mu = np.float32(mean[t])
+        buf = np.empty((s0, s1, s2), np.float32)
+        for i in range(s0):
+            for j in range(s1):
+                for k in range(s2):
+                    buf[i, j, k] = vol[t, i, j, k] - mu * maskf[i, j, k]
+        for o in range(n):
+            o0, o1, o2 = offs[o, 0], offs[o, 1], offs[o, 2]
+            a0, a1 = max(0, -o0), s0 - max(0, o0)
+            b0, b1 = max(0, -o1), s1 - max(0, o1)
+            c0, c1 = max(0, -o2), s2 - max(0, o2)
             s = 0.0
             for i in range(a0, a1):
                 for j in range(b0, b1):
+                    k0 = max(c0, kmin[i, j])
+                    k1 = min(c1, kmax[i, j])
                     acc = _F0
-                    for k in range(c0, c1):
-                        acc += vd[t, i, j, k] * vd[t, i + o0, j + o1, k + o2]
+                    for k in range(k0, k1):
+                        acc += buf[i, j, k] * buf[i + o0, j + o1, k + o2]
                     s += acc
-            tot += wt * s
-        out[o] = tot
-    return out
+            part[t, o] = wt * s
+    return part.sum(axis=0)
 
 
 @njit(parallel=True, cache=True, fastmath={"reassoc"})

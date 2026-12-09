@@ -175,15 +175,27 @@ def test_sd_unif_is_unbiased_on_a_short_run_where_mad_reads_rough():
     assert mad < 0.95 * truth
 
 
+def _masked_volume(rng):
+    import numpy as np
+
+    mask = rng.random((9, 8, 7)) > 0.35  # ragged rows: their extents bound the kernel
+    mask[0] = False
+    vol = (rng.standard_normal((3, 9, 8, 7)) + 2.0).astype(np.float32) * mask
+    return vol, mask
+
+
 def test_numba_acf_sums_match_the_dense_products():
-    """The CPU kernel equals the per-offset dense products the torch path takes."""
+    """The CPU kernel, demeaning in its buffer and skipping each row's empty ends, equals
+    the per-offset dense products of the demeaned volume the torch path takes."""
     import numpy as np
 
     from fastfuncstuff.processing.numba_kernels import acf_offset_sums
+    from fastfuncstuff.stats.fwhmx import _row_extents
 
     rng = np.random.default_rng(1)
-    vd = rng.standard_normal((3, 9, 8, 7)).astype(np.float32)
-    vd[:, :2] = 0.0  # outside a mask
+    vol, mask = _masked_volume(rng)
+    mean = vol.sum(axis=(1, 2, 3)) / mask.sum()
+    vd = (vol - mean[:, None, None, None]) * mask
     w = np.array([0.5, 0.0, 2.0])  # a zero-variance volume is skipped
     offs = np.array([[0, 0, 0], [1, 0, 0], [0, -2, 1], [-1, 1, -3]], dtype=np.int64)
     s0, s1, s2 = vd.shape[1:]
@@ -194,4 +206,27 @@ def test_numba_acf_sums_match_the_dense_products():
         b = vd[:, max(0, o0) : s0 + min(0, o0), max(0, o1) : s1 + min(0, o1),
                max(0, o2) : s2 + min(0, o2)]  # fmt: skip
         want.append(float((w * (a.astype(np.float64) * b).sum(axis=(1, 2, 3))).sum()))
-    np.testing.assert_allclose(acf_offset_sums(vd, w, offs), want, rtol=1e-6)
+    kmin, kmax = _row_extents(mask)
+    got = acf_offset_sums(vol, mask.astype(np.float32), mean, w, offs, kmin, kmax)
+    np.testing.assert_allclose(got, want, rtol=1e-5)
+
+
+def test_numba_fwhm_moments_match_masked_sums():
+    """Sums and axis-difference sums over in-mask pairs, as the classic FWHM needs."""
+    import numpy as np
+
+    from fastfuncstuff.processing.numba_kernels import fwhm_moments
+
+    rng = np.random.default_rng(2)
+    vol, mask = _masked_volume(rng)
+    got = fwhm_moments(vol, mask)
+    v = vol.astype(np.float64)
+    np.testing.assert_allclose(got[:, 0], v.sum(axis=(1, 2, 3)), rtol=1e-6)
+    np.testing.assert_allclose(got[:, 1], (v * v).sum(axis=(1, 2, 3)), rtol=1e-6)
+    for ax in range(3):
+        lo, hi = [slice(None)] * 3, [slice(None)] * 3
+        lo[ax], hi[ax] = slice(0, -1), slice(1, None)
+        ok = mask[tuple(lo)] & mask[tuple(hi)]
+        d = (v[(slice(None), *hi)] - v[(slice(None), *lo)]) * ok
+        np.testing.assert_allclose(got[:, 2 + 2 * ax], d.sum(axis=(1, 2, 3)), rtol=1e-6, atol=1e-9)
+        np.testing.assert_allclose(got[:, 3 + 2 * ax], (d * d).sum(axis=(1, 2, 3)), rtol=1e-6)

@@ -23,7 +23,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_blipflip": "2.0.0",  # 2.0: thread-stable sums (132a40ca) moved fields 5-10% vs runs before 12-04
     "ffs_bsds": "1.0.0",
     "ffs_build_design": "1.0.0",
-    "ffs_clustsim": "1.0.0",
+    "ffs_clustsim": "1.0.1",
     "ffs_completion": "1.0.0",
     "ffs_connfield": "1.0.0",
     "ffs_dataviz": "1.0.0",
@@ -41,13 +41,13 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_hrfopt": "2.0.2",  # 2.0.2: LORO -metric corr/corr2 scored as COD
     "ffs_hrftdv": "2.0.0",
     "ffs_hrftdv_plot": "1.0.0",
-    "ffs_ica": "1.0.0",
+    "ffs_ica": "1.0.1",
     "ffs_info": "1.0.0",
     "ffs_laminar": "1.0.0",
     "ffs_laminar_tdv": "1.0.0",
     "ffs_laminascope": "1.0.0",
     "ffs_librarian": "1.0.0",
-    "ffs_locomoco": "1.0.0",
+    "ffs_locomoco": "1.0.1",
     "ffs_medic": "1.0.0",
     "ffs_megre": "1.0.0",
     "ffs_moco": "1.0.0",
@@ -70,7 +70,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qc_table": "1.0.0",
     "ffs_qwarp": "1.0.0",
     "ffs_rbr": "1.0.0",
-    "ffs_reml": "1.0.1",
+    "ffs_reml": "1.0.2",
     "ffs_ridge": "3.0.0",
     "ffs_single": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_sauna": "1.0.0",
@@ -92,7 +92,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_convert_medic": "1.0.0",
     "ffs_util_cost": "1.0.0",
     "ffs_util_eventcheck": "1.0.0",
-    "ffs_util_fwhm": "1.0.0",
+    "ffs_util_fwhm": "1.0.1",
     "ffs_util_gmm": "1.0.0",
     "ffs_util_localstat": "2.0.0",  # 2.0: ACF c floored at r1/4 (no sub-voxel FWHM spikes)
     "ffs_util_mp2rage_denoise": "1.0.0",
