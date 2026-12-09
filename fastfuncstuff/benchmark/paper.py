@@ -298,13 +298,21 @@ def _arch_mark(ax, x, y, arch, s=26):
                linewidths=0.6 if filled else 1.2, zorder=3)  # fmt: skip
 
 
-def _dist(ax, v, yy, col, filled, step, rng, pcol=None) -> None:
+def _dist(ax, v, yy, col, filled, step, rng, pcol=None, band=None) -> None:
     """Points (at most 400, jittered; pcol colours each) and a box: IQR, median tick,
-    5th-95th whiskers."""
+    5th-95th whiskers. ``band`` (a label per point) gives each label its own strip of the
+    row, in sorted order, so one dataset's points sit together."""
     import matplotlib.pyplot as plt
 
     keep = rng.choice(len(v), 400, replace=False) if len(v) > 400 else np.arange(len(v))
-    ax.scatter(v[keep], yy + rng.uniform(-0.32, 0.32, len(keep)) * step, s=3 if pcol is None else 4,
+    if band is None:
+        jit = rng.uniform(-0.32, 0.32, len(keep))
+    else:
+        lab = np.asarray(band, dtype=str)[keep]
+        u, idx = np.unique(lab, return_inverse=True)
+        w = 0.72 / len(u)
+        jit = -0.36 + w * (idx + rng.uniform(0.1, 0.9, len(keep)))
+    ax.scatter(v[keep], yy + jit * step, s=3 if pcol is None else 4,
                lw=0, alpha=0.35 if pcol is None else 0.7, rasterized=True, zorder=2,
                color=col if pcol is None else np.asarray(pcol)[keep])  # fmt: skip
     q5, q25, q50, q75, q95 = np.percentile(v, [5, 25, 50, 75, 95])
@@ -580,7 +588,7 @@ def fig_oracle(orc: pd.DataFrame, data: dict, out: Path, stem: str, ncol: int = 
                 ax.scatter(
                     [med], [i], s=26, color=col, zorder=4, edgecolors="white", linewidths=0.6
                 )
-            else:  # points by dataset: a failure confined to one dataset shows as one colour
+            else:  # points by dataset, each in its own strip: a one-dataset failure is one clump
                 _dist(
                     ax,
                     h.value.to_numpy(float),
@@ -590,6 +598,7 @@ def fig_oracle(orc: pd.DataFrame, data: dict, out: Path, stem: str, ncol: int = 
                     1.0,
                     rng,
                     h.dataset.map(dcol).to_numpy(),
+                    h.dataset.to_numpy(),
                 )
         ax.set_yticks(range(len(rows)), rows, fontsize=6.2)
         ax.set_ylim(len(rows) - 0.5, -0.5)
