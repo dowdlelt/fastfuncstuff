@@ -370,3 +370,144 @@ def test_fugw_align_pure_functional_alpha_zero():
     assert res.n_iter == 1
     assert res.plan.shape == (16, 16)
     assert float((res.plan.sum() - 1.0).abs().item()) < 1e-4
+
+
+def test_ribbon_4d_nifti_cli_end_to_end(tmp_path):
+    """End-to-end CPU test: white+pial meshes + 4-D BOLD NIfTIs -> projection, auto-CV, GIfTI + PNG."""
+    import nibabel as nib
+
+    from fastfuncstuff.io.gifti import load_gifti_data, save_gifti_surface
+    from fastfuncstuff.otalign import load_subject_from_ribbon
+
+    rng = np.random.default_rng(101)
+    nx, ny = 7, 7
+    base_verts, faces = _make_grid_mesh(nx, ny)
+    # Place 12x12 mm cortical patch in scanner RAS space [4..16, 4..16], white z=6 mm, pial z=9 mm.
+    xy_mm = base_verts[:, :2] * 6.0 + 10.0
+    white = np.column_stack([xy_mm, np.full(nx * ny, 6.0, dtype=np.float32)]).astype(np.float32)
+    pial = np.column_stack([xy_mm, np.full(nx * ny, 9.0, dtype=np.float32)]).astype(np.float32)
+
+    src_white = tmp_path / "lh.src_white.surf.gii"
+    src_pial = tmp_path / "lh.src_pial.surf.gii"
+    tgt_white = tmp_path / "lh.tgt_white.surf.gii"
+    tgt_pial = tmp_path / "lh.tgt_pial.surf.gii"
+    save_gifti_surface(src_white, white, faces)
+    save_gifti_surface(src_pial, pial, faces)
+    save_gifti_surface(tgt_white, white, faces)
+    save_gifti_surface(tgt_pial, pial, faces)
+
+    # Synthetic 4-D BOLD volumes on a 22x22x16 1 mm isotropic grid with 24 frames.
+    shape = (22, 22, 16)
+    n_time = 24
+    latent = rng.standard_normal((6, n_time)).astype(np.float32)
+    gx, gy, _gz = np.meshgrid(
+        np.arange(shape[0], dtype=np.float32),
+        np.arange(shape[1], dtype=np.float32),
+        np.arange(shape[2], dtype=np.float32),
+        indexing="ij",
+    )
+
+    def _vol_field(x_mm: np.ndarray, y_mm: np.ndarray) -> np.ndarray:
+        u = (x_mm - 10.0) / 6.0
+        v = (y_mm - 10.0) / 6.0
+        basis = np.stack(
+            [
+                np.sin(np.pi * u),
+                np.cos(np.pi * v),
+                np.sin(np.pi * (u + v) * 0.75),
+                np.cos(np.pi * (u - v) * 0.75),
+                np.exp(-((u - 0.35) ** 2 + (v + 0.3) ** 2) / 0.25),
+                np.exp(-((u + 0.35) ** 2 + (v - 0.3) ** 2) / 0.25),
+            ],
+            axis=-1,
+        )  # (X, Y, Z, 6)
+        signal = np.tensordot(basis, latent, axes=([-1], [0])).astype(np.float32)
+        # Add linear drift + small noise to verify per-run detrending and z-scoring.
+        drift = np.linspace(-2.0, 2.0, n_time, dtype=np.float32)[None, None, None, :]
+        return signal + drift + 0.08 * rng.standard_normal(shape + (n_time,)).astype(np.float32)
+
+    theta = np.deg2rad(28.0)
+    dx, dy = gx - 10.0, gy - 10.0
+    gx_w = 10.0 + np.cos(theta) * dx - np.sin(theta) * dy + 1.2
+    gy_w = 10.0 + np.sin(theta) * dx + np.cos(theta) * dy - 0.9
+
+    affine = np.eye(4, dtype=np.float64)
+    src_vol = tmp_path / "src_bold.nii.gz"
+    tgt_vol = tmp_path / "tgt_bold.nii.gz"
+    nib.save(nib.Nifti1Image(_vol_field(gx, gy), affine), str(src_vol))
+    nib.save(nib.Nifti1Image(_vol_field(gx_w, gy_w), affine), str(tgt_vol))
+
+    # Also verify load_subject_from_ribbon with depth_range and multi-run concatenation.
+    sub_check = load_subject_from_ribbon(
+        white_mesh=src_white,
+        pial_mesh=src_pial,
+        hemi="lh",
+        vols=[src_vol, src_vol],
+        depth_range=(0.25, 0.75),
+        interp="linear",
+    )
+    assert sub_check.features.shape == (nx * ny, 2 * n_time)
+    assert sub_check.run_lengths == [n_time, n_time]
+    assert np.allclose(sub_check.vertices[:, 2], 7.5, atol=0.1)
+
+    # Run ffs_otalign CLI end-to-end without explicit -cv (auto-CV triggers because T >= 20).
+    out_prefix = tmp_path / "ribbon_align"
+    rc = otalign_cli_main(
+        [
+            "-src_white_mesh",
+            str(src_white),
+            "-src_pial_mesh",
+            str(src_pial),
+            "-src_vol",
+            str(src_vol),
+            "-tgt_white_mesh",
+            str(tgt_white),
+            "-tgt_pial_mesh",
+            str(tgt_pial),
+            "-tgt_vol",
+            str(tgt_vol),
+            "-hemi",
+            "lh",
+            "-depth_frac",
+            "0.5",
+            "-depth_interp",
+            "linear",
+            "-alpha",
+            "0.35",
+            "-rho",
+            "1.0",
+            "-eps",
+            "0.05",
+            "-max_iter",
+            "20",
+            "-device",
+            "cpu",
+            "-prefix",
+            str(out_prefix),
+        ]
+    )
+    assert rc == 0
+
+    npz_path = tmp_path / "ribbon_align_plan.npz"
+    assert npz_path.exists()
+    npz = np.load(npz_path)
+    assert "aligned_isc" in npz and "anatomical_isc" in npz
+    assert float(npz["aligned_isc"].mean()) > float(npz["anatomical_isc"].mean()) + 0.15
+
+    aligned_gii = tmp_path / "ribbon_align_aligned.func.gii"
+    mass_gii = tmp_path / "ribbon_align_log2_mass_ratio.shape.gii"
+    disp_gii = tmp_path / "ribbon_align_displacement_mm.shape.gii"
+    summary_png = tmp_path / "ribbon_align_summary.png"
+
+    assert aligned_gii.exists()
+    assert mass_gii.exists()
+    assert disp_gii.exists()
+    assert summary_png.exists() and summary_png.stat().st_size > 10_000
+
+    aligned_data, _ = load_gifti_data(aligned_gii)
+    mass_data, _ = load_gifti_data(mass_gii)
+    disp_data, _ = load_gifti_data(disp_gii)
+    assert aligned_data.shape == (nx * ny, n_time)
+    assert mass_data.shape == (nx * ny,)
+    assert disp_data.shape == (nx * ny,)
+    assert np.all(np.isfinite(disp_data)) and float(disp_data.mean()) > 0.0

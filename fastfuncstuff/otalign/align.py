@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -376,6 +377,7 @@ def fugw_barycenter(
     metric: str = "correlation",
     n_iter: int = 6,
     fugw_max_iter: int = 25,
+    coarse_landmarks: int | None = None,
     device: torch.device | None = None,
     verbose: bool = False,
 ) -> BarycenterResult:
@@ -436,6 +438,7 @@ def fugw_barycenter(
                 eps=eps,
                 metric=metric,
                 max_iter=fugw_max_iter,
+                coarse_landmarks=coarse_landmarks,
                 device=dev,
                 verbose=False,
             )
@@ -488,20 +491,28 @@ def evaluate_alignment_cv(
     eps: float = 0.05,
     metric: str = "correlation",
     split_frac: float = 0.5,
+    run_lengths: Sequence[int] | None = None,
     max_iter: int = 35,
+    coarse_landmarks: int | None = None,
     compare_pure_functional: bool = True,
     device: torch.device | None = None,
 ) -> CVEvaluationResult:
     """Split-half cross-validated ISC and timepoint-retrieval evaluation.
 
     Fits the transport plan on the first ``split_frac`` of timepoints/conditions
-    and evaluates inter-subject correlation (ISC) and top-1 condition retrieval
+    (or on the first half of runs when ``run_lengths`` has >= 2 runs) and
+    evaluates inter-subject correlation (ISC) and top-1 condition retrieval
     accuracy on the held-out remainder.
     """
     fs = np.asarray(feat_s, dtype=np.float32)
     ft = np.asarray(feat_t, dtype=np.float32)
     n_time = fs.shape[1]
-    split = int(round(n_time * split_frac))
+    if run_lengths is not None and len(run_lengths) >= 2 and sum(run_lengths) == n_time:
+        cum = np.cumsum(run_lengths[:-1])
+        target_split = n_time * split_frac
+        split = int(cum[int(np.argmin(np.abs(cum - target_split)))])
+    else:
+        split = int(round(n_time * split_frac))
     if split < 2 or n_time - split < 2:
         raise ValueError(
             f"Need at least 2 train and 2 test timepoints, got T={n_time}, split={split}"
@@ -524,6 +535,7 @@ def evaluate_alignment_cv(
         eps=eps,
         metric=metric,
         max_iter=max_iter,
+        coarse_landmarks=coarse_landmarks,
         device=device,
     )
 
@@ -546,11 +558,14 @@ def evaluate_alignment_cv(
         pf_res = align_subjects(
             fs_tr,
             ft_tr,
+            geom_s=geom_s if coarse_landmarks is not None else None,
+            geom_t=geom_t if coarse_landmarks is not None else None,
             alpha=0.0,
             rho=rho,
             eps=eps,
             metric=metric,
             max_iter=max_iter,
+            coarse_landmarks=coarse_landmarks,
             device=device,
         )
         pf_te = transport_features(pf_res.plan, fs_te)
@@ -595,7 +610,9 @@ def sweep_alpha_pareto(
     eps: float = 0.05,
     metric: str = "correlation",
     split_frac: float = 0.5,
+    run_lengths: Sequence[int] | None = None,
     max_iter: int = 30,
+    coarse_landmarks: int | None = None,
     device: torch.device | None = None,
 ) -> list[ParetoPoint]:
     """Sweep ``alpha`` in ``[0, 1]`` to map the functional-vs-topological Pareto frontier."""
@@ -615,7 +632,9 @@ def sweep_alpha_pareto(
             eps=eps,
             metric=metric,
             split_frac=split_frac,
+            run_lengths=run_lengths,
             max_iter=max_iter,
+            coarse_landmarks=coarse_landmarks,
             compare_pure_functional=False,
             device=device,
         )
