@@ -759,10 +759,10 @@ def _dots(ax, d: pd.DataFrame, x: str, order, pal, by_dataset: bool = False) -> 
         handles.append(Line2D([], [], ls="", marker="o", ms=3.5, mfc="none", color="0.3",
                               label="run before a code change"))  # fmt: skip
     if by_dataset and handles:  # one entry: inside the axes, clear of the threshold label
-        ax.legend(handles=handles, loc="lower right", fontsize=6, handletextpad=0.2)
+        ax.legend(handles=handles, loc="lower right", fontsize=8.5, handletextpad=0.2)
     elif len(handles) > 1:
         ax.legend(handles=handles, title="dataset", bbox_to_anchor=(1.01, 1), loc="upper left",
-                  fontsize=6, title_fontsize=7, ncol=2 if len(handles) > 14 else 1,
+                  fontsize=8.5, title_fontsize=10, ncol=2 if len(handles) > 14 else 1,
                   handletextpad=0.2)  # fmt: skip
 
 
@@ -770,8 +770,8 @@ def _dataset_legend(ax, n):
     if not ax.get_legend_handles_labels()[0] or n < 2:
         return
     ax.legend(
-        title="dataset", bbox_to_anchor=(1.01, 1), loc="upper left", fontsize=6,
-        title_fontsize=7, ncol=2 if n > 14 else 1, markerscale=0.8, handletextpad=0.2,
+        title="dataset", bbox_to_anchor=(1.01, 1), loc="upper left", fontsize=8.5,
+        title_fontsize=10, ncol=2 if n > 14 else 1, markerscale=0.8, handletextpad=0.2,
     )  # fmt: skip
 
 
@@ -782,7 +782,7 @@ def _threshold(ax, m: Metric, horizontal=True):
     if m.line_label and horizontal:
         ax.annotate(
             m.line_label, (1, m.line), xycoords=("axes fraction", "data"), xytext=(2, 0),
-            textcoords="offset points", fontsize=6, color="0.35", va="center",
+            textcoords="offset points", fontsize=8.5, color="0.35", va="center",
         )  # fmt: skip
 
 
@@ -838,12 +838,12 @@ def _fig_metric_ecdf(d: pd.DataFrame, m: Metric, out: Path, stem: str) -> str:
         transform=ax_ecdf.transAxes,
         ha="left" if m.better == "higher" else "right",
         va="top" if m.better == "higher" else "bottom",
-        fontsize=6.5,
+        fontsize=9.5,
         bbox={"boxstyle": "round,pad=0.3", "fc": "white", "ec": "0.85", "alpha": 0.9},
         zorder=4,
     )
     ax_ecdf.set(xlabel=_wrap(m.label, 40), ylabel="cumulative share of units", ylim=(0, 1.03))
-    ax_ecdf.set_title("Distribution across all units", fontsize=8.5, pad=6)
+    ax_ecdf.set_title("Distribution across all units", fontsize=11, pad=6)
 
     # Right panel: worst 12 datasets by median (or largest IQR when direction is "none")
     agg = d.groupby("dataset").agg(
@@ -884,9 +884,9 @@ def _fig_metric_ecdf(d: pd.DataFrame, m: Metric, out: Path, stem: str) -> str:
         ax_cat.set_xscale("log")
     _grid(ax_cat, axis="x")
     ax_cat.set_yticks(ys)
-    ax_cat.set_yticklabels([f"{ds} ({int(r.n)})" for ds, r in worst_ds.iterrows()], fontsize=6.5)
+    ax_cat.set_yticklabels([f"{ds} ({int(r.n)})" for ds, r in worst_ds.iterrows()], fontsize=9.5)
     ax_cat.set_xlabel(_wrap(m.label, 34))
-    ax_cat.set_title(title_r, fontsize=8.5, pad=6)
+    ax_cat.set_title(title_r, fontsize=11, pad=6)
     return _save(fig, out, stem, d)
 
 
@@ -909,7 +909,7 @@ def fig_metric(d: pd.DataFrame, m: Metric, spec: ReportSpec, pal, out: Path, ste
         sns.barplot(data=share, x=x, y="mean", order=order, color="0.75", ax=ax)
         for i, r in share.iterrows():
             ax.text(
-                i, r["mean"] + 0.02, f"{int(r['sum'])}/{int(r['count'])}", ha="center", fontsize=7
+                i, r["mean"] + 0.02, f"{int(r['sum'])}/{int(r['count'])}", ha="center", fontsize=10
             )
         ax.set_ylim(0, 1.12)
         ax.set_ylabel(_wrap(f"{m.label} (share of units)"))
@@ -930,7 +930,7 @@ def fig_metric(d: pd.DataFrame, m: Metric, spec: ReportSpec, pal, out: Path, ste
             worst = bad.sort_values("value", ascending=m.better == "higher")
             pos = {k: i for i, k in enumerate(order)}
             for _, r in worst.groupby(x).head(4).iterrows():
-                ax.annotate(str(int(r.unit_id)), (pos[r[x]] + 0.28, r.value), fontsize=5.5,
+                ax.annotate(str(int(r.unit_id)), (pos[r[x]] + 0.28, r.value), fontsize=8,
                             color="0.25", va="center")  # fmt: skip
         ax.set_ylabel(_wrap(m.label))
         if not pair:
@@ -977,7 +977,7 @@ def fig_difficulty(df, m: Metric, spec, pal, out: Path, stem: str) -> str | None
     if pair:
         _dataset_legend(ax, d.dataset.nunique())
     else:
-        ax.legend(bbox_to_anchor=(1.01, 1), loc="upper left", fontsize=7)
+        ax.legend(bbox_to_anchor=(1.01, 1), loc="upper left", fontsize=10)
     return _save(fig, out, stem, d)
 
 
@@ -1006,7 +1006,7 @@ def fig_tradeoff(df, ykey: str, xkey: str, spec: ReportSpec, out: Path, stem: st
                     yerr=[[qy[0.5] - qy[0.25]], [qy[0.75] - qy[0.5]]], fmt="o", ms=6,
                     color=pal[t], capsize=2, lw=1, label=t)  # fmt: skip
     ax.set(xlabel=_wrap(xm.label, 44), ylabel=_wrap(ym.label))
-    ax.legend(bbox_to_anchor=(1.01, 1), loc="upper left", fontsize=7)
+    ax.legend(bbox_to_anchor=(1.01, 1), loc="upper left", fontsize=10)
     return _save(fig, out, stem, d)
 
 
@@ -1029,7 +1029,7 @@ def fig_timing(tim: pd.DataFrame, spec: ReportSpec, out: Path, stem: str) -> str
     ax.set_yscale("log")
     ax.set(xlabel="", ylabel="wall time per unit (s)")
     _shade_refs(ax, order, spec)
-    ax.legend(title="architecture", bbox_to_anchor=(1.01, 1), loc="upper left", fontsize=7)
+    ax.legend(title="architecture", bbox_to_anchor=(1.01, 1), loc="upper left", fontsize=10)
     if max(len(o) for o in order) > 10:
         ax.tick_params(axis="x", rotation=30)
         for lab in ax.get_xticklabels():
@@ -1061,9 +1061,9 @@ def fig_speedup(sp: pd.DataFrame, out: Path, stem: str) -> str | None:
     for i, r in enumerate(rows):
         med = sp.loc[sp.row == r, "speedup"].median()
         ax.annotate(f"{med:.1f}×", (1, i), xycoords=("axes fraction", "data"), xytext=(4, 0),
-                    textcoords="offset points", fontsize=7, va="center")  # fmt: skip
+                    textcoords="offset points", fontsize=10, va="center")  # fmt: skip
     ax.set(xlabel="speed-up (reference time / ffs time, per unit)", ylabel="")
-    ax.tick_params(axis="y", labelsize=6.5)
+    ax.tick_params(axis="y", labelsize=9.5)
     ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:g}×"))
     return _save(fig, out, stem, sp.drop(columns=["row", "_k"]))
 
@@ -1171,7 +1171,7 @@ def fig_paired(
             transform=ax.transAxes,
             va="top",
             ha="left",
-            fontsize=6.5,
+            fontsize=9.5,
             bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": "0.85", "alpha": 0.9},
             zorder=4,
         )
@@ -1273,7 +1273,7 @@ def fig_pareto(
                 (r.t_med, r.y_med),
                 xytext=(5, dy),
                 textcoords="offset points",
-                fontsize=6.2,
+                fontsize=9,
                 color="0.2",
             )
         )
@@ -1285,7 +1285,7 @@ def fig_pareto(
     _threshold(ax, m)
     ax.set(xlabel="wall time per unit (s, log scale)", ylabel=_wrap(m.label, 38))
     arrow_hint = "top-left is better" if m.better == "higher" else "bottom-left is better"
-    ax.set_title(f"Speed–accuracy frontier ({arrow_hint})", fontsize=8.5, pad=6)
+    ax.set_title(f"Speed–accuracy frontier ({arrow_hint})", fontsize=11, pad=6)
     ax.set_xlim(float(pts.t_q25.min()) * 0.7, float(pts.t_q75.max()) * 2.2)
     _repel_annotations(fig, ax, anns)
     _save(fig, out, stem, pts)
@@ -1390,7 +1390,7 @@ def fig_warp_mni_cohort(
                 (r.t_med, r.pair_dice_med),
                 xytext=(5, 4 if i % 2 == 0 else -8),
                 textcoords="offset points",
-                fontsize=6,
+                fontsize=8.5,
                 color="0.2",
             )
         )
@@ -1439,7 +1439,7 @@ def fig_warp_mni_cohort(
                     (r.t_med, h_med),
                     xytext=(5, 4 if i % 2 == 0 else -8),
                     textcoords="offset points",
-                    fontsize=6,
+                    fontsize=8.5,
                     color="0.2",
                 )
             )
@@ -1482,7 +1482,7 @@ def fig_warp_mni_cohort(
                 (r.label_vol_cv_med, r.pair_dice_med),
                 xytext=(5, 3 if i % 2 == 0 else -6),
                 textcoords="offset points",
-                fontsize=6.5,
+                fontsize=9.5,
                 color="0.2",
             )
         )
@@ -1617,10 +1617,8 @@ def fig_scaling(
     ax.set_yscale("log")
     _grid(ax)
     ax.set(xlabel=f"{xlabel} (log scale)", ylabel="wall time (s, log scale)")
-    ax.set_title(
-        "Wall time scaling with problem size (dotted: linear slope 1)", fontsize=8.5, pad=6
-    )
-    ax.legend(bbox_to_anchor=(1.01, 1), loc="upper left", fontsize=6)
+    ax.set_title("Wall time scaling with problem size (dotted: linear slope 1)", fontsize=11, pad=6)
+    ax.legend(bbox_to_anchor=(1.01, 1), loc="upper left", fontsize=8.5)
     _save(fig, out, stem, t[["unit_id", "dataset", "side", "arch", "_sz", "seconds"]])
     return {
         "stem": stem,
@@ -1699,12 +1697,12 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
 :root{--fg:#1d1d1f;--mut:#666;--bg:#fff;--line:#e3e3e3;--warn:#a15c00;--card:#fafafa}
 @media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--fg:#e8e8e8;--mut:#a0a0a0;--bg:#16161a;--line:#33333a;--warn:#f0a040;--card:#1e1e24}
  :root:not([data-theme="light"]) img{background:#fff;border-radius:4px}}
-body{font:15px/1.5 system-ui,sans-serif;color:var(--fg);background:var(--bg);max-width:1100px;margin:0 auto;padding:16px}
+body{font:17px/1.55 system-ui,sans-serif;color:var(--fg);background:var(--bg);max-width:1100px;margin:0 auto;padding:16px}
 h1{font-size:1.6em;margin:.2em 0}h2{display:inline;font-size:1.25em}h3{font-size:1.05em;margin:1.2em 0 .3em}
 details{border-top:1px solid var(--line);padding:.6em 0}summary{cursor:pointer}
 .mut{color:var(--mut)}.warn{color:var(--warn)}
 figure{margin:.8em 0 1.4em;background:var(--card);padding:10px;border-radius:6px}
-figure img{max-width:100%;height:auto}figcaption{font-size:.88em;color:var(--mut);margin-top:.4em}
+figure img{max-width:100%;height:auto}figcaption{font-size:.95em;color:var(--mut);margin-top:.4em}
 figcaption a{color:inherit}table{border-collapse:collapse;font-size:.82em;margin:.5em 0;display:block;overflow-x:auto}
 td,th{border-bottom:1px solid var(--line);padding:2px 8px;text-align:right}td:first-child,th:first-child{text-align:left}
 </style></head><body>
