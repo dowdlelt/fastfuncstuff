@@ -44,6 +44,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_ica": "1.0.1",
     "ffs_info": "1.0.0",
     "ffs_laminar": "1.0.0",
+    "ffs_laminar_sbi": "1.0.0",
     "ffs_laminar_tdv": "1.0.0",
     "ffs_laminascope": "1.0.0",
     "ffs_librarian": "1.0.0",
