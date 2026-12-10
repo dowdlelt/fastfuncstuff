@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
+import nibabel as nib
 import numpy as np
 import torch
 
 from fastfuncstuff.complex_me import (
     ComplexMEConfig,
+    auto_brain_mask,
     complex_me_forward,
+    discover_echo_times_ms,
+    ensure_phase_radians,
+    extract_tr_from_nifti,
     fit_complex_me_parameters,
     plot_complex_phasor_diagnostics,
     plot_unmixing_maps,
@@ -66,9 +72,16 @@ def test_solver_exact_recovery_with_phase_wrap() -> None:
     assert float((fit.r2s - r2s_t).abs().max()) < 1e-4
     assert float((fit.omega - omega_t).abs().max()) < 1e-4
     # Circular phase difference for phi0.
-    phi_err = torch.atan2(torch.sin(fit.phi0_base - phi0_true), torch.cos(fit.phi0_base - phi0_true))
+    phi_err = torch.atan2(
+        torch.sin(fit.phi0_base - phi0_true), torch.cos(fit.phi0_base - phi0_true)
+    )
     assert float(phi_err.abs().max()) < 1e-4
-    assert float((fit.delta_omega - (delta_omega - delta_omega.mean(dim=-1, keepdim=True))).abs().max()) < 1e-4
+    assert (
+        float(
+            (fit.delta_omega - (delta_omega - delta_omega.mean(dim=-1, keepdim=True))).abs().max()
+        )
+        < 1e-4
+    )
 
 
 def test_unmix_improves_microvascular_bold_and_separates_s0_and_veins() -> None:
@@ -221,3 +234,190 @@ def test_cli_demo_mode(tmp_path: Path) -> None:
     for suffix in ("phasor_diagnostics.png", "unmixing_maps.png"):
         png = Path(f"{prefix}_{suffix}")
         assert png.exists() and png.stat().st_size > 5_000
+
+
+def test_bids_sidecar_echo_time_discovery(tmp_path: Path) -> None:
+    """BIDS .json sidecars with EchoTime in seconds auto-convert to ms."""
+    paths: list[Path] = []
+    for idx, (ext, te_s) in enumerate(
+        [(".nii.gz", 0.012), (".nii.gz", 0.028), (".nii", 0.044)], start=1
+    ):
+        nii = tmp_path / f"sub-01_echo-{idx}_part-mag_bold{ext}"
+        nii.write_bytes(b"")
+        sidecar = tmp_path / f"sub-01_echo-{idx}_part-mag_bold.json"
+        sidecar.write_text(json.dumps({"EchoTime": te_s}), encoding="utf-8")
+        paths.append(nii)
+
+    tes = discover_echo_times_ms(paths)
+    assert tes is not None
+    assert np.allclose(tes, [12.0, 28.0, 44.0], atol=1e-6)
+
+    # Missing sidecar returns None cleanly.
+    (tmp_path / "sub-01_echo-2_part-mag_bold.json").unlink()
+    assert discover_echo_times_ms(paths) is None
+
+
+def test_phase_auto_rescale_siemens_recovers_exact_omega() -> None:
+    """Siemens [0, 4095] and [-4096, 4095] integer phase auto-rescaling recovers exact omega."""
+    cpu = torch.device("cpu")
+    tes_ms = torch.tensor([12.0, 28.0, 44.0], dtype=torch.float64, device=cpu)
+    tes_s = tes_ms / 1000.0
+    n_vox, n_time = 8, 10
+
+    s0_true = torch.full((n_vox, n_time), 900.0, dtype=torch.float64)
+    r2s_true = torch.full((n_vox, n_time), 25.0, dtype=torch.float64)
+    phi0_true = (
+        torch.linspace(-2.5, 2.5, n_vox, dtype=torch.float64).unsqueeze(-1).expand(-1, n_time)
+    )
+    freq_hz = torch.tensor([-20.0, -14.0, -7.5, -2.0, 3.5, 9.0, 15.5, 21.0], dtype=torch.float64)
+    omega_true = (TWO_PI * freq_hz).unsqueeze(-1).expand(-1, n_time)
+
+    # True complex signal (V, E, T)
+    z_true = complex_me_forward(s0_true, r2s_true, phi0_true, omega_true, tes_s).permute(0, 2, 1)
+    mag = z_true.abs().float()
+    phi_rad = torch.angle(z_true).float()  # (-pi, pi]
+
+    # 1. Siemens unsigned [0, 4095]
+    raw_u12 = torch.round((phi_rad + math.pi) / TWO_PI * 4096.0).clamp(0.0, 4095.0)
+    phi_u12, desc_u12 = ensure_phase_radians(raw_u12)
+    assert "Siemens" in desc_u12
+    fit_u12 = fit_complex_me_parameters(torch.polar(mag, phi_u12), tes_ms, max_iter=15)
+    assert float((fit_u12.omega - omega_true).abs().max()) < 0.25
+
+    # 2. Siemens signed [-4096, 4095]
+    raw_s12 = torch.round(phi_rad / math.pi * 4096.0).clamp(-4096.0, 4095.0)
+    phi_s12, desc_s12 = ensure_phase_radians(raw_s12)
+    assert "Siemens" in desc_s12
+    fit_s12 = fit_complex_me_parameters(torch.polar(mag, phi_s12), tes_ms, max_iter=15)
+    assert float((fit_s12.omega - omega_true).abs().max()) < 0.15
+
+    # 3. Philips/GE milliradians [-3141.6, 3141.6]
+    raw_mrad = torch.round(phi_rad * 1000.0)
+    phi_mrad, desc_mrad = ensure_phase_radians(raw_mrad)
+    assert "milliradians" in desc_mrad
+    fit_mrad = fit_complex_me_parameters(torch.polar(mag, phi_mrad), tes_ms, max_iter=15)
+    assert float((fit_mrad.omega - omega_true).abs().max()) < 0.15
+
+    # 4. Unsigned radians [0, 2*pi]
+    raw_2pi = torch.remainder(phi_rad, TWO_PI)
+    phi_2pi, desc_2pi = ensure_phase_radians(raw_2pi)
+    assert "2*pi" in desc_2pi
+    fit_2pi = fit_complex_me_parameters(torch.polar(mag, phi_2pi), tes_ms, max_iter=15)
+    assert float((fit_2pi.omega - omega_true).abs().max()) < 1e-3
+
+
+def test_cli_mag_phase_auto_bids_siemens_automask_tr_and_surface(tmp_path: Path) -> None:
+    """End-to-end CLI with -mag/-phase omitting -tes/-mask/-tr, plus surface projection."""
+    from fastfuncstuff.cli.complex_me import main
+    from fastfuncstuff.io.gifti import load_gifti_data, save_gifti_surface
+
+    cpu = torch.device("cpu")
+    tes_ms = (12.0, 28.0, 44.0)
+    tr_val = 1.75
+    synth = simulate_complex_me_volume(
+        shape=(10, 10, 6),
+        tes_ms=tes_ms,
+        n_time=20,
+        tr=tr_val,
+        noise_sigma=15.0,
+        seed=42,
+        device=cpu,
+    )
+
+    # Check auto_brain_mask directly on echo-1 magnitude.
+    amask = auto_brain_mask(synth.data[:, :, :, 0, :].abs(), device=cpu)
+    assert amask.shape == synth.mask.shape
+    assert int(amask.sum()) > 0
+    # Overlap with synthetic brain mask should be high.
+    dice = 2.0 * float((amask & synth.mask).sum()) / float(amask.sum() + synth.mask.sum())
+    assert dice > 0.85
+
+    # Write per-echo magnitude + Siemens [0, 4095] integer phase NIfTIs with TR=1.75 & BIDS JSONs.
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    mag_paths: list[str] = []
+    phase_paths: list[str] = []
+    for e_idx, te_ms in enumerate(tes_ms):
+        z_e = synth.data[:, :, :, e_idx, :]  # (X, Y, Z, T)
+        mag_np = z_e.abs().numpy().astype(np.float32)
+        ph_rad = torch.angle(z_e).numpy()
+        ph_siemens = np.clip(np.round((ph_rad + math.pi) / TWO_PI * 4096.0), 0, 4095).astype(
+            np.float32
+        )
+
+        mag_img = nib.Nifti1Image(mag_np, affine)
+        mag_img.header.set_zooms((2.0, 2.0, 2.0, tr_val))
+        ph_img = nib.Nifti1Image(ph_siemens, affine)
+        ph_img.header.set_zooms((2.0, 2.0, 2.0, tr_val))
+
+        mp = tmp_path / f"sub-01_echo-{e_idx + 1}_part-mag_bold.nii.gz"
+        pp = tmp_path / f"sub-01_echo-{e_idx + 1}_part-phase_bold.nii.gz"
+        nib.save(mag_img, str(mp))
+        nib.save(ph_img, str(pp))
+
+        (tmp_path / f"sub-01_echo-{e_idx + 1}_part-mag_bold.json").write_text(
+            json.dumps({"EchoTime": te_ms / 1000.0}), encoding="utf-8"
+        )
+        mag_paths.append(str(mp))
+        phase_paths.append(str(pp))
+
+    assert abs(extract_tr_from_nifti(mag_paths[0]) - tr_val) < 1e-5
+
+    # Build tiny synthetic white/pial GIfTI meshes inside the phantom volume (scanner RAS mm).
+    verts_w = np.array(
+        [[6.0, 6.0, 4.0], [12.0, 6.0, 4.0], [12.0, 12.0, 4.0], [6.0, 12.0, 4.0]],
+        dtype=np.float32,
+    )
+    verts_p = verts_w + np.array([0.0, 0.0, 2.0], dtype=np.float32)
+    faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+    w_gii = tmp_path / "lh.white.surf.gii"
+    p_gii = tmp_path / "lh.pial.surf.gii"
+    save_gifti_surface(w_gii, verts_w, faces)
+    save_gifti_surface(p_gii, verts_p, faces)
+
+    prefix = tmp_path / "cme_auto"
+    main(
+        [
+            "-mag",
+            *mag_paths,
+            "-phase",
+            *phase_paths,
+            "-prefix",
+            str(prefix),
+            "-white_mesh",
+            str(w_gii),
+            "-pial_mesh",
+            str(p_gii),
+            "-hemi",
+            "lh",
+            "-depth_frac",
+            "0.5",
+            "-no_plots",
+            "-device",
+            "cpu",
+            "-verb",
+            "0",
+        ]
+    )
+
+    for suffix in ("T2star_ms", "vein_index", "B0_rms_Hz", "delta_R2s_micro", "optcom_unmixed"):
+        nii = Path(f"{prefix}_{suffix}.nii.gz")
+        assert nii.exists() and nii.stat().st_size > 0
+
+    # Verify TR was preserved from NIfTI header.
+    out_4d = nib.load(str(Path(f"{prefix}_delta_R2s_micro.nii.gz")))
+    assert abs(float(out_4d.header.get_zooms()[3]) - tr_val) < 1e-4
+
+    # Verify GIfTI surface projections.
+    func_gii = Path(f"{prefix}_lh_delta_R2s_micro.func.gii")
+    vein_gii = Path(f"{prefix}_lh_vein_index.shape.gii")
+    t2s_gii = Path(f"{prefix}_lh_T2star_ms.shape.gii")
+    assert func_gii.exists() and vein_gii.exists() and t2s_gii.exists()
+
+    ts_surf, _ = load_gifti_data(func_gii)
+    vein_surf, _ = load_gifti_data(vein_gii)
+    t2s_surf, _ = load_gifti_data(t2s_gii)
+    assert ts_surf.shape == (4, 20)
+    assert vein_surf.shape == (4,)
+    assert t2s_surf.shape == (4,)
+    assert np.all(np.isfinite(ts_surf))
+    assert float(t2s_surf.mean()) > 10.0

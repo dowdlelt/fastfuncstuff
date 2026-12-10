@@ -19,6 +19,7 @@ import torch
 
 from fastfuncstuff.cli_help import FfsArgumentParser
 from fastfuncstuff.cli_utils import add_device_arg, add_verbose_arg, setup_device, spinner
+from fastfuncstuff.surface.ribbon_args import add_ribbon_args, depth_requested
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -40,7 +41,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "-phase",
         nargs="+",
         default=None,
-        help="Per-echo 4D phase NIfTIs in radians, same order as -mag.",
+        help=(
+            "Per-echo 4D phase NIfTIs, same order as -mag. Scanner integer ranges "
+            "(Siemens 12-bit, Philips/GE milliradians, [0, 2pi]) are auto-rescaled "
+            "to [-pi, pi] unless -no_phase_rescale is set."
+        ),
     )
     parser.add_argument(
         "-real",
@@ -59,12 +64,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         nargs="+",
         type=float,
         default=None,
-        help="Echo times in ms or s (auto-detected). Required unless -demo is set.",
+        help=(
+            "Echo times in ms or s (auto-detected). Optional when matching BIDS "
+            ".json sidecars provide EchoTime, or when -demo is set."
+        ),
     )
     parser.add_argument(
         "-mask",
         default=None,
-        help="Optional 3D binary brain mask NIfTI (auto-derived from echo 1 if omitted).",
+        help="Optional 3D binary brain mask NIfTI (auto-masked from echo 1 if omitted).",
+    )
+    parser.add_argument(
+        "-no_automask",
+        action="store_true",
+        help="Disable automatic brain masking when -mask is omitted (process all voxels).",
+    )
+    parser.add_argument(
+        "-no_phase_rescale",
+        action="store_true",
+        help="Disable automatic phase rescaling to radians [-pi, pi] for -phase inputs.",
     )
     parser.add_argument(
         "-tr",
@@ -133,6 +151,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip saving diagnostic PNG figures.",
     )
+    surf_grp = parser.add_argument_group(
+        "Optional cortical surface projection",
+        "When -fs_subj or -white_mesh/-pial_mesh are given, project delta_r2s_micro "
+        "(.func.gii), vein_index, and T2* (.shape.gii) onto the cortical ribbon.",
+    )
+    add_ribbon_args(surf_grp)
+    surf_grp.add_argument(
+        "-depth_frac",
+        type=float,
+        default=0.5,
+        help="Equivolume cortical depth fraction (0=white, 1=pial) for surface projection.",
+    )
     add_device_arg(parser)
     add_verbose_arg(parser, default=1)
     return parser.parse_args(argv)
@@ -143,15 +173,18 @@ def _load_5d_complex_niftis(
     paths_b: list[str],
     *,
     polar: bool,
+    rescale_phase: bool = True,
     device: torch.device,
-) -> tuple[torch.Tensor, dict, float]:
+) -> tuple[torch.Tensor, dict, float, str | None]:
     """Load paired per-echo 4D NIfTIs into a ``(X, Y, Z, E, T)`` complex64 tensor."""
+    from fastfuncstuff.complex_me.io import ensure_phase_radians, extract_tr_from_nifti
     from fastfuncstuff.processing.io import load_image
 
     if len(paths_a) != len(paths_b):
         raise SystemExit(f"Mismatched echo counts: {len(paths_a)} vs {len(paths_b)}")
 
-    echoes: list[torch.Tensor] = []
+    vols_a: list[torch.Tensor] = []
+    vols_b: list[torch.Tensor] = []
     header_info: dict | None = None
     for pa, pb in zip(paths_a, paths_b, strict=True):
         va, ha = load_image(pa, device=device)
@@ -161,17 +194,22 @@ def _load_5d_complex_niftis(
         if va.shape != vb.shape:
             raise SystemExit(f"Shape mismatch between {pa} ({va.shape}) and {pb} ({vb.shape})")
         header_info = header_info or ha
-        va_f = va.float()
-        vb_f = vb.float()
-        z = torch.polar(va_f, vb_f) if polar else torch.complex(va_f, vb_f)
         # load_image returns (nt, nz, ny, nx) -> permute to (nx, ny, nz, nt).
-        echoes.append(z.permute(3, 2, 1, 0).contiguous())
+        vols_a.append(va.float().permute(3, 2, 1, 0).contiguous())
+        vols_b.append(vb.float().permute(3, 2, 1, 0).contiguous())
 
     assert header_info is not None
-    zooms = header_info["header"].get_zooms()
-    tr = float(zooms[3]) if len(zooms) > 3 and float(zooms[3]) > 0 else 1.0
-    data_5d = torch.stack(echoes, dim=3).to(torch.complex64)  # (X, Y, Z, E, T)
-    return data_5d, header_info, tr
+    tr = extract_tr_from_nifti(header_info)
+    a_5d = torch.stack(vols_a, dim=3)  # (X, Y, Z, E, T)
+    b_5d = torch.stack(vols_b, dim=3)  # (X, Y, Z, E, T)
+    phase_desc: str | None = None
+    if polar:
+        if rescale_phase:
+            b_5d, phase_desc = ensure_phase_radians(b_5d)
+        data_5d = torch.polar(a_5d, b_5d).to(torch.complex64)
+    else:
+        data_5d = torch.complex(a_5d, b_5d).to(torch.complex64)
+    return data_5d, header_info, tr, phase_desc
 
 
 def _save_outputs(
@@ -219,6 +257,11 @@ def _save_outputs(
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    from fastfuncstuff.complex_me.io import (
+        auto_brain_mask,
+        discover_echo_times_ms,
+        project_complex_me_to_surface,
+    )
     from fastfuncstuff.complex_me.physics import simulate_complex_me_volume
     from fastfuncstuff.complex_me.plots import (
         plot_complex_phasor_diagnostics,
@@ -263,27 +306,53 @@ def main(argv: list[str] | None = None) -> None:
         tes_ms = synth.tes_ms
         mask_3d = synth.mask
     else:
-        if args.tes is None:
-            raise SystemExit("ffs_complex_me: -tes is required unless -demo is set")
         if args.mag and args.phase:
-            with spinner(f"Loading {len(args.mag)} mag+phase echoes", enabled=verb >= 1):
-                data_5d, header_info, hdr_tr = _load_5d_complex_niftis(
-                    args.mag, args.phase, polar=True, device=device
-                )
+            input_a, input_b, polar = args.mag, args.phase, True
+            label = f"Loading {len(args.mag)} mag+phase echoes"
         elif args.real and args.imag:
-            with spinner(f"Loading {len(args.real)} real+imag echoes", enabled=verb >= 1):
-                data_5d, header_info, hdr_tr = _load_5d_complex_niftis(
-                    args.real, args.imag, polar=False, device=device
-                )
+            input_a, input_b, polar = args.real, args.imag, False
+            label = f"Loading {len(args.real)} real+imag echoes"
         else:
             raise SystemExit("ffs_complex_me: provide -mag & -phase, -real & -imag, or -demo")
 
-        tes_ms = torch.tensor(args.tes, dtype=torch.float32, device=device)
+        tes_list = args.tes
+        if tes_list is None:
+            tes_list = discover_echo_times_ms(input_a) or discover_echo_times_ms(input_b)
+            if tes_list is None:
+                raise SystemExit(
+                    "ffs_complex_me: -tes is required when matching BIDS .json sidecars "
+                    "do not provide EchoTime (or use -demo)"
+                )
+            if verb >= 1:
+                te_str = ", ".join(f"{t:.2f}" for t in tes_list)
+                print(f"Auto-discovered echo times from BIDS .json sidecars: [{te_str}] ms")
+
+        with spinner(label, enabled=verb >= 1):
+            data_5d, header_info, hdr_tr, phase_desc = _load_5d_complex_niftis(
+                input_a,
+                input_b,
+                polar=polar,
+                rescale_phase=not args.no_phase_rescale,
+                device=device,
+            )
+        if phase_desc is not None and verb >= 1:
+            print(f"Phase scaling: {phase_desc}")
+
+        tes_ms = torch.tensor(tes_list, dtype=torch.float32, device=device)
         tr = float(args.tr) if args.tr is not None else hdr_tr
         if args.mask:
             m_vol, _ = load_image(args.mask, device=device)
             # (nz, ny, nx) -> (nx, ny, nz).
             mask_3d = (m_vol.permute(2, 1, 0) > 0.5).contiguous()
+        elif not args.no_automask:
+            with spinner("Computing automatic brain mask from echo 1", enabled=verb >= 1):
+                mask_3d = auto_brain_mask(data_5d[:, :, :, 0, :].abs(), device=device)
+            if verb >= 1:
+                n_vox = int(mask_3d.sum().item())
+                total = mask_3d.numel()
+                print(f"Auto-mask: {n_vox}/{total} voxels ({100.0 * n_vox / max(total, 1):.1f}%)")
+        else:
+            mask_3d = torch.ones(data_5d.shape[:3], dtype=torch.bool, device=device)
 
     with spinner("Running 5D complex multi-echo physics tensor unmixing", enabled=verb >= 1):
         result = unmix_complex_5d(
@@ -296,6 +365,25 @@ def main(argv: list[str] | None = None) -> None:
         )
 
     _save_outputs(result, args.prefix, header_info, verb=verb)
+
+    if depth_requested(args):
+        with spinner(
+            f"Projecting cortical maps at depth_frac={args.depth_frac:g}", enabled=verb >= 1
+        ):
+            project_complex_me_to_surface(
+                result,
+                args.prefix,
+                header_info,
+                fs_subj=args.fs_subj,
+                white=args.white,
+                pial=args.pial,
+                white_mesh=args.white_mesh,
+                pial_mesh=args.pial_mesh,
+                cortex_label=args.cortex_label,
+                hemi=args.hemi,
+                depth_frac=float(args.depth_frac),
+                verb=verb,
+            )
 
     if not args.no_plots:
         p_phasor = plot_complex_phasor_diagnostics(
@@ -324,7 +412,8 @@ def main(argv: list[str] | None = None) -> None:
             est_micro = result.delta_r2s_micro[gm].detach().cpu().numpy()
             raw_oc = result.optcom_raw[gm].detach().cpu().numpy()
             corrs_unm = [
-                float(np.corrcoef(gt_micro[i], est_micro[i])[0, 1]) for i in range(gt_micro.shape[0])
+                float(np.corrcoef(gt_micro[i], est_micro[i])[0, 1])
+                for i in range(gt_micro.shape[0])
             ]
             corrs_raw = [
                 float(np.corrcoef(-gt_micro[i], raw_oc[i])[0, 1]) for i in range(gt_micro.shape[0])
