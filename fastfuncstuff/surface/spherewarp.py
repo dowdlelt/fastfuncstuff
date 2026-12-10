@@ -37,6 +37,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from fastfuncstuff import policy_linalg as plinalg
+
 from .icosphere import Icosphere, icosphere, mean_spacing_mm
 
 __all__ = [
@@ -189,8 +191,8 @@ def triangle_distortion(ref_tri, def_tri):
 
     a = _frame2d(ref_tri)
     b = _frame2d(def_tri)
-    f = b @ torch.linalg.inv(a)
-    j = torch.det(f).abs().clamp_min(1e-12)
+    f = b @ plinalg.inv(a)
+    j = plinalg.det(f).abs().clamp_min(1e-12)
     fro2 = (f * f).sum((-1, -2))
     s = (fro2 / j).clamp_min(2.0)  # R + 1/R
     r = 0.5 * (s + torch.sqrt((s * s - 4.0).clamp_min(0.0)))
@@ -208,13 +210,13 @@ def _strain_terms(ref_tri, def_tri, ref_area, outward_ref, outward_def):
 
     a = _frame2d(ref_tri)
     b = _frame2d(def_tri)
-    f = b @ torch.linalg.inv(a)
+    f = b @ plinalg.inv(a)
     # Signed areal ratio: orientation judged against each configuration's outward
     # direction, since the in-plane frames always have positive determinant.
     cr = torch.cross(ref_tri[:, 1] - ref_tri[:, 0], ref_tri[:, 2] - ref_tri[:, 0], dim=-1)
     cd = torch.cross(def_tri[:, 1] - def_tri[:, 0], def_tri[:, 2] - def_tri[:, 0], dim=-1)
     sign = torch.sign((cd * outward_def).sum(-1)) * torch.sign((cr * outward_ref).sum(-1))
-    j_signed = torch.det(f).abs() * sign
+    j_signed = plinalg.det(f).abs() * sign
     j = j_signed.clamp_min(0.05)
     fro2 = (f * f).sum((-1, -2))
     w = strain_energy(j, (fro2 / j).clamp_min(2.0))

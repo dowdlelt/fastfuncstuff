@@ -78,7 +78,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_simulate": "1.0.0",
     "ffs_slicetime": "1.0.0",
     "ffs_spatial_xcorr": "1.0.0",
-    "ffs_spherewarp": "1.1.0",
+    "ffs_spherewarp": "1.1.1",  # 1.1.1: triangle inv/det via policy_linalg (CPU/CUDA unchanged)
     "ffs_t2smap": "1.0.0",
     "ffs_tps": "1.0.0",
     "ffs_tunewarp": "1.0.0",
