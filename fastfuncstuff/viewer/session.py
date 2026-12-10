@@ -562,9 +562,13 @@ class ViewerSession:
     def surface_display_token(self, hemi: str) -> tuple:
         """What :meth:`surface_vertex_rgba` depends on, hashable: a 3-D window
         recolours only when it changes."""
+        outlines = tuple(
+            (ly.key, ly.volume_index, ly.opacity, len(self.roi_set(ly.key) or ()))
+            for ly in self._surface_outline_layers(hemi)
+        )
         layer = self._surface_choice(hemi)
         if layer is None:
-            return ()
+            return outlines
         sld = self.surface_layers[layer.key]
         masked = any(layer.key in m for m in self._display_masks.values())
         cut = sld.clusters.get(hemi)
@@ -573,8 +577,20 @@ class ViewerSession:
             layer.colormap, layer.colormap_reversed, layer.range_lo, layer.range_hi,
             str(layer.sign_mode), str(layer.alpha_mode), layer.opacity, layer.n_panes,
             self.state.time_index if layer.time_linked else -1,
-            masked, None if cut is None else int(cut[1].sum()),
+            masked, None if cut is None else int(cut[1].sum()), outlines,
         )  # fmt: skip
+
+    def _surface_outline_layers(self, hemi: str) -> list[Layer]:
+        """Visible ROI surface layers drawn as edges on ``hemi``, bottom to top.
+
+        They outline over the surface result rather than take its place, so drawn
+        regions can be compared with a map."""
+        return [
+            ly
+            for ly in self.state.layers
+            if ly.visible and ly.roi and ly.edges
+            and (sld := self.surface_layers.get(ly.key)) is not None and hemi in sld.parts
+        ]  # fmt: skip
 
     def _surface_choice(self, hemi: str) -> Layer | None:
         """The surface layer the 3-D window shows on ``hemi``: the selected one when it
@@ -585,13 +601,15 @@ class ViewerSession:
         if (
             selected is not None
             and selected.visible
+            and not (selected.roi and selected.edges)
             and on_selected is not None
             and hemi in on_selected.parts
         ):
             return selected
         for layer in reversed(list(self.state.layers)):
             sld = self.surface_layers.get(layer.key)
-            if layer.visible and sld is not None and hemi in sld.parts:
+            outlined = layer.roi and layer.edges
+            if layer.visible and not outlined and sld is not None and hemi in sld.parts:
                 return layer
         return None
 
@@ -606,9 +624,13 @@ class ViewerSession:
         """
         from fastfuncstuff.viewer.surfacelayers import vertex_rgba
 
+        outlines = self._surface_outline_layers(hemi)
         chosen = self._surface_choice(hemi)
         if chosen is None:
-            return None
+            if not outlines:
+                return None
+            rgba = np.zeros((self.surfaces.hemis[hemi].n_vertices, 4), np.uint8)
+            return self._draw_outlines(rgba, hemi, outlines), outlines[-1]
         sld = self.surface_layers[chosen.key]
         data = sld.parts[hemi]
         idx = self.state.time_index if chosen.time_linked else chosen.volume_index
@@ -621,7 +643,28 @@ class ViewerSession:
         if any(chosen.key in m for m in self._display_masks.values()) and hemi in sld.clusters:
             keep = ~sld.clusters[hemi][1]
         palette = self.roi_palette(chosen.key, torch.device("cpu")) if chosen.roi else None
-        return vertex_rgba(chosen, values, stat, keep, palette=palette), chosen
+        rgba = vertex_rgba(chosen, values, stat, keep, palette=palette)
+        return self._draw_outlines(rgba, hemi, outlines), chosen
+
+    def _draw_outlines(self, rgba: np.ndarray, hemi: str, layers: list[Layer]) -> np.ndarray:
+        """ROI layers' borders over ``rgba``, each region in its own ROI colour."""
+        from fastfuncstuff.viewer.surfacelayers import label_outline
+
+        if not layers:
+            return rgba
+        edges = self.surfaces.topology(hemi).edges
+        for ly in layers:
+            palette = self.roi_palette(ly.key, torch.device("cpu"))
+            if palette is None:
+                continue
+            labels = self.vertex_frame(ly, hemi, ly.volume_index)
+            on = label_outline(labels, edges)
+            idx = np.clip(np.rint(labels[on]).astype(np.int64), 0, palette.shape[0] - 1)
+            colours = np.round(palette.numpy()[idx] * 255).astype(np.uint8)
+            a = float(ly.opacity)
+            rgba[on, :3] = np.round(a * colours + (1 - a) * rgba[on, :3]).astype(np.uint8)
+            rgba[on, 3] = np.maximum(rgba[on, 3], np.uint8(round(255 * a)))
+        return rgba
 
     def _on_loaded(self, key: str) -> None:
         self._notify_loaded(key)

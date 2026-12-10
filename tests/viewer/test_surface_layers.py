@@ -375,3 +375,48 @@ def test_a_freesurfer_mgz_label_map_loads_as_a_surface_roi(world):
     assert (rgba[labels == 0, 3] == 0).all() and (rgba[labels > 0, 3] > 0).all()
     one, three = rgba[labels == 1, :3], rgba[labels == 3, :3]
     assert (one == one[0]).all() and not (one[0] == three[0]).all()  # by identity
+
+
+def test_roi_edges_outline_over_the_surface_result_in_their_own_colours(world):
+    from fastfuncstuff.viewer.surfacelayers import label_outline
+    from fastfuncstuff.viewer.vocab import SetEdges, SetLayerVisible
+
+    s, tmp, d, f, t = world
+    labels = np.where(d[:, 2] > 0.6, 1, np.where(d[:, 2] < -0.6, 2, 0)).astype(np.int32)
+    for h in ("lh", "rh"):
+        nib.save(nib.MGHImage(labels[:, None, None], np.eye(4)), str(tmp / f"subj.{h}.ROIs.mgz"))
+    stats = s.load(str(tmp / "s.lh.func.gii"))
+    roi = s.load(str(tmp / "subj.lh.ROIs.mgz"))
+    solid, _ = s.surface_vertex_rgba("lh")
+    s.do(SetEdges(roi, True))
+    rgba, chosen = s.surface_vertex_rgba("lh")
+    assert chosen.key == stats  # the map underneath is shown again
+    on = label_outline(labels, s.surfaces.topology("lh").edges)
+    assert on.any() and not on[labels == 0].any()
+    # Off the borders, the stats layer's own colours, untouched by the ROIs.
+    s.do(SetLayerVisible(roi, False))
+    plain, _ = s.surface_vertex_rgba("lh")
+    np.testing.assert_array_equal(rgba[~on], plain[~on])
+    # On them, each region's ROI colour, as the solid ROI layer drew it.
+    np.testing.assert_array_equal(rgba[on, :3], solid[on, :3])
+    assert (rgba[on, 3] == 255).all()
+    assert not (rgba[on & (labels == 1), :3][0] == rgba[on & (labels == 2), :3][0]).all()
+
+
+def test_roi_edges_on_the_slices_keep_each_regions_colour(world):
+    from fastfuncstuff.viewer.compose import render_plane
+    from fastfuncstuff.viewer.state import Plane
+    from fastfuncstuff.viewer.vocab import SetEdges
+
+    s, tmp, d, f, t = world
+    labels = np.where(d[:, 2] > 0.6, 1, np.where(d[:, 2] < -0.6, 2, 0)).astype(np.int32)
+    for h in ("lh", "rh"):
+        nib.save(nib.MGHImage(labels[:, None, None], np.eye(4)), str(tmp / f"subj.{h}.ROIs.mgz"))
+    roi = s.load(str(tmp / "subj.lh.ROIs.mgz"))
+    filled = render_plane(s, Plane.CORONAL, solo_key=roi).rgba.cpu().numpy()
+    s.do(SetEdges(roi, True))
+    edged = render_plane(s, Plane.CORONAL, solo_key=roi).rgba.cpu().numpy()
+    drawn = edged[..., :3].any(-1)  # composited on black
+    assert drawn.any() and drawn.sum() < filled[..., :3].any(-1).sum()  # interiors clear
+    # Every edge pixel is a region's own colour, not a grey edge ramp.
+    np.testing.assert_array_equal(edged[drawn, :3], filled[drawn, :3])

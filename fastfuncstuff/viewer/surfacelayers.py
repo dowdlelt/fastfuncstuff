@@ -35,6 +35,7 @@ from fastfuncstuff.surface.statmap import SurfaceData, load_surface_data
 __all__ = [
     "SurfaceLayerData",
     "is_surface_path",
+    "label_outline",
     "open_surface_parts",
     "surface_clusterize",
     "vertex_rgba",
@@ -121,6 +122,19 @@ def open_surface_parts(path: str | Path, place) -> dict[str, SurfaceData]:
         if h2 is not None and h2 not in parts and other.values.shape[1] == data.values.shape[1]:
             parts[h2] = other
     return dict(sorted(parts.items()))
+
+
+def label_outline(labels: np.ndarray, edges: np.ndarray) -> np.ndarray:
+    """Vertices of a label map on a border: labelled, with a mesh neighbour labelled
+    otherwise (background included, so a lone region gets its rim). One ring wide,
+    on each side of a border between two regions."""
+    lab = np.rint(np.nan_to_num(np.asarray(labels, np.float64))).astype(np.int64)
+    a, b = edges[:, 0], edges[:, 1]
+    cut = lab[a] != lab[b]
+    on = np.zeros(lab.shape[0], bool)
+    on[a[cut]] = True
+    on[b[cut]] = True
+    return on & (lab > 0)
 
 
 def vertex_rgba(

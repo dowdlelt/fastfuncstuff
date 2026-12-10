@@ -245,7 +245,8 @@ def render_plane(
         # Display only: how the voxels are painted into the grid, never what
         # they are. session.resample_mode is the single place that is decided.
         how = _GRID_SAMPLE[session.resample_mode(layer)]
-        if layer.edges:
+        outline = layer.edges and layer.roi
+        if layer.edges and not outline:
             # Edges of a nearest-sampled coarse layer would trace the voxel
             # staircase rather than the anatomy.
             how = "bilinear"
@@ -256,6 +257,22 @@ def render_plane(
             volume, grid, layer.affine, plane, pos, view=view, mode=how, repair_nan=repair
         )
 
+        if outline:
+            # An ROI's edges keep each region's colour: borders compared with a map
+            # underneath must still say which region they belong to.
+            palette = session.roi_palette(layer.key, values.device)
+            if palette is not None:
+                rgb, _ = apply_label_colors(values, palette)
+                border = label_edges(values)
+                inside = plane_coverage(
+                    layer.shape, grid, layer.affine, plane, pos, view=view, device=values.device
+                )
+                if not bool(inside.all()):
+                    # The step to the zero outside the layer's field of view is no border.
+                    out = (~inside).to(values.dtype)[None, None]
+                    border &= F.max_pool2d(out, 3, stride=1, padding=1)[0, 0] == 0
+                stacked.append((rgb, border.to(rgb.dtype) * float(layer.opacity)))
+                continue
         if layer.edges:
             inside = plane_coverage(
                 layer.shape, grid, layer.affine, plane, pos, view=view, device=values.device
