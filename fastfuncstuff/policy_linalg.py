@@ -42,7 +42,14 @@ from fastfuncstuff.utils import cpu_if_mps, linalg_lstsq
 # iterative decompositions win early (eigh/svd/lstsq 1.5-2x at 5e5, 4-5x by
 # 1e7). Solves and Cholesky are a few k^3/3 flops per matrix and ATen already
 # threads some of them, so they need 3e7 to come out ahead, 1.5-4x past it.
-_SPLIT_MIN_WORK = {"eigh_batched": 5e5, "svd_batched": 5e5, "pinv": 5e5, "lstsq": 5e5, "qr": 1e7}
+_SPLIT_MIN_WORK = {
+    "eigh_batched": 5e5,
+    "eigh_batched_large": 5e5,
+    "svd_batched": 5e5,
+    "pinv": 5e5,
+    "lstsq": 5e5,
+    "qr": 1e7,
+}
 _SPLIT_MIN_WORK_DEFAULT = 3e7
 # torch 2.14.1's CPU batched LU (getrf: solve, inv, det, lu_*) hangs, after MKL
 # prints "Parameter 6 was incorrect on entry to DLASWP", once k > 128 and more
@@ -757,14 +764,23 @@ def lu_solve(lu, pivots, b, **kwargs):
     return _routed("lu", torch.linalg.lu_solve, lu, pivots, b, **kwargs)
 
 
+# A batch of matrices this small or smaller stays on Metal; larger ones go to the CPU's
+# lane split, which beat Metal from n = 32 up (see _MPS_CPU_OPS["eigh_batched_large"]).
+_EIGH_MPS_MAX_N = 16
+
+
+def _eigh_op(a: torch.Tensor) -> str:
+    if a.ndim <= 2:
+        return "eigh"
+    return "eigh_batched" if a.shape[-1] <= _EIGH_MPS_MAX_N else "eigh_batched_large"
+
+
 def eigh(a, *args, **kwargs):
-    op = "eigh_batched" if a.ndim > 2 else "eigh"
-    return _routed(op, torch.linalg.eigh, a, *args, **kwargs)
+    return _routed(_eigh_op(a), torch.linalg.eigh, a, *args, **kwargs)
 
 
 def eigvalsh(a, *args, **kwargs):
-    op = "eigh_batched" if a.ndim > 2 else "eigh"
-    return _routed(op, torch.linalg.eigvalsh, a, *args, **kwargs)
+    return _routed(_eigh_op(a), torch.linalg.eigvalsh, a, *args, **kwargs)
 
 
 def unique_rows(x, **kwargs):

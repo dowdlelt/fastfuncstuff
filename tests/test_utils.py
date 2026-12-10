@@ -524,12 +524,14 @@ class TestMPSPolicy:
     def test_batched_and_unbatched_eigh_disagree(self):
         """The split that makes the table worth having.
 
-        Unbatched eigh loses to the CPU; the batched case wins by 3.2x. One
-        'is eigh ok on MPS?' answer would be wrong for one of them.
+        Unbatched eigh loses to the CPU; a batch of tiny matrices wins on Metal
+        by up to 12x, and a batch of large ones loses by up to 8x. One 'is eigh ok
+        on MPS?' answer would be wrong for two of them.
         """
         mps = torch.device("mps")
         assert cpu_if_mps(mps, "eigh").type == "cpu"
         assert cpu_if_mps(mps, "eigh_batched").type == "mps"
+        assert cpu_if_mps(mps, "eigh_batched_large").type == "cpu"
 
     def test_every_reason_names_the_torch_it_was_measured_on(self):
         """A reason without a version is folklore; it must be re-checkable.
