@@ -316,6 +316,25 @@ def _filtered_basis(cols: list[np.ndarray], keep_bins: np.ndarray, n_t: int) -> 
     return torch.as_tensor(nuisance_basis(filt[:, alive]))
 
 
+#: 3dTproject's pseudo-inverse damping (compute_psinv, PSINV_EPS): 1/s becomes
+#: s / (s^2 + eps * s_max^2) on unit-norm columns.
+AFNI_PSINV_EPS = 1e-6
+
+
+def _damped_svd(cols: list[np.ndarray], rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Left singular vectors and singular values of ``cols`` on ``rows``, columns at unit
+    norm (3dTproject's scaling); nothing dropped, the damping decides what survives."""
+    from fastfuncstuff import policy_linalg as plinalg
+
+    mat = np.concatenate(cols, axis=1)[rows]
+    norms = np.linalg.norm(mat, axis=0)
+    mat = mat[:, norms > 0] / norms[norms > 0]
+    if mat.shape[1] == 0:
+        return np.zeros((rows.size, 0)), np.zeros(0)
+    u, sv, _ = plinalg.svd(torch.as_tensor(mat), full_matrices=False)
+    return u.numpy(), sv.numpy()
+
+
 def build_cleaner(
     nuisance_per_run: Sequence[Tensor | np.ndarray | None],
     run_starts: Sequence[int],
@@ -338,9 +357,17 @@ def build_cleaner(
     ``method``: ``auto`` uses the fft algorithm for every run that has a passband and
     no censored TR, regression otherwise; ``regression`` / ``fft`` force one (``fft``
     refuses a censored run). Both give the same residual and the same dof.
+
+    ``method="afni"`` reproduces 3dTproject instead of the projection it documents: one
+    regression on ``[nuisance | stopband sines]`` whose pseudo-inverse is damped
+    (:data:`AFNI_PSINV_EPS`, relative to the largest singular value over all runs, as in
+    its one matrix of block-diagonal runs). Where high-order polynomials and slow
+    stopband sines are nearly collinear (polort >= 5 on long runs) AFNI leaves part of
+    that drift in; this does too. For parity checks only; the exact projection is right.
+    Whole-series regressors are split per run here, so with them it is not exact parity.
     """
-    if method not in ("auto", "regression", "fft"):
-        raise ValueError(f"method must be auto, regression or fft, got {method!r}")
+    if method not in ("auto", "regression", "fft", "afni"):
+        raise ValueError(f"method must be auto, regression, fft or afni, got {method!r}")
     run_starts = list(run_starts)
     n_runs = len(run_starts)
     keep = np.ones(n_timepoints, bool) if keep is None else np.asarray(keep, bool).reshape(-1)
@@ -352,6 +379,7 @@ def build_cleaner(
         raise ValueError(f"{len(nuisance_per_run)} nuisance blocks for {n_runs} runs")
 
     run_cols, bases, ranks, free, masks = [], [], [], [], []
+    damped: list[tuple[int, np.ndarray, np.ndarray]] = []  # afni: (run, U, s) until s_max is known
     for r in range(n_runs):
         a = run_starts[r]
         b = run_starts[r + 1] if r + 1 < n_runs else n_timepoints
@@ -376,6 +404,20 @@ def build_cleaner(
             continue
 
         uncensored = local.size == n_r
+        if method == "afni":
+            nuis_cols = blocks[:-1] if passband is not None else blocks
+            free.append(int(_rank_safe_basis(nuis_cols, local).shape[1]) if nuis_cols else 0)
+            u, sv = _damped_svd(blocks, local)
+            if u.shape[1] >= local.size:
+                raise ValueError(
+                    f"run {r + 1}: {u.shape[1]} nuisance columns for {local.size} kept TRs "
+                    "leave nothing to correlate; lower -polort, narrow the stopband, or censor less"
+                )
+            damped.append((r, u, sv))
+            bases.append(torch.zeros(local.size, 0, dtype=torch.float64))  # filled below
+            ranks.append(int(u.shape[1]))  # 3dTproject's dof counts every column
+            masks.append(None)
+            continue
         if method == "fft" and passband is not None and not uncensored:
             raise ValueError(f"run {r + 1} has censored TRs; the fft algorithm needs whole runs")
         nuis_cols = blocks[:-1] if passband is not None else blocks
@@ -399,6 +441,12 @@ def build_cleaner(
             )
         bases.append(q)
         ranks.append(rank)
+    if damped:
+        # A psinv_damped(A) = U diag(s^2 / (s^2 + eps s_max^2)) U^T: a weighted basis.
+        s_max = max(float(sv.max(initial=0.0)) for _, _, sv in damped)
+        for r, u, sv in damped:
+            w = sv**2 / (sv**2 + AFNI_PSINV_EPS * s_max**2) if s_max > 0 else np.zeros_like(sv)
+            bases[r] = torch.as_tensor(u * np.sqrt(w))
     return Cleaner(
         keep=keep, run_cols=run_cols, bases=bases, ranks=ranks, band_free_ranks=free,
         band_masks=masks,

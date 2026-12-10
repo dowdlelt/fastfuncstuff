@@ -79,6 +79,26 @@ def test_cleaner_drops_collinear_columns():
     assert cl.ranks == [2]
 
 
+def test_afni_recipe_is_3dtproject_damped_psinv_and_exact_is_not():
+    """3dTproject's compute_psinv on unit-norm columns, written out: the afni recipe must
+    reproduce it, and at polort 6 on a long fast run it must differ from the exact
+    projection (that gap is the bench's tproject deviation; 3dTproject matched to 0.0)."""
+    rng = np.random.default_rng(1)
+    n, tr = 1200, 0.25
+    a = np.concatenate([_legendre(n, 6), stopband_regressors(n, tr, 0.01, 0.1)], axis=1)
+    y = rng.standard_normal((4, n)) + 40.0 * _legendre(n, 6)[:, 1:].sum(1)
+    an = a / np.linalg.norm(a, axis=0)
+    u, sv, vt = np.linalg.svd(an, full_matrices=False)
+    pinv_damped = vt.T @ np.diag(sv / (sv**2 + 1e-6 * sv.max() ** 2)) @ u.T
+    expect = y - (an @ (pinv_damped @ y.T)).T
+    ya = torch.as_tensor(y, dtype=torch.float32)
+    afni = build_cleaner([_legendre(n, 6)], [0], n, tr=tr, passband=(0.01, 0.1), method="afni")
+    exact = build_cleaner([_legendre(n, 6)], [0], n, tr=tr, passband=(0.01, 0.1))
+    np.testing.assert_allclose(afni.apply(ya).numpy(), expect, atol=2e-3)
+    gap = np.abs(exact.apply(ya).numpy() - expect).max()
+    assert gap > 0.05, gap  # damping leaves drift in that the exact projection removes
+
+
 # -- matrices -------------------------------------------------------------------------
 
 

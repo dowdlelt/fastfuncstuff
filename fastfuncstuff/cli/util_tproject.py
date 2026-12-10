@@ -124,6 +124,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "projected out (3dTproject -passband, bin for bin). FTOP 0 = highpass only.\n"
         "Costs two dof per removed frequency.",
     )
+    cl.add_argument(
+        "-recipe",
+        choices=["exact", "afni"],
+        default="exact",
+        help="exact: the projection I - A pinv(A) that 3dTproject documents.\n"
+        "afni: what 3dTproject computes, its damped pseudo-inverse, which leaves part of\n"
+        "the drift in when high polort and slow stopband sines are nearly collinear\n"
+        "(polort >= 5 on long runs). For matching AFNI output only; slower (no FFT route).",
+    )
     add_device_arg(p)
     p.add_argument("-quiet", action="store_true", help="Suppress progress output.")
     return p
@@ -229,6 +238,7 @@ def _run(args, verbose: bool) -> int:
     cleaner = build_cleaner(
         nuis.per_run, run_starts, n_t, keep=keep, tr=loaded.tr,
         passband=tuple(args.passband) if args.passband else None,
+        method="afni" if args.recipe == "afni" else "auto",
     )  # fmt: skip
     _say(
         verbose,
