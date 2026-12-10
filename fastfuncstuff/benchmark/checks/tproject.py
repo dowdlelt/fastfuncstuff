@@ -7,6 +7,11 @@ the resting-state cleaning most pipelines run. The passband is where the two
 implementations differ most (3dTproject projects sines and cosines; ffs zeros FFT bins
 of an uncensored run and projects the band-filtered drift, an exact identity), so it is
 the part worth testing across every acquisition.
+
+Parity is judged with ``-recipe afni`` (3dTproject's damped pseudo-inverse); the default
+exact projection is the one timed, and its agreement is kept as ``*_exact``: at polort >= 5
+on long runs AFNI leaves drift in that the exact projection removes, so there the default
+differs from 3dTproject on purpose.
 """
 
 from __future__ import annotations
@@ -92,11 +97,17 @@ class TprojectCheck(Check):
             # few % of sd in the quietest voxels (8% at r 0.99999 on TASKFORCE rest).
             Metric("reference.max_abs_diff_rel", "Max |Δ| / voxel sd", better="lower"),
             Metric("reference.sd_ratio_median", "Residual sd, ffs / 3dTproject (median)"),
+            Metric("reference.voxel_r_p01_exact",
+                   "Default (exact projection): voxel r with 3dTproject, 1st percentile",
+                   better="higher"),
+            Metric("reference.sd_ratio_median_exact",
+                   "Default (exact projection): residual sd, ffs / 3dTproject (median)"),
         ),
         speedup=(("ffs", "ref"),),
         difficulty=("reference.n_voxel_trs", "masked voxels x TRs"),
         code=("fastfuncstuff.cli.util_tproject", "fastfuncstuff.connectivity.prep",
               "fastfuncstuff.benchmark.checks.tproject"),
+        since="c30fac3e",  # parity on -recipe afni; older runs compared the exact default
     )  # fmt: skip
 
     def unit_inputs(self, files, index):
@@ -162,6 +173,16 @@ class TprojectCheck(Check):
         )  # fmt: skip
         res.timings.append(("ffs", device.split(",")[0], t_ffs, ffs_threads(device)))
         res.artifacts += [(ffs_out, "regenerable"), (log, "keep")]
+        afni_out = ffs_dir / "clean_afni.nii.gz"
+        if self.with_reference:  # the parity arm: 3dTproject's own (damped) arithmetic
+            timed(
+                [sys.executable, "-m", "fastfuncstuff.cli.util_tproject", "-input", src,
+                 "-mask", str(mask), "-tr", f"{tr:g}", "-polort", str(polort),
+                 "-passband", *band, "-recipe", "afni", "-prefix", str(afni_out),
+                 "-device", device, "-quiet"],
+                work, log, timeout_s=self.timeout_s,
+            )  # fmt: skip
+            res.artifacts.append((afni_out, "regenerable"))
 
         metrics: dict[str, float | None] = {
             "n_mask_voxels": float(n_mask),
@@ -178,10 +199,13 @@ class TprojectCheck(Check):
                 arr = np.asarray(img.dataobj, dtype=np.float32)
                 return arr.reshape(-1, arr.shape[-1], order="F")[flat]
 
-            metrics.update(voxel_agreement(rows(ref_out), rows(ffs_out)))
+            ref_rows = rows(ref_out)
+            metrics.update(voxel_agreement(ref_rows, rows(afni_out)))
+            exact = voxel_agreement(ref_rows, rows(ffs_out))
+            metrics.update({f"{k}_exact": v for k, v in exact.items()})
         res.metrics["reference"] = metrics
         res.provenance["ffs"] = {
             "tool": "ffs_util_tproject", **ffs_version(), "device": device,
-            "polort": polort, "passband": list(PASSBAND),
+            "polort": polort, "passband": list(PASSBAND), "parity_recipe": "afni",
         }  # fmt: skip
         return res
