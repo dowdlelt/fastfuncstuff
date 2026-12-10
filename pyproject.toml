@@ -129,6 +129,7 @@ pyr = "fastfuncstuff.cli.viewer:main"
 ffs_viewer = "fastfuncstuff.cli.viewer:main"  # old name, kept
 ffs_dataviz = "fastfuncstuff.cli.dataviz:main"
 ffs_nordic = "fastfuncstuff.cli.nordic:main"
+ffs_otalign = "fastfuncstuff.cli.otalign:main"
 ffs_pathfinder = "fastfuncstuff.cli.pathfinder:main"
 ffs_pyrf = "fastfuncstuff.cli.pyrf:main"
 ffs_gradients = "fastfuncstuff.cli.gradients:main"
