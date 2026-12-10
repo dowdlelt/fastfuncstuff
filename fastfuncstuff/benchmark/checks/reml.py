@@ -300,6 +300,14 @@ class RemlCheck(Check):
         if not self.reuse_prepared(work, mean, mask):
             timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(mean), str(image)], work, log)
             timed(["3dAutomask", "-overwrite", "-prefix", str(mask), str(mean)], work, log)
+        # Scored only where the series varies: a voxel constant all run (saturated at
+        # 4095 on ds001555) has no signal, and both tools' statistics there are noise.
+        # max - min, not -stdev: 3dTstat detrends first, leaving float noise on a constant.
+        sd, scored = work / "range.nii.gz", work / "scored_mask.nii.gz"
+        timed(["3dTstat", "-overwrite", "-max", "-min", "-prefix", str(sd), str(image)],
+              work, log)  # fmt: skip
+        timed(["3dcalc", "-overwrite", "-a", str(mask), "-b", f"{sd}[0]", "-c", f"{sd}[1]",
+               "-expr", "step(a)*step(b-c)", "-prefix", str(scored)], work, log)  # fmt: skip
         if model:
             stim = self._model_stim_args(model, key, events, image, tr, tdir)
         else:
@@ -354,10 +362,12 @@ class RemlCheck(Check):
                 out = work / side
                 # Paired by label: an -events bucket orders its bricks its own way.
                 stats = {
-                    b: compare_glm_buckets(ref / f"{b}.nii.gz", out / f"{b}.nii.gz", mask)
+                    b: compare_glm_buckets(ref / f"{b}.nii.gz", out / f"{b}.nii.gz", scored)
                     for b in ("ols", "reml")
                 }
-                var = compare_bucket_volumes(ref / "var.nii.gz", out / "var.nii.gz", mask_path=mask)
+                var = compare_bucket_volumes(
+                    ref / "var.nii.gz", out / "var.nii.gz", mask_path=scored
+                )
                 vr = {
                     n: e["r"]
                     for n, e in zip(("a", "b", "lambda", "stdev"), var["per_brick"], strict=False)
@@ -395,7 +405,8 @@ class RemlCheck(Check):
         res.artifacts.append((mean, "regenerable"))
         for d in (work / s for s in designs):
             res.artifacts += [(d / f, "keep") for f in ("ols.nii.gz", "reml.nii.gz", "var.nii.gz")]
-        res.artifacts += [(mask, "keep"), (xmat, "keep"), (log, "keep")]
+        res.artifacts += [(mask, "keep"), (scored, "keep"), (xmat, "keep"), (log, "keep")]
+        res.artifacts.append((sd, "regenerable"))
         res.artifacts += [(p, "keep") for p in sorted(tdir.glob("*.1D"))]
         res.provenance["ffs"] = {
             "tool": "ffs_reml", **ffs_version(), "variants": FFS_VARIANTS,
@@ -403,6 +414,7 @@ class RemlCheck(Check):
         }  # fmt: skip
         res.provenance["inputs_prep"] = {
             "scaling": "none (series as acquired); mask = 3dAutomask of the 3dTstat mean",
+            "scored": "mask voxels whose series is not constant (3dTstat max > min)",
             "conditions": {k: len(v) for k, v in conds.items()},
             "event_columns": event_columns(events.read_text().splitlines()[0].split("\t"), cols),
             "stimulus_model": model,
