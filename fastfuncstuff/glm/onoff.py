@@ -31,7 +31,7 @@ def onoff_r2(
     # The data stay float32: after the nuisance projection they are centred, and float32
     # sums over a run are good to ~1e-6 in R²; a float64 copy cost 9 s of CPU on 720k voxels.
     dt = data.dtype if data.dtype in (torch.float32, torch.float64) else torch.float32
-    reg = regressor.reshape(-1).to(dev).to(dt)
+    reg = regressor.reshape(-1).to(dt).to(dev)
     bounds = list(run_starts) + [n_tp]
     xs, qs = [], []
     for r, nuis in enumerate(nuisance_per_run):

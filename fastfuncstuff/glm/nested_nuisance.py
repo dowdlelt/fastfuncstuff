@@ -81,17 +81,17 @@ def betas_over_nested_nuisance(
                 bases[r] = torch.cat([bases[r], q[:, None]], 1)
                 xq = X[sl].T @ q
                 A = A - torch.outer(xq, xq)
-                added.append((sl, xq.to(dev).to(dt), q.to(dev).to(dt)))
+                added.append((sl, xq.to(dt).to(dev), q.to(dt).to(dev)))
         L, info = plinalg.cholesky_ex(A)
         if int(info) != 0:
             return None
         diag = L.diagonal()
         if float((diag.max() / diag.min()) ** 2) > COND_MAX:
             return None
-        steps.append((plinalg.cholesky_inverse(L)[:n_out].to(dev).to(dt), added))
+        steps.append((plinalg.cholesky_inverse(L)[:n_out].to(dt).to(dev), added))
 
     # Data side, in voxel chunks: one big product, then rank-one updates per count.
-    X0d = X0.to(dev).to(dt)
+    X0d = X0.to(dt).to(dev)
     k = X.shape[1]
     chunk = estimate_chunk_size(n_vox, n_tp, k, device=dev, operation="glm", verbose=False)
     # Pinned when computing on a GPU: one non-blocking copy per count and chunk, instead of

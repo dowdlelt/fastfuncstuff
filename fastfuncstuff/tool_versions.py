@@ -30,7 +30,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_decompose": "2.0.0",  # 2.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_deconvolve": "1.0.1",  # 1.0.1: LORO -cv_metric corr/corr2/sse scored as COD
     "ffs_denoisatorial": "1.0.0",
-    "ffs_denoise": "4.0.1",  # 4.0: short runs lost 2 directions to zero-padded drift before PCA; no TF32 on CUDA
+    "ffs_denoise": "4.0.2",  # 4.0: short runs lost 2 directions to zero-padded drift before PCA; no TF32 on CUDA
     "ffs_design_spec": "1.0.0",
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.0",  # 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
