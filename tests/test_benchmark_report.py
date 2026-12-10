@@ -423,6 +423,10 @@ def test_since_ages_runs_before_a_check_argument_change(tmp_path, monkeypatch):
     wl.close()
     monkeypatch.setattr(R, "code_changed", lambda old, new, files: False)
     monkeypatch.setattr(R, "contains", lambda sha, since: sha == "afterfix")
+    from fastfuncstuff import tool_versions as TV
+
+    # Pin the version so only ``since`` ages runs: these toy runs record none (1.0.0).
+    monkeypatch.setitem(TV.TOOL_VERSIONS, "ffs_allineate", "1.0.0")
     code = ("fastfuncstuff.cli.allineate",)
     _, df, tim = load_check(root, "toy", code, since="fixsha")
     assert list(df.unit_id) == [ids[1]] and set(tim.unit_id) == {ids[1]}
