@@ -356,3 +356,22 @@ def test_unticking_the_selected_surface_layer_hands_the_surface_to_the_next(worl
     # token a 3-D window recolours on has changed with it.
     assert s.surface_vertex_rgba("lh")[1].key == below
     assert s.surface_display_token("lh") != before
+
+
+def test_a_freesurfer_mgz_label_map_loads_as_a_surface_roi(world):
+    # freeview writes a drawn label map as an (N, 1, 1) .mgz per hemisphere;
+    # read as a volume it was a one-voxel-wide strip.
+    s, tmp, d, f, t = world
+    labels = np.where(d[:, 2] > 0.8, 1, np.where(d[:, 2] < -0.8, 3, 0)).astype(np.int32)
+    for h in ("lh", "rh"):
+        img = nib.MGHImage(labels[:, None, None], np.eye(4))
+        nib.save(img, str(tmp / f"subj.{h}.ROIs.mgz"))
+    key = s.load(str(tmp / "subj.lh.ROIs.mgz"))
+    layer = s.state.layers.get(key)
+    assert layer.source == "surface:lh,rh" and layer.roi
+    assert s.roi_set(key).indices == (1, 3)
+    rgba, chosen = s.surface_vertex_rgba("rh")
+    assert chosen.key == key
+    assert (rgba[labels == 0, 3] == 0).all() and (rgba[labels > 0, 3] > 0).all()
+    one, three = rgba[labels == 1, :3], rgba[labels == 3, :3]
+    assert (one == one[0]).all() and not (one[0] == three[0]).all()  # by identity

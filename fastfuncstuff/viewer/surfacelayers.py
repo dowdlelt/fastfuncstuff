@@ -44,7 +44,11 @@ _HEMI_TOKEN = re.compile(r"(?<=[._\-])(lh|rh)(?=[._\-])")
 
 
 def is_surface_path(path: str | Path) -> bool:
+    from fastfuncstuff.surface.statmap import is_vertex_mgh
+
     name = str(path).split("[")[0].lower()
+    if name.endswith((".mgz", ".mgh")):
+        return is_vertex_mgh(path)
     return name.endswith(".gii") and not name.endswith(".surf.gii")
 
 
@@ -119,22 +123,31 @@ def open_surface_parts(path: str | Path, place) -> dict[str, SurfaceData]:
     return dict(sorted(parts.items()))
 
 
-def vertex_rgba(layer, values: np.ndarray, stat: np.ndarray, keep: np.ndarray | None, device=None):
+def vertex_rgba(
+    layer, values: np.ndarray, stat: np.ndarray, keep: np.ndarray | None, device=None, palette=None
+):
     """``(V, 4)`` uint8 colours of one hemisphere: :func:`layer_rgba` on its vertices."""
-    return layer_rgba(layer, values, stat, keep, device)
+    return layer_rgba(layer, values, stat, keep, device, palette)
 
 
 def layer_rgba(
-    layer, values: np.ndarray, stat: np.ndarray, keep: np.ndarray | None = None, device=None
+    layer,
+    values: np.ndarray,
+    stat: np.ndarray,
+    keep: np.ndarray | None = None,
+    device=None,
+    palette=None,
 ):
     """``(..., 4)`` uint8 colours of any array of a layer's values, as
     :func:`viewer.compose.render_plane` colours a plane: the layer's LUT, range,
     sign mode, threshold and alpha ramp, then any cut (``keep``). Values exactly 0
     or NaN (off cortex, off a patch) stay clear. Shared by the surface window's
-    vertices and CHEDI's overlays, so a threshold reads the same everywhere."""
+    vertices and CHEDI's overlays, so a threshold reads the same everywhere.
+    With a ``palette`` (an ROI layer's, by label value) colours are by identity,
+    as the slices draw it, and range and threshold do not apply."""
     import torch
 
-    from fastfuncstuff.viewer.colormap import apply_colormap, threshold_alpha
+    from fastfuncstuff.viewer.colormap import apply_colormap, apply_label_colors, threshold_alpha
     from fastfuncstuff.viewer.compose import cached_lut
 
     dev = device or torch.device("cpu")
@@ -143,18 +156,24 @@ def layer_rgba(
     finite = np.isfinite(raw)
     v = torch.as_tensor(np.where(finite, raw, 0.0), device=dev)
     s = torch.as_tensor(np.nan_to_num(np.asarray(stat, np.float32).reshape(-1)), device=dev)
-    lo = layer.range_lo if layer.range_lo is not None else 0.0
-    hi = layer.range_hi if layer.range_hi is not None else 1.0
-    rgb = apply_colormap(
-        v,
-        lut=cached_lut(layer.colormap, dev, reverse=layer.colormap_reversed),
-        lo=float(lo),
-        hi=float(hi),
-        sign_mode=layer.sign_mode,
-        n_panes=layer.n_panes,
-    )
-    alpha = threshold_alpha(s, layer.threshold, mode=layer.alpha_mode, sign_mode=layer.sign_mode)
-    alpha = alpha * float(layer.opacity) * (v != 0).to(alpha.dtype)
+    if palette is not None:
+        rgb, alpha = apply_label_colors(v, palette.to(dev))
+        alpha = alpha * float(layer.opacity)
+    else:
+        lo = layer.range_lo if layer.range_lo is not None else 0.0
+        hi = layer.range_hi if layer.range_hi is not None else 1.0
+        rgb = apply_colormap(
+            v,
+            lut=cached_lut(layer.colormap, dev, reverse=layer.colormap_reversed),
+            lo=float(lo),
+            hi=float(hi),
+            sign_mode=layer.sign_mode,
+            n_panes=layer.n_panes,
+        )
+        alpha = threshold_alpha(
+            s, layer.threshold, mode=layer.alpha_mode, sign_mode=layer.sign_mode
+        )
+        alpha = alpha * float(layer.opacity) * (v != 0).to(alpha.dtype)
     alpha = alpha * torch.as_tensor(finite, device=dev).to(alpha.dtype)
     if keep is not None:
         cut = np.asarray(keep, bool).reshape(-1)

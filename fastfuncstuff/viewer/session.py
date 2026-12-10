@@ -481,6 +481,11 @@ class ViewerSession:
         stats = dict(first.stat)
         values0 = np.concatenate([d.values[:, 0] for d in parts.values()])
         lo, hi = derive_range(values0[values0 != 0] if np.any(values0 != 0) else values0)
+        # A label map drawn on the surface (freeview, a FreeSurfer .mgz overlay)
+        # lands as an ROI layer, as an atlas volume does.
+        labels = not first.stat and looks_like_labels(
+            np.concatenate([d.values for d in parts.values()])
+        )
         return Layer(
             key=key,
             name=name,
@@ -494,6 +499,8 @@ class ViewerSession:
             source="surface:" + ",".join(parts),
             range_lo=lo,
             range_hi=hi,
+            integer_labels=labels,
+            roi=labels and sld.n_volumes == 1,
         )
 
     def _adopt_data_mesh(self, path) -> bool:
@@ -613,7 +620,8 @@ class ViewerSession:
         keep = None
         if any(chosen.key in m for m in self._display_masks.values()) and hemi in sld.clusters:
             keep = ~sld.clusters[hemi][1]
-        return vertex_rgba(chosen, values, stat, keep), chosen
+        palette = self.roi_palette(chosen.key, torch.device("cpu")) if chosen.roi else None
+        return vertex_rgba(chosen, values, stat, keep, palette=palette), chosen
 
     def _on_loaded(self, key: str) -> None:
         self._notify_loaded(key)

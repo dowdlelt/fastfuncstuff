@@ -25,6 +25,7 @@ __all__ = [
     "SurfaceData",
     "cluster_area_threshold",
     "data_colors",
+    "is_vertex_mgh",
     "load_surface_data",
     "stat_threshold",
     "surviving_clusters",
@@ -66,9 +67,40 @@ class SurfaceData:
         return 0
 
 
+def is_vertex_mgh(path: str | os.PathLike) -> bool:
+    """Whether a ``.mgz``/``.mgh`` is per-vertex data, by its header alone.
+
+    FreeSurfer stores a surface overlay (``mri_surf2surf``, ``mris_preproc``, a
+    label map drawn in freeview) as an (N, 1, 1[, T]) volume; a real volume is
+    never one voxel thick in two directions.
+    """
+    from nibabel.filebasedimages import ImageFileError
+    from nibabel.freesurfer.mghformat import MGHImage
+
+    name = os.fspath(path).split("[")[0]
+    if not name.lower().endswith((".mgz", ".mgh")):
+        return False
+    try:
+        shape = MGHImage.from_filename(name).shape
+    except (OSError, ValueError, ImageFileError):
+        return False
+    return len(shape) >= 3 and shape[1] == 1 and shape[2] == 1 and shape[0] > 1
+
+
+def _load_vertex_mgh(path: str | os.PathLike) -> SurfaceData:
+    from nibabel.freesurfer.mghformat import MGHImage
+
+    data = np.asarray(MGHImage.from_filename(os.fspath(path)).dataobj, np.float32)
+    values = data.reshape(data.shape[0], -1)
+    k = values.shape[1]
+    return SurfaceData(os.fspath(path), values, [f"#{i}" for i in range(k)])
+
+
 def load_surface_data(path: str | os.PathLike) -> SurfaceData:
     import nibabel as nib
 
+    if os.fspath(path).lower().endswith((".mgz", ".mgh")):
+        return _load_vertex_mgh(path)
     img = nib.load(os.fspath(path))
     assert isinstance(img, nib.gifti.GiftiImage)
     cols, labels, stat = [], [], {}
