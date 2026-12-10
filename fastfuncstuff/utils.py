@@ -252,8 +252,15 @@ _MPS_CPU_OPS: dict[str, str] = {
     "solve": "torch 2.14: (500,500) 2.45 ms vs 0.56 ms CPU (4.3x slower); (12,12)x(12,5000) "
     "3.4x; batched (5000,6,6) 3.2x",
     "pinv": "torch 2.14: (1000,150) 4.4 ms vs 3.0 ms CPU (1.5x slower); batched (50,150,150) 141x",
-    "eigh": "torch 2.14: (500,500) 9.0 ms vs 7.9 ms CPU (1.15x slower); the "
-    "*batched* case is 3.2x faster on MPS -- use op 'eigh_batched' for that",
+    "eigh": "torch 2.14: (500,500) 9.0 ms vs 7.9 ms CPU (1.15x slower); a batch of "
+    "small matrices wins on MPS -- op 'eigh_batched' (n <= 16) for that",
+    # Against the CPU's lane split (policy_linalg._cpu_batch_split), copies both ways
+    # included. Past 32 KB a matrix no longer fits Metal's threadgroup memory and torch
+    # falls back to the CPU itself, serially, skipping the lanes: ffs_nordic's (512,90,90)
+    # complex grams spent 95 of a 120 s run there, against 68 s for the whole tool on CPU.
+    "eigh_batched_large": "torch 2.14 M4 Max, batched eigvalsh/eigh, MPS vs routed CPU: "
+    "(200,64,64) 8.8 vs 2.7 ms (3.2x) / 8.9 vs 5.8; (1000,32,32) 5.1 vs 3.1 / tie; "
+    "complex64 (512,90,90) 90 vs 12.5 (7x); (300,230,230) 632 vs 82 (7.7x)",
     # The hand-rolled separable gather (wsinc5/cubic/quintic/heptic), not
     # grid_sample -- which stays on Metal and wins by 4-6x. This one is
     # launch-bound on Metal: ~105-120 ms whatever the output size, while the CPU
@@ -302,7 +309,9 @@ _MPS_CPU_OPS: dict[str, str] = {
 #   grid_sample 3-D   17.5x forward, 2.7x forward+backward -- new in 2.14, and
 #                     the single biggest win for registration/warping. Before
 #                     2.14 this fell back to the CPU and *lost* (0.68x).
-#   eigh (batched)    3.2x on (200,64,64)
+#   eigh (batched)    small matrices only (n <= 16, policy_linalg._EIGH_MPS_MAX_N):
+#                     (5000,3,3) 9-12x, (5000,8,8) 1.4-2.6x, (2000,16,16) tie-1.7x;
+#                     past that the CPU lane split wins (eigh_batched_large)
 #   rfft              13x        elementwise   3.8x
 #   complex64 fft+ifft  5-12x at (300,20k-100k), matches the CPU to 6e-7; complex
 #                     matmul 1.6-6x there, and loses only below ~(300,2000), a
@@ -1190,6 +1199,20 @@ def invalid_voxel_mask(data: torch.Tensor, run_starts: list[int] | None = None) 
             bad |= block[:, start:end].eq(0).all(dim=1)
         invalid[first:last] = bad
     return invalid
+
+
+def std_any(x: torch.Tensor) -> torch.Tensor:
+    """Unbiased standard deviation of all of *x*, real or complex, as a real scalar.
+
+    For complex *x* this is MATLAB's ``std``, ``sqrt(sum|x - mean|^2 / (n-1))``, taken as
+    ``sqrt(var(re) + var(im))``. torch 2.14's ``std``/``var`` of a complex tensor on MPS
+    return a complex number ~40x too small at every size (they average ``(x - mean)^2``,
+    not its modulus), which zeroed NORDIC's threshold on Metal; the split form is exact
+    on every device.
+    """
+    if x.is_complex():
+        return torch.sqrt(torch.var(x.real) + torch.var(x.imag))
+    return torch.std(x)
 
 
 def zero_non_finite_(x: torch.Tensor) -> int:

@@ -111,8 +111,8 @@ def residual_stats(
     voxels = np.asarray(voxels, np.int64)
     nv = voxels.size
     chunk = estimate_chunk_size(nv, n, max(q_full.shape[1], 1), dev, operation="glm")
-    qd = torch.from_numpy(q_drift).to(dev).to(torch.float32)
-    qf = torch.from_numpy(q_full).to(dev).to(torch.float32)
+    qd = torch.from_numpy(q_drift).to(dev, torch.float32)
+    qf = torch.from_numpy(q_full).to(dev, torch.float32)
     rows_t = torch.from_numpy(rows).to(dev)
     onehot = torch.zeros(n, n_runs, device=dev, dtype=torch.float32)
     onehot[torch.arange(n, device=dev), torch.from_numpy(run_id).to(dev)] = 1.0
@@ -122,7 +122,7 @@ def residual_stats(
     for a in range(0, nv, chunk):
         idx = voxels[a : a + chunk]
         # (voxels, time) -> kept time points; the gather is the only host copy.
-        y = torch.from_numpy(np.ascontiguousarray(flat[idx])).to(dev).to(torch.float32)
+        y = torch.from_numpy(np.ascontiguousarray(flat[idx])).to(dev, torch.float32)
         y = y[:, rows_t]
         mean[a : a + chunk] = y.mean(1).cpu().numpy()
         for k, q in enumerate((qd, qf)):

@@ -291,3 +291,15 @@ def test_cuda_batched_svd_routed_to_cpu_returns_on_cuda_and_matches():
     p = pl.pinv(a)
     assert p.device.type == "cuda"
     torch.testing.assert_close(p, torch.linalg.pinv(a.cpu()).cuda(), rtol=1e-8, atol=1e-10)
+
+
+def test_batched_eigh_routes_by_matrix_size():
+    # NORDIC's (512,90,90) complex grams stayed on Metal under one 'batched eigh
+    # wins' rule, where torch fell back to the CPU serially: 95 s of a 120 s run,
+    # against 68 s for the whole tool on the CPU's lane split.
+    from fastfuncstuff.utils import cpu_if_mps
+
+    mps = torch.device("mps")
+    where = {n: cpu_if_mps(mps, P._eigh_op(torch.empty(4, n, n))).type for n in (3, 16, 17, 90)}
+    assert where == {3: "mps", 16: "mps", 17: "cpu", 90: "cpu"}
+    assert cpu_if_mps(mps, P._eigh_op(torch.empty(90, 90))).type == "cpu"

@@ -242,7 +242,7 @@ def compute(
     for i in range(0, n_vox, step):
         if progress is not None:
             progress(0.05 + 0.9 * i / n_vox, "spectra")
-        staged = torch.as_tensor(rows[i : i + step]).to(device).to(torch.float32)
+        staged = torch.as_tensor(rows[i : i + step]).to(device, torch.float32)
         mean[i : i + step] = staged.mean(dim=1).cpu().numpy()
         c = staged - (staged @ q) @ q.T
         psd[i : i + step] = (

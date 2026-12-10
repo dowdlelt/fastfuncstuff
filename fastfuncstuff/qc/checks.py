@@ -432,7 +432,7 @@ def _slice_moments(x, dev) -> tuple:
     mean = torch.empty(x.shape[1:], dtype=torch.float32)
     std = torch.zeros_like(mean)
     for z in range(nz):
-        s = x[:, z].to(dev).to(torch.float32).reshape(nt, -1)
+        s = x[:, z].to(dev, torch.float32).reshape(nt, -1)
         m = s.mean(0)
         c = s - m
         if q is not None:
@@ -456,7 +456,7 @@ def _masked_traces(x, mask: np.ndarray, dev) -> tuple[np.ndarray, np.ndarray]:
     for z in range(nz):
         if not bool(sel[z].any()):
             continue
-        s = x[:, z].reshape(nt, -1)[:, sel[z]].to(dev).to(torch.float32)
+        s = x[:, z].reshape(nt, -1)[:, sel[z]].to(dev, torch.float32)
         gsum += s.sum(1, dtype=torch.float64)
         if nt > 1:
             dsq += (s[1:] - s[:-1]).pow(2).sum(1, dtype=torch.float64)

@@ -44,7 +44,7 @@ from fastfuncstuff.memory import (
     nordic_llr_host_batch,
     plan_nordic_llr_memory,
 )
-from fastfuncstuff.utils import linalg_device, zero_non_finite_
+from fastfuncstuff.utils import linalg_device, std_any, zero_non_finite_
 
 # ---------------------------------------------------------------------------
 # Public dataclasses
@@ -1920,7 +1920,7 @@ def _prepare_echo(
         if nv.numel() == 0:
             measured_noise = 1.0
         else:
-            measured_noise = float(torch.std(nv).real.item())
+            measured_noise = float(std_any(nv).item())
         del noise_vol
     else:
         measured_noise = 1.0

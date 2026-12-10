@@ -4050,14 +4050,14 @@ def _common_scores(
     coords_mm = points_xyz * torch.tensor(ctx.base_voxdims, dtype=torch.float32, device=device)
     blokset = assign_bloks_points(coords_mm, ctx.bloktype, ctx.blokrad_mm, device=device)
     cost_fn = _batched_sampled_cost(
-        source.to(device).to(torch.float32),
+        source.to(device, torch.float32),
         points_xyz,
         setup.base[z, y, x],
         w[z, y, x],
         blokset,
         ctx,
     )
-    stacked = torch.stack([m.to(device).to(torch.float32) for m in matrices])
+    stacked = torch.stack([m.to(device, torch.float32) for m in matrices])
     with torch.no_grad():
         return [float(c) for c in cost_fn(stacked).cpu()]
 

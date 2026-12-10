@@ -157,7 +157,7 @@ def efc_embedding(
         g = g - torch.outer(s, s) / n_edges
     lam, vec = plinalg.eigh(g)
     keep = lam > tol * float(lam.max().clamp_min(1e-300))
-    w = (vec[:, keep] * lam[keep].sqrt()).to(z.device).to(torch.float32)
+    w = (vec[:, keep] * lam[keep].sqrt()).to(z.device, torch.float32)
     out = torch.empty(n_edges, int(keep.sum()), dtype=torch.float32, device=z.device)
     for pos, block in edge_blocks(z, max_bytes):
         out[pos : pos + block.shape[0]] = _unit(block) @ w

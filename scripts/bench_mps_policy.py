@@ -91,6 +91,10 @@ CASES: dict[str, tuple[str, object]] = {
         lambda d, t: lambda A=_build((1, 500, 500), d, t, spd=True)[0]: torch.linalg.eigh(A),
     ),
     "eigh_batched": (
+        "eigh batched (5000,8,8)",
+        lambda d, t: lambda A=_build((5000, 8, 8), d, t, spd=True): torch.linalg.eigh(A),
+    ),
+    "eigh_batched_large": (
         "eigh batched (200,64,64)",
         lambda d, t: lambda A=_build((200, 64, 64), d, t, spd=True): torch.linalg.eigh(A),
     ),

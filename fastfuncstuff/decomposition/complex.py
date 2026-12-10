@@ -159,10 +159,10 @@ def _complex_svd_gram(
         idx = torch.argsort(evals, descending=True)[:k]
         evals_k = evals[idx].clamp_min(0.0)
         s = torch.sqrt(evals_k)
-        u_k = evecs[:, idx].to(dev).to(cdtype)  # (T, K)
+        u_k = evecs[:, idx].to(dev, cdtype)  # (T, K)
         # V^H = diag(1/s) @ U^H @ Z_tf  (K, F)
         inv_s = torch.where(s > 1e-12, 1.0 / s.clamp_min(1e-12), torch.zeros_like(s))
-        vh_k = inv_s.to(dev).to(cdtype).unsqueeze(1) * (u_k.conj().T @ z_tf)
+        vh_k = inv_s.to(dev, cdtype).unsqueeze(1) * (u_k.conj().T @ z_tf)
         return u_k, s.cpu().to(torch.float64), vh_k, max(total_var, 1e-30)
 
     # Tall case (T > F): form G = Z^H @ Z (F x F).
@@ -181,10 +181,10 @@ def _complex_svd_gram(
     idx = torch.argsort(evals, descending=True)[:k]
     evals_k = evals[idx].clamp_min(0.0)
     s = torch.sqrt(evals_k)
-    v_k = evecs[:, idx].to(dev).to(cdtype)  # (F, K)
+    v_k = evecs[:, idx].to(dev, cdtype)  # (F, K)
     vh_k = v_k.conj().T
     inv_s = torch.where(s > 1e-12, 1.0 / s.clamp_min(1e-12), torch.zeros_like(s))
-    u_k = (z_tf @ v_k) * inv_s.to(dev).to(cdtype).unsqueeze(0)
+    u_k = (z_tf @ v_k) * inv_s.to(dev, cdtype).unsqueeze(0)
     return u_k, s.cpu().to(torch.float64), vh_k, max(total_var, 1e-30)
 
 
@@ -538,7 +538,7 @@ def fit_tica(
     u, s_cpu, vh, total_var = _complex_svd_gram(x_tf.to(torch.complex64), k_pca)
     u_r = u.real  # (T, k_pca), orthonormal columns -> whitened temporal coordinates!
     vh_r = vh.real  # (k_pca, F)
-    s_r = s_cpu.to(dev).to(torch.float32)
+    s_r = s_cpu.to(dev, torch.float32)
 
     # Symmetrized lagged covariance in whitened space across runs (no cross-run bleed).
     lin_dev = linalg_device(dev)
@@ -559,7 +559,7 @@ def fit_tica(
     # Sort by absolute autocorrelation (largest slow modes first).
     idx = torch.argsort(evals.abs(), descending=True)[:k_out]
     evals_k = evals[idx].cpu().numpy()
-    q_k = evecs[:, idx].to(dev).to(torch.float32)  # (k_pca, K)
+    q_k = evecs[:, idx].to(dev, torch.float32)  # (k_pca, K)
 
     scores_tk = u_r @ q_k * math.sqrt(float(n_t))  # (T, K)
     loadings_kf = (q_k.T * s_r.unsqueeze(0)) @ vh_r / math.sqrt(float(n_t))  # (K, F)
