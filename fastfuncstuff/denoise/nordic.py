@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -747,6 +748,17 @@ def _llr_denoise(
     else:
         use_eigh = False
 
+    # Partial eigensolve: only the pairs above the cut below which every weight is
+    # zero (policy_linalg.eigh_above). Not for MP, whose cut is read off the whole
+    # spectrum, nor -retain_dof, which can keep components under the threshold.
+    use_subset = use_eigh and return_recon and dof_floor == 0 and threshold_mode != "mp"
+    if threshold_mode == "optimal":
+        subset_cut = (noise_sigma * (math.sqrt(M) + math.sqrt(N))) ** 2
+    else:
+        subset_cut = threshold_value**2
+    # A little under, so a value on the edge is returned and the weights decide it.
+    subset_cut *= 1.0 - 1e-4
+
     if verbose:
         method_name = "eigh (Gram)" if use_eigh else "svd"
         print(f"  Decomp method: {method_name}  (patch {M}×{N}, ratio {M / N:.1f})")
@@ -782,10 +794,8 @@ def _llr_denoise(
     snr_flat = snr_weight.reshape(-1)
     ones_BM = torch.ones(svd_batch_size * M, device=device)
 
-    for batch_start in range(0, total, svd_batch_size):
-        B = min(svd_batch_size, total - batch_start)
-
-        # --- Extract patches via 3D advanced indexing (no contiguous copy) ---
+    def _extract(batch_start: int, B: int) -> torch.Tensor:
+        """Patches (B, M, nt) on `device`, by 3-D advanced indexing (no contiguous copy)."""
         bx = corner_xs[batch_start : batch_start + B]  # (B,) CPU
         by = corner_ys[batch_start : batch_start + B]
         bz = corner_zs[batch_start : batch_start + B]
@@ -794,8 +804,14 @@ def _llr_denoise(
         yi = (by[:, None] + dy[None, :]).to(data_dev)
         zi = (bz[:, None] + dz[None, :]).to(data_dev)
         mats = data[xi, yi, zi, :]  # (B, M, nt) — on data_dev
-        if cross_device:
-            mats = mats.to(device)
+        return mats.to(device) if cross_device else mats
+
+    def _start(batch_start: int, B: int):
+        """Extract and decompose one batch. Returns ``(queued, [payload])``: a finished
+        batch, or a queued partial eigensolve for :func:`_finish`. The payload sits in
+        a one-item list so the generator below can hand it on without its frame
+        keeping the patches alive."""
+        mats = _extract(batch_start, B)
         if do_task:
             # Captured before the decomposition consumes `mats`: air patches would
             # otherwise dominate the FDR denominator with perfect null behaviour.
@@ -805,36 +821,99 @@ def _llr_denoise(
         b_corners_flat = corners_flat[batch_start : batch_start + B]
         flat_b = (b_corners_flat[:, None] + local_offsets_flat[None, :]).reshape(-1).to(device)
 
-        # ---- Decomposition ----
+        V = u = s = vh = None
         if use_eigh:
             # Gram-matrix eigendecomposition: eigh(X^H X) gives
             # eigenvalues = σ² (ascending) and eigenvectors = right
             # singular vectors V.  Cheaper than full SVD when M >> N
             # because the Gram is only (N×N) vs the (M×N) patch matrix.
             G = mats.mH @ mats  # (B, N, N) — cuBLAS batched matmul
+            if use_subset and plinalg.eigh_above_native(G):
+                # Only the pairs that can be kept: every weight is zero at or under
+                # `subset_cut`, so nothing else reaches the reconstruction. The few
+                # diagnostics that read discarded values use trace(G) instead --
+                # float64 on the host: Metal has none, and the discarded energy is
+                # the trace minus the kept eigenvalues, a difference of large numbers.
+                g_trace = torch.diagonal(G, dim1=-2, dim2=-1).real.to("cpu").to(torch.float64)
+                job = plinalg.EighAbove(G, subset_cut)
+                del G, mats
+                return True, [(batch_start, B, flat_b, g_trace.sum(-1), job)]
             if return_recon:
                 eigvals, V = plinalg.eigh(G)  # ascending
                 del G
                 # Keep mats alive for projection-based reconstruction
             else:
                 eigvals = plinalg.eigvalsh(G)  # ascending, no eigvecs
-                del G, mats
+                del G
+                mats = None
             # Flip to descending order (SVD convention)
             s0 = torch.sqrt(torch.clamp(eigvals.flip(1), min=0))  # (B, K)
             del eigvals
-            if return_recon:
+            if V is not None:
                 V = V.flip(2)  # columns now match descending eigenvalue order
+        elif return_recon:
+            # Full SVD needed for reconstruction
+            u, s, vh = plinalg.svd(mats, full_matrices=False)
+            mats = None
+            s0 = s.abs()  # (B, K)
         else:
-            if return_recon:
-                # Full SVD needed for reconstruction
-                u, s, vh = plinalg.svd(mats, full_matrices=False)
-                del mats
-                s0 = s.abs()  # (B, K)
-            else:
-                # G-factor pass: only need singular values → ~2× faster
-                s0 = plinalg.svdvals(mats).abs()  # (B, K)
-                del mats
+            # G-factor pass: only need singular values → ~2× faster
+            s0 = plinalg.svdvals(mats).abs()  # (B, K)
+            mats = None
+        out = (batch_start, B, flat_b, mats, s0, V, u, s, vh, False, None, None)
+        del mats, s0, V, u, s, vh
+        return False, [out]
 
+    def _finish(item):
+        """A queued batch's result, with its patches extracted again for the
+        reconstruction: a gather costs milliseconds, where holding every queued
+        batch's patches would multiply the memory the guard planned for."""
+        batch_start, B, flat_b, g_trace, job = item
+        eigvals_kept, V, n_returned = job.result()
+        s0 = torch.sqrt(torch.clamp(eigvals_kept, min=0))  # (B, kmax) descending
+        del eigvals_kept
+        mats = _extract(batch_start, B)
+        return (batch_start, B, flat_b, mats, s0, V, None, None, None, True, g_trace, n_returned)
+
+    # Partial eigensolves run on the CPU lanes while this thread goes on to the next
+    # batch's Grams on Metal, and a batch is finished only once enough later work is
+    # queued to keep every lane busy. Batches still finish in order, so the scatter
+    # below sums them in the same order as an unpipelined run.
+    lanes = max(1, torch.get_num_threads())
+
+    def _decomposed():
+        pending: deque = deque()
+        queued = 0
+        for batch_start in range(0, total, svd_batch_size):
+            B = min(svd_batch_size, total - batch_start)
+            is_queued, box = _start(batch_start, B)
+            if not is_queued:
+                while pending:
+                    yield _finish(pending.popleft())
+                yield box.pop()
+                continue
+            pending.append(box.pop())
+            queued += B
+            while pending and queued - pending[0][1] >= lanes:
+                queued -= pending[0][1]
+                yield _finish(pending.popleft())
+        while pending:
+            yield _finish(pending.popleft())
+
+    for (
+        batch_start,
+        B,
+        flat_b,
+        mats,
+        s0,
+        V,
+        u,
+        s,
+        vh,
+        subset_batch,
+        g_trace,
+        n_returned,
+    ) in _decomposed():
         # ---- Threshold / weight computation (fully vectorized) ----
         # All modes produce float `weights` (B, K) in [0, 1]:
         #   binary (mp/nordic): 0 or 1
@@ -859,6 +938,9 @@ def _llr_denoise(
             )
 
         n_kept = (weights > 0).sum(dim=1)  # (B,) — number of non-zero weight components
+        if subset_batch:
+            # s0 holds only the returned pairs, so count the rest from K.
+            idx_removed_vec = (K - n_kept).float()
 
         # -retain_dof: force-keep the top `dof_floor` components on any patch that
         # would keep fewer (the kept set is a descending prefix, so extending it
@@ -940,6 +1022,16 @@ def _llr_denoise(
         s0_boundary = s0.gather(1, boundary_idx).squeeze(1)  # (B,)
         s0_boundary = torch.clamp(s0_boundary, min=1e-8)
         snr_w_vec = s0[:, 0] / s0_boundary  # (B,)
+        if subset_batch:
+            # Everything not returned was removed whole: its energy is what the
+            # trace holds beyond the returned eigenvalues.
+            returned = (s0.cpu().double() ** 2).sum(dim=1)
+            rest = torch.clamp(g_trace - returned, min=0.0)
+            e_rem_vec = torch.sqrt(e_rem_vec.cpu().double() ** 2 + rest).float().to(device)
+            # A patch with nothing returned divides its top value by itself.
+            empty = (n_returned == 0).to(device)
+            snr_w_vec = torch.where(empty, (g_trace > 0).float().to(device), snr_w_vec)
+            del g_trace, n_returned
 
         del s0, s0_removed, weights
 

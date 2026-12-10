@@ -1,6 +1,7 @@
 """Tests for NORDIC-style denoising module."""
 
 import json
+import math
 from pathlib import Path
 
 import nibabel as nib
@@ -1428,3 +1429,48 @@ def test_magnitude_phase_to_host_matches_whole_volume():
     magn_only, none = _magnitude_phase_to_host(ref, want_phase=False)
     assert none is None
     np.testing.assert_array_equal(magn_only, magn)
+
+
+@pytest.mark.parametrize("mode", ["nordic", "optimal"])
+def test_llr_partial_eigensolve_matches_full(monkeypatch, mode):
+    """The partial eigensolve (only pairs above the cut, Accelerate) must give the
+    full solve's reconstruction and every diagnostic map: the discarded energy is
+    rebuilt from trace(G), the components-removed count from K, and an all-noise
+    patch's SNR weight from its own top value. Off a Mac both runs take the full
+    solve and agree trivially."""
+    import fastfuncstuff.policy_linalg as P
+
+    g = torch.Generator().manual_seed(0)
+    nx, ny, nz, nt = 12, 12, 8, 130  # nt >= policy_linalg._EVR_MIN_N
+    t = torch.linspace(0, 1, nt)
+    signal = torch.stack([torch.sin(2 * torch.pi * f * t) for f in (2, 5, 9)])  # (3, nt)
+    loads = torch.randn(nx * ny * nz, 3, generator=g) * 30
+    loads[: nx * ny * 2] = 0  # two slabs of pure noise: patches with nothing kept
+    noise = torch.randn(nx * ny * nz, nt, 2, generator=g)
+    vol = (loads @ signal).to(torch.complex64) + torch.complex(noise[..., 0], noise[..., 1])
+    vol = vol.reshape(nx, ny, nz, nt)
+    # Complex noise with unit real and imaginary parts: sigma = sqrt(2). The cut sits
+    # clear of the bulk edge, where float32 solvers may legitimately split a borderline
+    # component differently.
+    sigma = math.sqrt(2)
+    thr = 1.5 * sigma * (math.sqrt(343) + math.sqrt(nt))
+    kw = dict(
+        kernel_size=(7, 7, 7),
+        patch_overlap=2,
+        threshold_mode=mode,
+        threshold_value=thr,
+        noise_sigma=sigma if mode == "optimal" else 0.0,
+        verbose=False,
+        decomp_method="eigh",
+        device=torch.device("cpu"),
+    )
+    rec_sub, st_sub = _llr_denoise(vol, **kw)
+    monkeypatch.setattr(P, "_EVR_MIN_N", 10**9)
+    rec_full, st_full = _llr_denoise(vol, **kw)
+    torch.testing.assert_close(
+        rec_sub, rec_full, rtol=1e-4, atol=1e-4 * rec_full.abs().max().item()
+    )
+    for name in ("threshold_map", "noise_map", "energy_removed", "snr_weight", "weight"):
+        torch.testing.assert_close(
+            getattr(st_sub, name), getattr(st_full, name), rtol=1e-4, atol=1e-4, msg=name
+        )

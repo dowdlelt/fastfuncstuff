@@ -783,6 +783,112 @@ def eigvalsh(a, *args, **kwargs):
     return _routed(_eigh_op(a), torch.linalg.eigvalsh, a, *args, **kwargs)
 
 
+# Below this the per-matrix ctypes call costs more than the vectors it saves: complex64,
+# 30% kept, M4 Max ten lanes -- n = 90 0.8x the routed eigh, 200 1.2x, 400 1.6x,
+# 800 2.0x, 1769 5.4x.
+_EVR_MIN_N = 128
+
+
+def eigh_above_native(a: torch.Tensor) -> bool:
+    """Whether :func:`eigh_above` takes the partial LAPACK solve for ``a`` rather than
+    a full :func:`eigh`; callers that keep a full-solve path use it to pick one."""
+    from fastfuncstuff import lapack_evr
+
+    return (
+        a.shape[-1] >= _EVR_MIN_N
+        and cpu_if_mps(a.device, _eigh_op(a)).type == "cpu"
+        and not torch.compiler.is_compiling()
+        and not (a.requires_grad and torch.is_grad_enabled())
+        and lapack_evr.available(a.dtype)
+    )
+
+
+class EighAbove:
+    """A queued :func:`eigh_above`; :meth:`result` waits for it.
+
+    Submitting only queues the per-matrix solves on the lane pool, so the caller's
+    thread is free -- NORDIC computes the next batch's Grams on Metal meanwhile, and
+    queued batches keep every lane busy even when memory allows a batch smaller than
+    the lane count. Only the thread that submitted may call :meth:`result`: it moves
+    the answer back to the input's device, and Metal aborts the process when a second
+    thread enters it.
+    """
+
+    def __init__(self, a: torch.Tensor, vl: float):
+        from fastfuncstuff import lapack_evr
+
+        self._batch = a.shape[:-2]
+        self._n = a.shape[-1]
+        self._home = a.device
+        self._dtype = a.dtype
+        flat = a.reshape(-1, self._n, self._n)
+        self._done = None
+        self._futures = None
+        self._pairs = None
+        if not eigh_above_native(a):
+            self._done = self._full_eigh(flat, vl)
+            return
+        mats = flat.detach().to("cpu").resolve_conj().numpy()
+        if torch.get_num_threads() > 1 and len(mats) > 1 and not getattr(_in_lane, "active", False):
+            pool = _lane_pool(torch.get_num_threads())
+            self._futures = [pool.submit(lapack_evr.eigh_above, m, vl) for m in mats]
+        else:
+            self._pairs = [lapack_evr.eigh_above(m, vl) for m in mats]
+
+    @staticmethod
+    def _full_eigh(flat, vl):
+        w_all, v_all = eigh(flat)
+        w_all, v_all = w_all.flip(-1), v_all.flip(-1)
+        keep = w_all > vl
+        counts = keep.sum(-1)
+        kmax = max(1, int(counts.max())) if flat.shape[0] else 1
+        mask = keep[:, :kmax]
+        return w_all[:, :kmax] * mask, v_all[:, :, :kmax] * mask[:, None, :], counts
+
+    def result(self):
+        if self._done is None:
+            pairs = [f.result() for f in self._futures] if self._futures else self._pairs
+            assert pairs is not None
+            n = self._n
+            counts = torch.tensor([len(w) for w, _ in pairs], dtype=torch.long)
+            kmax = max(1, int(counts.max())) if pairs else 1
+            real = torch.empty((), dtype=self._dtype).real.dtype
+            w_out = torch.zeros(len(pairs), kmax, dtype=real)
+            v_out = torch.zeros(len(pairs), n, kmax, dtype=self._dtype)
+            for i, (w, v) in enumerate(pairs):
+                k = len(w)
+                if k:
+                    w_out[i, :k] = torch.from_numpy(w[::-1].copy())
+                    v_out[i, :, :k] = torch.from_numpy(v[:, ::-1].copy())
+            home = self._home
+            self._done = (w_out.to(home), v_out.to(home), counts.to(home))
+            self._futures = self._pairs = None
+        w_out, v_out, counts = self._done
+        kmax = w_out.shape[-1]
+        return (
+            w_out.reshape(*self._batch, kmax),
+            v_out.reshape(*self._batch, self._n, kmax),
+            counts.reshape(self._batch),
+        )
+
+
+def eigh_above(a: torch.Tensor, vl: float):
+    """Eigenpairs of each Hermitian matrix in ``a`` (..., n, n) with eigenvalue > ``vl``.
+
+    Returns ``(w, v, k)`` on ``a``'s device: ``w`` (..., kmax) *descending*, ``v``
+    (..., n, kmax) the matching vectors, ``k`` (...,) how many each matrix has; past
+    its own ``k`` a matrix's ``w`` and ``v`` are zero. ``kmax`` is the largest ``k``
+    (at least 1, so slicing stays shaped).
+
+    Where the solve runs on the CPU and Accelerate is present (:mod:`lapack_evr`) it
+    computes only the wanted vectors, one matrix per lane; that is 2x less work per
+    matrix and, unlike Accelerate's full ``eigh``, scales over the cores. Elsewhere
+    it is :func:`eigh` followed by the same selection. :class:`EighAbove` is the
+    same call queued, for a caller with other work to do meanwhile.
+    """
+    return EighAbove(a, vl).result()
+
+
 def unique_rows(x, **kwargs):
     """``torch.unique(x, dim=0, ...)``. The plain 1-D unique is 5x faster on Metal; this is 770x slower."""
     return _routed("unique_rows", torch.unique, x, dim=0, **kwargs)
