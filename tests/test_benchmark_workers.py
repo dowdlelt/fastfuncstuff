@@ -526,3 +526,20 @@ def test_governor_stops_the_biggest_worker_and_sets_its_unit_aside(tmp_path, mon
         for p in sleepers:
             p.kill()
             p.wait()
+
+
+def test_report_finds_host_sets_ingested_with_a_relative_path(tmp_path, monkeypatch):
+    """Bug of record (12-10): 7 host sets (epyc7, epyc16, mac8-11) were stored with a
+    path relative to the bench root and the report, run from elsewhere, skipped them all."""
+    from fastfuncstuff.benchmark.report import worklist_files
+
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    Worklist(root / "hosts" / "epyc16-x" / "worklist.sqlite").close()
+    wl.db.execute(
+        "INSERT INTO hostsets VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("x", "epyc16", "hosts/epyc16-x", None, None, 0, 0, 0.0),
+    )
+    wl.db.commit()
+    monkeypatch.chdir(tmp_path)
+    assert [h for h, _ in worklist_files(root)] == ["local", "epyc16"]

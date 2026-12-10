@@ -126,6 +126,14 @@ def _read_db(path: Path, check: str, host: str) -> tuple[pd.DataFrame, pd.DataFr
     return units, tim
 
 
+def hostset_dir(root: Path, path: str) -> Path:
+    """A host set's directory as stored by -ingest. Older ingests could store it
+    relative (to the bench root they were run in); resolving that against the cwd
+    silently dropped every such set from the report when run from elsewhere."""
+    p = Path(path)
+    return p if p.is_absolute() else Path(root) / p
+
+
 def worklist_files(root: Path) -> list[tuple[str, Path]]:
     """('local', main worklist) then every ingested host set, by its label."""
     root = Path(root)
@@ -137,7 +145,7 @@ def worklist_files(root: Path) -> list[tuple[str, Path]]:
         rows = []
     finally:
         db.close()
-    out += [(label, Path(p) / "worklist.sqlite") for label, p in rows]
+    out += [(label, hostset_dir(root, p) / "worklist.sqlite") for label, p in rows]
     return [(h, p) for h, p in out if p.exists()]
 
 

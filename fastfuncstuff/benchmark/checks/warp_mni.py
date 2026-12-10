@@ -569,7 +569,9 @@ def cohort_units(wl, root: Path, dataset: str, exclude_hosts: tuple[str, ...] = 
 
     q = ("SELECT id, finished_at FROM units WHERE check_name='warp_mni' AND dataset=?"
          " AND status='done'")  # fmt: skip
-    roots = [Path(root)] + [Path(h["path"]) for h in wl.db.execute(
+    from ..report import hostset_dir
+
+    roots = [Path(root)] + [hostset_dir(root, h["path"]) for h in wl.db.execute(
         "SELECT label, path FROM hostsets ORDER BY ingested_at") if h["label"] not in exclude_hosts]  # fmt: skip
     best: dict[int, tuple[float, Path]] = {}
     for r in roots:

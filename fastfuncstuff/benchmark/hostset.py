@@ -286,7 +286,7 @@ def ingest(wl: Worklist, root: Path, src: Path) -> Path:
         (
             hid,
             label,
-            str(dest),
+            str(Path(dest).resolve()),
             host.get("hostname"),
             host.get("cpu_model"),
             counts.get("done", 0),
