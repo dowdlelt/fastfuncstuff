@@ -2424,8 +2424,12 @@ def estimate_motion_pass(
     max_iter: int = 23,
     verbose: bool = False,
     valid: list[Tensor] | None = None,
+    voxel_sizes: tuple[float, float, float] | None = None,
 ) -> None:
     """One block-coordinate rigid-motion update (topup ``--estmov`` at one level).
+
+    ``voxel_sizes`` (vz, vy, vx) mm makes the motion rigid in mm, not in voxel
+    index units, which on anisotropic voxels is a rotation plus stretch and shear.
 
     Reuses the project's Gauss-Newton WLS rigid registration (:mod:`fastfuncstuff.processing.
     ffs_moco`) on the FIELD-CORRECTED images -- the only well-posed place to register an
@@ -2441,12 +2445,12 @@ def estimate_motion_pass(
     from .affine import (
         _build_homo_coords,
         identity_params,
-        params_to_matrix,
     )
     from .ffs_moco import (
         MocoConfig,
         _gram_normal_eq,
         _shear_resample_fn,
+        centered_rigid_p2m,
         compute_derivative_images,
         gauss_newton_rigid,
     )
@@ -2468,8 +2472,12 @@ def estimate_motion_pass(
     # Four 1-D shears match ffs_moco's rigid path and stay off _separable_resample_3d's
     # torch.compile gate: under standard's stiff coarse lambda the pair stays distorted and
     # gauss_newton_rigid runs ~22 iterations, which previously tripped CPU inductor compiles.
+    vs_xyz = None if voxel_sizes is None else (voxel_sizes[2], voxel_sizes[1], voxel_sizes[0])
+    p2m, p2m_b = centered_rigid_p2m(shape, vs_xyz)
     with no_gather_compile():
-        derivs = compute_derivative_images(base, device, use_shear=True)  # (6, N)
+        derivs = compute_derivative_images(
+            base, device, use_shear=True, p2m_batched_fn=p2m_b
+        )  # (6, N)
     WJ = weight_flat[None] * derivs  # (6, N) — broadcast weight across the 6 rows
     JtWJ = _gram_normal_eq(WJ, device)  # (6, 6), float64 on cuda/cpu
     coords = _build_homo_coords(shape, device, rdt)
@@ -2494,8 +2502,9 @@ def estimate_motion_pass(
                 mcfg,
                 coords=coords,
                 resample_fn=_shear_resample_fn,
+                p2m_fn=p2m,
             )
-            matrix = _drop_pe_center_translation(params_to_matrix(params), shape, sc.pe_axis)
+            matrix = _drop_pe_center_translation(p2m(params), shape, sc.pe_axis)
             # Bake into the (possibly float64) distorted data via a float32 resample, cast back.
             sc.data = _shear_resample_fn(sc.data.to(rdt), matrix, coords, interp, shape).to(
                 sc.data.dtype
@@ -2790,6 +2799,7 @@ def run_blipflip(
                 interp=motion_interp,
                 verbose=progress,
                 valid=valid,
+                voxel_sizes=voxel_sizes,
             )
             if recorder is not None:
                 recorder.set_images([sc.data for sc in work], offset=offset)  # type: ignore[arg-type]

@@ -691,6 +691,38 @@ def test_estmov_takes_moved_out_of_slab_voxels_out_of_the_cost():
     assert not (m & lost).any()
 
 
+def test_motion_is_rigid_in_mm_on_anisotropic_voxels():
+    """Bug of record (12-10): the motion pass rotated in voxel index units, so on
+    1x1x3 mm voxels a pitch came back as rotation plus stretch and shear."""
+    from fastfuncstuff.processing.affine import (
+        _build_homo_coords,
+        identity_params,
+        resample_affine_fast,
+    )
+    from fastfuncstuff.processing.ffs_moco import centered_rigid_p2m
+
+    true, _, readout = _make_textured()
+    shape = tuple(true.shape)
+    vox_zyx = (3.0, 1.0, 1.0)
+    p2m, _ = centered_rigid_p2m(shape, vox_zyx[::-1])
+    p = identity_params()
+    p[4] = 4.0  # degrees about x: mixes y (1 mm) and z (3 mm)
+    coords = _build_homo_coords(shape, true.device, true.dtype)
+    moved = resample_affine_fast(true, p2m(p), coords, "cubic", shape)
+    work = [
+        T.ScanSpec(true.clone(), pe_axis=0, sign=+1.0, readout=readout),
+        T.ScanSpec(moved, pe_axis=0, sign=-1.0, readout=readout),
+    ]
+    mats = [torch.eye(4) for _ in work]
+    T.estimate_motion_pass(work, torch.zeros_like(true), 0, mats, voxel_sizes=vox_zyx)
+
+    D = torch.diag(torch.tensor(vox_zyx[::-1]))
+    L = D @ mats[1][:3, :3] @ torch.linalg.inv(D)
+    torch.testing.assert_close(L @ L.T, torch.eye(3), atol=2e-3, rtol=0)
+    angle = float(torch.rad2deg(torch.atan2(L[2, 1], L[1, 1])))
+    assert abs(abs(angle) - 4.0) < 0.3
+
+
 def test_padding_skips_all_zero_edge_planes():
     """A reversed-PE recon's empty edge line must not be dragged into the image."""
     v = torch.tensor([1, 2, 3, 4, 5, 0], dtype=torch.float32).reshape(1, 6, 1)  # empty last plane
