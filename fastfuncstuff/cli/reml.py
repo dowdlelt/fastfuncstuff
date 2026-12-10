@@ -3824,10 +3824,13 @@ def main():
         n_rows = n_voxels if prefilter is None else int(prefilter.sum())
 
         guard_acc = None
-        if guard_enabled:
-            from fastfuncstuff.glm.missing import RunValidityAccumulator
+        const_acc = None  # -no_guard still drops voxels constant in every run
+        from fastfuncstuff.glm.missing import RunValidityAccumulator
 
+        if guard_enabled:
             guard_acc = RunValidityAccumulator(n_rows, len(run_starts))
+        else:
+            const_acc = RunValidityAccumulator(n_rows, len(run_starts))
 
         def _per_run(run_data, run_idx):
             # Guard first: it must read the run RAW. Blurring here would smear
@@ -3835,6 +3838,8 @@ def main():
             # signature that a mid-run dropout is detected by.
             if guard_acc is not None:
                 guard_acc.observe_run(run_data, run_idx)
+            if const_acc is not None:
+                const_acc.observe_run(run_data, run_idx)
             # -blur_to_fwhm blurs after the load instead: its kernel is chosen on
             # the residuals of the whole, still unblurred, dataset.
             if args.do_blur is not None or surface_smoother is not None:
@@ -3852,7 +3857,11 @@ def main():
             drop_first=trim.drop_first,
             drop_last=trim.drop_last,
             per_run_fn=_per_run
-            if (guard_acc is not None or (args.do_blur is not None or surface_smoother is not None))
+            if (
+                guard_acc is not None
+                or const_acc is not None
+                or (args.do_blur is not None or surface_smoother is not None)
+            )
             else None,
             mask_flat=prefilter,
             mask_before_fn=prefilter is not None,
@@ -3927,6 +3936,33 @@ def main():
             guard_keep = keep
             guard_affine = affine
             guard_header = nifti_header
+
+        # A voxel constant in every run has no signal left after each run's
+        # baseline: its residual is zero and any statistic is rounding noise
+        # (ds001555: voxels saturated at 4095 gave t = -4.4). Unusable whatever
+        # -no_guard says, so it leaves the mask and its outputs are 0.
+        if const_acc is not None:
+            dead = const_acc.constant.all(dim=1)
+            if prefilter is not None:
+                full = torch.zeros(n_voxels, dtype=torch.bool)
+                full[torch.from_numpy(prefilter)] = dead
+                dead = full
+            in_mask = (
+                torch.from_numpy((load_nifti(args.mask).get_fdata() > 0).reshape(-1))
+                if args.mask
+                else torch.ones(n_voxels, dtype=torch.bool)
+            )
+            n_dead = int((dead & in_mask).sum())
+            if n_dead:
+                print(
+                    f"  ⚠️  {n_dead:,} in-mask voxel(s) are constant in every run "
+                    "(e.g. saturated); they carry no signal and are written as 0"
+                )
+                keep_vol = (in_mask & ~dead).reshape(*volume_shape).numpy().astype(np.float32)
+                const_tmpdir = tempfile.mkdtemp(prefix="ffs_reml_const_")
+                const_mask_path = str(Path(const_tmpdir) / "nonconstant_mask.nii.gz")
+                save_nifti(keep_vol, const_mask_path, affine=affine)
+                args.mask = const_mask_path
 
         if args.blur_to_fwhm is not None or args.blur_to_tsnr is not None:
             print("  Blur TO a target: master = OLS residuals of the unblurred data")

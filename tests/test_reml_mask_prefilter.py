@@ -70,3 +70,24 @@ def test_mask_only_load_matches_the_full_grid_path(tmp_path, missing):
     assert not fast[~mask].any() and not full[~mask].any()
     # The guard still sees the in-mask voxel run 2 lost: dropped, or kept to refit.
     assert bool(fast[DEAD].any()) == bool(missing)
+
+
+SATURATED = (0, 2, 0)  # in the mask, pinned at the 12-bit maximum in both runs
+
+
+@pytest.mark.parametrize("extra", [[], ["-save_tsnr", "tsnr"]])
+def test_no_guard_still_zeroes_voxels_constant_in_every_run(tmp_path, extra):
+    """Bug of record (12-10, ds001555): under -no_guard a voxel saturated at 4095
+    for the whole run got a t of -4.4 from rounding noise. It carries no signal,
+    so it is written as 0 on both load paths; the run-2 dropout stays (that one
+    is the optional guard's call)."""
+    paths, events, mask = _write(tmp_path)
+    for p in paths:
+        img = nib.load(p)
+        arr = np.asanyarray(img.dataobj).copy()
+        arr[SATURATED] = 4095.0
+        nib.save(nib.Nifti1Image(arr, img.affine, img.header), p)
+    out, bucket = _reml(tmp_path, paths, events, "ng", "-no_guard", *extra)
+    assert "constant in every run" in out
+    assert not bucket[SATURATED].any()
+    assert bucket[DEAD].any()

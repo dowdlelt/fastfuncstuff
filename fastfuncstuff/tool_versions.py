@@ -70,7 +70,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qc_table": "1.0.0",
     "ffs_qwarp": "1.0.0",
     "ffs_rbr": "1.0.0",
-    "ffs_reml": "1.0.3",
+    "ffs_reml": "2.0.0",  # 2.0: voxels constant in every run written as 0 even under -no_guard
     "ffs_ridge": "3.0.1",
     "ffs_single": "3.1.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_sauna": "1.0.0",
