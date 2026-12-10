@@ -32,6 +32,11 @@ from fastfuncstuff.waves.plots import (
     plot_neural_field_fit,
     plot_wave_helmholtz_summary,
 )
+from fastfuncstuff.waves.preprocess import (
+    extract_nifti_tr,
+    preprocess_surface_timeseries,
+    project_volume_to_ribbon,
+)
 
 __all__ = [
     "CotangentLaplacian",
@@ -47,13 +52,16 @@ __all__ = [
     "compute_mode_r2_curve",
     "compute_phase_velocity",
     "detect_critical_points",
+    "extract_nifti_tr",
     "fit_neural_field",
     "helmholtz_hodge_decompose",
     "hilbert_phase",
     "plot_eigenmode_dispersion",
     "plot_neural_field_fit",
     "plot_wave_helmholtz_summary",
+    "preprocess_surface_timeseries",
     "project_eigenmodes",
+    "project_volume_to_ribbon",
     "reconstruct_from_eigenmodes",
     "simulate_neural_field",
 ]

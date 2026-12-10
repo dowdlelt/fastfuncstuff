@@ -279,3 +279,130 @@ def test_plots_and_cli_demo_render_outputs(tmp_path):
     assert len(fig1.axes) >= 3
     assert len(fig2.axes) >= 4
     assert len(fig3.axes) >= 4
+
+
+def test_preprocess_surface_timeseries_detrend_bandpass_and_mask():
+    """Detrending + zero-phase FFT bandpass suppresses drift/out-of-band and zeroes masked vertices."""
+    from fastfuncstuff.waves.preprocess import preprocess_surface_timeseries
+
+    tr = 0.8
+    n_time = 128
+    t = np.arange(n_time, dtype=np.float64) * tr
+    u = np.linspace(-1.0, 1.0, n_time)
+
+    # Vertex 0: quadratic drift + 0.06 Hz in-band wave + 0.45 Hz out-of-band noise
+    # Vertex 1: pure constant (zero variance)
+    # Vertex 2: medial wall (masked out)
+    in_band = np.sin(2.0 * np.pi * 0.06 * t)
+    out_band = 2.0 * np.sin(2.0 * np.pi * 0.45 * t)
+    drift = 50.0 + 4.0 * u + 3.0 * (u**2)
+
+    raw = np.vstack([drift + in_band + out_band, np.full(n_time, 100.0), 10.0 + in_band]).astype(
+        np.float32
+    )
+    cortex_mask = np.array([True, True, False], dtype=bool)
+
+    clean = preprocess_surface_timeseries(
+        raw, tr=tr, detrend_order=2, fmin=0.02, fmax=0.15, cortex_mask=cortex_mask, device=CPU
+    )
+    assert clean.shape == raw.shape
+    assert np.all(np.isfinite(clean))
+    # Constant and medial-wall vertices are exact zeros.
+    np.testing.assert_array_equal(clean[1], 0.0)
+    np.testing.assert_array_equal(clean[2], 0.0)
+    # Vertex 0 recovers the 0.06 Hz in-band sinusoid accurately and removes drift & 0.45 Hz.
+    corr = float(np.corrcoef(clean[0], in_band)[0, 1])
+    assert corr > 0.98
+    assert abs(float(np.mean(clean[0]))) < 1e-4
+
+
+def test_cli_volume_to_ribbon_auto_tr_and_bandpass(tmp_path):
+    """4D NIfTI + white/pial meshes runs end-to-end with auto-TR, ribbon averaging, and bandpass."""
+    import nibabel as nib
+
+    from fastfuncstuff.cli.waves import main as waves_main
+    from fastfuncstuff.io.gifti import load_gifti_data, save_gifti_surface
+
+    ico = icosphere(2)  # 162 vertices
+    unit_verts, faces = ico.vertices, ico.top_faces
+    center = np.array([12.0, 12.0, 12.0], dtype=np.float64)
+    white_verts = center + 6.0 * unit_verts
+    pial_verts = center + 9.0 * unit_verts
+
+    white_path = tmp_path / "lh.white.surf.gii"
+    pial_path = tmp_path / "lh.pial.surf.gii"
+    save_gifti_surface(white_path, white_verts, faces)
+    save_gifti_surface(pial_path, pial_verts, faces)
+
+    # Synthetic 4D NIfTI with an embedded traveling wave + slow drift and TR = 0.8 s in header.
+    tr_true = 0.8
+    n_time = 32
+    nx = ny = nz = 25
+    grid_z = np.arange(nz, dtype=np.float32) - 12.0
+    t = np.arange(n_time, dtype=np.float32) * tr_true
+    wave_zt = (
+        np.cos(2.0 * np.pi * 0.08 * t[None, :] - 0.25 * grid_z[:, None]) + 0.1 * t[None, :] + 100.0
+    )
+    vol = np.broadcast_to(wave_zt[None, None, :, :], (nx, ny, nz, n_time)).astype(np.float32).copy()
+
+    img = nib.Nifti1Image(vol, np.eye(4, dtype=np.float64))
+    img.header.set_xyzt_units(xyz="mm", t="sec")
+    img.header.set_zooms((1.0, 1.0, 1.0, tr_true))
+    bold_path = tmp_path / "bold.nii.gz"
+    nib.save(img, str(bold_path))
+
+    prefix = tmp_path / "ribbon_waves"
+    rc = waves_main(
+        [
+            "-input",
+            str(bold_path),
+            "-white_mesh",
+            str(white_path),
+            "-pial_mesh",
+            str(pial_path),
+            "-depth_range",
+            "0.2",
+            "0.8",
+            "-depth_interp",
+            "linear",
+            "-detrend",
+            "2",
+            "-fmin",
+            "0.02",
+            "-fmax",
+            "0.2",
+            "-n_modes",
+            "12",
+            "-n_iters",
+            "10",
+            "-prefix",
+            str(prefix),
+            "-device",
+            "cpu",
+        ]
+    )
+    assert rc == 0
+
+    for suffix in (
+        "_eigenmodes.npz",
+        "_helmholtz.npz",
+        "_neural_field.npz",
+        "_wave_params.shape.gii",
+        "_dispersion.png",
+        "_helmholtz.png",
+        "_neural_field.png",
+    ):
+        p = tmp_path / f"ribbon_waves{suffix}"
+        assert p.is_file(), f"missing output {p}"
+        assert p.stat().st_size > 500, f"output too small: {p}"
+
+    eig = np.load(tmp_path / "ribbon_waves_eigenmodes.npz")
+    np.testing.assert_allclose(float(eig["tr"]), tr_true, rtol=1e-5)
+
+    hhd = np.load(tmp_path / "ribbon_waves_helmholtz.npz")
+    assert np.all(np.isfinite(hhd["kuramoto_r"]))
+
+    gii_data, gii_meta = load_gifti_data(tmp_path / "ribbon_waves_wave_params.shape.gii")
+    assert gii_data.shape == (unit_verts.shape[0], 4)
+    assert np.all(np.isfinite(gii_data))
+    np.testing.assert_allclose(float(gii_meta["TR_seconds"]), tr_true, rtol=1e-5)
