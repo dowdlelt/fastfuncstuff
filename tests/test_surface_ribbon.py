@@ -96,3 +96,25 @@ def test_paint_and_voxels_of_are_inverse_views(shell):
         np.sort(np.flatnonzero(vol.ravel())), np.sort(rm.voxels_of(north))
     )
     assert (rm.vertex_counts() > 0).mean() > 0.9  # 1 mm voxels, ~1.3 mm vertex spacing
+
+
+@pytest.mark.parametrize("method", ["nn", "mode"])
+def test_labels_to_volume_splits_at_the_label_border(shell, method):
+    """A shell labelled 1 above z = c and 2 below: voxels clear of the border carry
+    their side's label, and with mode each label's share never exceeds the voxel."""
+    from fastfuncstuff.surface.ribbon import labels_to_volume
+
+    d, f, centre, aff, _ = shell
+    labels = np.where(d[:, 2] > 0, 1, 2)
+    vol, frac, values = labels_to_volume(centre + 20 * d, centre + 23 * d, f, labels, aff,
+                                         (64, 64, 64), method=method)  # fmt: skip
+    assert values.tolist() == [1, 2]
+    idx = np.argwhere(vol > 0)
+    z = (idx @ aff[:3, :3].T + aff[:3, 3])[:, 2] - centre[2]
+    got = vol[tuple(idx.T)]
+    assert np.all(got[z > 2] == 1) and np.all(got[z < -2] == 2)
+    assert (got == 1).sum() > 1000 and (got == 2).sum() > 1000
+    if method == "mode":
+        assert frac is not None and frac.sum(-1).max() <= 1 + 1e-6
+        # interior voxels of the 3 mm shell sit wholly in the ribbon and one label
+        assert np.isclose(frac[..., 0].max(), 1.0) and np.isclose(frac[..., 1].max(), 1.0)

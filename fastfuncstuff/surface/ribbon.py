@@ -26,7 +26,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-__all__ = ["RibbonMap", "build_ribbon_map"]
+__all__ = ["RibbonMap", "build_ribbon_map", "labels_to_volume"]
 
 
 @dataclass
@@ -70,6 +70,7 @@ def build_ribbon_map(
     device=None,
     pad: int = 2,
     min_gm_fraction: float | None = 0.1,
+    depth: bool = True,
 ) -> RibbonMap:
     """The ribbon map of one hemisphere on the grid ``(shape, affine)``.
 
@@ -116,9 +117,70 @@ def build_ribbon_map(
     mid = 0.5 * (w + p)
     near = MeshDistance(mid, f)(pts, device, brick_mm=brick_mm)
     owner = f[near.face, np.argmax(near.bary, axis=1)]
-    dw = MeshDistance(w, f)(pts, device, brick_mm=brick_mm).distance
-    dp = MeshDistance(p, f)(pts, device, brick_mm=brick_mm).distance
-    depth = (dw / np.maximum(dw + dp, 1e-6)).astype(np.float32)
+    if depth:
+        dw = MeshDistance(w, f)(pts, device, brick_mm=brick_mm).distance
+        dp = MeshDistance(p, f)(pts, device, brick_mm=brick_mm).distance
+        dep = (dw / np.maximum(dw + dp, 1e-6)).astype(np.float32)
+    else:  # owner only: two of the three distance queries saved
+        dep = np.full(len(pts), np.nan, np.float32)
     g = local + lo
     flat = np.ravel_multi_index((g[:, 0], g[:, 1], g[:, 2]), shape).astype(np.int64)
-    return RibbonMap(shape, aff, flat, owner.astype(np.int64), depth, len(w), gm_frac)
+    return RibbonMap(shape, aff, flat, owner.astype(np.int64), dep, len(w), gm_frac)
+
+
+def labels_to_volume(
+    white: np.ndarray,
+    pial: np.ndarray,
+    faces: np.ndarray,
+    labels: np.ndarray,
+    affine: np.ndarray,
+    shape: tuple[int, int, int],
+    method: str = "nn",
+    subdivide: int = 4,
+    min_gm_fraction: float | None = 0.1,
+    device=None,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+    """Integer vertex labels of one hemisphere as a volume on ``(shape, affine)``.
+
+    ``nn``: each ribbon voxel takes its owner vertex's label (:func:`build_ribbon_map`).
+    ``mode``: the grid is cut ``subdivide``-fold per axis, each sub-voxel centre in the
+    ribbon takes its owner's label, and a voxel takes the commonest label of its
+    ribbon sub-voxels (unlabelled cortex counts, so a voxel mostly outside the ROI
+    stays 0; ties go to the lower label). A voxel joins the ribbon when at least
+    ``min_gm_fraction`` of its sub-voxels do (None: any). Returns ``(volume int32,
+    fractions (X, Y, Z, K) float32 or None, label values (K,))``; the fractions,
+    ``mode`` only, are each label's share of the voxel.
+    """
+    labels = np.asarray(labels, np.int64)
+    shape = tuple(int(s) for s in shape)
+    values = np.unique(labels[labels > 0])
+    if method == "nn":
+        rm = build_ribbon_map(white, pial, faces, affine, shape, device,
+                              min_gm_fraction=min_gm_fraction, depth=False)  # fmt: skip
+        vol = np.zeros(shape, np.int32)
+        vol.reshape(-1)[rm.flat] = labels[rm.vertex]
+        return vol, None, values
+    if method != "mode":
+        raise ValueError(f"method {method!r}: nn or mode")
+    k = int(subdivide)
+    if k < 2:
+        raise ValueError("subdivide must be >= 2 for mode")
+    # Sub-voxel centres of voxel i at i + (j + 0.5)/k - 0.5, j = 0..k-1.
+    t = np.diag([1 / k, 1 / k, 1 / k, 1.0])
+    t[:3, 3] = 0.5 / k - 0.5
+    fine_shape = (shape[0] * k, shape[1] * k, shape[2] * k)
+    rm = build_ribbon_map(white, pial, faces, np.asarray(affine, np.float64) @ t, fine_shape,
+                          device, min_gm_fraction=None, depth=False)  # fmt: skip
+    ijk = np.stack(np.unravel_index(rm.flat, fine_shape), 1) // k
+    coarse = np.ravel_multi_index((ijk[:, 0], ijk[:, 1], ijk[:, 2]), shape)
+    vox, inv = np.unique(coarse, return_inverse=True)
+    lab = np.searchsorted(np.r_[0, values], labels[rm.vertex])  # 0 = unlabelled cortex
+    n_lab = len(values) + 1
+    counts = np.bincount(inv * n_lab + lab, minlength=len(vox) * n_lab).reshape(-1, n_lab)
+    n_sub = k**3
+    keep = counts.sum(1) >= max(1, int(np.ceil((min_gm_fraction or 0) * n_sub - 1e-9)))
+    vol = np.zeros(shape, np.int32)
+    vol.reshape(-1)[vox[keep]] = np.r_[0, values][np.argmax(counts[keep], 1)]
+    frac = np.zeros((*shape, len(values)), np.float32)
+    frac.reshape(-1, len(values))[vox[keep]] = counts[keep, 1:] / n_sub
+    return vol, frac, values
