@@ -37,7 +37,6 @@ from fastfuncstuff.complex_me.physics import (
     normalize_tes_seconds,
 )
 from fastfuncstuff.memory import estimate_chunk_size
-from fastfuncstuff.utils import linalg_device
 
 
 @dataclass
@@ -55,6 +54,7 @@ class ComplexMEConfig:
     vein_gate_high: float = 0.70
     max_lm_iter: int = 15
     fix_static_phi0: bool = True
+    use_compile: bool | None = None
 
 
 @dataclass
@@ -229,7 +229,7 @@ def denoise_complex_5d_nordic(
     best_sv_shrunk: np.ndarray | None = None
     best_bulk_edge = 0.0
     best_sigma = 0.0
-    total_rank = 0.0
+    total_rank_t = torch.zeros((), dtype=torch.int64, device=dev)
 
     for b_start in range(0, n_patches, batch_patches):
         b_coords = coords[b_start : b_start + batch_patches]
@@ -259,22 +259,23 @@ def denoise_complex_5d_nordic(
         if retain_min_comps > 0:
             k_keep = min(retain_min_comps, k_sv)
             # Keep top components un-zeroed if signal exists so DC is never lost.
-            s_shrunk[:, :k_keep] = torch.maximum(s_shrunk[:, :k_keep], s[:, :k_keep] * 0.0 + torch.where(
+            s_shrunk[:, :k_keep] = torch.where(
                 s_shrunk[:, :k_keep] > 0, s_shrunk[:, :k_keep], s[:, :k_keep]
-            ))
+            )
 
-        total_rank += float((s_shrunk > 0).sum(dim=-1).float().sum())
+        total_rank_t = total_rank_t + (s_shrunk > 0).sum()
 
         # Track the highest-energy patch (deep inside brain) for spectrum diagnostics.
         energies = (s * s).sum(dim=-1)
-        max_idx = int(torch.argmax(energies))
-        max_e = float(energies[max_idx])
+        max_e_t, max_idx_t = energies.max(dim=0)
+        max_e = float(max_e_t.item())
         if max_e > best_energy:
+            max_idx = int(max_idx_t.item())
             best_energy = max_e
             best_sv_raw = s[max_idx].detach().cpu().numpy()
             best_sv_shrunk = s_shrunk[max_idx].detach().cpu().numpy()
-            best_bulk_edge = float(bulk_edge[max_idx])
-            best_sigma = float(sigma_hat[max_idx])
+            best_bulk_edge = float(bulk_edge[max_idx].item())
+            best_sigma = float(sigma_hat[max_idx].item())
 
         recon = torch.matmul(u * s_shrunk.unsqueeze(-2).to(u.dtype), vh)
         recon_5d = recon.reshape(nb, px, py, pz, n_echo, n_time)
@@ -291,7 +292,7 @@ def denoise_complex_5d_nordic(
         sigma_est=best_sigma,
         beta=beta,
         n_patches=n_patches,
-        mean_rank_kept=total_rank / max(n_patches, 1),
+        mean_rank_kept=float(total_rank_t.item()) / max(n_patches, 1),
     )
     return denoised, summary
 
@@ -447,8 +448,7 @@ def unmix_complex_5d(
     # ------------------------------------------------------------------
     # Stage 2: Physics-Coupled Dynamic B0 / Phase Drift Demodulation
     # ------------------------------------------------------------------
-    vox_idx = mask_dev.nonzero(as_tuple=False)  # (V, 3)
-    n_vox = int(vox_idx.shape[0])
+    n_vox = int(mask_dev.sum().item())
     if n_vox == 0:
         raise ValueError("Brain mask is empty; no voxels to unmix.")
 
@@ -458,6 +458,7 @@ def unmix_complex_5d(
         tes_ms,
         max_iter=cfg.max_lm_iter,
         fix_static_phi0=cfg.fix_static_phi0,
+        use_compile=cfg.use_compile,
     )
 
     # Scatter dynamic delta_omega to 4D, extract smooth macroscopic B0 drift.
@@ -472,22 +473,20 @@ def unmix_complex_5d(
     # ------------------------------------------------------------------
     # Stage 3: Complex Phase-Magnitude Macrovascular Vein Unmixing
     # ------------------------------------------------------------------
+    # Demodulating by exp(-i * b0_omega * TE) is a unitary linear-in-TE phase shift,
+    # so the exact complex least-squares optimum preserves (S0, R2*, phi0) and shifts
+    # omega(t) by -b0_omega(t) without needing a second nonlinear LM pass.
     masked_demod = data_demod[mask_dev]  # (V, E, T)
-    fit_final = fit_complex_me_parameters(
-        masked_demod,
-        tes_ms,
-        max_iter=cfg.max_lm_iter,
-        fix_static_phi0=cfg.fix_static_phi0,
-    )
-
-    s0_base_v = fit_final.s0_base.to(torch.float32)
-    r2s_base_v = fit_final.r2s_base.to(torch.float32)
-    phi0_base_v = fit_final.phi0_base.to(torch.float32)
-    omega_base_v = fit_final.omega_base.to(torch.float32)
-    delta_r2s_v = fit_final.delta_r2s.to(torch.float32)
-    delta_s0_v = fit_final.delta_s0.to(torch.float32)
-    s0_ts_v = fit_final.s0.to(torch.float32)
-    delta_omega_local_v = fit_final.delta_omega.to(torch.float32)
+    b0_omega_v = b0_omega_4d[mask_dev]
+    s0_base_v = fit_pass1.s0_base.to(torch.float32)
+    r2s_base_v = fit_pass1.r2s_base.to(torch.float32)
+    phi0_base_v = fit_pass1.phi0_base.to(torch.float32)
+    omega_demod_v = fit_pass1.omega.to(torch.float32) - b0_omega_v
+    omega_base_v = omega_demod_v.mean(dim=-1)
+    delta_r2s_v = fit_pass1.delta_r2s.to(torch.float32)
+    delta_s0_v = fit_pass1.delta_s0.to(torch.float32)
+    s0_ts_v = fit_pass1.s0.to(torch.float32)
+    delta_omega_local_v = omega_demod_v - omega_base_v.unsqueeze(-1)
 
     # Feature 1: Robust baseline R2* elevation score in [0, 1].
     r2s_med = torch.median(r2s_base_v)
@@ -502,8 +501,8 @@ def unmix_complex_5d(
     static_phase = phi0_base_v.unsqueeze(-1) + omega_base_v.unsqueeze(-1) * tes_s.unsqueeze(0)
     z_aligned = masked_demod * torch.exp(-1j * static_phase).unsqueeze(-1)  # (V, E, T)
     z_dyn = z_aligned - z_aligned.mean(dim=-1, keepdim=True)
-    re_var = (z_dyn.real ** 2).sum(dim=(-2, -1))
-    im_var = (z_dyn.imag ** 2).sum(dim=(-2, -1))
+    re_var = (z_dyn.real**2).sum(dim=(-2, -1))
+    im_var = (z_dyn.imag**2).sum(dim=(-2, -1))
     tang_frac = im_var / (re_var + im_var).clamp_min(1e-12)
     # Normalize relative to mask median so isotropic residual noise stays low.
     tang_med = torch.median(tang_frac)
@@ -555,11 +554,8 @@ def unmix_complex_5d(
         return out
 
     b0_hz_4d = b0_omega_4d / TWO_PI
-    b0_rms_3d = torch.sqrt((b0_hz_4d ** 2).mean(dim=-1).clamp_min(0.0))
+    b0_rms_3d = torch.sqrt((b0_hz_4d**2).mean(dim=-1).clamp_min(0.0))
     t2s_ms_v = 1000.0 / r2s_base_v.clamp_min(0.5)
-
-    # Keep work_device reference used cleanly for static analyzers if needed.
-    _ = linalg_device(dev)
 
     return ComplexMEResult(
         mask=mask_dev,

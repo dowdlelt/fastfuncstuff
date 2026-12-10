@@ -108,7 +108,9 @@ def plot_complex_phasor_diagnostics(
 
     # ---- Panel A1: Microvascular Tissue Voxel Argand Plane ----
     ax_a1 = fig.add_subplot(gs[0, 0])
-    z_t_raw = _align_phasor(raw_np[tv[0], tv[1], tv[2], e_idx], phi0_np[tv], omega_np[tv], tes_s[e_idx])
+    z_t_raw = _align_phasor(
+        raw_np[tv[0], tv[1], tv[2], e_idx], phi0_np[tv], omega_np[tv], tes_s[e_idx]
+    )
     z_t_unm = _align_phasor(
         demod_np[tv[0], tv[1], tv[2], e_idx], phi0_np[tv], omega_np[tv], tes_s[e_idx]
     )
@@ -131,7 +133,9 @@ def plot_complex_phasor_diagnostics(
 
     # ---- Panel A2: Macrovascular Vein vs Thermal Noise Argand Plane ----
     ax_a2 = fig.add_subplot(gs[0, 1])
-    z_v_raw = _align_phasor(raw_np[vv[0], vv[1], vv[2], e_idx], phi0_np[vv], omega_np[vv], tes_s[e_idx])
+    z_v_raw = _align_phasor(
+        raw_np[vv[0], vv[1], vv[2], e_idx], phi0_np[vv], omega_np[vv], tes_s[e_idx]
+    )
     z_v_unm = _align_phasor(
         demod_np[vv[0], vv[1], vv[2], e_idx], phi0_np[vv], omega_np[vv], tes_s[e_idx]
     )
@@ -139,13 +143,27 @@ def plot_complex_phasor_diagnostics(
     z_n_unm = den_np[nv[0], nv[1], nv[2], e_idx] - den_np[nv[0], nv[1], nv[2], e_idx].mean()
 
     ax_a2.scatter(z_v_raw.real, z_v_raw.imag, s=15, alpha=0.28, color="#e67e22", label="Vein Raw")
-    ax_a2.plot(z_v_unm.real, z_v_unm.imag, color="#c0392b", lw=1.6, alpha=0.9, label="Vein 5D Unmixed")
+    ax_a2.plot(
+        z_v_unm.real, z_v_unm.imag, color="#c0392b", lw=1.6, alpha=0.9, label="Vein 5D Unmixed"
+    )
     ax_a2.scatter(z_v_unm.real, z_v_unm.imag, s=16, color="#922b21", zorder=4)
     ax_a2.scatter(
-        z_n_raw.real, z_n_raw.imag, s=14, alpha=0.35, color="#3498db", marker="x", label="Thermal Raw"
+        z_n_raw.real,
+        z_n_raw.imag,
+        s=14,
+        alpha=0.35,
+        color="#3498db",
+        marker="x",
+        label="Thermal Raw",
     )
     ax_a2.scatter(
-        z_n_unm.real, z_n_unm.imag, s=20, alpha=0.9, color="#1b4f72", marker="+", label="Thermal 5D Denoised"
+        z_n_unm.real,
+        z_n_unm.imag,
+        s=20,
+        alpha=0.9,
+        color="#1b4f72",
+        marker="+",
+        label="Thermal 5D Denoised",
     )
     ax_a2.axhline(0.0, color="#cccccc", lw=0.8, ls="--")
     ax_a2.axvline(0.0, color="#cccccc", lw=0.8, ls="--")
@@ -208,7 +226,14 @@ def plot_complex_phasor_diagnostics(
     if result.nordic_summary is not None:
         ns = result.nordic_summary
         idx = np.arange(1, len(ns.sv_raw) + 1)
-        ax_c.semilogy(idx, np.maximum(ns.sv_raw, 1e-6), "o-", ms=3.5, color="#34495e", label="Raw Casorati SVs")
+        ax_c.semilogy(
+            idx,
+            np.maximum(ns.sv_raw, 1e-6),
+            "o-",
+            ms=3.5,
+            color="#34495e",
+            label="Raw Casorati SVs",
+        )
         kept = ns.sv_shrunk > 0
         if np.any(kept):
             ax_c.semilogy(
@@ -245,7 +270,14 @@ def plot_complex_phasor_diagnostics(
         )
         ax_c.legend(frameon=True, fontsize=8.0, loc="lower left")
     else:
-        ax_c.text(0.5, 0.5, "5D NORDIC denoising disabled", ha="center", va="center", transform=ax_c.transAxes)
+        ax_c.text(
+            0.5,
+            0.5,
+            "5D NORDIC denoising disabled",
+            ha="center",
+            va="center",
+            transform=ax_c.transAxes,
+        )
     ax_c.set_title(
         "(C) 5D Casorati Singular Value Spectrum vs MP Bulk Edge",
         fontsize=10.5,
@@ -325,7 +357,9 @@ def plot_unmixing_maps(
     oc_raw_psc = 100.0 * (oc_raw - oc_raw.mean()) / max(abs(float(oc_raw.mean())), 1e-6)
     oc_unm_psc = 100.0 * (oc_unm - oc_unm.mean()) / max(abs(float(oc_unm.mean())), 1e-6)
     ax_b1.plot(t_sec, oc_raw_psc, color="#95a5a6", lw=1.1, alpha=0.85, label="Raw Magnitude OC (%)")
-    ax_b1.plot(t_sec, oc_unm_psc, color="#008080", lw=1.8, label="5D Unmixed Microvascular BOLD (%)")
+    ax_b1.plot(
+        t_sec, oc_unm_psc, color="#008080", lw=1.8, label="5D Unmixed Microvascular BOLD (%)"
+    )
     ax_b1.set_title(
         f"(B1) Exemplar Voxel {ev}: Raw OC vs 5D Unmixed BOLD",
         fontsize=10.2,
@@ -339,9 +373,7 @@ def plot_unmixing_maps(
     ax_b2 = fig.add_subplot(gs[1, 2:])
     neg_dr2s = -result.delta_r2s_micro[ev].detach().cpu().numpy()
     ds0_pct = (
-        100.0
-        * result.delta_s0[ev].detach().cpu().numpy()
-        / max(float(result.s0_base[ev]), 1e-6)
+        100.0 * result.delta_s0[ev].detach().cpu().numpy() / max(float(result.s0_base[ev]), 1e-6)
     )
     b0_hz = result.b0_hz[ev].detach().cpu().numpy()
 
@@ -370,7 +402,13 @@ def plot_unmixing_maps(
         float(np.percentile(np.concatenate([tsnr_raw, tsnr_unm]), 98)) * 1.05 + 1.0,
         28,
     )
-    ax_c1.hist(tsnr_raw, bins=bins, alpha=0.55, color="#7f8c8d", label=f"Raw OC (med={np.median(tsnr_raw):.1f})")
+    ax_c1.hist(
+        tsnr_raw,
+        bins=bins,
+        alpha=0.55,
+        color="#7f8c8d",
+        label=f"Raw OC (med={np.median(tsnr_raw):.1f})",
+    )
     ax_c1.hist(
         tsnr_unm,
         bins=bins,
@@ -378,7 +416,9 @@ def plot_unmixing_maps(
         color="#16a085",
         label=f"5D Unmixed (med={np.median(tsnr_unm):.1f})",
     )
-    ax_c1.set_title("(C1) Voxelwise tSNR Distribution (Raw OC vs 5D Unmixed)", fontsize=10.2, fontweight="bold")
+    ax_c1.set_title(
+        "(C1) Voxelwise tSNR Distribution (Raw OC vs 5D Unmixed)", fontsize=10.2, fontweight="bold"
+    )
     ax_c1.set_xlabel("Temporal SNR (mean / std)")
     ax_c1.set_ylabel("Voxel Count")
     ax_c1.legend(frameon=True, fontsize=8.5)
@@ -387,8 +427,12 @@ def plot_unmixing_maps(
     ax_c2 = fig.add_subplot(gs[2, 2:])
     # Fractional signal variance explained by each physical component across the brain mask.
     te_mid = float(result.tes_ms[min(1, len(result.tes_ms) - 1)]) / 1000.0
-    var_micro = float(np.mean((result.delta_r2s_micro.detach().cpu().numpy()[mask_np] * te_mid) ** 2))
-    var_macro = float(np.mean((result.delta_r2s_macro.detach().cpu().numpy()[mask_np] * te_mid) ** 2))
+    var_micro = float(
+        np.mean((result.delta_r2s_micro.detach().cpu().numpy()[mask_np] * te_mid) ** 2)
+    )
+    var_macro = float(
+        np.mean((result.delta_r2s_macro.detach().cpu().numpy()[mask_np] * te_mid) ** 2)
+    )
     s0_rel = result.delta_s0.detach().cpu().numpy()[mask_np] / np.maximum(
         result.s0_base.detach().cpu().numpy()[mask_np, None], 1e-6
     )
@@ -398,10 +442,18 @@ def plot_unmixing_maps(
     s_mid_base = result.s0_base.detach().cpu().numpy()[mask_np] * np.exp(
         -result.r2s_base.detach().cpu().numpy()[mask_np] * te_mid
     )
-    therm_rel = result.thermal_residual_rms.detach().cpu().numpy()[mask_np] / np.maximum(s_mid_base, 1e-6)
+    therm_rel = result.thermal_residual_rms.detach().cpu().numpy()[mask_np] / np.maximum(
+        s_mid_base, 1e-6
+    )
     var_therm = float(np.mean(therm_rel**2))
 
-    labels = ["Micro BOLD\n(ΔR2*)", "Macro Vein\n(ΔR2*_vein)", "Inflow/Motion\n(ΔS0/S0)", "B0 Drift\n(Δω·TE)", "Thermal\nNoise"]
+    labels = [
+        "Micro BOLD\n(ΔR2*)",
+        "Macro Vein\n(ΔR2*_vein)",
+        "Inflow/Motion\n(ΔS0/S0)",
+        "B0 Drift\n(Δω·TE)",
+        "Thermal\nNoise",
+    ]
     vals = np.array([var_micro, var_macro, var_s0, var_b0, var_therm], dtype=np.float64)
     pcts = 100.0 * vals / max(float(vals.sum()), 1e-12)
     colors = ["#16a085", "#c0392b", "#e67e22", "#8e44ad", "#7f8c8d"]
@@ -417,7 +469,9 @@ def plot_unmixing_maps(
             fontweight="bold",
         )
     ax_c2.set_ylim(0.0, max(float(pcts.max()) * 1.18, 10.0))
-    ax_c2.set_title("(C2) BOLD vs Non-BOLD Variance Separation (Mask Mean)", fontsize=10.2, fontweight="bold")
+    ax_c2.set_title(
+        "(C2) BOLD vs Non-BOLD Variance Separation (Mask Mean)", fontsize=10.2, fontweight="bold"
+    )
     ax_c2.set_ylabel("Relative Variance Share (%)")
     ax_c2.grid(True, axis="y", alpha=0.25)
 

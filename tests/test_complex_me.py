@@ -421,3 +421,54 @@ def test_cli_mag_phase_auto_bids_siemens_automask_tr_and_surface(tmp_path: Path)
     assert t2s_surf.shape == (4,)
     assert np.all(np.isfinite(ts_surf))
     assert float(t2s_surf.mean()) > 10.0
+
+
+def test_lm_compiled_matches_eager_and_float32_option() -> None:
+    """Compiled LM step kernel matches eager within 1e-5; float32 path is accurate."""
+    cpu = torch.device("cpu")
+    tes_ms = torch.tensor([14.0, 30.0, 46.0], dtype=torch.float64, device=cpu)
+    tes_s = tes_ms / 1000.0
+    n_vox, n_time = 16, 12
+
+    gen = torch.Generator(device=cpu)
+    gen.manual_seed(123)
+    t = torch.linspace(0.0, 1.0, n_time, dtype=torch.float64, device=cpu)
+    s0_t = (900.0 + 35.0 * torch.sin(TWO_PI * t)).unsqueeze(0).expand(n_vox, n_time)
+    r2s_t = (24.0 + 2.0 * torch.cos(TWO_PI * t)).unsqueeze(0).expand(n_vox, n_time)
+    phi0_t = torch.linspace(-2.2, 2.2, n_vox, dtype=torch.float64).unsqueeze(-1).expand(-1, n_time)
+    omega_t = TWO_PI * (
+        torch.linspace(-15.0, 15.0, n_vox, dtype=torch.float64).unsqueeze(-1) + 2.0 * t
+    )
+
+    clean = complex_me_forward(s0_t, r2s_t, phi0_t, omega_t, tes_s).permute(0, 2, 1)
+    n_re = torch.randn(clean.shape, generator=gen, device=cpu, dtype=torch.float64) * 5.0
+    n_im = torch.randn(clean.shape, generator=gen, device=cpu, dtype=torch.float64) * 5.0
+    noisy = clean + torch.complex(n_re, n_im)
+
+    fit_eager = fit_complex_me_parameters(
+        noisy, tes_ms, max_iter=15, tol=1e-7, fix_static_phi0=True, use_compile=False
+    )
+    fit_comp = fit_complex_me_parameters(
+        noisy, tes_ms, max_iter=15, tol=1e-7, fix_static_phi0=True, use_compile=True
+    )
+
+    # Compiled vs eager can differ by a few ULPs from FMA/fusion ordering (never assert torch.equal).
+    torch.testing.assert_close(fit_comp.s0, fit_eager.s0, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(fit_comp.r2s, fit_eager.r2s, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(fit_comp.omega, fit_eager.omega, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(fit_comp.phi0_base, fit_eager.phi0_base, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(fit_comp.residual_rms, fit_eager.residual_rms, rtol=1e-5, atol=1e-5)
+
+    # Verify optional float32 working-precision path agrees closely with float64.
+    fit_f32 = fit_complex_me_parameters(
+        noisy.to(torch.complex64),
+        tes_ms,
+        max_iter=15,
+        tol=1e-6,
+        fix_static_phi0=True,
+        dtype=torch.float32,
+        use_compile=False,
+    )
+    torch.testing.assert_close(fit_f32.s0, fit_eager.s0.float(), rtol=1e-3, atol=1e-1)
+    torch.testing.assert_close(fit_f32.r2s, fit_eager.r2s.float(), rtol=1e-3, atol=1e-2)
+    torch.testing.assert_close(fit_f32.omega, fit_eager.omega.float(), rtol=1e-3, atol=1e-2)
