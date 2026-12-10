@@ -1192,6 +1192,20 @@ def invalid_voxel_mask(data: torch.Tensor, run_starts: list[int] | None = None) 
     return invalid
 
 
+def std_any(x: torch.Tensor) -> torch.Tensor:
+    """Unbiased standard deviation of all of *x*, real or complex, as a real scalar.
+
+    For complex *x* this is MATLAB's ``std``, ``sqrt(sum|x - mean|^2 / (n-1))``, taken as
+    ``sqrt(var(re) + var(im))``. torch 2.14's ``std``/``var`` of a complex tensor on MPS
+    return a complex number ~40x too small at every size (they average ``(x - mean)^2``,
+    not its modulus), which zeroed NORDIC's threshold on Metal; the split form is exact
+    on every device.
+    """
+    if x.is_complex():
+        return torch.sqrt(torch.var(x.real) + torch.var(x.imag))
+    return torch.std(x)
+
+
 def zero_non_finite_(x: torch.Tensor) -> int:
     """Zero every non-finite sample of *x* **in place**; return how many.
 

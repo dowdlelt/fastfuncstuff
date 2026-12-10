@@ -52,7 +52,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_megre": "1.0.0",
     "ffs_moco": "1.0.0",
     "ffs_motsim": "1.0.0",
-    "ffs_nordic": "1.0.0",
+    "ffs_nordic": "1.0.1",  # 1.0.1: noise sigma on MPS (complex std was ~40x small); CPU/CUDA unchanged
     "ffs_nwarp": "1.0.0",
     "ffs_optiwarp": "1.0.0",
     "ffs_pathfinder": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)

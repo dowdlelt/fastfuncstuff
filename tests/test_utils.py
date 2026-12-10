@@ -30,6 +30,7 @@ from fastfuncstuff.utils import (
     mps_is_good_for,
     print_device_info,
     scale_to_percent_signal,
+    std_any,
     to_tensor,
 )
 
@@ -1055,3 +1056,26 @@ class TestCalcMemoryUsageExtended:
         """int16 = 2 bytes per element."""
         mem = calc_memory_usage((1000,), dtype=torch.int16)
         assert abs(mem - 2e-6) < 1e-10
+
+
+def _std_any_devices():
+    devs = ["cpu"]
+    if torch.backends.mps.is_available():
+        devs.append(pytest.param("mps", marks=pytest.mark.gpu))
+    return devs
+
+
+@pytest.mark.parametrize("dev", _std_any_devices())
+def test_std_any_matches_numpy_complex_std(dev):
+    # torch 2.14's std of a complex MPS tensor came back ~40x small, which zeroed
+    # NORDIC's noise threshold on Metal (ds004928: ts r 0.56 against MATLAB). The
+    # size sits between 2**20 and 2**21, the slab count of a real noise volume.
+    rng = np.random.default_rng(0)
+    n = 1_852_200
+    z = (rng.standard_normal(n) + 1j * rng.standard_normal(n)).astype(np.complex64) * 0.8 + 3
+    want = np.std(z.astype(np.complex128), ddof=1)
+    got = std_any(torch.from_numpy(z).to(dev))
+    assert not got.is_complex()
+    assert abs(float(got) - want) < 1e-4 * want
+    x = rng.standard_normal(1000).astype(np.float32)
+    assert abs(float(std_any(torch.from_numpy(x).to(dev))) - np.std(x, ddof=1)) < 1e-5
