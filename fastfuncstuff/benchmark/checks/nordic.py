@@ -26,6 +26,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ..fetch import sha256
+from ..refstore import timed_ref
 from ..report_spec import Metric, ReportSpec
 from .base import (
     Check,
@@ -185,11 +187,19 @@ class NordicCheck(Check):
         )
         out_ref, gf_ref = ref / "nordic.nii", ref / "gfactor_nordic.nii"
         matlab = os.environ.get("FFS_MATLAB", MATLAB)
-        t_ref = timed_cached(
-            [matlab, "-batch", script], ref / "stamp.json", [out_ref], ref, log,
-            timeout_s=self.timeout_s,
+        # Through the reference store, so an ffs change never refits MATLAB (4-10 min a
+        # long run): the unit's own copy is pruned as regenerable, and a cache kept only
+        # there sent every redo back to MATLAB. The script names its inputs as plain
+        # 'mag.nii' inside one string, which the store's path hashing cannot see, so
+        # their bytes go into the version or every unit would share one key.
+        prov: dict = {}
+        version = f"NIFTI_NORDIC {toolbox} mag:{sha256(mag)} phase:{sha256(phase)}"
+        t_ref = timed_ref(
+            [matlab, "-batch", script], [out_ref, gf_ref], ref, log,
+            version=version, threads=threads, provenance=prov, timeout_s=self.timeout_s,
         )  # fmt: skip
-        res.timings.append(("ref", "cpu", t_ref, threads))
+        if t_ref is not None:
+            res.timings.append(("ref", "cpu", t_ref, threads))
 
         outs = run_ffs()
 
@@ -230,7 +240,7 @@ class NordicCheck(Check):
         for p, gp in outs.values():
             res.artifacts += [(p, "regenerable"), (gp, "keep")]
         res.provenance["ref"] = {"tool": "NIFTI_NORDIC (MATLAB)", "toolbox": toolbox,
-                                 "ARGA": arga, "threads": threads}  # fmt: skip
+                                 "ARGA": arga, "threads": threads, **prov}  # fmt: skip
         res.provenance["ffs"] = {"tool": "ffs_nordic", **ffs_version(), "device": device,
                                  "variants": {s: shlex.join(a) for s, a in FFS_VARIANTS.items()}}  # fmt: skip
         return res
