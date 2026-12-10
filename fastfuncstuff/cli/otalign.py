@@ -679,7 +679,9 @@ def main(argv: list[str] | None = None) -> int:
             device=device,
         )
         res = cv_res.align_result
-        aligned_full = transport_features(res.plan, feat_s)
+        plan_op = res.plan if res.plan is not None else res.tiled_plan
+        assert plan_op is not None
+        aligned_full = transport_features(plan_op, feat_s)
     else:
         res = align_subjects(
             feat_s,
@@ -700,7 +702,6 @@ def main(argv: list[str] | None = None) -> int:
         aligned_full = res.aligned_features
 
     save_payload: dict[str, np.ndarray] = {
-        "plan": res.plan,
         "aligned_features": aligned_full,
         "source_mass_ratio": res.source_mass_ratio,
         "target_mass_ratio": res.target_mass_ratio,
@@ -708,6 +709,13 @@ def main(argv: list[str] | None = None) -> int:
         "log2_area_ratio_target": res.log2_area_ratio_target,
         "loss_history": np.asarray(res.loss_history, dtype=np.float32),
     }
+    if res.plan is not None:
+        save_payload["plan"] = res.plan
+    elif res.tiled_plan is not None:
+        save_payload["u"] = res.tiled_plan.u.detach().cpu().numpy().astype(np.float32)
+        save_payload["v"] = res.tiled_plan.v.detach().cpu().numpy().astype(np.float32)
+        save_payload["log_a"] = res.tiled_plan.log_a.detach().cpu().numpy().astype(np.float32)
+        save_payload["log_b"] = res.tiled_plan.log_b.detach().cpu().numpy().astype(np.float32)
     if res.displacement_source is not None:
         save_payload["displacement_source"] = res.displacement_source
     if res.displacement_target is not None:

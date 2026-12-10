@@ -9,7 +9,13 @@ import numpy as np
 import torch
 from tqdm.auto import tqdm
 
-from fastfuncstuff.otalign.sinkhorn import FUGWResult, fugw_align, fugw_coarse_to_fine
+from fastfuncstuff.otalign.sinkhorn import (
+    FUGWResult,
+    TiledPlan,
+    fugw_align,
+    fugw_coarse_to_fine,
+    tiled_plan_expected_distance,
+)
 from fastfuncstuff.otalign.spectral import (
     align_spectral_embeddings,
     compute_laplace_beltrami_eigenmodes,
@@ -21,7 +27,7 @@ from fastfuncstuff.otalign.spectral import (
 class OTAlignResult:
     """Result of pairwise subject alignment via :func:`align_subjects`."""
 
-    plan: np.ndarray  # (N_s, N_t)
+    plan: np.ndarray | None  # (N_s, N_t) dense plan, or None in implicit tiled mode
     aligned_features: np.ndarray  # (N_t, T) source transported into target space
     source_marginal: np.ndarray  # (N_s,) P 1
     target_marginal: np.ndarray  # (N_t,) P^T 1
@@ -36,6 +42,7 @@ class OTAlignResult:
     rho: float | None
     eps: float
     converged: bool
+    tiled_plan: TiledPlan | None = None
 
 
 @dataclass
@@ -44,7 +51,7 @@ class BarycenterResult:
 
     barycenter_features: np.ndarray  # (N_b, T)
     barycenter_geometry: np.ndarray | None  # (N_b, d) or (N_b, N_b)
-    plans: list[np.ndarray]
+    plans: list[np.ndarray | TiledPlan]
     aligned_subjects: list[np.ndarray]
     loss_history: list[float]
 
@@ -103,12 +110,18 @@ def compute_feature_cost(
 
 
 def transport_features(
-    plan: np.ndarray | torch.Tensor,
+    plan: np.ndarray | torch.Tensor | TiledPlan,
     feat_s: np.ndarray | torch.Tensor,
     *,
     eps_mass: float = 1e-12,
 ) -> np.ndarray:
     """Barycentric transport of source features ``(N_s, T)`` into target space ``(N_t, T)``."""
+    if isinstance(plan, TiledPlan):
+        f_t = torch.as_tensor(feat_s).to(plan.u.device).to(plan.u.dtype)
+        _, p_t = plan.marginals()
+        num = plan.apply(f_t, transpose=True)
+        out_t = num / p_t.clamp_min(eps_mass).unsqueeze(1)
+        return out_t.detach().cpu().numpy().astype(np.float32)
     p = np.asarray(plan, dtype=np.float64)
     f = np.asarray(feat_s, dtype=np.float64)
     target_mass = np.maximum(p.sum(axis=0), eps_mass)
@@ -138,7 +151,7 @@ def _retrieval_accuracy(pred: np.ndarray, target: np.ndarray) -> float:
 
 
 def _topological_preservation(
-    plan: np.ndarray,
+    plan: np.ndarray | TiledPlan,
     geom_s: np.ndarray | None,
     geom_t: np.ndarray | None,
     dist_s: np.ndarray | None,
@@ -146,7 +159,7 @@ def _topological_preservation(
     max_samples: int = 192,
 ) -> float:
     """Correlation between source pairwise distances and transported target distances."""
-    n_s, n_t = plan.shape
+    n_s, _n_t = plan.shape
     step = max(1, n_s // max_samples)
     idx = np.arange(0, n_s, step)[:max_samples]
 
@@ -159,20 +172,43 @@ def _topological_preservation(
         return float("nan")
 
     # Map each sampled source vertex to its barycentric target image.
-    p_sub = plan[idx].astype(np.float64)
-    row_mass = np.maximum(p_sub.sum(axis=1, keepdims=True), 1e-12)
-    w = p_sub / row_mass  # (K, N_t)
-
-    if geom_t is not None:
-        gt = np.asarray(geom_t, dtype=np.float64)
-        y_bar = w @ gt  # (K, d)
-        dt = np.linalg.norm(y_bar[:, None, :] - y_bar[None, :, :], axis=-1)
-    elif dist_t is not None:
-        # Expected target distance between images of source vertices i and k:
-        # E[D_t(Y_i, Y_k)] = (w D_t w^T)_{ik}.
-        dt = w @ np.asarray(dist_t, dtype=np.float64) @ w.T
+    if isinstance(plan, TiledPlan):
+        if geom_t is not None:
+            gt_t = torch.as_tensor(geom_t).to(plan.u.device).to(plan.u.dtype)
+            p_s, _ = plan.marginals()
+            y_all = plan.apply(gt_t, transpose=False)
+            idx_t = torch.as_tensor(idx, dtype=torch.long, device=plan.u.device)
+            y_bar = (
+                (y_all[idx_t] / p_s[idx_t].clamp_min(1e-12).unsqueeze(1))
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.float64)
+            )
+            dt = np.linalg.norm(y_bar[:, None, :] - y_bar[None, :, :], axis=-1)
+        elif dist_t is not None:
+            p_mat = plan.materialize().detach().cpu().numpy().astype(np.float64)
+            p_sub = p_mat[idx]
+            row_mass = np.maximum(p_sub.sum(axis=1, keepdims=True), 1e-12)
+            w = p_sub / row_mass
+            dt = w @ np.asarray(dist_t, dtype=np.float64) @ w.T
+        else:
+            return float("nan")
     else:
-        return float("nan")
+        p_sub = plan[idx].astype(np.float64)
+        row_mass = np.maximum(p_sub.sum(axis=1, keepdims=True), 1e-12)
+        w = p_sub / row_mass  # (K, N_t)
+
+        if geom_t is not None:
+            gt = np.asarray(geom_t, dtype=np.float64)
+            y_bar = w @ gt  # (K, d)
+            dt = np.linalg.norm(y_bar[:, None, :] - y_bar[None, :, :], axis=-1)
+        elif dist_t is not None:
+            # Expected target distance between images of source vertices i and k:
+            # E[D_t(Y_i, Y_k)] = (w D_t w^T)_{ik}.
+            dt = w @ np.asarray(dist_t, dtype=np.float64) @ w.T
+        else:
+            return float("nan")
 
     iu = np.triu_indices(len(idx), k=1)
     a = ds[iu]
@@ -183,11 +219,19 @@ def _topological_preservation(
 
 
 def _expected_displacement(
-    plan: np.ndarray,
+    plan: np.ndarray | TiledPlan,
     coords_s: np.ndarray,
     coords_t: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Expected Euclidean displacement per source and target vertex."""
+    if isinstance(plan, TiledPlan):
+        cs_t = torch.as_tensor(coords_s).to(plan.u.device).to(plan.u.dtype)
+        ct_t = torch.as_tensor(coords_t).to(plan.u.device).to(plan.u.dtype)
+        disp_s_t, disp_t_t = tiled_plan_expected_distance(plan, cs_t, ct_t)
+        return (
+            disp_s_t.detach().cpu().numpy().astype(np.float32),
+            disp_t_t.detach().cpu().numpy().astype(np.float32),
+        )
     cs = np.asarray(coords_s, dtype=np.float64)
     ct = np.asarray(coords_t, dtype=np.float64)
     dist = np.linalg.norm(cs[:, None, :] - ct[None, :, :], axis=-1)
@@ -221,6 +265,7 @@ def align_subjects(
     max_iter: int = 40,
     sinkhorn_max_iter: int = 200,
     coarse_landmarks: int | None = None,
+    max_dense_elements: int = 4_000_000,
     device: torch.device | None = None,
     verbose: bool = False,
 ) -> OTAlignResult:
@@ -303,6 +348,7 @@ def align_subjects(
             rho=rho,
             eps=eps,
             max_iter=max_iter,
+            max_dense_elements=max_dense_elements,
             device=dev,
             verbose=verbose,
         )
@@ -331,11 +377,22 @@ def align_subjects(
             verbose=verbose,
         )
 
-    plan_np = res.plan.detach().cpu().numpy().astype(np.float32)
-    aligned = transport_features(plan_np, fs.detach().cpu().numpy())
+    if res.plan is not None:
+        plan_dense = res.plan.detach().cpu().numpy().astype(np.float32)
+        plan_np: np.ndarray | None = plan_dense
+        plan_op: np.ndarray | TiledPlan = plan_dense
+        aligned = transport_features(plan_dense, fs.detach().cpu().numpy())
+        p_s = plan_dense.sum(axis=1)
+        p_t = plan_dense.sum(axis=0)
+    else:
+        assert res.tiled_plan is not None
+        plan_np = None
+        plan_op = res.tiled_plan
+        aligned = transport_features(res.tiled_plan, fs)
+        p_s_t, p_t_t = res.tiled_plan.marginals()
+        p_s = p_s_t.detach().cpu().numpy().astype(np.float32)
+        p_t = p_t_t.detach().cpu().numpy().astype(np.float32)
 
-    p_s = plan_np.sum(axis=1)
-    p_t = plan_np.sum(axis=0)
     a_unif = 1.0 / n_s
     b_unif = 1.0 / n_t
     ratio_s = (p_s / a_unif).astype(np.float32)
@@ -345,7 +402,7 @@ def align_subjects(
 
     disp_s = disp_t = None
     if disp_coords_s is not None and disp_coords_t is not None:
-        disp_s, disp_t = _expected_displacement(plan_np, disp_coords_s, disp_coords_t)
+        disp_s, disp_t = _expected_displacement(plan_op, disp_coords_s, disp_coords_t)
 
     return OTAlignResult(
         plan=plan_np,
@@ -363,6 +420,7 @@ def align_subjects(
         rho=rho,
         eps=eps,
         converged=res.converged,
+        tiled_plan=res.tiled_plan,
     )
 
 
@@ -378,6 +436,7 @@ def fugw_barycenter(
     n_iter: int = 6,
     fugw_max_iter: int = 25,
     coarse_landmarks: int | None = None,
+    max_dense_elements: int = 4_000_000,
     device: torch.device | None = None,
     verbose: bool = False,
 ) -> BarycenterResult:
@@ -410,7 +469,7 @@ def fugw_barycenter(
     bary_geom = geoms[0].copy() if geoms is not None else None
     bary_dist = dists[0].copy() if dists is not None else None
 
-    plans: list[np.ndarray] = []
+    plans: list[np.ndarray | TiledPlan] = []
     aligned: list[np.ndarray] = []
     loss_history: list[float] = []
 
@@ -439,22 +498,39 @@ def fugw_barycenter(
                 metric=metric,
                 max_iter=fugw_max_iter,
                 coarse_landmarks=coarse_landmarks,
+                max_dense_elements=max_dense_elements,
                 device=dev,
                 verbose=False,
             )
-            p = res.plan.astype(np.float64)
-            plans.append(res.plan)
             aligned.append(res.aligned_features)
             total_loss += res.loss_history[-1]
 
-            pt = p.sum(axis=0)
-            feat_num += p.T @ feats[s].astype(np.float64)
-            mass_den += pt
-            if geom_num is not None and geoms is not None:
-                geom_num += p.T @ geoms[s].astype(np.float64)
-            if dist_num is not None and dist_den is not None and dists is not None:
-                dist_num += p.T @ dists[s].astype(np.float64) @ p
-                dist_den += np.outer(pt, pt)
+            if res.plan is not None:
+                p = res.plan.astype(np.float64)
+                plans.append(res.plan)
+                pt = p.sum(axis=0)
+                feat_num += p.T @ feats[s].astype(np.float64)
+                mass_den += pt
+                if geom_num is not None and geoms is not None:
+                    geom_num += p.T @ geoms[s].astype(np.float64)
+                if dist_num is not None and dist_den is not None and dists is not None:
+                    dist_num += p.T @ dists[s].astype(np.float64) @ p
+                    dist_den += np.outer(pt, pt)
+            else:
+                assert res.tiled_plan is not None
+                tp = res.tiled_plan
+                plans.append(tp)
+                pt = res.target_marginal.astype(np.float64)
+                feat_s_t = torch.as_tensor(feats[s]).to(tp.u.device).to(tp.u.dtype)
+                feat_num += (
+                    tp.apply(feat_s_t, transpose=True).detach().cpu().numpy().astype(np.float64)
+                )
+                mass_den += pt
+                if geom_num is not None and geoms is not None:
+                    geom_s_t = torch.as_tensor(geoms[s]).to(tp.u.device).to(tp.u.dtype)
+                    geom_num += (
+                        tp.apply(geom_s_t, transpose=True).detach().cpu().numpy().astype(np.float64)
+                    )
 
         safe_den = np.maximum(mass_den, 1e-12)
         bary_feat = (feat_num / safe_den[:, None]).astype(np.float32)
@@ -494,6 +570,7 @@ def evaluate_alignment_cv(
     run_lengths: Sequence[int] | None = None,
     max_iter: int = 35,
     coarse_landmarks: int | None = None,
+    max_dense_elements: int = 4_000_000,
     compare_pure_functional: bool = True,
     device: torch.device | None = None,
 ) -> CVEvaluationResult:
@@ -536,10 +613,13 @@ def evaluate_alignment_cv(
         metric=metric,
         max_iter=max_iter,
         coarse_landmarks=coarse_landmarks,
+        max_dense_elements=max_dense_elements,
         device=device,
     )
 
-    transported_te = transport_features(align_res.plan, fs_te)
+    align_op = align_res.plan if align_res.plan is not None else align_res.tiled_plan
+    assert align_op is not None
+    transported_te = transport_features(align_op, fs_te)
     aligned_isc = _row_pearson_corr(transported_te, ft_te)
     ret_aligned = _retrieval_accuracy(transported_te, ft_te)
 
@@ -566,9 +646,12 @@ def evaluate_alignment_cv(
             metric=metric,
             max_iter=max_iter,
             coarse_landmarks=coarse_landmarks,
+            max_dense_elements=max_dense_elements,
             device=device,
         )
-        pf_te = transport_features(pf_res.plan, fs_te)
+        pf_op = pf_res.plan if pf_res.plan is not None else pf_res.tiled_plan
+        assert pf_op is not None
+        pf_te = transport_features(pf_op, fs_te)
         pf_isc = _row_pearson_corr(pf_te, ft_te)
         mean_pf = float(np.mean(pf_isc))
         ret_pf = _retrieval_accuracy(pf_te, ft_te)
@@ -577,7 +660,7 @@ def evaluate_alignment_cv(
     g_t_np = np.asarray(geom_t) if geom_t is not None else coords_t
     d_s_np = np.asarray(dist_s) if dist_s is not None else None
     d_t_np = np.asarray(dist_t) if dist_t is not None else None
-    topo = _topological_preservation(align_res.plan, g_s_np, g_t_np, d_s_np, d_t_np)
+    topo = _topological_preservation(align_op, g_s_np, g_t_np, d_s_np, d_t_np)
 
     return CVEvaluationResult(
         anatomical_isc=anat_isc,

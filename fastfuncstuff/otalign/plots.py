@@ -58,39 +58,64 @@ def plot_otalign_summary(
     ax_c, ax_d = axes[1]
 
     # --- Panel A: Transport plan structure ------------------------------------
-    plan = np.asarray(result.plan, dtype=np.float64)
-    row_sums = np.maximum(plan.sum(axis=1, keepdims=True), 1e-12)
-    cond_p = plan / row_sums
-    vis_p = _pool_matrix(cond_p, max_dim=128)
-    im = ax_a.imshow(vis_p, aspect="auto", cmap="magma", interpolation="nearest")
-    fig.colorbar(im, ax=ax_a, fraction=0.046, pad=0.04, label="P(target | source)")
+    cond_p: np.ndarray | None = None
+    if result.plan is not None:
+        plan = np.asarray(result.plan, dtype=np.float64)
+        row_sums = np.maximum(plan.sum(axis=1, keepdims=True), 1e-12)
+        cond_p = plan / row_sums
+        vis_p = _pool_matrix(cond_p, max_dim=128)
+        im = ax_a.imshow(vis_p, aspect="auto", cmap="magma", interpolation="nearest")
+        fig.colorbar(im, ax=ax_a, fraction=0.046, pad=0.04, label="P(target | source)")
 
-    # Entropy and effective target support per source vertex.
-    safe_p = np.where(cond_p > 1e-15, cond_p, 1.0)
-    row_ent = -np.sum(np.where(cond_p > 1e-15, cond_p * np.log(safe_p), 0.0), axis=1)
-    eff_k = float(np.mean(np.exp(row_ent)))
-    stats_txt = f"eff. support = {eff_k:.1f} verts"
-    if plan.shape[0] == plan.shape[1]:
-        n = plan.shape[0]
-        band = max(1, int(round(0.05 * n)))
-        rows_i = np.arange(n)[:, None]
-        cols_j = np.arange(n)[None, :]
-        diag_mass = float(plan[np.abs(rows_i - cols_j) <= band].sum() / max(plan.sum(), 1e-12))
-        stats_txt += f"\n5% diag mass = {100.0 * diag_mass:.1f}%"
-    ax_a.text(
-        0.03,
-        0.96,
-        stats_txt,
-        transform=ax_a.transAxes,
-        va="top",
-        ha="left",
-        fontsize=8.5,
-        color="white",
-        bbox={"facecolor": "black", "alpha": 0.55, "edgecolor": "none", "pad": 3.5},
-    )
-    ax_a.set_title("(A) Transport Plan Structure (P)", fontweight="bold", fontsize=10.5)
-    ax_a.set_xlabel("Target vertices")
-    ax_a.set_ylabel("Source vertices")
+        # Entropy and effective target support per source vertex.
+        safe_p = np.where(cond_p > 1e-15, cond_p, 1.0)
+        row_ent = -np.sum(np.where(cond_p > 1e-15, cond_p * np.log(safe_p), 0.0), axis=1)
+        eff_k = float(np.mean(np.exp(row_ent)))
+        stats_txt = f"eff. support = {eff_k:.1f} verts"
+        if plan.shape[0] == plan.shape[1]:
+            n = plan.shape[0]
+            band = max(1, int(round(0.05 * n)))
+            rows_i = np.arange(n)[:, None]
+            cols_j = np.arange(n)[None, :]
+            diag_mass = float(plan[np.abs(rows_i - cols_j) <= band].sum() / max(plan.sum(), 1e-12))
+            stats_txt += f"\n5% diag mass = {100.0 * diag_mass:.1f}%"
+        ax_a.text(
+            0.03,
+            0.96,
+            stats_txt,
+            transform=ax_a.transAxes,
+            va="top",
+            ha="left",
+            fontsize=8.5,
+            color="white",
+            bbox={"facecolor": "black", "alpha": 0.55, "edgecolor": "none", "pad": 3.5},
+        )
+        ax_a.set_title("(A) Transport Plan Structure (P)", fontweight="bold", fontsize=10.5)
+        ax_a.set_xlabel("Target vertices")
+        ax_a.set_ylabel("Source vertices")
+    else:
+        n_s = int(result.source_marginal.size)
+        n_t = int(result.target_marginal.size)
+        ax_a.hist(
+            np.asarray(result.source_mass_ratio, dtype=np.float64),
+            bins=32,
+            alpha=0.7,
+            color="#d62728",
+            label=f"Source (N={n_s:,})",
+        )
+        ax_a.hist(
+            np.asarray(result.target_mass_ratio, dtype=np.float64),
+            bins=32,
+            alpha=0.6,
+            color="#1f77b4",
+            label=f"Target (N={n_t:,})",
+        )
+        ax_a.axvline(1.0, color="#444444", linestyle="--", linewidth=1.0)
+        ax_a.set_title("(A) Implicit Tiled Plan Marginals", fontweight="bold", fontsize=10.5)
+        ax_a.set_xlabel("Marginal mass ratio")
+        ax_a.set_ylabel("Vertex count")
+        ax_a.legend(loc="upper right", fontsize=8, frameon=True)
+        ax_a.grid(True, alpha=0.25)
 
     # --- Panel B: Held-out ISC gain -------------------------------------------
     if cv_result is not None and cv_result.anatomical_isc is not None:
@@ -143,11 +168,23 @@ def plot_otalign_summary(
         ax_b.set_xlabel("Held-out ISC (r)")
         ax_b.set_ylabel("Vertex count")
         ax_b.grid(True, alpha=0.25)
-    else:
+    elif cond_p is not None:
         max_w = cond_p.max(axis=1)
         ax_b.hist(max_w, bins=24, color="#1f77b4", alpha=0.8, edgecolor="white")
         ax_b.set_title("(B) Row-Peak Transport Concentration", fontweight="bold", fontsize=10.5)
         ax_b.set_xlabel("max_j P(j | i)")
+        ax_b.set_ylabel("Source vertex count")
+        ax_b.grid(True, alpha=0.25)
+    else:
+        ax_b.hist(
+            np.asarray(result.log2_area_ratio_source, dtype=np.float64),
+            bins=24,
+            color="#1f77b4",
+            alpha=0.8,
+            edgecolor="white",
+        )
+        ax_b.set_title("(B) Source Log2 Area Ratio", fontweight="bold", fontsize=10.5)
+        ax_b.set_xlabel("log2(m_s / a)")
         ax_b.set_ylabel("Source vertex count")
         ax_b.grid(True, alpha=0.25)
 

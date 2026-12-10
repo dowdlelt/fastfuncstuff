@@ -7,19 +7,25 @@ import torch
 
 from fastfuncstuff.cli.otalign import main as otalign_cli_main
 from fastfuncstuff.otalign import (
+    TiledPlan,
     align_spectral_embeddings,
     align_subjects,
+    apply_tiled_plan,
     compute_laplace_beltrami_eigenmodes,
     cotangent_laplacian,
     evaluate_alignment_cv,
     fugw_align,
     fugw_barycenter,
     fugw_coarse_to_fine,
+    materialize_plan,
     plot_alpha_pareto,
     plot_otalign_summary,
     sinkhorn_log,
+    sinkhorn_log_tiled,
     spectral_distance_embedding,
     sweep_alpha_pareto,
+    tiled_plan_marginals,
+    transport_features,
 )
 from fastfuncstuff.otalign.sinkhorn import (
     SinkhornResult,
@@ -511,3 +517,259 @@ def test_ribbon_4d_nifti_cli_end_to_end(tmp_path):
     assert mass_data.shape == (nx * ny,)
     assert disp_data.shape == (nx * ny,)
     assert np.all(np.isfinite(disp_data)) and float(disp_data.mean()) > 0.0
+
+
+def test_sinkhorn_log_tiled_matches_dense_and_operators():
+    rng = np.random.default_rng(77)
+    n, m, d, k = 45, 38, 6, 4
+    fx = torch.as_tensor(rng.standard_normal((n, d)), dtype=torch.float64, device=CPU)
+    fy = torch.as_tensor(rng.standard_normal((m, d)), dtype=torch.float64, device=CPU)
+    phi_x = torch.as_tensor(rng.standard_normal((n, k)), dtype=torch.float64, device=CPU)
+    phi_y = torch.as_tensor(rng.standard_normal((m, k)), dtype=torch.float64, device=CPU)
+    m_xy = torch.as_tensor(rng.standard_normal((k, k)) * 0.25, dtype=torch.float64, device=CPU)
+    row_bias = torch.as_tensor(rng.uniform(0.0, 0.5, size=n), dtype=torch.float64, device=CPU)
+    col_bias = torch.as_tensor(rng.uniform(0.0, 0.5, size=m), dtype=torch.float64, device=CPU)
+    a = torch.as_tensor(rng.uniform(0.5, 1.5, size=n), dtype=torch.float64, device=CPU)
+    b = torch.as_tensor(rng.uniform(0.5, 1.5, size=m), dtype=torch.float64, device=CPU)
+    a = a / a.sum()
+    b = b / b.sum()
+
+    feat_scale = 0.3
+    cost_dense = (
+        feat_scale * torch.cdist(fx, fy, p=2.0).pow(2)
+        + (phi_x @ m_xy) @ phi_y.T
+        + row_bias.unsqueeze(1)
+        + col_bias.unsqueeze(0)
+    )
+
+    x_right = torch.as_tensor(rng.standard_normal((m, 5)), dtype=torch.float64, device=CPU)
+    x_left = torch.as_tensor(rng.standard_normal((n, 5)), dtype=torch.float64, device=CPU)
+
+    for rho in (None, 1.0):
+        dense = sinkhorn_log(
+            cost_dense, a, b, eps=0.1, rho=rho, max_iter=800, tol=1e-8, return_result=True
+        )
+        assert isinstance(dense, SinkhornResult)
+
+        # Force multi-tile online log-sum-exp with tiny tiles (11 x 9).
+        tiled = sinkhorn_log_tiled(
+            fx,
+            fy,
+            a,
+            b,
+            feat_scale=feat_scale,
+            phi_x=phi_x,
+            phi_y=phi_y,
+            m_xy=m_xy,
+            row_bias=row_bias,
+            col_bias=col_bias,
+            eps=0.1,
+            rho=rho,
+            max_iter=800,
+            tol=1e-8,
+            tile_rows=11,
+            tile_cols=9,
+            device=CPU,
+        )
+        assert tiled.converged
+
+        p_mat = materialize_plan(
+            tiled.u,
+            tiled.v,
+            tiled.log_a,
+            tiled.log_b,
+            fx,
+            fy,
+            eps=0.1,
+            feat_scale=feat_scale,
+            phi_x=phi_x,
+            phi_y=phi_y,
+            m_xy=m_xy,
+            row_bias=row_bias,
+            col_bias=col_bias,
+            tile_rows=11,
+            tile_cols=9,
+        )
+        torch.testing.assert_close(p_mat, dense.plan, rtol=1e-4, atol=1e-5)
+
+        px_tiled = apply_tiled_plan(
+            tiled.u,
+            tiled.v,
+            tiled.log_a,
+            tiled.log_b,
+            fx,
+            fy,
+            x_right,
+            eps=0.1,
+            feat_scale=feat_scale,
+            phi_x=phi_x,
+            phi_y=phi_y,
+            m_xy=m_xy,
+            row_bias=row_bias,
+            col_bias=col_bias,
+            transpose=False,
+            tile_rows=11,
+            tile_cols=9,
+        )
+        ptx_tiled = apply_tiled_plan(
+            tiled.u,
+            tiled.v,
+            tiled.log_a,
+            tiled.log_b,
+            fx,
+            fy,
+            x_left,
+            eps=0.1,
+            feat_scale=feat_scale,
+            phi_x=phi_x,
+            phi_y=phi_y,
+            m_xy=m_xy,
+            row_bias=row_bias,
+            col_bias=col_bias,
+            transpose=True,
+            tile_rows=11,
+            tile_cols=9,
+        )
+        torch.testing.assert_close(px_tiled, dense.plan @ x_right, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(ptx_tiled, dense.plan.T @ x_left, rtol=1e-5, atol=1e-5)
+
+        ps_tiled, pt_tiled = tiled_plan_marginals(
+            tiled.u,
+            tiled.v,
+            tiled.log_a,
+            tiled.log_b,
+            fx,
+            fy,
+            eps=0.1,
+            feat_scale=feat_scale,
+            phi_x=phi_x,
+            phi_y=phi_y,
+            m_xy=m_xy,
+            row_bias=row_bias,
+            col_bias=col_bias,
+            tile_rows=11,
+            tile_cols=9,
+        )
+        torch.testing.assert_close(ps_tiled, dense.plan.sum(dim=1), rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(pt_tiled, dense.plan.sum(dim=0), rtol=1e-5, atol=1e-5)
+
+
+def test_fugw_coarse_to_fine_tiled_matches_dense(tmp_path):
+    feat_s, feat_t, verts, _ = _synthetic_warped_pair(nx=7, ny=7, n_time=24, seed=41)
+    fx = torch.as_tensor(feat_s, dtype=torch.float32, device=CPU)
+    fy = torch.as_tensor(feat_t, dtype=torch.float32, device=CPU)
+    gx = torch.as_tensor(verts, dtype=torch.float32, device=CPU)
+    gy = torch.as_tensor(verts, dtype=torch.float32, device=CPU)
+
+    dense_res = fugw_coarse_to_fine(
+        fx,
+        fy,
+        gx,
+        gy,
+        n_landmarks=16,
+        alpha=0.35,
+        rho=1.0,
+        eps=0.05,
+        max_iter=15,
+        fine_polish_iter=3,
+        max_dense_elements=1_000_000,
+        device=CPU,
+    )
+    tiled_res = fugw_coarse_to_fine(
+        fx,
+        fy,
+        gx,
+        gy,
+        n_landmarks=16,
+        alpha=0.35,
+        rho=1.0,
+        eps=0.05,
+        max_iter=15,
+        fine_polish_iter=3,
+        max_dense_elements=1,
+        tile_rows=13,
+        tile_cols=11,
+        device=CPU,
+    )
+    assert dense_res.plan is not None
+    assert tiled_res.plan is None
+    assert isinstance(tiled_res.tiled_plan, TiledPlan)
+
+    # Transported features, marginals, and objective history must agree closely.
+    trans_dense = transport_features(dense_res.plan, feat_s)
+    trans_tiled = transport_features(tiled_res.tiled_plan, feat_s)
+    np.testing.assert_allclose(trans_tiled, trans_dense, rtol=1e-3, atol=1e-3)
+
+    ps_t, pt_t = tiled_res.tiled_plan.marginals()
+    torch.testing.assert_close(ps_t, dense_res.plan.sum(dim=1), rtol=1e-3, atol=1e-4)
+    torch.testing.assert_close(pt_t, dense_res.plan.sum(dim=0), rtol=1e-3, atol=1e-4)
+    np.testing.assert_allclose(tiled_res.loss_history, dense_res.loss_history, rtol=1e-3, atol=1e-3)
+
+    # End-to-end align_subjects, evaluate_alignment_cv, and plot_otalign_summary in implicit mode.
+    al_dense = align_subjects(
+        feat_s,
+        feat_t,
+        geom_s=verts,
+        geom_t=verts,
+        coords_s=verts,
+        coords_t=verts,
+        alpha=0.35,
+        rho=1.0,
+        eps=0.05,
+        max_iter=15,
+        coarse_landmarks=16,
+        max_dense_elements=1_000_000,
+        device=CPU,
+    )
+    al_tiled = align_subjects(
+        feat_s,
+        feat_t,
+        geom_s=verts,
+        geom_t=verts,
+        coords_s=verts,
+        coords_t=verts,
+        alpha=0.35,
+        rho=1.0,
+        eps=0.05,
+        max_iter=15,
+        coarse_landmarks=16,
+        max_dense_elements=1,
+        device=CPU,
+    )
+    assert al_tiled.plan is None and al_tiled.tiled_plan is not None
+    np.testing.assert_allclose(
+        al_tiled.aligned_features, al_dense.aligned_features, rtol=1e-3, atol=1e-3
+    )
+    np.testing.assert_allclose(
+        al_tiled.log2_area_ratio_source, al_dense.log2_area_ratio_source, rtol=1e-3, atol=1e-3
+    )
+    np.testing.assert_allclose(
+        al_tiled.log2_area_ratio_target, al_dense.log2_area_ratio_target, rtol=1e-3, atol=1e-3
+    )
+    assert al_dense.displacement_source is not None and al_tiled.displacement_source is not None
+    np.testing.assert_allclose(
+        al_tiled.displacement_source, al_dense.displacement_source, rtol=1e-3, atol=1e-3
+    )
+
+    cv_tiled = evaluate_alignment_cv(
+        feat_s,
+        feat_t,
+        geom_s=verts,
+        geom_t=verts,
+        coords_s=verts,
+        coords_t=verts,
+        alpha=0.35,
+        rho=1.0,
+        eps=0.05,
+        max_iter=15,
+        coarse_landmarks=16,
+        max_dense_elements=1,
+        device=CPU,
+    )
+    assert cv_tiled.align_result.plan is None
+    assert np.isfinite(cv_tiled.mean_aligned_isc)
+    assert np.isfinite(cv_tiled.topological_preservation)
+
+    png = tmp_path / "tiled_summary.png"
+    plot_otalign_summary(cv_tiled.align_result, cv_tiled, output_path=png)
+    assert png.exists() and png.stat().st_size > 10_000
