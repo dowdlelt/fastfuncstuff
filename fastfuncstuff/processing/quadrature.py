@@ -225,8 +225,13 @@ def build_phase_normal_equations(
     certainty: Tensor,
     coords: Tensor,
     vol_shape: tuple[int, int, int],
+    voxel_sizes: tuple[float, float, float] | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Build 6x6 normal equations from phase differences and certainty.
+
+    ``voxel_sizes`` (dx, dy, dz) mm puts the rotations in mm: a rotation moves
+    mm coordinates, and the index displacement along d is that over v_d. Without
+    it the rotation is in index units, which on anisotropic voxels is not rigid.
 
     The rigid body Jacobian for direction d with normal n_d gives coupling:
         t_i^d(x) = n_d . (d(displacement)/d(param_i))
@@ -255,10 +260,11 @@ def build_phase_normal_equations(
     cy = (ny - 1) / 2.0
     cz = (nz - 1) / 2.0
 
-    # Centered coordinates
-    x = coords[0] - cx  # (N,)
-    y = coords[1] - cy
-    z = coords[2] - cz
+    vx, vy, vz = (1.0, 1.0, 1.0) if voxel_sizes is None else voxel_sizes
+    # Centered coordinates, in mm
+    x = (coords[0] - cx) * vx  # (N,)
+    y = (coords[1] - cy) * vy
+    z = (coords[2] - cz) * vz
 
     deg2rad = math.pi / 180.0
 
@@ -269,19 +275,19 @@ def build_phase_normal_equations(
     # For X direction: t = [1, 0, 0, -y*s, 0, z*s] where s = deg2rad
     # Non-zero entries: param 0 (=1), param 3 (=-y*s), param 5 (=z*s)
     _tx_0 = torch.ones_like(x)  # param 0: 1
-    tx_3 = -y * deg2rad  # param 3: -(y-cy) * deg2rad
-    tx_5 = z * deg2rad  # param 5: (z-cz) * deg2rad
+    tx_3 = -y * (deg2rad / vx)  # param 3: -(y-cy) * deg2rad
+    tx_5 = z * (deg2rad / vx)  # param 5: (z-cz) * deg2rad
 
     # For Y direction: t = [0, 1, 0, x*s, 0, 0] -> params 1, 3, (4 = -z*s)
     # Actually: [0, 1, 0, x*s, -z*s, 0]
     _ty_1 = torch.ones_like(x)  # param 1: 1
-    ty_3 = x * deg2rad  # param 3: (x-cx) * deg2rad
-    ty_4 = -z * deg2rad  # param 4: -(z-cz) * deg2rad
+    ty_3 = x * (deg2rad / vy)  # param 3: (x-cx) * deg2rad
+    ty_4 = -z * (deg2rad / vy)  # param 4: -(z-cz) * deg2rad
 
     # For Z direction: t = [0, 0, 1, 0, y*s, -x*s]
     _tz_2 = torch.ones_like(x)  # param 2: 1
-    tz_4 = y * deg2rad  # param 4: (y-cy) * deg2rad
-    tz_5 = -x * deg2rad  # param 5: -(x-cx) * deg2rad
+    tz_4 = y * (deg2rad / vz)  # param 4: (y-cy) * deg2rad
+    tz_5 = -x * (deg2rad / vz)  # param 5: -(x-cx) * deg2rad
 
     # Build A[i,j] = sum_d sum_x certainty_d * t_i^d * t_j^d
     # Build h[i]   = sum_d sum_x certainty_d * phase_diff_d * t_i^d
@@ -361,6 +367,8 @@ def quadrature_gn_rigid(
     weight: Tensor | None = None,
     dxy_thresh: float = 0.07,
     dph_thresh: float = 0.21,
+    p2m_fn=params_to_matrix,
+    voxel_sizes: tuple[float, float, float] | None = None,
 ) -> tuple[Tensor, int]:
     """Quadrature phase-based GN rigid registration with convergence check.
 
@@ -377,6 +385,9 @@ def quadrature_gn_rigid(
         weight: Optional (nz, ny, nx) weight mask.
         dxy_thresh: Translation convergence threshold (voxels).
         dph_thresh: Rotation convergence threshold (degrees).
+        p2m_fn: params -> voxel matrix; pass ``centered_rigid_p2m(shape, voxel_sizes)``
+            together with ``voxel_sizes`` for a fit that is rigid in mm.
+        voxel_sizes: (dx, dy, dz) mm for the Jacobian's rotation columns.
 
     Returns:
         (params, n_iters): optimized parameters and iteration count.
@@ -392,7 +403,7 @@ def quadrature_gn_rigid(
     weight_flat = weight.reshape(1, -1) if weight is not None else None
 
     for it in range(max_iter):
-        matrix = params_to_matrix(params)
+        matrix = p2m_fn(params)
         warped = resample_affine_fast(source, matrix, coords, interp, vol_shape)
 
         q_source = apply_quadrature_filters_fft(warped, filter_spectra)
@@ -401,7 +412,7 @@ def quadrature_gn_rigid(
         if weight_flat is not None:
             certainty = certainty * weight_flat
 
-        A, h = build_phase_normal_equations(phase_diff, certainty, coords, vol_shape)
+        A, h = build_phase_normal_equations(phase_diff, certainty, coords, vol_shape, voxel_sizes)
         dp = plinalg.solve(A + reg, h)
 
         params[:6] += dp
@@ -425,6 +436,8 @@ def quadrature_gn_rigid_fixed(
     max_iter: int,
     interp: str,
     weight_flat: Tensor | None,
+    p2m_fn=params_to_matrix,
+    voxel_sizes: tuple[float, float, float] | None = None,
 ) -> Tensor:
     """Quadrature phase-based GN rigid registration — fixed iterations.
 
@@ -451,7 +464,7 @@ def quadrature_gn_rigid_fixed(
     reg = 1e-6 * torch.eye(6, device=device, dtype=dtype)
 
     for _ in range(max_iter):
-        matrix = params_to_matrix(params)
+        matrix = p2m_fn(params)
         warped = resample_affine_fast(source, matrix, coords, interp, tuple(vol_shape))
 
         q_source = apply_quadrature_filters_fft(warped, filter_spectra)
@@ -460,7 +473,7 @@ def quadrature_gn_rigid_fixed(
         if weight_flat is not None:
             certainty = certainty * weight_flat
 
-        A, h = build_phase_normal_equations(phase_diff, certainty, coords, vol_shape)
+        A, h = build_phase_normal_equations(phase_diff, certainty, coords, vol_shape, voxel_sizes)
         dp = plinalg.solve(A + reg, h)
 
         params[:6] += dp

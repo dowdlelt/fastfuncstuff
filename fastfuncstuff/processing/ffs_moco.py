@@ -1684,14 +1684,11 @@ def moco(
     # This is the CPU/MPS gap.
     use_shear_est = config.use_shear and device.type != "cuda"
 
-    # Centre-pivot GN parametrization (see centered_rigid_p2m). The quadrature
-    # solver builds its own corner-pivot matrices internally, so it keeps those.
-    if config.cost == "quad":
-        p2m_piv, p2m_piv_b = params_to_matrix, params_to_matrix_batched
-    else:
-        _aff = header_info["affine"] if header_info else None
-        _vs = None if _aff is None else tuple(float(v) for v in _get_voxel_sizes(_aff))
-        p2m_piv, p2m_piv_b = centered_rigid_p2m(vol_shape, _vs)
+    # Centre-pivot GN parametrization, rigid in mm (see centered_rigid_p2m). The
+    # quadrature solver takes the same p2m plus the voxel sizes for its Jacobian.
+    _aff = header_info["affine"] if header_info else None
+    _vs = None if _aff is None else tuple(float(v) for v in _get_voxel_sizes(_aff))
+    p2m_piv, p2m_piv_b = centered_rigid_p2m(vol_shape, _vs)
     # 3dvolreg's -delta 0.7 for both steps; its -twopass coarse pass doubles it.
     deriv_kw = {"p2m_batched_fn": p2m_piv_b, "trans_delta": 0.7, "rot_delfac": 0.7}
     deriv_kw_coarse = {**deriv_kw, "trans_delta": 1.4, "rot_delfac": 1.4}
@@ -2157,6 +2154,8 @@ def moco(
                     config.max_iter,
                     config.interp,
                     weight_flat,
+                    p2m_fn=p2m_piv,
+                    voxel_sizes=_vs,
                 )
                 n_iter = config.max_iter
             else:
@@ -2173,6 +2172,8 @@ def moco(
                     weight=weight,
                     dxy_thresh=config.dxy_thresh,
                     dph_thresh=config.dph_thresh,
+                    p2m_fn=p2m_piv,
+                    voxel_sizes=_vs,
                 )
 
         if config.twopass and config.cost == "wls":
@@ -2264,6 +2265,8 @@ def moco(
                         weight=weight,
                         dxy_thresh=config.dxy_thresh,
                         dph_thresh=config.dph_thresh,
+                        p2m_fn=p2m_piv,
+                        voxel_sizes=_vs,
                     )
 
         # Store parameters (no resampling yet)

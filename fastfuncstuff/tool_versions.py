@@ -50,7 +50,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_locomoco": "1.0.1",
     "ffs_medic": "1.0.0",
     "ffs_megre": "1.0.0",
-    "ffs_moco": "1.0.0",
+    "ffs_moco": "1.0.1",  # 1.0.1: -cost quad rigid in mm (default wls unchanged)
     "ffs_motsim": "1.0.0",
     "ffs_nordic": "1.0.0",
     "ffs_nwarp": "1.0.0",
