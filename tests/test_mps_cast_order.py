@@ -22,6 +22,10 @@ from fastfuncstuff.utils import MPS_DEVICE, get_device
 
 _F64 = {"torch.float64", "torch.double", "torch.complex128", "torch.cdouble"}
 _F64_TYPES = {"torch.DoubleTensor", "torch.cuda.DoubleTensor"}
+# A literal narrow dtype after a move: if the source was float64 on the CPU, Metal
+# refuses it at the move, before the cast can help (every glmsingle unit on mac11).
+_NARROW = {"torch.float32", "torch.float", "torch.float16", "torch.half", "torch.bfloat16",
+           "torch.complex64", "torch.cfloat"}  # fmt: skip
 _mps = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs Metal")
 
 
@@ -38,6 +42,17 @@ def _violations(source: str) -> list[tuple[int, str]]:
             )
             if combined:
                 out.append((node.lineno, "device and float64 in one .to()"))
+            inner = node.func.value
+            moved_first = (
+                isinstance(inner, ast.Call)
+                and isinstance(inner.func, ast.Attribute)
+                and inner.func.attr == "to"
+                and len(inner.args) == 1
+                and not inner.keywords
+                and not ast.unparse(inner.args[0]).startswith("torch.")
+            )
+            if moved_first and (args[:1] or [kwargs.get("dtype")])[0] in _NARROW:
+                out.append((node.lineno, "moved before the downcast: use .to(device, dtype)"))
         if node.func.attr == "type" and args and args[0] in _F64 | _F64_TYPES:
             out.append((node.lineno, "float64 through .type()"))
         moving_off = node.func.attr == "cpu"
@@ -65,6 +80,8 @@ def test_detector_catches_each_form():
         "x.type(torch.float64)",
         "x.double().cpu()",
         "x.to(torch.float64).cpu()",
+        "x.to(dev).to(torch.float32)",
+        "x.to(d).to(dtype=torch.complex64)",
     ):
         assert _violations(bad), bad
     for good in (
@@ -73,6 +90,8 @@ def test_detector_catches_each_form():
         "x.to(d, torch.float32)",
         "x.to(d, dtype=torch.float32)",
         "s.dtype.type(0.5)",
+        "x.to(torch.float32).to(dev)",
+        "x.to(torch.int64).to(torch.float32)",
     ):
         assert not _violations(good), good
 

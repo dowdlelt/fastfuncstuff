@@ -62,7 +62,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_phasedrift": "1.0.0",
     "ffs_phasereg": "1.0.0",
     "ffs_physio": "1.0.1",  # 1.0.1: runs under 60 s of volumes crashed
-    "ffs_plexica": "1.0.0",
+    "ffs_plexica": "1.0.1",  # 1.0.1: runs on MPS (float64 eigvecs were moved before the downcast)
     "ffs_profile": "1.0.0",
     "ffs_pyrf": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_qc_report": "1.0.0",
@@ -70,7 +70,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qc_table": "1.0.0",
     "ffs_qwarp": "1.0.0",
     "ffs_rbr": "1.0.0",
-    "ffs_reml": "1.0.2",
+    "ffs_reml": "1.0.3",
     "ffs_ridge": "3.0.1",
     "ffs_single": "3.1.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_sauna": "1.0.0",

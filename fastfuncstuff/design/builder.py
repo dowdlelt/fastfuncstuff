@@ -2501,10 +2501,10 @@ def pack_for_shared_task_glm(
         )
 
     # --- Row-concat task across runs (this is the "shared task" trick) -----
-    task_concat = torch.cat([d.to(device).to(torch.float32) for d in per_run_task_designs], dim=0)
+    task_concat = torch.cat([d.to(device, torch.float32) for d in per_run_task_designs], dim=0)
 
     # --- Row-concat data --------------------------------------------------
-    data_concat = torch.cat([d.to(device).to(torch.float32) for d in per_run_data], dim=1)
+    data_concat = torch.cat([d.to(device, torch.float32) for d in per_run_data], dim=1)
 
     # --- Build block-diagonal nuisance (poly + optional extras) per run ---
     n_tp_per_run = [d.shape[1] for d in per_run_data]
@@ -2525,7 +2525,7 @@ def pack_for_shared_task_glm(
                 poly_np = legendre_polynomials(n_tp, degrees[r])
                 run_blocks.append(torch.from_numpy(poly_np).to(torch.float32).to(device))
             if extra_regressors_per_run is not None:
-                x = extra_regressors_per_run[r].to(device).to(torch.float32)
+                x = extra_regressors_per_run[r].to(device, torch.float32)
                 if x.ndim == 1:
                     x = x.unsqueeze(1)
                 run_blocks.append(x)

@@ -177,7 +177,7 @@ def corr_histogram_distance(
         dmax = float(torch.sqrt((extent**2).sum()).item())
         dist_edges = torch.linspace(0.0, max(dmax, 1.0), n_dist_bins + 1, device=device)
     else:
-        dist_edges = dist_edges.to(device).to(torch.float32)
+        dist_edges = dist_edges.to(device, torch.float32)
     n_dist = dist_edges.numel() - 1
 
     # Everything stays on-device: float64 accumulators where the device supports
