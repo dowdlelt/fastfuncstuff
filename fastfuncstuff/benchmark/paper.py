@@ -505,6 +505,163 @@ def fig_per_tool(sp: pd.DataFrame, out: Path, stem: str, ncol: int = 5) -> str:
     return stem
 
 
+# Thread sweeps (``<check>_threads`` units) are CPU-only; a machine is its CPU model.
+SWEEP_CPU = {"EPYC 9555": "server CPU (EPYC 9555)", "W-2133": "desktop CPU (Xeon W-2133)",
+             "Apple M4 Max": "laptop CPU (Apple M4 Max)"}  # fmt: skip
+
+
+def thread_table(root: Path) -> pd.DataFrame:
+    """One row per (machine, check, unit, threads): run time of one job, and the throughput
+    of cores/threads copies run side by side (jobs/h), from every worklist's sweep units.
+    A unit swept on two host sets of the same machine keeps the later one."""
+    import re
+    import sqlite3
+
+    q = """SELECT u.check_name, u.dataset, u.unit_key, u.finished_at, m.metric, m.value,
+                  (SELECT value FROM provenance p WHERE p.unit_id = u.id AND p.side = 'host'
+                   AND p.key = 'cpu_model') FROM units u JOIN metrics m ON m.unit_id = u.id
+           WHERE u.status = 'done' AND u.check_name LIKE '%!_threads' ESCAPE '!'
+             AND (m.metric LIKE 'seconds!_t%' ESCAPE '!' OR m.metric LIKE 'jobs!_per!_hour!_t%' ESCAPE '!')"""
+    rows = []
+    for host, path in R.worklist_files(root):
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            got = db.execute(q).fetchall()
+        except sqlite3.OperationalError:
+            got = []
+        finally:
+            db.close()
+        for check, ds, key, fin, metric, value, cpu in got:
+            mach = next((v for k, v in SWEEP_CPU.items() if k in (cpu or "")), None)
+            mm = re.fullmatch(r"(seconds|jobs_per_hour)_t(\d+)", metric)
+            if mach and mm and value is not None:
+                rows.append((mach, check.removesuffix("_threads"), ds, key, fin, host, mm[1], int(mm[2]), value))
+    d = pd.DataFrame(rows, columns=["machine", "check", "dataset", "unit_key", "finished_at", "host", "kind",
+                                    "threads", "value"])  # fmt: skip
+    if d.empty:
+        return d
+    last = d.groupby(["machine", "check", "dataset", "unit_key"]).finished_at.transform("max")
+    return d[d.finished_at == last].drop_duplicates(["machine", "check", "dataset", "unit_key", "kind", "threads"])
+
+
+def _spread_labels(ys: list[float], gap: float) -> list[float]:
+    """Nudge sorted label positions (in axis units) apart by at least ``gap``, keeping their
+    centre of mass: end-of-line labels that would collide fan out instead."""
+    order = np.argsort(ys)
+    y = np.asarray(ys, float)[order]
+    for _ in range(200):
+        moved = False
+        for i in range(1, len(y)):
+            if y[i] - y[i - 1] < gap:
+                push = (gap - (y[i] - y[i - 1])) / 2
+                y[i - 1] -= push
+                y[i] += push
+                moved = True
+        if not moved:
+            break
+    out = np.empty_like(y)
+    out[order] = y
+    return list(out)
+
+
+def fig_threads(tab: pd.DataFrame, out: Path, stem: str) -> str | None:
+    """a: speed-up of one job over its 1-thread time, a panel per tool family and machine,
+    against the linear ideal; b: what a cohort gets when the machine's cores are split into
+    jobs of that many threads, against 1-thread jobs side by side."""
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
+    if tab.empty:
+        return None
+    fam_of = {c: f for f, cs in FAMILIES.items() for c in cs} | {
+        "bbr": "Preprocessing and registration", "qwarp": "Preprocessing and registration",
+        "physio": "Models, segmentation and denoising"}  # fmt: skip
+    tab = tab.assign(family=tab.check.map(fam_of)).dropna(subset=["family"])
+    machines = [m for m in SWEEP_CPU.values() if m in set(tab.machine)]
+    fams = [f for f in FAMILIES if f in set(tab.family)]
+    sec = tab[tab.kind == "seconds"].pivot_table(index=["machine", "family", "check", "dataset", "unit_key"],
+                                                 columns="threads", values="value")  # fmt: skip
+    spd = sec.rdiv(sec[1], axis=0).groupby(level=["machine", "family", "check"]).median()
+    jph = tab[tab.kind == "jobs_per_hour"].pivot_table(index=["machine", "check", "dataset", "unit_key"],
+                                                       columns="threads", values="value")  # fmt: skip
+    thr = jph.div(jph[1], axis=0).groupby(level=["machine", "check"]).median()
+    # one colour (and marker, past the eighth) per tool, the same in every panel
+    tools = {f: sorted(set(spd.xs(f, level="family").index.get_level_values("check"))) for f in fams}
+    style = {c: (TOOL_COLORS[i % 8], "osD^v"[i // 8]) for f in fams for i, c in enumerate(tools[f])}
+
+    nr, nc = len(fams) + 1, len(machines)
+    fig, axs = plt.subplots(nr, nc, figsize=(11.0, 2.9 * len(fams) + 2.9), squeeze=False,
+                            gridspec_kw={"hspace": 0.45, "wspace": 0.42})  # fmt: skip
+    ymax = float(np.nanmax(spd.to_numpy())) * 1.25
+    ymin = min(0.8, float(np.nanmin(spd.to_numpy())) * 0.9)
+    for j, mach in enumerate(machines):
+        ladder = sorted(c for c in spd.columns if spd.loc[mach][c].notna().any())
+        tmax = ladder[-1]
+        for i, fam in enumerate(fams):
+            ax = axs[i, j]
+            ax.plot([1, tmax], [1, tmax], ls="--", lw=0.8, color=INK2, zorder=1)
+            ends = []
+            try:
+                block = spd.loc[(mach, fam)]
+            except KeyError:
+                block = pd.DataFrame()
+            for check, r in block.iterrows():
+                r = r.dropna()
+                col, mk = style[check]
+                ax.plot(r.index, r.values, color=col, marker=mk, ms=3.2, lw=1.3, zorder=3)
+                ends.append((check, r.index[-1], float(r.values[-1]), col))
+            if ends:  # labels in log space, fanned out at the right edge with leader lines
+                ly = _spread_labels([np.log2(e[2]) for e in ends], gap=np.log2(ymax) * 0.075)
+                for (check, x, y, col), yl in zip(ends, ly, strict=True):
+                    ax.annotate(check, (x, y), xytext=(tmax * 1.55, 2 ** yl), fontsize=6.3, color=col,
+                                va="center", ha="left", annotation_clip=False,
+                                arrowprops={"arrowstyle": "-", "color": col, "lw": 0.5, "alpha": 0.6,
+                                            "shrinkA": 0, "shrinkB": 1})  # fmt: skip
+            ax.set(xscale="log", yscale="log", xlim=(0.85, tmax * 1.25), ylim=(ymin, ymax))
+            ax.set_xscale("log", base=2)
+            ax.set_yscale("log", base=2)
+            ax.set_xticks(ladder, [str(t) for t in ladder])
+            yt = [v for v in (1, 2, 4, 8, 16, 32) if v <= ymax]
+            ax.set_yticks(yt, [f"{v}×" for v in yt])
+            ax.minorticks_off()
+            ax.tick_params(labelsize=6.5)
+            R._grid(ax)
+            if i == 0:
+                ax.set_title(mach, fontsize=8.5, fontweight="bold")
+            if j == 0:
+                ax.set_ylabel(f"{fam}\nspeed-up over 1 thread", fontsize=7)
+        ax = axs[-1, j]
+        tj = thr.loc[mach] if mach in thr.index.get_level_values(0) else pd.DataFrame()
+        tladder = sorted(c for c in tj.columns if tj[c].notna().any())
+        for _check, r in tj.iterrows():
+            r = r.dropna()
+            ax.plot(r.index, r.values, color="#bdbdbd", lw=0.8, zorder=2)
+        med = tj.median().dropna()
+        ax.plot(med.index, med.values, color=INK, lw=2.2, marker="o", ms=3.5, zorder=3)
+        for t, v in med.items():
+            ax.annotate(f"{v:.0%}", (t, v), xytext=(0, 6), textcoords="offset points", fontsize=6,
+                        ha="center", color=INK)  # fmt: skip
+        ax.axhline(1, ls="--", lw=0.8, color=INK2)
+        ax.set_xscale("log", base=2)
+        ax.set_xticks(tladder, [str(t) for t in tladder])
+        ax.minorticks_off()
+        ax.set(xlim=(0.85, max(tladder) * 1.25), ylim=(0, 1.15))
+        ax.tick_params(labelsize=6.5)
+        R._grid(ax)
+        ax.set_xlabel("threads per job", fontsize=7)
+        if j == 0:
+            ax.set_ylabel("cohort throughput\nvs. 1-thread jobs", fontsize=7)
+    for ax, letter in ((axs[0, 0], "a"), (axs[-1, 0], "b")):  # the titles carry the machine
+        ax.text(-0.42, 1.12, letter, transform=ax.transAxes, fontsize=11, fontweight="bold")
+    fig.legend(handles=[Line2D([], [], ls="--", color=INK2, label="linear (ideal / parity)"),
+                        Line2D([], [], color=INK, lw=2.2, label="median over tools"),
+                        Line2D([], [], color="#bdbdbd", lw=0.8, label="one tool")],
+               loc="upper center", ncol=3, fontsize=7, frameon=False)  # fmt: skip
+    fig.subplots_adjust(left=0.09, right=0.93, top=1 - 0.45 / fig.get_figheight(), bottom=0.06)
+    R._save(fig, out, stem, tab.drop(columns=["finished_at"]))
+    return stem
+
+
 # Scores against a judge neither tool optimises: (check, metric keys, title, x label). A
 # key without {tool} is the ffs tool's alone (physio has no reference tool, the recording is
 # the judge); None is warp_mni's cohort file.
@@ -675,6 +832,8 @@ th{background:#f6f6f6}td.u{font-family:ui-monospace,monospace;font-size:.9em;col
 <figure><img src="{{oracle}}.svg"><figcaption>{{caps[4]}}</figcaption></figure>
 <h2>5. Every unit, tool by tool</h2>
 <figure><img src="{{per_tool}}.svg"><figcaption>{{caps[3]}}</figcaption></figure>
+{% if threads %}<h2>6. How to run it: threads or parallel jobs</h2>
+<figure><img src="{{threads}}.svg"><figcaption>{{caps[5]}}</figcaption></figure>{% endif %}
 <h2>Where ffs still struggles</h2>
 <table><tr><th>check</th><th>what</th><th>units (id, dataset), worst first</th></tr>
 {% for s in struggles %}<tr><td>{{s.check}}</td><td>{{s.what}}</td><td class="u">{{s.units}}</td></tr>{% endfor %}</table>
@@ -697,6 +856,7 @@ def build_paper(root: Path, out: Path) -> Path:
     speed = fig_speed(sp, run_sizes(root, data), out, "fig3_speed")
     oracle = fig_oracle(oracle_table(root, data), data, out, "fig4_oracle")
     per_tool = fig_per_tool(sp, out, "fig5_per_tool")
+    threads = fig_threads(thread_table(root), out, "fig6_threads")
     a = var["acq"]
     hours = sum(float(t.seconds.sum()) for _, _, t in data.values()) / 3600
     tiles = [(f"{var['units']:,}", f"units scored, {var['checks']} checks"), (str(var["datasets"]), "datasets"),
@@ -733,10 +893,17 @@ def build_paper(root: Path, out: Path) -> Path:
         "keeps only summaries, the median pairwise Dice (dot) and its 5th percentile (whisker). Physio: "
         "ffs_physio finds the cardiac and respiratory phase from the BOLD data alone; the recording "
         "judges it, and the share of runs whose rate is right is printed beside it.",
+        "<b>a</b> Speed-up of one job over its own 1-thread time (median unit per tool), by tool "
+        "family and machine; dashed, the linear ideal. Every tool falls away from it, most by 8 to 16 "
+        "threads, and a few (blipflip, fc) slow down past that. <b>b</b> The cohort view: the "
+        "machine's cores split into jobs of that many threads, all running at once, as a share of the "
+        "throughput of 1-thread jobs (gray, one tool; black, the median). Many narrow jobs beat one "
+        "wide job on every machine. Sweeps ran on the code of 2026-12-04/05 and are not yet filtered "
+        "by tool version.",
     ]
     page = jinja2.Template(PAGE).render(
         built=time.strftime("%Y-%m-%d %H:%M"), sources=html.escape(", ".join(h for h, _ in R.worklist_files(root))),
-        tiles=tiles, variety=var["stem"], agree=agree, speed=speed["stem"], per_tool=per_tool, oracle=oracle, caps=caps,
+        tiles=tiles, variety=var["stem"], agree=agree, speed=speed["stem"], per_tool=per_tool, oracle=oracle, threads=threads, caps=caps,
         struggles=struggles(par, jud, sp),
     )  # fmt: skip
     (out / "index.html").write_text(page)
