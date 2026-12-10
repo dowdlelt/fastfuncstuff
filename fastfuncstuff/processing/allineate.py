@@ -427,7 +427,13 @@ def _recording_movie(recorder, device: torch.device):
 # as ffs_moco's centered_rigid_p2m. A ContextVar, like _movie, because the pivot
 # is a property of the grid each stage runs on; search functions read it ONCE at
 # entry via _p2m_fns, so a torch.compile'd forward sees only a closure constant.
-_pivot: ContextVar[Tensor | None] = ContextVar("_ffs_allineate_pivot", default=None)
+#
+# The pivot carries the grid's voxel sizes too: the linear part is built in mm
+# and pulled into index space as D^-1 L D. Built directly in index space, a
+# rotation on anisotropic voxels is a rotation plus stretch and shear, so -rigid
+# was not rigid (an 8 deg pitch on a 1x1x4 mm base came back as 1.8 deg). Same
+# fix as ffs_moco's centered_rigid_p2m; translations stay in voxels, which is exact.
+_pivot: ContextVar[tuple[Tensor, Tensor] | None] = ContextVar("_ffs_allineate_pivot", default=None)
 
 
 @contextmanager
@@ -469,9 +475,17 @@ def _deterministic(fn):
     return run
 
 
-def _grid_centre(shape: tuple[int, ...], device: torch.device) -> Tensor:
+def _grid_frame(
+    shape: tuple[int, ...], voxdims: tuple[float, float, float], device: torch.device
+) -> tuple[Tensor, Tensor]:
+    """(centre, voxel sizes), both (x, y, z), of a (nz, ny, nx) grid.
+
+    Only the ratios of ``voxdims`` matter, so a uniformly decimated grid may pass
+    its parent's sizes.
+    """
     nz, ny, nx = shape[-3:]
-    return torch.tensor([(nx - 1) / 2.0, (ny - 1) / 2.0, (nz - 1) / 2.0], device=device)
+    centre = torch.tensor([(nx - 1) / 2.0, (ny - 1) / 2.0, (nz - 1) / 2.0], device=device)
+    return centre, torch.tensor([float(v) for v in voxdims], device=device)
 
 
 @contextmanager
@@ -486,9 +500,9 @@ def _pivot_scope():
 
 
 @contextmanager
-def _pivot_at(shape: tuple[int, ...], device: torch.device):
+def _pivot_at(shape: tuple[int, ...], voxdims: tuple[float, float, float], device: torch.device):
     """Pivot at the centre of a (nz, ny, nx) grid for this block, then restore."""
-    token = _pivot.set(_grid_centre(shape, device))
+    token = _pivot.set(_grid_frame(shape, voxdims, device))
     try:
         yield
     finally:
@@ -497,26 +511,33 @@ def _pivot_at(shape: tuple[int, ...], device: torch.device):
 
 def _p2m_fns():
     """(p2m, p2m_batched, m2p) for the current pivot; plain functions when unset."""
-    c = _pivot.get()
-    if c is None:
+    frame = _pivot.get()
+    if frame is None:
         return params_to_matrix, params_to_matrix_batched, matrix_to_params
+    c, vs = frame
 
     def p2m(p: Tensor) -> Tensor:
         M = params_to_matrix(p)
         cc = c.to(device=M.device, dtype=M.dtype)
-        t = M[:3, 3] + cc - M[:3, :3] @ cc
-        return torch.cat([torch.cat([M[:3, :3], t[:, None]], dim=1), M[3:]], dim=0)
+        v = vs.to(device=M.device, dtype=M.dtype)
+        L = M[:3, :3] * v / v[:, None]  # D^-1 L D
+        t = M[:3, 3] + cc - L @ cc
+        return torch.cat([torch.cat([L, t[:, None]], dim=1), M[3:]], dim=0)
 
     def p2m_b(p: Tensor) -> Tensor:
         M = params_to_matrix_batched(p)
         cc = c.to(device=M.device, dtype=M.dtype)
-        t = M[:, :3, 3] + cc - M[:, :3, :3] @ cc
-        return torch.cat([torch.cat([M[:, :3, :3], t[:, :, None]], dim=2), M[:, 3:]], dim=1)
+        v = vs.to(device=M.device, dtype=M.dtype)
+        L = M[:, :3, :3] * v / v[:, None]
+        t = M[:, :3, 3] + cc - L @ cc
+        return torch.cat([torch.cat([L, t[:, :, None]], dim=2), M[:, 3:]], dim=1)
 
     def m2p(M: Tensor) -> Tensor:
         cc = c.to(device=M.device, dtype=M.dtype)
+        v = vs.to(device=M.device, dtype=M.dtype)
         M0 = M.clone()
         M0[:3, 3] = M[:3, 3] - cc + M[:3, :3] @ cc
+        M0[:3, :3] = M[:3, :3] * v[:, None] / v  # D L D^-1, back to mm
         return matrix_to_params(M0)
 
     return p2m, p2m_b, m2p
@@ -4357,7 +4378,7 @@ def _align(
 
     # Stage 2: coarse search to seed the refinement. Everything from here searches
     # the residual on base_opt, so rotations pivot at its centre (see _pivot).
-    _pivot.set(_grid_centre(base_opt.shape, device))
+    _pivot.set(_grid_frame(base_opt.shape, setup.ctx.base_voxdims, device))
     if not config.twopass:
         trial_params_list = [init_params.cpu().numpy().copy()]
     elif sample is not None:
@@ -4399,7 +4420,7 @@ def _align(
             voxdims_coarse = tuple(v * ds_factor for v in voxdims)
             # Its own grid, its own centre: the two centres correspond under the
             # decimation, so scaling the translations back by ds_factor stays exact.
-            with _pivot_at(base_ds.shape, device):
+            with _pivot_at(base_ds.shape, setup.ctx.base_voxdims, device):
                 best_list = _deterministic(_coarse_search)(
                     base_ds,
                     source_ds,
@@ -4526,7 +4547,7 @@ def _align(
             movie.set_prefix("base grid")
         # The hand-off is a matrix, so it re-reads as params about the NEW grid's
         # centre -- a fit means the same transform on either side.
-        _pivot.set(_grid_centre(setup.base_opt.shape, device))
+        _pivot.set(_grid_frame(setup.base_opt.shape, setup.ctx.base_voxdims, device))
         inv_align = plinalg.inv(setup.align_matrix)
         rung_trials = [
             _p2m_fns()[2](_crop_conj(inv_align @ m, setup.crop_offset, forward=False)).cpu().numpy()

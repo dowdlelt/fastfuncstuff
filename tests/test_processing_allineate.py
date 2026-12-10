@@ -2055,7 +2055,7 @@ def test_search_pivot_is_the_grid_centre_and_round_trips():
     p[0:3] = torch.tensor([1.5, -0.5, 2.0])
     with _pivot_scope():
         assert _p2m_fns()[0] is params_to_matrix  # unset: legacy corner pivot
-        with _pivot_at(shape, dev):
+        with _pivot_at(shape, (1.0, 1.0, 1.0), dev):
             p2m, p2m_b, m2p = _p2m_fns()
             c = torch.tensor([12.5, 14.5, 9.5, 1.0])
             rot = p.clone()
@@ -2064,6 +2064,27 @@ def test_search_pivot_is_the_grid_centre_and_round_trips():
             torch.testing.assert_close(p2m_b(p[None])[0], p2m(p))
             torch.testing.assert_close(m2p(p2m(p))[:6], p[:6], atol=1e-4, rtol=0)
         assert _p2m_fns()[0] is params_to_matrix  # restored on exit
+
+
+def test_rigid_residual_is_rigid_in_mm_on_anisotropic_voxels():
+    """Bug of record (12-10): rotations were built in index space, so on a
+    1x1x4 mm grid -rigid was a rotation plus stretch and shear, and an 8 deg
+    pitch was fitted as 1.8 deg. The index-space pull must be D^-1 R D."""
+    from fastfuncstuff.processing.affine import identity_params
+    from fastfuncstuff.processing.allineate import _p2m_fns, _pivot_at, _pivot_scope
+
+    dev = torch.device("cpu")
+    vox = (1.0, 1.0, 4.0)
+    D = torch.diag(torch.tensor(vox))
+    p = identity_params(device=dev)
+    p[3:6] = torch.tensor([3.0, 8.0, -2.0])
+    p[0:3] = torch.tensor([1.0, 2.0, -0.5])
+    with _pivot_scope(), _pivot_at((16, 40, 40), vox, dev):
+        p2m, p2m_b, m2p = _p2m_fns()
+        L_mm = D @ p2m(p)[:3, :3] @ torch.linalg.inv(D)
+        torch.testing.assert_close(L_mm @ L_mm.T, torch.eye(3), atol=1e-5, rtol=0)
+        torch.testing.assert_close(p2m_b(p[None])[0], p2m(p))
+        torch.testing.assert_close(m2p(p2m(p))[:6], p[:6], atol=1e-4, rtol=0)
 
 
 @pytest.mark.parametrize("cost", ["ls", "pearclp"])
@@ -2259,7 +2280,9 @@ def test_blok_segment_sums_match_cpu_and_repeat():
     g = torch.Generator().manual_seed(1)
     coords = torch.rand(20000, 3, generator=g) * 60.0
     base = torch.rand(20000, generator=g)
-    warped = base[None] * torch.linspace(-1, 1, 7)[:, None] + 0.3 * torch.rand(7, 20000, generator=g)
+    warped = base[None] * torch.linspace(-1, 1, 7)[:, None] + 0.3 * torch.rand(
+        7, 20000, generator=g
+    )
     vals = {}
     for dev in ("cpu", "cuda"):
         bs = assign_bloks_points(coords.to(dev), "tohd", 6.0, device=torch.device(dev))

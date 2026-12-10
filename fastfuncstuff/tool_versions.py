@@ -16,7 +16,7 @@ the numbers held; one that did not means a MAJOR bump was missed (wiki: Tool ver
 from __future__ import annotations
 
 TOOL_VERSIONS: dict[str, str] = {
-    "ffs_allineate": "1.1.2",
+    "ffs_allineate": "2.0.0",  # 2.0: -rigid (and restricted DoF) rigid in mm on anisotropic grids
     "ffs_autoproc": "1.0.1",
     "ffs_bbr": "1.0.0",
     "ffs_benchmark": "1.0.0",
@@ -85,7 +85,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_3dmath": "1.0.0",
     "ffs_util_autobox": "1.0.0",
     "ffs_util_automask": "1.0.0",
-    "ffs_util_b0fmap": "1.0.0",
+    "ffs_util_b0fmap": "2.0.0",  # 2.0: rigid match is rigid in mm (ffs_allineate 2.0)
     "ffs_util_blursurf": "1.0.0",
     "ffs_util_complex": "1.0.0",
     "ffs_util_concalc": "1.0.0",
