@@ -8,6 +8,7 @@ eigenmode basis, and computes the spatiotemporal dispersion relation ``P(k, omeg
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -17,6 +18,8 @@ import torch
 
 from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.memory import estimate_chunk_size
+from fastfuncstuff.surface.smooth import torch_csr
+from fastfuncstuff.utils import cpu_if_mps
 
 
 @dataclass
@@ -37,19 +40,41 @@ class CotangentLaplacian:
         device: torch.device | str = "cpu",
         dtype: torch.dtype = torch.float32,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return ``(L_coo, mass, inv_mass)`` as PyTorch tensors on ``device``.
+        """Return ``(L_torch, mass, inv_mass)`` as PyTorch tensors on ``device``.
 
-        Uses coalesced COO format so ``torch.sparse.mm`` supports autograd on
-        both CPU and GPU.
+        Uses CSR format on backends where ``sparse_csr_mm`` runs natively
+        (CUDA and CPU) and coalesced COO otherwise.
         """
         dev = torch.device(device) if isinstance(device, str) else device
-        coo = self.stiffness.tocoo()
-        indices = torch.as_tensor(np.vstack([coo.row, coo.col]), dtype=torch.int64, device=dev)
-        # Move to device before casting if float64 is requested (MPS safety rule).
-        values = torch.as_tensor(coo.data, dtype=torch.float32).to(dev).to(dtype)
-        L_torch = torch.sparse_coo_tensor(
-            indices, values, size=(self.n_vertices, self.n_vertices), device=dev, dtype=dtype
-        ).coalesce()
+        if cpu_if_mps(dev, "sparse_csr_mm") == dev:
+            if dtype == torch.float32:
+                L_torch = torch_csr(self.stiffness, dev)
+            else:
+                csr = self.stiffness.tocsr()
+                # Move to device before casting if float64 is requested (MPS safety rule).
+                values = torch.as_tensor(csr.data, dtype=torch.float32).to(dev).to(dtype)
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore", message="Sparse CSR tensor support is in beta"
+                    )
+                    warnings.filterwarnings(
+                        "ignore", message="Sparse invariant checks are implicitly"
+                    )
+                    L_torch = torch.sparse_csr_tensor(
+                        torch.as_tensor(csr.indptr, dtype=torch.int64, device=dev),
+                        torch.as_tensor(csr.indices, dtype=torch.int64, device=dev),
+                        values,
+                        size=(self.n_vertices, self.n_vertices),
+                        check_invariants=False,
+                    )
+        else:
+            coo = self.stiffness.tocoo()
+            indices = torch.as_tensor(np.vstack([coo.row, coo.col]), dtype=torch.int64, device=dev)
+            # Move to device before casting if float64 is requested (MPS safety rule).
+            values = torch.as_tensor(coo.data, dtype=torch.float32).to(dev).to(dtype)
+            L_torch = torch.sparse_coo_tensor(
+                indices, values, size=(self.n_vertices, self.n_vertices), device=dev, dtype=dtype
+            ).coalesce()
         mass_t = torch.as_tensor(self.mass, dtype=torch.float32).to(dev).to(dtype)
         inv_mass_t = 1.0 / torch.clamp(mass_t, min=1e-12)
         return L_torch, mass_t, inv_mass_t
@@ -287,14 +312,8 @@ def compute_geometric_eigenmodes(
     if chosen == "lobpcg":
         try:
             d_inv = sp.diags(inv_sqrt_m, format="csr")
-            L_norm_sp = (d_inv @ lap.stiffness @ d_inv).tocoo()
-            indices = torch.as_tensor(
-                np.vstack([L_norm_sp.row, L_norm_sp.col]), dtype=torch.int64, device=dev
-            )
-            vals = torch.as_tensor(L_norm_sp.data, dtype=torch.float32, device=dev)
-            L_t = torch.sparse_coo_tensor(
-                indices, vals, size=(n_verts, n_verts), device=dev
-            ).coalesce()
+            L_norm_sp = (d_inv @ lap.stiffness @ d_inv).tocsr()
+            L_t = torch_csr(L_norm_sp, dev)
             gen = torch.Generator(device="cpu").manual_seed(0)
             x0 = torch.randn((n_verts, k), dtype=torch.float32, generator=gen).to(dev)
             evals_t, psi_t = torch.lobpcg(L_t, k=k, X=x0, largest=False, tol=tol, niter=500)

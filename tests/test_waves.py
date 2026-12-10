@@ -406,3 +406,88 @@ def test_cli_volume_to_ribbon_auto_tr_and_bandpass(tmp_path):
     assert gii_data.shape == (unit_verts.shape[0], 4)
     assert np.all(np.isfinite(gii_data))
     np.testing.assert_allclose(float(gii_meta["TR_seconds"]), tr_true, rtol=1e-5)
+
+
+def test_sparse_laplacian_op_accuracy_and_autograd():
+    """CSR and edge-list Laplacian operators match scipy L @ u and pass autograd w.r.t. u, c, gamma, omega0."""
+    from fastfuncstuff.waves.neural_field import _SparseLaplacianOp, _verlet_step
+
+    ico = icosphere(2)  # 162 vertices
+    lap = build_cotangent_laplacian(ico.vertices, ico.top_faces)
+
+    rng = np.random.default_rng(7)
+    u_np = rng.standard_normal((lap.n_vertices, 5)).astype(np.float32)
+    ref_lu = lap.stiffness.dot(u_np.astype(np.float64)).astype(np.float32)
+
+    op_csr = _SparseLaplacianOp(lap, device=CPU, dtype=torch.float32, force_edge_list=False)
+    op_edge = _SparseLaplacianOp(lap, device=CPU, dtype=torch.float32, force_edge_list=True)
+    assert op_csr.use_csr is True
+    assert op_edge.use_csr is False
+
+    # 1. Forward accuracy and exact gradient w.r.t. u for both CSR and edge-list backends.
+    w_np = rng.standard_normal((lap.n_vertices, 5)).astype(np.float32)
+    w_t = torch.from_numpy(w_np)
+    # Since L is symmetric, d/du <w, L u> = L w.
+    ref_grad_u = lap.stiffness.T.dot(w_np.astype(np.float64)).astype(np.float32)
+
+    for op in (op_csr, op_edge):
+        u_t = torch.from_numpy(u_np.copy()).requires_grad_(True)
+        lu = op(u_t)
+        np.testing.assert_allclose(lu.detach().numpy(), ref_lu, atol=1e-5, rtol=1e-5)
+        loss = torch.sum(w_t * lu)
+        (grad_u,) = torch.autograd.grad(loss, u_t)
+        np.testing.assert_allclose(grad_u.numpy(), ref_grad_u, atol=1e-5, rtol=1e-5)
+
+    # 2. Multi-step Verlet rollout autograd w.r.t. (c, gamma, omega0): CSR == edge-list and matches float64 gradcheck.
+    u_prev = torch.from_numpy(rng.standard_normal((lap.n_vertices, 3)).astype(np.float32))
+    u_curr = torch.from_numpy(rng.standard_normal((lap.n_vertices, 3)).astype(np.float32))
+    target = torch.from_numpy(rng.standard_normal((lap.n_vertices, 3)).astype(np.float32))
+    dt = 0.04
+
+    grads_by_mode: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    for op in (op_csr, op_edge):
+        c = torch.full((lap.n_vertices, 1), 1.2, dtype=torch.float32, requires_grad=True)
+        gamma = torch.full((lap.n_vertices, 1), 0.2, dtype=torch.float32, requires_grad=True)
+        omega0 = torch.full((lap.n_vertices, 1), 0.5, dtype=torch.float32, requires_grad=True)
+
+        up, uc = u_prev, u_curr
+        for _ in range(3):
+            un = _verlet_step(up, uc, op, op.inv_mass_col, c * c, gamma, omega0 * omega0, dt)
+            up, uc = uc, un
+        loss = torch.mean((uc - target) ** 2)
+        g_c, g_g, g_w = torch.autograd.grad(loss, (c, gamma, omega0))
+        assert torch.all(torch.isfinite(g_c)) and g_c.abs().sum() > 0
+        assert torch.all(torch.isfinite(g_g)) and g_g.abs().sum() > 0
+        assert torch.all(torch.isfinite(g_w)) and g_w.abs().sum() > 0
+        grads_by_mode.append((g_c, g_g, g_w))
+
+    for g_csr, g_edge in zip(grads_by_mode[0], grads_by_mode[1], strict=True):
+        np.testing.assert_allclose(g_csr.numpy(), g_edge.numpy(), atol=1e-5, rtol=1e-5)
+
+    # 3. Finite-difference verification in float64 on a compact scalar parameter perturbation.
+    op_f64 = _SparseLaplacianOp(lap, device=CPU, dtype=torch.float64, force_edge_list=True)
+    up64 = u_prev.double()
+    uc64 = u_curr.double()
+    tgt64 = target.double()
+
+    def _rollout_loss(c_s: torch.Tensor, g_s: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        c_v = c_s.expand(lap.n_vertices, 1)
+        g_v = g_s.expand(lap.n_vertices, 1)
+        w_v = w_s.expand(lap.n_vertices, 1)
+        up, uc = up64, uc64
+        for _ in range(3):
+            un = _verlet_step(up, uc, op_f64, op_f64.inv_mass_col, c_v * c_v, g_v, w_v * w_v, dt)
+            up, uc = uc, un
+        return torch.mean((uc - tgt64) ** 2)
+
+    assert torch.autograd.gradcheck(
+        _rollout_loss,
+        (
+            torch.tensor(1.2, dtype=torch.float64, requires_grad=True),
+            torch.tensor(0.2, dtype=torch.float64, requires_grad=True),
+            torch.tensor(0.5, dtype=torch.float64, requires_grad=True),
+        ),
+        eps=1e-6,
+        atol=1e-5,
+        rtol=1e-4,
+    )

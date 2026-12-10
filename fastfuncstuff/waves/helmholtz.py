@@ -316,6 +316,7 @@ def helmholtz_hodge_decompose(
     *,
     laplacian: CotangentLaplacian | None = None,
     reg: float = 1e-10,
+    geom: _FaceGeometry | None = None,
 ) -> HelmholtzResult:
     """Exact discrete Helmholtz-Hodge decomposition of a tangent vector field on a mesh.
 
@@ -327,7 +328,7 @@ def helmholtz_hodge_decompose(
     ``L psi = (J G)^T A v`` using a single sparse LU factorization of the
     cotangent stiffness matrix ``L``.
     """
-    fg = _build_face_geometry(vertices, faces)
+    fg = geom if geom is not None else _build_face_geometry(vertices, faces)
     lap = laplacian if laplacian is not None else build_cotangent_laplacian(vertices, faces)
     n_verts = lap.n_vertices
 
@@ -507,7 +508,7 @@ def analyze_wave_flow(
 
     phase, amplitude = hilbert_phase(timeseries, device=device, detrend=detrend)
     velocity, _phase_grad, winding = compute_phase_velocity(phase, vertices, faces, tr=tr, geom=fg)
-    hhd = helmholtz_hodge_decompose(velocity, vertices, faces, laplacian=lap)
+    hhd = helmholtz_hodge_decompose(velocity, vertices, faces, laplacian=lap, geom=fg)
 
     # Kuramoto order parameter R(t) = |sum_v M_v exp(i theta_v(t))| / sum_v M_v
     mass_w = lap.mass / float(np.sum(lap.mass))
