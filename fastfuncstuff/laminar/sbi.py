@@ -27,9 +27,13 @@ from __future__ import annotations
 
 import copy
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from fastfuncstuff.surface.volume_depth import RibbonSurfaces
 
 import numpy as np
 import torch
@@ -481,18 +485,14 @@ class AffineCouplingLayer(nn.Module):
         inv_mask = 1.0 - self.mask
         return s * inv_mask, t * inv_mask
 
-    def forward(
-        self, x: torch.Tensor, context: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x_a = x * self.mask
         s, t = self._scale_and_shift(x_a, context)
         y = x_a + (1.0 - self.mask) * (x * torch.exp(s) + t)
         log_det = s.sum(dim=-1)
         return y, log_det
 
-    def inverse(
-        self, y: torch.Tensor, context: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def inverse(self, y: torch.Tensor, context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         y_a = y * self.mask
         s, t = self._scale_and_shift(y_a, context)
         x = y_a + (1.0 - self.mask) * ((y - t) * torch.exp(-s))
@@ -547,9 +547,7 @@ class SpatiotemporalSummaryEncoder(nn.Module):
             nn.SiLU(),
         )
 
-    def forward(
-        self, x: torch.Tensor, vein_weight: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, vein_weight: torch.Tensor | None = None) -> torch.Tensor:
         """Encode ``x`` of shape ``(B, K, T)`` to ``(B, context_dim)``."""
         if x.ndim != 3:
             raise ValueError(f"Expected x with shape (B, K, T), got {tuple(x.shape)}")
@@ -646,14 +644,16 @@ class ConditionalRealNVP(nn.Module):
             self.perms.append(Permutation1d(perm))
 
     def set_theta_stats(self, mean: torch.Tensor, std: torch.Tensor) -> None:
-        self.theta_mean.copy_(mean.detach().to(device=self.theta_mean.device, dtype=self.theta_mean.dtype))
+        self.theta_mean.copy_(
+            mean.detach().to(device=self.theta_mean.device, dtype=self.theta_mean.dtype)
+        )
         self.theta_std.copy_(
-            std.detach().clamp(min=1e-4).to(device=self.theta_std.device, dtype=self.theta_std.dtype)
+            std.detach()
+            .clamp(min=1e-4)
+            .to(device=self.theta_std.device, dtype=self.theta_std.dtype)
         )
 
-    def encode(
-        self, x: torch.Tensor, vein_weight: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    def encode(self, x: torch.Tensor, vein_weight: torch.Tensor | None = None) -> torch.Tensor:
         return self.encoder(x, vein_weight=vein_weight)
 
     def forward_to_base(
@@ -699,9 +699,7 @@ class ConditionalRealNVP(nn.Module):
         """Exact conditional log-density ``log q_phi(theta | x, vein_weight)``."""
         context = self.encode(x, vein_weight=vein_weight)
         z, log_det = self.forward_to_base(theta, context)
-        log_base = -0.5 * (
-            z.pow(2).sum(dim=-1) + self.param_dim * math.log(2.0 * math.pi)
-        )
+        log_base = -0.5 * (z.pow(2).sum(dim=-1) + self.param_dim * math.log(2.0 * math.pi))
         return log_base + log_det
 
     @torch.no_grad()
@@ -843,7 +841,9 @@ class PPCResult:
     ood_mask: torch.Tensor  # (n_columns,) bool
 
 
-def compute_ff_fb_index(neural_samples: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def compute_ff_fb_index(
+    neural_samples: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute Feedforward-vs-Feedback dominance index from neural drive samples.
 
     For ``N = 3`` (superficial=0, middle=1, deep=2):
@@ -853,7 +853,9 @@ def compute_ff_fb_index(neural_samples: torch.Tensor) -> tuple[torch.Tensor, tor
     """
     N = neural_samples.shape[-1]
     if N < 3:
-        zeros = torch.zeros(neural_samples.shape[:-2], device=neural_samples.device, dtype=neural_samples.dtype)
+        zeros = torch.zeros(
+            neural_samples.shape[:-2], device=neural_samples.device, dtype=neural_samples.dtype
+        )
         return zeros, zeros, torch.full_like(zeros, 0.5)
 
     fb = 0.5 * (neural_samples[..., 0] + neural_samples[..., -1])
@@ -886,9 +888,7 @@ def _simulate_dataset(
     sim_spec.dtype = torch.float32
 
     gen = torch.Generator(device=dev).manual_seed(seed)
-    theta_all, vw_all = prior.sample(
-        n_simulations, device=dev, dtype=torch.float32, generator=gen
-    )
+    theta_all, vw_all = prior.sample(n_simulations, device=dev, dtype=torch.float32, generator=gen)
     bold_chunks: list[torch.Tensor] = []
 
     n_batches = math.ceil(n_simulations / sim_batch_size)
@@ -1032,7 +1032,9 @@ def train_posterior_estimator(
             for start in range(0, n_val, cfg.batch_size):
                 end = min(start + cfg.batch_size, n_val)
                 vw_b = vw_va[start:end] if vw_va is not None else None
-                vloss = -flow.log_prob(theta_va[start:end], bold_va[start:end], vein_weight=vw_b).mean()
+                vloss = -flow.log_prob(
+                    theta_va[start:end], bold_va[start:end], vein_weight=vw_b
+                ).mean()
                 val_loss_sum += float(vloss.item()) * (end - start)
             val_nll = val_loss_sum / n_val
 
@@ -1371,9 +1373,7 @@ def posterior_predictive_check(
     y_mean = preds.mean(dim=1)
     y_sd = preds.std(dim=1, unbiased=False)
     # Include the midpoint observation noise floor so z-scores are well-scaled.
-    obs_noise_floor = 0.5 * (
-        estimator.prior.noise_sd_range[0] + estimator.prior.noise_sd_range[1]
-    )
+    obs_noise_floor = 0.5 * (estimator.prior.noise_sd_range[0] + estimator.prior.noise_sd_range[1])
     total_sd = torch.sqrt(y_sd.pow(2) + obs_noise_floor**2).clamp(min=1e-4)
 
     r2 = _r2_per_column(y_obs, y_mean)
@@ -1435,9 +1435,7 @@ def save_estimator(estimator: LaminarSBIEstimator, path: str | Path) -> str:
     return str(out_path)
 
 
-def load_estimator(
-    path: str | Path, *, device: torch.device | None = None
-) -> LaminarSBIEstimator:
+def load_estimator(path: str | Path, *, device: torch.device | None = None) -> LaminarSBIEstimator:
     """Load a saved :class:`LaminarSBIEstimator` checkpoint onto ``device``."""
     dev = device if device is not None else torch.device("cpu")
     payload = torch.load(Path(path), map_location=dev, weights_only=True)
@@ -1492,6 +1490,234 @@ def load_estimator(
     )
 
 
+# ---------------------------------------------------------------------------
+# Ribbon-to-Laminar Column Sampling (4D NIfTI + FreeSurfer Surfaces -> SBI)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RibbonSampledColumns:
+    """Depth-sampled cortical columns extracted from a 4D BOLD volume along a ribbon.
+
+    Depth axis follows the LBR-DCM convention: index ``0`` is **superficial**
+    (closest to pial, fraction ``1 - 1 / (2K)``) and index ``K - 1`` is **deep**
+    (closest to white, fraction ``1 / (2K)``).
+    """
+
+    bold: torch.Tensor  # (n_columns, K, T) float32, percent signal change
+    vein_weight: torch.Tensor | None  # (n_columns,) float32 in [0, 1]
+    fractions: np.ndarray  # (K,) depth fractions in [0, 1] (white=0, pial=1), superficial-first
+    hemis: tuple[str, ...]
+    n_vertices: dict[str, int]
+    vertex_indices: dict[str, np.ndarray]
+    hemi_slices: dict[str, slice]
+    faces: dict[str, np.ndarray]
+
+    def unmap_to_hemisphere(
+        self,
+        hemi: str,
+        values: np.ndarray | torch.Tensor,
+        *,
+        fill: float = 0.0,
+    ) -> np.ndarray:
+        """Scatter per-column ``values`` ``(n_columns, ...)`` onto all vertices of ``hemi``."""
+        arr = (
+            values.detach().cpu().numpy()
+            if isinstance(values, torch.Tensor)
+            else np.asarray(values)
+        )
+        sl = self.hemi_slices[hemi]
+        v_idx = self.vertex_indices[hemi]
+        n_v = self.n_vertices[hemi]
+        hemi_vals = arr[sl]
+        out_shape = (n_v,) + hemi_vals.shape[1:]
+        out = np.full(out_shape, fill, dtype=np.float32)
+        out[v_idx] = hemi_vals.astype(np.float32, copy=False)
+        return out
+
+
+def _unpack_volume_and_affine(
+    vol: tuple[np.ndarray, np.ndarray] | np.ndarray,
+    default_affine: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    if isinstance(vol, tuple):
+        data, aff = vol
+        return np.asarray(data, dtype=np.float32), np.asarray(aff, dtype=np.float64)
+    return np.asarray(vol, dtype=np.float32), np.asarray(default_affine, dtype=np.float64)
+
+
+def _normalize_vein_weight(values: np.ndarray, *, invert: bool = False) -> np.ndarray:
+    v = np.asarray(values, dtype=np.float64)
+    if invert:
+        v = -v
+    finite = np.isfinite(v)
+    if not finite.any():
+        return np.full(v.shape, 0.5, dtype=np.float32)
+    vmin = float(np.min(v[finite]))
+    vmax = float(np.max(v[finite]))
+    if vmax - vmin <= 1e-12:
+        return np.full(v.shape, 0.5, dtype=np.float32)
+    norm = np.clip((v - vmin) / (vmax - vmin), 0.0, 1.0)
+    norm = np.where(finite, norm, 0.5)
+    return norm.astype(np.float32)
+
+
+def sample_volume_to_laminar_columns(
+    bold_4d: np.ndarray,
+    affine: np.ndarray,
+    surfaces: RibbonSurfaces | Sequence[RibbonSurfaces],
+    *,
+    n_depths: int = 6,
+    equivolume: bool = True,
+    interp: str = "linear",
+    roi_mask: np.ndarray | Sequence[np.ndarray | None] | None = None,
+    roi_affine: np.ndarray | None = None,
+    vein_vol: tuple[np.ndarray, np.ndarray] | np.ndarray | None = None,
+    t2s_vol: tuple[np.ndarray, np.ndarray] | np.ndarray | None = None,
+    baseline_eps: float = 1e-6,
+    show_progress: bool = False,
+) -> RibbonSampledColumns:
+    """Sample a 4D BOLD volume along white-to-pial depth surfaces into SBI columns.
+
+    Builds ``n_depths`` depth surfaces via :func:`~fastfuncstuff.surface.projection.depth_surfaces`
+    at bin centres ``1 - 1/(2K)`` down to ``1/(2K)`` (**superficial-first**, matching
+    :mod:`fastfuncstuff.laminar.forward` where depth index 0 is closest to pial and
+    index ``K - 1`` is closest to white), restricts to cortex vertices (and optional
+    ``roi_mask``), samples the 4D volume across time using
+    :class:`~fastfuncstuff.surface.sampling.VolumeSampler`, and converts each
+    ``(column, depth)`` timeseries to percent signal change (``100 * (y - mean) / mean``).
+
+    If ``vein_vol`` or ``t2s_vol`` is provided, samples it along the same ribbon and
+    normalizes to ``[0, 1]`` as per-column ``vein_weight`` (shorter T2* -> higher weight).
+    """
+    from fastfuncstuff.surface.projection import depth_surfaces
+    from fastfuncstuff.surface.sampling import VolumeSampler
+    from fastfuncstuff.surface.volume_depth import RibbonSurfaces as _RibbonSurfaces
+
+    bold_arr = np.asarray(bold_4d, dtype=np.float32)
+    if bold_arr.ndim != 4:
+        raise ValueError(f"bold_4d must be a 4D volume (X, Y, Z, T), got shape {bold_arr.shape}")
+    if n_depths < 1:
+        raise ValueError(f"n_depths must be >= 1, got {n_depths}")
+    if vein_vol is not None and t2s_vol is not None:
+        raise ValueError("Specify at most one of vein_vol and t2s_vol")
+
+    aff = np.asarray(affine, dtype=np.float64)
+    surf_list: list[_RibbonSurfaces] = (
+        [surfaces] if isinstance(surfaces, _RibbonSurfaces) else list(surfaces)
+    )
+    if not surf_list:
+        raise ValueError("At least one RibbonSurfaces hemisphere is required")
+
+    # Superficial-first bin centres: 1 - 1/(2K) (near pial) .. 1/(2K) (near white)
+    fractions = np.linspace(1.0 - 0.5 / n_depths, 0.5 / n_depths, n_depths, dtype=np.float64)
+
+    # Resolve optional ROI mask (3D volume mask or per-hemisphere 1D boolean vertex mask)
+    roi_sampler: VolumeSampler | None = None
+    roi_vertex_masks: list[np.ndarray | None] | None = None
+    if roi_mask is not None:
+        if isinstance(roi_mask, np.ndarray) and roi_mask.ndim == 3:
+            r_aff = aff if roi_affine is None else np.asarray(roi_affine, dtype=np.float64)
+            roi_sampler = VolumeSampler(roi_mask.astype(np.float32), r_aff, mode="nearest")
+        elif isinstance(roi_mask, np.ndarray) and roi_mask.ndim == 1:
+            if len(surf_list) != 1:
+                raise ValueError(
+                    "A single 1D vertex roi_mask requires a single hemisphere; pass a sequence "
+                    "of per-hemisphere masks for multiple hemispheres"
+                )
+            roi_vertex_masks = [np.asarray(roi_mask, dtype=bool)]
+        else:
+            masks_seq = list(roi_mask)
+            if len(masks_seq) != len(surf_list):
+                raise ValueError(
+                    f"roi_mask sequence length ({len(masks_seq)}) must match surfaces ({len(surf_list)})"
+                )
+            roi_vertex_masks = [None if m is None else np.asarray(m, dtype=bool) for m in masks_seq]
+
+    pts_parts: list[np.ndarray] = []
+    hemis: list[str] = []
+    n_vertices: dict[str, int] = {}
+    vertex_indices: dict[str, np.ndarray] = {}
+    hemi_slices: dict[str, slice] = {}
+    faces_map: dict[str, np.ndarray] = {}
+
+    col_offset = 0
+    for idx_h, surf in enumerate(surf_list):
+        n_v = int(surf.white.shape[0])
+        keep = np.ones(n_v, dtype=bool)
+        if surf.cortex is not None:
+            keep &= np.asarray(surf.cortex, dtype=bool)
+        if roi_sampler is not None:
+            mid = 0.5 * (np.asarray(surf.white, np.float64) + np.asarray(surf.pial, np.float64))
+            keep &= roi_sampler(mid) > 0.5
+        elif roi_vertex_masks is not None and roi_vertex_masks[idx_h] is not None:
+            m = roi_vertex_masks[idx_h]
+            assert m is not None
+            if m.shape[0] != n_v:
+                raise ValueError(
+                    f"ROI vertex mask for {surf.name} has length {m.shape[0]}, expected {n_v}"
+                )
+            keep &= m
+
+        v_idx = np.flatnonzero(keep)
+        pts = depth_surfaces(surf.white, surf.pial, surf.faces, fractions, equivolume=equivolume)
+        sel_pts = pts[:, v_idx, :]  # (K, n_keep, 3)
+
+        pts_parts.append(sel_pts)
+        hemis.append(surf.name)
+        n_vertices[surf.name] = n_v
+        vertex_indices[surf.name] = v_idx
+        hemi_slices[surf.name] = slice(col_offset, col_offset + int(v_idx.size))
+        faces_map[surf.name] = np.asarray(surf.faces, dtype=np.int32)
+        col_offset += int(v_idx.size)
+
+    if col_offset == 0:
+        raise ValueError("No cortical vertices selected after cortex/ROI masking")
+
+    all_pts = np.concatenate(pts_parts, axis=1)  # (K, n_columns, 3)
+    n_cols = all_pts.shape[1]
+    n_time = bold_arr.shape[3]
+    raw = np.empty((n_cols, n_depths, n_time), dtype=np.float32)
+
+    pbar = tqdm(
+        range(n_time),
+        desc="Sampling 4D BOLD ribbon",
+        leave=True,
+        disable=(not show_progress or n_time <= 8),
+    )
+    for t in pbar:
+        sampler = VolumeSampler(bold_arr[..., t], aff, mode=interp)
+        raw[:, :, t] = sampler(all_pts).T  # (n_cols, K)
+
+    # Convert each (column, depth) timeseries to percent signal change, guarding tiny baselines
+    mean = raw.mean(axis=-1, keepdims=True)
+    valid = np.abs(mean) > baseline_eps
+    denom = np.where(valid, mean, 1.0)
+    psc = np.where(valid, 100.0 * (raw - mean) / denom, 0.0).astype(np.float32)
+
+    vein_weight: torch.Tensor | None = None
+    if vein_vol is not None or t2s_vol is not None:
+        is_t2s = t2s_vol is not None
+        v_src = t2s_vol if is_t2s else vein_vol
+        assert v_src is not None
+        v_data, v_aff = _unpack_volume_and_affine(v_src, aff)
+        v_sampler = VolumeSampler(v_data, v_aff, mode=interp)
+        v_sampled = v_sampler(all_pts)  # (K, n_cols)
+        v_col = np.nanmean(v_sampled, axis=0)
+        vein_weight = torch.from_numpy(_normalize_vein_weight(v_col, invert=is_t2s))
+
+    return RibbonSampledColumns(
+        bold=torch.from_numpy(psc),
+        vein_weight=vein_weight,
+        fractions=fractions,
+        hemis=tuple(hemis),
+        n_vertices=n_vertices,
+        vertex_indices=vertex_indices,
+        hemi_slices=hemi_slices,
+        faces=faces_map,
+    )
+
+
 __all__ = [
     "ActNorm1d",
     "AffineCouplingLayer",
@@ -1501,6 +1727,7 @@ __all__ = [
     "LaminarSBIEstimator",
     "PPCResult",
     "Permutation1d",
+    "RibbonSampledColumns",
     "SBCResult",
     "SpatiotemporalSummaryEncoder",
     "TrainConfig",
@@ -1512,6 +1739,7 @@ __all__ = [
     "load_estimator",
     "posterior_predictive_check",
     "run_sbc",
+    "sample_volume_to_laminar_columns",
     "save_estimator",
     "simulate_bold_batch",
     "theta_to_lbr_params",

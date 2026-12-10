@@ -162,7 +162,14 @@ def test_chunked_inference_matches_unchunked(trained_fixture):
     assert isinstance(y, torch.Tensor)
 
     full = infer_columns(
-        est, y, vein_weight=vw, n_samples=48, device=CPU, chunk_size=100, seed=77, show_progress=False
+        est,
+        y,
+        vein_weight=vw,
+        n_samples=48,
+        device=CPU,
+        chunk_size=100,
+        seed=77,
+        show_progress=False,
     )
     chunked = infer_columns(
         est, y, vein_weight=vw, n_samples=48, device=CPU, chunk_size=3, seed=77, show_progress=False
@@ -172,7 +179,9 @@ def test_chunked_inference_matches_unchunked(trained_fixture):
     torch.testing.assert_close(chunked.posterior_sd, full.posterior_sd, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(chunked.ci_low, full.ci_low, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(chunked.ci_high, full.ci_high, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(chunked.ff_fb_index_mean, full.ff_fb_index_mean, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(
+        chunked.ff_fb_index_mean, full.ff_fb_index_mean, rtol=1e-5, atol=1e-5
+    )
     assert chunked.r2 is not None and full.r2 is not None
     torch.testing.assert_close(chunked.r2, full.r2, rtol=1e-5, atol=1e-5)
 
@@ -188,7 +197,9 @@ def test_sbc_and_ppc_diagnostics(trained_fixture):
 
     gen = torch.Generator(device=CPU).manual_seed(88)
     th_id, vw_id = prior.sample(6, device=CPU, generator=gen)
-    y_id = simulate_bold_batch(th_id, spec, u, n_scans, noise_sd=0.04, integrator="rk2", generator=gen)
+    y_id = simulate_bold_batch(
+        th_id, spec, u, n_scans, noise_sd=0.04, integrator="rk2", generator=gen
+    )
     assert isinstance(y_id, torch.Tensor)
     # Construct clearly out-of-distribution inverted / high-amplitude noise columns
     y_ood = -2.5 + 1.5 * torch.randn((4, spec.K, n_scans), device=CPU, generator=gen)
@@ -227,8 +238,15 @@ def test_all_figures_render_non_empty_pngs(trained_fixture, tmp_path: Path):
     assert isinstance(y, torch.Tensor)
 
     inf = infer_columns(
-        est, y, vein_weight=vw, n_samples=40, device=CPU, compute_ppc=True, return_samples=True,
-        seed=33, show_progress=False,
+        est,
+        y,
+        vein_weight=vw,
+        n_samples=40,
+        device=CPU,
+        compute_ppc=True,
+        return_samples=True,
+        seed=33,
+        show_progress=False,
     )
     sbc = run_sbc(est, n_sbc=16, n_posterior_samples=24, device=CPU, seed=44)
     ppc = posterior_predictive_check(est, y, vein_weight=vw, n_ppc_draws=8, device=CPU)
@@ -252,7 +270,9 @@ def test_all_figures_render_non_empty_pngs(trained_fixture, tmp_path: Path):
 
 def test_cli_parser_and_demo_smoke(tmp_path: Path):
     """CLI parser accepts train/infer/demo flags and -demo runs cleanly on CPU."""
-    args_train = parse_args(["-train", "-K", "5", "-n_sims", "64", "-device", "cpu", "-prefix", "out"])
+    args_train = parse_args(
+        ["-train", "-K", "5", "-n_sims", "64", "-device", "cpu", "-prefix", "out"]
+    )
     assert args_train.train and args_train.K == 5 and args_train.device == "cpu"
 
     args_infer = parse_args(
@@ -300,3 +320,203 @@ def test_cli_parser_and_demo_smoke(tmp_path: Path):
     assert Path(f"{prefix}_sbi_calibration.png").exists()
     assert Path(f"{prefix}_sbi_training.png").exists()
     assert Path(f"{prefix}_sbi_demo.json").exists()
+
+
+def _make_icosahedron(
+    radius: float, center: tuple[float, float, float]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return a closed unit icosahedron scaled to ``radius`` and shifted to ``center``."""
+    phi = (1.0 + np.sqrt(5.0)) / 2.0
+    verts = np.array(
+        [
+            [-1, phi, 0],
+            [1, phi, 0],
+            [-1, -phi, 0],
+            [1, -phi, 0],
+            [0, -1, phi],
+            [0, 1, phi],
+            [0, -1, -phi],
+            [0, 1, -phi],
+            [phi, 0, -1],
+            [phi, 0, 1],
+            [-phi, 0, -1],
+            [-phi, 0, 1],
+        ],
+        dtype=np.float64,
+    )
+    verts /= np.linalg.norm(verts, axis=1, keepdims=True)
+    verts = verts * radius + np.asarray(center, dtype=np.float64)
+    faces = np.array(
+        [
+            [0, 11, 5],
+            [0, 5, 1],
+            [0, 1, 7],
+            [0, 7, 10],
+            [0, 10, 11],
+            [1, 5, 9],
+            [5, 11, 4],
+            [11, 10, 2],
+            [10, 7, 6],
+            [7, 1, 8],
+            [3, 9, 4],
+            [3, 4, 2],
+            [3, 2, 6],
+            [3, 6, 8],
+            [3, 8, 9],
+            [4, 9, 5],
+            [2, 4, 11],
+            [6, 2, 10],
+            [8, 6, 7],
+            [9, 8, 1],
+        ],
+        dtype=np.int32,
+    )
+    return verts, faces
+
+
+def test_ribbon_sampler_and_end_to_end_cli(tmp_path: Path):
+    """sample_volume_to_laminar_columns + end-to-end CLI with synthetic white/pial + 4D NIfTI + T2*."""
+    import json
+
+    import nibabel as nib
+
+    from fastfuncstuff.io.gifti import load_gifti_data, save_gifti_surface
+    from fastfuncstuff.laminar.sbi import sample_volume_to_laminar_columns
+    from fastfuncstuff.surface.volume_depth import RibbonSurfaces
+
+    n_time = 8
+    tr_true = 1.8
+    center = (12.0, 12.0, 12.0)
+    r_white, r_pial = 5.0, 8.0
+    white, faces = _make_icosahedron(r_white, center)
+    pial, _ = _make_icosahedron(r_pial, center)
+    affine = np.eye(4, dtype=np.float64)
+
+    # Synthetic 4D BOLD volume: baseline 100 + depth-increasing hemodynamic wave (stronger near pial)
+    grid = np.stack(
+        np.meshgrid(np.arange(24), np.arange(24), np.arange(24), indexing="ij"), axis=-1
+    )
+    r_grid = np.linalg.norm(grid - np.asarray(center), axis=-1)
+    # Linear amplitude ramp: ~1% at white (r=5) to ~4% at pial (r=8)
+    amp_pct = np.clip(1.0 + 3.0 * (r_grid - r_white) / (r_pial - r_white), 0.5, 5.0)
+    t_wave = np.array([-0.4, -0.2, 0.4, 1.0, 0.7, 0.1, -0.3, -0.3], dtype=np.float32)
+    t_wave = t_wave - t_wave.mean()  # zero-mean so baseline is exactly 100.0
+    bold_4d = (100.0 + amp_pct[..., None] * t_wave[None, None, None, :]).astype(np.float32)
+
+    # Synthetic T2* volume: shorter T2* (vein) on x > 12, longer T2* (tissue) on x < 12
+    t2s_vol = (30.0 - 2.0 * (grid[..., 0] - center[0])).clip(8.0, 55.0).astype(np.float32)
+
+    # 1. Direct unit test of sample_volume_to_laminar_columns
+    surf = RibbonSurfaces(name="lh", white=white, pial=pial, faces=faces, cortex=None)
+    sampled = sample_volume_to_laminar_columns(
+        bold_4d,
+        affine,
+        surf,
+        n_depths=5,
+        equivolume=True,
+        interp="linear",
+        t2s_vol=(t2s_vol, affine),
+    )
+    assert sampled.bold.shape == (len(white), 5, n_time)
+    assert sampled.vein_weight is not None and sampled.vein_weight.shape == (len(white),)
+    # Superficial-first fractions: strictly decreasing from near-pial to near-white
+    assert sampled.fractions[0] > sampled.fractions[-1]
+    # Percent signal change: zero mean across time and superficial (depth 0) > deep (depth -1)
+    psc_np = sampled.bold.numpy()
+    assert np.allclose(psc_np.mean(axis=-1), 0.0, atol=1e-4)
+    peak_sup = psc_np[:, 0, :].max(axis=-1).mean()
+    peak_deep = psc_np[:, -1, :].max(axis=-1).mean()
+    assert peak_sup > peak_deep + 1.0
+
+    # Shorter T2* (x > 12) must map to higher vein_weight in [0, 1]
+    vw_np = sampled.vein_weight.numpy()
+    assert float(vw_np.min()) >= 0.0 and float(vw_np.max()) <= 1.0
+    mid_x = 0.5 * (white[:, 0] + pial[:, 0])
+    assert vw_np[mid_x > center[0]].mean() > vw_np[mid_x < center[0]].mean() + 0.3
+
+    # 2. End-to-end CLI test via -white_mesh / -pial_mesh + -input + -t2s_vol (auto-TR)
+    white_path = tmp_path / "lh.white.surf.gii"
+    pial_path = tmp_path / "lh.pial.surf.gii"
+    save_gifti_surface(white_path, white, faces)
+    save_gifti_surface(pial_path, pial, faces)
+
+    bold_path = tmp_path / "bold.nii.gz"
+    bold_img = nib.Nifti1Image(bold_4d, affine)
+    bold_img.header.set_zooms((1.0, 1.0, 1.0, tr_true))
+    nib.save(bold_img, bold_path)
+
+    t2s_path = tmp_path / "t2s.nii.gz"
+    nib.save(nib.Nifti1Image(t2s_vol, affine), t2s_path)
+
+    prefix = str(tmp_path / "ribbon_run")
+    rc = cli_main(
+        [
+            "-input",
+            str(bold_path),
+            "-white_mesh",
+            str(white_path),
+            "-pial_mesh",
+            str(pial_path),
+            "-t2s_vol",
+            str(t2s_path),
+            "-depths",
+            "5",
+            "-equivolume",
+            "-depth_interp",
+            "linear",
+            "-dt",
+            "0.1",
+            "-n_sims",
+            "32",
+            "-epochs",
+            "3",
+            "-batch_size",
+            "16",
+            "-n_layers",
+            "2",
+            "-hidden_dim",
+            "16",
+            "-context_dim",
+            "12",
+            "-n_samples",
+            "16",
+            "-n_sbc",
+            "8",
+            "-device",
+            "cpu",
+            "-verb",
+            "0",
+            "-prefix",
+            prefix,
+        ]
+    )
+    assert rc == 0
+
+    summary_path = Path(f"{prefix}_sbi_summary.json")
+    assert summary_path.exists()
+    summary = json.loads(summary_path.read_text())
+    assert summary["mode"] == "ribbon"
+    assert abs(summary["tr"] - tr_true) < 1e-4
+    assert summary["n_depths"] == 5
+    assert summary["n_columns"] == len(white)
+
+    npz_path = Path(f"{prefix}_sbi_posterior.npz")
+    assert npz_path.exists()
+    npz = np.load(npz_path)
+    assert "vein_weight" in npz and npz["vein_weight"].shape == (len(white),)
+    assert npz["posterior_mean"].shape == (len(white), 6)
+
+    # Verify all 4 per-hemisphere .shape.gii maps
+    nd_data, _ = load_gifti_data(f"{prefix}_lh_neural_drive.shape.gii")
+    assert nd_data.shape == (len(white), 3)
+    for tag in ("draining_sd", "ff_fb_index", "ppc_r2"):
+        gii_path = Path(f"{prefix}_lh_{tag}.shape.gii")
+        assert gii_path.exists()
+        arr, _ = load_gifti_data(gii_path)
+        assert arr.shape == (len(white),)
+
+    # Verify all 3 diagnostic PNG figures
+    for fig_tag in ("recovery", "calibration", "training"):
+        fig_path = Path(f"{prefix}_sbi_{fig_tag}.png")
+        assert fig_path.exists() and fig_path.stat().st_size > 1024
+        assert fig_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
