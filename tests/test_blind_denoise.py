@@ -15,6 +15,7 @@ from fastfuncstuff.cli.blind_denoise import parse_args
 from fastfuncstuff.denoise.blind import (
     BlindDenoiseConfig,
     BlindSpot4DNet,
+    _ChannelNorm1d,
     auto_brain_mask,
     detect_bids_echo_times,
     evaluate_loro_r2,
@@ -39,6 +40,40 @@ def _mean_voxel_corr(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tenso
     num = (ac * bc).sum(dim=0)
     den = (ac.pow(2).sum(dim=0) * bc.pow(2).sum(dim=0)).sqrt().clamp_min(1e-12)
     return float((num / den).mean().item())
+
+
+def test_channel_norm_1d_matches_layernorm_and_has_zero_temporal_leakage() -> None:
+    """_ChannelNorm1d matches LayerNorm over C to 1e-6 with strictly zero temporal leakage."""
+    torch.manual_seed(13)
+    batch, channels, t_len = 4, 16, 20
+    x = torch.randn((batch, channels, t_len), dtype=torch.float32, requires_grad=True)
+
+    cn = _ChannelNorm1d(channels)
+    ln = torch.nn.LayerNorm(channels)
+    with torch.no_grad():
+        w = torch.randn(channels)
+        b = torch.randn(channels)
+        cn.weight.copy_(w.view(1, channels, 1))
+        cn.bias.copy_(b.view(1, channels, 1))
+        ln.weight.copy_(w)
+        ln.bias.copy_(b)
+
+    out_cn = cn(x)
+    out_ln = ln(x.transpose(1, 2)).transpose(1, 2)
+    torch.testing.assert_close(out_cn, out_ln, rtol=1e-6, atol=1e-6)
+
+    # Strict zero temporal gradient leakage: d out[..., t0] / d x[..., t'] == 0 for t' != t0
+    t0 = 9
+    loss = (out_cn[:, :, t0] * torch.randn((batch, channels))).sum()
+    loss.backward()
+    assert x.grad is not None
+    grad_t0 = x.grad[:, :, t0].abs().max().item()
+    assert grad_t0 > 1e-5, f"Expected non-zero gradient at t0, got {grad_t0}"
+
+    other_mask = torch.ones(t_len, dtype=torch.bool)
+    other_mask[t0] = False
+    max_leak = x.grad[:, :, other_mask].abs().max().item()
+    assert max_leak == 0.0, f"Temporal gradient leakage detected: {max_leak}"
 
 
 @pytest.mark.parametrize("gap,use_spatial", [(1, True), (2, True), (1, False)])

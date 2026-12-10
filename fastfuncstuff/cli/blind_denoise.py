@@ -319,7 +319,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     t0 = time.perf_counter()
     verbose = not getattr(args, "quiet", False)
-    device = setup_device(args.device)
+    device = setup_device(args.device, tf32=True)
 
     if verbose:
         print_cli_header(

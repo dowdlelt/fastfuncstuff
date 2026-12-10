@@ -25,10 +25,11 @@ data with zero external pretraining, supporting three self-supervised regimes:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -79,6 +80,8 @@ class BlindDenoiseConfig:
     seed: int = 42
     use_automask: bool = True
     pca_baseline_components: int | None = None
+    use_amp: bool | None = None
+    use_compile: bool | None = None
     verbose: bool = True
 
 
@@ -211,6 +214,31 @@ def extract_hollow_spatial_features(
 # ---------------------------------------------------------------------------
 
 
+class _ChannelNorm1d(nn.Module):
+    """Zero-transpose per-timestep channel normalization on ``(B, C, T)``.
+
+    Normalizes strictly across ``dim=1`` (channels) independently at each
+    ``(b, t)``. Mathematically identical to ``nn.LayerNorm(channels)`` applied
+    over the channel dimension, with strictly zero temporal leakage (preserving
+    J-invariance) and zero transpose/copy overhead.
+    """
+
+    def __init__(self, channels: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.channels = channels
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(1, channels, 1))
+        self.bias = nn.Parameter(torch.zeros(1, channels, 1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        xf = x.float() if orig_dtype in (torch.float16, torch.bfloat16) else x
+        xc = xf - xf.mean(dim=1, keepdim=True)
+        var = xc.pow(2).mean(dim=1, keepdim=True)
+        out = xc * torch.rsqrt(var + self.eps) * self.weight + self.bias
+        return out.to(orig_dtype) if out.dtype != orig_dtype else out
+
+
 class _CausalDilatedBlock(nn.Module):
     """Strictly causal 1D dilated residual block with channel-only normalization."""
 
@@ -219,24 +247,19 @@ class _CausalDilatedBlock(nn.Module):
         self.pad = dilation * (kernel_size - 1)
         self.conv1 = nn.Conv1d(channels, channels, kernel_size=kernel_size, dilation=dilation)
         self.conv2 = nn.Conv1d(channels, channels, kernel_size=1)
-        # GroupNorm with num_groups=1 or channel-wise group norm operates over
-        # channels at each timepoint independently when we use LayerNorm over C;
-        # standard GroupNorm(G, C) averages over T as well, which WOULD leak
-        # future/center timepoints! So we normalize over channels ONLY.
-        self.norm1 = nn.LayerNorm(channels)
-        self.norm2 = nn.LayerNorm(channels)
+        # Never use GroupNorm(1, C): it averages over (C, T), which leaks
+        # future/center timepoints and breaks J-invariance. _ChannelNorm1d
+        # normalizes over C only at each (b, t) with zero transpose overhead.
+        self.norm1 = _ChannelNorm1d(channels)
+        self.norm2 = _ChannelNorm1d(channels)
         self.scale = nn.Parameter(torch.tensor(0.2))
-
-    def _channel_norm(self, x: torch.Tensor, norm: nn.LayerNorm) -> torch.Tensor:
-        # x: (B, C, T) -> norm over C only at each (b, t) independently
-        return norm(x.transpose(1, 2)).transpose(1, 2)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = F.pad(x, (self.pad, 0))
         h = self.conv1(h)
-        h = F.gelu(self._channel_norm(h, self.norm1))
+        h = F.gelu(self.norm1(h))
         h = self.conv2(h)
-        h = self._channel_norm(h, self.norm2)
+        h = self.norm2(h)
         return x + self.scale * h
 
 
@@ -250,18 +273,15 @@ class _SymmetricDilatedBlock(nn.Module):
             channels, channels, kernel_size=kernel_size, padding=pad, dilation=dilation
         )
         self.conv2 = nn.Conv1d(channels, channels, kernel_size=1)
-        self.norm1 = nn.LayerNorm(channels)
-        self.norm2 = nn.LayerNorm(channels)
+        self.norm1 = _ChannelNorm1d(channels)
+        self.norm2 = _ChannelNorm1d(channels)
         self.scale = nn.Parameter(torch.tensor(0.2))
-
-    def _channel_norm(self, x: torch.Tensor, norm: nn.LayerNorm) -> torch.Tensor:
-        return norm(x.transpose(1, 2)).transpose(1, 2)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.conv1(x)
-        h = F.gelu(self._channel_norm(h, self.norm1))
+        h = F.gelu(self.norm1(h))
         h = self.conv2(h)
-        h = self._channel_norm(h, self.norm2)
+        h = self.norm2(h)
         return x + self.scale * h
 
 
@@ -1118,6 +1138,63 @@ def _choose_chunk_size(
     return max(1, min(est, n_voxels))
 
 
+def _resolve_amp(use_amp: bool | None, device: torch.device) -> bool:
+    """Resolve whether CUDA bfloat16 autocast should be enabled."""
+    if device.type != "cuda":
+        return False
+    if use_amp is False:
+        return False
+    return bool(torch.cuda.is_bf16_supported())
+
+
+def _amp_context(enabled: bool) -> contextlib.AbstractContextManager[object]:
+    """Return a CUDA bfloat16 autocast context when enabled, else a no-op."""
+    if enabled:
+        return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+@contextlib.contextmanager
+def _cuda_tf32_context(device: torch.device) -> Generator[None]:
+    """Enable TF32 matmul/cuDNN locally on CUDA and restore previous settings."""
+    if device.type != "cuda":
+        yield
+        return
+    prev_matmul = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul
+        torch.backends.cudnn.allow_tf32 = prev_cudnn
+
+
+def _maybe_compile_model(
+    model: BlindSpot4DNet,
+    *,
+    use_compile: bool | None,
+    n_voxels: int,
+    epochs: int,
+    device: torch.device,
+) -> Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor]:
+    """Optionally compile ``model`` with ``torch.compile`` on real workloads."""
+    if use_compile is False:
+        return model
+    should_compile = (
+        True
+        if use_compile is True
+        else (device.type == "cuda" and n_voxels >= 2048 and epochs >= 10)
+    )
+    if not should_compile or not hasattr(torch, "compile"):
+        return model
+    try:
+        return torch.compile(model)
+    except Exception:
+        return model
+
+
 def _train_model_on_pairs(
     model: BlindSpot4DNet,
     train_pairs: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]],
@@ -1128,9 +1205,22 @@ def _train_model_on_pairs(
 ) -> tuple[list[float], list[float], int]:
     """Train ``model`` on ``(x_vox, x_sp, y_target)`` pairs with AdamW + cosine + early stop."""
     model.to(device)
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=config.lr, weight_decay=config.weight_decay
-    )
+    if device.type == "cuda":
+        try:
+            optimizer = torch.optim.AdamW(
+                model.parameters(),
+                lr=config.lr,
+                weight_decay=config.weight_decay,
+                fused=True,
+            )
+        except (RuntimeError, TypeError):
+            optimizer = torch.optim.AdamW(
+                model.parameters(), lr=config.lr, weight_decay=config.weight_decay
+            )
+    else:
+        optimizer = torch.optim.AdamW(
+            model.parameters(), lr=config.lr, weight_decay=config.weight_decay
+        )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, config.epochs), eta_min=config.lr * 0.05
     )
@@ -1144,6 +1234,28 @@ def _train_model_on_pairs(
         device=device,
         override=config.batch_voxels,
     )
+
+    amp_enabled = _resolve_amp(config.use_amp, device)
+    run_model = _maybe_compile_model(
+        model,
+        use_compile=config.use_compile,
+        n_voxels=n_vox_ref,
+        epochs=config.epochs,
+        device=device,
+    )
+    compiled_checked = run_model is model
+
+    def _forward_model(xb: torch.Tensor, sb: torch.Tensor | None) -> torch.Tensor:
+        nonlocal run_model, compiled_checked
+        if not compiled_checked:
+            try:
+                out = run_model(xb, sb)
+            except Exception:
+                run_model = model
+                out = model(xb, sb)
+            compiled_checked = True
+            return out
+        return run_model(xb, sb)
 
     gen = torch.Generator(device="cpu")
     gen.manual_seed(config.seed)
@@ -1161,70 +1273,73 @@ def _train_model_on_pairs(
         leave=True,
         disable=(not config.verbose) or config.epochs <= 5,
     )
-    for epoch in pbar:
-        model.train()
-        tr_sum = 0.0
-        tr_count = 0
+    with _cuda_tf32_context(device):
+        for epoch in pbar:
+            model.train()
+            tr_sum = torch.zeros((), device=device, dtype=torch.float32)
+            tr_count = 0
 
-        for x_vox, x_sp, y_tgt in train_pairs:
-            n_v = x_vox.shape[0]
-            perm = torch.randperm(n_v, generator=gen)
-            for start in range(0, n_v, batch_size):
-                idx = perm[start : start + batch_size]
-                xb = x_vox[idx].to(device, non_blocking=True)
-                sb = x_sp[idx].to(device, non_blocking=True) if x_sp is not None else None
-                yb = y_tgt[idx].to(device, non_blocking=True)
-
-                optimizer.zero_grad(set_to_none=True)
-                pred = model(xb, sb)
-                loss = F.mse_loss(pred, yb)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
-                optimizer.step()
-
-                bs = xb.shape[0]
-                tr_sum += float(loss.item()) * bs
-                tr_count += bs
-
-        scheduler.step()
-        tr_loss = tr_sum / max(1, tr_count)
-        train_losses.append(tr_loss)
-
-        # Validation pass
-        model.eval()
-        val_sum = 0.0
-        val_count = 0
-        with torch.no_grad():
-            for x_vox, x_sp, y_tgt in val_pairs:
+            for x_vox, x_sp, y_tgt in train_pairs:
                 n_v = x_vox.shape[0]
+                perm = torch.randperm(n_v, generator=gen)
                 for start in range(0, n_v, batch_size):
-                    xb = x_vox[start : start + batch_size].to(device, non_blocking=True)
-                    sb = (
-                        x_sp[start : start + batch_size].to(device, non_blocking=True)
-                        if x_sp is not None
-                        else None
-                    )
-                    yb = y_tgt[start : start + batch_size].to(device, non_blocking=True)
-                    pred = model(xb, sb)
-                    loss = F.mse_loss(pred, yb)
+                    idx = perm[start : start + batch_size]
+                    xb = x_vox[idx].to(device, non_blocking=True)
+                    sb = x_sp[idx].to(device, non_blocking=True) if x_sp is not None else None
+                    yb = y_tgt[idx].to(device, non_blocking=True)
+
+                    optimizer.zero_grad(set_to_none=True)
+                    with _amp_context(amp_enabled):
+                        pred = _forward_model(xb, sb)
+                    loss = F.mse_loss(pred.float(), yb.float())
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
+                    optimizer.step()
+
                     bs = xb.shape[0]
-                    val_sum += float(loss.item()) * bs
-                    val_count += bs
+                    tr_sum.add_(loss.detach(), alpha=bs)
+                    tr_count += bs
 
-        val_loss = val_sum / max(1, val_count)
-        val_losses.append(val_loss)
+            scheduler.step()
+            tr_loss = float(tr_sum.item()) / max(1, tr_count)
+            train_losses.append(tr_loss)
 
-        if val_loss < best_val - 1e-6:
-            best_val = val_loss
-            best_epoch = epoch
-            best_state = copy.deepcopy(model.state_dict())
-            no_improve = 0
-        else:
-            no_improve += 1
+            # Validation pass
+            model.eval()
+            val_sum = torch.zeros((), device=device, dtype=torch.float32)
+            val_count = 0
+            with torch.no_grad():
+                for x_vox, x_sp, y_tgt in val_pairs:
+                    n_v = x_vox.shape[0]
+                    for start in range(0, n_v, batch_size):
+                        xb = x_vox[start : start + batch_size].to(device, non_blocking=True)
+                        sb = (
+                            x_sp[start : start + batch_size].to(device, non_blocking=True)
+                            if x_sp is not None
+                            else None
+                        )
+                        yb = y_tgt[start : start + batch_size].to(device, non_blocking=True)
+                        with _amp_context(amp_enabled):
+                            pred = _forward_model(xb, sb)
+                        loss = F.mse_loss(pred.float(), yb.float())
+                        bs = xb.shape[0]
+                        val_sum.add_(loss.detach(), alpha=bs)
+                        val_count += bs
 
-        pbar.set_postfix(train=f"{tr_loss:.4f}", val=f"{val_loss:.4f}", best=best_epoch)
-        if no_improve >= config.patience:
-            break
+            val_loss = float(val_sum.item()) / max(1, val_count)
+            val_losses.append(val_loss)
+
+            if val_loss < best_val - 1e-6:
+                best_val = val_loss
+                best_epoch = epoch
+                best_state = copy.deepcopy(model.state_dict())
+                no_improve = 0
+            else:
+                no_improve += 1
+
+            pbar.set_postfix(train=f"{tr_loss:.4f}", val=f"{val_loss:.4f}", best=best_epoch)
+            if no_improve >= config.patience:
+                break
 
     model.load_state_dict(best_state)
     return train_losses, val_losses, best_epoch
@@ -1253,13 +1368,17 @@ def _infer_volume_chunked(
         device=device,
         override=config.batch_voxels,
     )
+    amp_enabled = _resolve_amp(config.use_amp, device)
 
     preds = torch.empty((n_v, t_len), dtype=torch.float32)
-    for start in range(0, n_v, chunk_size):
-        end = min(start + chunk_size, n_v)
-        xb = x_vox[start:end].to(device, non_blocking=True)
-        sb = x_sp[start:end].to(device, non_blocking=True) if x_sp is not None else None
-        preds[start:end] = model(xb, sb).squeeze(1).cpu()
+    with _cuda_tf32_context(device):
+        for start in range(0, n_v, chunk_size):
+            end = min(start + chunk_size, n_v)
+            xb = x_vox[start:end].to(device, non_blocking=True)
+            sb = x_sp[start:end].to(device, non_blocking=True) if x_sp is not None else None
+            with _amp_context(amp_enabled):
+                pred = model(xb, sb)
+            preds[start:end] = pred.squeeze(1).float().cpu()
 
     flat_idx = mask.reshape(-1)
     out = torch.zeros((t_len, nz * ny * nx), dtype=torch.float32)
