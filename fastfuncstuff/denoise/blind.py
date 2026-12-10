@@ -26,9 +26,12 @@ data with zero external pretraining, supporting three self-supervised regimes:
 from __future__ import annotations
 
 import copy
+import json
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import torch
@@ -40,7 +43,11 @@ from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.design.builder import legendre_polynomials
 from fastfuncstuff.glm.xval import project_out_nuisance_per_run
 from fastfuncstuff.memory import estimate_chunk_size
+from fastfuncstuff.processing.mask import automask
 from fastfuncstuff.utils import get_device
+
+if TYPE_CHECKING:
+    from fastfuncstuff.surface.volume_depth import RibbonSurfaces
 
 BlindMode = Literal["auto", "j_invariant", "cross_run", "cross_echo"]
 
@@ -70,6 +77,7 @@ class BlindDenoiseConfig:
     polort: int = 2
     tr: float = 1.0
     seed: int = 42
+    use_automask: bool = True
     pca_baseline_components: int | None = None
     verbose: bool = True
 
@@ -474,6 +482,252 @@ def infer_brain_mask(vol_4d: torch.Tensor) -> torch.Tensor:
     if not mask.any():
         mask = torch.ones(vol_4d.shape[1:], dtype=torch.bool, device=vol_4d.device)
     return mask
+
+
+def auto_brain_mask(vol_4d: torch.Tensor) -> torch.Tensor:
+    """Compute a 3D brain mask ``(Z, Y, X)`` using ``automask`` on the temporal mean.
+
+    Falls back cleanly to :func:`infer_brain_mask` on tiny synthetic volumes or
+    volumes where morphological peeling removes all voxels.
+    """
+    vol_cpu = vol_4d.detach().cpu().to(torch.float32)
+    mean_vol = vol_cpu.mean(dim=0)
+    std_vol = vol_cpu.std(dim=0)
+
+    mask: torch.Tensor | None = None
+    if (mean_vol > 0).any() and min(mean_vol.shape) >= 2:
+        try:
+            cand = automask(mean_vol, device=torch.device("cpu"))
+            if cand.any():
+                mask = cand
+            else:
+                # Tiny synthetic volumes can be completely peeled by default erosion
+                cand_nop = automask(
+                    mean_vol, peelcount=0, gradual=False, device=torch.device("cpu")
+                )
+                if cand_nop.any():
+                    mask = cand_nop
+        except Exception:
+            mask = None
+
+    if mask is None or not mask.any():
+        return infer_brain_mask(vol_cpu)
+
+    # Exclude constant-zero voxels inside filled holes if active voxels remain
+    active = mask & (std_vol > 1e-6)
+    return active if active.any() else mask
+
+
+def _bids_sidecar_path(path: str | Path) -> Path:
+    """Return the matching BIDS ``.json`` sidecar path for a neuroimaging file."""
+    p = Path(path)
+    name = p.name
+    for ext in (".nii.gz", ".nii.zst", ".nii", ".BRIK.gz", ".BRIK", ".HEAD"):
+        if name.endswith(ext):
+            return p.with_name(name[: -len(ext)] + ".json")
+    return p.with_suffix(".json")
+
+
+def detect_bids_echo_times(paths: Sequence[str | Path]) -> list[float] | None:
+    """Read ``EchoTime`` values from matching BIDS ``.json`` sidecars.
+
+    Returns a list of floats (one per input path) if every input has a readable
+    sidecar containing a finite numeric ``EchoTime``; otherwise returns ``None``.
+    """
+    if not paths:
+        return None
+    echo_times: list[float] = []
+    for raw_path in paths:
+        sidecar = _bids_sidecar_path(raw_path)
+        if not sidecar.is_file():
+            return None
+        try:
+            meta = json.loads(sidecar.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(meta, dict):
+            return None
+        te = meta.get("EchoTime")
+        if isinstance(te, bool) or not isinstance(te, (int, float)):
+            return None
+        te_f = float(te)
+        if not math.isfinite(te_f) or te_f <= 0.0:
+            return None
+        echo_times.append(te_f)
+    return echo_times
+
+
+def resolve_auto_mode(
+    paths: Sequence[str | Path] | None = None,
+    runs: Sequence[torch.Tensor] | None = None,
+    requested_mode: BlindMode = "auto",
+) -> tuple[str, list[float] | None]:
+    """Resolve ``-mode auto`` using BIDS sidecar ``EchoTime`` metadata and run shapes.
+
+    - Distinct ``EchoTime`` values across all inputs -> ``"cross_echo"``
+    - ``>= 2`` inputs with matching shapes (same or absent ``EchoTime``) -> ``"cross_run"``
+    - Single input (or mismatched ``T`` lengths) -> ``"j_invariant"``
+    """
+    echo_times = detect_bids_echo_times(paths) if paths else None
+    if requested_mode != "auto":
+        return requested_mode, echo_times
+
+    n_inputs = len(runs) if runs is not None else (len(paths) if paths is not None else 0)
+    if n_inputs <= 1:
+        return "j_invariant", echo_times
+
+    if (
+        echo_times is not None
+        and len(echo_times) == n_inputs
+        and len({round(te, 6) for te in echo_times}) == n_inputs
+    ):
+        return "cross_echo", echo_times
+
+    if runs is not None:
+        shape0 = tuple(runs[0].shape)
+        if all(tuple(r.shape) == shape0 for r in runs[1:]):
+            return "cross_run", echo_times
+        return "j_invariant", echo_times
+
+    return "cross_run", echo_times
+
+
+def extract_tr_from_header(header_info: dict | None, override_tr: float | None = None) -> float:
+    """Extract repetition time (seconds) from a NIfTI header, honoring ``override_tr``."""
+    if override_tr is not None:
+        return float(override_tr)
+    header = header_info.get("header") if isinstance(header_info, dict) else None
+    if header is not None:
+        try:
+            zooms = header.get_zooms()
+            if len(zooms) >= 4:
+                tr = float(zooms[3])
+                if math.isfinite(tr) and tr > 0.0:
+                    if hasattr(header, "get_xyzt_units"):
+                        _, t_unit = header.get_xyzt_units()
+                        if t_unit == "msec":
+                            tr /= 1000.0
+                        elif t_unit == "usec":
+                            tr /= 1e6
+                    return tr
+        except Exception:
+            pass
+    return 1.0
+
+
+@dataclass
+class RibbonProjectionResult:
+    """Cortical-ribbon projection and tSNR diagnostics for one hemisphere."""
+
+    hemi: str
+    timeseries: np.ndarray  # (V, T) float32 denoised surface timeseries
+    tsnr_raw: np.ndarray  # (V,) float32
+    tsnr_denoised: np.ndarray  # (V,) float32
+    median_tsnr_raw: float
+    median_tsnr_denoised: float
+    median_tsnr_gain: float
+    n_cortex_vertices: int
+    output_path: Path | None = None
+
+
+def project_volume_to_ribbon(
+    raw_4d: torch.Tensor,
+    denoised_4d: torch.Tensor,
+    affine: np.ndarray,
+    surfaces: Sequence[RibbonSurfaces],
+    *,
+    depth_frac: float = 0.5,
+    interp: str = "linear",
+    out_prefix: str | Path | None = None,
+    run_tag: str | None = None,
+    tr: float = 1.0,
+) -> list[RibbonProjectionResult]:
+    """Project a 4D ``(T, Z, Y, X)`` denoised volume onto cortical ribbon surface(s).
+
+    Computes cortical-ribbon tSNR (before vs after denoising) and optionally
+    writes ``.func.gii`` surface timeseries when ``out_prefix`` is provided.
+    """
+    from fastfuncstuff.io.gifti import mesh_fingerprint, save_gifti_data
+    from fastfuncstuff.surface.projection import depth_surfaces
+    from fastfuncstuff.surface.sampling import VolumeSampler
+
+    raw_np = raw_4d.detach().cpu().numpy().astype(np.float32, copy=False)
+    den_np = denoised_4d.detach().cpu().numpy().astype(np.float32, copy=False)
+    t_len = den_np.shape[0]
+    aff = np.asarray(affine, dtype=np.float64)
+
+    results: list[RibbonProjectionResult] = []
+    for surf in surfaces:
+        pts = depth_surfaces(
+            surf.white, surf.pial, surf.faces, fractions=[depth_frac], equivolume=True
+        )[0]
+        if not np.all(np.isfinite(pts)):
+            pts = (1.0 - depth_frac) * np.asarray(surf.white, np.float64) + depth_frac * np.asarray(
+                surf.pial, np.float64
+            )
+
+        n_verts = pts.shape[0]
+        raw_vt = np.empty((n_verts, t_len), dtype=np.float32)
+        den_vt = np.empty((n_verts, t_len), dtype=np.float32)
+
+        for t in range(t_len):
+            raw_xyz = raw_np[t].transpose(2, 1, 0)
+            den_xyz = den_np[t].transpose(2, 1, 0)
+            raw_vt[:, t] = VolumeSampler(raw_xyz, aff, mode=interp)(pts)
+            den_vt[:, t] = VolumeSampler(den_xyz, aff, mode=interp)(pts)
+
+        raw_std = raw_vt.std(axis=1)
+        den_std = den_vt.std(axis=1)
+        tsnr_raw = np.where(
+            raw_std > 1e-6, np.abs(raw_vt.mean(axis=1)) / np.maximum(raw_std, 1e-6), 0.0
+        )
+        tsnr_den = np.where(
+            den_std > 1e-6, np.abs(den_vt.mean(axis=1)) / np.maximum(den_std, 1e-6), 0.0
+        )
+
+        cortex_mask = (
+            np.asarray(surf.cortex, dtype=bool)
+            if surf.cortex is not None
+            else np.ones(n_verts, dtype=bool)
+        )
+        valid = cortex_mask & (raw_std > 1e-6) & (den_std > 1e-6)
+        if valid.any():
+            med_raw = float(np.median(tsnr_raw[valid]))
+            med_den = float(np.median(tsnr_den[valid]))
+            med_gain = float(np.median(tsnr_den[valid] / np.maximum(tsnr_raw[valid], 1e-6)))
+        else:
+            med_raw, med_den, med_gain = 0.0, 0.0, 1.0
+
+        out_path: Path | None = None
+        if out_prefix is not None:
+            stem = str(out_prefix)
+            if run_tag:
+                out_path = Path(f"{stem}_{run_tag}.{surf.name}.func.gii")
+            else:
+                out_path = Path(f"{stem}.{surf.name}.func.gii")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            meta = {
+                "mesh_fingerprint": mesh_fingerprint(surf.faces, surf.white.shape[0]),
+                "hemisphere": surf.name,
+                "depth_frac": f"{depth_frac:.4g}",
+                "tr": f"{tr:.6g}",
+            }
+            save_gifti_data(out_path, den_vt, meta=meta, time_series=True)
+
+        results.append(
+            RibbonProjectionResult(
+                hemi=surf.name,
+                timeseries=den_vt,
+                tsnr_raw=tsnr_raw.astype(np.float32),
+                tsnr_denoised=tsnr_den.astype(np.float32),
+                median_tsnr_raw=med_raw,
+                median_tsnr_denoised=med_den,
+                median_tsnr_gain=med_gain,
+                n_cortex_vertices=int(cortex_mask.sum()),
+                output_path=out_path,
+            )
+        )
+    return results
 
 
 def _compute_ar1_1d(y: torch.Tensor) -> torch.Tensor:
@@ -1067,7 +1321,11 @@ def run_blind_denoise(
 
     # Resolve mode
     if cfg.mode == "auto":
-        mode_used: str = "cross_run" if n_runs >= 2 else "j_invariant"
+        t0 = raw_cpu[0].shape[0]
+        if n_runs >= 2 and all(r.shape[0] == t0 for r in raw_cpu[1:]):
+            mode_used: str = "cross_run"
+        else:
+            mode_used = "j_invariant"
     else:
         mode_used = cfg.mode
 
@@ -1080,9 +1338,10 @@ def run_blind_denoise(
 
     # Build/normalize mask on CPU
     if mask is None:
-        mask_bool = infer_brain_mask(raw_cpu[0])
+        mask_fn = auto_brain_mask if cfg.use_automask else infer_brain_mask
+        mask_bool = mask_fn(raw_cpu[0])
         for r in raw_cpu[1:]:
-            mask_bool = mask_bool | infer_brain_mask(r)
+            mask_bool = mask_bool | mask_fn(r)
     else:
         mask_bool = mask.detach().cpu().to(torch.bool)
         if mask_bool.shape != raw_cpu[0].shape[1:]:
@@ -1352,13 +1611,19 @@ __all__ = [
     "BlindMode",
     "BlindSpot4DNet",
     "LoroEvaluation",
+    "RibbonProjectionResult",
     "SpatiotemporalResNet",
+    "auto_brain_mask",
     "compute_blind_diagnostics",
+    "detect_bids_echo_times",
     "estimate_temporal_gap",
     "evaluate_loro_r2",
     "extract_hollow_spatial_features",
+    "extract_tr_from_header",
     "infer_brain_mask",
     "make_synthetic_fmri_4d",
     "pca_baseline_denoise",
+    "project_volume_to_ribbon",
+    "resolve_auto_mode",
     "run_blind_denoise",
 ]

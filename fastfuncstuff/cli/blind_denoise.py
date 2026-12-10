@@ -21,11 +21,15 @@ from fastfuncstuff.cli_utils import (
 )
 from fastfuncstuff.denoise.blind import (
     BlindDenoiseConfig,
+    extract_tr_from_header,
     make_synthetic_fmri_4d,
+    project_volume_to_ribbon,
+    resolve_auto_mode,
     run_blind_denoise,
 )
 from fastfuncstuff.denoise.blind_plots import plot_blind_denoise_summary, plot_loro_comparison
 from fastfuncstuff.processing.io import load_image, save_image
+from fastfuncstuff.surface.ribbon_args import add_ribbon_args
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -67,7 +71,12 @@ Examples:
     io_group.add_argument(
         "-mask",
         default=None,
-        help="Optional 3D brain mask NIfTI (auto-inferred if omitted)",
+        help="Optional 3D brain mask NIfTI (auto-masked via automask if omitted)",
+    )
+    io_group.add_argument(
+        "-no_automask",
+        action="store_true",
+        help="Disable automask when -mask is omitted (fall back to simple non-zero threshold)",
     )
     io_group.add_argument(
         "-out",
@@ -100,8 +109,9 @@ Examples:
         "-mode",
         choices=["auto", "j_invariant", "cross_run", "cross_echo"],
         default="auto",
-        help="Self-supervised denoising regime ('auto' picks j_invariant for 1 input, "
-        "cross_run for >=2 inputs)",
+        help="Self-supervised denoising regime ('auto' inspects BIDS .json EchoTime "
+        "sidecars for cross_echo, otherwise cross_run for >=2 matching runs or "
+        "j_invariant for 1 run)",
     )
     algo_group.add_argument(
         "-temporal_gap",
@@ -181,6 +191,21 @@ Examples:
         help="Run a fast synthetic 4D benchmark demo instead of loading files",
     )
 
+    surf_group = parser.add_argument_group("Cortical Surface (Optional)")
+    add_ribbon_args(surf_group)
+    surf_group.add_argument(
+        "-depth_frac",
+        type=float,
+        default=0.5,
+        help="Cortical depth fraction for surface projection (0=white, 0.5=midthickness, 1=pial)",
+    )
+    surf_group.add_argument(
+        "-surf_interp",
+        choices=("nearest", "linear", "cubic"),
+        default="linear",
+        help="Volume-to-surface interpolation mode for cortical ribbon projection",
+    )
+
     compute_group = parser.add_argument_group("Compute")
     add_device_arg(compute_group)
     add_verbose_arg(compute_group)
@@ -202,17 +227,7 @@ def _parse_temporal_gap(spec: str | int) -> int | str:
 
 
 def _extract_tr(header_info: dict, override_tr: float | None) -> float:
-    if override_tr is not None:
-        return float(override_tr)
-    header = header_info.get("header")
-    if header is not None:
-        try:
-            zooms = header.get_zooms()
-            if len(zooms) >= 4 and float(zooms[3]) > 0:
-                return float(zooms[3])
-        except Exception:
-            pass
-    return 1.0
+    return extract_tr_from_header(header_info, override_tr=override_tr)
 
 
 def _run_demo(args: argparse.Namespace, device: torch.device) -> int:
@@ -341,9 +356,45 @@ def main(argv: list[str] | None = None) -> int:
         design_tensor = torch.from_numpy(arr)
 
     tr = _extract_tr(headers[0], args.tr)
+    mode_resolved, echo_times = resolve_auto_mode(args.input, runs, args.mode)
+    if verbose:
+        if args.mode == "auto":
+            if mode_resolved == "cross_echo" and echo_times is not None:
+                te_str = ", ".join(
+                    f"{te * 1000:.1f}ms" if te < 1.0 else f"{te:.1f}ms" for te in echo_times
+                )
+                print(f"  Auto-mode: cross_echo (detected distinct BIDS EchoTime: {te_str})")
+            else:
+                print(f"  Auto-mode: {mode_resolved} ({len(runs)} input volume(s))")
+        if args.tr is None:
+            print(f"  Auto-TR: {tr:.4g} s (from NIfTI header)")
+        if args.mask is None:
+            mask_label = "automask" if not args.no_automask else "non-zero threshold"
+            print(f"  Brain mask: auto ({mask_label})")
+
+    ribbon_requested = bool(args.fs_subj or args.white_mesh or args.pial_mesh)
+    surfaces = None
+    if ribbon_requested:
+        from fastfuncstuff.surface.volume_depth import resolve_ribbon_surfaces
+
+        try:
+            surfaces = resolve_ribbon_surfaces(
+                fs_subj=args.fs_subj,
+                white=args.white,
+                pial=args.pial,
+                white_mesh=args.white_mesh,
+                pial_mesh=args.pial_mesh,
+                cortex_label=args.cortex_label,
+                hemi=args.hemi,
+                log=print if verbose else None,
+            )
+        except ValueError as err:
+            print(f"Error: {err}", file=sys.stderr)
+            return 2
+
     gap = _parse_temporal_gap(args.temporal_gap)
     cfg = BlindDenoiseConfig(
-        mode=args.mode,
+        mode=mode_resolved,  # type: ignore[arg-type]
         temporal_gap=gap,  # type: ignore[arg-type]
         spatial_blind=args.spatial_blind,
         spatial_temporal_gap=args.spatial_temporal_gap,
@@ -355,6 +406,7 @@ def main(argv: list[str] | None = None) -> int:
         polort=args.polort,
         tr=tr,
         seed=args.seed,
+        use_automask=not args.no_automask,
         verbose=verbose,
     )
 
@@ -398,6 +450,29 @@ def main(argv: list[str] | None = None) -> int:
             prefix.with_suffix("tsnr_gain"),
             header_info=hdr0,
         )
+
+    if surfaces is not None:
+        for idx in range(n_runs):
+            run_tag = f"run{idx + 1:02d}" if n_runs > 1 else None
+            proj_list = project_volume_to_ribbon(
+                runs[idx],
+                res.denoised_runs[idx],
+                headers[idx]["affine"],
+                surfaces,
+                depth_frac=args.depth_frac,
+                interp=args.surf_interp,
+                out_prefix=prefix.stem,
+                run_tag=run_tag,
+                tr=tr,
+            )
+            if verbose:
+                for pr in proj_list:
+                    print(
+                        f"  Surface [{pr.hemi}] depth={args.depth_frac:.2f}: {pr.output_path} "
+                        f"(cortical tSNR {pr.median_tsnr_raw:.1f} -> "
+                        f"{pr.median_tsnr_denoised:.1f}, x{pr.median_tsnr_gain:.2f}, "
+                        f"n={pr.n_cortex_vertices:,} verts)"
+                    )
 
     if args.fig_dir:
         fig_dir = Path(args.fig_dir)

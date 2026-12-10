@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import nibabel as nib
 import numpy as np
 import pytest
 import torch
@@ -13,11 +15,17 @@ from fastfuncstuff.cli.blind_denoise import parse_args
 from fastfuncstuff.denoise.blind import (
     BlindDenoiseConfig,
     BlindSpot4DNet,
+    auto_brain_mask,
+    detect_bids_echo_times,
     evaluate_loro_r2,
+    extract_tr_from_header,
     make_synthetic_fmri_4d,
+    resolve_auto_mode,
     run_blind_denoise,
 )
 from fastfuncstuff.denoise.blind_plots import plot_blind_denoise_summary, plot_loro_comparison
+from fastfuncstuff.io.gifti import load_gifti_data, save_gifti_surface
+from fastfuncstuff.processing.io import load_image
 
 CPU = torch.device("cpu")
 
@@ -266,3 +274,173 @@ def test_cli_parser_and_demo(tmp_path: Path) -> None:
     )
     assert rc == 0
     assert (tmp_path / "blind_denoise_summary.png").is_file()
+
+
+def test_bids_echo_time_auto_mode_selection(tmp_path: Path) -> None:
+    """BIDS .json EchoTime sidecars switch -mode auto between cross_echo, cross_run, j_invariant."""
+    # 1) Distinct EchoTime values -> cross_echo
+    me_paths: list[Path] = []
+    for idx, te in enumerate((0.014, 0.032, 0.050), start=1):
+        p = tmp_path / f"sub-01_task-rest_echo-{idx}_bold.nii.gz"
+        p.write_bytes(b"")
+        (tmp_path / f"sub-01_task-rest_echo-{idx}_bold.json").write_text(
+            json.dumps({"EchoTime": te, "RepetitionTime": 1.5}),
+            encoding="utf-8",
+        )
+        me_paths.append(p)
+
+    tes = detect_bids_echo_times(me_paths)
+    assert tes == pytest.approx([0.014, 0.032, 0.050])
+    mode_me, _ = resolve_auto_mode(me_paths, requested_mode="auto")
+    assert mode_me == "cross_echo"
+
+    # 2) Shared EchoTime values across runs -> cross_run
+    run_paths: list[Path] = []
+    for idx in range(1, 4):
+        p = tmp_path / f"sub-01_task-movie_run-0{idx}_bold.nii.gz"
+        p.write_bytes(b"")
+        (tmp_path / f"sub-01_task-movie_run-0{idx}_bold.json").write_text(
+            json.dumps({"EchoTime": 0.030, "RepetitionTime": 1.2}),
+            encoding="utf-8",
+        )
+        run_paths.append(p)
+
+    mode_runs, _ = resolve_auto_mode(run_paths, requested_mode="auto")
+    assert mode_runs == "cross_run"
+
+    # 3) No sidecars with >=2 inputs -> cross_run; 1 input -> j_invariant
+    noside_a = tmp_path / "run_a.nii.gz"
+    noside_b = tmp_path / "run_b.nii.gz"
+    noside_a.write_bytes(b"")
+    noside_b.write_bytes(b"")
+    assert detect_bids_echo_times([noside_a, noside_b]) is None
+    mode_noside, _ = resolve_auto_mode([noside_a, noside_b], requested_mode="auto")
+    assert mode_noside == "cross_run"
+
+    mode_single, _ = resolve_auto_mode([noside_a], requested_mode="auto")
+    assert mode_single == "j_invariant"
+
+
+def test_auto_brain_mask_excludes_air_and_auto_reads_tr(tmp_path: Path) -> None:
+    """auto_brain_mask excludes noisy background air and extract_tr_from_header reads TR."""
+    rng = np.random.default_rng(5)
+    t_len, nz, ny, nx = 24, 16, 16, 16
+    zz, yy, xx = np.meshgrid(
+        np.linspace(-1.0, 1.0, nz),
+        np.linspace(-1.0, 1.0, ny),
+        np.linspace(-1.0, 1.0, nx),
+        indexing="ij",
+    )
+    brain_sphere = (zz**2 + yy**2 + xx**2) <= 0.42**2
+
+    # Background air has small non-zero Rician-like noise (~15 +/- 4), brain has ~1000 +/- 15
+    vol = np.abs(15.0 + 4.0 * rng.standard_normal((t_len, nz, ny, nx))).astype(np.float32)
+    vol[:, brain_sphere] = (
+        1000.0 + 15.0 * rng.standard_normal((t_len, int(brain_sphere.sum())))
+    ).astype(np.float32)
+
+    mask = auto_brain_mask(torch.from_numpy(vol))
+    assert mask.shape == (nz, ny, nx)
+    # Corner air voxels must be excluded; interior brain voxels must be included
+    assert not bool(mask[0, 0, 0].item())
+    assert not bool(mask[nz - 1, ny - 1, nx - 1].item())
+    assert bool(mask[nz // 2, ny // 2, nx // 2].item())
+    assert float(mask[~brain_sphere].float().mean().item()) < 0.05
+    assert float(mask[brain_sphere].float().mean().item()) > 0.70
+
+    # Save 4D NIfTI with explicit TR = 1.75 s in header and verify auto-TR extraction
+    nifti_path = tmp_path / "bold_tr175.nii.gz"
+    img = nib.Nifti1Image(vol.transpose(3, 2, 1, 0), np.diag([2.0, 2.0, 2.0, 1.0]))
+    img.header.set_zooms((2.0, 2.0, 2.0, 1.75))
+    nib.save(img, str(nifti_path))
+
+    _, hdr = load_image(nifti_path, device=CPU)
+    assert extract_tr_from_header(hdr) == pytest.approx(1.75)
+    assert extract_tr_from_header(hdr, override_tr=0.8) == pytest.approx(0.8)
+
+
+def test_cli_end_to_end_nifti_and_ribbon_surface_output(tmp_path: Path) -> None:
+    """End-to-end CLI with synthetic 4D NIfTI + -white_mesh/-pial_mesh writes NIfTI and .func.gii."""
+    noisy_runs, _, _, _ = make_synthetic_fmri_4d(
+        shape=(32, 10, 10, 10),
+        n_runs=1,
+        snr=0.8,
+        ar1_rho=0.35,
+        seed=17,
+    )
+    vol_tzyx = noisy_runs[0].numpy()
+    affine = np.diag([2.0, 2.0, 2.0, 1.0]).astype(np.float64)
+    in_nii = tmp_path / "sub-01_task-rest_bold.nii.gz"
+    img = nib.Nifti1Image(vol_tzyx.transpose(3, 2, 1, 0), affine)
+    img.header.set_zooms((2.0, 2.0, 2.0, 1.5))
+    nib.save(img, str(in_nii))
+
+    # Build a small synthetic cortical sheet (white & pial) inside the brain volume in scanner mm
+    # Volume spans [0, 18] mm along X, Y, Z; place sheet around [6..12] mm
+    white_verts = np.array(
+        [
+            [6.0, 6.0, 8.0],
+            [12.0, 6.0, 8.0],
+            [12.0, 12.0, 8.0],
+            [6.0, 12.0, 8.0],
+            [9.0, 9.0, 8.0],
+        ],
+        dtype=np.float32,
+    )
+    pial_verts = white_verts + np.array([0.0, 0.0, 2.0], dtype=np.float32)
+    faces = np.array(
+        [
+            [0, 1, 4],
+            [1, 2, 4],
+            [2, 3, 4],
+            [3, 0, 4],
+        ],
+        dtype=np.int32,
+    )
+    white_gii = tmp_path / "lh.white.surf.gii"
+    pial_gii = tmp_path / "lh.pial.surf.gii"
+    save_gifti_surface(white_gii, white_verts, faces)
+    save_gifti_surface(pial_gii, pial_verts, faces)
+
+    out_prefix = tmp_path / "out_blind"
+    fig_dir = tmp_path / "qc_figs"
+    rc = cli_main(
+        [
+            "-input",
+            str(in_nii),
+            "-out",
+            str(out_prefix),
+            "-white_mesh",
+            str(white_gii),
+            "-pial_mesh",
+            str(pial_gii),
+            "-depth_frac",
+            "0.5",
+            "-epochs",
+            "6",
+            "-hidden_channels",
+            "16",
+            "-device",
+            "cpu",
+            "-fig_dir",
+            str(fig_dir),
+        ]
+    )
+    assert rc == 0
+
+    out_nii = tmp_path / "out_blind.nii.gz"
+    out_gii = tmp_path / "out_blind.lh.func.gii"
+    assert out_nii.is_file()
+    assert out_gii.is_file()
+    assert (fig_dir / "blind_denoise_summary.png").is_file()
+
+    den_vol, den_hdr = load_image(out_nii, device=CPU)
+    assert tuple(den_vol.shape) == (32, 10, 10, 10)
+    assert extract_tr_from_header(den_hdr) == pytest.approx(1.5)
+
+    surf_data, surf_meta = load_gifti_data(out_gii)
+    assert surf_data.shape == (5, 32)
+    assert np.all(np.isfinite(surf_data))
+    assert float(np.abs(surf_data).mean()) > 100.0
+    assert surf_meta.get("hemisphere") == "lh"
+    assert surf_meta.get("tr") == "1.5"
