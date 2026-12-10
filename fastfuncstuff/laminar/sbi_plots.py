@@ -157,10 +157,24 @@ def plot_laminar_recovery_summary(
             float(max(ff_s.max(), fb_s.max())) + 1e-4,
             24,
         )
-        ax_c.hist(ff_s, bins=bins, density=True, alpha=0.55, color=_C_FF, edgecolor="white",
-                  label="Feedforward (middle)")
-        ax_c.hist(fb_s, bins=bins, density=True, alpha=0.55, color=_C_FB, edgecolor="white",
-                  label="Feedback (sup + deep)")
+        ax_c.hist(
+            ff_s,
+            bins=bins,
+            density=True,
+            alpha=0.55,
+            color=_C_FF,
+            edgecolor="white",
+            label="Feedforward (middle)",
+        )
+        ax_c.hist(
+            fb_s,
+            bins=bins,
+            density=True,
+            alpha=0.55,
+            color=_C_FB,
+            edgecolor="white",
+            label="Feedback (sup + deep)",
+        )
         ax_c.axvline(float(ff_s.mean()), color=_C_FF, lw=2.0, ls="--")
         ax_c.axvline(float(fb_s.mean()), color=_C_FB, lw=2.0, ls="--")
     else:
@@ -170,12 +184,23 @@ def plot_laminar_recovery_summary(
         u_sd = _to_np(inference.neural_drive_sd[column_idx])
         ff_sd = max(float(u_sd[1:-1].mean()) if N >= 3 else float(u_sd[0]), 1e-3)
         fb_sd = max(float(0.5 * np.hypot(u_sd[0], u_sd[-1])), 1e-3)
-        grid = np.linspace(min(ff_m - 3 * ff_sd, fb_m - 3 * fb_sd),
-                           max(ff_m + 3 * ff_sd, fb_m + 3 * fb_sd), 200)
-        ax_c.fill_between(grid, scipy_stats.norm.pdf(grid, ff_m, ff_sd),
-                          alpha=0.45, color=_C_FF, label="Feedforward (middle)")
-        ax_c.fill_between(grid, scipy_stats.norm.pdf(grid, fb_m, fb_sd),
-                          alpha=0.45, color=_C_FB, label="Feedback (sup + deep)")
+        grid = np.linspace(
+            min(ff_m - 3 * ff_sd, fb_m - 3 * fb_sd), max(ff_m + 3 * ff_sd, fb_m + 3 * fb_sd), 200
+        )
+        ax_c.fill_between(
+            grid,
+            scipy_stats.norm.pdf(grid, ff_m, ff_sd),
+            alpha=0.45,
+            color=_C_FF,
+            label="Feedforward (middle)",
+        )
+        ax_c.fill_between(
+            grid,
+            scipy_stats.norm.pdf(grid, fb_m, fb_sd),
+            alpha=0.45,
+            color=_C_FB,
+            label="Feedback (sup + deep)",
+        )
 
     idx_m = float(inference.ff_fb_index_mean[column_idx])
     idx_s = float(inference.ff_fb_index_sd[column_idx])
@@ -217,9 +242,7 @@ def plot_laminar_recovery_summary(
         neur = u_mean[:, None] * env
     vmax_n = max(float(np.percentile(np.abs(neur), 99)), 1e-3)
     extent_n = (float(t_sec[0]), float(t_sec[-1]), N - 0.5, -0.5)
-    im2 = ax_b2.imshow(
-        neur, aspect="auto", cmap="viridis", vmin=0.0, vmax=vmax_n, extent=extent_n
-    )
+    im2 = ax_b2.imshow(neur, aspect="auto", cmap="viridis", vmin=0.0, vmax=vmax_n, extent=extent_n)
     ax_b2.grid(False)
     ax_b2.set_yticks(range(N), _depth_labels(N))
     ax_b2.set(xlabel="Time (s)", title="B2. Deveined Neural Drive (a.u.)")
@@ -296,7 +319,16 @@ def plot_sbi_calibration(
         width = (edges[1] - edges[0]) * 0.86
         ax.axhspan(lo_band, hi_band, color=_C_BAND, alpha=0.85, zorder=0, label="95% uniform band")
         ax.axhline(exp_cnt, color="0.35", ls="--", lw=1.0, zorder=1)
-        ax.bar(centers, counts, width=width, color=_C_FF, edgecolor="white", lw=0.6, alpha=0.88, zorder=2)
+        ax.bar(
+            centers,
+            counts,
+            width=width,
+            color=_C_FF,
+            edgecolor="white",
+            lw=0.6,
+            alpha=0.88,
+            zorder=2,
+        )
         ks_p = sbc.ks_pvalues.get(name, float("nan"))
         ax.set_title(f"{name}\nKS p={ks_p:.2f}", fontsize=9.2)
         ax.set_xlabel("Rank")
@@ -325,7 +357,9 @@ def plot_sbi_calibration(
         lo_lim = float(min(yt.min(), yp.min()))
         hi_lim = float(max(yt.max(), yp.max()))
         pad = 0.06 * max(hi_lim - lo_lim, 0.1)
-        ax.plot([lo_lim - pad, hi_lim + pad], [lo_lim - pad, hi_lim + pad], "k--", lw=1.1, alpha=0.7)
+        ax.plot(
+            [lo_lim - pad, hi_lim + pad], [lo_lim - pad, hi_lim + pad], "k--", lw=1.1, alpha=0.7
+        )
         ax.set_xlim(lo_lim - pad, hi_lim + pad)
         ax.set_ylim(lo_lim - pad, hi_lim + pad)
         r2_val = sbc.r2.get(name, float("nan"))
@@ -344,7 +378,9 @@ def plot_sbi_calibration(
     y_sd = samps[:, sd_idx]
 
     ax_c1 = fig.add_subplot(gs[2, : max(2, D // 2)])
-    ax_c1.scatter(x_u, y_sd, s=14, alpha=0.38, color=_C_DEVEIN, edgecolors="none", label="Posterior draws")
+    ax_c1.scatter(
+        x_u, y_sd, s=14, alpha=0.38, color=_C_DEVEIN, edgecolors="none", label="Posterior draws"
+    )
 
     # 68% & 95% Gaussian covariance ellipses for clean identifiability readout
     if len(x_u) >= 4:
@@ -375,9 +411,7 @@ def plot_sbi_calibration(
         label="True parameter",
     )
     corr_val = (
-        float(np.corrcoef(x_u, y_sd)[0, 1])
-        if np.std(x_u) > 1e-8 and np.std(y_sd) > 1e-8
-        else 0.0
+        float(np.corrcoef(x_u, y_sd)[0, 1]) if np.std(x_u) > 1e-8 and np.std(y_sd) > 1e-8 else 0.0
     )
     ax_c1.set(
         xlabel=f"Superficial neural drive ({sbc.param_names[sup_idx]})",
@@ -442,16 +476,30 @@ def plot_training_diagnostics(
             lw=1.2,
             label=f"Best epoch ({history.best_epoch + 1}, val={history.best_val_loss:.2f})",
         )
-    ax1.set(xlabel="Epoch", ylabel="Negative log-likelihood (nats)", title="A. Flow Training Convergence")
+    ax1.set(
+        xlabel="Epoch",
+        ylabel="Negative log-likelihood (nats)",
+        title="A. Flow Training Convergence",
+    )
     ax1.legend(fontsize=8.5, loc="upper right")
 
     r2_clip = np.clip(r2_np, -0.5, 1.0)
     bins = np.linspace(min(-0.1, float(r2_clip.min())), 1.0, 24)
-    ax2.hist(r2_clip, bins=bins, color=_C_DEVEIN, edgecolor="white", alpha=0.85, label="All columns")
+    ax2.hist(
+        r2_clip, bins=bins, color=_C_DEVEIN, edgecolor="white", alpha=0.85, label="All columns"
+    )
     med = float(np.median(r2_np))
     q25, q75 = float(np.percentile(r2_np, 25)), float(np.percentile(r2_np, 75))
-    ax2.axvline(med, color=_C_TRUTH, lw=2.0, ls="-", label=f"Median $R^2$={med:.2f} (IQR {q25:.2f}–{q75:.2f})")
-    ax2.axvline(r2_threshold, color=_C_RAW, lw=1.4, ls="--", label=f"OOD threshold ({r2_threshold:.2f})")
+    ax2.axvline(
+        med,
+        color=_C_TRUTH,
+        lw=2.0,
+        ls="-",
+        label=f"Median $R^2$={med:.2f} (IQR {q25:.2f}–{q75:.2f})",
+    )
+    ax2.axvline(
+        r2_threshold, color=_C_RAW, lw=1.4, ls="--", label=f"OOD threshold ({r2_threshold:.2f})"
+    )
     if ood_np is not None and len(ood_np) > 0:
         ood_pct = 100.0 * float(ood_np.mean())
         ax2.text(
@@ -461,7 +509,12 @@ def plot_training_diagnostics(
             transform=ax2.transAxes,
             va="top",
             fontsize=8.5,
-            bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "edgecolor": "0.8", "alpha": 0.9},
+            bbox={
+                "boxstyle": "round,pad=0.3",
+                "facecolor": "white",
+                "edgecolor": "0.8",
+                "alpha": 0.9,
+            },
         )
     ax2.set(
         xlabel="Posterior predictive $R^2$",

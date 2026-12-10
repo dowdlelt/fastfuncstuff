@@ -41,7 +41,8 @@ import torch.nn as nn
 from scipy import stats as scipy_stats
 from tqdm import tqdm
 
-from fastfuncstuff.laminar.forward import build_cache, g_obs, rhs
+from fastfuncstuff._compile import safe_compile
+from fastfuncstuff.laminar.forward import ForwardCache, build_cache, g_obs, rhs
 from fastfuncstuff.laminar.integrate import build_input, delay_bins, integrate, sample_indices
 from fastfuncstuff.laminar.params import P0, ModelSpec, zero_params
 from fastfuncstuff.memory import estimate_chunk_size
@@ -208,6 +209,59 @@ def theta_to_lbr_params(
     return P
 
 
+_RK_COMPILE_MIN_BATCH_CUDA = 512
+_RK_COMPILE_MIN_BATCH_CPU = 2048
+
+
+def _rk2_step(
+    x: torch.Tensor,
+    u_i: torch.Tensor,
+    u_next: torch.Tensor,
+    cache: ForwardCache,
+    N: int,
+    K: int,
+    dt: float,
+) -> torch.Tensor:
+    """One midpoint RK2 step of the LBR-DCM vector field."""
+    k1 = rhs(x, u_i, cache, N, K)
+    u_mid = 0.5 * (u_i + u_next)
+    k2 = rhs(x + 0.5 * dt * k1, u_mid, cache, N, K)
+    return x + dt * k2
+
+
+def _rk4_step(
+    x: torch.Tensor,
+    u_i: torch.Tensor,
+    u_next: torch.Tensor,
+    cache: ForwardCache,
+    N: int,
+    K: int,
+    dt: float,
+) -> torch.Tensor:
+    """One classical RK4 step of the LBR-DCM vector field."""
+    k1 = rhs(x, u_i, cache, N, K)
+    u_mid = 0.5 * (u_i + u_next)
+    k2 = rhs(x + 0.5 * dt * k1, u_mid, cache, N, K)
+    k3 = rhs(x + 0.5 * dt * k2, u_mid, cache, N, K)
+    k4 = rhs(x + dt * k3, u_next, cache, N, K)
+    return x + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+
+
+# Compiled lazily on first large-batch call; falls back to eager on failure.
+_rk2_step_compiled = safe_compile(_rk2_step, dynamic=False)
+_rk4_step_compiled = safe_compile(_rk4_step, dynamic=False)
+
+
+def _should_compile_rk(batch_size: int, device: torch.device, compile: bool | None) -> bool:
+    if compile is not None:
+        return bool(compile)
+    if device.type == "cuda":
+        return batch_size >= _RK_COMPILE_MIN_BATCH_CUDA
+    if device.type == "cpu":
+        return batch_size >= _RK_COMPILE_MIN_BATCH_CPU
+    return False
+
+
 def _integrate_fast_rk(
     u: torch.Tensor,
     P: dict[str, torch.Tensor],
@@ -218,6 +272,7 @@ def _integrate_fast_rk(
     kernel: torch.Tensor | None = None,
     delay_seconds: float | None = None,
     return_states: bool = False,
+    compile: bool | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Fast batched Runge-Kutta rollout of :func:`fastfuncstuff.laminar.forward.rhs`.
 
@@ -236,6 +291,13 @@ def _integrate_fast_rk(
     scan_at[idx] = torch.arange(n_scans)
 
     batch = torch.broadcast_shapes(u.shape[:-2], P["sigma"].shape)
+    batch_size = math.prod(batch) if batch else 1
+    use_compile = _should_compile_rk(batch_size, spec.device, compile)
+    if order == "rk2":
+        step_fn = _rk2_step_compiled if use_compile else _rk2_step
+    else:
+        step_fn = _rk4_step_compiled if use_compile else _rk4_step
+
     x = torch.zeros(*batch, spec.n_states, dtype=spec.dtype, device=spec.device)
     cache = build_cache(spec, P)
 
@@ -255,20 +317,8 @@ def _integrate_fast_rk(
             if states is not None:
                 states[..., s, :] = x
         u_i = u[..., i, :]
-        k1 = rhs(x, u_i, cache, N, K)
-        if order == "rk2":
-            # Midpoint RK2
-            u_next = u[..., min(i + 1, n_micro - 1), :]
-            u_mid = 0.5 * (u_i + u_next)
-            k2 = rhs(x + 0.5 * dt * k1, u_mid, cache, N, K)
-            x = x + dt * k2
-        else:
-            u_next = u[..., min(i + 1, n_micro - 1), :]
-            u_mid = 0.5 * (u_i + u_next)
-            k2 = rhs(x + 0.5 * dt * k1, u_mid, cache, N, K)
-            k3 = rhs(x + 0.5 * dt * k2, u_mid, cache, N, K)
-            k4 = rhs(x + dt * k3, u_next, cache, N, K)
-            x = x + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+        u_next = u[..., min(i + 1, n_micro - 1), :]
+        x = step_fn(x, u_i, u_next, cache, N, K, dt)
 
     if states is not None:
         return y, states
@@ -289,6 +339,7 @@ def simulate_bold_batch(
     generator: torch.Generator | None = None,
     return_clean: bool = False,
     return_neuronal: bool = False,
+    compile: bool | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Simulate batched laminar BOLD observations ``(B, K, n_scans)`` from ``theta``.
 
@@ -308,7 +359,7 @@ def simulate_bold_batch(
             n_scans,
             kernel=k_dev,
             delay_seconds=delay_seconds,
-            compile=False,
+            compile=False if compile is None else compile,
             return_states=return_neuronal,
         )
     elif integrator in ("rk2", "rk4"):
@@ -321,6 +372,7 @@ def simulate_bold_batch(
             kernel=k_dev,
             delay_seconds=delay_seconds,
             return_states=return_neuronal,
+            compile=compile,
         )
     else:
         raise ValueError(f"integrator must be 'rk2', 'rk4', or 'ito_taylor', got {integrator!r}")
@@ -388,6 +440,10 @@ def build_default_stimulus(
 # ---------------------------------------------------------------------------
 
 
+def _to_fp32_if_lowp(x: torch.Tensor) -> torch.Tensor:
+    return x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+
+
 class ActNorm1d(nn.Module):
     """Invertible per-feature affine normalization (Kingma & Dhariwal 2018)."""
 
@@ -399,28 +455,43 @@ class ActNorm1d(nn.Module):
         self.bias = nn.Parameter(torch.zeros(dim))
         self.log_scale = nn.Parameter(torch.zeros(dim))
         self.register_buffer("initialized", torch.tensor(False))
+        self._is_initialized: bool = False
+
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        super()._load_from_state_dict(*args, **kwargs)
+        self._is_initialized = bool(self.initialized.item())
 
     def _maybe_init(self, x: torch.Tensor) -> None:
-        if not bool(self.initialized.item()) and self.training and x.shape[0] > 1:
+        if self._is_initialized:
+            return
+        if bool(self.initialized.item()):
+            self._is_initialized = True
+            return
+        if self.training and x.shape[0] > 1:
             with torch.no_grad():
                 mean = x.mean(dim=0)
                 std = x.std(dim=0).clamp(min=1e-4)
                 self.bias.copy_(-mean)
                 self.log_scale.copy_(-torch.log(std))
                 self.initialized.fill_(True)
+                self._is_initialized = True
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        self._maybe_init(x)
-        log_s = self.log_scale.clamp(-5.0, 5.0)
-        y = (x + self.bias) * torch.exp(log_s)
-        log_det = log_s.sum().expand(x.shape[:-1])
-        return y, log_det
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x_fp = _to_fp32_if_lowp(x)
+            self._maybe_init(x_fp)
+            log_s = self.log_scale.clamp(-5.0, 5.0)
+            y = (x_fp + self.bias) * torch.exp(log_s)
+            log_det = log_s.sum().expand(x_fp.shape[:-1])
+            return y, log_det
 
     def inverse(self, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        log_s = self.log_scale.clamp(-5.0, 5.0)
-        x = y * torch.exp(-log_s) - self.bias
-        log_det = (-log_s.sum()).expand(y.shape[:-1])
-        return x, log_det
+        with torch.amp.autocast(device_type=y.device.type, enabled=False):
+            y_fp = _to_fp32_if_lowp(y)
+            log_s = self.log_scale.clamp(-5.0, 5.0)
+            x = y_fp * torch.exp(-log_s) - self.bias
+            log_det = (-log_s.sum()).expand(y_fp.shape[:-1])
+            return x, log_det
 
 
 class Permutation1d(nn.Module):
@@ -480,23 +551,36 @@ class AffineCouplingLayer(nn.Module):
         self, x_masked: torch.Tensor, context: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         h = self.net(torch.cat([x_masked, context], dim=-1))
-        raw_s, t = h.chunk(2, dim=-1)
-        s = self.scale_bound * torch.tanh(raw_s / self.scale_bound)
-        inv_mask = 1.0 - self.mask
-        return s * inv_mask, t * inv_mask
+        with torch.amp.autocast(device_type=x_masked.device.type, enabled=False):
+            target_dtype = (
+                torch.float32
+                if x_masked.dtype in (torch.float16, torch.bfloat16)
+                else x_masked.dtype
+            )
+            h_fp = h.to(dtype=target_dtype)
+            raw_s, t = h_fp.chunk(2, dim=-1)
+            s = self.scale_bound * torch.tanh(raw_s / self.scale_bound)
+            inv_mask = 1.0 - self.mask.to(dtype=target_dtype)
+            return s * inv_mask, t * inv_mask
 
     def forward(self, x: torch.Tensor, context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        x_a = x * self.mask
+        x_fp = _to_fp32_if_lowp(x)
+        mask = self.mask.to(dtype=x_fp.dtype)
+        x_a = x_fp * mask
         s, t = self._scale_and_shift(x_a, context)
-        y = x_a + (1.0 - self.mask) * (x * torch.exp(s) + t)
-        log_det = s.sum(dim=-1)
+        with torch.amp.autocast(device_type=x_fp.device.type, enabled=False):
+            y = x_a + (1.0 - mask) * (x_fp * torch.exp(s) + t)
+            log_det = s.sum(dim=-1)
         return y, log_det
 
     def inverse(self, y: torch.Tensor, context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        y_a = y * self.mask
+        y_fp = _to_fp32_if_lowp(y)
+        mask = self.mask.to(dtype=y_fp.dtype)
+        y_a = y_fp * mask
         s, t = self._scale_and_shift(y_a, context)
-        x = y_a + (1.0 - self.mask) * ((y - t) * torch.exp(-s))
-        log_det = -s.sum(dim=-1)
+        with torch.amp.autocast(device_type=y_fp.device.type, enabled=False):
+            x = y_a + (1.0 - mask) * ((y_fp - t) * torch.exp(-s))
+            log_det = -s.sum(dim=-1)
         return x, log_det
 
 
@@ -660,21 +744,25 @@ class ConditionalRealNVP(nn.Module):
         self, theta: torch.Tensor, context: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Map ``theta`` -> base ``z ~ N(0, I)`` and return ``(z, log_det_jacobian)``."""
-        z = (theta - self.theta_mean) / self.theta_std
-        log_det = (-torch.log(self.theta_std).sum()).expand(theta.shape[:-1]).clone()
+        with torch.amp.autocast(device_type=theta.device.type, enabled=False):
+            theta_fp = _to_fp32_if_lowp(theta)
+            z = (theta_fp - self.theta_mean) / self.theta_std
+            log_det = (-torch.log(self.theta_std).sum()).expand(theta_fp.shape[:-1]).clone()
         for actnorm, coupling, perm in zip(self.actnorms, self.couplings, self.perms, strict=True):
             z, ld1 = actnorm(z)
             z, ld2 = coupling(z, context)
             z, ld3 = perm(z)
-            log_det = log_det + ld1 + ld2 + ld3
+            with torch.amp.autocast(device_type=theta.device.type, enabled=False):
+                log_det = log_det + ld1 + ld2 + ld3
         return z, log_det
 
     def inverse_from_base(
         self, z: torch.Tensor, context: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Map base ``z`` -> ``theta`` and return ``(theta, log_det_jacobian)``."""
-        x = z
-        log_det = torch.zeros(z.shape[:-1], device=z.device, dtype=z.dtype)
+        with torch.amp.autocast(device_type=z.device.type, enabled=False):
+            x = _to_fp32_if_lowp(z)
+            log_det = torch.zeros(x.shape[:-1], device=x.device, dtype=x.dtype)
         for actnorm, coupling, perm in reversed(
             list(zip(self.actnorms, self.couplings, self.perms, strict=True))
         ):
@@ -684,9 +772,11 @@ class ConditionalRealNVP(nn.Module):
             x, ld3 = perm.inverse(x)
             x, ld2 = coupling.inverse(x, context)
             x, ld1 = actnorm.inverse(x)
-            log_det = log_det + ld1 + ld2 + ld3
-        theta = x * self.theta_std + self.theta_mean
-        log_det = log_det + torch.log(self.theta_std).sum()
+            with torch.amp.autocast(device_type=z.device.type, enabled=False):
+                log_det = log_det + ld1 + ld2 + ld3
+        with torch.amp.autocast(device_type=z.device.type, enabled=False):
+            theta = x * self.theta_std + self.theta_mean
+            log_det = log_det + torch.log(self.theta_std).sum()
         return theta, log_det
 
     def log_prob(
@@ -699,8 +789,11 @@ class ConditionalRealNVP(nn.Module):
         """Exact conditional log-density ``log q_phi(theta | x, vein_weight)``."""
         context = self.encode(x, vein_weight=vein_weight)
         z, log_det = self.forward_to_base(theta, context)
-        log_base = -0.5 * (z.pow(2).sum(dim=-1) + self.param_dim * math.log(2.0 * math.pi))
-        return log_base + log_det
+        with torch.amp.autocast(device_type=z.device.type, enabled=False):
+            z_fp = _to_fp32_if_lowp(z)
+            ld_fp = _to_fp32_if_lowp(log_det)
+            log_base = -0.5 * (z_fp.pow(2).sum(dim=-1) + self.param_dim * math.log(2.0 * math.pi))
+            return log_base + ld_fp
 
     @torch.no_grad()
     def sample(
@@ -749,6 +842,8 @@ class TrainConfig:
     sim_batch_size: int = 256
     seed: int = 42
     show_progress: bool = True
+    use_amp: bool | None = None
+    compile: bool | None = None
 
 
 @dataclass
@@ -880,6 +975,7 @@ def _simulate_dataset(
     device: torch.device | None = None,
     seed: int = 42,
     show_progress: bool = True,
+    compile: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Generate ``n_simulations`` pairs ``(theta, bold, vein_weight)`` in batches."""
     dev = device if device is not None else spec.device
@@ -910,12 +1006,55 @@ def _simulate_dataset(
             delay_seconds=delay_seconds,
             integrator=integrator,
             generator=gen,
+            compile=compile,
         )
         assert isinstance(y_b, torch.Tensor)
         bold_chunks.append(y_b)
 
     bold_all = torch.cat(bold_chunks, dim=0)
     return theta_all, bold_all, vw_all
+
+
+_FLOW_COMPILE_MIN_TRAIN = 2048
+_FLOW_COMPILE_MIN_EPOCHS = 10
+
+
+def _resolve_amp_dtype(device: torch.device, use_amp: bool | None) -> torch.dtype | None:
+    """Resolve bf16 autocast dtype: auto on bf16-capable CUDA, opt-in on CPU, off on MPS."""
+    if use_amp is False:
+        return None
+    if device.type == "cuda":
+        if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+            return torch.bfloat16
+        return None
+    if use_amp is True and device.type == "cpu":
+        return torch.bfloat16
+    return None
+
+
+def _should_compile_flow(
+    n_train: int, epochs: int, device: torch.device, compile: bool | None
+) -> bool:
+    if compile is not None:
+        return bool(compile)
+    if device.type not in ("cuda", "cpu"):
+        return False
+    return n_train >= _FLOW_COMPILE_MIN_TRAIN and epochs >= _FLOW_COMPILE_MIN_EPOCHS
+
+
+def _make_adamw(
+    params: Any,
+    *,
+    lr: float,
+    weight_decay: float,
+    device: torch.device,
+) -> torch.optim.AdamW:
+    if device.type == "cuda":
+        try:
+            return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay, fused=True)
+        except (RuntimeError, TypeError, ValueError):
+            pass
+    return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
 
 
 def train_posterior_estimator(
@@ -959,6 +1098,7 @@ def train_posterior_estimator(
             device=dev,
             seed=cfg.seed,
             show_progress=cfg.show_progress,
+            compile=cfg.compile,
         )
 
     n_total = theta_all.shape[0]
@@ -989,10 +1129,32 @@ def train_posterior_estimator(
     ).to(dev)
     flow.set_theta_stats(theta_tr.mean(dim=0), theta_tr.std(dim=0))
 
-    optimizer = torch.optim.AdamW(flow.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    optimizer = _make_adamw(flow.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, device=dev)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(cfg.epochs, 1), eta_min=cfg.lr * 0.02
     )
+
+    amp_dtype = _resolve_amp_dtype(dev, cfg.use_amp)
+    amp_enabled = amp_dtype is not None
+    amp_cast_dtype = amp_dtype if amp_dtype is not None else torch.bfloat16
+    use_compile = _should_compile_flow(n_train, cfg.epochs, dev, cfg.compile)
+
+    if use_compile:
+        # Complete ActNorm data-dependent initialization eagerly so dynamo traces a static graph.
+        with torch.no_grad():
+            init_n = min(cfg.batch_size, n_train)
+            flow.train()
+            _ = flow.log_prob(
+                theta_tr[:init_n],
+                bold_tr[:init_n],
+                vein_weight=vw_tr[:init_n] if vw_tr is not None else None,
+            )
+
+    def _nll_loss(th_b: torch.Tensor, x_b: torch.Tensor, vw_b: torch.Tensor | None) -> torch.Tensor:
+        with torch.amp.autocast(device_type=dev.type, dtype=amp_cast_dtype, enabled=amp_enabled):
+            return -flow.log_prob(th_b, x_b, vein_weight=vw_b).mean()
+
+    train_loss_fn = safe_compile(_nll_loss) if use_compile else _nll_loss
 
     history = TrainingHistory()
     best_state: dict[str, torch.Tensor] | None = None
@@ -1007,7 +1169,7 @@ def train_posterior_estimator(
     for epoch in pbar:
         flow.train()
         order = torch.randperm(n_train, device=dev, generator=perm_gen)
-        train_loss_sum = 0.0
+        train_loss_sum = torch.zeros((), device=dev, dtype=torch.float32)
         for start in range(0, n_train, cfg.batch_size):
             idx = order[start : start + cfg.batch_size]
             th_b = theta_tr[idx]
@@ -1015,28 +1177,24 @@ def train_posterior_estimator(
             vw_b = vw_tr[idx] if vw_tr is not None else None
 
             optimizer.zero_grad(set_to_none=True)
-            loss = -flow.log_prob(th_b, x_b, vein_weight=vw_b).mean()
-            if not torch.isfinite(loss):
-                continue
+            loss = train_loss_fn(th_b, x_b, vw_b)
             loss.backward()
             if cfg.grad_clip > 0.0:
                 nn.utils.clip_grad_norm_(flow.parameters(), cfg.grad_clip)
             optimizer.step()
-            train_loss_sum += float(loss.item()) * idx.shape[0]
+            train_loss_sum = train_loss_sum + loss.detach() * idx.shape[0]
         scheduler.step()
-        train_nll = train_loss_sum / n_train
+        train_nll = float((train_loss_sum / n_train).item())
 
         flow.eval()
         with torch.no_grad():
-            val_loss_sum = 0.0
+            val_loss_sum = torch.zeros((), device=dev, dtype=torch.float32)
             for start in range(0, n_val, cfg.batch_size):
                 end = min(start + cfg.batch_size, n_val)
                 vw_b = vw_va[start:end] if vw_va is not None else None
-                vloss = -flow.log_prob(
-                    theta_va[start:end], bold_va[start:end], vein_weight=vw_b
-                ).mean()
-                val_loss_sum += float(vloss.item()) * (end - start)
-            val_nll = val_loss_sum / n_val
+                vloss = _nll_loss(theta_va[start:end], bold_va[start:end], vw_b)
+                val_loss_sum = val_loss_sum + vloss.detach() * (end - start)
+            val_nll = float((val_loss_sum / n_val).item())
 
         history.train_loss.append(train_nll)
         history.val_loss.append(val_nll)

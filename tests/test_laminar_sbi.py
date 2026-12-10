@@ -520,3 +520,100 @@ def test_ribbon_sampler_and_end_to_end_cli(tmp_path: Path):
         fig_path = Path(f"{prefix}_sbi_{fig_tag}.png")
         assert fig_path.exists() and fig_path.stat().st_size > 1024
         assert fig_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+@pytest.mark.slow  # 14s (Inductor compile of RK2 + RK4 steps)
+def test_compiled_rk_matches_eager():
+    """Compiled RK2/RK4 rollouts match eager trajectories and stay gated off on small batches."""
+    from fastfuncstuff.laminar.sbi import _should_compile_rk
+
+    # Verify batch-size gating keeps small test shapes on eager path
+    assert not _should_compile_rk(192, CPU, None)
+    assert _should_compile_rk(2048, CPU, None)
+    assert not _should_compile_rk(256, torch.device("cuda"), None)
+    assert _should_compile_rk(512, torch.device("cuda"), None)
+
+    spec = ModelSpec(N=3, K=4, dt=0.1, TR=1.6, dtype=torch.float32, device=CPU)
+    n_scans = 6
+    prior = LaminarPrior(n_neuronal=3)
+    u = build_default_stimulus(spec, n_scans, duration=2.0)
+    gen = torch.Generator(device=CPU).manual_seed(123)
+    theta, _ = prior.sample(8, device=CPU, generator=gen)
+
+    for order in ("rk2", "rk4"):
+        y_eager = simulate_bold_batch(
+            theta, spec, u, n_scans, noise_sd=0.0, integrator=order, compile=False
+        )
+        y_compiled = simulate_bold_batch(
+            theta, spec, u, n_scans, noise_sd=0.0, integrator=order, compile=True
+        )
+        assert isinstance(y_eager, torch.Tensor) and isinstance(y_compiled, torch.Tensor)
+        torch.testing.assert_close(y_compiled, y_eager, rtol=1e-5, atol=1e-5)
+
+
+def test_amp_training_and_fp32_log_det():
+    """bf16 autocast keeps ActNorm/coupling log_det and NLL in float32 and trains cleanly."""
+    from fastfuncstuff.laminar.sbi import _should_compile_flow
+
+    # Flow compile stays gated off on small unit-test budgets
+    assert not _should_compile_flow(160, 25, CPU, None)
+    assert not _should_compile_flow(4096, 5, CPU, None)
+    assert _should_compile_flow(2048, 10, CPU, None)
+
+    torch.manual_seed(7)
+    flow = ConditionalRealNVP(
+        param_dim=6,
+        n_depths=5,
+        n_timepoints=8,
+        n_layers=3,
+        hidden_dim=32,
+        context_dim=16,
+        use_vein_weight=True,
+        seed=7,
+    ).to(CPU)
+    x = torch.randn(8, 5, 8, device=CPU, dtype=torch.float32)
+    vw = torch.rand(8, device=CPU, dtype=torch.float32)
+    theta = torch.randn(8, 6, device=CPU, dtype=torch.float32)
+
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True):
+        ctx = flow.encode(x, vein_weight=vw)
+        z, ld_fwd = flow.forward_to_base(theta, ctx)
+        theta_rec, ld_inv = flow.inverse_from_base(z, ctx)
+        lp = flow.log_prob(theta, x, vein_weight=vw)
+
+    assert z.dtype == torch.float32
+    assert ld_fwd.dtype == torch.float32
+    assert theta_rec.dtype == torch.float32
+    assert ld_inv.dtype == torch.float32
+    assert lp.dtype == torch.float32
+    assert torch.isfinite(ld_fwd).all() and torch.isfinite(lp).all()
+
+    spec = ModelSpec(N=3, K=5, dt=0.1, TR=1.6, dtype=torch.float32, device=CPU)
+    n_scans = 8
+    prior = LaminarPrior(n_neuronal=3, noise_sd_range=(0.03, 0.06), use_vein_weight=True)
+    u = build_default_stimulus(spec, n_scans, duration=2.0)
+    cfg = TrainConfig(
+        n_simulations=64,
+        val_fraction=0.2,
+        batch_size=32,
+        epochs=4,
+        lr=3e-3,
+        n_layers=2,
+        hidden_dim=24,
+        context_dim=16,
+        integrator="rk2",
+        sim_batch_size=64,
+        seed=23,
+        show_progress=False,
+        use_amp=True,
+        compile=False,
+    )
+    est = train_posterior_estimator(spec, prior, u, n_scans, config=cfg, device=CPU)
+    assert len(est.history.train_loss) == 4
+    assert all(np.isfinite(v) for v in est.history.train_loss)
+    assert all(np.isfinite(v) for v in est.history.val_loss)
+
+    samps = est.flow.sample(x[:3], n_samples=16, vein_weight=vw[:3])
+    assert samps.shape == (3, 16, 6)
+    assert samps.dtype == torch.float32
+    assert torch.isfinite(samps).all()
