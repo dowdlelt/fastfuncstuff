@@ -18,7 +18,7 @@ from __future__ import annotations
 TOOL_VERSIONS: dict[str, str] = {
     "ffs_allineate": "2.0.0",  # 2.0: -rigid (and restricted DoF) rigid in mm on anisotropic grids
     "ffs_autoproc": "1.0.1",
-    "ffs_bbr": "1.0.0",
+    "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
     "ffs_blipflip": "3.0.0",  # 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
     "ffs_bsds": "1.0.0",

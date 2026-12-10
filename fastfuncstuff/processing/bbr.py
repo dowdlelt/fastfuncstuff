@@ -118,7 +118,7 @@ def extract_boundary_normals(
 # ── Transform (pivot-centred rotation · scale · translation) ─────────────────
 
 
-def rst_matrix(params: Tensor, pivot: Tensor) -> Tensor:
+def rst_matrix(params: Tensor, pivot: Tensor, voxel_sizes: Tensor | None = None) -> Tensor:
     """4×4 pivot-centred transform from 9 RBR parameters.
 
     ``params = [rx, ry, rz, sx, sy, sz, tx, ty, tz]`` — rotations in degrees,
@@ -129,6 +129,9 @@ def rst_matrix(params: Tensor, pivot: Tensor) -> Tensor:
     Args:
         params: (9,) parameter vector.
         pivot: (3,) rotation/scale centre in (x, y, z) voxel coordinates.
+        voxel_sizes: (3,) (dx, dy, dz) mm. Builds R·S in mm and pulls it into index
+            space as D^-1 R S D: on anisotropic voxels a rotation in index units is
+            not rigid. None keeps the index-space transform.
 
     Returns:
         (4, 4) homogeneous matrix mapping column vectors ``[x, y, z, 1]``.
@@ -168,6 +171,9 @@ def rst_matrix(params: Tensor, pivot: Tensor) -> Tensor:
     )
     R = Rz @ Rx @ Ry
     M3 = R @ torch.diag(s)  # scale then rotate
+    if voxel_sizes is not None:
+        v = voxel_sizes.to(device=dev, dtype=dt)
+        M3 = M3 * v / v[:, None]  # D^-1 M3 D
 
     piv = pivot.to(device=dev, dtype=dt)
     offset = piv + t - M3 @ piv  # p' = M3·p + (pivot + t − M3·pivot)
@@ -291,6 +297,7 @@ def bbr_cost(
     reverse: bool = False,
     reduce: str = "mean",
     weight: Tensor | None = None,
+    voxel_sizes: Tensor | None = None,
 ) -> Tensor:
     """BBR cost of placing a boundary, as a function of a transform.
 
@@ -314,7 +321,7 @@ def bbr_cost(
     """
     if pivot is None:
         pivot = points.mean(dim=0)
-    mat = rst_matrix(params, pivot)
+    mat = rst_matrix(params, pivot, voxel_sizes)
     pts, nrm = apply_transform(points, normals, mat)
     contrast = boundary_contrast(volume, pts, nrm, offset)
     return greve_fischl_cost(contrast, reverse=reverse, reduce=reduce, weight=weight)
@@ -502,6 +509,7 @@ def ngf_cost(
     pivot: Tensor | None = None,
     eta: float | None = None,
     weight: Tensor | None = None,
+    voxel_sizes: Tensor | None = None,
 ) -> Tensor:
     """Normalized-gradient-field cost: align anat edge normals to EPI gradients.
 
@@ -528,7 +536,7 @@ def ngf_cost(
         pivot = points.mean(dim=0)
     if eta is None:
         eta = ngf_eta(grad_field)
-    mat = rst_matrix(params, pivot)
+    mat = rst_matrix(params, pivot, voxel_sizes)
     pts, nrm = apply_transform(points, normals, mat)
     return ngf_score_at(grad_field, pts, nrm, eta=eta, weight=weight)
 
@@ -582,13 +590,14 @@ def correct_sign_fraction(
     pivot: Tensor | None = None,
     offset: float | Tensor = 1.0,
     reverse: bool = False,
+    voxel_sizes: Tensor | None = None,
 ) -> float:
     """Fraction of boundary points whose contrast has the rewarded sign — a
     scale-free QC number (higher = boundary better seated on the edge)."""
     if pivot is None:
         pivot = points.mean(dim=0)
     with torch.no_grad():
-        pts, nrm = apply_transform(points, normals, rst_matrix(params, pivot))
+        pts, nrm = apply_transform(points, normals, rst_matrix(params, pivot, voxel_sizes))
         c = boundary_contrast(volume, pts, nrm, offset)
         mv = -1.0 if reverse else 1.0
         nz = c != 0
@@ -614,8 +623,12 @@ def optimize_bbr(
     lr: float = 0.2,
     tol: float = 1e-5,
     verbose: bool = False,
+    voxel_sizes: Tensor | None = None,
 ) -> dict:
     """Optimize a single global transform to seat a boundary on the target edge.
+
+    ``voxel_sizes`` (dx, dy, dz) mm makes the transform rigid/affine in mm (see
+    :func:`rst_matrix`); a ``cost_fn`` must use the same sizes.
 
     This is single-element BBR — the classic ``bbregister``/``flirt -cost bbr``
     affine refinement, and the primitive RBR recurses on. A cheap coordinate-
@@ -667,6 +680,7 @@ def optimize_bbr(
                 offset=offset,
                 reverse=reverse,
                 weight=weight,
+                voxel_sizes=voxel_sizes,
             )
 
     p9 = identity_params(dev, dt)
@@ -715,7 +729,7 @@ def optimize_bbr(
 
     return {
         "params": final,
-        "matrix": rst_matrix(final, pivot).detach(),
+        "matrix": rst_matrix(final, pivot, voxel_sizes).detach(),
         "init_cost": init_cost,
         "final_cost": final_cost,
         "n_iter": n_iter,

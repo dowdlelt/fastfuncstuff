@@ -452,6 +452,8 @@ def main(argv: list[str] | None = None) -> None:
     # ── Assemble the cost (pivot spans all active sample sets) ──
     all_pts = torch.cat([p for p in (wm_pts, edge_pts, tissue_coords) if p is not None], dim=0)
     pivot = all_pts.mean(dim=0)
+    # The transform is rigid/affine in mm, built on the EPI's voxel sizes.
+    epi_vs = torch.as_tensor(_voxel_sizes(epi_aff), dtype=all_pts.dtype, device=all_pts.device)
 
     def cost_fn(params: torch.Tensor) -> torch.Tensor:
         c = params.new_zeros(())
@@ -465,12 +467,21 @@ def main(argv: list[str] | None = None) -> None:
                 offset=offset,
                 reverse=bool(reverse),
                 weight=wm_weight,
+                voxel_sizes=epi_vs,
             )
         if edge_pts is not None:
-            c = c + args.ngf_weight * ngf_cost(epi_grad, edge_pts, edge_nrm, params, pivot=pivot)
+            c = c + args.ngf_weight * ngf_cost(
+                epi_grad, edge_pts, edge_nrm, params, pivot=pivot, voxel_sizes=epi_vs
+            )
         if tissue_coords is not None:
             c = c + args.tissue_weight * tissue_synthesis_cost(
-                epi, tissue_coords, tissue_F, tissue_Fpinv, params, pivot=pivot
+                epi,
+                tissue_coords,
+                tissue_F,
+                tissue_Fpinv,
+                params,
+                pivot=pivot,
+                voxel_sizes=epi_vs,
             )
         return c
 
@@ -481,6 +492,7 @@ def main(argv: list[str] | None = None) -> None:
         torch.zeros_like(all_pts),  # only used for pivot/dtype; cost_fn drives the fit
         mode=args.mode,
         pivot=pivot,
+        voxel_sizes=epi_vs,
         cost_fn=cost_fn,
         coarse_range=args.coarse_range,
         iters=args.iters,
@@ -499,9 +511,17 @@ def main(argv: list[str] | None = None) -> None:
             pivot=pivot,
             offset=offset,
             reverse=bool(reverse),
+            voxel_sizes=epi_vs,
         )
         f1 = correct_sign_fraction(
-            epi, wm_pts, wm_nrm, res["params"], pivot=pivot, offset=offset, reverse=bool(reverse)
+            epi,
+            wm_pts,
+            wm_nrm,
+            res["params"],
+            pivot=pivot,
+            offset=offset,
+            reverse=bool(reverse),
+            voxel_sizes=epi_vs,
         )
         qc = f"correct-sign {100 * f0:.1f}% → {100 * f1:.1f}%  |  "
     print(

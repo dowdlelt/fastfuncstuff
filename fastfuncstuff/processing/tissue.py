@@ -167,6 +167,7 @@ def tissue_synthesis_cost(
     pivot: Tensor | None = None,
     weight: Tensor | None = None,
     oob_penalty: float = 1.0,
+    voxel_sizes: Tensor | None = None,
 ) -> Tensor:
     """Affine (single-transform) partial-volume synthesis cost.
 
@@ -176,6 +177,6 @@ def tissue_synthesis_cost(
     """
     if pivot is None:
         pivot = coords.mean(dim=0)
-    mat = rst_matrix(params, pivot)
+    mat = rst_matrix(params, pivot, voxel_sizes)
     pts = coords @ mat[:3, :3].T + mat[:3, 3]  # points-only affine (x, y, z)
     return synthesis_cost_at_points(epi, pts, F, Fpinv, weight=weight, oob_penalty=oob_penalty)

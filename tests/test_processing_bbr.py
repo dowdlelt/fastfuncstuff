@@ -109,8 +109,21 @@ class TestTransform:
         # pivot maps to pivot + t (t=0); points scaled about it
         assert torch.allclose(p2[:, 1], torch.tensor([0.0, 20.0]), atol=1e-4)
 
+    # ── greve_fischl_cost ────────────────────────────────────────────────────────
 
-# ── greve_fischl_cost ────────────────────────────────────────────────────────
+    def test_rotation_is_rigid_in_mm_on_anisotropic_voxels(self):
+        """Bug of record (12-10): rotations were built in voxel index units, which
+        on anisotropic voxels is rotation plus stretch and shear."""
+        p = identity_params()
+        p[0] = 6.0  # degrees about x: mixes y and z
+        vs = torch.tensor([1.0, 1.0, 3.0])
+        m = rst_matrix(p, torch.tensor([8.0, 20.0, 8.0]), vs)
+        D = torch.diag(vs)
+        L = D @ m[:3, :3] @ torch.linalg.inv(D)
+        torch.testing.assert_close(L @ L.T, torch.eye(3), atol=1e-6, rtol=0)
+        torch.testing.assert_close(
+            m[:3, :3], rst_matrix(p, torch.zeros(3))[:3, :3] * vs / vs[:, None]
+        )
 
 
 class TestGreveFischlCost:
