@@ -144,6 +144,7 @@ ffs_reml = "fastfuncstuff.cli.reml:main"
 ffs_ridge = "fastfuncstuff.cli.ridge:main"
 ffs_single = "fastfuncstuff.cli.single:main"
 ffs_tps = "fastfuncstuff.cli.tps:main"
+ffs_waves = "fastfuncstuff.cli.waves:main"
 ffs_xval_r2 = "fastfuncstuff.cli.xval_r2:main"
 # Image processing tools
 ffs_allineate = "fastfuncstuff.cli.allineate:main"

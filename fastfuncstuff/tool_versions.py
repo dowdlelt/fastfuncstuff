@@ -117,6 +117,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_varpart": "1.0.0",
     "ffs_veinmask": "1.0.0",
     "ffs_viewer": "1.2.0",
+    "ffs_waves": "1.0.0",
     "ffs_xval_r2": "1.0.1",  # 1.0.1: LORO -metric corr/corr2 scored as COD
 }
 

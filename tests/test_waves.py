@@ -1,0 +1,281 @@
+"""CPU-only unit tests for fastfuncstuff.waves (eigenmodes, Helmholtz-Hodge, neural field PDE)."""
+
+from __future__ import annotations
+
+import numpy as np
+import torch
+
+from fastfuncstuff.surface.icosphere import icosphere
+from fastfuncstuff.waves.eigenmodes import (
+    build_cotangent_laplacian,
+    compute_dispersion_relation,
+    compute_geometric_eigenmodes,
+    compute_mode_r2_curve,
+    project_eigenmodes,
+    reconstruct_from_eigenmodes,
+)
+from fastfuncstuff.waves.helmholtz import (
+    analyze_wave_flow,
+    compute_phase_velocity,
+    detect_critical_points,
+    face_cogradient,
+    face_gradient,
+    helmholtz_hodge_decompose,
+)
+from fastfuncstuff.waves.neural_field import fit_neural_field, simulate_neural_field
+from fastfuncstuff.waves.plots import (
+    plot_eigenmode_dispersion,
+    plot_neural_field_fit,
+    plot_wave_helmholtz_summary,
+)
+
+CPU = torch.device("cpu")
+
+
+def test_spherical_laplace_beltrami_eigenvalues():
+    """Discrete cotangent eigenvalues on a unit sphere match analytical l(l+1)."""
+    ico = icosphere(3)  # 642 vertices
+    verts, faces = ico.vertices, ico.top_faces
+    lap = build_cotangent_laplacian(verts, faces, mass_type="voronoi")
+
+    basis = compute_geometric_eigenmodes(
+        verts, faces, n_modes=16, laplacian=lap, device=CPU, method="arpack"
+    )
+    expected = np.array(
+        [0.0] + [2.0] * 3 + [6.0] * 5 + [12.0] * 7,
+        dtype=np.float64,
+    )
+    assert basis.eigenvalues[0] < 1e-8
+    # Discrete ico3 (642 vertices) FEM eigenvalues sit ~3-6% below continuous l(l+1).
+    np.testing.assert_allclose(basis.eigenvalues[1:9], expected[1:9], rtol=0.05)
+    np.testing.assert_allclose(basis.eigenvalues[9:], expected[9:], rtol=0.07)
+
+    # Exact M-orthonormality: Phi^T M Phi = I
+    gram = basis.eigenvectors.T @ (basis.mass[:, None] * basis.eigenvectors)
+    np.testing.assert_allclose(gram, np.eye(16), atol=1e-6)
+
+
+def test_dense_eigensolver_matches_arpack_and_reconstructs():
+    """Dense plinalg.eigh path matches ARPACK and recovers mode-limited signals."""
+    ico = icosphere(2)  # 162 vertices
+    verts, faces = ico.vertices, ico.top_faces
+    lap = build_cotangent_laplacian(verts, faces)
+
+    b_dense = compute_geometric_eigenmodes(
+        verts, faces, n_modes=12, laplacian=lap, device=CPU, method="dense"
+    )
+    b_arpack = compute_geometric_eigenmodes(
+        verts, faces, n_modes=12, laplacian=lap, device=CPU, method="arpack"
+    )
+    np.testing.assert_allclose(b_dense.eigenvalues, b_arpack.eigenvalues, atol=1e-5, rtol=1e-5)
+
+    # Exact projection & reconstruction of a signal living in the first 6 modes.
+    rng = np.random.default_rng(42)
+    true_coeffs = rng.standard_normal((6, 32)).astype(np.float32)
+    ts = (b_dense.eigenvectors[:, :6] @ true_coeffs).astype(np.float32)
+
+    proj = project_eigenmodes(ts, b_dense, device=CPU)
+    np.testing.assert_allclose(proj[:6], true_coeffs, atol=1e-4)
+    np.testing.assert_allclose(proj[6:], 0.0, atol=1e-4)
+
+    recon = reconstruct_from_eigenmodes(proj, b_dense, n_modes=6, device=CPU)
+    np.testing.assert_allclose(recon, ts, atol=1e-4)
+
+    counts, r2 = compute_mode_r2_curve(ts, b_dense, device=CPU)
+    assert np.all(np.diff(r2) >= -1e-6)
+    assert r2[5] > 0.999
+    assert counts[0] == 1 and counts[-1] == 12
+
+
+def test_dispersion_relation_recovers_wave_speed():
+    """2D dispersion P(k, omega) peaks along omega = c * k for a linear wave."""
+    ico = icosphere(2)
+    verts, faces = ico.vertices, ico.top_faces
+    basis = compute_geometric_eigenmodes(verts, faces, n_modes=16, device=CPU, method="dense")
+
+    c_true = 2.0
+    dt = 0.05
+    t = np.arange(128, dtype=np.float64) * dt
+    # Construct multimodal signal where mode m oscillates at omega_m = c_true * k_m.
+    ts = np.zeros((verts.shape[0], t.size), dtype=np.float64)
+    for m in range(1, 12):
+        omega_m = c_true * basis.wavenumbers[m]
+        ts += basis.eigenvectors[:, m : m + 1] * np.cos(omega_m * t[None, :] + 0.3 * m)
+
+    disp = compute_dispersion_relation(ts.astype(np.float32), basis, tr=dt, device=CPU)
+    assert disp.power_kw.shape == (16, t.size // 2 + 1)
+    assert abs(disp.estimated_wave_speed - c_true) / c_true < 0.12
+
+
+def test_helmholtz_hodge_pure_gradient_and_rotational_fields():
+    """HHD separates pure gradient (curl-free) and pure rotational (div-free) fields."""
+    ico = icosphere(2)
+    verts, faces = ico.vertices, ico.top_faces
+    lap = build_cotangent_laplacian(verts, faces)
+
+    x, y, z = verts[:, 0], verts[:, 1], verts[:, 2]
+    f_scalar = z + 0.5 * x * y
+    g_scalar = x - 0.4 * y * z
+
+    v_grad = face_gradient(f_scalar, verts, faces)
+    res_grad = helmholtz_hodge_decompose(v_grad, verts, faces, laplacian=lap)
+    np.testing.assert_allclose(res_grad.curl_free, v_grad, atol=1e-5, rtol=1e-4)
+    assert res_grad.energy_div_free[0] / res_grad.energy_total[0] < 1e-6
+    assert res_grad.energy_harmonic[0] / res_grad.energy_total[0] < 1e-6
+
+    v_rot = face_cogradient(g_scalar, verts, faces)
+    res_rot = helmholtz_hodge_decompose(v_rot, verts, faces, laplacian=lap)
+    np.testing.assert_allclose(res_rot.div_free, v_rot, atol=1e-5, rtol=1e-4)
+    assert res_rot.energy_curl_free[0] / res_rot.energy_total[0] < 1e-6
+    assert res_rot.energy_harmonic[0] / res_rot.energy_total[0] < 1e-6
+
+    # Mixed field: orthogonal energy additivity
+    v_mix = v_grad + v_rot
+    res_mix = helmholtz_hodge_decompose(v_mix, verts, faces, laplacian=lap)
+    np.testing.assert_allclose(res_mix.curl_free, v_grad, atol=1e-5, rtol=1e-4)
+    np.testing.assert_allclose(res_mix.div_free, v_rot, atol=1e-5, rtol=1e-4)
+    np.testing.assert_allclose(
+        res_mix.energy_curl_free + res_mix.energy_div_free,
+        res_mix.energy_total,
+        rtol=1e-4,
+    )
+
+
+def test_spiral_phase_singularity_detection():
+    """Azimuthal phase atan2(y, x) produces a +1/-1 vortex pair at the poles."""
+    ico = icosphere(2)
+    verts, faces = ico.vertices, ico.top_faces
+    # Avoid exact pole vertices landing on atan2(0, 0) by nudging the axis slightly.
+    theta = np.arctan2(verts[:, 1] + 1e-4, verts[:, 0] - 2e-4)
+    phase = np.stack([theta, theta + 0.1], axis=1)
+
+    _vel, _grad, winding = compute_phase_velocity(phase, verts, faces, tr=0.1)
+    div_dummy = np.zeros_like(phase)
+    vortices, counts, _srcs, _snks = detect_critical_points(winding, div_dummy, verts, faces)
+
+    # Frame 0: Poincaré-Hopf requires one +1 and one -1 vortex at opposite poles.
+    assert counts[0] == 2
+    frame0 = [ev for ev in vortices if ev.time_index == 0]
+    chiralities = sorted(ev.chirality for ev in frame0)
+    assert chiralities == [-1, 1]
+    for ev in frame0:
+        assert abs(ev.position[2]) > 0.7  # located near north/south poles
+
+
+def test_neural_field_pde_recovers_wave_speed_and_damping():
+    """fit_neural_field recovers known c and gamma from a synthetic damped wave."""
+    ico = icosphere(2)  # 162 vertices
+    verts, faces = ico.vertices, ico.top_faces
+    lap = build_cotangent_laplacian(verts, faces)
+
+    c_true = 1.4
+    gamma_true = 0.25
+    dt = 0.05
+    z = verts[:, 2]
+    x = verts[:, 0]
+    u0 = np.exp(-((z - 0.3) ** 2) / 0.25) + 0.5 * x * z
+    v0 = 0.5 * np.sin(2.0 * z)
+
+    ts = simulate_neural_field(
+        verts,
+        faces,
+        u0=u0,
+        v0=v0,
+        dt=dt,
+        n_steps=36,
+        wave_speed=c_true,
+        damping=gamma_true,
+        omega0=0.0,
+        laplacian=lap,
+        device=CPU,
+    )
+
+    res = fit_neural_field(
+        ts,
+        verts,
+        faces,
+        dt=dt,
+        laplacian=lap,
+        n_iters=50,
+        lr=0.05,
+        rollout_steps=6,
+        smooth_reg=1e-2,
+        fit_omega0=False,
+        device=CPU,
+    )
+    assert res.r2 > 0.98
+    assert abs(float(np.median(res.wave_speed)) - c_true) / c_true < 0.06
+    assert abs(float(np.median(res.damping)) - gamma_true) / gamma_true < 0.12
+    assert res.loss_history[-1] <= res.loss_history[0] + 1e-6
+
+
+def test_plots_and_cli_demo_render_outputs(tmp_path):
+    """All three publication figures and ffs_waves -demo produce non-empty outputs."""
+    from fastfuncstuff.cli.waves import main as waves_main
+
+    prefix = tmp_path / "wave_demo"
+    rc = waves_main(
+        [
+            "-demo",
+            "-demo_level",
+            "2",
+            "-n_modes",
+            "12",
+            "-n_iters",
+            "15",
+            "-prefix",
+            str(prefix),
+            "-device",
+            "cpu",
+        ]
+    )
+    assert rc == 0
+
+    for suffix in (
+        "_eigenmodes.npz",
+        "_helmholtz.npz",
+        "_neural_field.npz",
+        "_wave_params.shape.gii",
+        "_dispersion.png",
+        "_helmholtz.png",
+        "_neural_field.png",
+    ):
+        p = tmp_path / f"wave_demo{suffix}"
+        assert p.is_file(), f"missing output {p}"
+        assert p.stat().st_size > 500, f"output too small: {p}"
+
+    # Also exercise direct plot API with explicit out_path=None (returns Figure).
+    ico = icosphere(2)
+    verts, faces = ico.vertices, ico.top_faces
+    lap = build_cotangent_laplacian(verts, faces)
+    basis = compute_geometric_eigenmodes(verts, faces, n_modes=10, laplacian=lap, device=CPU)
+    ts = simulate_neural_field(
+        verts,
+        faces,
+        verts[:, 2],
+        None,
+        dt=0.05,
+        n_steps=24,
+        wave_speed=1.2,
+        damping=0.1,
+        laplacian=lap,
+        device=CPU,
+    )
+    disp = compute_dispersion_relation(ts, basis, tr=0.05, device=CPU)
+    counts, r2 = compute_mode_r2_curve(ts, basis, device=CPU)
+    hhd, phase, _ = analyze_wave_flow(ts, verts, faces, tr=0.05, laplacian=lap, device=CPU)
+    nf = fit_neural_field(ts, verts, faces, dt=0.05, laplacian=lap, n_iters=10, device=CPU)
+
+    assert hhd.kuramoto_r is not None and np.all(
+        (hhd.kuramoto_r >= 0.0) & (hhd.kuramoto_r <= 1.0 + 1e-6)
+    )
+    assert hhd.pgd is not None and np.all((hhd.pgd >= 0.0) & (hhd.pgd <= 1.0 + 1e-6))
+
+    fig1 = plot_eigenmode_dispersion(basis, disp, counts, r2)
+    fig2 = plot_wave_helmholtz_summary(
+        verts, faces, hhd, phase, tr=0.05, eigenmode1=basis.eigenvectors[:, 1]
+    )
+    fig3 = plot_neural_field_fit(verts, ts, nf, tr=0.05)
+    assert len(fig1.axes) >= 3
+    assert len(fig2.axes) >= 4
+    assert len(fig3.axes) >= 4
