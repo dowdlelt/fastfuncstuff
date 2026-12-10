@@ -212,6 +212,36 @@ def test_local_acf_runs_and_tracks_smoothing():
     assert fwhms[1] > fwhms[0]
 
 
+def test_global_signal_flagged_and_removal_restores_the_acf():
+    # A signal shared by every voxel lifts the ACF tail to a floor the model
+    # (decaying to zero) cannot fit; removing it must bring the FWHM back.
+    from fastfuncstuff.stats.localstat import check_global_signal, remove_global_signal
+
+    shape, nt = (16, 16, 16), 80
+    mask = torch.ones(shape, dtype=torch.bool)
+    clean = _smoothed_volume(1.0, nt, shape, seed=3)
+    rng = np.random.default_rng(4)
+    g = torch.from_numpy(rng.standard_normal(nt).astype(np.float32))
+    g -= g.mean()
+    sd = float(clean.std())
+    dirty = clean + g.view(-1, 1, 1, 1) * sd * float(rng.uniform(0.8, 1.2))
+
+    assert not check_global_signal(clean, mask).detected
+    gs = check_global_signal(dirty, mask)
+    assert gs.detected and gs.median_r2 > 0.3
+
+    def fwhm(d):
+        out = local_acf(d, (1.0, 1.0, 1.0), "SPHERE(6)", mask, torch.device("cpu"),
+                        do_median=False, verbose=0)  # fmt: skip
+        return float(out[3][4:12, 4:12, 4:12].median())
+
+    f_clean, f_dirty = fwhm(clean), fwhm(dirty)
+    remove_global_signal(dirty, mask, gs)
+    assert check_global_signal(dirty, mask).median_r2 < 0.02
+    f_fixed = fwhm(dirty)
+    assert abs(f_fixed - f_clean) < 0.25 * abs(f_dirty - f_clean)
+
+
 # --------------------------------------------------------------------------
 # Local FWHM (Forman estimator, 3dLocalstat -stat fwhm)
 # --------------------------------------------------------------------------

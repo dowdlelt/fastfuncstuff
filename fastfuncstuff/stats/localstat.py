@@ -641,6 +641,66 @@ def _median_filter19(vol: Tensor, mask: Tensor) -> Tensor:
 
 ACF_LABELS = ("ACF:a", "ACF:b", "ACF:c", "ACF:FWHM", "ACF:FWQM")
 
+# Median share of voxel variance explained by the mask-mean time series above
+# which the ACF input is flagged. A shared signal with share f puts a floor of
+# about f under the correlation at every distance; the model decays to zero,
+# so the fit bends to the floor. See the wiki's Bench deviations 2026-12-04.
+GLOBAL_SIGNAL_R2_MAX = 0.10
+
+
+@dataclass
+class GlobalSignalCheck:
+    median_r2: float  # median over mask voxels of R^2 against the mask mean
+    threshold: float
+    signal: Tensor  # (nt,) demeaned mask-mean time series
+    beta: Tensor  # (V,) per-voxel regression weight on ``signal``
+
+    @property
+    def detected(self) -> bool:
+        return self.median_r2 > self.threshold
+
+
+def check_global_signal(
+    data: Tensor, mask: Tensor, threshold: float = GLOBAL_SIGNAL_R2_MAX
+) -> GlobalSignalCheck:
+    """Measure how much of each in-mask voxel's variance the mask mean explains.
+
+    Works in the data's dtype (no float64 on MPS); an R^2 diagnostic and a
+    one-column regression need nothing wider.
+    """
+    nt = data.shape[0]
+    flat = data.reshape(nt, -1)
+    sel = mask.reshape(-1).to(flat.device)
+    x = flat[:, sel]
+    x = x - x.mean(0, keepdim=True)
+    g = x.mean(1)
+    g = g - g.mean()
+    tiny = torch.finfo(x.dtype).tiny
+    gg = (g @ g).clamp_min(tiny)
+    cov = g @ x
+    xx = (x * x).sum(0)
+    r2 = cov * cov / (xx * gg).clamp_min(tiny)
+    return GlobalSignalCheck(
+        median_r2=float(r2.median()) if r2.numel() else 0.0,
+        threshold=threshold,
+        signal=g,
+        beta=cov / gg,
+    )
+
+
+def remove_global_signal(data: Tensor, mask: Tensor, check: GlobalSignalCheck) -> None:
+    """Regress the mask-mean signal out of every in-mask voxel, in place.
+
+    The signal is demeaned, so voxel means are untouched.
+    """
+    if not data.is_contiguous():
+        raise ValueError("remove_global_signal edits in place; pass a contiguous tensor")
+    nt = data.shape[0]
+    flat = data.reshape(nt, -1)
+    sel = torch.nonzero(mask.reshape(-1).to(flat.device), as_tuple=False).squeeze(1)
+    fit = torch.outer(check.signal, check.beta).to(flat.dtype)
+    flat[:, sel] -= fit
+
 
 def local_acf(
     data: Tensor,

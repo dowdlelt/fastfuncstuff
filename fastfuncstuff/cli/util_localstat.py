@@ -25,6 +25,8 @@ from fastfuncstuff.processing.io import load_image, save_image
 from fastfuncstuff.stats.localstat import (
     ACF_LABELS,
     FWHM_LABELS,
+    GLOBAL_SIGNAL_R2_MAX,
+    check_global_signal,
     local_acf,
     local_fwhm,
 )
@@ -75,6 +77,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=50,
         help="Levenberg-Marquardt iterations for the ACF fit (default: 50)",
     )
+    parser.add_argument(
+        "-global_signal",
+        choices=("report", "remove", "off"),
+        default="report",
+        help="ACF only: check for a signal shared by every voxel (the mask-mean "
+        "time series) before fitting. Such a signal adds a floor to the "
+        "correlation at every distance, but the ACF model decays to zero, so the "
+        "fit bends to the floor and a, b, c and FWHM come out wrong (typical "
+        "cause: breathing, a breath-hold or block task, or drift left in "
+        "residuals that had no task model). report = print the median share of "
+        "voxel variance it explains and warn above -global_r2_max; remove = also "
+        "regress it out, only when that share is above -global_r2_max; off = "
+        "skip the check. 3dLocalACF does no such check, so remove changes "
+        "results relative to AFNI on flagged data.",
+    )
+    parser.add_argument(
+        "-global_r2_max",
+        type=float,
+        default=GLOBAL_SIGNAL_R2_MAX,
+        help="Median R^2 against the mask mean above which the global signal is "
+        "flagged (and removed under -global_signal remove). That R^2 is about "
+        "the correlation floor it adds between distant voxels.",
+    )
     add_device_arg(parser)
     add_verbose_arg(parser, default=1)
     return parser.parse_args(argv)
@@ -82,6 +107,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def _select_device(name: str | None) -> torch.device:
     return setup_device(name, tf32=REGISTRATION_TF32)
+
+
+def _global_signal_step(data, mask, args, verb: int) -> None:
+    if mask is None:
+        mask = torch.ones(data.shape[-3:], dtype=torch.bool, device=data.device)
+    gs = check_global_signal(data, mask, threshold=args.global_r2_max)
+    remove = gs.detected and args.global_signal == "remove"
+    if verb >= 1 or gs.detected:
+        print(
+            f"  global signal: mask mean explains a median {gs.median_r2:.1%} of "
+            f"voxel variance (flag above {gs.threshold:.0%})"
+        )
+    if gs.detected and not remove:
+        print(
+            "  WARNING: a shared signal puts a floor under the correlation at every "
+            "distance and biases the ACF fit; model it in the residuals or pass "
+            "-global_signal remove."
+        )
+    if remove:
+        from fastfuncstuff.stats.localstat import remove_global_signal
+
+        remove_global_signal(data, mask, gs)
+        print("  global signal regressed out of every in-mask voxel before fitting")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -128,6 +176,9 @@ def main(argv: list[str] | None = None) -> None:
     if verb >= 1:
         print(f"ffs_util_localstat: stat={stat} input={args.input} {tuple(data.shape)}")
         print(f"  voxel sizes (mm) = {voxdims}")
+
+    if stat == "ACF" and args.global_signal != "off":
+        _global_signal_step(data, mask, args, verb)
 
     if stat == "ACF":
         out = local_acf(
