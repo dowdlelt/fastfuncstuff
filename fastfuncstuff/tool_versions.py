@@ -111,7 +111,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_surf2vox": "1.0.0",
     "ffs_util_surfplot": "1.0.0",
     "ffs_util_tcorr": "1.0.0",
-    "ffs_util_tproject": "1.1.0",  # 1.1: -recipe afni (damped psinv parity)
+    "ffs_util_tproject": "1.1.1",  # 1.1: -recipe afni (damped psinv parity); 1.1.1: SVD fallback
     "ffs_util_updatedof": "1.0.0",
     "ffs_util_warpqc": "1.0.0",
     "ffs_varpart": "1.0.0",

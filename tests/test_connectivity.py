@@ -99,6 +99,25 @@ def test_afni_recipe_is_3dtproject_damped_psinv_and_exact_is_not():
     assert gap > 0.05, gap  # damping leaves drift in that the exact projection removes
 
 
+def test_afni_cleaner_survives_svd_nonconvergence(monkeypatch):
+    """MKL's gesdd fails on the near-repeated singular values of long stopbands depending
+    on thread count (ds006947, 1769 TRs at 6 threads); the cleaner must fall back, not die."""
+    from fastfuncstuff import policy_linalg
+
+    rng = np.random.default_rng(2)
+    n, tr = 400, 0.5
+    y = torch.as_tensor(rng.standard_normal((3, n)))
+    args = ([_legendre(n, 3)], [0], n)
+    want = build_cleaner(*args, tr=tr, passband=(0.01, 0.1), method="afni").apply(y)
+
+    def fail(*a, **k):
+        raise torch.linalg.LinAlgError("linalg.svd: The algorithm failed to converge")
+
+    monkeypatch.setattr(policy_linalg, "svd", fail)
+    got = build_cleaner(*args, tr=tr, passband=(0.01, 0.1), method="afni").apply(y)
+    torch.testing.assert_close(got, want, rtol=0, atol=1e-5)  # applied in float32: 2e-6 seen
+
+
 # -- matrices -------------------------------------------------------------------------
 
 

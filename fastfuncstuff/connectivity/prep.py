@@ -263,6 +263,23 @@ class Cleaner:
 RANK_TOL = 1e-6
 
 
+def _left_svd(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Thin SVD's ``U`` and singular values of a unit-norm-column matrix, as numpy."""
+    from fastfuncstuff import policy_linalg as plinalg
+
+    try:
+        u, s, _ = plinalg.svd(torch.as_tensor(mat), full_matrices=False)
+        return u.numpy(), s.numpy()
+    except torch.linalg.LinAlgError:
+        # Stopband sines are near-orthogonal, so most singular values repeat, and MKL's
+        # divide-and-conquer then fails depending on thread count (1769 TRs, 1600 columns:
+        # fails at 6 threads, fine at 1). gesvd always converges, ~10x slower.
+        import scipy.linalg
+
+        u, s, _ = scipy.linalg.svd(mat, full_matrices=False, lapack_driver="gesvd")
+        return u, s
+
+
 def nuisance_basis(columns: np.ndarray, *, tol: float = RANK_TOL) -> np.ndarray:
     """Orthonormal float64 basis for a ``(T, k)`` nuisance matrix, rank-safe.
 
@@ -273,8 +290,6 @@ def nuisance_basis(columns: np.ndarray, *, tol: float = RANK_TOL) -> np.ndarray:
     rank deficiency, and QR would hand them back as directions of noise. Used by the
     cleaner, ffs_fc, and every viewer path that residualises.
     """
-    from fastfuncstuff import policy_linalg as plinalg
-
     mat = np.asarray(columns, dtype=np.float64)
     if mat.ndim != 2 or mat.shape[1] == 0:
         raise ValueError("nuisance columns must be a non-empty (T, k) matrix")
@@ -282,9 +297,9 @@ def nuisance_basis(columns: np.ndarray, *, tol: float = RANK_TOL) -> np.ndarray:
     if not (norms > 1e-12).any():
         raise ValueError("nuisance matrix is all zeros")
     mat = mat[:, norms > 1e-12] / norms[norms > 1e-12]
-    u, s, _ = plinalg.svd(torch.as_tensor(mat), full_matrices=False)
+    u, s = _left_svd(mat)
     keep = s > tol * s[0]
-    return np.ascontiguousarray(u[:, keep].numpy())
+    return np.ascontiguousarray(u[:, keep])
 
 
 def _rank_safe_basis(cols: list[np.ndarray], rows: np.ndarray) -> Tensor:
@@ -324,15 +339,12 @@ AFNI_PSINV_EPS = 1e-6
 def _damped_svd(cols: list[np.ndarray], rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Left singular vectors and singular values of ``cols`` on ``rows``, columns at unit
     norm (3dTproject's scaling); nothing dropped, the damping decides what survives."""
-    from fastfuncstuff import policy_linalg as plinalg
-
     mat = np.concatenate(cols, axis=1)[rows]
     norms = np.linalg.norm(mat, axis=0)
     mat = mat[:, norms > 0] / norms[norms > 0]
     if mat.shape[1] == 0:
         return np.zeros((rows.size, 0)), np.zeros(0)
-    u, sv, _ = plinalg.svd(torch.as_tensor(mat), full_matrices=False)
-    return u.numpy(), sv.numpy()
+    return _left_svd(mat)
 
 
 def build_cleaner(
