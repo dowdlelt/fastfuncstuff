@@ -520,3 +520,27 @@ def test_only_a_major_version_bump_ages_runs_and_revalidation_clears_the_flag(
     wl.close()
     df = load().set_index("unit_id")
     assert not df.stale.any() and not df.unverified.any()
+
+
+def test_since_device_ages_only_that_devices_runs(tmp_path, monkeypatch):
+    """A Metal-only speed fix (warp tools routed off slow MPS ops) leaves CPU runs on older
+    commits valid; only MPS runs without the fix drop (old Mac optiwarp read 0.5x)."""
+    import fastfuncstuff.benchmark.report as R
+
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": s}, ["x"]) for s in ("01", "02", "03")])
+    ids = [wl.claim_next()["id"] for _ in range(3)]
+    for uid, sha, dev in ((ids[0], "beforefix", "mps"), (ids[1], "beforefix", "cpu"),
+                          (ids[2], "afterfix", "mps")):  # fmt: skip
+        _run(wl, uid, sha, 0.2, dev, "x")
+        wl.record_provenance(uid, "ffs", {"device": dev})
+    wl.close()
+    monkeypatch.setattr(R, "code_changed", lambda old, new, files: False)
+    monkeypatch.setattr(R, "contains", lambda sha, since: sha == "afterfix")
+    from fastfuncstuff import tool_versions as TV
+
+    monkeypatch.setitem(TV.TOOL_VERSIONS, "ffs_allineate", "1.0.0")
+    code = ("fastfuncstuff.cli.allineate",)
+    _, df, tim = load_check(root, "toy", code, since_device=(("mps", "fixsha"),))
+    assert sorted(df.unit_id) == ids[1:] and set(tim.unit_id) == set(ids[1:])

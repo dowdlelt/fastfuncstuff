@@ -73,7 +73,13 @@ def load_all(root: Path) -> dict:
         spec = getattr(c, "report", None)
         if spec is not None:
             _, df, tim = R.load_check(
-                root, name, spec.code, False, tuple(spec.references), spec.since
+                root,
+                name,
+                spec.code,
+                False,
+                tuple(spec.references),
+                spec.since,
+                since_device=spec.since_device,
             )
             if len(df):
                 out[name] = (spec, df, tim)

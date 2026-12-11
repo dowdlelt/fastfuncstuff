@@ -32,7 +32,7 @@ from .report_spec import Metric, ReportSpec
 PROV_KEYS = {
     "host": ("cpu_model", "gpu", "n_physical_cores"),
     "worker": ("threads", "hostname", "cpus", "l3_split"),
-    "ffs": ("ffs_sha",),
+    "ffs": ("ffs_sha", "device"),
     "scorer": ("check_hash",),  # recorded from 2026-11-28; older units show "?"
     "run": ("sides",),  # "ffs" for an ffs-only run (work -run -sides ffs)
     "versions": (),  # every key: tool -> results version (tool_versions.py), from 2026-12-06
@@ -335,6 +335,7 @@ def load_check(
     ref_tools: tuple[str, ...] = (),
     since: str | None = None,
     stale_scope: str = "imports",
+    since_device: tuple[tuple[str, str], ...] = (),
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """(all runs wide, one row per unit (latest run), timings long over the runs kept).
 
@@ -356,7 +357,8 @@ def load_check(
     which hides how much of the bench has really been run (12-02).
 
     ``since`` (``ReportSpec.since``) also ages runs on commits without it, for changes to
-    the check's own arguments, which the tool-code comparison cannot see."""
+    the check's own arguments, which the tool-code comparison cannot see; ``since_device``
+    does the same for one ffs device's runs only."""
     runs, tims = [], []
     for host, path in worklist_files(root):
         u, t = _read_db(path, check, host)
@@ -416,6 +418,10 @@ def load_check(
             not contains(s if isinstance(s, str) else None, since) for s in allruns["ffs.ffs_sha"]
         ]
         allruns["stale"] |= np.array(old, bool)
+    for dev, sha in since_device:
+        on = allruns.get("ffs.device", pd.Series(None, index=allruns.index)).eq(dev)
+        old = [not contains(s if isinstance(s, str) else None, sha) for s in allruns["ffs.ffs_sha"]]
+        allruns["stale"] |= on.to_numpy(bool) & np.array(old, bool)
     allruns["unverified"] = allruns["unverified"].astype(bool) & ~allruns["stale"].astype(bool)
     everything = allruns
     if not include_stale:
@@ -1759,7 +1765,14 @@ def build_section(
     stale_scope: str = "imports",
 ) -> dict | None:
     allruns, df, tim = load_check(
-        root, check, spec.code, include_stale, tuple(spec.references), spec.since, stale_scope
+        root,
+        check,
+        spec.code,
+        include_stale,
+        tuple(spec.references),
+        spec.since,
+        stale_scope,
+        since_device=spec.since_device,
     )
     if df.empty:
         return None

@@ -48,6 +48,9 @@ class ReportSpec:
     # Commit from which the check's own arguments hold (e.g. a changed -cost): runs on
     # commits that do not contain it are stale too. Check modules are outside ``code``.
     since: str | None = None
+    # (ffs device, commit): ``since`` for one device's runs only, for a change that moved
+    # only that device's numbers (e.g. Metal routing), so other devices' runs stay.
+    since_device: tuple[tuple[str, str], ...] = ()
     # (metric key with {tool}, ffs tool, reference tool, tie): ffs against the reference on
     # a judge neither optimises (labels, tissue contrast), tallied better/tied/worse by
     # ``work -paper``; the direction is the metric's ``better``, |difference| <= tie ties.

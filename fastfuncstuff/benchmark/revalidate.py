@@ -96,7 +96,15 @@ def pick_units(root: Path, check: str, spec, n: int, devices: tuple[str, ...]) -
     stored run used (CPU and CUDA differ in the last bits), so only ``devices`` qualify."""
     from . import report as R
 
-    allruns, _, tim = R.load_check(root, check, spec.code, True, tuple(spec.references), spec.since)
+    allruns, _, tim = R.load_check(
+        root,
+        check,
+        spec.code,
+        True,
+        tuple(spec.references),
+        spec.since,
+        since_device=spec.since_device,
+    )
     if allruns.empty or "unverified" not in allruns:
         return []
     ffs_dev = (
