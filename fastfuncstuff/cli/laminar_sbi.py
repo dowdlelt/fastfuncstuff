@@ -47,9 +47,36 @@ dominance indices, Simulation-Based Calibration (SBC), and posterior predictive
 misspecification checks.
 """
 
+_EPILOG = """\
+references:
+  Core model
+    Havlicek M, Uludag K (2020). A dynamical model of the laminar BOLD
+      response. NeuroImage 204:116209. doi:10.1016/j.neuroimage.2019.116209
+  Inference method
+    Papamakarios G, Murray I (2016). Fast epsilon-free inference of simulation
+      models with Bayesian conditional density estimation. NeurIPS. arXiv:1605.06376
+    Cranmer K, Brehmer J, Louppe G (2020). The frontier of simulation-based
+      inference. PNAS 117:30055. doi:10.1073/pnas.1912789117
+    Dinh L, Sohl-Dickstein J, Bengio S (2017). Density estimation using Real
+      NVP. ICLR. arXiv:1605.08803
+    Kingma DP, Dhariwal P (2018). Glow (ActNorm). NeurIPS. arXiv:1807.03039
+    Talts S et al. (2018). Validating Bayesian inference algorithms with
+      simulation-based calibration. arXiv:1804.06788
+  Inspirations
+    Goncalves PJ et al. (2020). Training deep neural density estimators to
+      identify mechanistic models of neural dynamics. eLife 9:e56261.
+      doi:10.7554/eLife.56261
+    Radev ST et al. (2022). BayesFlow. IEEE TNNLS 33:1452.
+      doi:10.1109/TNNLS.2020.3042395
+  Validation target (VASO laminar ground truth)
+    Huber L et al. (2017). High-resolution CBV-fMRI allows mapping of laminar
+      activity and connectivity of cortical input and output in human M1.
+      Neuron 96:1253. doi:10.1016/j.neuron.2017.11.005
+"""
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = FfsArgumentParser(prog="ffs_laminar_sbi", description=_DESCRIPTION)
+    p = FfsArgumentParser(prog="ffs_laminar_sbi", description=_DESCRIPTION, epilog=_EPILOG)
 
     mode = p.add_argument_group("Mode (optional when -input + surfaces are given)")
     mx = mode.add_mutually_exclusive_group(required=False)

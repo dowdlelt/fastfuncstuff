@@ -32,6 +32,34 @@ outputs:
   {prefix}_dispersion.png      geometric eigenmode spectrum, 2D dispersion & R^2 curve
   {prefix}_helmholtz.png       phase/flow snapshot with vortices, HHD energy & kymograph
   {prefix}_neural_field.png    local c(x)/gamma(x) maps, PDE rollout traces & loss/residual PSD
+
+references:
+  Geometric eigenmodes and neural field theory
+    Pang JC et al. (2023). Geometric constraints on human brain function.
+      Nature 618:566. doi:10.1038/s41586-023-06098-1
+    Robinson PA et al. (2016). Eigenmodes of brain activity: neural field
+      theory predictions and comparison with experiment. NeuroImage 142:79.
+      doi:10.1016/j.neuroimage.2016.04.050
+    Reuter M, Wolter FE, Peinecke N (2006). Laplace-Beltrami spectra as
+      'Shape-DNA' of surfaces and solids. CAD 38:342. doi:10.1016/j.cad.2005.10.011
+  Waves, spirals and phase-flow analysis
+    Xu Y et al. (2023). Interacting spiral wave patterns underlie complex brain
+      dynamics and are related to cognitive processing. Nat Hum Behav 7:1196.
+      doi:10.1038/s41562-023-01626-5
+    Raut RV et al. (2021). Global waves synchronize the brain's functional
+      systems with fluctuating arousal. Sci Adv 7:eabf2709. doi:10.1126/sciadv.abf2709
+    Muller L et al. (2018). Cortical travelling waves: mechanisms and
+      computational principles. Nat Rev Neurosci 19:255. doi:10.1038/nrn.2018.20
+    Townsend RG, Gong P (2018). Detection and analysis of spatiotemporal
+      patterns in brain activity. PLoS Comput Biol 14:e1006643.
+      doi:10.1371/journal.pcbi.1006643
+  Discrete geometry and signal processing
+    Meyer M et al. (2003). Discrete differential-geometry operators for
+      triangulated 2-manifolds (cotangent Laplacian). doi:10.1007/978-3-662-05105-4_2
+    Polthier K, Preuss E (2003). Identifying vector field singularities using a
+      discrete Hodge decomposition. doi:10.1007/978-3-662-05105-4_6
+    Marple SL (1999). Computing the discrete-time 'analytic' signal via FFT.
+      IEEE TSP 47:2600. doi:10.1109/78.782222
 """
 
 

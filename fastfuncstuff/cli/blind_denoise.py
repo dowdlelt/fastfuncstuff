@@ -59,6 +59,31 @@ Examples:
 
   # Fast synthetic benchmark demo (no input files required)
   ffs_blind_denoise -demo -fig_dir demo_blind_qc
+
+references:
+  Self-supervised denoising
+    Lehtinen J et al. (2018). Noise2Noise: learning image restoration without
+      clean data. ICML. arXiv:1803.04189
+    Batson J, Royer L (2019). Noise2Self: blind denoising by self-supervision
+      (J-invariance). ICML. arXiv:1901.11365
+    Krull A, Buchholz TO, Jug F (2019). Noise2Void: learning denoising from
+      single noisy images. CVPR. doi:10.1109/CVPR.2019.00223
+  Inspirations (neuroimaging and time series)
+    Fadnavis S, Batson J, Garyfallidis E (2020). Patch2Self: denoising
+      diffusion MRI with self-supervised learning. NeurIPS. arXiv:2011.01355
+    Lecoq J et al. (2021). Removing independent noise in systems neuroscience
+      data using DeepInterpolation. Nat Methods 18:1401.
+      doi:10.1038/s41592-021-01285-2
+    Li X et al. (2021). Reinforcing neuron extraction and spike inference in
+      calcium imaging using deep self-supervised denoising (DeepCAD).
+      Nat Methods 18:1395. doi:10.1038/s41592-021-01225-0
+  Baselines to compare against
+    Vizioli L et al. (2021). Lowering the thermal noise barrier in functional
+      brain mapping with MRI (NORDIC fMRI). Nat Commun 12:5181.
+      doi:10.1038/s41467-021-25431-8
+    Kay KN et al. (2013). GLMdenoise: a fast, automated technique for
+      denoising task-based fMRI data. Front Neurosci 7:247.
+      doi:10.3389/fnins.2013.00247
 """,
     )
 

@@ -21,10 +21,39 @@ from fastfuncstuff.cli_help import FfsArgumentParser
 from fastfuncstuff.cli_utils import add_device_arg, add_verbose_arg, setup_device, spinner
 from fastfuncstuff.surface.ribbon_args import add_ribbon_args, depth_requested
 
+_EPILOG = """\
+references:
+  Multi-echo signal model
+    Posse S et al. (1999). Enhancement of BOLD-contrast sensitivity by
+      single-shot multi-echo functional MR imaging. MRM 42:87.
+      doi:10.1002/(SICI)1522-2594(199907)42:1<87::AID-MRM13>3.0.CO;2-O
+    Kundu P et al. (2012). Differentiating BOLD and non-BOLD signals in fMRI
+      time series using multi-echo EPI. NeuroImage 60:1759.
+      doi:10.1016/j.neuroimage.2011.12.028
+  Complex low-rank denoising
+    Moeller S et al. (2021). NORDIC PCA in dMRI with complex-valued
+      parameter-free locally low-rank processing. NeuroImage 226:117539.
+      doi:10.1016/j.neuroimage.2020.117539
+    Vizioli L et al. (2021). Lowering the thermal noise barrier in functional
+      brain mapping with MRI. Nat Commun 12:5181. doi:10.1038/s41467-021-25431-8
+    Gavish M, Donoho DL (2017). Optimal shrinkage of singular values. IEEE
+      Trans Inf Theory 63:2137. doi:10.1109/TIT.2017.2653801
+  Phase and macrovascular signal
+    Menon RS (2002). Postacquisition suppression of large-vessel BOLD signals
+      in high-resolution fMRI. MRM 47:1. doi:10.1002/mrm.10041
+    Stanley OW et al. (2021). Effects of phase regression on high-resolution
+      functional MRI of the primary visual cortex. NeuroImage 227:117631.
+      doi:10.1016/j.neuroimage.2020.117631
+  Dynamic multi-echo B0
+    Van AN et al. (2026). Frame-wise multi-echo distortion correction for
+      superior functional MRI (MEDIC). Imaging Neurosci. doi:10.1162/IMAG.a.1262
+"""
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = FfsArgumentParser(
         prog="ffs_complex_me",
+        epilog=_EPILOG,
         description=(
             "EXPERIMENTAL: synthetic-data tests only, not yet validated on real data.\n\n"
             "Unified Complex 5D (space x echoes x time) Multi-Echo Physics Tensor Unmixing: "

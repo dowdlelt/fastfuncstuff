@@ -45,6 +45,30 @@ outputs:
   {prefix}_displacement_mm.shape.gii  expected cortical displacement in mm (surface modes)
   {prefix}_summary.png            4-panel FUGW diagnostic figure
   {prefix}_pareto.png             functional-vs-topological Pareto frontier (with -sweep_alpha)
+
+references:
+  Core method
+    Thual A et al. (2022). Aligning individual brains with fused unbalanced
+      Gromov-Wasserstein. NeurIPS. arXiv:2206.09398
+    Sejourne T, Vialard FX, Peyre G (2021). The unbalanced Gromov-Wasserstein
+      distance: conic formulation and relaxation. NeurIPS. arXiv:2009.04266
+    Vayer T et al. (2020). Fused Gromov-Wasserstein distance for structured
+      objects. Algorithms 13:212. doi:10.3390/a13090212
+    Memoli F (2011). Gromov-Wasserstein distances and the metric approach to
+      object matching. Found Comput Math 11:417. doi:10.1007/s10208-011-9093-5
+  Solvers
+    Cuturi M (2013). Sinkhorn distances: lightspeed computation of optimal
+      transportation distances. NeurIPS. arXiv:1306.0895
+    Chizat L et al. (2018). Scaling algorithms for unbalanced optimal transport
+      problems. Math Comp 87:2563. doi:10.1090/mcom/3303
+  Inspirations
+    Haxby JV et al. (2011). A common, high-dimensional model of the
+      representational space in human ventral temporal cortex (hyperalignment).
+      Neuron 72:404. doi:10.1016/j.neuron.2011.08.026
+    Bazeille T et al. (2019). Local optimal transport for functional brain
+      template estimation. IPMI. doi:10.1007/978-3-030-20351-1_18
+    Reuter M, Wolter FE, Peinecke N (2006). Laplace-Beltrami spectra as
+      'Shape-DNA' (spectral geometry). CAD 38:342. doi:10.1016/j.cad.2005.10.011
 """
 
 
