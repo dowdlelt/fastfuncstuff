@@ -298,10 +298,6 @@ def _gaussian_smooth_3d(vol: Tensor, sigma: float) -> Tensor:
     x = torch.arange(-radius, radius + 1, dtype=torch.float32, device=vol.device)
     kernel_1d = torch.exp(-0.5 * (x / sigma) ** 2)
     kernel_1d = kernel_1d / kernel_1d.sum()
-    from fastfuncstuff.processing.cost import cpu_correlate_ok, separable_correlate_cpu
-
-    if cpu_correlate_ok(vol):
-        return separable_correlate_cpu(vol, kernel_1d)
 
     # Apply separable convolution
     v = vol[None, None, :, :, :]  # (1, 1, D, H, W)

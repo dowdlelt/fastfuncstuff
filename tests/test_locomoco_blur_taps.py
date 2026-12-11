@@ -86,10 +86,9 @@ def test_blur_inplane_is_padded_too():
     assert torch.allclose(_blur_inplane(stack, 1.0), x[:, 0], rtol=0, atol=1e-12)
 
 
-def test_the_3d_blur_is_the_unpadded_replicate_conv():
-    """The 3-D blur is the plain replicate-edge separable Gaussian. On the CPU it runs
-    as the numba correlation (cost.separable_correlate_cpu, ~11x conv3d), which sums in
-    double, so it matches conv3d to rounding, not to the bit."""
+def test_the_3d_blur_is_deliberately_not_padded():
+    """Plain conv3d has no cliff -- it scales monotonically, and padding a 7-tap
+    kernel to 17 measured 4x SLOWER there. Guards against 'fixing' it too."""
     torch.manual_seed(0)
     vol = torch.randn(8, 12, 12, dtype=torch.float64)
     import torch.nn.functional as F
@@ -103,4 +102,4 @@ def test_the_3d_blur_is_the_unpadded_replicate_conv():
         ((r, r, 0, 0, 0, 0), (1, 1, 1, 1, -1)),
     ):
         x = F.conv3d(F.pad(x, pad, mode="replicate"), k.view(*view))
-    torch.testing.assert_close(_gaussian_blur3d(vol, 1.0), x[0, 0], rtol=1e-12, atol=1e-12)
+    assert torch.equal(_gaussian_blur3d(vol, 1.0), x[0, 0])

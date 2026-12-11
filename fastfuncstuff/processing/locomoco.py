@@ -185,10 +185,6 @@ def _gaussian_blur3d(vol: torch.Tensor, sigma: float) -> torch.Tensor:
     if sigma <= 0:
         return vol
     k = _gaussian_kernel1d(sigma, vol.device, vol.dtype)
-    from fastfuncstuff.processing.cost import cpu_correlate_ok, separable_correlate_cpu
-
-    if cpu_correlate_ok(vol):
-        return separable_correlate_cpu(vol, k)
     r = (k.numel() - 1) // 2
     x = vol[None, None]
     x = F.conv3d(replicate_pad_3d(x, (0, 0, 0, 0, r, r)), k.view(1, 1, -1, 1, 1))
@@ -3108,10 +3104,6 @@ def _blur3d_b(vol: torch.Tensor, sigma: float, skip_axis: int | None = None) -> 
     if sigma <= 0:
         return vol
     k = _gaussian_kernel1d(sigma, vol.device, vol.dtype)
-    from fastfuncstuff.processing.cost import cpu_correlate_ok, separable_correlate_cpu
-
-    if cpu_correlate_ok(vol):
-        return separable_correlate_cpu(vol, k, skip_axis)
     r = (k.numel() - 1) // 2
     x = vol.unsqueeze(1)
     pads = ((0, 0, 0, 0, r, r), (0, 0, r, r, 0, 0), (r, r, 0, 0, 0, 0))

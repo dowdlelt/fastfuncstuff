@@ -16,12 +16,12 @@ the numbers held; one that did not means a MAJOR bump was missed (wiki: Tool ver
 from __future__ import annotations
 
 TOOL_VERSIONS: dict[str, str] = {
-    "ffs_allineate": "2.0.1",  # 2.0: -rigid (and restricted DoF) rigid in mm on anisotropic grids
+    "ffs_allineate": "2.0.0",  # 2.0: -rigid (and restricted DoF) rigid in mm on anisotropic grids
     "ffs_autoproc": "1.0.1",
     "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
     "ffs_blind_denoise": "1.0.1",  # 1.0.1: create -out folder before training
-    "ffs_blipflip": "3.0.1",  # 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
+    "ffs_blipflip": "3.0.0",  # 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
     "ffs_bsds": "1.0.0",
     "ffs_build_design": "1.0.0",
     "ffs_clustsim": "1.0.1",
@@ -50,10 +50,10 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_laminar_tdv": "1.0.0",
     "ffs_laminascope": "1.0.0",
     "ffs_librarian": "1.0.0",
-    "ffs_locomoco": "1.0.2",
+    "ffs_locomoco": "1.0.1",
     "ffs_medic": "1.0.0",
     "ffs_megre": "1.0.0",
-    "ffs_moco": "1.0.2",  # 1.0.1: -cost quad rigid in mm (default wls unchanged)
+    "ffs_moco": "1.0.1",  # 1.0.1: -cost quad rigid in mm (default wls unchanged)
     "ffs_motsim": "1.0.0",
     "ffs_nordic": "1.0.3",  # 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
     "ffs_nwarp": "1.0.0",
@@ -72,7 +72,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qc_report": "1.0.0",
     "ffs_qc_stack": "1.0.0",
     "ffs_qc_table": "1.0.0",
-    "ffs_qwarp": "1.0.2",  # 1.0.1: Mac runs on Metal (was routed to CPU; 24x at MNI_T1a), -qwarp_recipe afni stays CPU
+    "ffs_qwarp": "1.0.1",  # 1.0.1: Mac runs on Metal (was routed to CPU; 24x at MNI_T1a), -qwarp_recipe afni stays CPU
     "ffs_rbr": "1.0.0",
     "ffs_reml": "2.1.0",  # 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning
     "ffs_ridge": "3.0.1",
@@ -85,7 +85,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_spherewarp": "1.1.1",  # 1.1.1: triangle inv/det via policy_linalg (CPU/CUDA unchanged)
     "ffs_t2smap": "1.0.0",
     "ffs_tps": "1.0.0",
-    "ffs_tunewarp": "1.0.1",
+    "ffs_tunewarp": "1.0.0",
     "ffs_util_3dmath": "1.0.0",
     "ffs_util_autobox": "1.0.0",
     "ffs_util_automask": "1.0.0",
@@ -94,7 +94,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_complex": "1.0.0",
     "ffs_util_concalc": "1.0.0",
     "ffs_util_convert_medic": "1.0.0",
-    "ffs_util_cost": "1.0.1",
+    "ffs_util_cost": "1.0.0",
     "ffs_util_eventcheck": "1.0.0",
     "ffs_util_fwhm": "1.0.1",
     "ffs_util_gmm": "1.0.0",
