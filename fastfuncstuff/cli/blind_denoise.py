@@ -77,10 +77,14 @@ references:
     Li X et al. (2021). Reinforcing neuron extraction and spike inference in
       calcium imaging using deep self-supervised denoising (DeepCAD).
       Nat Methods 18:1395. doi:10.1038/s41592-021-01225-0
-  Baselines to compare against
+  Peer to compare against (thermal noise; run before motion correction)
+    Moeller S et al. (2021). NORDIC PCA with complex-valued parameter-free
+      locally low-rank processing. NeuroImage 226:117539.
+      doi:10.1016/j.neuroimage.2020.117539
     Vizioli L et al. (2021). Lowering the thermal noise barrier in functional
       brain mapping with MRI (NORDIC fMRI). Nat Commun 12:5181.
       doi:10.1038/s41467-021-25431-8
+  Complementary, not a competitor (structured noise; stack after)
     Kay KN et al. (2013). GLMdenoise: a fast, automated technique for
       denoising task-based fMRI data. Front Neurosci 7:247.
       doi:10.3389/fnins.2013.00247
