@@ -30,7 +30,7 @@ from fastfuncstuff.stats.localstat import (
     local_acf,
     local_fwhm,
 )
-from fastfuncstuff.utils import REGISTRATION_TF32
+from fastfuncstuff.utils import REGISTRATION_TF32, cpu_if_mps
 
 # Per-stat default neighborhoods (used when -nbhd is omitted).
 _DEFAULT_NBHD = {"ACF": "SPHERE(-9.666)", "FWHM": "SPHERE(-2.0)"}
@@ -144,6 +144,10 @@ def main(argv: list[str] | None = None) -> None:
 
     device = _select_device(args.device)
     verb = args.verb
+    if stat == "ACF" and cpu_if_mps(device, "local_acf") != device:
+        if verb >= 1:
+            print("ffs_util_localstat: the CPU beats Metal on -stat ACF; running there.")
+        device = setup_device("cpu", tf32=REGISTRATION_TF32)
     t0 = time.time()
 
     with spinner(f"Loading {Path(args.input).name}"):

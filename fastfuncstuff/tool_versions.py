@@ -98,7 +98,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_eventcheck": "1.0.0",
     "ffs_util_fwhm": "1.0.1",
     "ffs_util_gmm": "1.0.0",
-    "ffs_util_localstat": "2.1.0",  # 2.1: -global_signal check (report default, opt-in remove)
+    "ffs_util_localstat": "2.1.1",  # 2.1: -global_signal check (report default, opt-in remove); 2.1.1: -stat ACF on the CPU on a Mac
     "ffs_util_mp2rage_denoise": "1.0.0",
     "ffs_util_noiseceiling": "1.0.0",
     "ffs_util_outcount": "1.0.0",

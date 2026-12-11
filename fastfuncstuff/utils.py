@@ -284,6 +284,10 @@ _MPS_CPU_OPS: dict[str, str] = {
     "qwarp_registration_afni": "torch 2.14 M4 Max, 12 threads, T1->MNI resampled pair, "
     "-minpatch 9 -blur 0 3 -qwarp_recipe afni: 64x76x64 25.1 s MPS vs 18.1 s CPU (1.4x); "
     "193x229x193 121 vs 135 s (Metal 1.1x, a tie kept on the CPU)",
+    # The whole -stat ACF path of ffs_util_localstat (moments, LM fit, median), not one op.
+    "local_acf": "torch 2.14 M4 Max, 10 threads, 16 bench units (localacf, 2026-12-12): CPU "
+    "beats MPS at every size and by more as they grow: 22k mask voxels 1.9 vs 3.2 s "
+    "(1.7x), 125k 3.4 vs 9.6 s (2.8x), 338k 7.2 vs 22.3 s (3.1x)",
     "moco_registration": "torch 2.14 M4 Max, interleaved 3 rounds on real bench units: "
     "Numba CPU shear beats MPS rowconv by 1.6-1.8x across small and large EPIs "
     "(4.88 vs 8.61 s ds000030, 4.44 vs 7.83 s ds000210, 15.52 vs 24.37 s ds001168)",
