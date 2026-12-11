@@ -25,6 +25,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_build_design": "1.0.0",
     "ffs_clustsim": "1.0.1",
     "ffs_completion": "1.0.0",
+    "ffs_complex_me": "1.1.0",  # 1.1.0: BIDS sidecar TE discovery, phase auto-scaling, automask, surface projection
     "ffs_connfield": "1.0.0",
     "ffs_dataviz": "1.0.0",
     "ffs_decompose": "2.0.0",  # 2.0: short-run noise PCs (ffs_denoise 4.0)
