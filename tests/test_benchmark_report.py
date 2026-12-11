@@ -102,6 +102,40 @@ def test_report_latest_run_per_unit_and_chain_speedup(tmp_path):
     assert "agree" in s and "truth.err_ffs" in s["agree"]  # unit 1 ran on two hosts
 
 
+def test_revalidation_sets_sharing_a_label_stay_separate_hosts(tmp_path):
+    """Every -revalidate set is labelled reval-<check>. Merged as one host, two reruns of a
+    unit multiplied each other's timings in the (host, unit) joins and the chain sum added
+    them up: fwhm on Chronos read 0.49x for a tie (12-11)."""
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": "01"}, ["x"])])
+    uid = wl.claim_next()["id"]
+    _run(wl, uid, "sha00000", 0.2, "cuda", "Intel(R) Xeon(R) W-2133 CPU @ 3.60GHz")
+    for i in range(2):
+        hs_dir = tmp_path / f"reval-toy-{i:08d}"
+        hs = Worklist(hs_dir / "worklist.sqlite")
+        hs.db.execute(
+            "INSERT INTO units (id, check_name, dataset, unit_key, inputs, added_at)"
+            " VALUES (?, 'toy', 'dsA', '{\"sub\": \"01\"}', '[\"x\"]', ?)",
+            (uid, time.time()),
+        )
+        hs.db.commit()
+        hs.claim_next()
+        _run(hs, uid, "sha00000", 0.2, "cpu", "Intel(R) Xeon(R) W-2133 CPU @ 3.60GHz")
+        hs.close()
+        wl.db.execute(
+            "INSERT INTO hostsets VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (f"u{i}", "reval-toy", str(hs_dir), "c", "Xeon", 1, 0, time.time() + i),
+        )
+    wl.db.commit()
+    wl.close()
+    _, _, tim = load_check(root, "toy")
+    assert not tim.duplicated(["host", "unit_id", "side", "device"]).any()
+    sp = speedups(tim, SPEC)
+    cpu = sp[sp.ffs_arch == "Xeon W-2133 (CPU)"]
+    assert len(cpu) == 2 and (cpu.speedup == 10.0).all()  # 50 / (2 + 3) on each rerun
+
+
 def test_arch_labels_are_short():
     assert arch_label("cpu", "Intel(R) Xeon(R) W-2133 CPU @ 3.60GHz", None) == "Xeon W-2133 (CPU)"
     assert arch_label("cpu", "AMD EPYC 9555 64-Core Processor", None) == "EPYC 9555 (CPU)"

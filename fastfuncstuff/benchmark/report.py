@@ -20,6 +20,7 @@ import re
 import sqlite3
 import subprocess
 import time
+from collections import Counter
 from functools import cache
 from pathlib import Path
 
@@ -145,7 +146,15 @@ def worklist_files(root: Path) -> list[tuple[str, Path]]:
         rows = []
     finally:
         db.close()
-    out += [(label, hostset_dir(root, p) / "worklist.sqlite") for label, p in rows]
+    # Every -revalidate set is labelled reval-<check>: a shared label would merge their
+    # runs as one host and multiply timings in the (host, unit) joins, so those get the
+    # folder name (label-uuid8) instead.
+    n_label = Counter(label for label, _ in rows)
+    out += [
+        (label if n_label[label] == 1 else hostset_dir(root, p).name,
+         hostset_dir(root, p) / "worklist.sqlite")
+        for label, p in rows
+    ]  # fmt: skip
     return [(h, p) for h, p in out if p.exists()]
 
 
