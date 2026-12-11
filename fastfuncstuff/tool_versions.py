@@ -61,7 +61,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_phase_unwrap": "1.0.0",
     "ffs_phasedrift": "1.0.0",
     "ffs_phasereg": "1.0.0",
-    "ffs_physio": "1.0.1",  # 1.0.1: runs under 60 s of volumes crashed
+    "ffs_physio": "1.0.2",  # 1.0.1: runs under 60 s of volumes crashed; 1.0.2: split-half with no alias in band
     "ffs_plexica": "1.0.1",  # 1.0.1: runs on MPS (float64 eigvecs were moved before the downcast)
     "ffs_profile": "1.0.0",
     "ffs_pyrf": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)

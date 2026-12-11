@@ -367,5 +367,7 @@ def split_half_locking(magnitude, mask, split_axis, phase, times, tr, device, gr
         start = excitation_phase(c, times, tr)
         cands = [s * start + 2 * np.pi * k * times / tr
                  for s, k in complete_aliases(times, start, tr, (0.3, 3.0))]  # fmt: skip
+        if not cands:  # no alias of this half's clock in the cardiac band (ds004645)
+            return float("nan")
         halves.append(max(cands, key=lambda q: abs(np.exp(1j * (q - phase)).mean())))
     return _split_locking(halves[0], halves[1], times, tr)

@@ -94,6 +94,21 @@ def test_a_heartbeat_folding_at_nyquist_is_found_and_its_phase_reaches_the_regre
     assert abs(np.exp(1j * (s["phi_card"] - truth)).mean()) > 0.9
 
 
+def test_a_half_with_no_alias_in_band_reports_nan_split_half_not_a_crash(monkeypatch):
+    """ds004645: a brain half's own clock had no alias in the split-half band, and the
+    diagnostic's max() over no candidates killed a run whose heartbeat had been found."""
+    real = physio_cm.complete_aliases
+
+    def none_for_halves(times, phase, tr, band):
+        return [] if tuple(band) == (0.3, 3.0) else real(times, phase, tr, band)
+
+    monkeypatch.setattr(physio_cm, "complete_aliases", none_for_halves)
+    mag, st, tr, _ = _folding_run()
+    traces = physio.excitation_traces(mag, st, tr, device=CPU)
+    ref = physio.refine_cardiac(mag, traces, st, tr, "magnitude", split_axis=0, device=CPU)
+    assert ref.found and np.isnan(ref.split_half)
+
+
 def test_without_a_heartbeat_the_constant_modulus_path_finds_nothing():
     mag, st, tr, _ = _folding_run(heart=False)
     traces = physio.excitation_traces(mag, st, tr, device=CPU)
