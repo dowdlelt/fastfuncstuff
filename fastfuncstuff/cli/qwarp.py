@@ -1027,7 +1027,7 @@ def parse_args(
     add_deterministic_arg(g_hw)
     add_device_arg(
         g_hw,
-        extra="On Apple Silicon use CPU: MPS is much slower because 3-D grid-sample backward falls back to CPU.",
+        extra="On Apple Silicon -qwarp_recipe afni runs on the CPU, which beats Metal there.",
     )
     g_hw.add_argument(
         "-gpu_mem",
@@ -1763,19 +1763,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _select_device(args: argparse.Namespace) -> torch.device:
-    """Device for a run or a whole batch: CUDA, else the CPU, which beats Metal here."""
-    device_spec = args.device
-    if (
-        device_spec is None or str(device_spec).lower() == "auto"
-    ) and not torch.cuda.is_available():
-        device_spec = "cpu"
-    device = setup_device(device_spec, tf32=REGISTRATION_TF32)
-    if cpu_if_mps(device, "qwarp_registration") != device:
-        print("ffs_qwarp: the CPU beats Metal on this tool; running there.")
+    """Device for a run or a whole batch: the accelerator, except where the CPU wins."""
+    device = setup_device(args.device, tf32=REGISTRATION_TF32)
+    afni = (getattr(args, "qwarp_recipe", None) or "default") == "afni"
+    if cpu_if_mps(device, "qwarp_registration_afni" if afni else "qwarp_registration") != device:
+        print("ffs_qwarp: the CPU beats Metal on -qwarp_recipe afni; running there.")
         device = setup_device("cpu", tf32=REGISTRATION_TF32)
-    if device.type == "cpu" and args.device is None and args.verb >= 1:
-        note = " (faster than Metal for this tool)" if torch.backends.mps.is_available() else ""
-        print(f"Using CPU{note}")
     if (
         device.type == "cpu"
         and args.device is None

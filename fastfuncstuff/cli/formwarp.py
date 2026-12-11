@@ -572,10 +572,7 @@ def parse_args(
     # Device
     add_recipe_arg(p, _PRESET_BACKEND)
     add_deterministic_arg(p)
-    add_device_arg(
-        p,
-        extra="On Apple Silicon use CPU: MPS falls back to CPU for SyN's 3-D grid-sample backward pass.",
-    )
+    add_device_arg(p)
     add_verbose_arg(p)
     args = p.parse_args(argv, namespace or argparse.Namespace())
     # After parsing, so that "did the user type this flag" is answerable from argv
@@ -591,19 +588,9 @@ def parse_args(
 
 
 def _select_device(args: argparse.Namespace) -> torch.device:
-    """Honour explicit devices; keep auto on CPU when only MPS is available."""
-    spec = args.device
-    if (spec is None or str(spec).lower() == "auto") and not torch.cuda.is_available():
-        spec = "cpu"
-    device = setup_device(spec, tf32=REGISTRATION_TF32)
-    if device.type == "cpu" and args.device is None and args.verb >= 1:
-        note = (
-            " (recommended on Mac: MPS SyN backward falls back to CPU)"
-            if torch.backends.mps.is_available()
-            else ""
-        )
-        print(f"Using CPU{note}")
-    return device
+    """The -device flag, else the accelerator: Metal beats the CPU here (M4 Max,
+    2026-12-11, warp_mni's SyN settings: 11 s vs 134 s at 1 mm, 4 s vs 20 s at 2 mm)."""
+    return setup_device(args.device, tf32=REGISTRATION_TF32)
 
 
 def _warp_stem(args: argparse.Namespace, pfx) -> str:

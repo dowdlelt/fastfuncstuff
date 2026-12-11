@@ -1267,12 +1267,7 @@ def main(argv: list[str] | None = None) -> None:
     prefix_info = parse_prefix(args.prefix)
     prefix = prefix_info.stem
 
-    device_spec = args.device
-    if (
-        device_spec is None or str(device_spec).lower() == "auto"
-    ) and not torch.cuda.is_available():
-        device_spec = "cpu"
-    device = setup_device(device_spec)
+    device = setup_device(args.device)
 
     print_cli_header("ffs_nordic", "NORDIC-style denoising")
     print(f"Input magnitude: {magn_files}")

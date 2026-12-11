@@ -278,10 +278,12 @@ _MPS_CPU_OPS: dict[str, str] = {
     # against the user's next click. Routing the repaint to the CPU leaves the
     # worker as the only thread on the GPU -- and it is faster anyway, because a
     # slice-sized array is all copy and no arithmetic.
-    # The whole tool, not one op: patch optimisation plus float64 coverage tables, with
-    # 3-D sampling too small a share of the work for Metal to pay for the rest.
-    "qwarp_registration": "torch 2.14: 88x105x88 EPI pair, interleaved, three rounds: "
-    "285 s MPS vs 247 s CPU (1.15x); 2x at 32^3 and 64^3",
+    # The whole tool, not one op, and only for -qwarp_recipe afni: its patch sweep keeps
+    # overlapping patches out of one batch, so Metal gets small batches and loses at EPI
+    # sizes. The default recipe and -type MNI_T1a stay on Metal (_MPS_KEEP_OPS).
+    "qwarp_registration_afni": "torch 2.14 M4 Max, 12 threads, T1->MNI resampled pair, "
+    "-minpatch 9 -blur 0 3 -qwarp_recipe afni: 64x76x64 25.1 s MPS vs 18.1 s CPU (1.4x); "
+    "193x229x193 121 vs 135 s (Metal 1.1x, a tie kept on the CPU)",
     "moco_registration": "torch 2.14 M4 Max, interleaved 3 rounds on real bench units: "
     "Numba CPU shear beats MPS rowconv by 1.6-1.8x across small and large EPIs "
     "(4.88 vs 8.61 s ds000030, 4.44 vs 7.83 s ds000210, 15.52 vs 24.37 s ds001168)",
@@ -317,8 +319,13 @@ _MPS_CPU_OPS: dict[str, str] = {
 #                     matmul 1.6-6x there, and loses only below ~(300,2000), a
 #                     size nothing whole-brain reaches
 #   matmul (large)    3.6x       conv3d        1.7x (was 1.03x in 2.8)
+#   qwarp (whole tool, default recipe)  2026-12-11, 12 threads, T1->MNI pair resampled
+#                     to each size: -minpatch 9 1.3-1.7x from 48x57x48 to 193x229x193;
+#                     -type MNI_T1a (-minpatch 5) 27x at 48x57x48 and 24x at 1 mm
+#                     (4222 -> 173 s), Metal's lead growing as the patches shrink. The
+#                     old CPU row came from one 88x105x88 EPI pair and no longer holds.
 _MPS_KEEP_OPS: frozenset[str] = frozenset(
-    {"eigh_batched", "grid_sample", "fft", "conv3d", "matmul", "reduce"}
+    {"eigh_batched", "grid_sample", "fft", "conv3d", "matmul", "reduce", "qwarp_registration"}
 )
 
 

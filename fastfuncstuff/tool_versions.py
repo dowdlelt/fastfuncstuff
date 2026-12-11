@@ -35,7 +35,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.0",  # 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
     "ffs_fitbasis": "1.0.0",
-    "ffs_formwarp": "1.0.0",
+    "ffs_formwarp": "1.0.1",  # 1.0.1: auto device takes Metal on a Mac (was CPU; 12x at 1 mm)
     "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.0",
     "ffs_hrfopt": "2.0.2",  # 2.0.2: LORO -metric corr/corr2 scored as COD
@@ -52,7 +52,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_megre": "1.0.0",
     "ffs_moco": "1.0.1",  # 1.0.1: -cost quad rigid in mm (default wls unchanged)
     "ffs_motsim": "1.0.0",
-    "ffs_nordic": "1.0.2",  # 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
+    "ffs_nordic": "1.0.3",  # 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
     "ffs_nwarp": "1.0.0",
     "ffs_optiwarp": "1.0.0",
     "ffs_pathfinder": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
@@ -68,7 +68,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qc_report": "1.0.0",
     "ffs_qc_stack": "1.0.0",
     "ffs_qc_table": "1.0.0",
-    "ffs_qwarp": "1.0.0",
+    "ffs_qwarp": "1.0.1",  # 1.0.1: Mac runs on Metal (was routed to CPU; 24x at MNI_T1a), -qwarp_recipe afni stays CPU
     "ffs_rbr": "1.0.0",
     "ffs_reml": "2.0.0",  # 2.0: voxels constant in every run written as 0 even under -no_guard
     "ffs_ridge": "3.0.1",
