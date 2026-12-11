@@ -186,6 +186,8 @@ class FwhmCheck(Check):
         ),
         speedup=(("ffs", "ref"),),
         difficulty=("reference.n_mask_voxels", "masked voxels"),
+        # ebb52d61: CPU passes 2.4x faster; older runs time the old code (same numbers)
+        since="ebb52d61",
         code=("fastfuncstuff.cli.util_fwhm", "fastfuncstuff.stats.fwhmx", "fastfuncstuff.benchmark.checks.fwhm"),
     )  # fmt: skip
 
