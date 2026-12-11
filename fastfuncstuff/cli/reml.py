@@ -564,11 +564,11 @@ Examples:
         dest="allow_late_events",
         action="store_true",
         help=(
-            "Drop events whose onset falls at or after the end of their run instead of "
-            "aborting. By default such events are a hard error: they contribute all-zero "
-            "design columns (rank-deficient design) and nearly always mean the timing "
-            "files were paired with the wrong runs rather than that the scan truly "
-            "stopped early."
+            "Events whose onset falls at or after the end of their run (a scan stopped "
+            "early while the stimulus kept going) are dropped with a warning by default. "
+            "It is an error only when dropping them leaves a condition with no events in "
+            "any run, which usually means the timing files are paired with the wrong runs; "
+            "this flag drops them and continues even then."
         ),
     )
 
@@ -2971,10 +2971,10 @@ def main():
         print(f"  Run starts (TRs): {run_starts}")
 
         # An onset at or past its run's end contributes an all-zero column (single-trial)
-        # or silently nothing (condition-level), leaving the design rank deficient. The
-        # usual cause is timing paired with the wrong run, not a truncated scan, so this
-        # is fatal by default -- the alternative is a pseudo-inverse fit whose betas and
-        # t-stats look plausible and are not.
+        # or silently nothing (condition-level). A scan cut short while the stimulus ran
+        # on is routine, so those events are dropped with a warning; a condition left
+        # with no events anywhere is a rank-deficient design and the signature of timing
+        # paired with the wrong runs, so that stays fatal unless -allow_late_events.
         from fastfuncstuff.design.bids_events import drop_late_events, find_late_events
 
         _run_lengths = compute_run_lengths(run_starts, n_timepoints)
@@ -2991,19 +2991,28 @@ def main():
             if len(late) > 12:
                 lines.append(f"  ... and {len(late) - 12} more run(s)")
             detail = "\n".join(lines)
-            if args.allow_late_events:
-                print(f"\n⚠️  Dropping {n_late} event(s) starting at/after their run's end:")
-                print(detail)
-                all_onsets = drop_late_events(all_onsets, _run_len_sec)
-            else:
+            kept = drop_late_events(all_onsets, _run_len_sec)
+            emptied = [
+                lab
+                for lab, before, after in zip(condition_labels, all_onsets, kept, strict=True)
+                if any(np.size(o) for o in before) and not any(np.size(o) for o in after)
+            ]
+            if emptied and not args.allow_late_events:
                 raise SystemExit(
                     f"\n❌ {n_late} event(s) start at or after the end of their run, "
                     f"across {len(late)} run(s):\n{detail}\n\n"
-                    "These produce all-zero design columns and a rank-deficient fit.\n"
+                    f"Dropping them leaves no events at all for: {', '.join(emptied)} "
+                    "(an all-zero column, a rank-deficient fit).\n"
                     "Most often the events files are paired with the wrong runs — events "
                     "are matched to -input by position (or by -sort). Check the pairing "
-                    "first; use -allow_late_events to drop them and continue."
+                    "first; use -allow_late_events to drop them and continue anyway."
                 )
+            print(f"\n⚠️  Dropping {n_late} event(s) starting at/after their run's end:")
+            print(detail)
+            print(
+                "  (a scan stopped early; if not, check the events are paired with the right runs)"
+            )
+            all_onsets = kept
 
         # -polort N for every run, else each run's own automatic degree.
         polort = resolve_polort(args.polort, compute_run_lengths(run_starts, n_timepoints), tr)
@@ -3182,7 +3191,7 @@ def main():
                 event_ignore=args.event_ignore,
                 event_cols=tuple(args.event_cols) if args.event_cols else None,
                 n_runs=n_runs,
-                run_lengths_sec=_run_len_sec if args.allow_late_events else None,
+                run_lengths_sec=_run_len_sec,
                 n_basis=n_basis if n_basis else 1,
                 event_filters=event_filters,
                 event_prefix=args.event_prefix,
