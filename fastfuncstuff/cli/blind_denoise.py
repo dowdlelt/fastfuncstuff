@@ -440,6 +440,11 @@ def main(argv: list[str] | None = None) -> int:
         verbose=verbose,
     )
 
+    # Create the output folder before training: a missing directory used to
+    # surface only at save time, after the whole fit.
+    prefix = parse_prefix(args.out)
+    Path(prefix.as_file()).parent.mkdir(parents=True, exist_ok=True)
+
     res = run_blind_denoise(
         runs,
         mask=mask_tensor,
@@ -448,7 +453,6 @@ def main(argv: list[str] | None = None) -> int:
         device=device,
     )
 
-    prefix = parse_prefix(args.out)
     n_runs = len(res.denoised_runs)
     for idx in range(n_runs):
         out_path = prefix.as_file() if n_runs == 1 else prefix.with_suffix(f"run{idx + 1:02d}")
