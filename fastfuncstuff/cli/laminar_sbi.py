@@ -35,6 +35,8 @@ from fastfuncstuff.cli_utils import add_device_arg, setup_device
 from fastfuncstuff.surface.ribbon_args import add_ribbon_args, depth_requested
 
 _DESCRIPTION = """\
+EXPERIMENTAL: synthetic-data tests only, not yet validated on real data.
+
 Amortized Simulation-Based Inference (Neural Posterior Estimation) for the
 Havlicek & Uludag (2020) laminar BOLD generative model (LBR-DCM).
 

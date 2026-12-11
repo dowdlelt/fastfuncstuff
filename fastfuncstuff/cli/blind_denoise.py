@@ -36,6 +36,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = FfsArgumentParser(
         prog="ffs_blind_denoise",
         description=(
+            "EXPERIMENTAL: synthetic-data tests only, not yet validated on real data.\n\n"
             "Subject-specific self-supervised blind 4D fMRI denoising.\n"
             "Trains directly on the subject's own data with zero external pretraining:\n"
             "  - j_invariant : single-echo autocorrelation-aware blind-spot denoising\n"

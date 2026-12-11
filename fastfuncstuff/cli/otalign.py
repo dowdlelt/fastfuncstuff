@@ -50,7 +50,8 @@ outputs:
 
 def create_parser() -> FfsArgumentParser:
     parser = FfsArgumentParser(
-        description="ffs_otalign - Fused Unbalanced Gromov-Wasserstein & SpectralOT hyperalignment",
+        prog="ffs_otalign",
+        description="EXPERIMENTAL: synthetic-data tests only, not yet validated on real data.\nffs_otalign - Fused Unbalanced Gromov-Wasserstein & SpectralOT hyperalignment",
         epilog=_EPILOG,
         formatter_class=FfsHelpFormatter,
     )

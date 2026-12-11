@@ -26,6 +26,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = FfsArgumentParser(
         prog="ffs_complex_me",
         description=(
+            "EXPERIMENTAL: synthetic-data tests only, not yet validated on real data.\n\n"
             "Unified Complex 5D (space x echoes x time) Multi-Echo Physics Tensor Unmixing: "
             "5D Marchenko-Pastur complex denoising, physics-locked dynamic B0 demodulation, "
             "phase-magnitude macrovascular vein unmixing, and Delta-R2* vs S0 separation."

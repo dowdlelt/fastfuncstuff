@@ -40,7 +40,8 @@ def create_parser() -> FfsArgumentParser:
     from fastfuncstuff.surface.ribbon_args import add_ribbon_args
 
     parser = FfsArgumentParser(
-        description="ffs_waves - cortical geometric eigenmodes, Helmholtz-Hodge wave flow & neural field PDE inversion",
+        prog="ffs_waves",
+        description="EXPERIMENTAL: synthetic-data tests only, not yet validated on real data.\nffs_waves - cortical geometric eigenmodes, Helmholtz-Hodge wave flow & neural field PDE inversion",
         epilog=_EPILOG,
         formatter_class=FfsHelpFormatter,
     )
