@@ -30,13 +30,13 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_connfield": "1.0.0",
     "ffs_dataviz": "1.0.0",
     "ffs_decompose": "2.0.0",  # 2.0: short-run noise PCs (ffs_denoise 4.0)
-    "ffs_deconvolve": "1.0.1",  # 1.0.1: LORO -cv_metric corr/corr2/sse scored as COD
-    "ffs_denoisatorial": "1.0.0",
-    "ffs_denoise": "4.0.2",  # 4.0: short runs lost 2 directions to zero-padded drift before PCA; no TF32 on CUDA
-    "ffs_design_spec": "1.0.0",
+    "ffs_deconvolve": "2.0.0",  # 1.0.1: LORO -cv_metric corr/corr2/sse scored as COD; 2.0: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
+    "ffs_denoisatorial": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
+    "ffs_denoise": "4.0.3",  # 4.0: short runs lost 2 directions to zero-padded drift before PCA; no TF32 on CUDA; 4.0.3: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
+    "ffs_design_spec": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.0",  # 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
-    "ffs_fitbasis": "1.0.0",
+    "ffs_fitbasis": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_formwarp": "1.0.1",  # 1.0.1: auto device takes Metal on a Mac (was CPU; 12x at 1 mm)
     "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.0",
@@ -45,11 +45,11 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_hrftdv_plot": "1.0.0",
     "ffs_ica": "1.0.1",
     "ffs_info": "1.0.0",
-    "ffs_laminar": "1.0.0",
+    "ffs_laminar": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_laminar_sbi": "1.1.0",
     "ffs_laminar_tdv": "1.0.0",
-    "ffs_laminascope": "1.0.0",
-    "ffs_librarian": "1.0.0",
+    "ffs_laminascope": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
+    "ffs_librarian": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_locomoco": "1.0.1",
     "ffs_medic": "1.0.0",
     "ffs_megre": "1.0.0",
@@ -64,7 +64,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_perm": "1.0.0",
     "ffs_phase_unwrap": "1.0.0",
     "ffs_phasedrift": "1.0.0",
-    "ffs_phasereg": "1.0.0",
+    "ffs_phasereg": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_physio": "1.0.2",  # 1.0.1: runs under 60 s of volumes crashed; 1.0.2: split-half with no alias in band
     "ffs_plexica": "1.0.1",  # 1.0.1: runs on MPS (float64 eigvecs were moved before the downcast)
     "ffs_profile": "1.0.0",
@@ -74,17 +74,17 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qc_table": "1.0.0",
     "ffs_qwarp": "1.0.1",  # 1.0.1: Mac runs on Metal (was routed to CPU; 24x at MNI_T1a), -qwarp_recipe afni stays CPU
     "ffs_rbr": "1.0.0",
-    "ffs_reml": "2.1.0",  # 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning
-    "ffs_ridge": "3.0.1",
+    "ffs_reml": "2.1.1",  # 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
+    "ffs_ridge": "3.0.2",  # 3.0.2: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_single": "3.1.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_sauna": "1.0.0",
     "ffs_segment": "1.0.1",
-    "ffs_simulate": "1.0.0",
+    "ffs_simulate": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_slicetime": "1.0.0",
     "ffs_spatial_xcorr": "1.0.0",
     "ffs_spherewarp": "1.1.1",  # 1.1.1: triangle inv/det via policy_linalg (CPU/CUDA unchanged)
     "ffs_t2smap": "1.0.0",
-    "ffs_tps": "1.0.0",
+    "ffs_tps": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_tunewarp": "1.0.0",
     "ffs_util_3dmath": "1.0.0",
     "ffs_util_autobox": "1.0.0",
@@ -95,7 +95,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_concalc": "1.0.0",
     "ffs_util_convert_medic": "1.0.0",
     "ffs_util_cost": "1.0.0",
-    "ffs_util_eventcheck": "1.0.0",
+    "ffs_util_eventcheck": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_util_fwhm": "1.0.1",
     "ffs_util_gmm": "1.0.0",
     "ffs_util_localstat": "2.1.0",  # 2.1: -global_signal check (report default, opt-in remove)

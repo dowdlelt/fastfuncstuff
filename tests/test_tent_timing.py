@@ -291,3 +291,24 @@ def test_fir_window_longer_than_the_run_caps_instead_of_crashing():
             device=CPU,
         )
     assert [d.shape for d in designs.per_run] == [(20, 64), (200, 64)]
+
+
+@pytest.mark.parametrize("fn", [make_tent_design, make_csplin_design])
+def test_samples_just_outside_the_window_load_nothing(fn):
+    # ds001499's onsets sit 1-2 ms after a sample. 3dDeconvolve (-x1D) loads nothing at
+    # that sample, a negative lag; the edge tolerances once gave the first knot 0.55
+    # there, and a matching 0.55 at the last knot for a sample just past the window.
+    kw = dict(bot=0.0, top=14.0, tr=2.0, n_timepoints=20, n_basis=8, device=CPU)
+    late = fn([np.array([4.001])], **kw).numpy()
+    np.testing.assert_array_equal(late[2], 0.0)  # t = 4.0: lag -0.001 s
+    early = fn([np.array([1.999])], **kw).numpy()
+    np.testing.assert_array_equal(early[8], 0.0)  # t = 16.0: lag 14.001 s
+    on = fn([np.array([4.0])], **kw).numpy()  # exactly on a sample: both ends load
+    assert on[2, 0] == pytest.approx(1.0) and on[9, -1] == pytest.approx(1.0)
+
+
+def test_tent_just_after_a_sample_matches_3ddeconvolve():
+    # 3dDeconvolve -x1D, TENT(0,14,8), onset 16.001 at TR 2: rows 8 and 9
+    got = make_tent_design([np.array([16.001])], 0.0, 14.0, 2.0, 20, n_basis=8, device=CPU)
+    np.testing.assert_array_equal(got[8].numpy(), 0.0)
+    np.testing.assert_allclose(got[9, :2].numpy(), [0.0005, 0.9995], atol=1e-5)

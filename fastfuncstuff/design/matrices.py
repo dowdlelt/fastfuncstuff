@@ -895,8 +895,17 @@ def _event_knot_coordinates(
     n_timepoints: int,
     microtime_offset: float,
     device: torch.device,
+    span: float,
 ) -> torch.Tensor:
-    """Event-relative sample times, in knot spacings from the window start."""
+    """Event-relative sample times, in knot spacings from the window start.
+
+    Samples outside ``[0, span]`` (the window, ``span`` = last knot) come back as -1,
+    where no basis function reaches. 3dDeconvolve loads only samples from
+    ``ceil(onset + bot)`` to ``floor(onset + top)``; the 0.00111 / 0.0009 edge
+    tolerances of its first and last functions act inside that range only. Applied to
+    every sample, they gave an onset 1-2 ms after a sample 0.1-0.55 of the first knot
+    at a negative lag, and when every onset sat there (ds001499) that near-empty
+    column's coefficient went from 450 in 3dDeconvolve to 9 here."""
     # Subtracting float32 absolute times erodes late-run precision; at AFNI's
     # narrow edge tents this attenuated aligned coefficients by 13% at TR 4000.
     # Split the clock on the host, then subtract integer sample indices before
@@ -907,7 +916,11 @@ def _event_knot_coordinates(
     samples = torch.arange(n_timepoints, device=device, dtype=torch.float32)
     anchors = torch.tensor(anchor, device=device, dtype=torch.float32)
     phases = torch.tensor(phase, device=device, dtype=torch.float32)
-    return (samples[:, None] - anchors[None, :]) * (tr / knot_dt) - phases[None, :]
+    rel = (samples[:, None] - anchors[None, :]) * (tr / knot_dt) - phases[None, :]
+    # float32 slack only: an onset exactly on a sample lands at exactly 0
+    eps = 1e-5
+    inside = (rel >= -eps) & (rel <= span + eps)
+    return torch.where(inside, rel, torch.full_like(rel, -1.0))
 
 
 def make_tent_design(
@@ -1030,7 +1043,7 @@ def make_tent_design(
         return design
 
     rel_times = _event_knot_coordinates(
-        all_onset_times, bot, dt, tr, n_timepoints, microtime_offset, device
+        all_onset_times, bot, dt, tr, n_timepoints, microtime_offset, device, n_basis - 1
     )
 
     # For each basis function
@@ -1165,7 +1178,7 @@ def make_csplin_design(
         return design
 
     rel_times = _event_knot_coordinates(
-        all_onset_times, bot, dx, tr, n_timepoints, microtime_offset, device
+        all_onset_times, bot, dx, tr, n_timepoints, microtime_offset, device, n_basis - 1
     )
 
     # For each basis function
