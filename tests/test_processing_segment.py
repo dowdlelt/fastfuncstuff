@@ -1512,6 +1512,56 @@ def test_mrf_cleanup_removes_speckle():
     assert torch.equal(mrf_cleanup(post, mrf=0.0, vox=(1.0, 1.0, 1.0)), post)
 
 
+def test_mrf_numba_cpu_sweep_matches_torch_sweep():
+    """The CPU path (numba, in place) must give the torch red-black sweep's answer, on an
+    odd anisotropic grid so both checkerboard parities and every border are exercised."""
+    from fastfuncstuff.processing.numba_kernels import mrf_red_black_cpu
+    from fastfuncstuff.processing.segment import _mrf_torch
+
+    post = torch.rand(4, 9, 12, 15, generator=torch.Generator().manual_seed(0))
+    post /= post.sum(0, keepdim=True)
+    w = [1 / 1.2**2, 1.0, 1 / 0.8**2]
+    torch.testing.assert_close(
+        mrf_red_black_cpu(post, 1.0, w, 10), _mrf_torch(post, 1.0, w, 10), rtol=1e-6, atol=1e-6
+    )
+
+
+@pytest.mark.parametrize("degree", [2, 3])
+def test_bspline_numba_cpu_sampler_matches_torch_gather(degree):
+    """The no-grad CPU sampler (numba) must give the torch gather's values, including
+    off-grid samples where degree 2 clamps and degree 3 mirrors. A volume that requires
+    grad takes the torch path, which is the reference here."""
+    from fastfuncstuff.processing.segment import bspline_interpolate_multi
+
+    g = torch.Generator().manual_seed(0)
+    vol = torch.randn(3, 9, 11, 13, generator=g, dtype=torch.float64)
+    x, y, z = (
+        torch.rand(4000, generator=g, dtype=torch.float64) * (n + 4) - 2 for n in (13, 11, 9)
+    )
+    fast = bspline_interpolate_multi(vol, x, y, z, degree=degree)
+    ref = bspline_interpolate_multi(vol.clone().requires_grad_(True), x, y, z, degree=degree)
+    torch.testing.assert_close(fast, ref.detach(), rtol=1e-12, atol=1e-12)
+
+
+def test_smooth3_matches_replicate_padded_conv3d():
+    """The shifted-add smoother is a 3-tap conv with replicated borders, asymmetric taps
+    included (the orientation of k0/k2 is what a symmetric kernel would hide)."""
+    import torch.nn.functional as F  # noqa: N812
+
+    from fastfuncstuff.processing.segment import _smooth3
+
+    vol = torch.rand(7, 10, 13, generator=torch.Generator().manual_seed(1))
+    k = torch.tensor([0.1, 0.5, 0.4])
+    ref = vol[None, None]
+    for axis in range(3):
+        shape = [1, 1, 1, 1, 1]
+        shape[2 + axis] = 3
+        pad = [0] * 6
+        pad[2 * (2 - axis)] = pad[2 * (2 - axis) + 1] = 1
+        ref = F.conv3d(F.pad(ref, pad, mode="replicate"), k.reshape(shape))
+    torch.testing.assert_close(_smooth3(vol, k), ref[0, 0], rtol=1e-6, atol=1e-6)
+
+
 def test_clean_gwc_strips_disconnected_tissue():
     """clean_gwc should remove a GM blob disconnected from the WM-seeded brain."""
     from fastfuncstuff.processing.segment import clean_gwc

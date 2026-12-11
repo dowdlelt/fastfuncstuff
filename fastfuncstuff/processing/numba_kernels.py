@@ -2907,3 +2907,121 @@ def separable_resample_cpu(
     )  # fmt: skip
     res = torch.from_numpy(out)
     return res if batched else res[0]
+
+
+@njit(parallel=True, cache=True)
+def _mrf_half_sweep(data, field, colour, mrf, wz, wy, wx):
+    # One colour of the checkerboard: its neighbours are all the other colour, so the
+    # in-place write is what spm_mrf.c does and matches the torch path's torch.where.
+    nt, nz, ny, nx = data.shape
+    for k in prange(nz):  # ty: ignore[not-iterable]
+        tmp = np.empty(nt, np.float32)
+        for j in range(ny):
+            for i in range((colour + k + j) & 1, nx, 2):
+                s = _F0
+                for t in range(nt):
+                    a = _F0
+                    if k > 0:
+                        a += wz * field[t, k - 1, j, i]
+                    if k < nz - 1:
+                        a += wz * field[t, k + 1, j, i]
+                    if j > 0:
+                        a += wy * field[t, k, j - 1, i]
+                    if j < ny - 1:
+                        a += wy * field[t, k, j + 1, i]
+                    if i > 0:
+                        a += wx * field[t, k, j, i - 1]
+                    if i < nx - 1:
+                        a += wx * field[t, k, j, i + 1]
+                    u = data[t, k, j, i] * math.exp(mrf * (a / np.float32(6.0)))
+                    tmp[t] = u
+                    s += u
+                s = max(s, np.float32(1e-20))
+                for t in range(nt):
+                    field[t, k, j, i] = tmp[t] / s
+
+
+def mrf_red_black_cpu(data: Tensor, mrf: float, w: list[float], n_iter: int) -> Tensor:
+    """``segment.mrf_cleanup`` on the CPU: ``data`` (tissue, z, y, x) float32, ``w`` the
+    (z, y, x) neighbour weights. The state starts at zero, as SPM's does."""
+    d = np.ascontiguousarray(data.numpy(), dtype=np.float32)
+    field = np.zeros_like(d)
+    wz, wy, wx = (np.float32(v) for v in w)
+    with numba_threads():
+        for _ in range(n_iter):
+            for colour in (0, 1):
+                _mrf_half_sweep(d, field, colour, np.float32(mrf), wz, wy, wx)
+    return torch.from_numpy(field)
+
+
+@njit(inline="always")
+def _bspline_axis(t, size, degree, idx, w):
+    # segment._bspline_taps for one coordinate: degree 2 clamps, degree 3 mirrors.
+    if degree == 2:
+        c = math.floor(t + 0.5)
+        d = t - c
+        w[0] = 0.5 * (0.5 - d) ** 2
+        w[1] = 0.75 - d * d
+        w[2] = 0.5 * (0.5 + d) ** 2
+        for k in range(3):
+            idx[k] = min(max(int(c) - 1 + k, 0), size - 1)
+    else:
+        c = math.floor(t)
+        d = t - c
+        e = 1.0 - d
+        w[0] = (1.0 / 6.0) * e**3
+        w[1] = (2.0 / 3.0) - d * d + 0.5 * d**3
+        w[2] = (2.0 / 3.0) - e * e + 0.5 * e**3
+        w[3] = (1.0 / 6.0) * d**3
+        period = 2 * size - 2
+        for k in range(4):
+            i = int(c) - 1 + k
+            if size == 1:
+                i = 0
+            else:
+                i = abs(i) % period
+                if i >= size:
+                    i = period - i
+            idx[k] = i
+
+
+@njit(parallel=True, cache=True)
+def _bspline_sample_kernel(vol, x, y, z, degree, out):
+    n_chan, nz, ny, nx = vol.shape
+    nt = degree + 1
+    n = x.shape[0]
+    n_blk = (n + 4095) // 4096
+    for b in prange(n_blk):  # ty: ignore[not-iterable]
+        ix = np.empty(4, np.int64)
+        iy = np.empty(4, np.int64)
+        iz = np.empty(4, np.int64)
+        wx = np.empty(4, vol.dtype)
+        wy = np.empty(4, vol.dtype)
+        wz = np.empty(4, vol.dtype)
+        for m in range(b * 4096, min(n, (b + 1) * 4096)):
+            _bspline_axis(x[m], nx, degree, ix, wx)
+            _bspline_axis(y[m], ny, degree, iy, wy)
+            _bspline_axis(z[m], nz, degree, iz, wz)
+            for c in range(n_chan):
+                acc = 0.0
+                for a in range(nt):
+                    for bb in range(nt):
+                        wab = wz[a] * wy[bb]
+                        row = vol[c, iz[a], iy[bb]]
+                        for g in range(nt):
+                            acc += row[ix[g]] * (wab * wx[g])
+                out[m, c] = acc
+
+
+def bspline_sample_cpu(volume: Tensor, x: Tensor, y: Tensor, z: Tensor, degree: int) -> Tensor:
+    """``segment.bspline_interpolate_multi`` without autograd on the CPU: ``(N, C)``.
+
+    One pass per sample instead of a ``(C, taps, N)`` gather (27 or 64 taps per channel),
+    which on a full-resolution grid was ~20 s of memory traffic."""
+    vol = np.ascontiguousarray(volume.detach().numpy())
+    dt = vol.dtype
+    xs, ys, zs = (np.ascontiguousarray(t.detach().to(volume.dtype).numpy()) for t in (x, y, z))
+    out = np.empty((xs.shape[0], vol.shape[0]), dtype=dt)
+    with numba_threads():
+        _bspline_sample_kernel(vol, xs, ys, zs, degree, out)
+    return torch.from_numpy(out)

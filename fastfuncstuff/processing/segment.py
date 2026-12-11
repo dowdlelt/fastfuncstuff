@@ -461,6 +461,14 @@ def load_tpm(
     return log_prior, affine, bg_low, bg_high, added
 
 
+def _numba_bspline_ok(volume: Tensor, *coords: Tensor) -> bool:
+    """CPU and nothing to differentiate: the fused numba sampler applies (the fit's
+    warp gradient flows through the torch gather, so it keeps that path)."""
+    return volume.device.type == "cpu" and not (
+        torch.is_grad_enabled() and any(t.requires_grad for t in (volume, *coords))
+    )
+
+
 def bspline2_interpolate_multi(volume: Tensor, x: Tensor, y: Tensor, z: Tensor) -> Tensor:
     """Degree-2 B-spline sampling of a ``(C, nz, ny, nx)`` volume — SPM's TPM kernel.
 
@@ -495,6 +503,10 @@ def bspline2_interpolate_multi(volume: Tensor, x: Tensor, y: Tensor, z: Tensor) 
     Returns:
         ``(N, C)`` sampled values.
     """
+    if _numba_bspline_ok(volume, x, y, z):
+        from fastfuncstuff.processing.numba_kernels import bspline_sample_cpu
+
+        return bspline_sample_cpu(volume, x, y, z, 2)
     n_chan, nz, ny, nx = volume.shape
     dt = volume.dtype
     flat = volume.reshape(n_chan, -1)
@@ -628,6 +640,10 @@ def bspline_interpolate_multi(
     All ``(deg+1)³`` taps go out in one indexed read with broadcast outer-product weights,
     sub-chunked so the ``(C, taps, m)`` transient stays bounded.
     """
+    if _numba_bspline_ok(volume, x, y, z):
+        from fastfuncstuff.processing.numba_kernels import bspline_sample_cpu
+
+        return bspline_sample_cpu(volume, x, y, z, degree)
     n_chan, nz, ny, nx = volume.shape
     dt = volume.dtype
     flat = volume.reshape(n_chan, -1)
@@ -2742,11 +2758,22 @@ def mrf_cleanup(
     if mrf <= 0:
         return posteriors
     data = posteriors.to(torch.float32)
+    # posteriors are (tissue, z, y, x): axes 1,2,3 ↔ z,y,x → weights 1/vox_z², /vox_y², /vox_x²
+    w = [1.0 / vox[2] ** 2, 1.0 / vox[1] ** 2, 1.0 / vox[0] ** 2]
+    if data.device.type == "cpu":
+        # The red-black sweep in place, as spm_mrf.c runs it: ~9x the torch version below,
+        # which computes both colours every half-sweep and copies the field per roll.
+        from fastfuncstuff.processing.numba_kernels import mrf_red_black_cpu
+
+        return mrf_red_black_cpu(data, mrf, w, n_iter)
+    return _mrf_torch(data, mrf, w, n_iter)
+
+
+def _mrf_torch(data: Tensor, mrf: float, w: list[float], n_iter: int) -> Tensor:
+    """The device-agnostic red-black sweep behind :func:`mrf_cleanup`."""
     # SPM starts its state at zero (`P = zeros(...,'uint8')` in `clean_write_tissues`), so
     # the first half-sweep sees no neighbour mass and reduces to the data term.
     field = torch.zeros_like(data)
-    # posteriors are (tissue, z, y, x): axes 1,2,3 ↔ z,y,x → weights 1/vox_z², /vox_y², /vox_x²
-    w = [1.0 / vox[2] ** 2, 1.0 / vox[1] ** 2, 1.0 / vox[0] ** 2]
 
     # SPM's `spm_mrf` is a RED-BLACK (checkerboard) Gauss-Seidel sweep updated IN PLACE, not
     # the synchronous Jacobi iteration used here until 2026-07-30. Each call makes two
@@ -2783,19 +2810,22 @@ def mrf_cleanup(
 
 
 def _smooth3(vol: Tensor, kernel: Tensor) -> Tensor:
-    """Separable 3-D convolution of a ``(nz, ny, nx)`` volume (replicate borders)."""
-    import torch.nn.functional as F  # noqa: N812
+    """Separable 3-tap convolution of a ``(nz, ny, nx)`` volume (replicate borders).
 
-    x = vol[None, None]  # (1,1,nz,ny,nx)
+    Shifted in-place adds rather than ``conv3d``: a one-channel 3-tap conv3d is ~11x
+    slower on the CPU at full resolution, and ``clean_gwc`` calls this 64 times."""
+    k0, k1, k2 = (float(v) for v in kernel.tolist())
+    x = vol
     for axis in range(3):
-        shape = [1, 1, 1, 1, 1]
-        shape[2 + axis] = kernel.numel()
-        k = kernel.reshape(shape)
-        pad = [0, 0, 0, 0, 0, 0]
-        pad[2 * (2 - axis)] = 1
-        pad[2 * (2 - axis) + 1] = 1
-        x = F.conv3d(replicate_pad_3d(x, tuple(pad)), k)
-    return x[0, 0]
+        n = x.shape[axis]
+        y = x * k1
+        if n > 1:
+            y.narrow(axis, 1, n - 1).add_(x.narrow(axis, 0, n - 1), alpha=k0)
+            y.narrow(axis, 0, n - 1).add_(x.narrow(axis, 1, n - 1), alpha=k2)
+        y.narrow(axis, 0, 1).add_(x.narrow(axis, 0, 1), alpha=k0)  # replicated edges
+        y.narrow(axis, n - 1, 1).add_(x.narrow(axis, n - 1, 1), alpha=k2)
+        x = y
+    return x
 
 
 def _role_maps(
@@ -3100,6 +3130,19 @@ def full_resolution_warp(
     either way — the prefilter runs once on the small ``samp`` grid.
     """
     device = torch.device(device)
+    # The output writers each need this field (warp, undistorted, in_template): a cubic
+    # evaluation at every voxel, ~15 s a time on a 6-core CPU at 0.8 mm. Built once per fit.
+    key = (tuple(shape), kernel, str(device))
+    cache = fit.setdefault("_fullres_warp_cache", {})
+    if key not in cache:
+        cache.clear()  # one field held at a time
+        cache[key] = _full_resolution_warp(fit, shape, kernel, device)
+    return cache[key]
+
+
+def _full_resolution_warp(
+    fit: dict, shape: tuple[int, int, int], kernel: str, device: torch.device
+) -> Tensor:
     nz, ny, nx = shape
     sk = fit["sk"]
     twarp = fit["twarp"].to(device)
