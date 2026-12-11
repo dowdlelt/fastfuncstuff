@@ -695,3 +695,37 @@ def test_separable_smooth_zero_sigma_axis_is_identity():
     # No smoothing along z: z-profiles of a z-only pattern survive untouched.
     zonly = torch.arange(6.0).reshape(6, 1, 1).expand(6, 10, 12).contiguous()
     assert torch.allclose(_separable_smooth_3d(zonly, (0.0, 1.0, 1.0)), zonly, atol=1e-5)
+
+
+@pytest.mark.parametrize("skip_axis", [None, 0, 2])
+def test_separable_correlate_cpu_matches_replicate_padded_conv3d(skip_axis):
+    """The CPU blur locomoco/weight now take: same numbers as the per-axis replicate-pad
+    conv3d they replaced, on a batch, with an asymmetric kernel (orientation), and a
+    gradient that matches autograd through the conv3d path."""
+    import torch.nn.functional as F  # noqa: N812
+
+    from fastfuncstuff.processing.cost import separable_correlate_cpu
+
+    g = torch.Generator().manual_seed(0)
+    vol = torch.rand(3, 6, 9, 11, generator=g, dtype=torch.float64, requires_grad=True)
+    k = torch.tensor([0.1, 0.2, 0.3, 0.25, 0.15], dtype=torch.float64)
+
+    def ref_blur(v):
+        x = v.unsqueeze(1)
+        for ax in range(3):
+            if ax == skip_axis:
+                continue
+            pad = [0] * 6
+            pad[2 * (2 - ax)] = pad[2 * (2 - ax) + 1] = 2
+            shape = [1, 1, 1, 1, 1]
+            shape[2 + ax] = 5
+            x = F.conv3d(F.pad(x, pad, mode="replicate"), k.reshape(shape))
+        return x.squeeze(1)
+
+    w = torch.rand(3, 6, 9, 11, generator=g, dtype=torch.float64)
+    out = separable_correlate_cpu(vol, k, skip_axis)
+    (gn,) = torch.autograd.grad((out * w).sum(), vol)
+    ref = ref_blur(vol)
+    (gr,) = torch.autograd.grad((ref * w).sum(), vol)
+    torch.testing.assert_close(out, ref, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(gn, gr, rtol=1e-12, atol=1e-12)
