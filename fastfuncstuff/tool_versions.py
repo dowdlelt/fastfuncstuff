@@ -56,6 +56,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_nordic": "1.0.3",  # 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
     "ffs_nwarp": "1.0.0",
     "ffs_optiwarp": "1.0.0",
+    "ffs_otalign": "1.0.0",
     "ffs_pathfinder": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_pcpatch": "1.0.0",
     "ffs_perm": "1.0.0",
