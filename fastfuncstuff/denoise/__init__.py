@@ -1,5 +1,11 @@
 """Denoising: sequential PC selection and combinatorial subset evaluation."""
 
+from fastfuncstuff.denoise.blind import (
+    BlindDenoiseConfig,
+    BlindDenoiseResult,
+    BlindSpot4DNet,
+    run_blind_denoise,
+)
 from fastfuncstuff.denoise.nordic import NordicConfig, NordicOutputs, run_nordic
 from fastfuncstuff.denoise.sauna import SaunaConfig, SaunaOutputs, run_sauna
 from fastfuncstuff.denoise.sequential import (
@@ -12,6 +18,10 @@ from fastfuncstuff.denoise.sequential import (
 )
 
 __all__ = [
+    "BlindDenoiseConfig",
+    "BlindDenoiseResult",
+    "BlindSpot4DNet",
+    "run_blind_denoise",
     "DenoiseResults",
     "compute_full_brain_pc_loadings",
     "cross_validate_noise_pcs",
