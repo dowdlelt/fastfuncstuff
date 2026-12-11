@@ -44,7 +44,7 @@ def test_segment_cli_writes_all_outputs(tmp_path):
             "-tpm",
             str(tpmp),
             "-prefix",
-            str(tmp_path / "seg"),
+            str(tmp_path / "new" / "seg"),  # a folder that does not exist yet
             "-ngaus",
             "1",
             "1",
@@ -62,6 +62,7 @@ def test_segment_cli_writes_all_outputs(tmp_path):
         ]
     )
     assert rc == 0
+    tmp_path = tmp_path / "new"
     for t in range(3):
         assert (tmp_path / f"seg_c{t + 1}.nii.gz").exists()
     assert (tmp_path / "seg_biascorrected.nii.gz").exists()

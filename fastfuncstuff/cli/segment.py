@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -782,6 +783,7 @@ def main(argv: list[str] | None = None) -> int:
     # float64 geometry and a 3-D backward pass, so never Metal.
     device = setup_device(args.device, float64_only="ffs_segment")
     verbose = not args.quiet
+    Path(args.prefix).parent.mkdir(parents=True, exist_ok=True)
     if verbose:
         print(f"ffs_segment on {device}: {args.input}")
 
