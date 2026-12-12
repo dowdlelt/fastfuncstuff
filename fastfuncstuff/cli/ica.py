@@ -66,7 +66,6 @@ try:
         workflow as ica_workflow,
     )
     from fastfuncstuff.decomposition.ica import FastICA, InfoMaxICA, create_ica  # noqa: F401
-    from fastfuncstuff.decomposition.icasso import icasso
     from fastfuncstuff.decomposition.mixture import batch_mixture_zscores
     from fastfuncstuff.decomposition.model_order import effective_sample_size_from_resels
     from fastfuncstuff.decomposition.recipes import DEFAULT_RECIPE, RECIPE_NAMES, get_recipe
@@ -635,6 +634,8 @@ def _run_single_ica(
     pca_eigenvalues = None  # PCA explained_variance_ for IC variance computation
     pca_components_for_sort = None  # PCA spatial components (k, V)
     if args.icasso:
+        from fastfuncstuff.decomposition.icasso import icasso
+
         method_name = getattr(args, "ica_method", "fastica")
         _vprint(
             args.verb >= 1, f"ICASSO ({method_name}): {args.icasso_runs} runs, k={n_components} ..."
@@ -2022,6 +2023,8 @@ def _run_concat_ica(
     _vsection(args.verb >= 1, "ICA Decomposition")
     t_step = time.time()
     if args.icasso:
+        from fastfuncstuff.decomposition.icasso import icasso
+
         method_name = getattr(args, "ica_method", "fastica")
         _vprint(
             args.verb >= 1, f"ICASSO ({method_name}): {args.icasso_runs} runs, k={n_components}"
@@ -3328,6 +3331,8 @@ def _run_tensorial_ica(
     _vsection(args.verb >= 1, "ICA Decomposition")
     t_step = time.time()
     if args.icasso:
+        from fastfuncstuff.decomposition.icasso import icasso
+
         method_name = getattr(args, "ica_method", "fastica")
         _vprint(
             args.verb >= 1, f"ICASSO ({method_name}): {args.icasso_runs} runs, k={n_components}"

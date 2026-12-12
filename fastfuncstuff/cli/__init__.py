@@ -34,3 +34,7 @@ Stats / utility tools:
 Benchmark:
   ffs_benchmark     - Performance benchmarking suite
 """
+
+from fastfuncstuff.daemon import maybe_dispatch_from_cli_init as _maybe_dispatch
+
+_maybe_dispatch()

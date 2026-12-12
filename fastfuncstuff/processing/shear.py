@@ -26,7 +26,7 @@ import torch
 from torch import Tensor
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.utils import linalg_device, prefer_cpu_row_convolution
+from fastfuncstuff.utils import prefer_cpu_row_convolution
 
 from . import interp as _interp
 from .interp import _cubic_kernel, _heptic_kernel, _quintic_kernel
@@ -556,10 +556,12 @@ def rigid_matrix_to_shears(matrix: Tensor, shape: tuple[int, int, int], common: 
     # the math is identical. So we decompose in float64 (cheap: per-volume 3x3)
     # and cast the plan back for the float32 shear apply. The reconstruction
     # guard below still catches the genuinely degenerate exact-single-axis case.
-    # MPS has no float64, so the (tiny) decomposition runs on CPU there.
+    # Always factor on CPU in float64: ``matrix`` is tiny ((B, 4, 4), a few KB)
+    # and the closed-form decomposition launches ~100 small ops + syncs on CUDA
+    # (~65 ms cold vs ~1.5 ms on CPU for 200 volumes), while MPS lacks float64.
     dtype = torch.float64
-    device = linalg_device(out_device)
-    matrix = matrix.to(device).to(dtype)
+    device = torch.device("cpu")
+    matrix = matrix.detach().to(device=device, dtype=dtype)
     A = matrix[:, :3, :3]
     t = matrix[:, :3, 3]
     nz, ny, nx = shape

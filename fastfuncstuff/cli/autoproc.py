@@ -39,7 +39,7 @@ from fastfuncstuff.autoproc.glm import STIMULI_DIR, write_design_specs
 from fastfuncstuff.autoproc.plan import Options, build_plan
 from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter, suggest
 from fastfuncstuff.design.spec import DEFAULT_DROP_TRIAL_TYPES, DEFAULT_EVENT_COLUMNS
-from fastfuncstuff.processing import censor as censor_defaults
+from fastfuncstuff.processing import _censor_defaults as censor_defaults
 
 # The tuned-preset recipe -do_mni runs under. Named once: the op string says it
 # (`-type MNI_T1a`) and the family→engine resolution has to agree with it.
@@ -1347,6 +1347,14 @@ def build_parser() -> argparse.ArgumentParser:
         "Edit DEVICE at the top of the emitted script to change it later. "
         "On a Mac, auto or mps uses Metal for the stages it helps and the CPU for the "
         "float64-only ones (ffs_blipflip, ffs_segment).",
+    )
+    g.add_argument(
+        "-use_daemon",
+        action="store_true",
+        help="start a script-scoped ffs_daemon fork server at the top of the emitted "
+        "script (stopped on EXIT) so ffs_* stages skip repeated Python/torch/numba "
+        "import costs; emitted commands remain plain copy-pasteable CLI calls and "
+        "fall back to cold launch if ffs_daemon is absent.",
     )
 
     g = p.add_argument_group("output format (nii | nii.gz/gz | nii.zst/zst)")
@@ -3267,6 +3275,7 @@ def main(argv: list[str] | None = None) -> int:
     opt.nordic_save_resid = args.nordic_save_resid  # ty: ignore[missing-attribute]  # emitter reads via getattr
     opt.batch_overwrite = args.batch_overwrite
     opt.qc = not args.no_qc
+    opt.use_daemon = bool(args.use_daemon)
     # Output formats: keep the Options (config) default unless the user set one.
     if args.fmt is not None:
         opt.fmt = args.fmt

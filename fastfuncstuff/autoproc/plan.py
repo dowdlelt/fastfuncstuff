@@ -393,6 +393,9 @@ class Options:
     # (cuda | mps | cpu | auto, plus the "cuda,0" / "cpu,8" forms every ffs CLI
     # parses). Emitted as the DEVICE variable so it stays editable in the script.
     device: str = config.DEFAULT_DEVICE
+    # Opt-in: start a job-scoped fork daemon (ffs_daemon) at the top of the
+    # emitted script so repeated ffs_* stages skip Python/torch/numba imports.
+    use_daemon: bool = False
 
     @property
     def physio_nuisance(self) -> bool:

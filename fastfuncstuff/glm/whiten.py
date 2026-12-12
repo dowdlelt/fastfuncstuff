@@ -165,6 +165,11 @@ def stack_cols(whiteners: Sequence[RunWhitener], M: Tensor) -> Tensor:
     n_w = len(whiteners)
     T, k = M.shape
     first = whiteners[0]
+    if not first.groups and hasattr(first, "inv_s"):
+        from fastfuncstuff.glm.arma_fast import SemiseparableWhitener, stack_semisep_cols
+
+        if all(isinstance(w, SemiseparableWhitener) for w in whiteners):
+            return stack_semisep_cols(whiteners, M)  # type: ignore[arg-type]
     same_layout = all(
         len(w.groups) == len(first.groups)
         and all(a.bounds == b.bounds for a, b in zip(w.groups, first.groups, strict=True))

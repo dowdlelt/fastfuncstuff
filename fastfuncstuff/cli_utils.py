@@ -21,12 +21,16 @@ from collections.abc import Generator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-import torch
+
+if TYPE_CHECKING:
+    import torch
 
 # Re-exported: cli_help is the torch-free home for these, but cli_utils was the
 # original import site for the formatter and is the natural one for suggest().
+from fastfuncstuff._io_progress import suppress_io_progress
 from fastfuncstuff.cli_help import (  # noqa: F401
     FfsArgumentParser,
     FfsHelpFormatter,
@@ -47,7 +51,6 @@ from fastfuncstuff.design.polort import (  # noqa: F401 — re-exported, the CLI
     resolve_polort,
 )
 from fastfuncstuff.design.trim import TrimSpec, TrimTimingReport, shift_onsets_for_trim
-from fastfuncstuff.utils import suppress_io_progress
 
 # GIfTI counts: surface data go through the same writers (io/gifti.py), and the
 # .func/.shape qualifier stays with the extension so siblings keep it.
@@ -591,7 +594,7 @@ def load_and_preprocess_runs(
     mask_array: np.ndarray | None = None,
     blur_fwhm: float | None = None,
     do_scale: bool = False,
-    device: torch.device = torch.device("cpu"),
+    device: torch.device | None = None,
     force_cpu: bool = False,
     dry_run: bool = False,
     verbose: bool = True,
@@ -677,6 +680,10 @@ def load_and_preprocess_runs(
     - Scaling is applied after concatenation for proper percent signal calculation
     - Device strategy is automatically determined based on data size vs GPU memory
     """
+    import torch
+
+    if device is None:
+        device = torch.device("cpu")
     try:
         from fastfuncstuff.io.afni import (
             _peek_run_length,
@@ -998,6 +1005,8 @@ def restrict_voxels(
 
     Returns ``(data, mask, mask_flat, n_voxels)``.
     """
+    import torch
+
     keep_np = keep.detach().cpu().numpy().astype(bool)
     n_full = int(np.prod(volume_shape))
 
@@ -1041,6 +1050,8 @@ def find_constant_voxels(
     Worse, they score R²=1: SS_res and SS_tot are both 0, and the 1e-10 floor on
     SS_tot turns ``1 - 0/0`` into a perfect fit. Drop them, don't model them.
     """
+    import torch
+
     n_voxels, n_timepoints = data.shape
     valid = torch.ones(n_voxels, dtype=torch.bool, device=data.device)
     for run_idx in range(len(run_starts)):
@@ -1064,6 +1075,8 @@ def compute_automask_from_data(
     The mean is taken over run 1 only — enough signal to find the brain, and it
     avoids materialising the whole timeseries mean for long concatenations.
     """
+    import torch
+
     from fastfuncstuff.processing.mask import automask as _automask
 
     end_tp = run_starts[1] if len(run_starts) > 1 else data.shape[1]
@@ -1096,6 +1109,8 @@ def apply_automask(
 
     Returns ``(data, mask, mask_flat, n_voxels)`` like :func:`restrict_voxels`.
     """
+    import torch
+
     auto_flat = compute_automask_from_data(
         data, run_starts, volume_shape, mask_flat, dilate_extra, verbose
     )
@@ -1130,6 +1145,8 @@ def hrf_library_path(prefix: str) -> Path:
 def is_pair_library(prefix: str) -> bool:
     """Whether *prefix*'s saved library is an ffs_hrftdv early/late pair set
     (``(E, 2, n_t)``). A missing sidecar is not one; the loader reports it."""
+    import torch
+
     sidecar = hrf_library_path(prefix)
     if not sidecar.exists():
         return False
@@ -1142,6 +1159,8 @@ def _resample_hrf_curves(curves: torch.Tensor, src_dt: float, dst_dt: float) -> 
 
     Linear interpolation, applied once, straight from the stored samples.
     """
+    import torch
+
     src = curves.detach().cpu().double().numpy()
     t_src = np.arange(src.shape[1]) * float(src_dt)
     n_dst = int(round((src.shape[1] - 1) * float(src_dt) / float(dst_dt))) + 1
@@ -1196,6 +1215,8 @@ def load_hrfopt_library(
     builds those designs passes ``pairs=True``; anyone else would fit the pair
     as one curve, so the library is refused rather than flattened.
     """
+    import torch
+
     from fastfuncstuff.design.hrf import get_hrf_library
 
     sidecar = hrf_library_path(prefix)
@@ -1331,6 +1352,8 @@ def load_hrf_index_for_input(prefix: str, header, mask: np.ndarray | None = None
     prefix leaves exactly that pair on disk.  Unassigned voxels come back as -1;
     :func:`load_hrfopt_library` gives them a curve once the library is known.
     """
+    import torch
+
     from fastfuncstuff.glm.ridge import load_hrf_indices
     from fastfuncstuff.io.afni import load_nifti
     from fastfuncstuff.io.gifti import surface_meta
@@ -1388,6 +1411,8 @@ def save_volume_nifti(
     header : nibabel header, optional
         NIfTI header to preserve (AFNI space/view info, etc.).
     """
+    import torch
+
     from fastfuncstuff.io.afni import save_nifti
 
     # Convert to numpy if tensor
@@ -1434,6 +1459,8 @@ def save_r2_ceiling_stack(
     Used by ffs_denoise, ffs_ridge, ffs_hrfopt, ffs_reml and ffs_denoisatorial so
     the family's outputs can be read the same way and compared to each other.
     """
+    import torch
+
     from fastfuncstuff.io.afni import save_nifti
 
     volumes: list[np.ndarray] = []
@@ -1494,6 +1521,8 @@ def save_4d_nifti(
         Per-volume labels. Worth passing whenever the fourth axis is not time --
         an unlabelled stack of parameter maps is unreadable in a viewer.
     """
+    import torch
+
     from fastfuncstuff.io.afni import save_nifti
 
     # Convert to numpy if tensor
@@ -2343,6 +2372,8 @@ def roi_mask_on_data_rows(
     ``mask_flat`` is the analysis's own voxel selection; the returned mask is in
     that domain, which is the only one the per-voxel tensors live in.
     """
+    import torch
+
     from fastfuncstuff.denoise.tissue_comps import reference_grid, tissue_mask_on_grid
 
     if not Path(path).exists():
@@ -2414,6 +2445,8 @@ def xmat_nuisance_per_run(
 ) -> list[torch.Tensor]:
     """Each run's own nuisance columns from a loaded xmat: the non-stimulus columns that are
     nonzero inside the run (its polynomials and whatever -ortvec the spec compiled in)."""
+    import torch
+
     X = np.asarray(design_info["matrix"])
     T = X.shape[0]
     stim = set()
@@ -2592,6 +2625,8 @@ def append_nuisance_blocks(
     ``compute_qr_projectors`` drops the all-zero padding anyway, and the
     block-diagonal builders downstream assume a rectangular stack.
     """
+    import torch
+
     n_runs = len(run_starts)
     for run_idx in range(n_runs):
         start_tp = run_starts[run_idx]
@@ -2640,6 +2675,8 @@ def assemble_per_run_nuisance(
     a non-zero-mean ortvec column from fighting the polort intercept and
     making the design rank-degenerate.
     """
+    import torch
+
     from fastfuncstuff.glm.core import construct_polynomial_matrix
 
     n_runs = len(run_starts)
@@ -2770,6 +2807,8 @@ def build_nuisance_per_run(
     keep working unchanged; the conversion is silent.
     """
     # Funnel legacy inputs into NuisanceBlocks; pre-built blocks pass through.
+    import torch
+
     all_blocks: list[NuisanceBlock] = list(blocks) if blocks else []
     if ortvec_files is not None:
         for filepath, label in ortvec_files:
@@ -2879,6 +2918,8 @@ def build_nuisance_block_diag(
         that run), per-run demeaned. So 6 runs × 3 PCs → 18 block-diagonal
         columns, not 3 shared ones.
     """
+    import torch
+
     from fastfuncstuff.glm.core import construct_polynomial_matrix
 
     n_runs = len(run_starts)
@@ -3640,6 +3681,8 @@ def parse_device_arg(
     -----
     This is the canonical device parser used by all CLI tools.
     """
+    import torch
+
     if not device_spec or device_spec.lower() == "auto":
         from .utils import get_device
 
@@ -4403,6 +4446,8 @@ def blur_masked_data(
     Returns a new tensor on the same device and dtype as ``data``; the input is
     untouched, since the caller still needs it for the final fit.
     """
+    import torch
+
     from fastfuncstuff.utils import gaussian_blur_3d
 
     n_voxels, n_timepoints = data.shape
@@ -4765,6 +4810,8 @@ def _fir_family_design(
     the next run and each condition gets its own columns.  ``n_basis`` is the
     column count per condition (see :func:`fir_lag_times`).
     """
+    import torch
+
     from fastfuncstuff.design.builder import build_per_run_task_designs
     from fastfuncstuff.design.matrices import run_lengths_from_starts
 
@@ -4907,6 +4954,8 @@ def build_task_design_from_args(
         If required parameters are missing or invalid
     """
     import sys
+
+    import torch
 
     from fastfuncstuff.design.hrf import get_hrf_library, get_spmg1_hrf
     from fastfuncstuff.design.matrices import build_task_design
@@ -5369,6 +5418,7 @@ def run_batch_jobs(
     """
     import os
 
+    import torch
     from tqdm import tqdm
 
     from fastfuncstuff.io.afni import _history_commandline, deferred_writes, history_commandline
@@ -6090,6 +6140,8 @@ def build_warp_movie_recorder(
     unless ``own_grid`` says they stay on their own and every capture carries the matrix
     that reaches them (allineate). With no base the first source sets the cuts.
     """
+    import torch
+
     if getattr(args, "movie", None) is None:
         return None
     from fastfuncstuff.viz.slices import build_slice_planes, center_of_mass_ras
@@ -6204,6 +6256,8 @@ def run_with_preallineate(
     """
     import copy
     import shlex
+
+    import torch
 
     from fastfuncstuff.cli.allineate import _dispatch_run as allineate_dispatch
     from fastfuncstuff.cli.allineate import parse_args as allineate_parse

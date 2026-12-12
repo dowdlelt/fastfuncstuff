@@ -18,17 +18,34 @@ Vu AT, Gallant JL (2015). Using a novel source-localized phase regressor
     category area localization in BOLD fMRI. Front Neurosci 9:411.
 """
 
-from fastfuncstuff.phasereg.core import PhaseRegResult, phase_regress
-from fastfuncstuff.phasereg.deming import deming_regression, ols_regression
-from fastfuncstuff.phasereg.noise import estimate_variance_ratio
-from fastfuncstuff.phasereg.spr import build_neighbor_index, select_phase_donor
+from __future__ import annotations
 
-__all__ = [
-    "PhaseRegResult",
-    "phase_regress",
-    "deming_regression",
-    "ols_regression",
-    "estimate_variance_ratio",
-    "build_neighbor_index",
-    "select_phase_donor",
-]
+from typing import TYPE_CHECKING
+
+from fastfuncstuff._lazy import lazy_getattr
+
+_LAZY: dict[str, str] = {
+    "PhaseRegResult": ".core",
+    "phase_regress": ".core",
+    "deming_regression": ".deming",
+    "ols_regression": ".deming",
+    "estimate_variance_ratio": ".noise",
+    "build_neighbor_index": ".spr",
+    "select_phase_donor": ".spr",
+}
+
+if TYPE_CHECKING:
+    from fastfuncstuff.phasereg.core import PhaseRegResult, phase_regress
+    from fastfuncstuff.phasereg.deming import deming_regression, ols_regression
+    from fastfuncstuff.phasereg.noise import estimate_variance_ratio
+    from fastfuncstuff.phasereg.spr import build_neighbor_index, select_phase_donor
+
+__all__ = list(_LAZY)
+
+
+def __getattr__(name: str):
+    return lazy_getattr(__name__, globals(), _LAZY, name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY))
