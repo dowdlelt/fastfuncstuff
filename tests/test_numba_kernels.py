@@ -390,3 +390,122 @@ def test_numba_section_leaves_torch_thread_count_alone():
         assert torch.get_num_threads() == 1
     finally:
         torch.set_num_threads(before)
+
+
+def test_segment_vel2mom_and_cg_match_torch():
+    """Fused CPU vel2mom stencil and in-place PCG match the PyTorch tap reference."""
+    from fastfuncstuff.processing.numba_kernels import (
+        segment_cg_solve_cpu,
+        warp_prior_grad_cpu,
+    )
+    from fastfuncstuff.processing.segment import (
+        _cg_solve,
+        _dct_precond,
+        _warp_prior_grad_taps,
+        spm_vel2mom_weights,
+    )
+
+    g = torch.Generator().manual_seed(42)
+    reg = (0.001, 0.01, 0.1, 0.01, 0.04)
+    vox = (3.0, 2.5, 3.5)
+    for shape in [(1, 1, 1), (2, 2, 2), (6, 8, 7)]:
+        f = torch.randn(*shape, 3, dtype=torch.float64, generator=g)
+        w = spm_vel2mom_weights(reg, vox, (shape[2], shape[1], shape[0]))
+        ref = _warp_prior_grad_taps(f, reg, vox)
+        got = warp_prior_grad_cpu(f, w)
+        torch.testing.assert_close(got, ref, rtol=1e-13, atol=1e-13)
+
+    # Full PCG solve including PE-axis projection and non-unit sk.
+    shape = (6, 7, 8)
+    sk = (3, 2, 3)
+    sk_t = torch.tensor(sk, dtype=torch.float64)
+    beta = torch.randn(*shape, 3, dtype=torch.float64, generator=g)
+    g_data = torch.randn(*shape, 3, dtype=torch.float64, generator=g)
+    w = spm_vel2mom_weights(reg, vox, (shape[2], shape[1], shape[0]))
+    shift = g_data.pow(2).mean(dim=(0, 1, 2)).clamp_min(1e-6)
+    pre = _dct_precond(
+        reg,
+        vox,
+        shape,
+        shift,
+        sym_scale=1.0 / (sk_t * sk_t),
+        device=torch.device("cpu"),
+        dtype=torch.float64,
+    )
+    for pe_axis in (None, 1):
+        b_in = beta.clone()
+        gd_in = g_data.clone()
+        if pe_axis is not None:
+            for c in range(3):
+                if c != pe_axis:
+                    b_in[..., c] = 0.0
+                    gd_in[..., c] = 0.0
+
+        def apply_ref(pv, _gd=gd_in, _pe=pe_axis):
+            ap = (
+                _gd * (_gd * pv).sum(dim=-1, keepdim=True)
+                + _warp_prior_grad_taps(pv / sk_t, reg, vox) / sk_t
+            )
+            if _pe is not None:
+                for c in range(3):
+                    if c != _pe:
+                        ap[..., c] = 0.0
+            return ap
+
+        def pre_fn(r, _pe=pe_axis):
+            z = pre(r)
+            if _pe is not None:
+                for c in range(3):
+                    if c != _pe:
+                        z[..., c] = 0.0
+            return z
+
+        ref_x = _cg_solve(b_in, apply_ref, 8, pre_fn)
+        got_x = segment_cg_solve_cpu(b_in, gd_in, w, sk, pe_axis, 8, pre_fn)
+        torch.testing.assert_close(got_x, ref_x, rtol=1e-10, atol=1e-10)
+
+
+def test_segment_bspline2_grad_and_gmm_1ch_match_torch():
+    """Fused CPU B-spline2 coordinate grads and 1-ch GMM E-step match eager PyTorch."""
+    from fastfuncstuff.processing.numba_kernels import gmm_responsibilities_1ch_cpu
+    from fastfuncstuff.processing.segment import (
+        bspline2_interpolate_multi,
+        gaussian_log_density,
+    )
+
+    g = torch.Generator().manual_seed(7)
+    vol = torch.randn(6, 9, 10, 11, dtype=torch.float64, generator=g)
+    x = torch.rand(400, dtype=torch.float64, generator=g) * 12.0 - 1.0
+    y = torch.rand(400, dtype=torch.float64, generator=g) * 11.0 - 1.0
+    z = torch.rand(400, dtype=torch.float64, generator=g) * 10.0 - 1.0
+    w = torch.randn(400, 6, dtype=torch.float64, generator=g)
+
+    vol_r = vol.clone().requires_grad_(True)
+    x1, y1, z1 = (t.clone().requires_grad_(True) for t in (x, y, z))
+    out_ref = bspline2_interpolate_multi(vol_r, x1, y1, z1)
+    (out_ref * w).sum().backward()
+
+    x2, y2, z2 = (t.clone().requires_grad_(True) for t in (x, y, z))
+    out_got = bspline2_interpolate_multi(vol, x2, y2, z2)
+    (out_got * w).sum().backward()
+
+    torch.testing.assert_close(out_got, out_ref, rtol=1e-13, atol=1e-13)
+    torch.testing.assert_close(x2.grad, x1.grad, rtol=1e-13, atol=1e-13)
+    torch.testing.assert_close(y2.grad, y1.grad, rtol=1e-13, atol=1e-13)
+    torch.testing.assert_close(z2.grad, z1.grad, rtol=1e-13, atol=1e-13)
+
+    # 1-channel GMM E-step
+    corrected = torch.randn(500, 1, dtype=torch.float32, generator=g) * 20.0 + 100.0
+    prior = torch.softmax(torch.randn(500, 6, dtype=torch.float32, generator=g), dim=1)
+    means = torch.linspace(40.0, 160.0, 12, dtype=torch.float64)[None, :]
+    covs = torch.full((1, 1, 12), 25.0, dtype=torch.float64)
+    mix = torch.full((12,), 0.5, dtype=torch.float64)
+    tissue_of = torch.tensor([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5], dtype=torch.long)
+
+    log_gauss = gaussian_log_density(corrected, means, covs, mix)
+    log_dens = log_gauss + torch.log(prior[:, tissue_of].clamp_min(1e-40))
+    ref_ll = torch.logsumexp(log_dens, dim=1)
+    ref_resp = torch.exp(log_dens - ref_ll[:, None])
+    got_resp, got_ll = gmm_responsibilities_1ch_cpu(corrected, prior, means, covs, mix, tissue_of)
+    torch.testing.assert_close(got_resp, ref_resp, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(got_ll, ref_ll, rtol=1e-5, atol=1e-5)

@@ -158,6 +158,17 @@ def gmm_responsibilities(
         resp: (n_vox, n_gauss) responsibilities (rows sum to 1).
         loglik: (n_vox,) data log-likelihood ``log Σ_k unnormalised-density``.
     """
+    if (
+        corrected.device.type == "cpu"
+        and corrected.shape[1] == 1
+        and not (
+            torch.is_grad_enabled()
+            and any(t.requires_grad for t in (corrected, prior, means, covs, mix))
+        )
+    ):
+        from fastfuncstuff.processing.numba_kernels import gmm_responsibilities_1ch_cpu
+
+        return gmm_responsibilities_1ch_cpu(corrected, prior, means, covs, mix, tissue_of)
     prior = prior.to(corrected.dtype)
     log_gauss = gaussian_log_density(corrected, means, covs, mix)  # (n_vox, n_gauss)
     log_dens = log_gauss + torch.log(prior[:, tissue_of].clamp_min(1e-40))
@@ -180,6 +191,14 @@ def gaussian_log_density(corrected: Tensor, means: Tensor, covs: Tensor, mix: Te
     """
     wdt = corrected.dtype
     n_chan = corrected.shape[1]
+    if n_chan == 1:
+        # Scalar fast path (99% of runs): skip batched Cholesky/inverse/einsum overhead.
+        var = covs[0, 0].to(torch.float64)
+        logdet = torch.log(var).to(wdt)
+        inv_var = (1.0 / var).to(wdt)
+        diff = corrected - means.to(wdt)  # (n_vox, n_gauss)
+        maha = diff * diff * inv_var[None, :]
+        return torch.log(mix.to(wdt).clamp_min(1e-40)) - 0.5 * (_LOG_2PI + logdet + maha)
     # log N(y; mean, cov) = -n_chan/2·log2π - 1/2·log|cov| - 1/2·(y-mean)' cov⁻¹ (y-mean).
     # Batch the tiny per-Gaussian factorisations (covs are n_chan×n_chan, n_chan small)
     # into ONE call each — a Python loop of 1×1 Cholesky/triangular-solves was pure
@@ -469,6 +488,30 @@ def _numba_bspline_ok(volume: Tensor, *coords: Tensor) -> bool:
     )
 
 
+class _BSpline2SampleCPU(torch.autograd.Function):
+    """Fused CPU degree-2 B-spline sampler with analytic coordinate gradients."""
+
+    @staticmethod
+    def forward(ctx, volume: Tensor, x: Tensor, y: Tensor, z: Tensor) -> Tensor:
+        from fastfuncstuff.processing.numba_kernels import bspline2_sample_and_grad_cpu
+
+        val, gx, gy, gz = bspline2_sample_and_grad_cpu(volume, x, y, z)
+        ctx.save_for_backward(gx, gy, gz)
+        ctx.coord_dtypes = (x.dtype, y.dtype, z.dtype)
+        return val
+
+    @staticmethod
+    def backward(ctx, *grad_outputs: Tensor):
+        grad_out = grad_outputs[0]
+        gx, gy, gz = ctx.saved_tensors
+        dx_dt, dy_dt, dz_dt = ctx.coord_dtypes
+        g = grad_out.to(gx.dtype)
+        grad_x = (g * gx).sum(dim=1).to(dx_dt)
+        grad_y = (g * gy).sum(dim=1).to(dy_dt)
+        grad_z = (g * gz).sum(dim=1).to(dz_dt)
+        return None, grad_x, grad_y, grad_z
+
+
 def bspline2_interpolate_multi(volume: Tensor, x: Tensor, y: Tensor, z: Tensor) -> Tensor:
     """Degree-2 B-spline sampling of a ``(C, nz, ny, nx)`` volume — SPM's TPM kernel.
 
@@ -507,6 +550,13 @@ def bspline2_interpolate_multi(volume: Tensor, x: Tensor, y: Tensor, z: Tensor) 
         from fastfuncstuff.processing.numba_kernels import bspline_sample_cpu
 
         return bspline_sample_cpu(volume, x, y, z, 2)
+    if (
+        volume.device.type == "cpu"
+        and not volume.requires_grad
+        and torch.is_grad_enabled()
+        and any(t.requires_grad for t in (x, y, z))
+    ):
+        return _BSpline2SampleCPU.apply(volume, x, y, z)
     n_chan, nz, ny, nx = volume.shape
     dt = volume.dtype
     flat = volume.reshape(n_chan, -1)
@@ -1029,11 +1079,18 @@ def warp_prior_grad(
 ) -> Tensor:
     """``L·field`` -- SPM's ``spm_diffeo('vel2mom')``; see :func:`_warp_prior_grad_taps`.
 
-    On CUDA, with no autograd graph to preserve, the operator is replayed from a captured
-    CUDA graph (launch-bound otherwise); everywhere else it runs the tap form eagerly.
+    On CPU without autograd, runs a single-pass fused Numba stencil with zero padding
+    allocations. On CUDA without autograd, replays a captured CUDA graph. Otherwise runs
+    the tap form eagerly.
     """
     if _all_zero(reg):
         return torch.zeros_like(field)
+    if field.device.type == "cpu" and not (torch.is_grad_enabled() and field.requires_grad):
+        from fastfuncstuff.processing.numba_kernels import warp_prior_grad_cpu
+
+        gz, gy, gx = field.shape[:3]
+        w = spm_vel2mom_weights(reg, vox, (gx, gy, gz))
+        return warp_prior_grad_cpu(field, w)
     if field.is_cuda and not field.requires_grad:
         out = _warp_prior_grad_graphed(field, reg, vox)
         if out is not None:
@@ -1243,23 +1300,38 @@ def warp_prior_symbol(
     return torch.stack(out, dim=0).to(dtype)
 
 
+_DCT_MAT_CACHE: dict[tuple[int, str, torch.dtype], Tensor] = {}
+
+
 def _dct_matrix(n: int, device: torch.device, dtype: torch.dtype) -> Tensor:
-    """Orthonormal DCT-II matrix ``(n, n)``. Small enough that an explicit matmul beats
-    the FFT reindexing tricks, and leaves nothing to get subtly wrong."""
+    """Orthonormal DCT-II matrix ``(n, n)``, cached per ``(n, device, dtype)``."""
+    key = (n, str(device), dtype)
+    cached = _DCT_MAT_CACHE.get(key)
+    if cached is not None:
+        return cached
     k = torch.arange(n, device=device, dtype=torch.float64)[:, None]
     i = torch.arange(n, device=device, dtype=torch.float64)[None, :]
     m = torch.cos(torch.pi * k * (2.0 * i + 1.0) / (2.0 * n)) * ((2.0 / n) ** 0.5)
     m[0] = (1.0 / n) ** 0.5
-    return m.to(dtype)
+    out = m.to(dtype).contiguous()
+    if len(_DCT_MAT_CACHE) > 64:
+        _DCT_MAT_CACHE.clear()
+    _DCT_MAT_CACHE[key] = out
+    return out
 
 
 def _dct3(x: Tensor, mats: tuple[Tensor, Tensor, Tensor], *, inverse: bool) -> Tensor:
     """Separable orthonormal DCT-II (or its transpose, DCT-III) over the last three axes
-    of a ``(3, gz, gy, gx)`` stack."""
-    for axis, m in zip((1, 2, 3), mats, strict=True):
-        mm = m.T if inverse else m
-        x = torch.movedim(torch.matmul(mm, torch.movedim(x, axis, -2)), -2, axis)
-    return x
+    of a ``(3, gz, gy, gx)`` stack via zero-copy contiguous batched GEMMs."""
+    mz, my, mx = mats
+    c, gz, gy, gx = x.shape
+    if inverse:
+        y = torch.matmul(x.reshape(c * gz * gy, gx), mx).reshape(c * gz, gy, gx)
+        y = torch.matmul(my.T, y).reshape(c, gz, gy * gx)
+        return torch.matmul(mz.T, y).reshape(c, gz, gy, gx)
+    y = torch.matmul(x.reshape(c * gz * gy, gx), mx.T).reshape(c * gz, gy, gx)
+    y = torch.matmul(my, y).reshape(c, gz, gy * gx)
+    return torch.matmul(mz, y).reshape(c, gz, gy, gx)
 
 
 def _dct_precond(
@@ -1293,6 +1365,22 @@ def _dct_precond(
     if sym_scale is not None:
         sym = sym * sym_scale.reshape(3, 1, 1, 1).to(dtype)
     inv = 1.0 / (sym + shift.reshape(3, 1, 1, 1).to(dtype)).clamp_min(1e-20)
+    if device.type == "cpu":
+        import numpy as np
+        from scipy.fft import dctn, idctn
+
+        inv_np = np.ascontiguousarray(inv.permute(1, 2, 3, 0).numpy())
+        workers = max(1, torch.get_num_threads())
+
+        def apply_cpu(r: Tensor) -> Tensor:
+            arr = np.ascontiguousarray(r.detach().numpy())
+            y = dctn(arr, axes=(0, 1, 2), type=2, norm="ortho", workers=workers, overwrite_x=False)
+            y *= inv_np
+            out = idctn(y, axes=(0, 1, 2), type=2, norm="ortho", workers=workers, overwrite_x=True)
+            return torch.from_numpy(out)
+
+        return apply_cpu
+
     mats = tuple(_dct_matrix(n, device, dtype) for n in shape)
 
     def apply(r: Tensor) -> Tensor:
@@ -1956,10 +2044,8 @@ def fit_segment(
         warped prior is recomputed per call — no Cholesky/Mahalanobis in the warp loop.
         """
         tw = tw.detach().requires_grad_(want_grad)
-        # Accumulate the objective on the GPU and sync ONCE at the end (never in the gradient
-        # path, where the total is discarded) — a per-chunk `.item()` stalled the GPU on a
-        # host round-trip every chunk, the main cause of the GN warp's low GPU utilisation.
-        tot = torch.zeros((), device=device) if not want_grad else None
+        # Accumulate the objective on the GPU and sync ONCE at the end.
+        tot = torch.zeros((), device=device)
         for sl in _chunks():
             disp = warp_sign[sl][:, None] * tw.reshape(-1, 3)[kept_flat[sl]]
             tpm_coords = apply_affine_pts(coords[sl] + disp, vox2vox)
@@ -1972,13 +2058,11 @@ def fit_segment(
             nll = -plinalg.stable_sum(torch.log((tissue_lik[sl] * pw).sum(dim=1).clamp_min(1e-40)))
             if want_grad:
                 nll.backward()
-            elif tot is not None:
-                tot = tot + nll.detach()
+            tot = tot + nll.detach()
         if not want_grad:
-            assert tot is not None
             return tot.item()
         grad = tw.grad if tw.grad is not None else torch.zeros_like(tw)
-        return 0.0, grad.detach()
+        return tot.item(), grad.detach()
 
     def _reg_grad(field: Tensor) -> Tensor:
         """Regularisation operator ``L·field``, analytic (see :func:`warp_prior_grad`).
@@ -2326,9 +2410,10 @@ def fit_segment(
             # dp·dpᵀ (rank-1); Update = (Alpha + L)⁻¹ Beta via CG; Armijo backtracking so
             # every accepted step lowers the penalised negative log-likelihood.
             for _ in range(warp_iters):
-                _, g_data = _warp_data_term(twarp, cur_log_prior, want_grad=True)
+                data_nll, g_data = _warp_data_term(twarp, cur_log_prior, want_grad=True)
                 g_data = _pe_project(g_data)  # per-node data gradient (= -dp)
-                beta = g_data + _reg_grad(twarp)
+                reg_tw = _reg_grad(twarp)
+                beta = g_data + reg_tw
 
                 def _apply_a(pv: Tensor, _g: Tensor = g_data) -> Tensor:
                     # (Alpha + L)·p: per-node rank-1 GN Hessian dp·dpᵀ, plus L·p
@@ -2361,25 +2446,38 @@ def fit_segment(
                 )
                 # keep the constrained components identically zero inside the solve too
                 precond = (lambda r, _p=_pre: _pe_project(_p(r))) if pe_axis is not None else _pre
-                update = _pe_project(_cg_solve(beta, _apply_a, warp_cg_iters, precond))
+                if device.type == "cpu":
+                    from fastfuncstuff.processing.numba_kernels import segment_cg_solve_cpu
+
+                    gz_s, gy_s, gx_s = grid_shape
+                    w_vel = spm_vel2mom_weights(warp_reg_gn, node_vox, (gx_s, gy_s, gz_s))
+                    update = _pe_project(
+                        segment_cg_solve_cpu(
+                            beta, g_data, w_vel, sk, pe_axis, warp_cg_iters, precond
+                        )
+                    )
+                else:
+                    update = _pe_project(_cg_solve(beta, _apply_a, warp_cg_iters, precond))
                 if not torch.isfinite(update).all():
                     # A NaN/Inf update stays NaN/Inf under any Armijo scale (armijo·NaN is
                     # still NaN), so the 12-try backtracking loop below can never accept it —
                     # skip straight to "no downhill step" instead of burning it pointlessly.
                     break
-                base = _warp_objective(twarp, cur_log_prior)
-                armijo, improved = 1.0, False
+                # ½·(tw/sk)ᵀ L (tw/sk) == ½·twᵀ (L·(tw/sk) / sk) == ½·twᵀ reg_tw.
+                base = data_nll + 0.5 * plinalg.stable_sum(twarp * reg_tw).item()
+                armijo, improved, cand_obj = 1.0, False, base
                 for _ in range(12):  # backtracking line search (SPM's Armijo: 12 tries)
                     cand = (twarp - armijo * update).detach()
-                    if _warp_objective(cand, cur_log_prior) < base:
-                        twarp, improved = cand, True
+                    c_obj = _warp_objective(cand, cur_log_prior)
+                    if c_obj < base:
+                        twarp, improved, cand_obj = cand, True, c_obj
                         break
                     armijo *= 0.75
                 if not improved:
                     break  # no downhill step this EM iteration — stop refining the warp
                 # SPM breaks out of its `subit=1:3` loop once the deformation stops paying
                 # for itself (`spm_preproc8.m:852`); we only had the line-search failure.
-                if base - _warp_objective(twarp, cur_log_prior) <= tol_abs:
+                if base - cand_obj <= tol_abs:
                     break
         elif fit_warp:
             twarp = twarp.detach().requires_grad_(True)
@@ -2617,33 +2715,60 @@ def segment_apply(
         if warp_kernel != "linear"
         else twarp
     )
+    # Precompute 1-D DCT bases and contract the (x, y) axes once instead of
+    # evaluating cos() on every full-resolution voxel (~330M trig calls on a 1 mm T1).
+    bx_1d = dct_basis(torch.arange(nx, dtype=torch.float64, device=device) + 1.0, nx, nbx)
+    by_1d = dct_basis(torch.arange(ny, dtype=torch.float64, device=device) + 1.0, ny, nby)
+    bz_1d = dct_basis(torch.arange(nz, dtype=torch.float64, device=device) + 1.0, nz, nbz)
+    coef_xy = torch.einsum("cijk,xi,yj->ckyx", coef.to(torch.float64), bx_1d, by_1d)
+
+    # Precompute 1-D B-spline upsampling taps for the regular grid (12 taps vs 64).
+    if warp_kernel != "linear":
+        _, gz_w, gy_w, gx_w = warp_coeffs.shape
+        w_dt = warp_coeffs.dtype
+        ix_w, wx_w = _bspline_taps(
+            torch.arange(nx, dtype=w_dt, device=device) / sk[0], gx_w, degree=3
+        )
+        iy_w, wy_w = _bspline_taps(
+            torch.arange(ny, dtype=w_dt, device=device) / sk[1], gy_w, degree=3
+        )
+        iz_w, wz_w = _bspline_taps(
+            torch.arange(nz, dtype=w_dt, device=device) / sk[2], gz_w, degree=3
+        )
+    else:
+        ix_w = wx_w = iy_w = wy_w = iz_w = wz_w = None
+
     tpm_shape = fit.get("tpm_shape")
     bg_idx = background_class % n_tissue
     if mask_outside_tpm and tpm_shape is None and verbose:
         print("  note: fit predates the TPM field-of-view record — output masking skipped")
-    flat_idx = torch.arange(n_vox, device=device)
-    starts = range(0, n_vox, chunk)
-    if _tqdm is not None and verbose and n_vox > chunk:
-        starts = _tqdm(starts, desc="segment apply", leave=True)
-    for start in starts:
-        idx = flat_idx[start : start + chunk]
-        z = (idx // (ny * nx)).to(torch.float64)
-        y = ((idx // nx) % ny).to(torch.float64)
-        x = (idx % nx).to(torch.float64)
-        intens = vols_flat[:, idx].to(torch.float64)  # (n_chan, chunk)
+    plane = ny * nx
+    z_step = max(1, chunk // max(plane, 1))
+    z_starts = range(0, nz, z_step)
+    if _tqdm is not None and verbose and nz > z_step:
+        z_starts = _tqdm(z_starts, desc="segment apply", leave=True)
+    x_grid = torch.arange(nx, dtype=torch.float64, device=device)
+    y_grid = torch.arange(ny, dtype=torch.float64, device=device)
+    for z0 in z_starts:
+        z1 = min(z0 + z_step, nz)
+        zn = z1 - z0
+        start = z0 * plane
+        count = zn * plane
+        intens = vols_flat[:, start : start + count].to(torch.float64)  # (n_chan, count)
 
-        # per-channel bias field (SPM 1-based DCT positions)
-        bx = dct_basis(x + 1.0, nx, nbx)
-        by = dct_basis(y + 1.0, ny, nby)
-        bz = dct_basis(z + 1.0, nz, nbz)
-        bias = torch.stack(
-            [torch.exp(eval_log_bias(coef[c], bx, by, bz)) for c in range(n_chan)], dim=0
-        )  # (n_chan, chunk)
-        corrected = (intens * bias).T  # (chunk, n_chan)
+        # Separable 3-D bias evaluation for this z-slab.
+        log_bias = torch.einsum("ckyx,zk->czyx", coef_xy, bz_1d[z0:z1]).reshape(n_chan, count)
+        bias = torch.exp(log_bias)
+        corrected = (intens * bias).T  # (count, n_chan)
 
-        # upsample the deformation to these voxels (grid coords = full / sk)
-        gxp, gyp, gzp = x / sk[0], y / sk[1], z / sk[2]
+        z_1d = torch.arange(z0, z1, dtype=torch.float64, device=device)
+        z = z_1d[:, None, None].expand(zn, ny, nx).reshape(-1)
+        y = y_grid[None, :, None].expand(zn, ny, nx).reshape(-1)
+        x = x_grid[None, None, :].expand(zn, ny, nx).reshape(-1)
+
+        # Upsample the deformation to these voxels (grid coords = full / sk).
         if warp_kernel == "linear":
+            gxp, gyp, gzp = x / sk[0], y / sk[1], z / sk[2]
             disp = torch.stack(
                 [
                     trilinear_interpolate(twarp_c[c], gxp, gyp, gzp).to(torch.float64)
@@ -2651,8 +2776,35 @@ def segment_apply(
                 ],
                 dim=1,
             )
-        else:  # SPM: one degree-3 B-spline prefilter, reused across every chunk
-            disp = bspline_interpolate_multi(warp_coeffs, gxp, gyp, gzp, degree=3).to(torch.float64)
+        else:
+            # Separable 1-D cubic B-spline upsampling on the needed gz slices only.
+            assert ix_w is not None and wx_w is not None
+            assert iy_w is not None and wy_w is not None
+            assert iz_w is not None and wz_w is not None
+            iz_s = iz_w[:, z0:z1]  # (4, zn)
+            wz_s = wz_w[:, z0:z1]  # (4, zn)
+            z_need, z_inv = torch.unique(iz_s, return_inverse=True)
+            sub = warp_coeffs[:, z_need, :, :]  # (3, n_need, gy_w, gx_w)
+            vx = (
+                sub[:, :, :, ix_w[0]] * wx_w[0]
+                + sub[:, :, :, ix_w[1]] * wx_w[1]
+                + sub[:, :, :, ix_w[2]] * wx_w[2]
+                + sub[:, :, :, ix_w[3]] * wx_w[3]
+            )
+            vxy = (
+                vx[:, :, iy_w[0], :] * wy_w[0][None, None, :, None]
+                + vx[:, :, iy_w[1], :] * wy_w[1][None, None, :, None]
+                + vx[:, :, iy_w[2], :] * wy_w[2][None, None, :, None]
+                + vx[:, :, iy_w[3], :] * wy_w[3][None, None, :, None]
+            )
+            vxyz = (
+                vxy[:, z_inv[0], :, :] * wz_s[0][None, :, None, None]
+                + vxy[:, z_inv[1], :, :] * wz_s[1][None, :, None, None]
+                + vxy[:, z_inv[2], :, :] * wz_s[2][None, :, None, None]
+                + vxy[:, z_inv[3], :, :] * wz_s[3][None, :, None, None]
+            )
+            disp = vxyz.to(torch.float64).permute(1, 2, 3, 0).reshape(count, 3)
+
         coords = torch.stack([x, y, z], dim=1) + disp
         tpm_c = apply_affine_pts(coords, vox2vox)
         prior_w = weight_prior(
@@ -2661,7 +2813,7 @@ def segment_apply(
 
         resp, _ = gmm_responsibilities(corrected, prior_w, means, covs, mix, tissue_of)
         # collapse Gaussians → per-tissue posterior in one scatter (no per-Gaussian loop)
-        tpost = torch.zeros((idx.numel(), n_tissue), dtype=torch.float64, device=device)
+        tpost = torch.zeros((count, n_tissue), dtype=torch.float64, device=device)
         tpost.index_add_(1, tissue_of, resp)
         if mask_outside_tpm and tpm_shape is not None:
             # The fit refused to LEARN from these voxels; don't let the write-out CLASSIFY
@@ -2678,9 +2830,9 @@ def segment_apply(
             tpost[~inside] = 0.0
             tpost[~inside, bg_idx] = 1.0
 
-        posteriors[:, start : start + idx.numel()] = tpost.T.to(torch.float32).cpu()
-        corrected_out[:, start : start + idx.numel()] = corrected.T.to(torch.float32).cpu()
-        bias_out[:, start : start + idx.numel()] = bias.to(torch.float32).cpu()
+        posteriors[:, start : start + count] = tpost.T.to(torch.float32).cpu()
+        corrected_out[:, start : start + count] = corrected.T.to(torch.float32).cpu()
+        bias_out[:, start : start + count] = bias.to(torch.float32).cpu()
 
     posteriors = posteriors.reshape(n_tissue, nz, ny, nx)
     precleanup = posteriors.clone() if save_precleanup else None

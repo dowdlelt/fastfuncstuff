@@ -3082,3 +3082,735 @@ def lanczos3_pe_cpu(vol: Tensor, shift: Tensor, dim: int) -> Tensor:
         out.numpy().reshape(-1),
     )
     return out
+
+
+@njit(inline="always")
+def _sym_mirror(idx: int, n: int) -> int:
+    if n <= 1:
+        return 0
+    if idx < 0:
+        return -1 - idx
+    if idx >= n:
+        return 2 * n - 1 - idx
+    return idx
+
+
+@njit(parallel=True, cache=True)
+def _spm_vel2mom_kernel(
+    u,
+    out,
+    wx100,
+    wx010,
+    wx001,
+    wy100,
+    wy010,
+    wy001,
+    wz100,
+    wz010,
+    wz001,
+    lam0,
+    w110,
+    w101,
+    w011,
+    w200,
+    w020,
+    w002,
+    inv_v0,
+    inv_v1,
+    inv_v2,
+    w2,
+):
+    gz, gy, gx, _ = u.shape
+    dt = u.dtype
+    k_x = (dt.type(wx100), dt.type(wy100), dt.type(wz100))
+    k_y = (dt.type(wx010), dt.type(wy010), dt.type(wz010))
+    k_z = (dt.type(wx001), dt.type(wy001), dt.type(wz001))
+    inv_v = (dt.type(inv_v0), dt.type(inv_v1), dt.type(inv_v2))
+    lam0_t = dt.type(lam0)
+    w110_t = dt.type(w110)
+    w101_t = dt.type(w101)
+    w011_t = dt.type(w011)
+    w200_t = dt.type(w200)
+    w020_t = dt.type(w020)
+    w002_t = dt.type(w002)
+    w2_t = dt.type(w2)
+    has_110 = w110 != 0.0
+    has_101 = w101 != 0.0
+    has_011 = w011 != 0.0
+    has_200 = w200 != 0.0
+    has_020 = w020 != 0.0
+    has_002 = w002 != 0.0
+    has_w2 = w2 != 0.0
+
+    for z in prange(gz):  # ty: ignore[not-iterable]
+        zm1 = _sym_mirror(z - 1, gz)
+        zp1 = _sym_mirror(z + 1, gz)
+        zm2 = _sym_mirror(z - 2, gz)
+        zp2 = _sym_mirror(z + 2, gz)
+        hz_m = z > 0
+        hz_p = z + 1 < gz
+        for y in range(gy):
+            ym1 = _sym_mirror(y - 1, gy)
+            yp1 = _sym_mirror(y + 1, gy)
+            ym2 = _sym_mirror(y - 2, gy)
+            yp2 = _sym_mirror(y + 2, gy)
+            hy_m = y > 0
+            hy_p = y + 1 < gy
+            for x in range(gx):
+                xm1 = _sym_mirror(x - 1, gx)
+                xp1 = _sym_mirror(x + 1, gx)
+                xm2 = _sym_mirror(x - 2, gx)
+                xp2 = _sym_mirror(x + 2, gx)
+                hx_m = x > 0
+                hx_p = x + 1 < gx
+
+                for c in range(3):
+                    ctr = u[z, y, x, c]
+                    g = (
+                        k_x[c] * ((u[z, y, xm1, c] - ctr) + (u[z, y, xp1, c] - ctr))
+                        + k_y[c] * ((u[z, ym1, x, c] - ctr) + (u[z, yp1, x, c] - ctr))
+                        + k_z[c] * ((u[zm1, y, x, c] - ctr) + (u[zp1, y, x, c] - ctr))
+                    )
+                    iso = lam0_t * ctr
+                    if has_110:
+                        iso += w110_t * (
+                            (u[z, ym1, xm1, c] - ctr)
+                            + (u[z, ym1, xp1, c] - ctr)
+                            + (u[z, yp1, xm1, c] - ctr)
+                            + (u[z, yp1, xp1, c] - ctr)
+                        )
+                    if has_101:
+                        iso += w101_t * (
+                            (u[zm1, y, xm1, c] - ctr)
+                            + (u[zm1, y, xp1, c] - ctr)
+                            + (u[zp1, y, xm1, c] - ctr)
+                            + (u[zp1, y, xp1, c] - ctr)
+                        )
+                    if has_011:
+                        iso += w011_t * (
+                            (u[zm1, ym1, x, c] - ctr)
+                            + (u[zm1, yp1, x, c] - ctr)
+                            + (u[zp1, ym1, x, c] - ctr)
+                            + (u[zp1, yp1, x, c] - ctr)
+                        )
+                    if has_200:
+                        iso += w200_t * ((u[z, y, xm2, c] - ctr) + (u[z, y, xp2, c] - ctr))
+                    if has_020:
+                        iso += w020_t * ((u[z, ym2, x, c] - ctr) + (u[z, yp2, x, c] - ctr))
+                    if has_002:
+                        iso += w002_t * ((u[zm2, y, x, c] - ctr) + (u[zp2, y, x, c] - ctr))
+                    g += iso * inv_v[c]
+
+                    if has_w2:
+                        cross = dt.type(0.0)
+                        if c == 0:
+                            # partner y (1): (x+1,y-1) - (x+1,y+1) + (x-1,y+1) - (x-1,y-1)
+                            if hx_p and hy_m:
+                                cross += u[z, y - 1, x + 1, 1]
+                            if hx_p and hy_p:
+                                cross -= u[z, y + 1, x + 1, 1]
+                            if hx_m and hy_p:
+                                cross += u[z, y + 1, x - 1, 1]
+                            if hx_m and hy_m:
+                                cross -= u[z, y - 1, x - 1, 1]
+                            # partner z (2): (x+1,z-1) - (x+1,z+1) + (x-1,z+1) - (x-1,z-1)
+                            if hx_p and hz_m:
+                                cross += u[z - 1, y, x + 1, 2]
+                            if hx_p and hz_p:
+                                cross -= u[z + 1, y, x + 1, 2]
+                            if hx_m and hz_p:
+                                cross += u[z + 1, y, x - 1, 2]
+                            if hx_m and hz_m:
+                                cross -= u[z - 1, y, x - 1, 2]
+                        elif c == 1:
+                            # partner x (0): (y+1,x-1) - (y+1,x+1) + (y-1,x+1) - (y-1,x-1)
+                            if hy_p and hx_m:
+                                cross += u[z, y + 1, x - 1, 0]
+                            if hy_p and hx_p:
+                                cross -= u[z, y + 1, x + 1, 0]
+                            if hy_m and hx_p:
+                                cross += u[z, y - 1, x + 1, 0]
+                            if hy_m and hx_m:
+                                cross -= u[z, y - 1, x - 1, 0]
+                            # partner z (2): (y+1,z-1) - (y+1,z+1) + (y-1,z+1) - (y-1,z-1)
+                            if hy_p and hz_m:
+                                cross += u[z - 1, y + 1, x, 2]
+                            if hy_p and hz_p:
+                                cross -= u[z + 1, y + 1, x, 2]
+                            if hy_m and hz_p:
+                                cross += u[z + 1, y - 1, x, 2]
+                            if hy_m and hz_m:
+                                cross -= u[z - 1, y - 1, x, 2]
+                        else:
+                            # partner x (0): (z+1,x-1) - (z+1,x+1) + (z-1,x+1) - (z-1,x-1)
+                            if hz_p and hx_m:
+                                cross += u[z + 1, y, x - 1, 0]
+                            if hz_p and hx_p:
+                                cross -= u[z + 1, y, x + 1, 0]
+                            if hz_m and hx_p:
+                                cross += u[z - 1, y, x + 1, 0]
+                            if hz_m and hx_m:
+                                cross -= u[z - 1, y, x - 1, 0]
+                            # partner y (1): (z+1,y-1) - (z+1,y+1) + (z-1,y+1) - (z-1,y-1)
+                            if hz_p and hy_m:
+                                cross += u[z + 1, y - 1, x, 1]
+                            if hz_p and hy_p:
+                                cross -= u[z + 1, y + 1, x, 1]
+                            if hz_m and hy_p:
+                                cross += u[z - 1, y + 1, x, 1]
+                            if hz_m and hy_m:
+                                cross -= u[z - 1, y - 1, x, 1]
+                        g += w2_t * cross
+                    out[z, y, x, c] = g
+
+
+def warp_prior_grad_cpu(field: Tensor, w: dict[str, float]) -> Tensor:
+    """Fused single-pass CPU stencil for ``segment.warp_prior_grad`` (``spm_diffeo('vel2mom')``)."""
+    u = np.ascontiguousarray(field.detach().numpy())
+    out = np.empty_like(u)
+    _with_threads(
+        _spm_vel2mom_kernel,
+        u,
+        out,
+        w["wx100"],
+        w["wx010"],
+        w["wx001"],
+        w["wy100"],
+        w["wy010"],
+        w["wy001"],
+        w["wz100"],
+        w["wz010"],
+        w["wz001"],
+        w["lam0"],
+        w["w110"],
+        w["w101"],
+        w["w011"],
+        w["w200"],
+        w["w020"],
+        w["w002"],
+        1.0 / w["v0"],
+        1.0 / w["v1"],
+        1.0 / w["v2"],
+        w["w2"],
+    )
+    return torch.from_numpy(out)
+
+
+@njit(parallel=True, cache=True)
+def _bspline2_sample_and_grad_kernel(vol, x, y, z, out_val, out_gx, out_gy, out_gz):
+    n_chan, nz, ny, nx = vol.shape
+    n = x.shape[0]
+    n_blk = (n + 4095) // 4096
+    for b in prange(n_blk):  # ty: ignore[not-iterable]
+        for m in range(b * 4096, min(n, (b + 1) * 4096)):
+            tx = x[m]
+            cx = int(math.floor(tx + 0.5))
+            dx = tx - cx
+            ix0 = min(nx - 1, max(0, cx - 1))
+            ix1 = min(nx - 1, max(0, cx))
+            ix2 = min(nx - 1, max(0, cx + 1))
+            wx0 = 0.5 * (0.5 - dx) * (0.5 - dx)
+            wx1 = 0.75 - dx * dx
+            wx2 = 0.5 * (0.5 + dx) * (0.5 + dx)
+            dwx0 = dx - 0.5
+            dwx1 = -2.0 * dx
+            dwx2 = dx + 0.5
+
+            ty = y[m]
+            cy = int(math.floor(ty + 0.5))
+            dy = ty - cy
+            iy0 = min(ny - 1, max(0, cy - 1))
+            iy1 = min(ny - 1, max(0, cy))
+            iy2 = min(ny - 1, max(0, cy + 1))
+            wy0 = 0.5 * (0.5 - dy) * (0.5 - dy)
+            wy1 = 0.75 - dy * dy
+            wy2 = 0.5 * (0.5 + dy) * (0.5 + dy)
+            dwy0 = dy - 0.5
+            dwy1 = -2.0 * dy
+            dwy2 = dy + 0.5
+
+            tz = z[m]
+            cz = int(math.floor(tz + 0.5))
+            dz = tz - cz
+            iz0 = min(nz - 1, max(0, cz - 1))
+            iz1 = min(nz - 1, max(0, cz))
+            iz2 = min(nz - 1, max(0, cz + 1))
+            wz0 = 0.5 * (0.5 - dz) * (0.5 - dz)
+            wz1 = 0.75 - dz * dz
+            wz2 = 0.5 * (0.5 + dz) * (0.5 + dz)
+            dwz0 = dz - 0.5
+            dwz1 = -2.0 * dz
+            dwz2 = dz + 0.5
+
+            for c in range(n_chan):
+                # Slice z0
+                r00 = vol[c, iz0, iy0]
+                sx00 = r00[ix0] * wx0 + r00[ix1] * wx1 + r00[ix2] * wx2
+                dsx00 = r00[ix0] * dwx0 + r00[ix1] * dwx1 + r00[ix2] * dwx2
+                r01 = vol[c, iz0, iy1]
+                sx01 = r01[ix0] * wx0 + r01[ix1] * wx1 + r01[ix2] * wx2
+                dsx01 = r01[ix0] * dwx0 + r01[ix1] * dwx1 + r01[ix2] * dwx2
+                r02 = vol[c, iz0, iy2]
+                sx02 = r02[ix0] * wx0 + r02[ix1] * wx1 + r02[ix2] * wx2
+                dsx02 = r02[ix0] * dwx0 + r02[ix1] * dwx1 + r02[ix2] * dwx2
+                v0 = wy0 * sx00 + wy1 * sx01 + wy2 * sx02
+                gx0 = wy0 * dsx00 + wy1 * dsx01 + wy2 * dsx02
+                gy0 = dwy0 * sx00 + dwy1 * sx01 + dwy2 * sx02
+
+                # Slice z1
+                r10 = vol[c, iz1, iy0]
+                sx10 = r10[ix0] * wx0 + r10[ix1] * wx1 + r10[ix2] * wx2
+                dsx10 = r10[ix0] * dwx0 + r10[ix1] * dwx1 + r10[ix2] * dwx2
+                r11 = vol[c, iz1, iy1]
+                sx11 = r11[ix0] * wx0 + r11[ix1] * wx1 + r11[ix2] * wx2
+                dsx11 = r11[ix0] * dwx0 + r11[ix1] * dwx1 + r11[ix2] * dwx2
+                r12 = vol[c, iz1, iy2]
+                sx12 = r12[ix0] * wx0 + r12[ix1] * wx1 + r12[ix2] * wx2
+                dsx12 = r12[ix0] * dwx0 + r12[ix1] * dwx1 + r12[ix2] * dwx2
+                v1 = wy0 * sx10 + wy1 * sx11 + wy2 * sx12
+                gx1 = wy0 * dsx10 + wy1 * dsx11 + wy2 * dsx12
+                gy1 = dwy0 * sx10 + dwy1 * sx11 + dwy2 * sx12
+
+                # Slice z2
+                r20 = vol[c, iz2, iy0]
+                sx20 = r20[ix0] * wx0 + r20[ix1] * wx1 + r20[ix2] * wx2
+                dsx20 = r20[ix0] * dwx0 + r20[ix1] * dwx1 + r20[ix2] * dwx2
+                r21 = vol[c, iz2, iy1]
+                sx21 = r21[ix0] * wx0 + r21[ix1] * wx1 + r21[ix2] * wx2
+                dsx21 = r21[ix0] * dwx0 + r21[ix1] * dwx1 + r21[ix2] * dwx2
+                r22 = vol[c, iz2, iy2]
+                sx22 = r22[ix0] * wx0 + r22[ix1] * wx1 + r22[ix2] * wx2
+                dsx22 = r22[ix0] * dwx0 + r22[ix1] * dwx1 + r22[ix2] * dwx2
+                v2 = wy0 * sx20 + wy1 * sx21 + wy2 * sx22
+                gx2 = wy0 * dsx20 + wy1 * dsx21 + wy2 * dsx22
+                gy2 = dwy0 * sx20 + dwy1 * sx21 + dwy2 * sx22
+
+                out_val[m, c] = wz0 * v0 + wz1 * v1 + wz2 * v2
+                out_gx[m, c] = wz0 * gx0 + wz1 * gx1 + wz2 * gx2
+                out_gy[m, c] = wz0 * gy0 + wz1 * gy1 + wz2 * gy2
+                out_gz[m, c] = dwz0 * v0 + dwz1 * v1 + dwz2 * v2
+
+
+def bspline2_sample_and_grad_cpu(
+    volume: Tensor, x: Tensor, y: Tensor, z: Tensor
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Fused degree-2 B-spline value + coordinate gradients on CPU: four ``(N, C)`` tensors."""
+    vol = np.ascontiguousarray(volume.detach().numpy())
+    dt = vol.dtype
+    xs, ys, zs = (np.ascontiguousarray(t.detach().to(volume.dtype).numpy()) for t in (x, y, z))
+    n, n_chan = xs.shape[0], vol.shape[0]
+    out_val = np.empty((n, n_chan), dtype=dt)
+    out_gx = np.empty((n, n_chan), dtype=dt)
+    out_gy = np.empty((n, n_chan), dtype=dt)
+    out_gz = np.empty((n, n_chan), dtype=dt)
+    with numba_threads():
+        _bspline2_sample_and_grad_kernel(vol, xs, ys, zs, out_val, out_gx, out_gy, out_gz)
+    return (
+        torch.from_numpy(out_val),
+        torch.from_numpy(out_gx),
+        torch.from_numpy(out_gy),
+        torch.from_numpy(out_gz),
+    )
+
+
+@njit(parallel=True, cache=True)
+def _gmm_resp_1ch_kernel(y, prior, means, log_const, neg_half_inv_var, tissue_of, resp, loglik):
+    n_vox = y.shape[0]
+    n_tissue = prior.shape[1]
+    n_gauss = means.shape[0]
+    n_blk = (n_vox + 4095) // 4096
+    for b in prange(n_blk):  # ty: ignore[not-iterable]
+        lp = np.empty(n_tissue, np.float64)
+        ld = np.empty(n_gauss, np.float64)
+        for v in range(b * 4096, min(n_vox, (b + 1) * 4096)):
+            yv = float(y[v])
+            for t in range(n_tissue):
+                pt = float(prior[v, t])
+                if pt < 1e-40:
+                    pt = 1e-40
+                lp[t] = math.log(pt)
+            mx = -1e300
+            for k in range(n_gauss):
+                d = yv - means[k]
+                val = log_const[k] + neg_half_inv_var[k] * d * d + lp[tissue_of[k]]
+                ld[k] = val
+                if val > mx:
+                    mx = val
+            s = 0.0
+            for k in range(n_gauss):
+                e = math.exp(ld[k] - mx)
+                ld[k] = e
+                s += e
+            loglik[v] = mx + math.log(s)
+            inv_s = 1.0 / s
+            for k in range(n_gauss):
+                resp[v, k] = ld[k] * inv_s
+
+
+def gmm_responsibilities_1ch_cpu(
+    corrected: Tensor,
+    prior: Tensor,
+    means: Tensor,
+    covs: Tensor,
+    mix: Tensor,
+    tissue_of: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Fused single-channel CPU E-step: ``(resp, loglik)`` in one pass with no intermediates."""
+    dt = corrected.dtype
+    y = np.ascontiguousarray(corrected.detach().reshape(-1).numpy())
+    pr = np.ascontiguousarray(prior.detach().to(dt).numpy())
+    var = covs[0, 0].detach().to(torch.float64).numpy()
+    mu = np.ascontiguousarray(means[0].detach().to(torch.float64).numpy())
+    mx = np.maximum(mix.detach().to(torch.float64).numpy(), 1e-40)
+    log_const = np.ascontiguousarray(np.log(mx) - 0.5 * (math.log(2.0 * math.pi) + np.log(var)))
+    neg_half_inv_var = np.ascontiguousarray(-0.5 / var)
+    t_of = np.ascontiguousarray(tissue_of.detach().numpy(), dtype=np.int64)
+    np_dt = y.dtype
+    resp = np.empty((y.shape[0], mu.shape[0]), dtype=np_dt)
+    loglik = np.empty((y.shape[0],), dtype=np_dt)
+    _with_threads(
+        _gmm_resp_1ch_kernel,
+        y,
+        pr,
+        mu,
+        log_const,
+        neg_half_inv_var,
+        t_of,
+        resp,
+        loglik,
+    )
+    return torch.from_numpy(resp), torch.from_numpy(loglik)
+
+
+@njit(parallel=True, cache=True)
+def _spm_vel2mom_apply_a_kernel(
+    u,
+    g_data,
+    out,
+    sk0,
+    sk1,
+    sk2,
+    pe_axis,
+    wx100,
+    wx010,
+    wx001,
+    wy100,
+    wy010,
+    wy001,
+    wz100,
+    wz010,
+    wz001,
+    lam0,
+    w110,
+    w101,
+    w011,
+    w200,
+    w020,
+    w002,
+    inv_v0,
+    inv_v1,
+    inv_v2,
+    w2,
+    slice_dots,
+):
+    gz, gy, gx, _ = u.shape
+    dt = u.dtype
+    inv_sk = (dt.type(1.0 / sk0), dt.type(1.0 / sk1), dt.type(1.0 / sk2))
+    inv_sk2 = (
+        dt.type(1.0 / (sk0 * sk0)),
+        dt.type(1.0 / (sk1 * sk1)),
+        dt.type(1.0 / (sk2 * sk2)),
+    )
+    k_x = (
+        dt.type(wx100) * inv_sk2[0],
+        dt.type(wy100) * inv_sk2[1],
+        dt.type(wz100) * inv_sk2[2],
+    )
+    k_y = (
+        dt.type(wx010) * inv_sk2[0],
+        dt.type(wy010) * inv_sk2[1],
+        dt.type(wz010) * inv_sk2[2],
+    )
+    k_z = (
+        dt.type(wx001) * inv_sk2[0],
+        dt.type(wy001) * inv_sk2[1],
+        dt.type(wz001) * inv_sk2[2],
+    )
+    inv_v_sk2 = (
+        dt.type(inv_v0) * inv_sk2[0],
+        dt.type(inv_v1) * inv_sk2[1],
+        dt.type(inv_v2) * inv_sk2[2],
+    )
+    lam0_t = dt.type(lam0)
+    w110_t = dt.type(w110)
+    w101_t = dt.type(w101)
+    w011_t = dt.type(w011)
+    w200_t = dt.type(w200)
+    w020_t = dt.type(w020)
+    w002_t = dt.type(w002)
+    w2_t = dt.type(w2)
+    has_110 = w110 != 0.0
+    has_101 = w101 != 0.0
+    has_011 = w011 != 0.0
+    has_200 = w200 != 0.0
+    has_020 = w020 != 0.0
+    has_002 = w002 != 0.0
+    has_w2 = w2 != 0.0
+    w2_01 = w2_t * inv_sk[0] * inv_sk[1]
+    w2_02 = w2_t * inv_sk[0] * inv_sk[2]
+    w2_12 = w2_t * inv_sk[1] * inv_sk[2]
+
+    for z in prange(gz):  # ty: ignore[not-iterable]
+        zm1 = _sym_mirror(z - 1, gz)
+        zp1 = _sym_mirror(z + 1, gz)
+        zm2 = _sym_mirror(z - 2, gz)
+        zp2 = _sym_mirror(z + 2, gz)
+        hz_m = z > 0
+        hz_p = z + 1 < gz
+        z_dot = 0.0
+        for y in range(gy):
+            ym1 = _sym_mirror(y - 1, gy)
+            yp1 = _sym_mirror(y + 1, gy)
+            ym2 = _sym_mirror(y - 2, gy)
+            yp2 = _sym_mirror(y + 2, gy)
+            hy_m = y > 0
+            hy_p = y + 1 < gy
+            for x in range(gx):
+                xm1 = _sym_mirror(x - 1, gx)
+                xp1 = _sym_mirror(x + 1, gx)
+                xm2 = _sym_mirror(x - 2, gx)
+                xp2 = _sym_mirror(x + 2, gx)
+                hx_m = x > 0
+                hx_p = x + 1 < gx
+
+                u0 = u[z, y, x, 0]
+                u1 = u[z, y, x, 1]
+                u2 = u[z, y, x, 2]
+                g0 = g_data[z, y, x, 0]
+                g1 = g_data[z, y, x, 1]
+                g2 = g_data[z, y, x, 2]
+                gp = g0 * u0 + g1 * u1 + g2 * u2
+
+                for c in range(3):
+                    if pe_axis >= 0 and c != pe_axis:
+                        out[z, y, x, c] = dt.type(0.0)
+                        continue
+                    ctr = u[z, y, x, c]
+                    g = (
+                        k_x[c] * ((u[z, y, xm1, c] - ctr) + (u[z, y, xp1, c] - ctr))
+                        + k_y[c] * ((u[z, ym1, x, c] - ctr) + (u[z, yp1, x, c] - ctr))
+                        + k_z[c] * ((u[zm1, y, x, c] - ctr) + (u[zp1, y, x, c] - ctr))
+                    )
+                    iso = lam0_t * ctr
+                    if has_110:
+                        iso += w110_t * (
+                            (u[z, ym1, xm1, c] - ctr)
+                            + (u[z, ym1, xp1, c] - ctr)
+                            + (u[z, yp1, xm1, c] - ctr)
+                            + (u[z, yp1, xp1, c] - ctr)
+                        )
+                    if has_101:
+                        iso += w101_t * (
+                            (u[zm1, y, xm1, c] - ctr)
+                            + (u[zm1, y, xp1, c] - ctr)
+                            + (u[zp1, y, xm1, c] - ctr)
+                            + (u[zp1, y, xp1, c] - ctr)
+                        )
+                    if has_011:
+                        iso += w011_t * (
+                            (u[zm1, ym1, x, c] - ctr)
+                            + (u[zm1, yp1, x, c] - ctr)
+                            + (u[zp1, ym1, x, c] - ctr)
+                            + (u[zp1, yp1, x, c] - ctr)
+                        )
+                    if has_200:
+                        iso += w200_t * ((u[z, y, xm2, c] - ctr) + (u[z, y, xp2, c] - ctr))
+                    if has_020:
+                        iso += w020_t * ((u[z, ym2, x, c] - ctr) + (u[z, yp2, x, c] - ctr))
+                    if has_002:
+                        iso += w002_t * ((u[zm2, y, x, c] - ctr) + (u[zp2, y, x, c] - ctr))
+                    g += iso * inv_v_sk2[c]
+
+                    if has_w2:
+                        if c == 0:
+                            c1 = dt.type(0.0)
+                            if hx_p and hy_m:
+                                c1 += u[z, y - 1, x + 1, 1]
+                            if hx_p and hy_p:
+                                c1 -= u[z, y + 1, x + 1, 1]
+                            if hx_m and hy_p:
+                                c1 += u[z, y + 1, x - 1, 1]
+                            if hx_m and hy_m:
+                                c1 -= u[z, y - 1, x - 1, 1]
+                            c2 = dt.type(0.0)
+                            if hx_p and hz_m:
+                                c2 += u[z - 1, y, x + 1, 2]
+                            if hx_p and hz_p:
+                                c2 -= u[z + 1, y, x + 1, 2]
+                            if hx_m and hz_p:
+                                c2 += u[z + 1, y, x - 1, 2]
+                            if hx_m and hz_m:
+                                c2 -= u[z - 1, y, x - 1, 2]
+                            g += w2_01 * c1 + w2_02 * c2
+                        elif c == 1:
+                            c0 = dt.type(0.0)
+                            if hy_p and hx_m:
+                                c0 += u[z, y + 1, x - 1, 0]
+                            if hy_p and hx_p:
+                                c0 -= u[z, y + 1, x + 1, 0]
+                            if hy_m and hx_p:
+                                c0 += u[z, y - 1, x + 1, 0]
+                            if hy_m and hx_m:
+                                c0 -= u[z, y - 1, x - 1, 0]
+                            c2 = dt.type(0.0)
+                            if hy_p and hz_m:
+                                c2 += u[z - 1, y + 1, x, 2]
+                            if hy_p and hz_p:
+                                c2 -= u[z + 1, y + 1, x, 2]
+                            if hy_m and hz_p:
+                                c2 += u[z + 1, y - 1, x, 2]
+                            if hy_m and hz_m:
+                                c2 -= u[z - 1, y - 1, x, 2]
+                            g += w2_01 * c0 + w2_12 * c2
+                        else:
+                            c0 = dt.type(0.0)
+                            if hz_p and hx_m:
+                                c0 += u[z + 1, y, x - 1, 0]
+                            if hz_p and hx_p:
+                                c0 -= u[z + 1, y, x + 1, 0]
+                            if hz_m and hx_p:
+                                c0 += u[z - 1, y, x + 1, 0]
+                            if hz_m and hx_m:
+                                c0 -= u[z - 1, y, x - 1, 0]
+                            c1 = dt.type(0.0)
+                            if hz_p and hy_m:
+                                c1 += u[z + 1, y - 1, x, 1]
+                            if hz_p and hy_p:
+                                c1 -= u[z + 1, y + 1, x, 1]
+                            if hz_m and hy_p:
+                                c1 += u[z - 1, y + 1, x, 1]
+                            if hz_m and hy_m:
+                                c1 -= u[z - 1, y - 1, x, 1]
+                            g += w2_02 * c0 + w2_12 * c1
+
+                    gc = g0 if c == 0 else (g1 if c == 1 else g2)
+                    val = gc * gp + g
+                    out[z, y, x, c] = val
+                    z_dot += float(ctr) * float(val)
+        slice_dots[z] = z_dot
+
+
+def segment_cg_apply_a_cpu(
+    p: Tensor,
+    g_data: Tensor,
+    w: dict[str, float],
+    sk: tuple[int, int, int],
+    pe_axis: int | None,
+    out: Tensor,
+) -> float:
+    """Fused CPU ``(g_data·g_dataᵀ + L_sk)·p`` + float64 dot product ``<p, Ap>``."""
+    u = np.ascontiguousarray(p.detach().numpy())
+    g = np.ascontiguousarray(g_data.detach().numpy())
+    o = out.numpy()
+    slice_dots = np.empty(u.shape[0], dtype=np.float64)
+    _with_threads(
+        _spm_vel2mom_apply_a_kernel,
+        u,
+        g,
+        o,
+        float(sk[0]),
+        float(sk[1]),
+        float(sk[2]),
+        -1 if pe_axis is None else int(pe_axis),
+        w["wx100"],
+        w["wx010"],
+        w["wx001"],
+        w["wy100"],
+        w["wy010"],
+        w["wy001"],
+        w["wz100"],
+        w["wz010"],
+        w["wz001"],
+        w["lam0"],
+        w["w110"],
+        w["w101"],
+        w["w011"],
+        w["w200"],
+        w["w020"],
+        w["w002"],
+        1.0 / w["v0"],
+        1.0 / w["v1"],
+        1.0 / w["v2"],
+        w["w2"],
+        slice_dots,
+    )
+    return float(slice_dots.sum())
+
+
+@njit(parallel=True, cache=True)
+def _cg_step_xr_kernel(x, r, p, ap, alpha):
+    n = x.size
+    a = x.dtype.type(alpha)
+    n_blk = (n + 8191) // 8192
+    for b in prange(n_blk):  # ty: ignore[not-iterable]
+        for i in range(b * 8192, min(n, (b + 1) * 8192)):
+            x[i] += a * p[i]
+            r[i] -= a * ap[i]
+
+
+@njit(parallel=True, cache=True)
+def _cg_dot_kernel(a, b, blk_sums):
+    n = a.size
+    n_blk = blk_sums.size
+    for blk in prange(n_blk):  # ty: ignore[not-iterable]
+        s = 0.0
+        for i in range(blk * 8192, min(n, (blk + 1) * 8192)):
+            s += float(a[i]) * float(b[i])
+        blk_sums[blk] = s
+
+
+@njit(parallel=True, cache=True)
+def _cg_update_p_kernel(p, z, beta):
+    n = p.size
+    b_t = p.dtype.type(beta)
+    n_blk = (n + 8191) // 8192
+    for blk in prange(n_blk):  # ty: ignore[not-iterable]
+        for i in range(blk * 8192, min(n, (blk + 1) * 8192)):
+            p[i] = z[i] + b_t * p[i]
+
+
+def segment_cg_solve_cpu(
+    beta: Tensor,
+    g_data: Tensor,
+    w: dict[str, float],
+    sk: tuple[int, int, int],
+    pe_axis: int | None,
+    n_iter: int,
+    precond_np,
+) -> Tensor:
+    """In-place fused CPU PCG solver for ``segment.py`` (zero intermediate allocations)."""
+    x = torch.zeros_like(beta, memory_format=torch.contiguous_format)
+    r = beta.detach().contiguous().clone()
+    z = precond_np(r)
+    p = z.clone()
+    ap = torch.empty_like(beta, memory_format=torch.contiguous_format)
+    x_flat = x.numpy().reshape(-1)
+    r_flat = r.numpy().reshape(-1)
+    p_flat = p.numpy().reshape(-1)
+    ap_flat = ap.numpy().reshape(-1)
+    n_blk = (x_flat.size + 8191) // 8192
+    blk_sums = np.empty(n_blk, dtype=np.float64)
+    _with_threads(_cg_dot_kernel, r_flat, z.numpy().reshape(-1), blk_sums)
+    rz = float(blk_sums.sum())
+    for _ in range(n_iter):
+        pap = segment_cg_apply_a_cpu(p, g_data, w, sk, pe_axis, ap)
+        alpha = rz / max(pap, 1e-30)
+        _with_threads(_cg_step_xr_kernel, x_flat, r_flat, p_flat, ap_flat, alpha)
+        z = precond_np(r)
+        z_flat = z.numpy().reshape(-1)
+        _with_threads(_cg_dot_kernel, r_flat, z_flat, blk_sums)
+        rz_new = float(blk_sums.sum())
+        beta_cg = rz_new / max(rz, 1e-30)
+        _with_threads(_cg_update_p_kernel, p_flat, z_flat, beta_cg)
+        rz = rz_new
+    return x
