@@ -216,3 +216,27 @@ def test_afni_faithful_stays_on_dense_banded_path() -> None:
         assert not isinstance(next(iter(g.values()))["whitener"], SemiseparableWhitener)
     finally:
         set_afni_mode(False)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_triton_fit_matches_dense(monkeypatch: pytest.MonkeyPatch) -> None:
+    cuda = torch.device("cuda")
+    if not arma_fast.semiseparable_search_available(cuda):
+        pytest.skip("no Triton")
+    torch.manual_seed(37)
+    T, K, V = 200, 6, 256
+    X = torch.randn(T, K, dtype=F32)
+    Y = torch.randn(V, K, dtype=F32) @ X.T + _make_ar_series(V, T, [0, 100], F32, seed=37)
+    a_grid = torch.linspace(0.0, 0.8, 5, dtype=F32)
+    b_grid = torch.linspace(-0.6, 0.6, 7, dtype=F32)
+    kw = dict(tr=1.0, run_starts=[0, 100], a_grid=a_grid, b_grid=b_grid, device=cuda, verbose=False)
+
+    res_ss = fit_glm_arma11(Y, X, **kw)
+    monkeypatch.setattr(arma_fast, "semiseparable_search_available", lambda _d: False)
+    res_dn = fit_glm_arma11(Y, X, **kw)
+
+    # Measured on CUDA: identical (a, b), betas within 2e-6, t within 6e-5 (T=600, 20k voxels).
+    torch.testing.assert_close(res_ss.arma_params, res_dn.arma_params, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(res_ss.betas, res_dn.betas, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(res_ss.tstats, res_dn.tstats, rtol=1e-4, atol=1e-3)

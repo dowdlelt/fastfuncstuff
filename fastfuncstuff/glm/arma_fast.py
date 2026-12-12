@@ -424,6 +424,31 @@ def _torch_linv_t_cols_batch(Q_batch: Tensor, inv_s: Tensor, alpha: Tensor, beta
     return out
 
 
+def _triton_whiten_rows(Y: Tensor, inv_s: Tensor, alpha: Tensor, beta: Tensor) -> Tensor:
+    """``Y @ L^-T`` for Y (V, T) on CUDA, one whitener; Y may be strided (e.g. ``M.T``)."""
+    tk = _get_triton_kernels()
+    assert tk is not None
+    V, T = Y.shape
+    out = torch.empty_like(Y)
+    BLOCK_V = 64
+    grid = (tk["triton"].cdiv(V, BLOCK_V),)
+    tk["whiten_rows"][grid](
+        Y,
+        inv_s,
+        alpha,
+        beta,
+        out,
+        V,
+        T,
+        Y.stride(0),
+        Y.stride(1),
+        out.stride(0),
+        out.stride(1),
+        BLOCK_V=BLOCK_V,
+    )
+    return out
+
+
 class SemiseparableWhitener(RunWhitener):
     """Exact O(T) run-block ARMA(1,1) whitener storing 3 vectors of length T."""
 
@@ -488,28 +513,8 @@ class SemiseparableWhitener(RunWhitener):
                     )
                 return torch.from_numpy(out_np)
 
-        if Yc.device.type == "cuda":
-            tk = _get_triton_kernels()
-            if tk is not None:
-                V, T = Yc.shape
-                out = torch.empty_like(Yc)
-                BLOCK_V = 64
-                grid = (tk["triton"].cdiv(V, BLOCK_V),)
-                tk["whiten_rows"][grid](
-                    Yc,
-                    inv_s,
-                    alpha,
-                    beta,
-                    out,
-                    V,
-                    T,
-                    Yc.stride(0),
-                    Yc.stride(1),
-                    out.stride(0),
-                    out.stride(1),
-                    BLOCK_V=BLOCK_V,
-                )
-                return out
+        if Yc.device.type == "cuda" and _get_triton_kernels() is not None:
+            return _triton_whiten_rows(Yc, inv_s, alpha, beta)
 
         # Pure-PyTorch fallback
         V, T = Yc.shape
@@ -544,6 +549,15 @@ def stack_semisep_cols(whiteners: Sequence[SemiseparableWhitener], M: Tensor) ->
                     Mc.numpy(), inv_s.numpy(), alpha.numpy(), beta.numpy()
                 )
             return torch.from_numpy(out_np)
+    if Mc.device.type == "cuda" and _get_triton_kernels() is not None:
+        # L^-1 M is M.T's rows whitened: one Triton launch per pair, against the
+        # fallback's T Python steps (~46 ms per pair at T=600, 55 pairs per fit).
+        return torch.stack(
+            [
+                _triton_whiten_rows(Mc.T, inv_s[g], alpha[g], beta[g]).T
+                for g in range(inv_s.shape[0])
+            ]
+        )
     return _torch_linv_cols_batch(Mc, inv_s, alpha, beta)
 
 
