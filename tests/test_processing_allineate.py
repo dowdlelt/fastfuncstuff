@@ -2350,6 +2350,23 @@ def test_slab_cost_inverts_rigid_voxel_pull_with_anisotropy():
         assert pose.grad[:, :6].abs().min() > 0
 
 
+def test_auto_slab_absolute_cost_keeps_adam_memory_limit():
+    from fastfuncstuff.processing.allineate import (
+        CostContext,
+        _choose_auto_finish,
+        _source_sampled_cost,
+    )
+
+    def signed(matrices):
+        return matrices[:, 0, 3]
+
+    signed.grad_batch_limit = lambda: 2
+    reverse = _source_sampled_cost(signed, (1.0, 1.0, 1.0), DEV)
+    ctx = CostContext(name="lpc", small_source=True)
+    finish = _choose_auto_finish(reverse, (0.25, 0.02, 0.01), ctx, 0)
+    assert finish.grad_batch_limit() == 2
+
+
 def test_auto_same_contrast_stays_at_identity():
     g = torch.Generator().manual_seed(7)
     tex = torch.nn.functional.avg_pool3d(torch.rand(1, 1, 32, 32, 32, generator=g), 3, 1, 1)[0, 0]

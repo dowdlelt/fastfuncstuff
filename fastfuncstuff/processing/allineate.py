@@ -22,6 +22,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import wraps
 
 import numpy as np
 import torch
@@ -744,6 +745,7 @@ class CostContext:
     _micho_idx: dict = None  # type: ignore[assignment]
     _blok_cache: dict = None  # type: ignore[assignment]
     _ov_points: tuple[Tensor, Tensor] | None = None
+    _ov_points_cpu: tuple[np.ndarray, np.ndarray] | None = None
 
     def __post_init__(self):
         if self._blok_cache is None:
@@ -1012,13 +1014,13 @@ def _overlap_penalty(ctx: CostContext, matrix: Tensor) -> Tensor:
     ):
         from .numba_kernels import affine_overlap_sum_cpu
 
-        ov_cpu = getattr(ctx, "_ov_points_cpu", None)
+        ov_cpu = ctx._ov_points_cpu
         if ov_cpu is None:
             ov_cpu = (
                 np.ascontiguousarray(points.detach().to(ctx.src_cov.dtype).numpy()),
                 np.ascontiguousarray(weights.detach().to(ctx.src_cov.dtype).numpy()),
             )
-            ctx._ov_points_cpu = ov_cpu  # type: ignore[attr-defined]
+            ctx._ov_points_cpu = ov_cpu
         cov_sum = affine_overlap_sum_cpu(ctx.src_cov, matrices, ov_cpu[0], ov_cpu[1])
         ov = cov_sum / max(ctx.ov_denom, 1e-6)
         ovv = torch.clamp(9.95 - 10.0 * ov, min=0.0)
@@ -3258,6 +3260,7 @@ def _source_sampled_cost(
     squared = torch.tensor(voxdims, device=device, dtype=torch.float32).square()
     ratio = squared / squared[:, None]
 
+    @wraps(cost)  # Preserve the sampled cost’s grad_batch_limit for Adam.
     def score(matrices: Tensor) -> Tensor:
         linear = matrices[:, :3, :3].transpose(1, 2) * ratio
         shift = -(linear @ matrices[:, :3, 3:])
@@ -3300,6 +3303,7 @@ def _choose_auto_finish(
         print(f"  -cost auto: positive {positive:.4f}, inverse {inverse:.4f}, using {ctx.name}")
 
     # The prepared pure LPC closure already computes -r. Reuse its lattice.
+    @wraps(signed)
     def absolute(matrices: Tensor) -> Tensor:
         return signed(matrices).abs()
 
