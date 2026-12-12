@@ -448,3 +448,35 @@ def test_template_results_map_onto_the_native_surfaces_of_their_own_subject(worl
             s.do(Load(str(tmp_path / "x.lh.func.gii"), "X"))
     finally:
         s.close()
+
+
+def test_joint_timing_bids_reverse_order_and_tr_override(world, tmp_path):
+    import json
+
+    img = nib.load(world["src"])
+    times = np.arange(60) / 64
+    # Signal equals absolute acquisition time. At tzero every read must
+    # recover the same value, including fractional depths between slices.
+    data = np.broadcast_to(times[:, None] + np.arange(2), img.shape).astype(np.float32)
+    nib.Nifti1Image(data, img.affine, img.header).to_filename(world["src"])
+    sidecar = tmp_path / "timing.json"
+    sidecar.write_text(
+        json.dumps(
+            dict(SliceTiming=times[::-1].tolist(), SliceEncodingDirection="k-", RepetitionTime=1.0)
+        )
+    )
+    vol = tmp_path / "vol.nii"
+    surf = tmp_path / "surf"
+    main(["-source", str(world["src"]), "-nwarp", str(world["chain"]), "-master",
+          str(world["src"]), "-prefix", str(vol), "-surf", str(world["subj"]),
+          "-surf_prefix", str(surf), "-surf_hemi", "lh", "-interp", "linear",
+          "-tpattern", str(sidecar), "-tzero", "0.95", "-tinterp", "linear",
+          "-device", "cpu", "-verb", "0"])  # fmt: skip
+    output = nib.load(vol)
+    vertices, meta = load_gifti_data(f"{surf}.native.lh.func.gii")
+    np.testing.assert_allclose(output.get_fdata()[30, 30, :, 0], 0.95, atol=2e-6)
+    np.testing.assert_allclose(vertices[:, 0], 0.95, atol=2e-6)
+    assert float(meta["TR_seconds"]) == 1
+    assert output.header.get_zooms()[3] == 1
+    assert output.header.get_xyzt_units()[1] == "sec"
+    assert output.header["toffset"] == pytest.approx(0.95)

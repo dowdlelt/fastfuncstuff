@@ -90,7 +90,12 @@ def load_slice_timing(path: str | Path) -> list[float]:
         data = json.loads(text)
         if "SliceTiming" not in data:
             raise ValueError(f"JSON file has no 'SliceTiming' field: {p}")
-        return [float(v) for v in data["SliceTiming"]]
+        times = [float(v) for v in data["SliceTiming"]]
+        direction = data.get("SliceEncodingDirection", "k")
+        if direction not in ("k", "k-"):
+            raise ValueError(f"Expected SliceEncodingDirection k or k-, got {direction!r} in {p}")
+        # BIDS lists the highest slice index first for a negative direction.
+        return times[::-1] if direction == "k-" else times
 
     # Plain text: one value per line
     vals = []

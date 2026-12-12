@@ -508,7 +508,8 @@ def project_to_surface(
         **nwarp_kwargs,
     )
     assert out is not None
-    tr = get_tr_from_file(source_path)
+    tr = nwarp_kwargs.get("tr") if nwarp_kwargs.get("slice_times") is not None else None
+    tr = tr or get_tr_from_file(source_path)
     written: list[Path] = []
     for t, combined, values, cov in fold.split(out.cpu().numpy()):
         stem = f"{prefix}.{t.mesh}.{t.hemi}"
