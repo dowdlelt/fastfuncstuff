@@ -3289,10 +3289,12 @@ def _choose_auto_finish(
     ctx: CostContext,
     verb: int,
 ) -> Callable[[Tensor], Tensor]:
-    # An outline alone can reach just above the weak-fit line on EPI/T1.
-    # Require twice that evidence to bypass the signed fit and its retry.
+    # A shared outline alone can reach 0.11 on a full EPI/T1-like pair.
+    # Require a good positive match before bypassing LPC. A slab loses
+    # most of that outline and can have usable but weaker mixed contrast.
     positive, inverse, anchored = evidence
-    if positive > max(2 * _WEAK_FIT_COST, inverse) and anchored < _WEAK_FIT_COST:
+    threshold = 2 * _WEAK_FIT_COST if ctx.small_source else 0.3
+    if positive > max(threshold, inverse) and anchored < _WEAK_FIT_COST:
         ctx.name = "lpa"
     if verb >= 1:
         print(f"  -cost auto: positive {positive:.4f}, inverse {inverse:.4f}, using {ctx.name}")
@@ -3384,7 +3386,7 @@ def _refine_progressive(
         )
 
     def _stage_cost(fixed, moving, radius, samp, stage_ctx):
-        if reverse is not None:
+        if samp is reverse:
             fixed, moving = moving, fixed
         cost = _batched_sampled_cost(
             moving,
@@ -3394,22 +3396,24 @@ def _refine_progressive(
             samp.blokset(radius, device),
             stage_ctx,
         )
-        return _source_sampled_cost(cost, voxdims, device) if reverse is not None else cost
+        return _source_sampled_cost(cost, voxdims, device) if samp is reverse else cost
 
     if reverse is not None:
-        # A thin slab with weak internal structure can correlate mainly at
-        # its cut faces. Require evidence in the unblurred source tissue
-        # before committing the whole refinement to that sample domain.
-        probe = _stage_cost(base, source, ctx.blokrad_mm, reverse, ctx)
-        evidence = _sharp_evidence(probe, trials + late, slice(0, 0), device)
-        del probe
-        if max(evidence[:2]) < _WEAK_FIT_COST:
+        # Only abandon slab sampling when the base actually offers a signal.
+        # With both weak, sampling the slab keeps its tissue visible as the
+        # optimizer moves away from the original footprint.
+        def strength(samp):
+            probe = _stage_cost(base, source, ctx.blokrad_mm, samp, ctx)
+            return max(_sharp_evidence(probe, trials + late, slice(0, 0), device)[:2])
+
+        source_peak = strength(reverse)
+        if source_peak < _WEAK_FIT_COST <= strength(sample):
             reverse = None
         else:
             sample = reverse
         if verb >= 1:
             side = "source" if reverse is not None else "base"
-            print(f"  Slab evidence {max(evidence[:2]):.4f}, refining on {side} points")
+            print(f"  Slab evidence {source_peak:.4f}, refining on {side} points")
 
     # Stages: (sigma_vox, n_iters, lr, dedup_after). A blurred basin-widening
     # stage first (only when the volume is big enough for blurring to matter),

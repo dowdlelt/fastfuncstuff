@@ -2386,7 +2386,7 @@ def test_auto_weak_retry_shares_only_the_coarse_search(monkeypatch):
     monkeypatch.setattr(al, "_coarse_search_joint", search)
     monkeypatch.setattr(al, "_refine_progressive", track_finish)
     monkeypatch.setattr(al, "_common_scores", lambda st, src, mats: [0.01] * len(mats))
-    monkeypatch.setattr(al, "_WEAK_FIT_COST", float("inf"))
+    monkeypatch.setattr(al, "_sharp_evidence", lambda *args: (0.01, 0.01, 0.01))
     g = torch.Generator().manual_seed(7)
     base = torch.rand(24, 24, 24, generator=g)
     cfg = AffineAlignConfig(
@@ -2460,8 +2460,61 @@ def test_auto_preserves_inverse_finish_on_ambiguous_epi_outlines():
     evidence = _sharp_evidence(signed, trials, slice(1, 3), DEV)
     ctx = CostContext(name="lpc")
     assert _choose_auto_finish(signed, evidence, ctx, 0) is signed
+    assert _choose_auto_finish(signed, (0.11, 0.01, 0.01), ctx, 0) is signed
+    slab = replace(ctx, small_source=True)
+    _choose_auto_finish(signed, (0.15, 0.09, 0.01), slab, 0)
+    assert slab.name == "lpa"
     assert _choose_auto_finish(signed, (0.96, 0.17, 0.17), ctx, 0) is signed
     assert ctx.name == "lpc"
     absolute = _choose_auto_finish(signed, (0.96, 0.17, 0.01), ctx, 0)
     assert ctx.name == "lpa"
     torch.testing.assert_close(absolute(torch.eye(4)), signed(torch.eye(4)).abs())
+
+
+@pytest.mark.parametrize("base_peak, expected", [(0.043, "source"), (0.085, "base")])
+def test_weak_slab_needs_evidence_to_switch_domains(monkeypatch, base_peak, expected):
+    import fastfuncstuff.processing.allineate as al
+
+    # Both starts look weak on a displaced mixed slab. The EPI/T1 pair
+    # instead has useful base evidence despite a weak slab probe.
+    base = torch.rand(24, 24, 24, generator=torch.Generator().manual_seed(7))
+    source = base.clone()
+    cfg = AffineAlignConfig(
+        device="cpu",
+        dof="rigid",
+        cost="auto",
+        cmass=False,
+        twopass=False,
+        adam_iters_1x=2,
+        powell_maxfev=0,
+        verb=0,
+    )
+    ctx = CostContext(
+        name="lpc", small_source=True, src_cov=torch.ones_like(source), blokrad_mm=5.0
+    )
+    dims = (1.0, 1.0, 1.0)
+    sample = al._build_sample_set(base, None, dims, 1.0, ctx.bloktype, DEV)
+    seen = []
+    peaks = iter([0.03, base_peak, 0.02])
+
+    def record(moving, *args):
+        seen.append("source" if moving is base else "base")
+        return lambda m: m[:, 0, 3]
+
+    monkeypatch.setattr(al, "_batched_sampled_cost", record)
+    monkeypatch.setattr(al, "_sharp_evidence", lambda *args: (next(peaks), 0.0, 0.0))
+    al._refine_progressive(
+        base,
+        source,
+        None,
+        [al._identity_physical()],
+        cfg,
+        ctx,
+        dims,
+        _compute_param_bounds(base.shape),
+        DEV,
+        verb=0,
+        sample=sample,
+        skip_blur=True,
+    )
+    assert seen == ["source", "base", expected]
