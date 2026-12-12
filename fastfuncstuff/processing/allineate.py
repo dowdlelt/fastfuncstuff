@@ -597,8 +597,7 @@ _COMBO_COSTS = {
     "lpa+": ("lpa", _MICHO_LPA, False),
     "lpc+zz": ("lpc", _MICHO_LPC, True),
     "lpa+zz": ("lpa", _MICHO_LPA, True),
-    # -cost auto: search like lpc+ZZ, refine on pure lpc; a weak fit is refitted on pure
-    # lpa from the same search (allineate). "auto-lpc"/"auto-lpa" (internal) fix the finish.
+    # Auto chooses on sharp candidates. The internal variants pin subsequent passes.
     "auto": ("lpc", _MICHO_LPC, True),
     "auto-lpc": ("lpc", _MICHO_LPC, True),
     "auto-lpa": ("lpc", _MICHO_LPC, True),
@@ -621,7 +620,7 @@ def _parse_cost(name: str) -> tuple[str, tuple[float, float, float, float] | Non
 
 def _auto_finish(ctx: CostContext, cost: str) -> None:
     """-cost auto after its search: drop the combination (and its overlap term), whose
-    price is paid in every refinement step, and refine on pure lpc (lpa for auto-lpa)."""
+    price is paid in every refinement step. Start signed for the sharp polarity probe."""
     ctx.micho, ctx.micho_zfinal, ctx.ov_weight = None, False, 0.0
     ctx.name = "lpa" if cost.lower() == "auto-lpa" else "lpc"
 
@@ -731,6 +730,7 @@ class CostContext:
     src_cov: Tensor | None = None
     base_dom: Tensor | None = None
     ov_denom: float = 1.0
+    small_source: bool = False
     # lpc+/lpa+ combination weights (hel, mi, nmi, crA); None == a pure cost.
     # ``micho_zfinal`` is AFNI's +ZZ: drop them for the final polish.
     micho: tuple[float, float, float, float] | None = None
@@ -827,6 +827,17 @@ class SampleSet:
     def __post_init__(self):
         if self._blok_cache is None:
             self._blok_cache = {}
+
+    def coarse_indices(self, limit: int = 40_000) -> slice | Tensor:
+        """Sample the entire spatially sorted domain, preserving its memory order."""
+        n = self.idx_flat.numel()
+        if n <= limit:
+            return slice(None)
+        # One point per equal-population stratum. A prefix can exclude the
+        # superior brain entirely, a fixed stride can alias the row length.
+        rng = np.random.default_rng(2024)
+        edges = np.arange(limit + 1, dtype=np.int64) * n // limit
+        return torch.from_numpy(rng.integers(edges[:-1], edges[1:])).to(self.idx_flat.device)
 
     def blokset(self, blokrad_mm, device) -> BlokSet:
         key = None if blokrad_mm is None else round(blokrad_mm, 4)
@@ -1640,6 +1651,22 @@ def _cmass_translation(base: Tensor, source: Tensor, grid_matrix: Tensor | None 
 # ---------------------------------------------------------------------------
 
 
+@torch.no_grad()
+def _rank_coarse_poses(
+    costs: Tensor, matrices: Tensor, nkeep: int, joint: Callable[[Tensor], Tensor] | None
+) -> tuple[Tensor, Tensor]:
+    """Return original seed indices and the winning score on the deciding objective."""
+    if joint is None:
+        values, top = costs.topk(nkeep)
+        return top, values[0]
+    # The cheap sweep sees only blurred correlation. A strong outline can
+    # occupy every polish slot despite poor tissue overlap. Score a shortlist
+    # with the actual joint objective before spending any optimizer steps.
+    pool = costs.topk(min(costs.numel(), 12 * nkeep)).indices
+    values, local = joint(matrices[pool]).topk(nkeep)
+    return pool[local], values[0]
+
+
 def _coarse_search_joint(
     base_opt: Tensor,
     source_opt: Tensor,
@@ -1661,7 +1688,8 @@ def _coarse_search_joint(
       2. scores them all on a small subset of the match points (batched, on a
          mild blur for a wide basin) — full-resolution points, not a distorted
          2x-downsample, so the ranking signal is real;
-      3. polishes the best NKEEP with a short subsampled joint Adam;
+      3. for auto, reranks a shortlist with the combined cost and overlap,
+         then polishes the best NKEEP with a short subsampled joint Adam;
       4. dedups by parameter distance and returns the best ``tbest``.
 
     All evaluation is point-wise (O(M)), so the joint search is cheaper than the
@@ -1676,11 +1704,12 @@ def _coarse_search_joint(
 
     # Coarse match points: a small subset of the refinement sample (AFNI scores
     # the coarse pass on far fewer points than the fine pass).
-    n_coarse = min(int(sample.idx_flat.numel()), 40000)
-    pts_xyz = sample.points_xyz[:n_coarse]
-    coords_mm = sample.coords_mm[:n_coarse]
-    weight_c = sample.weight_s[:n_coarse]
-    idx_c = sample.idx_flat[:n_coarse]
+    take = sample.coarse_indices()
+    pts_xyz = sample.points_xyz[take]
+    coords_mm = sample.coords_mm[take]
+    weight_c = sample.weight_s[take]
+    idx_c = sample.idx_flat[take]
+    n_coarse = idx_c.numel()
 
     blokrad_c = math.sqrt(ctx.blokrad_mm**2 + (sigma * vmean) ** 2) if ctx.blokrad_mm else None
     base_blur = _separable_smooth_3d(base_opt, sigma)
@@ -1805,7 +1834,12 @@ def _coarse_search_joint(
     # iters — and we polish them all in one batched Adam, which keeps the GPU
     # busy (launch-bound otherwise). The fine refinement does the heavy lifting.
     nkeep = min(B, config.tbest + 2)
-    top = costs.topk(nkeep).indices.tolist()
+    coarse_cost = _batched_sampled_cost(source_blur, pts_xyz, base_pts, weight_c, blokset_c, ctx_c)
+    # Many placements of a small slab have complete coverage. Preserve
+    # correlation leaders there and let overlap guide the continuous polish.
+    rerank = config.cost.lower().startswith("auto") and not ctx.small_source
+    top, best_score = _rank_coarse_poses(costs, matrices, nkeep, coarse_cost if rerank else None)
+    selected = seeds[top].cpu().numpy()
     movie = _movie.get()
     if movie is not None:
         # The sweep itself is one batched evaluation -- there is no sequence of states
@@ -1813,15 +1847,14 @@ def _coarse_search_joint(
         # polish that follows.
         movie.stage("coarse")
         movie.capture(
-            seeds[top[0]], f"best of {B} seeds  cost {float(costs[top[0]]):.6f}", pinned=True
+            seeds[top[0]], f"best of {B} seeds  cost {float(best_score):.6f}", pinned=True
         )
         movie.stage("coarse polish")
-    coarse_cost = _batched_sampled_cost(source_blur, pts_xyz, base_pts, weight_c, blokset_c, ctx_c)
     # Rigid polish, as AFNI's coarse pass (6 parameters, scale frozen): on a blurred
     # cross-contrast cost, freeing scale lets a seed shrink the source into whatever
     # spurious optimum the blur made -- the EPI->T1 lpc fits all ran to the 0.8 bound.
     out_phys, out_costs = _refine_adam_batched(
-        [seeds[i].cpu().numpy() for i in top],
+        list(selected),
         replace(config, dof="rigid"),
         bounds,
         device,
@@ -3216,6 +3249,63 @@ def _blur_rel_tol() -> float:
     return float(os.environ.get("FFS_ALLINEATE_BLUR_RTOL", "1e-3"))
 
 
+def _source_sampled_cost(
+    cost: Callable[[Tensor], Tensor], voxdims: tuple[float, float, float], device: torch.device
+) -> Callable[[Tensor], Tensor]:
+    """Score source points in the base while keeping the usual rigid pull parameters."""
+    # The voxel linear part is D^-1 R D. Its inverse is D^-2 L.T D^2,
+    # including on anisotropic grids. No per-trial solve or host sync.
+    squared = torch.tensor(voxdims, device=device, dtype=torch.float32).square()
+    ratio = squared / squared[:, None]
+
+    def score(matrices: Tensor) -> Tensor:
+        linear = matrices[:, :3, :3].transpose(1, 2) * ratio
+        shift = -(linear @ matrices[:, :3, 3:])
+        inverse = torch.cat([torch.cat([linear, shift], dim=2), matrices[:, 3:]], dim=1)
+        return cost(inverse)
+
+    return score
+
+
+def _sharp_evidence(
+    cost: Callable[[Tensor], Tensor], trials, starts: slice, device: torch.device
+) -> tuple[float, float, float]:
+    """Probe the sharp candidates before refinement can move a good start away."""
+    poses = torch.as_tensor(np.stack([p for _, p in trials]), device=device, dtype=torch.float32)
+    with torch.no_grad():
+        scores = cost(_p2m_fns()[1](poses))
+        lo, hi = torch.aminmax(scores)
+        # An inverse match at a header/cmass start can be real tissue contrast
+        # even when every blurred trial has chased a stronger positive outline.
+        initial = scores[starts]
+        anchor = initial.max() if initial.numel() else scores.new_zeros(())
+        positive, inverse, anchored = torch.stack([-lo, hi, anchor]).cpu().tolist()
+    return positive, inverse, anchored
+
+
+def _choose_auto_finish(
+    signed: Callable[[Tensor], Tensor],
+    evidence: tuple[float, float, float],
+    ctx: CostContext,
+    verb: int,
+) -> Callable[[Tensor], Tensor]:
+    # A shared outline alone can reach 0.11 on a full EPI/T1-like pair.
+    # Require a good positive match before bypassing LPC. A slab loses
+    # most of that outline and can have usable but weaker mixed contrast.
+    positive, inverse, anchored = evidence
+    threshold = 2 * _WEAK_FIT_COST if ctx.small_source else 0.3
+    if positive > max(threshold, inverse) and anchored < _WEAK_FIT_COST:
+        ctx.name = "lpa"
+    if verb >= 1:
+        print(f"  -cost auto: positive {positive:.4f}, inverse {inverse:.4f}, using {ctx.name}")
+
+    # The prepared pure LPC closure already computes -r. Reuse its lattice.
+    def absolute(matrices: Tensor) -> Tensor:
+        return signed(matrices).abs()
+
+    return absolute if ctx.name == "lpa" else signed
+
+
 def _refine_progressive(
     base: Tensor,
     source: Tensor,
@@ -3277,19 +3367,53 @@ def _refine_progressive(
     # Subsampled blok cost: evaluate lpa/lpc on the fixed point set in ``sample``
     # (point-wise warp + point blok lattice), so each iteration is O(M) instead
     # of O(all voxels). Only for the blok costs; other costs keep the full grid.
-    use_sample = sample is not None and ctx.name in _BLOK_COSTS
+    if ctx.name not in _BLOK_COSTS:
+        sample = None
 
-    def _sampled_cost_fn(base_stage: Tensor, source_stage: Tensor, blokrad_stage, samp: SampleSet):
-        base_pts = base_stage.reshape(-1)[samp.idx_flat]
-        blokset_s = samp.blokset(blokrad_stage, device)
-        bcost = _batched_sampled_cost(
-            source_stage, samp.points_xyz, base_pts, samp.weight_s, blokset_s, ctx
+    # A thin slab's cut faces are missing data. Holding its own tissue points
+    # fixed avoids treating the zero padding as two strong anatomical edges.
+    reverse = None
+    if (
+        sample is not None
+        and config.cost.lower().startswith("auto")
+        and config.dof == "rigid"
+        and config.base_mask is None
+        and ctx.small_source
+        and ctx.src_cov is not None
+    ):
+        reverse = _build_sample_set(
+            source, ctx.src_cov, voxdims, config.n_match, ctx.bloktype, device
         )
 
-        def fn(matrix: Tensor) -> Tensor:
-            return bcost(matrix[None])[0]
+    def _stage_cost(fixed, moving, radius, samp, stage_ctx):
+        if samp is reverse:
+            fixed, moving = moving, fixed
+        cost = _batched_sampled_cost(
+            moving,
+            samp.points_xyz,
+            fixed.reshape(-1)[samp.idx_flat],
+            samp.weight_s,
+            samp.blokset(radius, device),
+            stage_ctx,
+        )
+        return _source_sampled_cost(cost, voxdims, device) if samp is reverse else cost
 
-        return fn
+    if reverse is not None:
+        # Only abandon slab sampling when the base actually offers a signal.
+        # With both weak, sampling the slab keeps its tissue visible as the
+        # optimizer moves away from the original footprint.
+        def strength(samp):
+            probe = _stage_cost(base, source, ctx.blokrad_mm, samp, ctx)
+            return max(_sharp_evidence(probe, trials + late, slice(0, 0), device)[:2])
+
+        source_peak = strength(reverse)
+        if source_peak < _WEAK_FIT_COST <= strength(sample):
+            reverse = None
+        else:
+            sample = reverse
+        if verb >= 1:
+            side = "source" if reverse is not None else "base"
+            print(f"  Slab evidence {source_peak:.4f}, refining on {side} points")
 
     # Stages: (sigma_vox, n_iters, lr, dedup_after). A blurred basin-widening
     # stage first (only when the volume is big enough for blurring to matter),
@@ -3310,6 +3434,11 @@ def _refine_progressive(
 
     cma_state: dict = {}  # CMA-ES covariance carried between resolution stages
     for si, (sigma_vox, n_iters, lr, dedup_after) in enumerate(stages):
+        starts = slice(len(trials), len(trials) + len(late))
+        if sigma_vox == 0.0 and reverse is not None and si > 0 and config.twopass:
+            # The blurred reverse fit can lose a good forward basin. Let the
+            # sharp cost see the leading forward poses as well as both starts.
+            late.extend((0.0, p.copy()) for p in trial_params_list[:3])
         if sigma_vox == 0.0 and late:
             trials = trials + late
             late = []
@@ -3337,16 +3466,15 @@ def _refine_progressive(
             movie.stage(movie_label)
 
         if verb >= 1:
-            npts = f", {sample.idx_flat.numel()} pts" if use_sample else ""
+            npts = f", {sample.idx_flat.numel()} pts" if sample is not None else ""
             print(f"  {label} ({base_s.shape}{npts}, {len(trials)} trials):")
 
-        if use_sample:
+        if sample is not None:
             # All trials in one batched Adam — T× the work per launch.
-            base_pts = base_s.reshape(-1)[sample.idx_flat]
-            blokset_s = sample.blokset(blokrad_stage, device)
-            bcost = _batched_sampled_cost(
-                source_s, sample.points_xyz, base_pts, sample.weight_s, blokset_s, stage_ctx
-            )
+            bcost = _stage_cost(base_s, source_s, blokrad_stage, sample, stage_ctx)
+            if sigma_vox == 0.0 and config.cost.lower() == "auto":
+                evidence = _sharp_evidence(bcost, trials, starts, device)
+                bcost = _choose_auto_finish(bcost, evidence, ctx, verb)
             stage_opt = _pick_optimizer(
                 config.optimizer,
                 sample.idx_flat.numel(),
@@ -3501,9 +3629,13 @@ def _refine_progressive(
         if verb >= 1:
             print("  Powell polish (full resolution):")
 
-        polish_cost_fn = (
-            _sampled_cost_fn(base, source, ctx.blokrad_mm, sample) if use_sample else None
-        )
+        polish_cost_fn = None
+        if sample is not None:
+            polish_batch = _stage_cost(base, source, ctx.blokrad_mm, sample, ctx)
+
+            def polish_cost_fn(matrix: Tensor) -> Tensor:
+                return polish_batch(matrix[None])[0]
+
         best_params, best_cost = _refine_powell(
             base,
             source,
@@ -3692,7 +3824,16 @@ def _prepare_grid(
     grid_matrix = None
     source_validity = None
     cross_grid = (
-        base_header is not None and source_header is not None and source_native.shape != base.shape
+        base_header is not None
+        and source_header is not None
+        and (
+            source_native.shape != base.shape
+            or (
+                "affine" in base_header
+                and "affine" in source_header
+                and not np.array_equal(base_header["affine"], source_header["affine"])
+            )
+        )
     )
     if force_cross_grid:
         # A decimated base is a different grid from the source by construction,
@@ -3919,10 +4060,15 @@ def _prepare_grid(
     # source brain smaller than the base can still reach overlap ~1.
     src_cov = base_dom = None
     ov_denom = 1.0
+    small_source = False
     if config.ov > 0.0:
         base_dom = automask(base_opt, device=device).float()
         src_cov = automask(source_opt, device=device).float()
-        ov_denom = float(min(base_dom.sum().item(), src_cov.sum().item()))
+        nb, ns = base_dom.sum().item(), src_cov.sum().item()
+        ov_denom = float(min(nb, ns))
+        # Prefer the usual base weights for comparable supports. A much smaller
+        # acquired slab can move right out of the initial match domain.
+        small_source = source_validity is not None and 0 < ns < 0.6 * nb
 
     ctx = CostContext(
         name=cost_name,
@@ -3940,6 +4086,7 @@ def _prepare_grid(
         src_cov=src_cov,
         base_dom=base_dom,
         ov_denom=ov_denom,
+        small_source=small_source,
         interp=config.interp,
     )
 
@@ -4061,8 +4208,8 @@ def allineate(
             # A weak lpc fit gets the lpa finish too: on 18 review units (12-07) lpa beat
             # every lpc fit under the weak-fit line and no lpc fit above it. The start
             # rescue then refits with whichever finish won.
-            config = replace(config, cost="auto-lpc")
-            if info.get("own_score", 1.0) < _WEAK_FIT_COST:
+            config = replace(config, cost=info.get("finish", "auto-lpc"))
+            if config.cost == "auto-lpc" and info.get("own_score", 1.0) < _WEAK_FIT_COST:
                 matrix, warped, info, config = _auto_lpa(
                     base, source, config, base_header, source_header, matrix, warped, info
                 )
@@ -4134,7 +4281,9 @@ def _auto_lpa(base, source, config, base_header, source_header, matrix, warped, 
     slab); lpa finishes better on EPI with little GM-WM contrast (ds000210, ds003357)."""
     if config.verb >= 1:
         print(f"  -cost auto: weak lpc fit ({info.get('own_score', 0.0):.4f}), refitting on lpa")
-    info2: dict = {}
+    # Only this retry shares the inputs, grid and search objective. A start
+    # rescue or a re-anchor must search its own footprint.
+    info2: dict = {"reuse_coarse": info.get("coarse")}
     m2, w2 = _align(
         base, source, replace(config, cost="auto-lpa"), base_header, source_header,
         None, None, None, None, info2,
@@ -4554,17 +4703,21 @@ def _align(
     elif sample is not None:
         # Blok costs: joint (translation+rotation) subsampled coarse search, at
         # full resolution (no decimation) — see _coarse_search_joint.
-        trial_params_list = _deterministic(_coarse_search_joint)(
-            base_opt, source_opt, sample, ctx, config, bounds, device, verb
-        )
-        # The coarse pass allocates in far bigger blocks than the refinement
-        # (thousands of candidates x 40k points vs a handful x the full match
-        # set), and the caching allocator keeps them reserved afterwards. They
-        # are ours to reuse, so this costs nothing we need -- but holding ~6 GiB
-        # of dead blocks for the rest of the run makes the tool look like it
-        # owns the card, and starves anything else the user has on it.
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+        cached = info.pop("reuse_coarse", None) if info is not None else None
+        grid = (base_opt.shape, setup.crop_offset, tuple(setup.cmass_shift))
+        if cached is not None and cached[0] == grid:
+            trial_params_list = cached[1]
+            if verb >= 1:
+                print("  Reusing joint coarse poses for the alternate finish")
+        else:
+            trial_params_list = _deterministic(_coarse_search_joint)(
+                base_opt, source_opt, sample, ctx, config, bounds, device, verb
+            )
+            if info is not None and config.cost.lower() == "auto":
+                info["coarse"] = (grid, [p.copy() for p in trial_params_list])
+            # Release the coarse pass's multi-GiB scratch blocks for other GPU jobs.
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
     else:
         # Other costs: the split translation→rotation sweep on a downsampled grid.
         min_dim = min(base_opt.shape)
@@ -4669,6 +4822,8 @@ def _align(
 
     if auto:  # the second rung keeps the pure finish
         config = replace(config, cost=f"auto-{ctx.name}")
+        if info is not None:
+            info["finish"] = config.cost
     best_t = torch.tensor(best_params_phys, dtype=torch.float32, device=device)
     final_matrix = _residual_to_final(_p2m_fns()[0](best_t), setup, full_to_work)
 
@@ -4761,7 +4916,7 @@ def _align(
         own = _common_scores(setup, source_native, [final_matrix])
         if info is not None and own is not None:
             info["own_score"] = abs(own[0])
-        if verb >= 1 and own is not None and (msg := _weak_fit_warning(cost_name, abs(own[0]))):
+        if verb >= 1 and own is not None and (msg := _weak_fit_warning(ctx.name, abs(own[0]))):
             print(msg)
 
     if movie is not None:

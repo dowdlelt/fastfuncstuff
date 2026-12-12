@@ -2315,3 +2315,206 @@ def test_blok_segment_sums_match_cpu_and_repeat():
         vals[dev] = [local_pearson_value_batched_prepared(prep, warped.to(dev)) for _ in range(3)]
     assert all(torch.equal(v, vals["cuda"][0]) for v in vals["cuda"])
     torch.testing.assert_close(vals["cuda"][0].cpu(), vals["cpu"][0], rtol=1e-4, atol=1e-5)
+
+
+def test_equal_shape_different_grid_uses_header_pull():
+    from fastfuncstuff.processing.allineate import _prepare_grid
+
+    base = _sphere_volume((32, 32, 32), center=(16, 16, 16), radius=8)
+    source = base.roll(-4, 2)
+    src_aff = np.eye(4)
+    src_aff[0, 3] = 4
+    cfg = AffineAlignConfig(cmass=False, autocrop=False, autoweight=False, cost="ls")
+    setup = _prepare_grid(
+        base, {"affine": np.eye(4)}, source, {"affine": src_aff}, cfg, torch.device("cpu"), 0
+    )
+    assert setup.align_matrix[0, 3].item() == -4
+    torch.testing.assert_close(setup.source_opt, base, atol=1e-5, rtol=1e-5)
+
+
+def test_slab_cost_inverts_rigid_voxel_pull_with_anisotropy():
+    from fastfuncstuff.processing.allineate import _p2m_fns, _pivot_at, _source_sampled_cost
+
+    dims = (1.2, 2.4, 4.0)
+    with _pivot_at((23, 31, 37), dims, DEV):
+        pose = torch.tensor(
+            [[2.0, -1.0, 3.0, 26.0, -13.0, 7.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]], requires_grad=True
+        )
+        other = pose.detach().clone()
+        other[:, :6] *= -0.5
+        pulls = _p2m_fns()[1](torch.cat([pose, other]))
+        inverse = _source_sampled_cost(lambda m: m, dims, DEV)(pulls)
+        torch.testing.assert_close(inverse, torch.linalg.inv(pulls), atol=1e-5, rtol=1e-5)
+        inverse[:, :3, 3].sum().backward()
+        assert pose.grad is not None and torch.isfinite(pose.grad).all()
+        assert pose.grad[:, :6].abs().min() > 0
+
+
+def test_auto_same_contrast_stays_at_identity():
+    g = torch.Generator().manual_seed(7)
+    tex = torch.nn.functional.avg_pool3d(torch.rand(1, 1, 32, 32, 32, generator=g), 3, 1, 1)[0, 0]
+    base = _sphere_volume((32, 32, 32), center=(16, 16, 16), radius=12) * (1 + tex)
+    cfg = AffineAlignConfig(
+        device="cpu",
+        dof="rigid",
+        cost="auto",
+        ov=0.4,
+        coarse_n_rot=3,
+        adam_iters_2x=30,
+        adam_iters_1x=50,
+        powell_maxfev=0,
+        verb=0,
+    )
+    matrix, _ = allineate(base, base.clone(), config=cfg)
+    torch.testing.assert_close(matrix, torch.eye(4), atol=0.01, rtol=0)
+
+
+def test_auto_weak_retry_shares_only_the_coarse_search(monkeypatch):
+    import fastfuncstuff.processing.allineate as al
+
+    searches, finishes = [], []
+    refine = al._refine_progressive
+
+    def search(*args):
+        searches.append(args[4].cost)
+        return [al._identity_physical()]
+
+    def track_finish(*args, **kwargs):
+        finishes.append(args[4].cost)
+        return refine(*args, **kwargs)
+
+    monkeypatch.setattr(al, "_coarse_search_joint", search)
+    monkeypatch.setattr(al, "_refine_progressive", track_finish)
+    monkeypatch.setattr(al, "_common_scores", lambda st, src, mats: [0.01] * len(mats))
+    monkeypatch.setattr(al, "_sharp_evidence", lambda *args: (0.01, 0.01, 0.01))
+    g = torch.Generator().manual_seed(7)
+    base = torch.rand(24, 24, 24, generator=g)
+    cfg = AffineAlignConfig(
+        device="cpu",
+        dof="rigid",
+        cost="auto",
+        cmass=False,
+        autoweight=False,
+        adam_iters_2x=2,
+        adam_iters_1x=2,
+        powell_maxfev=0,
+        verb=0,
+    )
+    allineate(base, base.clone(), config=cfg)
+    assert searches == ["auto"]
+    assert finishes == ["auto", "auto-lpa"]
+
+
+def test_coarse_match_points_span_the_sorted_domain():
+    from fastfuncstuff.processing.allineate import SampleSet
+
+    # Six slices of 20k points. Taking a prefix used to skip four whole slices.
+    indices = torch.arange(120_000)
+    coords = torch.stack([indices % 200, indices // 200 % 100, indices // 20_000], 1).float()
+    sample = SampleSet(indices, coords, coords, torch.ones_like(indices).float())
+    take = sample.coarse_indices()
+    assert isinstance(take, torch.Tensor)
+    assert take.numel() == 40_000
+    assert (take.diff() > 0).all()
+    assert torch.equal(take, sample.coarse_indices())
+    assert torch.bincount(coords[take, 2].long()).min() >= 6665
+    assert coords[take, 2].max() == 5
+    assert sample.coarse_indices(limit=len(indices)) == slice(None)
+
+
+def test_auto_reranks_before_pruning_and_preserves_pose_indices():
+    from fastfuncstuff.processing.allineate import _rank_coarse_poses
+
+    poses = torch.eye(4).repeat(100, 1, 1)
+    poses[:, 0, 3] = torch.arange(100)
+    outline = torch.arange(100).float()
+
+    def joint(batch):
+        assert not torch.is_grad_enabled()
+        assert len(batch) < len(poses)
+        return -(batch[:, 0, 3] - 93.25).square()
+
+    selected, score = _rank_coarse_poses(outline, poses, 2, joint)
+    assert selected.tolist() == [93, 94]
+    assert score == -0.0625
+    plain, score = _rank_coarse_poses(outline, poses, 2, None)
+    assert plain.tolist() == [99, 98]
+    assert score == 99
+
+
+def test_auto_preserves_inverse_finish_on_ambiguous_epi_outlines():
+    from fastfuncstuff.processing.allineate import (
+        CostContext,
+        _choose_auto_finish,
+        _identity_physical,
+        _sharp_evidence,
+    )
+
+    # The perturbed EPI/T1 pair had a stronger positive outline than inverse
+    # tissue at the start. Signed refinement recovered the tissue match.
+    trials = [(0.0, _identity_physical()) for _ in range(3)]
+
+    def signed(matrices):
+        return matrices.new_tensor([-0.0737, 0.0226, 0.01])
+
+    evidence = _sharp_evidence(signed, trials, slice(1, 3), DEV)
+    ctx = CostContext(name="lpc")
+    assert _choose_auto_finish(signed, evidence, ctx, 0) is signed
+    assert _choose_auto_finish(signed, (0.11, 0.01, 0.01), ctx, 0) is signed
+    slab = replace(ctx, small_source=True)
+    _choose_auto_finish(signed, (0.15, 0.09, 0.01), slab, 0)
+    assert slab.name == "lpa"
+    assert _choose_auto_finish(signed, (0.96, 0.17, 0.17), ctx, 0) is signed
+    assert ctx.name == "lpc"
+    absolute = _choose_auto_finish(signed, (0.96, 0.17, 0.01), ctx, 0)
+    assert ctx.name == "lpa"
+    torch.testing.assert_close(absolute(torch.eye(4)), signed(torch.eye(4)).abs())
+
+
+@pytest.mark.parametrize("base_peak, expected", [(0.043, "source"), (0.085, "base")])
+def test_weak_slab_needs_evidence_to_switch_domains(monkeypatch, base_peak, expected):
+    import fastfuncstuff.processing.allineate as al
+
+    # Both starts look weak on a displaced mixed slab. The EPI/T1 pair
+    # instead has useful base evidence despite a weak slab probe.
+    base = torch.rand(24, 24, 24, generator=torch.Generator().manual_seed(7))
+    source = base.clone()
+    cfg = AffineAlignConfig(
+        device="cpu",
+        dof="rigid",
+        cost="auto",
+        cmass=False,
+        twopass=False,
+        adam_iters_1x=2,
+        powell_maxfev=0,
+        verb=0,
+    )
+    ctx = CostContext(
+        name="lpc", small_source=True, src_cov=torch.ones_like(source), blokrad_mm=5.0
+    )
+    dims = (1.0, 1.0, 1.0)
+    sample = al._build_sample_set(base, None, dims, 1.0, ctx.bloktype, DEV)
+    seen = []
+    peaks = iter([0.03, base_peak, 0.02])
+
+    def record(moving, *args):
+        seen.append("source" if moving is base else "base")
+        return lambda m: m[:, 0, 3]
+
+    monkeypatch.setattr(al, "_batched_sampled_cost", record)
+    monkeypatch.setattr(al, "_sharp_evidence", lambda *args: (next(peaks), 0.0, 0.0))
+    al._refine_progressive(
+        base,
+        source,
+        None,
+        [al._identity_physical()],
+        cfg,
+        ctx,
+        dims,
+        _compute_param_bounds(base.shape),
+        DEV,
+        verb=0,
+        sample=sample,
+        skip_blur=True,
+    )
+    assert seen == ["source", "base", expected]
