@@ -24,20 +24,35 @@ See ``../fmri_wiki/concepts/BSDS.md`` for the method and rationale.
 
 from __future__ import annotations
 
-from fastfuncstuff.dynamics.preprocess import (
-    Sessions,
-    concat_sessions,
-    detrend_session,
-    estimate_latent_dim,
-    preprocess_sessions,
-    standardize_session,
-)
+from typing import TYPE_CHECKING
 
-__all__ = [
-    "Sessions",
-    "concat_sessions",
-    "detrend_session",
-    "estimate_latent_dim",
-    "preprocess_sessions",
-    "standardize_session",
-]
+from fastfuncstuff._lazy import lazy_getattr
+
+_LAZY: dict[str, str] = {
+    "Sessions": ".preprocess",
+    "concat_sessions": ".preprocess",
+    "detrend_session": ".preprocess",
+    "estimate_latent_dim": ".preprocess",
+    "preprocess_sessions": ".preprocess",
+    "standardize_session": ".preprocess",
+}
+
+if TYPE_CHECKING:
+    from fastfuncstuff.dynamics.preprocess import (
+        Sessions,
+        concat_sessions,
+        detrend_session,
+        estimate_latent_dim,
+        preprocess_sessions,
+        standardize_session,
+    )
+
+__all__ = list(_LAZY)
+
+
+def __getattr__(name: str):
+    return lazy_getattr(__name__, globals(), _LAZY, name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY))

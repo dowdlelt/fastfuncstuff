@@ -17,13 +17,24 @@ from fastfuncstuff.unique import sorted_unique
 
 from .tools import apply_high_pass_fft, apply_polort_projection
 
-try:
-    import matplotlib
+_plt_cached = None
+_plt_loaded = False
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-except Exception:  # pragma: no cover - plotting is optional
-    plt = None
+
+def _get_plt():
+    global _plt_cached, _plt_loaded
+    if not _plt_loaded:
+        _plt_loaded = True
+        try:
+            import matplotlib
+
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as _plt
+
+            _plt_cached = _plt
+        except Exception:  # pragma: no cover - plotting is optional
+            _plt_cached = None
+    return _plt_cached
 
 
 def load_run_ortvec_design(
@@ -308,6 +319,7 @@ def weighted_depth_timeseries(
 
 def save_scree_plot(evr: np.ndarray, out_png: Path, title: str) -> None:
     """Save explained-variance and cumulative-variance scree plot."""
+    plt = _get_plt()
     if plt is None:
         return
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -339,7 +351,10 @@ def save_depth_lag_plot(
     title: str,
 ) -> None:
     """Save a component-by-depth lag heatmap in seconds."""
-    if plt is None or lag_matrix_kd.size == 0 or len(depth_labels) == 0:
+    if lag_matrix_kd.size == 0 or len(depth_labels) == 0:
+        return
+    plt = _get_plt()
+    if plt is None:
         return
     out_png.parent.mkdir(parents=True, exist_ok=True)
     vmax = float(np.nanmax(np.abs(lag_matrix_kd))) if np.isfinite(lag_matrix_kd).any() else 1.0
@@ -365,7 +380,10 @@ def save_depth_lag_plot(
 
 def save_corr_heatmap(corr_kn: np.ndarray, labels: list[str], out_png: Path, title: str) -> None:
     """Save a component-by-regressor correlation heatmap."""
-    if plt is None or corr_kn.size == 0 or len(labels) == 0:
+    if corr_kn.size == 0 or len(labels) == 0:
+        return
+    plt = _get_plt()
+    if plt is None:
         return
     out_png.parent.mkdir(parents=True, exist_ok=True)
     vmax = float(np.max(np.abs(corr_kn))) if corr_kn.size > 0 else 1.0
@@ -396,7 +414,10 @@ def save_score_heatmap(
     cmap: str,
 ) -> None:
     """Save a nonnegative score heatmap (component x label)."""
-    if plt is None or scores_kn.size == 0 or len(labels) == 0:
+    if scores_kn.size == 0 or len(labels) == 0:
+        return
+    plt = _get_plt()
+    if plt is None:
         return
     out_png.parent.mkdir(parents=True, exist_ok=True)
     vmax = float(np.max(scores_kn)) if scores_kn.size > 0 else 1.0

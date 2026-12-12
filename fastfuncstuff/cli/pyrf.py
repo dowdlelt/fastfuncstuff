@@ -33,7 +33,6 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
-import matplotlib.image as mpimg
 import numpy as np
 import torch
 
@@ -1167,6 +1166,8 @@ def _natural_path_key(path: Path) -> list[int | str]:
 
 def _load_png_directory(path: Path) -> np.ndarray:
     """Load a naturally ordered PNG frame directory as a row x column x time movie."""
+    import matplotlib.image as mpimg
+
     frame_paths = sorted(
         (frame for frame in path.iterdir() if frame.is_file() and frame.suffix.lower() == ".png"),
         key=_natural_path_key,

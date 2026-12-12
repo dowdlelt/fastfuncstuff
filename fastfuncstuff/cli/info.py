@@ -18,16 +18,12 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from typing import TYPE_CHECKING
 
 from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter
-from fastfuncstuff.io.dsetinfo import (
-    _XFORM_NAMES,
-    DatasetInfo,
-    data_range,
-    read_info,
-    read_volume,
-    same_grid,
-)
+
+if TYPE_CHECKING:
+    from fastfuncstuff.io.dsetinfo import DatasetInfo
 
 _ORIENT_WORDS = {
     "R": "Right", "L": "Left", "A": "Anterior", "P": "Posterior", "I": "Inferior", "S": "Superior",
@@ -95,9 +91,15 @@ _VALUE_FLAGS: dict[str, tuple] = {
     ),
     "-history": (lambda i, a: i.history, "processing history"),
     "-id": (lambda i, a: i.idcode, "AFNI dataset IDCODE (empty if the header has none)"),
-    "-dmin": (lambda i, a: data_range(i.iname)[0], "minimum voxel value (reads the data)"),
-    "-dmax": (lambda i, a: data_range(i.iname)[1], "maximum voxel value (reads the data)"),
+    "-dmin": (lambda i, a: _data_range(i.iname)[0], "minimum voxel value (reads the data)"),
+    "-dmax": (lambda i, a: _data_range(i.iname)[1], "maximum voxel value (reads the data)"),
 }
+
+
+def _data_range(iname: str) -> tuple[float, float]:
+    from fastfuncstuff.io.dsetinfo import data_range
+
+    return data_range(iname)
 
 
 def _requested_flags(argv: list[str]) -> list[str]:
@@ -195,6 +197,8 @@ def _surface_rows(info: DatasetInfo, st: _Style) -> list[tuple[str, str]]:
 
 def format_report(info: DatasetInfo, st: _Style, show_history: bool = True) -> str:
     """The no-flags human view: one aligned block per dataset."""
+    from fastfuncstuff.io.dsetinfo import _XFORM_NAMES
+
     if info.storage == "GIFTI":
         return _finish_report(info, st, _surface_rows(info, st), show_history)
     rows: list[tuple[str, str]] = []
@@ -321,6 +325,7 @@ def _flip(orient: str) -> str:
 
 def _visualize(info: DatasetInfo, args) -> str:
     """Draw one volume — read on its own, not by loading the whole series."""
+    from fastfuncstuff.io.dsetinfo import read_volume
     from fastfuncstuff.termvis import orthoview, supports_truecolor, to_ras
 
     data, _ = read_volume(info.iname, args.vis_vol)
@@ -417,6 +422,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dsets:
         build_parser().print_help()
         return 1
+
+    from fastfuncstuff.io.dsetinfo import read_info, same_grid
 
     flags = _requested_flags(argv)
     color = not args.no_color and sys.stdout.isatty() and not os.environ.get("NO_COLOR")

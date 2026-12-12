@@ -8,7 +8,6 @@ from __future__ import annotations
 import contextlib
 import functools
 import os
-import threading
 import warnings
 from collections.abc import Generator
 from typing import TYPE_CHECKING
@@ -19,31 +18,10 @@ import torch
 if TYPE_CHECKING:
     pass
 
-# Low-level I/O routines announce slow writes themselves so a bare library call
-# doesn't look wedged. When a CLI already wraps the call in a spinner, that
-# announcement duplicates the spinner's own line; the spinner claims the terminal
-# for the duration and the writer stays quiet.
-_io_progress_lock = threading.Lock()
-_io_progress_depth = 0
-
-
-def io_progress_suppressed() -> bool:
-    """True while a caller-level progress display owns the terminal."""
-    return _io_progress_depth > 0
-
-
-@contextlib.contextmanager
-def suppress_io_progress() -> Generator[None]:
-    """Silence low-level write/read progress messages inside the block."""
-    global _io_progress_depth
-    with _io_progress_lock:
-        _io_progress_depth += 1
-    try:
-        yield
-    finally:
-        with _io_progress_lock:
-            _io_progress_depth -= 1
-
+from fastfuncstuff._io_progress import (  # noqa: F401 — re-exported for callers
+    io_progress_suppressed,
+    suppress_io_progress,
+)
 
 # Indexed, because a tensor made on bare ``torch.device("mps")`` reports ``mps:0``
 # and the two compare unequal. Every ``x.device == device`` in the tree (is this

@@ -39,7 +39,7 @@ from fastfuncstuff.autoproc.glm import STIMULI_DIR, write_design_specs
 from fastfuncstuff.autoproc.plan import Options, build_plan
 from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter, suggest
 from fastfuncstuff.design.spec import DEFAULT_DROP_TRIAL_TYPES, DEFAULT_EVENT_COLUMNS
-from fastfuncstuff.processing import censor as censor_defaults
+from fastfuncstuff.processing import _censor_defaults as censor_defaults
 
 # The tuned-preset recipe -do_mni runs under. Named once: the op string says it
 # (`-type MNI_T1a`) and the family→engine resolution has to agree with it.

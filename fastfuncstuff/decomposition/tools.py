@@ -29,12 +29,6 @@ from tqdm.auto import tqdm
 
 from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.decomposition.model_order import select_model_order, select_model_order_pica
-from fastfuncstuff.denoise.sequential import estimate_noise_component_caps_per_run
-from fastfuncstuff.design.builder import (
-    parse_afni_timing_file,
-    parse_durations,
-)
-from fastfuncstuff.design.hrf import get_spmg1_hrf
 from fastfuncstuff.glm.core import construct_polynomial_matrix
 from fastfuncstuff.utils import to_tensor
 
@@ -506,6 +500,8 @@ def estimate_ica_component_count(
         return pa.k, diagnostics, {"mode": "parallel", **pa.as_dict()}
 
     if mode in {"hybrid", "current"}:
+        from fastfuncstuff.denoise.sequential import estimate_noise_component_caps_per_run
+
         all_mask = torch.ones(data_vox_t.shape[0], dtype=torch.bool, device=data_vox_t.device)
         est = estimate_noise_component_caps_per_run(
             data=data_vox_t,
@@ -593,6 +589,9 @@ def build_task_design_for_run(
     durations : list[float]
         Parsed per-condition durations in seconds.
     """
+    from fastfuncstuff.design.builder import parse_afni_timing_file, parse_durations
+    from fastfuncstuff.design.hrf import get_spmg1_hrf
+
     all_onsets_full = [parse_afni_timing_file(fp) for fp in onsets_files]
     n_conds = len(all_onsets_full)
     labels = [f"cond{i + 1}" for i in range(n_conds)]
@@ -672,6 +671,7 @@ def build_concat_task_design(
         Block-diagonal per-run constants.
     """
     from fastfuncstuff.decomposition.postprocess import preprocess_design_for_correlation
+    from fastfuncstuff.design.hrf import get_spmg1_hrf
     from fastfuncstuff.design.matrices import (
         build_event_design_microtime,
         commensurate_microtime_dt,
