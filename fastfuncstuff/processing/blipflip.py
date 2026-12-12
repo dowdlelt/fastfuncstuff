@@ -421,8 +421,30 @@ class SplineFieldBasis:
         nz, ny, nx = self.coeff_shape
         return nz * ny * nx
 
+    def _cpu_taps(self):
+        taps = self.__dict__.get("_taps")
+        if taps is None:
+            from .numba_kernels import build_knot_ranges, spline_taps
+
+            taps = tuple(spline_taps(B.cpu().numpy()) for B in (self.Bz, self.By, self.Bx))
+            ranges = tuple(build_knot_ranges(taps[i][0], self.coeff_shape[i]) for i in range(3))
+            self.__dict__["_taps"] = taps
+            self.__dict__["_knot_ranges"] = ranges
+        return taps, self.__dict__["_knot_ranges"]
+
     def field(self, coeff: Tensor) -> Tensor:
         """Expand coefficient grid (n_kz, n_ky, n_kx) -> dense field (nz, ny, nx)."""
+        if (
+            coeff.device.type == "cpu"
+            and not coeff.requires_grad
+            and not torch.compiler.is_compiling()
+            and coeff.dtype in (torch.float32, torch.float64)
+            and os.environ.get("FFS_BLIPFLIP_NUMBA", "1") != "0"
+        ):
+            from .numba_kernels import spline_field_cpu
+
+            taps, _ = self._cpu_taps()
+            return spline_field_cpu(coeff, taps)
         # Sequential separable contraction.
         t = torch.einsum("Zc,cba->Zba", self.Bz, coeff)  # (nz, n_ky, n_kx)
         t = torch.einsum("Yb,Zba->ZYa", self.By, t)  # (nz, ny, n_kx)
@@ -436,6 +458,17 @@ class SplineFieldBasis:
         order. Needed by the analytic Gauss-Newton matvec (``basis.field`` is the
         linear ``B`` operator from coefficients to the field; this is ``B^T``).
         """
+        if (
+            g.device.type == "cpu"
+            and not g.requires_grad
+            and not torch.compiler.is_compiling()
+            and g.dtype in (torch.float32, torch.float64)
+            and os.environ.get("FFS_BLIPFLIP_NUMBA", "1") != "0"
+        ):
+            from .numba_kernels import spline_field_adjoint_cpu
+
+            taps, ranges = self._cpu_taps()
+            return spline_field_adjoint_cpu(g, taps, ranges, self.coeff_shape)
         t = torch.einsum("Xa,ZYX->ZYa", self.Bx, g)  # contract nx -> (nz, ny, n_kx)
         t = torch.einsum("Yb,ZYa->Zba", self.By, t)  # contract ny -> (nz, n_ky, n_kx)
         t = torch.einsum("Zc,Zba->cba", self.Bz, t)  # contract nz -> (n_kz, n_ky, n_kx)
@@ -1723,21 +1756,21 @@ class _NormalOperator:
         # A blip-up/down pair on one PE axis: each scan's centred row is +-half their
         # difference, so the data block needs one difference image, not one per scan.
         self.pair = len(lin.P) == 2 and len(self.tdims) == 1 and not self.has_anat
+        self.same_axis_barriers = self.pair and all(td == self.tdims[0] for td in self.barrier_tdim)
         self.own = own_buffers
-        self._bind(*self._derive(lin, self.pair))
-        # CPU: the pair operator as fused numba passes (numba_kernels.blip_pair_normal_cpu).
+        self._bind(*self._derive(lin, self.pair, self.same_axis_barriers))
+        # CPU: the pair operator as fused numba passes (numba_kernels._cg_pair_fast).
         # Barrier and air rows sit on the scans' PE axis, so they fold into one weight.
         self.fused = (
-            self.pair
+            self.same_axis_barriers
             and lin.P[0].device.type == "cpu"
-            and all(td == self.tdims[0] for td in self.barrier_tdim)
             and os.environ.get("FFS_BLIPFLIP_NUMBA", "1") != "0"
         )
         if self.fused:
             self._fused_setup()
 
     @staticmethod
-    def _derive(lin: _Linearization, pair: bool = False):
+    def _derive(lin: _Linearization, pair: bool = False, same_axis_barriers: bool = False):
         shape = lin.shape
         ref = lin.P[0]
         mask_f = torch.zeros(
@@ -1757,89 +1790,213 @@ class _NormalOperator:
         anat = torch.tensor(lin.anat_sqrt**2, device=ref.device, dtype=ref.dtype)
         # Pair: (P0 - P1, Q0 - Q1, data weight / 2), see __call__.
         dpq = [aP[0] - aP[1], aQ[0] - aQ[1], 0.5 * data_f.reshape(shape)] if pair else []
-        return mask_f.reshape(shape), data_f.reshape(shape), aP, aQ, b2, lam, anat, dpq
+        # Symmetric (a, b, cc) weights folding same-axis barriers into cc for both GPU and CPU.
+        if same_axis_barriers:
+            dp, dq, half = dpq
+            a_w = half * dp * dp
+            b_w = half * dp * dq
+            cc_w = half * dq * dq
+            for b2_i in b2:
+                cc_w = cc_w + b2_i
+            pair_abc = [a_w, b_w, cc_w]
+        else:
+            pair_abc = []
+        return mask_f.reshape(shape), data_f.reshape(shape), aP, aQ, b2, lam, anat, dpq, pair_abc
 
-    def _bind(self, mask_f, data_f, aP, aQ, b2, lam, anat, dpq):
+    def _bind(self, mask_f, data_f, aP, aQ, b2, lam, anat, dpq, pair_abc):
         if self.own:
             mask_f, data_f, lam, anat = mask_f.clone(), data_f.clone(), lam.clone(), anat.clone()
-            aP, aQ, b2, dpq = ([t.clone() for t in ts] for ts in (aP, aQ, b2, dpq))
+            aP, aQ, b2, dpq, pair_abc = (
+                [t.clone() for t in ts] for ts in (aP, aQ, b2, dpq, pair_abc)
+            )
         self.mask_f, self.aP, self.aQ, self.b2, self.lam = mask_f, aP, aQ, b2, lam
-        self.data_f, self.anat, self.dpq = data_f, anat, dpq
+        self.data_f, self.anat, self.dpq, self.pair_abc = data_f, anat, dpq, pair_abc
 
     def load(self, lin: _Linearization) -> None:
-        mask_f, data_f, aP, aQ, b2, lam, anat, dpq = self._derive(lin, self.pair)
+        mask_f, data_f, aP, aQ, b2, lam, anat, dpq, pair_abc = self._derive(
+            lin, self.pair, self.same_axis_barriers
+        )
         if not self.own:
-            self._bind(mask_f, data_f, aP, aQ, b2, lam, anat, dpq)
+            self._bind(mask_f, data_f, aP, aQ, b2, lam, anat, dpq, pair_abc)
+            if self.fused:
+                self._fused_update_weights()
             return
         self.mask_f.copy_(mask_f)
         self.data_f.copy_(data_f)
         self.lam.copy_(lam)
         self.anat.copy_(anat)
         for dst, src in zip(
-            [*self.aP, *self.aQ, *self.b2, *self.dpq], [*aP, *aQ, *b2, *dpq], strict=True
+            [*self.aP, *self.aQ, *self.b2, *self.dpq, *self.pair_abc],
+            [*aP, *aQ, *b2, *dpq, *pair_abc],
+            strict=True,
         ):
             dst.copy_(src)
 
     def _fused_setup(self) -> None:
-        from .numba_kernels import spline_taps
+        from .numba_kernels import band_diagonals
 
         basis = self.basis
-        taps = basis.__dict__.get("_taps")
-        if taps is None:  # one per level; the basis outlives each step's operator
-            taps = tuple(spline_taps(B.cpu().numpy()) for B in (basis.Bz, basis.By, basis.Bx))
-            basis.__dict__["_taps"] = taps
-        self.taps = taps
+        self.taps, self.knot_ranges = basis._cpu_taps()
         dp = self.dpq[0]
         nz, ny, nx = dp.shape
         kz, ky, kx = basis.coeff_shape
         dt = dp.numpy().dtype
-        self.bufs = tuple(
-            np.empty(sh, dt) for sh in ((nz, ky, kx), (nz, ny, kx), (nz, ny, nx), (nz, ny, nx),
-                                        (nz, ny, nx), (nz, ny, nx), (nz, ny, kx), (nz, ky, kx))
-        )  # fmt: skip
-        b2 = sum(self.b2) if self.b2 else torch.zeros_like(dp)
-        self.fused_arrays = [t.contiguous().numpy() for t in (*self.dpq, b2)]
-        # PE along y or x: three symmetric weights and the x passes fused per z slice.
+        # PE along y or x: fused active-span slab + hybrid CBLAS/banded penalty.
         self.slab = self.tdims[0] in (1, 2)
         if self.slab:
-            from .numba_kernels import pair_weights
+            self._slab_scratch = (
+                np.empty((nz, ny, nx), dt) if self.tdims[0] == 1 else np.empty((1, 1, 1), dt),
+                np.empty((nz, ny, nx), dt) if self.tdims[0] == 1 else np.empty((1, 1, 1), dt),
+                np.empty((nz, ky, kx), dt),
+                np.empty((nz, kx), dt),
+                np.empty((nz, nx), dt) if self.tdims[0] == 2 else np.empty((1, 1), dt),
+                np.empty((nz, nx), dt) if self.tdims[0] == 2 else np.empty((1, 1), dt),
+                np.empty((nz, nx), dt),
+                np.empty((nz, ky, kx), dt),
+                np.empty((kz, ky, kx), dt),
+                np.empty(kz, np.float64),
+            )
+            self.slab_bufs = (
+                np.empty((nz, ky, kx), dt),
+                np.empty((nz, ny, kx), dt),
+                np.empty((nz, ny, kx), dt),
+                np.empty((nz, ky, kx), dt),
+            )
+            if self.penalty is not None:
+                kz_m = np.ascontiguousarray(self.penalty.kz.numpy().astype(dt))
+                ky_m = np.ascontiguousarray(self.penalty.ky.numpy().astype(dt))
+                kx_t = np.ascontiguousarray(self.penalty.kx.numpy().astype(dt).transpose(0, 2, 1))
+                hw = max(int(np.abs(np.diff(np.argwhere(m != 0), axis=1)).max()) for m in ky_m)
+                dy_b = np.stack([band_diagonals(m, hw) for m in ky_m])
+                w_np = self.penalty.w.numpy().astype(dt)
+                tk, tj, ti = np.nonzero(w_np)
+                tw = np.ascontiguousarray(w_np[tk, tj, ti].astype(dt))
+                tx_list = np.empty((kx_t.shape[0], kz, ky, kx), dt)
+                kz_in = np.empty((kz_m.shape[0], kz, ky, kx), dt)
+                self._pen_cache = (
+                    kz_m,
+                    dy_b,
+                    kx_t,
+                    np.ascontiguousarray(tk, dtype=np.int64),
+                    np.ascontiguousarray(tj, dtype=np.int64),
+                    np.ascontiguousarray(ti, dtype=np.int64),
+                    tw,
+                    tx_list,
+                    kz_in,
+                )
+            else:
+                self._pen_cache = (
+                    np.zeros((1, 1, 1), dt),
+                    np.zeros((1, 1, 1), dt),
+                    np.zeros((1, 1, 1), dt),
+                    np.zeros(0, np.int64),
+                    np.zeros(0, np.int64),
+                    np.zeros(0, np.int64),
+                    np.zeros(0, dt),
+                    np.zeros((1, 1, 1, 1), dt),
+                    np.zeros((1, 1, 1, 1), dt),
+                )
+        else:
+            self.bufs = tuple(
+                np.empty(sh, dt) for sh in ((nz, ky, kx), (nz, ny, kx), (nz, ny, nx), (nz, ny, nx),
+                                            (nz, ny, nx), (nz, ny, nx), (nz, ny, kx), (nz, ky, kx))
+            )  # fmt: skip
+        self._fused_update_weights()
 
-            self.slab_weights = [np.ascontiguousarray(w) for w in pair_weights(*self.fused_arrays)]
-            self.slab_bufs = (self.bufs[0], self.bufs[1], self.bufs[6], self.bufs[7])
+    def _fused_update_weights(self) -> None:
+        if self.slab:
+            from .numba_kernels import (
+                _compute_active_spans_x,
+                _compute_active_spans_y,
+                numba_threads,
+            )
+
+            self.slab_weights = [np.ascontiguousarray(w.numpy()) for w in self.pair_abc]
+            a, bw, cc = self.slab_weights
+            with numba_threads():
+                self._active_spans = (
+                    _compute_active_spans_y(a, bw, cc)
+                    if self.tdims[0] == 1
+                    else _compute_active_spans_x(a, bw, cc)
+                )
+        else:
+            dp = self.dpq[0]
+            b2 = sum(self.b2) if self.b2 else torch.zeros_like(dp)
+            self.fused_arrays = [t.contiguous().numpy() for t in (*self.dpq, b2)]
 
     def cg_solve(self, b: Tensor, max_iter: int, tol: float) -> tuple[Tensor, int] | None:
-        """The whole CG solve compiled (numba_kernels._cg_pair), or None where only the
-        per-matvec route applies (PE along z, or a penalty wider than its stencil)."""
+        """The whole CG solve compiled (numba_kernels._cg_pair_fast), or None where only the
+        per-matvec route applies (PE along z)."""
         if not (self.fused and self.slab):
             return None
-        from .numba_kernels import _cg_pair, band_diagonals, numba_threads
+        from .numba_kernels import _cg_pair_fast, numba_threads
 
         a, bw, cc = self.slab_weights
         dt = a.dtype
         kshape = self.basis.coeff_shape
-        if self.penalty is not None:
-            ks = [m.numpy().astype(dt) for m in (self.penalty.kz, self.penalty.ky, self.penalty.kx)]
-            # Half-bandwidth of the 1-D Grams (3, or 4 for second differences), measured
-            # so the banded stencils can never drop a term.
-            hw = max(int(np.abs(np.diff(np.argwhere(m != 0), axis=1)).max()) for k in ks for m in k)
-            ks = [np.stack([band_diagonals(m, hw) for m in k]) for k in ks]
-            w = self.penalty.w.numpy().astype(dt)
-            lam = dt.type(float(self.lam))
-            kt1 = np.empty((ks[2].shape[0], *kshape), dt)
-            kt2 = np.empty((ks[1].shape[0], ks[2].shape[0], *kshape), dt)
-            km, ktmp, pen = (np.empty(kshape, dt) for _ in range(3))
-        else:
-            ks = [np.zeros((1, 1, 1), dt)] * 3
-            w, lam = np.zeros((1, 1, 1), dt), dt.type(0)
-            kt1, kt2 = np.zeros((1, 1, 1, 1), dt), np.zeros((1, 1, 1, 1, 1), dt)
-            km = ktmp = pen = np.zeros((1, 1, 1), dt)
+        lam = dt.type(float(self.lam)) if self.penalty is not None else dt.type(0)
         (sz, wz), (sy, wy), (sx, wx) = self.taps
-        t1, t2, a1, a2 = self.slab_bufs
+        (vz_lo, vz_hi), _, (vx_lo, vx_hi) = self.knot_ranges
+        raw_lo, raw_hi, fs_lo, fs_hi = self._active_spans
+        (
+            fs_all,
+            bk_all,
+            tz_all,
+            row_t2_all,
+            row_f_all,
+            row_bk_all,
+            row_g_all,
+            a2,
+            pen,
+            z_dots,
+        ) = self._slab_scratch
+        kz_m, dy_b, kx_t, tk, tj, ti, tw, tx_list, kz_in = self._pen_cache
         bn = np.ascontiguousarray(b.reshape(kshape).numpy())
         with numba_threads():
-            x, n = _cg_pair(bn, int(max_iter), float(tol), (sz, sy, sx), (wz, wy, wx),
-                            a, bw, cc, int(self.tdims[0]), t1, t2, a1, a2, pen,
-                            *ks, w, kt1, kt2, km, ktmp, lam, dt.type(1e-8))  # fmt: skip
+            x, n = _cg_pair_fast(
+                bn,
+                int(max_iter),
+                float(tol),
+                sz,
+                wz,
+                sy,
+                wy,
+                sx,
+                wx,
+                vz_lo,
+                vz_hi,
+                vx_lo,
+                vx_hi,
+                a,
+                bw,
+                cc,
+                raw_lo,
+                raw_hi,
+                fs_lo,
+                fs_hi,
+                int(self.tdims[0]),
+                fs_all,
+                bk_all,
+                tz_all,
+                row_t2_all,
+                row_f_all,
+                row_bk_all,
+                row_g_all,
+                a2,
+                pen,
+                kz_m,
+                dy_b,
+                kx_t,
+                tk,
+                tj,
+                ti,
+                tw,
+                tx_list,
+                kz_in,
+                lam,
+                dt.type(1e-8),
+                z_dots,
+            )
         return torch.from_numpy(x).reshape(-1), int(n)
 
     def _fused_call(self, v: Tensor) -> Tensor:
@@ -1890,18 +2047,23 @@ class _NormalOperator:
     def _pair_call(self, c: Tensor, dfield: Tensor, v: Tensor) -> Tensor:
         # Two scans: dm_s - mean = +-(dm_0 - dm_1)/2, so with w = (data_f / 2) *
         # (dm_0 - dm_1) the scans' contributions sum to (P0 - P1) w and (Q0 - Q1) w.
-        # The same operator as the general path in about a third of the volume passes
-        # (the CPU wall is these passes; 2026-11-30 profile).
-        dp, dq, half = self.dpq
+        # When all barriers share the scans' PE axis, symmetric (a, b, cc) folds them
+        # into one difference and one adjoint difference.
         td = self.tdims[0]
-        w = half * (dp * dfield + dq * _central_diff_pe(dfield, td))
-        back = {td: dq * w}
-        for B2, btd in zip(self.b2, self.barrier_tdim, strict=True):
-            b = B2 * _central_diff_pe(dfield, btd)
-            back[btd] = back[btd] + b if btd in back else b
-        g = dp * w
-        for btd, b in back.items():
-            g = g + _central_diff_pe_adjoint(b, btd)
+        if self.pair_abc:
+            a_w, b_w, cc_w = self.pair_abc
+            df = _central_diff_pe(dfield, td)
+            g = a_w * dfield + b_w * df + _central_diff_pe_adjoint(b_w * dfield + cc_w * df, td)
+        else:
+            dp, dq, half = self.dpq
+            w = half * (dp * dfield + dq * _central_diff_pe(dfield, td))
+            back = {td: dq * w}
+            for B2, btd in zip(self.b2, self.barrier_tdim, strict=True):
+                b = B2 * _central_diff_pe(dfield, btd)
+                back[btd] = back[btd] + b if btd in back else b
+            g = dp * w
+            for btd, b in back.items():
+                g = g + _central_diff_pe_adjoint(b, btd)
         out = self.basis.field_adjoint(g)
         if self.penalty is not None:
             out = out + self.lam * self.penalty(c)
@@ -1937,9 +2099,16 @@ class _LevelCG:
     def solve(self, lin: _Linearization, b: Tensor, max_iter: int, tol: float) -> Tensor:
         self.solves += 1
         if not self.use_graph:
-            op = _NormalOperator(lin, self.reg_terms)
-            done = op.cg_solve(b, max_iter, tol)
-            x, n = done if done is not None else _cg_solve(op, b, max_iter, tol)
+            if (
+                self.op is None
+                or len(lin.barrier_b) != len(self.op.barrier_tdim)
+                or self.op.has_anat != (lin.anat_sqrt > 0)
+            ):
+                self.op = _NormalOperator(lin, self.reg_terms)
+            else:
+                self.op.load(lin)
+            done = self.op.cg_solve(b, max_iter, tol)
+            x, n = done if done is not None else _cg_solve(self.op, b, max_iter, tol)
             self.iters += n
             return x
         if self.graph is None or self.op is None:
@@ -2188,11 +2357,64 @@ def gn_solve_level(
     # The penalty's coefficient-space Gram depends only on the basis: build it once a level,
     # along with the (possibly CUDA-graphed) normal-equation solver that uses it.
     solver = None
+    penalty_op: _KronSum | None = None
     if analytic:
         reg_terms = reg_gram_terms(basis, reg_mode) if lam > 0 else None
+        if reg_terms is not None:
+            penalty_op = _KronSum(reg_terms)
         solver = _LevelCG(reg_terms, use_graph and coeff.device.type == "cuda")
     field_start = basis.field(coeff)
+    field_cur = field_start
     field_prev = field_start
+    scale = 1.0 / math.sqrt(max(1, mask_idx.numel()) * max(1, n_sm1))
+    fast_analytic = analytic and not level_residual.use_graph
+    numel = int(field_start.numel())
+    shape3 = tuple(field_start.shape)
+    bar_specs_all = _fold_barrier_specs(scans)
+
+    def _eval_field_cost(
+        c: Tensor,
+        field_hz: Tensor,
+        le: float,
+        be: float,
+        ane: float,
+        aire: float,
+    ) -> float:
+        modulated: list[Tensor] = []
+        for sc in scans:
+            pe_tdim = _NIFTI_AXIS_TO_TDIM[sc.pe_axis]
+            disp = field_hz * (sc.readout * sc.sign)
+            res = _resample_pe(sc.data, disp, pe_tdim)
+            jac = _jacobian_pe(disp, pe_tdim)
+            modulated.append(res * jac)
+        mean = torch.stack(modulated, dim=0).mean(dim=0)
+        wm = sqrt_w.reshape(-1)[mask_idx] if sqrt_w is not None else None
+        total = 0.0
+        for m in modulated:
+            r_s = (m - mean).reshape(-1)[mask_idx] * scale
+            if wm is not None:
+                r_s = r_s * wm
+            total += float(_dot64(r_s, r_s))
+        if le > 0 and penalty_op is not None:
+            total += le * float(_dot64(c, penalty_op(c)))
+        if be > 0:
+            c_b = 1.0 - jac_floor
+            sm = math.sqrt(be)
+            for td, a_ax in bar_specs_all:
+                r_b = sm * torch.relu((a_ax * _central_diff_pe(field_hz, td)).abs() - c_b)
+                total += float(_dot64(r_b, r_b))
+        if air is not None and aire > 0:
+            sm_a = math.sqrt(aire)
+            for W, td in air:
+                r_a = sm_a * W * _central_diff_pe(field_hz, td)
+                total += float(_dot64(r_a, r_a))
+        if anat is not None and ane > 0:
+            sm_an = math.sqrt(ane)
+            for m in modulated:
+                r_an = (m - anat.target).reshape(-1)[mask_idx] * (sm_an * scale)
+                total += float(_dot64(r_an, r_an))
+        return total
+
     bar = _bar(
         total=max_iter,
         desc=desc,
@@ -2209,58 +2431,179 @@ def gn_solve_level(
     for _it in range(max_iter):
         if sqrt_w is not None:
             sqrt_w.copy_(
-                robust_weights(scans, basis.field(coeff), mask, robust_c, floor=robust_floor).sqrt()
+                robust_weights(scans, field_cur, mask, robust_c, floor=robust_floor).sqrt()
             )
-        # ssq-scale both the smoothness (lam) and anti-fold (jac_penalty) weights by the
-        # current data SSD so they are invariant to intensity scale and image size.
-        dssd = (
-            data_ssd(coeff)
-            if (ssqlambda and (lam > 0 or jac_penalty > 0 or air_weight > 0))
-            else 1.0
-        )
-        lam_eff = lam * dssd if ssqlambda else lam
-        barrier_eff = (jac_penalty * dssd if ssqlambda else jac_penalty) if jac_penalty > 0 else 0.0
-        air_eff = air_weight * dssd if ssqlambda else air_weight
-        refit_anat(coeff)
-        if analytic:
-            delta, cost = _gn_direction_analytic(
-                coeff,
-                basis,
-                scans,
-                mask_idx,
-                n_sm1,
-                lam_eff,
-                reg_mode,
-                cg_iters,
-                cg_tol,
-                barrier_eff,
-                jac_floor,
-                solver,
-                level_residual,
-                anat_weight,
-                air_eff,
+        if fast_analytic:
+            # Single forward+slope pass at field_cur supplies dssd, anat refit, lin, cost, and J^T r0.
+            a_list: list[float] = []
+            tdims: list[int] = []
+            P_list: list[Tensor] = []
+            Q_list: list[Tensor] = []
+            modulated: list[Tensor] = []
+            for sc in scans:
+                pe_tdim = _NIFTI_AXIS_TO_TDIM[sc.pe_axis]
+                a_s = sc.readout * sc.sign
+                disp = field_cur * a_s
+                res, slope = _resample_pe_with_slope(sc.data, disp, pe_tdim)
+                jac = _jacobian_pe(disp, pe_tdim)
+                a_list.append(a_s)
+                tdims.append(pe_tdim)
+                P_list.append(slope * jac)
+                Q_list.append(res)
+                modulated.append(res * jac)
+            mean = torch.stack(modulated, dim=0).mean(dim=0)
+            wm = sqrt_w.reshape(-1)[mask_idx] if sqrt_w is not None else None
+            r_data: list[Tensor] = []
+            data_cost = 0.0
+            for m in modulated:
+                r_s = (m - mean).reshape(-1)[mask_idx] * scale
+                if wm is not None:
+                    r_s = r_s * wm
+                r_data.append(r_s)
+                data_cost += float(_dot64(r_s, r_s))
+            dssd = (
+                data_cost if (ssqlambda and (lam > 0 or jac_penalty > 0 or air_weight > 0)) else 1.0
             )
-        else:
-            delta, cost = _gn_direction(
-                coeff,
-                lambda c, le, be=barrier_eff: residual(c, le, be),
-                lam_eff,
-                cg_iters,
-                cg_tol,
+            lam_eff = lam * dssd if ssqlambda else lam
+            barrier_eff = (
+                (jac_penalty * dssd if ssqlambda else jac_penalty) if jac_penalty > 0 else 0.0
             )
+            air_eff = air_weight * dssd if ssqlambda else air_weight
+            if anat is not None:
+                anat.update(mean, mask)
 
-        cur_min_jac = _min_jacobian(basis.field(coeff), barrier_specs) if guard else 1.0
+            # Build J^T r0 and total cost without voxel-grid reg_residual / reg_residual_adjoint.
+            us: list[Tensor] = []
+            for r_s in r_data:
+                chunk = r_s * wm if wm is not None else r_s
+                full = torch.zeros(numel, device=coeff.device, dtype=coeff.dtype)
+                full[mask_idx] = chunk * scale
+                us.append(full.reshape(shape3))
+            umean = torch.stack(us, dim=0).mean(dim=0)
+            gfield = torch.zeros(shape3, device=coeff.device, dtype=coeff.dtype)
+            for s in range(len(scans)):
+                w_s = us[s] - umean
+                gfield = gfield + a_list[s] * (
+                    P_list[s] * w_s + _central_diff_pe_adjoint(Q_list[s] * w_s, tdims[s])
+                )
+            cost = data_cost
+            barrier_b: list[Tensor] = []
+            barrier_tdim: list[int] = []
+            if barrier_eff > 0:
+                c_b = 1.0 - jac_floor
+                sm = math.sqrt(barrier_eff)
+                for td, a_ax in bar_specs_all:
+                    g_b = a_ax * _central_diff_pe(field_cur, td)
+                    r_b = sm * torch.relu(g_b.abs() - c_b)
+                    cost += float(_dot64(r_b, r_b))
+                    B_b = (sm * a_ax) * (g_b.abs() > c_b).to(field_cur.dtype) * g_b.sign()
+                    barrier_b.append(B_b)
+                    barrier_tdim.append(td)
+                    gfield = gfield + _central_diff_pe_adjoint(B_b * r_b, td)
+            if air is not None and air_eff > 0:
+                sm_a = math.sqrt(air_eff)
+                for W, td in air:
+                    B_a = sm_a * W
+                    r_a = B_a * _central_diff_pe(field_cur, td)
+                    cost += float(_dot64(r_a, r_a))
+                    barrier_b.append(B_a)
+                    barrier_tdim.append(td)
+                    gfield = gfield + _central_diff_pe_adjoint(B_a * r_a, td)
+            anat_eff_cur = anat_weight if anat is not None else 0.0
+            if anat is not None and anat_eff_cur > 0:
+                sm_an = math.sqrt(anat_eff_cur)
+                for s, m in enumerate(modulated):
+                    r_an = (m - anat.target).reshape(-1)[mask_idx] * (sm_an * scale)
+                    cost += float(_dot64(r_an, r_an))
+                    full = torch.zeros(numel, device=coeff.device, dtype=coeff.dtype)
+                    full[mask_idx] = r_an * (sm_an * scale)
+                    w_an = full.reshape(shape3)
+                    gfield = gfield + a_list[s] * (
+                        P_list[s] * w_an + _central_diff_pe_adjoint(Q_list[s] * w_an, tdims[s])
+                    )
+            g_coeff = basis.field_adjoint(gfield)
+            if lam_eff > 0 and penalty_op is not None:
+                pen_c = penalty_op(coeff)
+                cost += lam_eff * float(_dot64(coeff, pen_c))
+                g_coeff = g_coeff + lam_eff * pen_c
+            lin = _Linearization(
+                basis=basis,
+                shape=shape3,  # type: ignore[arg-type]
+                mask_idx=mask_idx,
+                scale=scale,
+                lam_eff=lam_eff,
+                reg_mode=reg_mode,
+                a=a_list,
+                pe_tdim=tdims,
+                P=P_list,
+                Q=Q_list,
+                barrier_b=barrier_b,
+                barrier_tdim=barrier_tdim,
+                anat_sqrt=math.sqrt(anat_eff_cur) if anat_eff_cur > 0 else 0.0,
+                sqrt_w=wm,
+            )
+            assert solver is not None
+            delta = solver.solve(lin, -g_coeff.reshape(-1), cg_iters, cg_tol)
+        else:
+            # ssq-scale both the smoothness (lam) and anti-fold (jac_penalty) weights by the
+            # current data SSD so they are invariant to intensity scale and image size.
+            dssd = (
+                data_ssd(coeff)
+                if (ssqlambda and (lam > 0 or jac_penalty > 0 or air_weight > 0))
+                else 1.0
+            )
+            lam_eff = lam * dssd if ssqlambda else lam
+            barrier_eff = (
+                (jac_penalty * dssd if ssqlambda else jac_penalty) if jac_penalty > 0 else 0.0
+            )
+            air_eff = air_weight * dssd if ssqlambda else air_weight
+            refit_anat(coeff)
+            if analytic:
+                delta, cost = _gn_direction_analytic(
+                    coeff,
+                    basis,
+                    scans,
+                    mask_idx,
+                    n_sm1,
+                    lam_eff,
+                    reg_mode,
+                    cg_iters,
+                    cg_tol,
+                    barrier_eff,
+                    jac_floor,
+                    solver,
+                    level_residual,
+                    anat_weight,
+                    air_eff,
+                )
+            else:
+                delta, cost = _gn_direction(
+                    coeff,
+                    lambda c, le, be=barrier_eff: residual(c, le, be),
+                    lam_eff,
+                    cg_iters,
+                    cg_tol,
+                )
+
+        cur_min_jac = _min_jacobian(field_cur, barrier_specs) if guard else 1.0
         # Backtracking line search; reject any step that does not reduce the cost, and (with
         # the guard) any that would create/deepen a fold the current field does not have.
+        delta_grid = delta.reshape(coeff.shape)
+        dfield = basis.field(delta_grid)
         step = 1.0
         accepted = False
         new_cost = cost
+        field_trial = field_cur
         for _ in range(12):
-            trial = coeff + (step * delta).reshape(coeff.shape)
-            new_cost = level_residual.cost(trial, lam_eff, barrier_eff, anat_weight, air_eff)
-            folds = guard and _min_jacobian(basis.field(trial), barrier_specs) < min(
-                0.0, cur_min_jac
-            )
+            trial = coeff + step * delta_grid
+            field_trial = field_cur + step * dfield
+            if fast_analytic:
+                new_cost = _eval_field_cost(
+                    trial, field_trial, lam_eff, barrier_eff, anat_weight, air_eff
+                )
+            else:
+                new_cost = level_residual.cost(trial, lam_eff, barrier_eff, anat_weight, air_eff)
+            folds = guard and _min_jacobian(field_trial, barrier_specs) < min(0.0, cur_min_jac)
             if new_cost < cost and not folds:
                 coeff = trial
                 accepted = True
@@ -2272,11 +2615,11 @@ def gn_solve_level(
             stop = "no descent"
             break
         iters += 1
-        field_now = basis.field(coeff)
-        last_update = disp_vox(field_now - field_prev)
-        field_prev = field_now
+        field_cur = field_trial
+        last_update = disp_vox(field_cur - field_prev)
+        field_prev = field_cur
         bar.set_postfix_str(
-            f"step {last_update:.3f} vox  max {disp_vox(field_now):.2f} vox  cost {last_cost:.3e}"
+            f"step {last_update:.3f} vox  max {disp_vox(field_cur):.2f} vox  cost {last_cost:.3e}"
         )
         if on_step is not None:
             on_step(coeff, _it, new_cost)
@@ -2288,10 +2631,17 @@ def gn_solve_level(
             break
         prev_cost = new_cost
 
-    field_end = basis.field(coeff)
-    data_end = data_ssd(coeff)
-    reg_rows = reg_residual(field_end, reg_mode) if lam > 0 else None
-    reg_end = lam_eff * float(_dot64(reg_rows, reg_rows)) if reg_rows is not None else 0.0
+    field_end = field_cur
+    data_end = (
+        _eval_field_cost(coeff, field_end, 0.0, 0.0, 0.0, 0.0) if fast_analytic else data_ssd(coeff)
+    )
+    if lam > 0 and penalty_op is not None:
+        reg_end = lam_eff * float(_dot64(coeff, penalty_op(coeff)))
+    elif lam > 0:
+        reg_rows = reg_residual(field_end, reg_mode)
+        reg_end = lam_eff * float(_dot64(reg_rows, reg_rows))
+    else:
+        reg_end = 0.0
     report = LevelReport(
         iters=iters,
         stop=stop,

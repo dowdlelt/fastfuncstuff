@@ -2509,6 +2509,697 @@ def _cg_pair(bvec, max_iter, tol, taps_s, taps_w, a, b, cc, td, t1, t2, a1, a2, 
     return x, max_iter
 
 
+def build_knot_ranges(start: np.ndarray, n_knots: int) -> tuple[np.ndarray, np.ndarray]:
+    """Per-knot contiguous voxel intervals ``(v_lo[c], v_hi[c])`` for branchless gather adjoints."""
+    n_vox = int(start.shape[0])
+    v_lo = np.full(n_knots, n_vox, dtype=np.int32)
+    v_hi = np.zeros(n_knots, dtype=np.int32)
+    for v in range(n_vox):
+        s = int(start[v])
+        for o in range(4):
+            c = s + o
+            if v < v_lo[c]:
+                v_lo[c] = v
+            if v + 1 > v_hi[c]:
+                v_hi[c] = v + 1
+    return v_lo, v_hi
+
+
+@njit(parallel=True, cache=True)
+def _spline_field_fused_cpu(c, sz, wz, sy, wy, sx, wx, out):  # pragma: no cover - compiled
+    """4-tap separable cubic B-spline expansion ``(kz,ky,kx) -> (nz,ny,nx)`` in one prange(nz)."""
+    nz, ny, nx = out.shape
+    _, ky, kx = c.shape
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        s0 = sz[Z]
+        w0, w1, w2, w3 = wz[Z, 0], wz[Z, 1], wz[Z, 2], wz[Z, 3]
+        tz = np.empty((ky, kx), c.dtype)
+        for Y in range(ky):
+            for X in range(kx):
+                tz[Y, X] = (
+                    w0 * c[s0, Y, X]
+                    + w1 * c[s0 + 1, Y, X]
+                    + w2 * c[s0 + 2, Y, X]
+                    + w3 * c[s0 + 3, Y, X]
+                )
+        row_t2 = np.empty(kx, c.dtype)
+        for Y in range(ny):
+            sy0 = sy[Y]
+            wy0, wy1, wy2, wy3 = wy[Y, 0], wy[Y, 1], wy[Y, 2], wy[Y, 3]
+            for ck in range(kx):
+                row_t2[ck] = (
+                    wy0 * tz[sy0, ck]
+                    + wy1 * tz[sy0 + 1, ck]
+                    + wy2 * tz[sy0 + 2, ck]
+                    + wy3 * tz[sy0 + 3, ck]
+                )
+            for X in range(nx):
+                sx0 = sx[X]
+                out[Z, Y, X] = (
+                    wx[X, 0] * row_t2[sx0]
+                    + wx[X, 1] * row_t2[sx0 + 1]
+                    + wx[X, 2] * row_t2[sx0 + 2]
+                    + wx[X, 3] * row_t2[sx0 + 3]
+                )
+
+
+@njit(parallel=True, cache=True)
+def _spline_adj_xy_cpu(g, sy, wy, sx, wx, vx_lo, vx_hi, a2):  # pragma: no cover - compiled
+    """X+Y 4-tap adjoint ``(nz,ny,nx) -> (nz,ky,kx)`` in one prange(nz)."""
+    nz, ny, nx = g.shape
+    _, ky, kx = a2.shape
+    zero = g.dtype.type(0.0)
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        for cy in range(ky):
+            for cx in range(kx):
+                a2[Z, cy, cx] = zero
+        for Y in range(ny):
+            sy0 = sy[Y]
+            wy0, wy1, wy2, wy3 = wy[Y, 0], wy[Y, 1], wy[Y, 2], wy[Y, 3]
+            for c in range(kx):
+                xl = vx_lo[c]
+                xh = vx_hi[c]
+                acc = zero
+                for X in range(xl, xh):
+                    acc += wx[X, c - sx[X]] * g[Z, Y, X]
+                a2[Z, sy0, c] += wy0 * acc
+                a2[Z, sy0 + 1, c] += wy1 * acc
+                a2[Z, sy0 + 2, c] += wy2 * acc
+                a2[Z, sy0 + 3, c] += wy3 * acc
+
+
+def spline_field_cpu(c: torch.Tensor, taps) -> torch.Tensor:
+    """Fast CPU 4-tap B-spline field expansion matching ``SplineFieldBasis.field``."""
+    (sz, wz), (sy, wy), (sx, wx) = taps
+    nz, ny, nx = sz.shape[0], sy.shape[0], sx.shape[0]
+    cn = np.ascontiguousarray(c.detach().numpy())
+    out = np.empty((nz, ny, nx), dtype=cn.dtype)
+    with numba_threads():
+        _spline_field_fused_cpu(cn, sz, wz, sy, wy, sx, wx, out)
+    return torch.from_numpy(out)
+
+
+def spline_field_adjoint_cpu(g: torch.Tensor, taps, knot_ranges, coeff_shape) -> torch.Tensor:
+    """Fast CPU 4-tap B-spline adjoint matching ``SplineFieldBasis.field_adjoint``."""
+    (sz, wz), (sy, wy), (sx, wx) = taps
+    vx_lo, vx_hi = knot_ranges[2]
+    kz, ky, kx = coeff_shape
+    gn = np.ascontiguousarray(g.detach().numpy())
+    nz = gn.shape[0]
+    a2 = np.empty((nz, ky, kx), dtype=gn.dtype)
+    out = np.empty((kz, ky, kx), dtype=gn.dtype)
+    with numba_threads():
+        _spline_adj_xy_cpu(gn, sy, wy, sx, wx, vx_lo, vx_hi, a2)
+        _taps_adj0(a2, sz, wz, out)
+    return torch.from_numpy(out)
+
+
+@njit(parallel=True, cache=True)
+def _compute_active_spans_y(a, b, cc):  # pragma: no cover - compiled
+    """Exact per-(Z, Y) active X spans for PE=y, dilated by +-1 in Y for D_y / D_y^T."""
+    nz, ny, nx = a.shape
+    raw_lo = np.full((nz, ny), nx, np.int32)
+    raw_hi = np.zeros((nz, ny), np.int32)
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        for Y in range(ny):
+            lo = nx
+            hi = 0
+            for X in range(nx):
+                if a[Z, Y, X] != 0.0 or b[Z, Y, X] != 0.0 or cc[Z, Y, X] != 0.0:
+                    if X < lo:
+                        lo = X
+                    hi = X + 1
+            raw_lo[Z, Y] = lo
+            raw_hi[Z, Y] = hi
+    fs_lo = np.full((nz, ny), nx, np.int32)
+    fs_hi = np.zeros((nz, ny), np.int32)
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        for Y in range(ny):
+            lo = raw_lo[Z, Y]
+            hi = raw_hi[Z, Y]
+            if Y > 0:
+                if raw_lo[Z, Y - 1] < lo:
+                    lo = raw_lo[Z, Y - 1]
+                if raw_hi[Z, Y - 1] > hi:
+                    hi = raw_hi[Z, Y - 1]
+            if Y + 1 < ny:
+                if raw_lo[Z, Y + 1] < lo:
+                    lo = raw_lo[Z, Y + 1]
+                if raw_hi[Z, Y + 1] > hi:
+                    hi = raw_hi[Z, Y + 1]
+            fs_lo[Z, Y] = lo
+            fs_hi[Z, Y] = hi
+    return raw_lo, raw_hi, fs_lo, fs_hi
+
+
+@njit(parallel=True, cache=True)
+def _compute_active_spans_x(a, b, cc):  # pragma: no cover - compiled
+    """Exact per-(Z, Y) active X spans for PE=x, dilated by +-1 in X for D_x / D_x^T."""
+    nz, ny, nx = a.shape
+    raw_lo = np.full((nz, ny), nx, np.int32)
+    raw_hi = np.zeros((nz, ny), np.int32)
+    fs_lo = np.full((nz, ny), nx, np.int32)
+    fs_hi = np.zeros((nz, ny), np.int32)
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        for Y in range(ny):
+            lo = nx
+            hi = 0
+            for X in range(nx):
+                if a[Z, Y, X] != 0.0 or b[Z, Y, X] != 0.0 or cc[Z, Y, X] != 0.0:
+                    if X < lo:
+                        lo = X
+                    hi = X + 1
+            raw_lo[Z, Y] = lo
+            raw_hi[Z, Y] = hi
+            if lo < hi:
+                fs_lo[Z, Y] = lo - 1 if lo > 0 else 0
+                fs_hi[Z, Y] = hi + 1 if hi < nx else nx
+    return raw_lo, raw_hi, fs_lo, fs_hi
+
+
+@njit(parallel=True, cache=True)
+def _data_fused_y(
+    p,
+    sz,
+    wz,
+    sy,
+    wy,
+    sx,
+    wx,
+    vx_lo,
+    vx_hi,
+    a,
+    b,
+    cc,
+    raw_lo,
+    raw_hi,
+    fs_lo,
+    fs_hi,
+    fs_all,
+    bk_all,
+    tz_all,
+    row_t2_all,
+    row_g_all,
+    a2,
+):  # pragma: no cover - compiled
+    """Fused fwd0 + fwd1 + fwd2 + PE=y pair op + branchless adj2 + adj1 in one prange(nz)."""
+    nz, ny, nx = a.shape
+    _, ky, kx = p.shape
+    zero = p.dtype.type(0.0)
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        y0 = ny
+        y1 = 0
+        xmin = nx
+        xmax = 0
+        for Y in range(ny):
+            xl = fs_lo[Z, Y]
+            xh = fs_hi[Z, Y]
+            if xl < xh:
+                if Y < y0:
+                    y0 = Y
+                y1 = Y + 1
+                if xl < xmin:
+                    xmin = xl
+                if xh > xmax:
+                    xmax = xh
+        for cy in range(ky):
+            for cx in range(kx):
+                a2[Z, cy, cx] = zero
+        if y0 >= y1:
+            continue
+        cy_lo = sy[y0]
+        cy_hi = sy[y1 - 1] + 4
+        s0 = sz[Z]
+        w0, w1, w2, w3 = wz[Z, 0], wz[Z, 1], wz[Z, 2], wz[Z, 3]
+        for cy in range(cy_lo, cy_hi):
+            for cx in range(kx):
+                tz_all[Z, cy, cx] = (
+                    w0 * p[s0, cy, cx]
+                    + w1 * p[s0 + 1, cy, cx]
+                    + w2 * p[s0 + 2, cy, cx]
+                    + w3 * p[s0 + 3, cy, cx]
+                )
+        # Zero bk_all on the padded active bounding box so reused scratch never leaks stale rows.
+        by0 = y0 - 1 if y0 > 0 else 0
+        by1 = y1 + 1 if y1 < ny else ny
+        for Y in range(by0, by1):
+            for X in range(xmin, xmax):
+                bk_all[Z, Y, X] = zero
+        for Y in range(y0, y1):
+            x0 = fs_lo[Z, Y]
+            x1 = fs_hi[Z, Y]
+            if x0 >= x1:
+                continue
+            sy0 = sy[Y]
+            wy0, wy1, wy2, wy3 = wy[Y, 0], wy[Y, 1], wy[Y, 2], wy[Y, 3]
+            c_lo = sx[x0]
+            c_hi = sx[x1 - 1] + 4
+            for c in range(c_lo, c_hi):
+                row_t2_all[Z, c] = (
+                    wy0 * tz_all[Z, sy0, c]
+                    + wy1 * tz_all[Z, sy0 + 1, c]
+                    + wy2 * tz_all[Z, sy0 + 2, c]
+                    + wy3 * tz_all[Z, sy0 + 3, c]
+                )
+            for X in range(x0, x1):
+                sx0 = sx[X]
+                fs_all[Z, Y, X] = (
+                    wx[X, 0] * row_t2_all[Z, sx0]
+                    + wx[X, 1] * row_t2_all[Z, sx0 + 1]
+                    + wx[X, 2] * row_t2_all[Z, sx0 + 2]
+                    + wx[X, 3] * row_t2_all[Z, sx0 + 3]
+                )
+        for Y in range(y0, y1):
+            x0 = raw_lo[Z, Y]
+            x1 = raw_hi[Z, Y]
+            if x0 >= x1:
+                continue
+            lo, hi, sc = _cd_index(Y, ny)
+            for X in range(x0, x1):
+                d = (fs_all[Z, hi, X] - fs_all[Z, lo, X]) * sc
+                bk_all[Z, Y, X] = b[Z, Y, X] * fs_all[Z, Y, X] + cc[Z, Y, X] * d
+        for Y in range(y0, y1):
+            x0 = fs_lo[Z, Y]
+            x1 = fs_hi[Z, Y]
+            if x0 >= x1:
+                continue
+            lo, hi, sc = _cd_index(Y, ny)
+            wm, wp, w0c, wnc = _cd_adj_weights(Y, ny)
+            ym, yp = max(Y - 1, 0), min(Y + 1, ny - 1)
+            for X in range(x0, x1):
+                d = (fs_all[Z, hi, X] - fs_all[Z, lo, X]) * sc
+                row_g_all[Z, X] = (
+                    a[Z, Y, X] * fs_all[Z, Y, X]
+                    + b[Z, Y, X] * d
+                    + wm * bk_all[Z, ym, X]
+                    + wp * bk_all[Z, yp, X]
+                    + w0c * bk_all[Z, 0, X]
+                    + wnc * bk_all[Z, ny - 1, X]
+                )
+            c_lo = sx[x0]
+            c_hi = sx[x1 - 1] + 4
+            sy0 = sy[Y]
+            wy0, wy1, wy2, wy3 = wy[Y, 0], wy[Y, 1], wy[Y, 2], wy[Y, 3]
+            for c in range(c_lo, c_hi):
+                xl = vx_lo[c]
+                if xl < x0:
+                    xl = x0
+                xh = vx_hi[c]
+                if xh > x1:
+                    xh = x1
+                acc = zero
+                for X in range(xl, xh):
+                    acc += wx[X, c - sx[X]] * row_g_all[Z, X]
+                a2[Z, sy0, c] += wy0 * acc
+                a2[Z, sy0 + 1, c] += wy1 * acc
+                a2[Z, sy0 + 2, c] += wy2 * acc
+                a2[Z, sy0 + 3, c] += wy3 * acc
+
+
+@njit(parallel=True, cache=True)
+def _data_fused_x(
+    p,
+    sz,
+    wz,
+    sy,
+    wy,
+    sx,
+    wx,
+    vx_lo,
+    vx_hi,
+    a,
+    b,
+    cc,
+    raw_lo,
+    raw_hi,
+    fs_lo,
+    fs_hi,
+    tz_all,
+    row_t2_all,
+    row_f_all,
+    row_bk_all,
+    row_g_all,
+    a2,
+):  # pragma: no cover - compiled
+    """Fused fwd0 + fwd1 + fwd2 + PE=x pair op + branchless adj2 + adj1 in one prange(nz)."""
+    nz, ny, nx = a.shape
+    _, ky, kx = p.shape
+    zero = p.dtype.type(0.0)
+    for Z in prange(nz):  # ty: ignore[not-iterable]
+        y0 = ny
+        y1 = 0
+        for Y in range(ny):
+            if fs_lo[Z, Y] < fs_hi[Z, Y]:
+                if Y < y0:
+                    y0 = Y
+                y1 = Y + 1
+        for cy in range(ky):
+            for cx in range(kx):
+                a2[Z, cy, cx] = zero
+        if y0 >= y1:
+            continue
+        cy_lo = sy[y0]
+        cy_hi = sy[y1 - 1] + 4
+        s0 = sz[Z]
+        w0, w1, w2, w3 = wz[Z, 0], wz[Z, 1], wz[Z, 2], wz[Z, 3]
+        for cy in range(cy_lo, cy_hi):
+            for cx in range(kx):
+                tz_all[Z, cy, cx] = (
+                    w0 * p[s0, cy, cx]
+                    + w1 * p[s0 + 1, cy, cx]
+                    + w2 * p[s0 + 2, cy, cx]
+                    + w3 * p[s0 + 3, cy, cx]
+                )
+        for Y in range(y0, y1):
+            x0 = fs_lo[Z, Y]
+            x1 = fs_hi[Z, Y]
+            if x0 >= x1:
+                continue
+            rx0 = raw_lo[Z, Y]
+            rx1 = raw_hi[Z, Y]
+            sy0 = sy[Y]
+            wy0, wy1, wy2, wy3 = wy[Y, 0], wy[Y, 1], wy[Y, 2], wy[Y, 3]
+            c_lo = sx[x0]
+            c_hi = sx[x1 - 1] + 4
+            for c in range(c_lo, c_hi):
+                row_t2_all[Z, c] = (
+                    wy0 * tz_all[Z, sy0, c]
+                    + wy1 * tz_all[Z, sy0 + 1, c]
+                    + wy2 * tz_all[Z, sy0 + 2, c]
+                    + wy3 * tz_all[Z, sy0 + 3, c]
+                )
+            bx0 = x0 - 1 if x0 > 0 else 0
+            bx1 = x1 + 1 if x1 < nx else nx
+            for X in range(bx0, bx1):
+                row_bk_all[Z, X] = zero
+            for X in range(x0, x1):
+                sx0 = sx[X]
+                row_f_all[Z, X] = (
+                    wx[X, 0] * row_t2_all[Z, sx0]
+                    + wx[X, 1] * row_t2_all[Z, sx0 + 1]
+                    + wx[X, 2] * row_t2_all[Z, sx0 + 2]
+                    + wx[X, 3] * row_t2_all[Z, sx0 + 3]
+                )
+            for X in range(rx0, rx1):
+                lo, hi, sc = _cd_index(X, nx)
+                d = (row_f_all[Z, hi] - row_f_all[Z, lo]) * sc
+                row_bk_all[Z, X] = b[Z, Y, X] * row_f_all[Z, X] + cc[Z, Y, X] * d
+            for X in range(x0, x1):
+                lo, hi, sc = _cd_index(X, nx)
+                d = (row_f_all[Z, hi] - row_f_all[Z, lo]) * sc
+                wm, wp, w0c, wnc = _cd_adj_weights(X, nx)
+                xm = X - 1 if X > 0 else 0
+                xp = X + 1 if X + 1 < nx else nx - 1
+                row_g_all[Z, X] = (
+                    a[Z, Y, X] * row_f_all[Z, X]
+                    + b[Z, Y, X] * d
+                    + wm * row_bk_all[Z, xm]
+                    + wp * row_bk_all[Z, xp]
+                    + w0c * row_bk_all[Z, 0]
+                    + wnc * row_bk_all[Z, nx - 1]
+                )
+            for c in range(c_lo, c_hi):
+                xl = vx_lo[c]
+                if xl < x0:
+                    xl = x0
+                xh = vx_hi[c]
+                if xh > x1:
+                    xh = x1
+                acc = zero
+                for X in range(xl, xh):
+                    acc += wx[X, c - sx[X]] * row_g_all[Z, X]
+                a2[Z, sy0, c] += wy0 * acc
+                a2[Z, sy0 + 1, c] += wy1 * acc
+                a2[Z, sy0 + 2, c] += wy2 * acc
+                a2[Z, sy0 + 3, c] += wy3 * acc
+
+
+@njit(parallel=True, fastmath=True, cache=True)
+def _y_band_par(tx_list, dy, tk, tj, ti, tw, kz_in):  # pragma: no cover - compiled
+    nzu, kz, ky, kx = kz_in.shape
+    bw = dy.shape[1]
+    hw = (bw - 1) // 2
+    nt = tk.shape[0]
+    zero = kz_in.dtype.type(0.0)
+    for Z in prange(kz):  # ty: ignore[not-iterable]
+        for k in range(nzu):
+            for Y in range(ky):
+                for A in range(kx):
+                    kz_in[k, Z, Y, A] = zero
+        for t in range(nt):
+            k = tk[t]
+            j = tj[t]
+            i = ti[t]
+            wt = tw[t]
+            for di in range(bw):
+                d = di - hw
+                ylo = 0 if d >= 0 else -d
+                yhi = ky - d if d >= 0 else ky
+                for Y in range(ylo, yhi):
+                    kv = wt * dy[j, di, Y]
+                    sy = Y + d
+                    for A in range(kx):
+                        kz_in[k, Z, Y, A] += kv * tx_list[i, Z, sy, A]
+
+
+@njit(cache=True)
+def _kron_hybrid(
+    c, kz_m, dy, kx_t, tk, tj, ti, tw, tx_list, kz_in, out
+):  # pragma: no cover - compiled
+    """Exact Kronecker penalty via CBLAS GEMM on x/z and banded y (4x-40x faster than _kron_penalty)."""
+    kz, ky, kx = c.shape
+    nzu = kz_m.shape[0]
+    nxu = kx_t.shape[0]
+    c2d = np.ascontiguousarray(c).reshape(kz * ky, kx)
+    for i in range(nxu):
+        tx_list[i] = (c2d @ kx_t[i]).reshape(kz, ky, kx)
+    if kz * ky * kx >= 12000:
+        _y_band_par(tx_list, dy, tk, tj, ti, tw, kz_in)
+    else:
+        bw = dy.shape[1]
+        hw = (bw - 1) // 2
+        nt = tk.shape[0]
+        kz_in[:] = 0
+        for Z in range(kz):
+            for t in range(nt):
+                k = tk[t]
+                j = tj[t]
+                i = ti[t]
+                wt = tw[t]
+                for di in range(bw):
+                    d = di - hw
+                    ylo = 0 if d >= 0 else -d
+                    yhi = ky - d if d >= 0 else ky
+                    for Y in range(ylo, yhi):
+                        kv = wt * dy[j, di, Y]
+                        sy = Y + d
+                        for A in range(kx):
+                            kz_in[k, Z, Y, A] += kv * tx_list[i, Z, sy, A]
+    out2d = out.reshape(kz, ky * kx)
+    out2d[:] = kz_m[0] @ kz_in[0].reshape(kz, ky * kx)
+    for k in range(1, nzu):
+        out2d += kz_m[k] @ kz_in[k].reshape(kz, ky * kx)
+
+
+@njit(parallel=True, cache=True)
+def _finish_matvec_dot64(
+    a2, sz, wz, vz_lo, vz_hi, pen, p, lam, ridge, has_pen, out, z_dots
+):  # pragma: no cover - compiled
+    """Fused z-adjoint + (lam * pen + ridge * p) + deterministic per-Z float64 <p, out>."""
+    kz, ky, kx = out.shape
+    zero = out.dtype.type(0.0)
+    for c in prange(kz):  # ty: ignore[not-iterable]
+        zl = vz_lo[c]
+        zh = vz_hi[c]
+        for Y in range(ky):
+            for X in range(kx):
+                out[c, Y, X] = zero
+        for Z in range(zl, zh):
+            wt = wz[Z, c - sz[Z]]
+            for Y in range(ky):
+                for X in range(kx):
+                    out[c, Y, X] += wt * a2[Z, Y, X]
+        acc = 0.0
+        if has_pen:
+            for Y in range(ky):
+                for X in range(kx):
+                    val = out[c, Y, X] + lam * pen[c, Y, X] + ridge * p[c, Y, X]
+                    out[c, Y, X] = val
+                    acc += np.float64(p[c, Y, X]) * np.float64(val)
+        else:
+            for Y in range(ky):
+                for X in range(kx):
+                    val = out[c, Y, X] + ridge * p[c, Y, X]
+                    out[c, Y, X] = val
+                    acc += np.float64(p[c, Y, X]) * np.float64(val)
+        z_dots[c] = acc
+
+
+@njit(parallel=True, cache=True)
+def _cg_update_dot64_par(x, r, p, ap, alpha, z_dots):  # pragma: no cover - compiled
+    kz, ky, kx = x.shape
+    for c in prange(kz):  # ty: ignore[not-iterable]
+        acc = 0.0
+        for Y in range(ky):
+            for X in range(kx):
+                x[c, Y, X] += alpha * p[c, Y, X]
+                rv = r[c, Y, X] - alpha * ap[c, Y, X]
+                r[c, Y, X] = rv
+                acc += np.float64(rv) * np.float64(rv)
+        z_dots[c] = acc
+
+
+@njit(parallel=True, cache=True)
+def _cg_p_update_par(p, r, beta):  # pragma: no cover - compiled
+    kz, ky, kx = p.shape
+    for c in prange(kz):  # ty: ignore[not-iterable]
+        for Y in range(ky):
+            for X in range(kx):
+                p[c, Y, X] = r[c, Y, X] + beta * p[c, Y, X]
+
+
+@njit(cache=True)
+def _cg_pair_fast(
+    bvec,
+    max_iter,
+    tol,
+    sz,
+    wz,
+    sy,
+    wy,
+    sx,
+    wx,
+    vz_lo,
+    vz_hi,
+    vx_lo,
+    vx_hi,
+    a,
+    b,
+    cc,
+    raw_lo,
+    raw_hi,
+    fs_lo,
+    fs_hi,
+    td,
+    fs_all,
+    bk_all,
+    tz_all,
+    row_t2_all,
+    row_f_all,
+    row_bk_all,
+    row_g_all,
+    a2,
+    pen,
+    kz_m,
+    dy_b,
+    kx_t,
+    tk,
+    tj,
+    ti,
+    tw,
+    tx_list,
+    kz_in,
+    lam,
+    ridge,
+    z_dots,
+):  # pragma: no cover - compiled
+    """Fused CPU CG solver for the blip-pair normal equations."""
+    x = np.zeros_like(bvec)
+    r = bvec.copy()
+    p = r.copy()
+    ap = np.empty_like(bvec)
+    rs = _dot64(r, r)
+    rs0 = rs
+    if rs0 <= 0.0:
+        return x, 0
+    has_pen = lam != 0
+    kz = bvec.shape[0]
+    n_el = bvec.size
+    use_par_vec = n_el >= 12000
+    for it in range(max_iter):
+        if td == 1:
+            _data_fused_y(
+                p,
+                sz,
+                wz,
+                sy,
+                wy,
+                sx,
+                wx,
+                vx_lo,
+                vx_hi,
+                a,
+                b,
+                cc,
+                raw_lo,
+                raw_hi,
+                fs_lo,
+                fs_hi,
+                fs_all,
+                bk_all,
+                tz_all,
+                row_t2_all,
+                row_g_all,
+                a2,
+            )
+        else:
+            _data_fused_x(
+                p,
+                sz,
+                wz,
+                sy,
+                wy,
+                sx,
+                wx,
+                vx_lo,
+                vx_hi,
+                a,
+                b,
+                cc,
+                raw_lo,
+                raw_hi,
+                fs_lo,
+                fs_hi,
+                tz_all,
+                row_t2_all,
+                row_f_all,
+                row_bk_all,
+                row_g_all,
+                a2,
+            )
+        if has_pen:
+            _kron_hybrid(p, kz_m, dy_b, kx_t, tk, tj, ti, tw, tx_list, kz_in, pen)
+        _finish_matvec_dot64(a2, sz, wz, vz_lo, vz_hi, pen, p, lam, ridge, has_pen, ap, z_dots)
+        p_ap = 0.0
+        for c in range(kz):
+            p_ap += z_dots[c]
+        alpha = bvec.dtype.type(rs / max(p_ap, 1e-30))
+        if use_par_vec:
+            _cg_update_dot64_par(x, r, p, ap, alpha, z_dots)
+            rs_new = 0.0
+            for c in range(kz):
+                rs_new += z_dots[c]
+        else:
+            xf, rf, pf, apf = x.ravel(), r.ravel(), p.ravel(), ap.ravel()
+            rs_new = 0.0
+            for q in range(n_el):
+                xf[q] += alpha * pf[q]
+                rv = rf[q] - alpha * apf[q]
+                rf[q] = rv
+                rs_new += np.float64(rv) * np.float64(rv)
+        if rs_new <= tol * tol * rs0:
+            return x, it + 1
+        beta = bvec.dtype.type(rs_new / rs)
+        if use_par_vec:
+            _cg_p_update_par(p, r, beta)
+        else:
+            rf, pf = r.ravel(), p.ravel()
+            for q in range(n_el):
+                pf[q] = rf[q] + beta * pf[q]
+        rs = rs_new
+    return x, max_iter
+
+
 @njit(parallel=True, cache=True)
 def fwhm_moments(vol, mask):  # pragma: no cover - compiled
     """Per sub-brick sums for 3dFWHMx's classic FWHM, in one pass and no temporaries.
