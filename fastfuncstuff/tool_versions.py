@@ -16,7 +16,7 @@ the numbers held; one that did not means a MAJOR bump was missed (wiki: Tool ver
 from __future__ import annotations
 
 TOOL_VERSIONS: dict[str, str] = {
-    "ffs_allineate": "2.0.1",  # 2.0.1: fused CPU local-Pearson sampler (<=1.2e-8); 2.0: -rigid (and restricted DoF) rigid in mm on anisotropic grids
+    "ffs_allineate": "3.0.0",  # 3.0.0: grid-aware starts, stratified search and automatic contrast and slab handling
     "ffs_autoproc": "1.1.0",  # 1.1: -use_daemon
     "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
@@ -24,7 +24,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_blipflip": "3.0.1",  # 3.0.1: fused CG / Kronecker penalty (field r=0.99999988); 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
     "ffs_bsds": "1.0.0",
     "ffs_build_design": "1.0.0",
-    "ffs_clustsim": "1.0.1",
+    "ffs_clustsim": "1.0.2",  # 1.0.2: fused CPU extent nulls
     "ffs_completion": "1.0.0",
     "ffs_complex_me": "1.1.0",  # 1.1.0: BIDS sidecar TE discovery, phase auto-scaling, automask, surface projection
     "ffs_connfield": "1.0.0",
@@ -37,9 +37,9 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.0",  # 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
     "ffs_fitbasis": "2.0.0",  # 2.0.0: fractional ridge rank fix
-    "ffs_formwarp": "1.0.2",  # 1.0.2: separable LNCC, fused ITK inverter (warp r>=0.9999993); 1.0.1: auto device takes Metal on a Mac (was CPU; 12x at 1 mm)
+    "ffs_formwarp": "2.0.0",  # 2.0.0: exclude nonpositive local variances from LNCC
     "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
-    "ffs_group": "1.0.0",
+    "ffs_group": "1.0.1",  # 1.0.1: fused cluster and ETAC nulls
     "ffs_hrfopt": "2.0.2",  # 2.0.2: LORO -metric corr/corr2 scored as COD
     "ffs_hrftdv": "2.0.0",
     "ffs_hrftdv_plot": "1.0.0",
@@ -57,11 +57,11 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_motsim": "1.0.0",
     "ffs_nordic": "1.0.4",  # 1.0.4: real float32 magnitude path, tile-factored g-factor Gram (r=0.9999981); 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
     "ffs_nwarp": "1.0.1",  # 1.0.1: cached interior-tap slopes in the tissue-following sampler
-    "ffs_optiwarp": "1.0.1",  # 1.0.1: batched LK moments, fused CPU Horn-Schunck (bit-exact)
+    "ffs_optiwarp": "2.0.0",  # 2.0.0: -allineate uses the 3.0 search
     "ffs_otalign": "1.0.0",
     "ffs_pathfinder": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_pcpatch": "1.0.0",
-    "ffs_perm": "1.0.0",
+    "ffs_perm": "1.0.1",  # 1.0.1: fused cluster nulls
     "ffs_phase_unwrap": "1.0.0",
     "ffs_phasedrift": "1.0.0",
     "ffs_phasereg": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
@@ -72,7 +72,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qc_report": "1.0.0",
     "ffs_qc_stack": "1.0.0",
     "ffs_qc_table": "1.0.0",
-    "ffs_qwarp": "2.0.0",  # 2.0: deterministic sorted cost_blok reduction (Metal repeat runs had differed by ~5 mm); 1.0.1: Mac runs on Metal (was routed to CPU; 24x at MNI_T1a), -qwarp_recipe afni stays CPU
+    "ffs_qwarp": "3.0.0",  # 3.0.0: -allineate uses the 3.0 search
     "ffs_rbr": "1.0.0",
     "ffs_reml": "2.1.2",  # 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
     "ffs_ridge": "4.0.0",  # 4.0.0: truncate numerical null directions in fractional ridge
@@ -86,11 +86,11 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_micare": "0.2.0",  # 0.2: robustica/melodic/infomax; FastICA in float64 where the device has it
     "ffs_t2smap": "1.0.1",  # 1.0.1: all-timepoint loglin fit from the mean of logs (same math, E not E*T obs)
     "ffs_tps": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_tunewarp": "1.0.0",
+    "ffs_tunewarp": "2.0.0",  # 2.0.0: allineate 3.0 search
     "ffs_util_3dmath": "1.0.0",
     "ffs_util_autobox": "1.0.0",
     "ffs_util_automask": "1.0.0",
-    "ffs_util_b0fmap": "2.0.0",  # 2.0: rigid match is rigid in mm (ffs_allineate 2.0)
+    "ffs_util_b0fmap": "3.0.0",  # 3.0.0: allineate 3.0 search
     "ffs_util_blursurf": "1.0.0",
     "ffs_util_complex": "1.0.0",
     "ffs_util_concalc": "1.0.0",
@@ -107,7 +107,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_physio2bids": "1.0.0",
     "ffs_util_presurf": "1.0.0",
     "ffs_util_prfplot": "1.0.0",
-    "ffs_util_reface": "1.0.0",
+    "ffs_util_reface": "2.0.0",  # 2.0.0: allineate 3.0 search
     "ffs_util_resample": "1.0.0",
     "ffs_util_shiftcorr": "1.0.0",
     "ffs_util_spikehunt": "1.0.0",
