@@ -817,3 +817,19 @@ def test_features_to_moves_every_tensor(run):
                     assert v.device.type == "meta", f"{key}[{sub}]"
     assert feats.z.device.type == "cpu"
     assert moved.extras["affine"].shape == (4, 4)  # numpy entries survive untouched
+
+
+def test_shoal_wraps_and_chunks_share_one_density_field(run):
+    from fastfuncstuff.viz.dataviz.scenes.shoal import ShoalScene
+
+    vis = Visualizer(run[0], 160, 90)
+    vis.step(1 / 30)
+    whole, split = (ShoalScene(vis.drives, 160, 90) for _ in range(2))
+    split.chunk = 73
+    for scene in (whole, split):
+        scene.pos[0] = 0.999
+        scene.vel[0] = 10
+        scene.step(1 / 30)
+        assert torch.all(scene.pos[0] < 0.02)
+    torch.testing.assert_close(split.pos, whole.pos)
+    torch.testing.assert_close(split.render(), whole.render(), atol=1, rtol=0)

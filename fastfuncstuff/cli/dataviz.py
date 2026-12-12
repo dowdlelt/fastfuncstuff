@@ -66,6 +66,8 @@ same drives feed every scene; a scene is only a way of drawing them:
   tapestry  the weave itself: every voxel a stitch, the live field rippling it.
   pixels    one agent per pixel. Foragers follow trails and compete for room
             and food shaped by voxel activity, spectral power and connectivity.
+  shoal     voxel particles swim with their family, drawn to active neighbours
+            but pushed apart by crowding. Try shoal_ground=paper for dark ink.
   petri     a dish of soft-bodied organisms, each built from a run of correlated
             voxels: slow voxels make eels that lay and follow slime, fast ones
             darts that school, oscillatory ones pulsing medusae, high-tSNR
