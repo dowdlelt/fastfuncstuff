@@ -230,68 +230,49 @@ def noise_std_map(
     basis = evecs[:, order][:, :r]  # (T, r), orthonormal
     del evals, evecs
 
+    # Cache only when the planner allows the whole problem in one chunk.
+    cached = None
+    thr = None
     if keep_z is not None:
-        # Pass 1: spread of each component's coefficient map over voxels (population SD
-        # about the mean, as the maps are scaled before thresholding). Since `basis` has
-        # orthonormal columns, ||x - B c_kept||^2 == ||x||^2 - ||c_kept||^2 exactly even
-        # when only a per-voxel subset of columns is kept. Cache `coef` and `x_norm2`
-        # when small enough to skip the second pass over (T, V) entirely.
         s1 = torch.zeros(r, dtype=work_dtype, device=x_t.device)
-        s2 = torch.zeros(r, dtype=work_dtype, device=x_t.device)
-        cache_coef = (
-            r * n_vox * torch.empty((), dtype=work_dtype).element_size() <= 256 * 1024 * 1024
-        )
-        coef_all = (
-            torch.empty((r, n_vox), dtype=work_dtype, device=x_t.device) if cache_coef else None
-        )
-        x_norm2 = torch.empty(n_vox, dtype=work_dtype, device=x_t.device) if cache_coef else None
+        s2 = torch.zeros_like(s1)
         for v0 in range(0, n_vox, chunk):
-            v1 = min(v0 + chunk, n_vox)
-            xc = _centred(v0, v1)
-            coef = plinalg.stable_mm(basis.T, xc)  # (r, chunk)
+            xc = _centred(v0, min(v0 + chunk, n_vox))
+            coef = plinalg.stable_mm(basis.T, xc)
             s1 += plinalg.stable_sum(coef, dim=1)
-            s2 += plinalg.stable_sum(coef.pow(2), dim=1)
-            if coef_all is not None and x_norm2 is not None:
-                coef_all[:, v0:v1] = coef
-                x_norm2[v0:v1] = (xc * xc).sum(dim=0)
+            s2 += plinalg.stable_sum(coef.square(), dim=1)
+            if chunk >= n_vox:
+                cached = (coef, xc.square().sum(dim=0))
             del coef, xc
-        mean_c = s1 / n_vox
-        spread = torch.sqrt(torch.clamp(s2 / n_vox - mean_c**2, min=0.0)).clamp_min(1e-30)
-        thr = keep_z * spread[:, None]
-        inv_dof = 1.0 / float(max(1, n_time - 1))
-        if coef_all is not None and x_norm2 is not None:
-            kept_energy = torch.where(coef_all.abs() > thr, coef_all * coef_all, 0.0).sum(dim=0)
-            noise_var = torch.clamp(x_norm2 - kept_energy, min=0.0) * inv_dof
-            del coef_all, x_norm2, kept_energy
-        else:
-            noise_var = torch.empty(n_vox, dtype=work_dtype, device=x_t.device)
-            for v0 in range(0, n_vox, chunk):
-                v1 = min(v0 + chunk, n_vox)
-                xc = _centred(v0, v1)
-                coef = plinalg.stable_mm(basis.T, xc)
-                kept_energy = torch.where(coef.abs() > thr, coef * coef, 0.0).sum(dim=0)
-                noise_var[v0:v1] = (
-                    torch.clamp((xc * xc).sum(dim=0) - kept_energy, min=0.0) * inv_dof
-                )
-                del xc, coef, kept_energy
-        del basis
-        noise_std = torch.sqrt(torch.clamp(noise_var, min=0.0)).to(total_std.dtype)
-        const_mask = (total_std < const_threshold) | (noise_std < const_threshold)
-        return noise_std, const_mask, int(const_mask.sum().item())
+        spread = torch.sqrt(torch.clamp(s2 / n_vox - (s1 / n_vox).square(), min=0.0))
+        thr = keep_z * spread.clamp_min(1e-30)[:, None]
 
-    # Residual after projecting each voxel's time series onto the signal subspace:
-    # ||(I - B B^T) x||^2 == ||x||^2 - ||B^T x||^2 (orthonormal B, no B @ coef matmul).
-    # Plain std would divide by (T - 1); the residual actually carries (T - r - 1)
-    # degrees of freedom, so rescale to remove the downward bias.
-    dof = max(1, n_time - r - 1)
+    dof = max(1, n_time - 1 if thr is not None else n_time - r - 1)
     noise_var = torch.empty(n_vox, dtype=work_dtype, device=x_t.device)
+    # Subtracting nearly equal energies loses significant digits. Below sqrt(eps)
+    # relative energy, recompute just those residuals in sample space.
+    cutoff = torch.finfo(work_dtype).eps ** 0.5
     for v0 in range(0, n_vox, chunk):
         v1 = min(v0 + chunk, n_vox)
-        xc = _centred(v0, v1)
-        coef = plinalg.stable_mm(basis.T, xc)
-        resid_energy = torch.clamp((xc * xc).sum(dim=0) - (coef * coef).sum(dim=0), min=0.0)
-        noise_var[v0:v1] = resid_energy / float(dof)
-        del xc, coef, resid_energy
+        if cached is None:
+            xc = _centred(v0, v1)
+            coef = plinalg.stable_mm(basis.T, xc)
+            total = xc.square().sum(dim=0)
+            del xc
+        else:
+            coef, total = cached
+        if thr is not None:
+            coef = torch.where(coef.abs() > thr, coef, 0.0)
+        energy = total - coef.square().sum(dim=0)
+        idx = ((energy <= cutoff * total) & (total > 0)).nonzero().flatten()
+        if idx.numel():
+            residual = x_t[:, v0:v1].index_select(1, idx).to(work_dtype)
+            residual -= residual.mean(dim=0, keepdim=True)
+            residual -= basis @ coef.index_select(1, idx)
+            energy[idx] = residual.square_().sum(dim=0)
+            del residual
+        noise_var[v0:v1] = energy / float(dof)
+        del coef, total, energy
     del basis
     noise_std = torch.sqrt(torch.clamp(noise_var, min=0.0)).to(total_std.dtype)
 

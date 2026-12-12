@@ -288,3 +288,16 @@ def test_pica_order_search_stops_at_98_percent_of_the_spectrum():
     limit = int(np.searchsorted(share, 0.98))
     res = select_model_order_pica(ev, n_samples=20000, n_time=T)
     assert res.k <= limit
+
+
+@pytest.mark.parametrize("keep_z", [None, 0.0])
+@pytest.mark.parametrize("chunk", [17, 128])
+def test_exact_rank_one_residual_is_excluded(monkeypatch, keep_z, chunk):
+    monkeypatch.setattr("fastfuncstuff.memory.estimate_chunk_size", lambda **kw: chunk)
+    g = torch.Generator().manual_seed(3)
+    x = torch.arange(1, 129)[:, None] * torch.randint(-10, 11, (1, 100), generator=g).float()
+    # Subtraction of squared norms previously inflated normalized values above 1e8.
+    sd, mask, count = noise_std_map(x, signal_rank=1, keep_z=keep_z)
+    assert count == len(x)
+    assert sd.max() < 1e-6
+    assert not apply_noise_std_map(x, sd, mask).any()

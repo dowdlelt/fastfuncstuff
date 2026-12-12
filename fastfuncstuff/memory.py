@@ -997,26 +997,8 @@ def bytes_per_voxel_cross_run_combos(
 def bytes_per_voxel_ica_varnorm(
     n_timepoints: int,
 ) -> int:
-    """
-    Estimate memory per voxel for ICA variance normalization chunked ops.
-
-    The varnorm step forms the residual of a low-rank fit per voxel and takes its
-    std (see decomposition/varnorm.py).  When chunked, the peak per-voxel cost is:
-      - reconstruction column (T floats)
-      - residual column       (T floats)
-
-    Parameters
-    ----------
-    n_timepoints : int
-        Number of timepoints
-
-    Returns
-    -------
-    int
-        Bytes per voxel (float32)
-    """
-    # reconstruction + residual, both (T,) per voxel
-    return n_timepoints * 4 * 2
+    """Bound cached and selected coefficients (rank <= T), residual and reconstruction."""
+    return n_timepoints * 4 * 5 + 32
 
 
 def bytes_per_voxel_paired_corr(n_timepoints: int, n_datasets: int) -> int:
