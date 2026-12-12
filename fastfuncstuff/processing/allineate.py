@@ -4524,13 +4524,19 @@ def _header_or_cmass_start(
         sigma = 2.0
         vmean = sum(stp.voxdims) / 3.0
         rad = stp.ctx.blokrad_mm
+        ctx = _blurred_ctx(stp.ctx)
+        if config.cost.lower().startswith("auto"):
+            # The 25% margin needs a meaningful zero. Independent histograms
+            # contribute -0.2 from NMI alone, changing the winner even when
+            # both starts get the same offset. Keep the joint cost for ranking.
+            ctx = replace(ctx, micho=None)
         with torch.no_grad():
             return float(
                 _compute_cost(
                     _separable_smooth_3d(stp.base_opt, sigma),
                     _separable_smooth_3d(stp.source_opt, sigma),
                     stp.weight_opt,
-                    _blurred_ctx(stp.ctx),
+                    ctx,
                     stp.voxdims,
                     blokrad_mm=math.sqrt(rad**2 + (sigma * vmean) ** 2) if rad else None,
                 )

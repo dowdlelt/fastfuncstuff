@@ -1994,6 +1994,42 @@ class TestMovie:
         torch.testing.assert_close(final[inner], expected[inner], atol=2e-3, rtol=2e-3)
 
 
+@pytest.mark.parametrize(
+    "header, cmass, use_cmass", [(0.2515, 0.2671, False), (0.0316, 0.0641, True)]
+)
+def test_auto_start_margin_ignores_histogram_offset(monkeypatch, header, cmass, use_cmass):
+    from types import SimpleNamespace
+
+    import fastfuncstuff.processing.allineate as al
+
+    # ds000210 inverse and mixed slab. Adding -0.2 to both scores reverses
+    # the relative-margin decision in opposite directions.
+    def setup(value):
+        volume = torch.full((16, 16, 16), value)
+        return SimpleNamespace(
+            cmass_shift=np.ones(3),
+            base=volume,
+            base_opt=volume,
+            source_opt=volume,
+            weight_opt=None,
+            ctx=al.CostContext(name="lpc", micho=al._MICHO_LPC),
+            voxdims=(1.0, 1.0, 1.0),
+            start_footprint=None,
+        )
+
+    def score(base, warped, weight, ctx, *args, **kwargs):
+        return base.mean() - (0.2 if ctx.micho else 0)
+
+    monkeypatch.setattr(al, "_prepare_grid", lambda *args, **kwargs: setup(header))
+    monkeypatch.setattr(al, "_compute_cost", score)
+    grid = setup(cmass)
+    picked, _, _ = al._header_or_cmass_start(
+        grid, grid.base, {}, grid.base, {}, AffineAlignConfig(cost="auto"), DEV, 0
+    )
+    assert (picked is grid) == use_cmass
+    assert picked.ctx.micho is not None
+
+
 def test_cmass_start_margin_is_sign_safe():
     from fastfuncstuff.processing.allineate import _cmass_wins
 
