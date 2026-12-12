@@ -28,6 +28,7 @@ from numba import njit, prange
 from scipy import stats
 from torch import Tensor
 
+from fastfuncstuff.decomposition.mapca import zscore_rows
 from fastfuncstuff.stats.cluster_gpu import build_neighbor_table
 from fastfuncstuff.utils import widest_float_dtype
 
@@ -56,15 +57,9 @@ def _pinv_t(design: np.ndarray, device: torch.device, dtype: torch.dtype) -> Ten
     return torch.from_numpy(np.ascontiguousarray(p.T)).to(device=device, dtype=dtype)
 
 
-def zscore_rows_(x: Tensor) -> Tensor:
-    x = x - x.mean(dim=1, keepdim=True)
-    sd = x.square().mean(dim=1, keepdim=True).sqrt()
-    return x / sd
-
-
 def standardized_betas(optcom: Tensor, mixing: np.ndarray) -> Tensor:
     """Regression of z-scored data on the z-scored mixing matrix (``map weight``)."""
-    return zscore_rows_(optcom) @ _pinv_t(zscore_cols64(mixing), optcom.device, optcom.dtype)
+    return zscore_rows(optcom) @ _pinv_t(zscore_cols64(mixing), optcom.device, optcom.dtype)
 
 
 def optcom_betas(optcom: Tensor, mixing: np.ndarray) -> Tensor:
@@ -120,7 +115,9 @@ def f_maps(
         coef = (betas * xw[..., None]).sum(dim=1) / xw.square().sum(dim=1, keepdim=True)
         resid = betas - x[..., None] * coef[:, None, :]
         sse = (resid.square() * good[..., None]).sum(dim=1)
-        return ((alpha - sse) * dof / sse).clamp(max=F_MAX)
+        # A zero echo response has no evidence for either model. Its 0/0
+        # would otherwise contaminate the weighted sum even with zero weight.
+        return torch.where(alpha == 0, 0.0, ((alpha - sse) * dof / sse).clamp(max=F_MAX))
 
     f_s0 = one(mu)
     f_t2 = one(mu * tes[None, :])

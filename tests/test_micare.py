@@ -292,3 +292,18 @@ def test_ffs_ica_methods_recover_planted_sources(method):
     fit = ffs_ica(x.float(), 6, method, seed=1, max_iter=500)
     assert fit.mixing.shape == (x.shape[1], 6)
     assert _best_abs_r(fit.mixing, tcs).min() > 0.98
+
+
+def test_constant_voxel_does_not_poison_component_metrics():
+    from fastfuncstuff.micare.metrics import generate_metrics
+
+    mask = torch.ones((8, 8, 8), dtype=torch.bool, device=CPU)
+    rng = np.random.default_rng(42)
+    mixing = rng.normal(size=(64, 4))
+    data = torch.tensor(rng.normal(100, 1, (512, 3, 64)), dtype=torch.float32)
+    data[0] = 100
+    table, _, maps = generate_metrics(
+        data, data.mean(1), mixing, torch.full((512,), 3), mask, torch.tensor([10.0, 30.0, 50.0])
+    )
+    assert torch.count_nonzero(maps.weights[0]) == 0
+    assert np.isfinite(table[["kappa", "rho", "normalized variance explained"]]).all().all()
