@@ -468,7 +468,8 @@ Examples:
         "one linearly interpolated acquisition time represents the spatial "
         "sample. This approximation can attenuate fast signals when neighbouring "
         "slices are acquired far apart. Requires a 4-D -source and a TR. "
-        "BIDS slice direction must be k or k- if specified. Works with -phase: the "
+        "BIDS k- reverses the timing list. Missing or unsupported directions "
+        "trigger a warning and default to k. Works with -phase: the "
         "complex channels go through the same space-time resample.",
     )
     st_group.add_argument(
