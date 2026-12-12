@@ -168,6 +168,7 @@ ffs_spherewarp = "fastfuncstuff.cli.spherewarp:main"
 ffs_qwarp = "fastfuncstuff.cli.qwarp:main"
 ffs_slicetime = "fastfuncstuff.cli.slicetime:main"
 ffs_t2smap = "fastfuncstuff.cli.t2smap:main"
+ffs_micare = "fastfuncstuff.cli.micare:main"
 ffs_megre = "fastfuncstuff.cli.megre:main"
 ffs_util_autobox = "fastfuncstuff.cli.util_autobox:main"
 ffs_util_automask = "fastfuncstuff.cli.automask:main"
@@ -226,6 +227,7 @@ exclude = ["tests*", "examples*"]
 [tool.setuptools.package-data]
 "fastfuncstuff" = ["_native/*.c"]
 "fastfuncstuff.design" = ["*.tsv"]
+"fastfuncstuff.micare" = ["trees/*.json"]
 "fastfuncstuff.benchmark.configs" = ["*.yaml"]
 "fastfuncstuff.benchmark" = ["assets/*.m", "assets/*.py"]
 "fastfuncstuff.viewer.shaders" = ["*.qsb", "*.vert", "*.frag"]

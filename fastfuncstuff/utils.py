@@ -246,6 +246,10 @@ _MPS_CPU_OPS: dict[str, str] = {
     # These all work correctly on Metal now; they are simply slower than Apple's
     # CPU LAPACK at the matrix sizes we hand them (designs, folds, projectors).
     "svd": "torch 2.14: (1000,200) 6.2 ms vs 4.3 ms CPU (1.5x slower)",
+    # Extended InfoMax's natural-gradient loop: (34,98) mini-batches with a host sync
+    # each, ~105k of them in a run. Launch-bound on Metal.
+    "infomax": "torch 2.14 M4 Max: InfoMaxICA k=34, V=29k, 354 epochs: 25.2 s on MPS "
+    "(16.9 s of it in .item() syncs) vs 5.1 s CPU (5x slower)",
     # The batched case is a tie (1.17x to Metal at (2000,32,32)), and what follows a
     # Cholesky is a triangular solve, which loses 200x; so it goes with them.
     "cholesky": "torch 2.14: (500,500) 1.97 ms vs 0.20 ms CPU (10x slower); (60,60) 3.6x",
@@ -288,6 +292,10 @@ _MPS_CPU_OPS: dict[str, str] = {
     "local_acf": "torch 2.14 M4 Max, 10 threads, 16 bench units (localacf, 2026-12-12): CPU "
     "beats MPS at every size and by more as they grow: 22k mask voxels 1.9 vs 3.2 s "
     "(1.7x), 125k 3.4 vs 9.6 s (2.8x), 338k 7.2 vs 22.3 s (3.1x)",
+    "locomoco_small_slice": "torch 2.14 M4 Max, 10 CPU threads, ds003427, 29 slices, "
+    "single-PE flow with Lanczos-3, two runs per device. At 64x64x6 and 64x64x12 "
+    "CPU took 2.45-3.26 s vs Metal 3.67-5.18 s. At 128x128x6 they tied and "
+    "at 240x238x12 Metal took 4.81-5.70 s vs CPU 9.70-10.19 s.",
     "moco_registration": "torch 2.14 M4 Max, interleaved 3 rounds on real bench units: "
     "Numba CPU shear beats MPS rowconv by 1.6-1.8x across small and large EPIs "
     "(4.88 vs 8.61 s ds000030, 4.44 vs 7.83 s ds000210, 15.52 vs 24.37 s ds001168)",

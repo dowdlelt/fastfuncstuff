@@ -544,8 +544,38 @@ def _central_diff_zero_edge(vol: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     return gx, gy, gz
 
 
+def _box_sum_3d_separable(stack: Tensor, radius: int) -> Tensor:
+    """Exact zero-padded 3-D box sum over ``(1, C, D, H, W)`` via three 1-D passes.
+
+    Replaces O(k^3) 3-D avg_pool3d (729 taps at r=4) with 3x1-D passes (27 taps,
+    8.7x faster on Metal, bit-exact to CPU). Uses cat on depth when D < k to avoid
+    torch 2.14 MPS depth-only F.pad trap.
+    """
+    if radius <= 0:
+        return stack
+    k = 2 * radius + 1
+    out = stack
+    for dim, ksize, pad3 in (
+        (2, (k, 1, 1), (radius, 0, 0)),
+        (3, (1, k, 1), (0, radius, 0)),
+        (4, (1, 1, k), (0, 0, radius)),
+    ):
+        if out.shape[dim] >= k:
+            out = F.avg_pool3d(out, ksize, stride=1, padding=pad3) * float(k)
+        else:
+            zshape = list(out.shape)
+            zshape[dim] = radius
+            zeros = out.new_zeros(zshape)
+            out = F.avg_pool3d(torch.cat((zeros, out, zeros), dim=dim), ksize, stride=1) * float(k)
+    return out
+
+
 def _local_cc_update(
-    f: Tensor, m: Tensor, weight: Tensor, radius: int
+    f: Tensor,
+    m: Tensor,
+    weight: Tensor,
+    radius: int,
+    n_box: Tensor | None = None,
 ) -> tuple[Tensor, Field, Field]:
     """ANTs' neighbourhood-CC value and its centre-window update fields for both halves.
 
@@ -556,13 +586,23 @@ def _local_cc_update(
     other windows it belongs to. Returns ``(cost, u_fixed, u_moving)``, cost = -mean r^2
     over weighted voxels, a degenerate (flat) window counting as r^2 = 1 like ANTs.
     """
-    k = 2 * radius + 1
+    if f.device.type == "cpu" and not torch.compiler.is_compiling():
+        from .numba_kernels import local_cc_update_cpu
+
+        return local_cc_update_cpu(f, m, weight, radius, _LOCAL_CC_EPS, n_box)
+
     w = weight
-    stack = torch.stack((w, w * f, w * m, w * f * f, w * m * m, w * f * m))[None]
-    # Zero-pad explicitly: avg_pool3d's own padding refuses a level smaller than the window.
-    stack = F.pad(stack, (radius,) * 6)
-    sums = F.avg_pool3d(stack, k, stride=1)[0]
-    n, sf, sm, sff, smm, sfm = (sums * float(k**3)).unbind(0)
+    wf = w * f
+    wm = w * m
+    if n_box is None:
+        stack = torch.stack((w, wf, wm, wf * f, wm * m, wf * m))[None]
+        sums = _box_sum_3d_separable(stack, radius)[0]
+        n, sf, sm, sff, smm, sfm = sums.unbind(0)
+    else:
+        stack = torch.stack((wf, wm, wf * f, wm * m, wf * m))[None]
+        sums = _box_sum_3d_separable(stack, radius)[0]
+        n = n_box
+        sf, sm, sff, smm, sfm = sums.unbind(0)
     n_safe = n.clamp(min=_EPS)
     mean_f, mean_m = sf / n_safe, sm / n_safe
     vff = sff - sf * mean_f
@@ -770,11 +810,18 @@ def _metric_cost(
     )
 
 
+_DISCRETE_GAUSS_CACHE: dict[tuple[float, str, torch.dtype, float], Tensor] = {}
+
+
 def _discrete_gaussian_kernel(
     variance: float, device: torch.device, dtype: torch.dtype, max_error: float = 0.001
 ) -> Tensor:
     """ITK ``GaussianOperator::GenerateCoefficients``: exp(-t) I_n(t) by the Bessel
     recurrence, out to where the kept mass reaches ``1 - max_error``, normalised."""
+    key = (float(variance), str(device), dtype, float(max_error))
+    cached = _DISCRETE_GAUSS_CACHE.get(key)
+    if cached is not None:
+        return cached
     t = torch.tensor(variance, dtype=torch.float64)
     coeff = [float(torch.special.i0e(t)), float(torch.special.i1e(t))]
     total = coeff[0] + 2.0 * coeff[1]
@@ -787,7 +834,11 @@ def _discrete_gaussian_kernel(
         total += 2.0 * nxt
         i += 1
     full = coeff[:0:-1] + coeff
-    return torch.tensor(full, dtype=torch.float64).div_(total).to(device=device, dtype=dtype)
+    out = torch.tensor(full, dtype=torch.float64).div_(total).to(device=device, dtype=dtype)
+    if len(_DISCRETE_GAUSS_CACHE) > 64:
+        _DISCRETE_GAUSS_CACHE.clear()
+    _DISCRETE_GAUSS_CACHE[key] = out
+    return out
 
 
 def _smooth_field(
@@ -928,24 +979,38 @@ def invert_displacement_field(
     return (ex, ey, ez, step) if return_step else (ex, ey, ez)
 
 
-def _sample_field_zeros(field: Field, xd: Tensor, yd: Tensor, zd: Tensor) -> Field:
+def _sample_field_zeros(
+    field: Field,
+    xd: Tensor,
+    yd: Tensor,
+    zd: Tensor,
+    voxel_grid: tuple[Tensor, Tensor, Tensor] | None = None,
+    field_stacked: Tensor | None = None,
+) -> Field:
     """Trilinear sample of a 3-component field at ``p + d(p)``, zero outside."""
+    if xd.device.type == "cpu" and field_stacked is None and not torch.compiler.is_compiling():
+        from .numba_kernels import sample_field_zeros_cpu
+
+        return sample_field_zeros_cpu(field, xd, yd, zd)
     nz, ny, nx = xd.shape
-    kk, jj, ii = torch.meshgrid(
-        *(torch.arange(n, dtype=xd.dtype, device=xd.device) for n in (nz, ny, nx)), indexing="ij"
-    )
+    if voxel_grid is None:
+        kk, jj, ii = torch.meshgrid(
+            *(torch.arange(n, dtype=xd.dtype, device=xd.device) for n in (nz, ny, nx)),
+            indexing="ij",
+        )
+    else:
+        kk, jj, ii = voxel_grid
     norm = lambda c, n: 2.0 * c / (n - 1) - 1.0 if n > 1 else c * 0.0  # noqa: E731
     grid = torch.stack([norm(ii + xd, nx), norm(jj + yd, ny), norm(kk + zd, nz)], dim=-1)[None]
-    out = F.grid_sample(
-        torch.stack(field)[None], grid, mode="bilinear", padding_mode="zeros", align_corners=True
-    )[0]
+    src = field_stacked if field_stacked is not None else torch.stack(field)[None]
+    out = F.grid_sample(src, grid, mode="bilinear", padding_mode="zeros", align_corners=True)[0]
     return out[0], out[1], out[2]
 
 
-def _zero_faces(field: Field) -> Field:
+def _zero_faces(field: Field, *, inplace: bool = False) -> Field:
     out = []
     for c in field:
-        c = c.clone()
+        c = c if inplace else c.clone()
         c[0], c[-1] = 0.0, 0.0
         c[:, 0], c[:, -1] = 0.0, 0.0
         c[..., 0], c[..., -1] = 0.0, 0.0
@@ -953,28 +1018,50 @@ def _zero_faces(field: Field) -> Field:
     return out[0], out[1], out[2]
 
 
-def _compose_update(update: Field, warping: Field) -> Field:
+def _compose_update(
+    update: Field,
+    warping: Field,
+    voxel_grid: tuple[Tensor, Tensor, Tensor] | None = None,
+) -> Field:
     """ITK ``ComposeDisplacementFieldsImageFilter``: ``w(x) + u(x + w(x))``."""
-    s = _sample_field_zeros(update, *warping)
+    s = _sample_field_zeros(update, *warping, voxel_grid=voxel_grid)
     return warping[0] + s[0], warping[1] + s[1], warping[2] + s[2]
 
 
 def _invert_field_itk(
-    d: Field, init: Field | None, max_iter: int = 20, mean_tol: float = 1e-3, max_tol: float = 0.1
+    d: Field,
+    init: Field | None,
+    max_iter: int = 20,
+    mean_tol: float = 1e-3,
+    max_tol: float = 0.1,
+    voxel_grid: tuple[Tensor, Tensor, Tensor] | None = None,
 ) -> Field:
     """ITK ``InvertDisplacementFieldImageFilter`` with SyN's settings (see SynConfig.inverter)."""
+    if d[0].device.type == "cpu" and not torch.compiler.is_compiling():
+        from .numba_kernels import invert_field_itk_cpu
+
+        return invert_field_itk_cpu(d, init, max_iter, mean_tol, max_tol)
+    nz, ny, nx = d[0].shape
+    if voxel_grid is None:
+        voxel_grid = torch.meshgrid(
+            *(torch.arange(n, dtype=d[0].dtype, device=d[0].device) for n in (nz, ny, nx)),
+            indexing="ij",
+        )
+    d_stacked = torch.stack(d)[None]
     e: Field = init if init is not None else (torch.zeros_like(d[0]),) * 3
     for it in range(max_iter):
-        s = _sample_field_zeros(d, *e)
+        s = _sample_field_zeros(d, *e, voxel_grid=voxel_grid, field_stacked=d_stacked)
         cx, cy, cz = e[0] + s[0], e[1] + s[1], e[2] + s[2]
         norms = torch.sqrt(cx * cx + cy * cy + cz * cz)
-        max_n, mean_n = float(norms.max()), float(norms.mean())
+        max_n, mean_n = torch.stack((norms.max(), norms.mean())).tolist()
         eps = 0.75 if it == 0 else 0.5
         factor = torch.where(
             norms > eps * max_n, eps * max_n / norms.clamp(min=1e-30), torch.ones_like(norms)
         )
+        scale = eps * factor
         e = _zero_faces(
-            (e[0] - eps * factor * cx, e[1] - eps * factor * cy, e[2] - eps * factor * cz)
+            (e[0] - scale * cx, e[1] - scale * cy, e[2] - scale * cz),
+            inplace=True,
         )
         if max_n <= max_tol or mean_n <= mean_tol:
             break
@@ -1626,32 +1713,47 @@ def _syn_level(
     jac_m = jacobian_determinant(mxd, myd, mzd)
     n_damped = n_refused = n_sym_rejected = 0
 
-    # The weight sits on the midpoint grid and never moves, so its filtered copy -- one
-    # of the six local-correlation moments -- is the same every iteration.
-    smoothed_weight = None
-    fused = _fused_local_corr_args(
-        weight, config.metric, config.cc_radius, config.lpa_sigma, config.lpa_kernel
-    )
-    if fused is not None:
-        smoothed_weight = _separable_smooth_3d(weight, fused[0], kernel_type=fused[1])
-
-    bar = None
-    if _tqdm is not None and config.verb >= 1 and n_iter >= 5:
-        bar = _tqdm(total=n_iter, desc=f"SyN {level_tag}", leave=True)
-
     if config.update_rule == "compose" and config.inverter != "itk":
         raise ValueError("update_rule='compose' needs inverter='itk'")
     local_grad = config.metric_gradient == "local" or (
         config.metric_gradient == "auto" and config.metric == "cc"
     )
+    if local_grad and config.metric != "cc":
+        raise ValueError("metric_gradient='local' is only defined for the cc metric")
+
+    # The weight sits on the midpoint grid and never moves, so its filtered copy -- one
+    # of the six local-correlation moments -- is the same every iteration.
+    smoothed_weight = None
+    if not local_grad:
+        fused = _fused_local_corr_args(
+            weight, config.metric, config.cc_radius, config.lpa_sigma, config.lpa_kernel
+        )
+        if fused is not None:
+            smoothed_weight = _separable_smooth_3d(weight, fused[0], kernel_type=fused[1])
+
+    # Cache constant weight box sum once per level for local CC.
+    local_cc_n_box: Tensor | None = None
+    if local_grad:
+        if weight.device.type == "cpu" and not torch.compiler.is_compiling():
+            from .numba_kernels import box_sum_3d_cpu
+
+            local_cc_n_box = box_sum_3d_cpu(weight[None], config.cc_radius)[0]
+        else:
+            local_cc_n_box = _box_sum_3d_separable(weight[None, None], config.cc_radius)[0, 0]
+    need_jac_per_iter = (
+        config.fold_aware_best
+        or config.fold_guard > 0
+        or config.fold_penalty > 0
+        or config.update_rule != "compose"
+    )
+    bar = None
+    if _tqdm is not None and config.verb >= 1 and n_iter >= 5:
+        bar = _tqdm(total=n_iter, desc=f"SyN {level_tag}", leave=True)
 
     def warp(level_img: Tensor, which: int, d: Field) -> Tensor:
         if full_images is not None and full_images[2] > 1:
             return _warp_level_from_full(full_images[which], d[0], d[1], d[2], full_images[2])
         return _warp_diff(level_img, d[0], d[1], d[2], voxel_grid)
-
-    if local_grad and config.metric != "cc":
-        raise ValueError("metric_gradient='local' is only defined for the cc metric")
 
     for _ in range(n_iter):
         # Leaf copies for this step's gradient.
@@ -1662,7 +1764,9 @@ def _syn_level(
             with torch.no_grad():
                 fmid = warp(fixed, 0, (fxd, fyd, fzd))
                 mmid = warp(moving, 1, (mxd, myd, mzd))
-                cost, local_f, local_m = _local_cc_update(fmid, mmid, weight, config.cc_radius)
+                cost, local_f, local_m = _local_cc_update(
+                    fmid, mmid, weight, config.cc_radius, n_box=local_cc_n_box
+                )
         else:
             fmid = warp(fixed, 0, (lf[0], lf[1], lf[2]))
             mmid = warp(moving, 1, (lm[0], lm[1], lm[2]))
@@ -1759,24 +1863,33 @@ def _syn_level(
             # ITK SyN: the moving image's update moves the fixed half and vice versa,
             # composed onto each half's image->middle field, then both re-derived.
             inv_f_tmp = _smooth_field(
-                *_compose_update((scale_m * umx, scale_m * umy, scale_m * umz), (ifxd, ifyd, ifzd)),
+                *_compose_update(
+                    (scale_m * umx, scale_m * umy, scale_m * umz),
+                    (ifxd, ifyd, ifzd),
+                    voxel_grid=voxel_grid,
+                ),
                 total_var,
                 config.field_kernel,
             )
             inv_m_tmp = _smooth_field(
-                *_compose_update((scale_f * ufx, scale_f * ufy, scale_f * ufz), (imxd, imyd, imzd)),
+                *_compose_update(
+                    (scale_f * ufx, scale_f * ufy, scale_f * ufz),
+                    (imxd, imyd, imzd),
+                    voxel_grid=voxel_grid,
+                ),
                 total_var,
                 config.field_kernel,
             )
-            fxd, fyd, fzd = _invert_field_itk(inv_f_tmp, (fxd, fyd, fzd))
-            ifxd, ifyd, ifzd = _invert_field_itk((fxd, fyd, fzd), inv_f_tmp)
-            mxd, myd, mzd = _invert_field_itk(inv_m_tmp, (mxd, myd, mzd))
-            imxd, imyd, imzd = _invert_field_itk((mxd, myd, mzd), inv_m_tmp)
+            fxd, fyd, fzd = _invert_field_itk(inv_f_tmp, (fxd, fyd, fzd), voxel_grid=voxel_grid)
+            ifxd, ifyd, ifzd = _invert_field_itk((fxd, fyd, fzd), inv_f_tmp, voxel_grid=voxel_grid)
+            mxd, myd, mzd = _invert_field_itk(inv_m_tmp, (mxd, myd, mzd), voxel_grid=voxel_grid)
+            imxd, imyd, imzd = _invert_field_itk((mxd, myd, mzd), inv_m_tmp, voxel_grid=voxel_grid)
             if flags:
                 fxd, fyd, fzd = _apply_axis_flags(fxd, fyd, fzd, flags)
                 mxd, myd, mzd = _apply_axis_flags(mxd, myd, mzd, flags)
-            jac_f = jacobian_determinant(fxd, fyd, fzd)
-            jac_m = jacobian_determinant(mxd, myd, mzd)
+            if need_jac_per_iter:
+                jac_f = jacobian_determinant(fxd, fyd, fzd)
+                jac_m = jacobian_determinant(mxd, myd, mzd)
             continue
 
         # Step + elastic regularization, with the local anti-fold backoff applied to
@@ -1806,12 +1919,21 @@ def _syn_level(
             jac_m = jacobian_determinant(mxd, myd, mzd)
 
         if config.inverter == "itk":
-            ifxd, ifyd, ifzd = _invert_field_itk((fxd, fyd, fzd), (ifxd, ifyd, ifzd))
-            fxd, fyd, fzd = _invert_field_itk((ifxd, ifyd, ifzd), (fxd, fyd, fzd))
-            imxd, imyd, imzd = _invert_field_itk((mxd, myd, mzd), (imxd, imyd, imzd))
-            mxd, myd, mzd = _invert_field_itk((imxd, imyd, imzd), (mxd, myd, mzd))
-            jac_f = jacobian_determinant(fxd, fyd, fzd)
-            jac_m = jacobian_determinant(mxd, myd, mzd)
+            ifxd, ifyd, ifzd = _invert_field_itk(
+                (fxd, fyd, fzd), (ifxd, ifyd, ifzd), voxel_grid=voxel_grid
+            )
+            fxd, fyd, fzd = _invert_field_itk(
+                (ifxd, ifyd, ifzd), (fxd, fyd, fzd), voxel_grid=voxel_grid
+            )
+            imxd, imyd, imzd = _invert_field_itk(
+                (mxd, myd, mzd), (imxd, imyd, imzd), voxel_grid=voxel_grid
+            )
+            mxd, myd, mzd = _invert_field_itk(
+                (imxd, imyd, imzd), (mxd, myd, mzd), voxel_grid=voxel_grid
+            )
+            if need_jac_per_iter:
+                jac_f = jacobian_determinant(fxd, fyd, fzd)
+                jac_m = jacobian_determinant(mxd, myd, mzd)
             continue
 
         # Re-derive inverses, then re-derive forwards from them (symmetrize).

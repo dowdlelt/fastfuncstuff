@@ -58,6 +58,8 @@ def make_adaptive_mask(
     data: Tensor,
     methods: tuple[str, ...] = ("dropout",),
     threshold: int = 1,
+    *,
+    chunk_size: int | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Map of how many echoes have usable signal at each voxel.
 
@@ -70,6 +72,7 @@ def make_adaptive_mask(
         data: ``(V, E, T)`` masked multi-echo data.
         methods: any of ``"dropout"``, ``"decay"``, ``"none"``.
         threshold: minimum good-echo count to retain (values below set to 0).
+        chunk_size: bound time-series scratch while retaining a global dropout percentile.
 
     Returns:
         ``(mask, adaptive_mask)`` where ``mask`` is boolean ``(V,)`` and
@@ -83,16 +86,16 @@ def make_adaptive_mask(
     masks = []
 
     # Base mask: longest prefix of echoes with no NaN/<=0 sample at any timepoint.
-    bad = torch.isnan(data) | (data <= 0)
-    good_vox_echoes = (~bad.any(dim=-1)).to(torch.int64)  # (V, E)
-    # cumprod over a 0/1 row is 1 up to the first bad echo and 0 after, so its
-    # sum is exactly that prefix length — same integers as the sequential
-    # where() chain, without one kernel per echo.
-    base = torch.cumprod(good_vox_echoes, dim=1).sum(dim=1)
+    base = torch.empty(n_samples, device=data.device, dtype=torch.int64)
+    echo_means = data.new_empty((n_samples, n_echos))
+    chunk = chunk_size or n_samples
+    for start in range(0, n_samples, chunk):
+        sl = slice(start, start + chunk)
+        good = (data[sl] > 0).all(dim=-1)
+        base[sl] = torch.cumprod(good.to(torch.int64), dim=1).sum(dim=1)
+        if "dropout" in methods or "decay" in methods:
+            echo_means[sl] = data[sl].mean(dim=-1)
     masks.append(base)
-
-    if "dropout" in methods or "decay" in methods:
-        echo_means = data.mean(dim=-1)  # (V, E)
 
     if "dropout" in methods:
         first_echo = echo_means[echo_means[:, 0] != 0, 0]
@@ -162,11 +165,24 @@ def fit_loglinear(y: Tensor, tes: Tensor, weights: Tensor | None = None) -> tupl
         apply :func:`modify_t2s_s0_maps`.
     """
     w = torch.ones_like(y) if weights is None else weights
-    logy = torch.log(y.abs() + 1.0)
+    return fit_loglinear_log(torch.log(y.abs() + 1.0), tes, w, out_dtype=y.dtype)
+
+
+def fit_loglinear_log(
+    logy: Tensor, tes: Tensor, w: Tensor, out_dtype: torch.dtype | None = None
+) -> tuple[Tensor, Tensor]:
+    """:func:`fit_loglinear` on already-logged ``log(|S| + 1)`` observations.
+
+    Fitting every (echo, timepoint) jointly with one S0/T2* per voxel repeats the same
+    two-column design at each timepoint, so its normal equations are ``T`` times those
+    of the per-echo temporal mean of the logs: pass ``log(|S|+1).mean(time)`` here to
+    get tedana's all-timepoint fit from ``E`` observations instead of ``E * T``.
+    """
+    out_dtype = out_dtype or logy.dtype
     # Design columns c0 = 1, c1 = -TE. Work in float64 for the closed-form solve;
     # MPS has no float64, so it computes in float32 there (full-batch over voxels,
     # so a CPU fallback would be a large transfer — use -device cpu for full precision).
-    dtype = widest_float_dtype(y.device)
+    dtype = widest_float_dtype(logy.device)
     te = tes.to(dtype)
     w = w.to(dtype)
     logy = logy.to(dtype)
@@ -184,7 +200,7 @@ def fit_loglinear(y: Tensor, tes: Tensor, weights: Tensor | None = None) -> tupl
 
     t2s = 1.0 / beta1
     s0 = torch.exp(beta0)
-    return t2s.to(y.dtype), s0.to(y.dtype)
+    return t2s.to(out_dtype), s0.to(out_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -423,6 +439,11 @@ def fit_decay(
     """
     device = device or data_cat.device
     avail = availability_weights(adaptive_mask, data_cat.shape[1])
+    if fittype == "loglin" and fitmode == "all" and fit_all_timepoints:
+        w = avail if weights is None else avail * weights
+        mean_log = torch.log(data_cat.abs() + 1.0).mean(dim=2)
+        t2s, s0 = fit_loglinear_log(mean_log, tes, w, out_dtype=data_cat.dtype)
+        return {"t2s": t2s, "s0": s0}
     y, tes_long, w, restore = _flatten_for_fit(
         data_cat, tes, avail, fitmode, fit_all_timepoints, weights
     )

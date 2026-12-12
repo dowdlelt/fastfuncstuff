@@ -817,6 +817,59 @@ def tfce_batch(
     return int(max(1, min(cap, n)))
 
 
+def micare_voxel_chunk(
+    n_voxels: int,
+    n_echoes: int,
+    n_timepoints: int,
+    device: torch.device,
+    *,
+    n_components: int = 0,
+    curvefit: bool = False,
+) -> int:
+    """Budget float32 echo tiles, their working copies and component projections.
+
+    Include indexed input, log/weighted echo temporaries (LM has extra Jacobians),
+    optcom and regression scratch. Pseudo-F needs several E x C arrays. Global
+    component maps stay in host memory for streamed jobs.
+    """
+    t, e, c = n_timepoints, n_echoes, n_components
+    echo_copies = 20 if curvefit else 5
+    per_voxel = 4 * (echo_copies * e * t + 8 * t + (6 * e + 12) * c + 16 * e)
+    budget = get_available_memory(device, empty_cache=False) - 4 * (4 * t * c + 2 * c * c)
+    if budget < per_voxel:
+        raise MemoryError("Insufficient memory for one MICARE voxel and the component design")
+    return max(1, min(n_voxels, budget // per_voxel))
+
+
+def mapca_fft_batch(shape: torch.Size, device: torch.device) -> int:
+    """Bound padded float64 autocorrelation, spectra, log powers and FFT workspace."""
+    from math import prod
+
+    from scipy.fft import next_fast_len
+
+    padded = prod(next_fast_len(2 * n - 1, real=True) for n in shape)
+    batch = get_available_memory(device, empty_cache=False) // (8 * 8 * padded)
+    if batch < 1:
+        raise MemoryError("Insufficient memory for one padded MA-PCA entropy transform")
+    return batch
+
+
+def micare_decomposition_fits(n_voxels: int, n_timepoints: int, device: torch.device) -> bool:
+    """Allow float64 PCA maps, whitening, a single ICA restart and dense Gram workspace."""
+    return 8 * (8 * n_voxels * n_timepoints + 8 * n_timepoints**2) <= get_available_memory(
+        device, empty_cache=False
+    )
+
+
+def mixture_voxel_chunk(n_voxels: int, n_maps: int, device: torch.device) -> int:
+    """Bound float64 ICA E-step scratch while keeping all rows on one EM clock."""
+    # The normaliser and three posteriors persist across tiles. Leave space
+    # for the next M step and the previous iteration's views as well.
+    per_column = max(1, n_maps) * 8
+    budget = get_available_memory(device, empty_cache=False) - 10 * per_column * n_voxels
+    return max(1, min(n_voxels, budget // (12 * per_column)))
+
+
 def bytes_per_voxel_finite_scan(n_timepoints: int) -> int:
     """Per-voxel peak of a whole-timeseries validity scan (non-finite, all-zero).
 
@@ -988,26 +1041,8 @@ def bytes_per_voxel_cross_run_combos(
 def bytes_per_voxel_ica_varnorm(
     n_timepoints: int,
 ) -> int:
-    """
-    Estimate memory per voxel for ICA variance normalization chunked ops.
-
-    The varnorm step forms the residual of a low-rank fit per voxel and takes its
-    std (see decomposition/varnorm.py).  When chunked, the peak per-voxel cost is:
-      - reconstruction column (T floats)
-      - residual column       (T floats)
-
-    Parameters
-    ----------
-    n_timepoints : int
-        Number of timepoints
-
-    Returns
-    -------
-    int
-        Bytes per voxel (float32)
-    """
-    # reconstruction + residual, both (T,) per voxel
-    return n_timepoints * 4 * 2
+    """Bound cached and selected coefficients (rank <= T), residual and reconstruction."""
+    return n_timepoints * 4 * 5 + 32
 
 
 def bytes_per_voxel_paired_corr(n_timepoints: int, n_datasets: int) -> int:
@@ -1433,7 +1468,10 @@ def estimate_nonlinear_memory_bytes(
         # 24.66 M. 85 leaves margin over the larger. The previous 61 was fitted
         # before the level-0 global patch was measured at all, and predicted
         # 5.9 GiB for a run that took over 14 and died.
-        volume_equivalents = 85 + max(0, n_sources - 1) * 5
+        # Cached Pearson weights and weighted base add two planes per source.
+        # The compact gather replaces the discarded int64 patch index. GN
+        # also retains one smoothed weight plane throughout a phase.
+        volume_equivalents = 88 + max(0, n_sources - 1) * 7
     else:
         raise ValueError(f"Unknown nonlinear engine {engine!r}")
     fixed_overhead = 300 * 1024**2 if engine == "qwarp" else 0

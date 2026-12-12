@@ -28,6 +28,7 @@ from fastfuncstuff.processing.cost_blok import (
     lpc_value_pairs,
     prepare_blok_pairs,
     prepare_local_pearson_batched,
+    prepare_local_pearson_pairs,
 )
 
 DEV = torch.device("cpu")
@@ -92,6 +93,27 @@ class TestLocalPearsonPairs:
         val = local_pearson_value_pairs(base, warped, weight, prep)
         ref = torch.stack([self._fisher_z_quarter(base[b], warped[b], weight[b]) for b in range(B)])
         assert torch.allclose(val, ref, atol=1e-5)
+
+    def test_prepared_pairs_reuse_only_fixed_moments(self):
+        rng = torch.Generator().manual_seed(7)
+        x = torch.randn(2, 100, generator=rng, dtype=torch.float64)
+        w = torch.rand(x.shape, generator=rng, dtype=x.dtype)
+        idx = torch.arange(2)[:, None].expand_as(x).clone()
+        idx[:, ::3] = -1
+        score = prepare_local_pearson_pairs(x, w, prepare_blok_pairs(idx, 2))
+        for sign in (-1, 1):
+            y = (sign * x + torch.randn(x.shape, generator=rng)).requires_grad_()
+            expected = torch.stack(
+                [
+                    self._fisher_z_quarter(x[i, keep], y[i, keep], w[i, keep])
+                    for i, keep in enumerate(idx >= 0)
+                ]
+            )
+            actual = score(y)
+            torch.testing.assert_close(actual, expected)
+            torch.testing.assert_close(
+                torch.autograd.grad(actual.sum(), y)[0], torch.autograd.grad(expected.sum(), y)[0]
+            )
 
     def test_mincor_gates_sparse_blok(self):
         # A blok with < 9 points contributes nothing -> value 0.
@@ -397,3 +419,21 @@ class TestIncorClipate:
             (w * (x - xm) ** 2).sum() * (w * (y - ym) ** 2).sum()
         )
         assert float(got) == pytest.approx(float(torch.atanh(r)), rel=1e-4)
+
+
+@pytest.mark.parametrize("kind", ["cube", "rhdd", "tohd"])
+def test_blok_assignment_matches_exhaustive_centres_with_ties(kind):
+    from fastfuncstuff.processing.cost_blok import _lattice, assign_bloks_points
+
+    # Populate every centre equally so pruning does not conceal wrong tie breaks.
+    lat = torch.tensor(_lattice(kind, 1.0)[0], dtype=torch.float64)
+    axis = torch.arange(-4, 5, dtype=torch.float64)
+    centres = torch.cartesian_prod(axis, axis, axis) @ lat.T
+    samples = torch.arange(-1, 1.1, 0.5, dtype=torch.float64)
+    points = torch.cartesian_prod(samples, samples, samples)
+    # argmin keeps the first centre in lexicographic lattice order.
+    expected = ((points[:, None] - centres) ** 2).sum(-1).argmin(1)
+    xyz = torch.cat((points, centres.repeat_interleave(128, dim=0)))
+    result = assign_bloks_points(xyz, bloktype=kind, blokrad=1.0, device=DEV)
+    assert result.nblok == result.n_populated == centres.shape[0]
+    torch.testing.assert_close(result.index[: len(points)], expected)

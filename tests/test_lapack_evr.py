@@ -71,3 +71,21 @@ def test_native_and_fallback_agree(monkeypatch):
         torch.testing.assert_close(p1, p2, rtol=0, atol=1e-3)
         if k < v1.shape[-1]:
             assert v1[i, :, k:].abs().max() == 0
+
+
+@needs_native
+def test_real_evr_ignores_unwritten_workspace_query(monkeypatch):
+    import numpy as np
+
+    original = np.empty
+
+    def poison_query(shape, dtype=float, **kwargs):
+        buf = original(shape, dtype=dtype, **kwargs)
+        if shape == 2 and buf.dtype == np.float64:
+            buf.fill(np.nan)
+        return buf
+
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "empty", poison_query)
+        w, _ = lapack_evr.eigh_above(np.diag([1.0, 2.0, 3.0]), 1.5)
+    np.testing.assert_allclose(w, [2.0, 3.0])

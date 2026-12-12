@@ -440,3 +440,30 @@ def cluster_labels(
         foms.append(torch.stack([size[lab].float(), mass[lab].float(), sq[lab].float()])[:, keep])
         offset += n_act
     return torch.cat(actives), torch.cat(labels), torch.cat(foms, dim=1)
+
+
+def cluster_sizes_batched(active: Tensor, nbr: Tensor, max_rounds: int = 256) -> Tensor:
+    """Size of each active voxel's connected cluster, for a batch of maps at once.
+
+    ``active`` is ``[B, V]`` boolean over the in-mask voxels of ``nbr``'s mask
+    (:func:`build_neighbor_table` order); the result is ``[B, V]`` int64, 0 where
+    inactive. Maps never connect to each other -- the compacted adjacency only links
+    voxels of the same row -- so the whole batch is one labelling. Clusters are those of
+    ``scipy.ndimage.label`` restricted to the mask (out-of-mask voxels never join).
+    """
+    b, v = active.shape
+    flat = active.reshape(-1)
+    idx = flat.nonzero().squeeze(1)
+    n_act = int(idx.numel())
+    out = torch.zeros(b * v, dtype=torch.int64, device=active.device)
+    if n_act == 0:
+        return out.view(b, v)
+    lookup = torch.full((b * v,), -1, dtype=torch.int32, device=active.device)
+    lookup[idx] = torch.arange(n_act, dtype=torch.int32, device=active.device)
+    row = idx // v
+    nb = nbr[idx - row * v].long()  # [n_act, K] in-mask neighbour or -1
+    nb_flat = (row.unsqueeze(1) * v + nb.clamp(min=0)).clamp(max=b * v - 1)
+    adj = torch.where(nb >= 0, lookup[nb_flat], torch.full_like(nb, -1, dtype=torch.int32))
+    lab = _label_components(adj.to(torch.int32).T.contiguous(), n_act, max_rounds).long()
+    out[idx] = torch.bincount(lab, minlength=n_act)[lab]
+    return out.view(b, v)

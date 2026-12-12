@@ -170,3 +170,62 @@ def test_posteriors_sum_to_one():
     assert torch.allclose(total, torch.ones_like(total), atol=1e-6)
     weights = fit["pi_noise"] + fit["pi_pos"] + fit["pi_neg"]
     assert torch.allclose(weights, torch.ones_like(weights), atol=1e-6)
+
+
+def test_signed_tail_expectation_matches_three_class_density(monkeypatch):
+    from fastfuncstuff.decomposition import mixture as mix
+
+    x = torch.tensor([[-100.0, -2.0, -1e-14, 0.0, 1e-14, 3.0, 90.0]], dtype=torch.float64)
+    mu, var, mp, vp, mm, vm = (x.new_tensor([[v]]) for v in (0.2, 0.8, 4.0, 1.0, 3.0, 2.0))
+    pi = x.new_tensor([[0.75, 0.15, 0.1]])
+
+    def tail(values, mean, variance):
+        gamma = torch.distributions.Gamma(mean**2 / variance, mean / variance)
+        return gamma.log_prob(values.clamp_min(1e-12)).masked_fill(values <= 0, -torch.inf)
+
+    logits = (
+        torch.stack(
+            [
+                torch.distributions.Normal(mu, var.sqrt()).log_prob(x),
+                tail(x, mp, vp),
+                tail(-x, mm, vm),
+            ]
+        )
+        + pi.T[:, :, None].log()
+    )
+    for cutoff, chunk in [(0, 7), (100, 7), (100, 3)]:
+        monkeypatch.setattr(mix, "_FUSED_MIN_ELEMENTS", cutoff)
+        norm, resp = mix._expectation(
+            x, x.abs().clamp_min(1e-12).log(), mu, var, mp, vp, mm, vm, pi, chunk
+        )
+        torch.testing.assert_close(norm, logits.logsumexp(0), atol=1e-12, rtol=1e-12)
+        torch.testing.assert_close(resp, logits.softmax(0), atol=1e-12, rtol=1e-12)
+
+
+def test_fused_cpu_em_matches_tensor_em_exactly(monkeypatch):
+    from fastfuncstuff.decomposition import mixture as mix
+
+    maps = torch.cat(
+        [_map_with_activation(4000, 0.06, 0.04, seed=s)[0] for s in (11, 12, 13)], dim=0
+    )
+    monkeypatch.setattr(mix, "_FUSED_MIN_ELEMENTS", 10**12)
+    ref = fit_gaussian_gamma_mixture(maps)
+    monkeypatch.setattr(mix, "_FUSED_MIN_ELEMENTS", 1)
+    got = fit_gaussian_gamma_mixture(maps)
+    for key in (
+        "mu_noise",
+        "var_noise",
+        "mu_pos",
+        "var_pos",
+        "mu_neg",
+        "var_neg",
+        "pi_noise",
+        "pi_pos",
+        "pi_neg",
+        "p_noise",
+        "p_pos",
+        "p_neg",
+        "log_likelihood",
+    ):
+        torch.testing.assert_close(got[key], ref[key], atol=1e-11, rtol=1e-11)
+    assert torch.equal(got["converged"], ref["converged"])

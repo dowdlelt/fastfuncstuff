@@ -422,36 +422,46 @@ def optical_flow_lk_2d(
     :func:`optical_flow_lk_3d_axes` keeps, and the input to
     :func:`summarize_flow_convergence`.
     """
-    fixed_pyr, moving_pyr = [fixed], [moving]
+    # When `fixed` is a broadcast view of a single static reference slice
+    # (stride(0) == 0), build its pyramid once on 1 frame instead of B copies.
+    fixed_single = fixed.shape[0] > 1 and fixed.stride(0) == 0
+    fixed_pyr, moving_pyr = [fixed[:1] if fixed_single else fixed], [moving]
     for _ in range(n_levels - 1):
-        if min(fixed_pyr[-1].shape[1:]) < 8:
+        if min(moving_pyr[-1].shape[1:]) < 8:
             break
         fixed_pyr.append(F.avg_pool2d(_blur2d(fixed_pyr[-1], 1.0).unsqueeze(1), 2).squeeze(1))
         moving_pyr.append(F.avg_pool2d(_blur2d(moving_pyr[-1], 1.0).unsqueeze(1), 2).squeeze(1))
 
-    u = torch.zeros_like(fixed_pyr[-1])
+    u = torch.zeros_like(moving_pyr[-1])
     v = torch.zeros_like(u)
     conv_steps: list[torch.Tensor] = []
 
-    for level in range(len(fixed_pyr) - 1, -1, -1):
+    for level in range(len(moving_pyr) - 1, -1, -1):
         fx_l, mv_l = fixed_pyr[level], moving_pyr[level]
-        lh, lw = fx_l.shape[1], fx_l.shape[2]
+        lh, lw = mv_l.shape[1], mv_l.shape[2]
         if u.shape[1] != lh or u.shape[2] != lw:
             sy, sx = lh / u.shape[1], lw / u.shape[2]
-            u = (
-                F.interpolate(
-                    u.unsqueeze(1), size=(lh, lw), mode="bilinear", align_corners=True
-                ).squeeze(1)
-                * sx
-            )
-            v = (
-                F.interpolate(
-                    v.unsqueeze(1), size=(lh, lw), mode="bilinear", align_corners=True
-                ).squeeze(1)
-                * sy
-            )
+            if pe_only_axis != 1:
+                u = (
+                    F.interpolate(
+                        u.unsqueeze(1), size=(lh, lw), mode="bilinear", align_corners=True
+                    ).squeeze(1)
+                    * sx
+                )
+            else:
+                u = torch.zeros_like(mv_l)
+            if pe_only_axis != 0:
+                v = (
+                    F.interpolate(
+                        v.unsqueeze(1), size=(lh, lw), mode="bilinear", align_corners=True
+                    ).squeeze(1)
+                    * sy
+                )
+            else:
+                v = torch.zeros_like(mv_l)
 
         iter_steps: list[torch.Tensor] = []
+        bs = mv_l.shape[0]
         for _ in range(n_iters):
             mv_w = _warp2d_pe(
                 mv_l,
@@ -463,11 +473,15 @@ def optical_flow_lk_2d(
                 two_dimensional=pe_only_axis is None,
             )
             it = mv_w - fx_l
-            ix, iy = _spatial_gradients(mv_w)
             if pe_only_axis is not None:
-                ip = ix if pe_only_axis == 0 else iy
-                den = _blur2d(ip * ip, window_sigma) + reg
-                step = -_blur2d(ip * it, window_sigma) / den
+                ip = torch.zeros_like(mv_w)
+                if pe_only_axis == 0:
+                    ip[:, :, 1:-1] = 0.5 * (mv_w[:, :, 2:] - mv_w[:, :, :-2])
+                else:
+                    ip[:, 1:-1, :] = 0.5 * (mv_w[:, 2:, :] - mv_w[:, :-2, :])
+                blurred = _blur2d(torch.cat((ip * ip, ip * it), dim=0), window_sigma)
+                den = blurred[:bs] + reg
+                step = -blurred[bs:] / den
                 if pe_only_axis == 0:
                     u = u + step
                 else:
@@ -475,11 +489,16 @@ def optical_flow_lk_2d(
                 if conv_out is not None:
                     iter_steps.append(_weighted_step_rms(den, [step]))
             else:
-                a11 = _blur2d(ix * ix, window_sigma) + reg
-                a22 = _blur2d(iy * iy, window_sigma) + reg
-                a12 = _blur2d(ix * iy, window_sigma)
-                b1 = -_blur2d(ix * it, window_sigma)
-                b2 = -_blur2d(iy * it, window_sigma)
+                ix, iy = _spatial_gradients(mv_w)
+                blurred = _blur2d(
+                    torch.cat((ix * ix, iy * iy, ix * iy, ix * it, iy * it), dim=0),
+                    window_sigma,
+                )
+                a11 = blurred[:bs] + reg
+                a22 = blurred[bs : 2 * bs] + reg
+                a12 = blurred[2 * bs : 3 * bs]
+                b1 = -blurred[3 * bs : 4 * bs]
+                b2 = -blurred[4 * bs :]
                 det = a11 * a22 - a12 * a12
                 du = (a22 * b1 - a12 * b2) / det
                 dv = (a11 * b2 - a12 * b1) / det
@@ -488,8 +507,10 @@ def optical_flow_lk_2d(
                 if conv_out is not None:
                     iter_steps.append(_weighted_step_rms(a11, [du, dv]))
             if max_shift is not None:
-                u = u.clamp(-max_shift, max_shift)
-                v = v.clamp(-max_shift, max_shift)
+                if pe_only_axis != 1:
+                    u = u.clamp(-max_shift, max_shift)
+                if pe_only_axis != 0:
+                    v = v.clamp(-max_shift, max_shift)
         if conv_out is not None and iter_steps:
             conv_steps.append(torch.stack(iter_steps))
     if conv_out is not None and conv_steps:
@@ -1802,12 +1823,15 @@ def _estimate_static(
     curve_all: torch.Tensor | None = None  # (nd, nS, H, W), lazily sized once nd is known
     for s in tqdm(range(ns), desc="locomoco slices", unit="slice", leave=True, disable=ns < 2):
         moving_raw = vol[:, s].to(device).float()
-        fixed_raw = ref[s].to(device).unsqueeze(0).expand(nt, hh, ww).contiguous().float()
+        # Preprocess the single static reference slice once instead of nt identical copies,
+        # then broadcast as a zero-copy (nt, hh, ww) view for flow_fn.
+        fixed_one = ref[s : s + 1].to(device).float()
+        est_fixed_one = _spatial_highpass(_match_prep2d(fixed_one, match, match_sigma), hpf_sigma)
+        fixed_one_blur = _blur2d(est_fixed_one, smooth_sigma) if smooth_sigma > 0 else est_fixed_one
+        fixed = fixed_one_blur.expand(nt, hh, ww)
         # Estimation source (optionally high-passed) is distinct from moving_raw, which
         # _correct_pe resamples — the correction keeps the raw intensities.
-        est_fixed = _spatial_highpass(_match_prep2d(fixed_raw, match, match_sigma), hpf_sigma)
         est_moving = _spatial_highpass(_match_prep2d(moving_raw, match, match_sigma), hpf_sigma)
-        fixed = _blur2d(est_fixed, smooth_sigma) if smooth_sigma > 0 else est_fixed
         moving = _blur2d(est_moving, smooth_sigma) if smooth_sigma > 0 else est_moving
         conf_acc: list[torch.Tensor] | None = [] if diag is not None else None
         curve_acc: list[torch.Tensor] | None = [] if curve_frame is not None else None
@@ -3434,6 +3458,44 @@ def _shift1d_lanczos_body(vol: torch.Tensor, shift, dim: int, n: int, radius: in
     base = torch.floor(coord)
     frac = coord - base
     base = base.to(torch.long)
+    if radius == 3:
+        # Periodic 3-numerator Lanczos-3 identity: 1 sin + 1 cos instead of 12 sinc calls.
+        # Same scheme as numba_kernels._lanczos3_pe: work in g, the distance to the
+        # NEAREST node (reflecting when frac > 0.5), and scale every weight by g² so the
+        # pole at the node cancels. Only g == 0 is then singular. Snapping a band
+        # (|g| < 1e-6) instead dropped real sub-ULP offsets, and evaluating
+        # sin(pi*(1-f)/3) as hc - hs cancelled catastrophically near f = 1.
+        flip = frac > 0.5
+        g = torch.where(flip, 1.0 - frac, frac)  # exact (Sterbenz)
+        on_node = g == 0
+        theta = g * 1.0471975511965976  # pi / 3
+        s = torch.sin(theta)
+        hc = 0.8660254037844386 * torch.cos(theta)
+        hs = 0.5 * s
+        g2 = g * g
+        a = (hc - hs) * g2
+        b = (-hc - hs) * g2
+        # Reflected-frame weights for taps j = -2..3 about the nearest node.
+        r = (
+            a / (g + 2.0).square(),
+            b / (g + 1.0).square(),
+            torch.where(on_node, torch.ones_like(s), s),
+            a / (g - 1.0).square(),
+            b / (g - 2.0).square(),
+            s * g2 / (g - 3.0).square(),
+        )
+        # Back to taps k = -2..3 about `base`: reflected j maps to k = 1 - j.
+        wm2, wm1, w0, w1, w2, w3 = (torch.where(flip, r[3 - k], r[k + 2]) for k in range(-2, 4))
+        num = (
+            wm2 * vol.gather(dim, (base - 2).clamp(0, n - 1))
+            + wm1 * vol.gather(dim, (base - 1).clamp(0, n - 1))
+            + w0 * vol.gather(dim, base.clamp(0, n - 1))
+            + w1 * vol.gather(dim, (base + 1).clamp(0, n - 1))
+            + w2 * vol.gather(dim, (base + 2).clamp(0, n - 1))
+            + w3 * vol.gather(dim, (base + 3).clamp(0, n - 1))
+        )
+        den = wm2 + wm1 + w0 + w1 + w2 + w3
+        return num / den
     a = float(radius)
     num = torch.zeros_like(vol)
     den = torch.zeros_like(vol)
@@ -3483,6 +3545,19 @@ def _shift1d_windowed_sinc(vol: torch.Tensor, shift, axis: int, radius: int = 3)
     # the budget must not count work the compiled path would never see.
     if needs_grad:
         return _shift1d_lanczos_body(vol, shift, dim, n, radius)
+
+    if (
+        vol.device.type == "cpu"
+        and radius == 3
+        and isinstance(shift, torch.Tensor)
+        and shift.device == vol.device
+        and vol.dtype == shift.dtype == torch.float32
+        and shift.shape == vol.shape
+        and _shift1d_compile_allowed(vol.device)
+    ):
+        from .numba_kernels import lanczos3_pe_cpu
+
+        return lanczos3_pe_cpu(vol, shift, dim)
 
     body = _get_shift1d_body(vol.device)
     measuring = vol.device.type in _shift1d_compile_pending

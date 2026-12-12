@@ -228,17 +228,24 @@ def test_affine_point_gradient_same_at_any_thread_count(restore_threads):
     mats0 = torch.randn(12, 3, 4, generator=g)
     homog = torch.randn(40000, 4, generator=g)
     up = torch.randn(12, 40000, 3, generator=g)
+    reference = up.double().transpose(1, 2) @ homog.double()
     seen, plain = set(), set()
     for n in (1, 2, 3, 4, 6):
         torch.set_num_threads(n)
         mats = mats0.clone().requires_grad_()
         (_points_through_matrices(mats, homog) * up).sum().backward()
         seen.add(_digest(mats.grad))
+        # Check the analytical gradient as well as equality across thread counts.
+        relative_error = (mats.grad.double() - reference).norm() / reference.norm()
+        assert relative_error < 1e-5
         old = mats0.clone().requires_grad_()
         (torch.einsum("bij,mj->bmi", old, homog) * up).sum().backward()
         plain.add(_digest(old.grad))
     assert len(seen) == 1, seen
-    assert len(plain) > 1  # the test still sees the effect it guards against
+    # MKL splits the unguarded reduction. Accelerate can return one digest
+    # even with the original einsum (M4 Max, torch 2.14).
+    if torch.backends.mkl.is_available():
+        assert len(plain) > 1
 
 
 def test_stable_elementwise_same_at_any_thread_count(restore_threads):

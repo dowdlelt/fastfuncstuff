@@ -1,4 +1,4 @@
-"""The Lanczos tap loop is compiled on CPU once the work pays for the warmup.
+"""The generic Lanczos fallback compiles once the work pays for the warmup.
 
 Eager, it is ~48 unfused passes over the array (clamp, two sincs, a gather, a
 multiply and two accumulations, six taps over). It was 27% of ffs_locomoco on a
@@ -38,7 +38,7 @@ def test_gate_is_shut_until_the_work_pays_for_a_warmup():
     torch.manual_seed(0)
     vol, shift = torch.randn(8, 20, 20), torch.randn(8, 20, 20) * 0.4
     assert L._get_shift1d_body(CPU) is L._shift1d_lanczos_body
-    assert torch.equal(L._shift1d_windowed_sinc(vol, shift, 1, 3), _eager(vol, shift, 1))
+    assert torch.equal(L._shift1d_windowed_sinc(vol, shift, 1, 4), _eager(vol, shift, 1, 4))
     # Eager calls feed the budget so the decision can eventually flip.
     assert L._shift1d_eager_seconds["cpu"] > 0.0
 
@@ -46,9 +46,9 @@ def test_gate_is_shut_until_the_work_pays_for_a_warmup():
 def test_compiled_result_matches_eager_to_float32_rounding():
     torch.manual_seed(0)
     vol, shift = torch.randn(32, 24, 24), torch.randn(32, 24, 24) * 0.5
-    expected = _eager(vol, shift, 1)
+    expected = _eager(vol, shift, 1, 4)
     L._shift1d_eager_seconds["cpu"] = 1e9  # the budget a real run has spent
-    got = L._shift1d_windowed_sinc(vol, shift, 1, 3)
+    got = L._shift1d_windowed_sinc(vol, shift, 1, 4)
     assert L._compiled_shift1d["cpu"] is not L._shift1d_lanczos_body
     assert float((got - expected).abs().max()) < 1e-5
 
@@ -128,6 +128,22 @@ def test_no_cxx_compiler_falls_back_to_eager(monkeypatch):
     torch.manual_seed(0)
     vol, shift = torch.randn(8, 20, 20), torch.randn(8, 20, 20) * 0.4
     L._shift1d_eager_seconds["cpu"] = 1e9
-    expected = _eager(vol, shift, 1)
-    assert torch.equal(L._shift1d_windowed_sinc(vol, shift, 1, 3), expected)
-    assert torch.equal(L._shift1d_windowed_sinc(vol, shift, 1, 3), expected)
+    expected = _eager(vol, shift, 1, 4)
+    assert torch.equal(L._shift1d_windowed_sinc(vol, shift, 1, 4), expected)
+    assert torch.equal(L._shift1d_windowed_sinc(vol, shift, 1, 4), expected)
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_lanczos3_pe_against_double_precision(axis):
+    rng = torch.Generator().manual_seed(7)
+    vol = torch.randn(4, 13, 19, 9, generator=rng).transpose(1, 2)
+    shift = torch.randn(vol.shape, generator=rng) * 2
+    shift[0, :8] = torch.tensor([0.0, 1.0, -2.0, 0.5, 1e-7, -1e-7, 100.0, -100.0])[:, None, None]
+    # Compare the same float32 pull coordinates, including points next to a node.
+    dim = axis + 1
+    shape = [1] * vol.ndim
+    shape[dim] = vol.shape[dim]
+    idx = torch.arange(vol.shape[dim], dtype=vol.dtype).reshape(shape)
+    expected = _eager(vol.double(), (idx + shift).double() - idx, axis)
+    got = L._shift1d_windowed_sinc(vol, shift, axis)
+    torch.testing.assert_close(got, expected.float(), atol=2e-7, rtol=1e-7)

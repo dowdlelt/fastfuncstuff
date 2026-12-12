@@ -16,12 +16,12 @@ the numbers held; one that did not means a MAJOR bump was missed (wiki: Tool ver
 from __future__ import annotations
 
 TOOL_VERSIONS: dict[str, str] = {
-    "ffs_allineate": "2.0.0",  # 2.0: -rigid (and restricted DoF) rigid in mm on anisotropic grids
+    "ffs_allineate": "2.0.1",  # 2.0.1: fused CPU local-Pearson sampler (<=1.2e-8); 2.0: -rigid (and restricted DoF) rigid in mm on anisotropic grids
     "ffs_autoproc": "1.0.1",
     "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
     "ffs_blind_denoise": "1.0.1",  # 1.0.1: create -out folder before training
-    "ffs_blipflip": "3.0.0",  # 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
+    "ffs_blipflip": "3.0.1",  # 3.0.1: fused CG / Kronecker penalty (field r=0.99999988); 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
     "ffs_bsds": "1.0.0",
     "ffs_build_design": "1.0.0",
     "ffs_clustsim": "1.0.1",
@@ -37,27 +37,27 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.0",  # 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
     "ffs_fitbasis": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_formwarp": "1.0.1",  # 1.0.1: auto device takes Metal on a Mac (was CPU; 12x at 1 mm)
+    "ffs_formwarp": "1.0.2",  # 1.0.2: separable LNCC, fused ITK inverter (warp r>=0.9999993); 1.0.1: auto device takes Metal on a Mac (was CPU; 12x at 1 mm)
     "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.0",
     "ffs_hrfopt": "2.0.2",  # 2.0.2: LORO -metric corr/corr2 scored as COD
     "ffs_hrftdv": "2.0.0",
     "ffs_hrftdv_plot": "1.0.0",
-    "ffs_ica": "1.0.1",
+    "ffs_ica": "1.0.3",  # 1.0.3: InfoMax loop off Metal (5x), converged restarts leave the batch
     "ffs_info": "1.0.0",
     "ffs_laminar": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_laminar_sbi": "1.1.0",
     "ffs_laminar_tdv": "1.0.0",
     "ffs_laminascope": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_librarian": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_locomoco": "1.0.1",
+    "ffs_locomoco": "1.0.2",  # 1.0.2: fused Lanczos-3 pulls, single-reference LK pyramid
     "ffs_medic": "1.0.0",
     "ffs_megre": "1.0.0",
     "ffs_moco": "1.0.1",  # 1.0.1: -cost quad rigid in mm (default wls unchanged)
     "ffs_motsim": "1.0.0",
-    "ffs_nordic": "1.0.3",  # 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
-    "ffs_nwarp": "1.0.0",
-    "ffs_optiwarp": "1.0.0",
+    "ffs_nordic": "1.0.4",  # 1.0.4: real float32 magnitude path, tile-factored g-factor Gram (r=0.9999981); 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
+    "ffs_nwarp": "1.0.1",  # 1.0.1: cached interior-tap slopes in the tissue-following sampler
+    "ffs_optiwarp": "1.0.1",  # 1.0.1: batched LK moments, fused CPU Horn-Schunck (bit-exact)
     "ffs_otalign": "1.0.0",
     "ffs_pathfinder": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_pcpatch": "1.0.0",
@@ -68,22 +68,23 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_physio": "1.0.2",  # 1.0.1: runs under 60 s of volumes crashed; 1.0.2: split-half with no alias in band
     "ffs_plexica": "1.0.1",  # 1.0.1: runs on MPS (float64 eigvecs were moved before the downcast)
     "ffs_profile": "1.0.0",
-    "ffs_pyrf": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
+    "ffs_pyrf": "4.0.0",  # 4.0: low-rank aperture frames, tail-prediction energy floor, derivative-free final scoring; 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_qc_report": "1.0.0",
     "ffs_qc_stack": "1.0.0",
     "ffs_qc_table": "1.0.0",
-    "ffs_qwarp": "1.0.1",  # 1.0.1: Mac runs on Metal (was routed to CPU; 24x at MNI_T1a), -qwarp_recipe afni stays CPU
+    "ffs_qwarp": "2.0.0",  # 2.0: deterministic sorted cost_blok reduction (Metal repeat runs had differed by ~5 mm); 1.0.1: Mac runs on Metal (was routed to CPU; 24x at MNI_T1a), -qwarp_recipe afni stays CPU
     "ffs_rbr": "1.0.0",
     "ffs_reml": "2.1.1",  # 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_ridge": "3.0.2",  # 3.0.2: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_single": "3.1.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_sauna": "1.0.0",
-    "ffs_segment": "1.0.1",
+    "ffs_segment": "2.0.0",  # 2.0: fused EM/PCG/warp prior (tissue maps r>=0.99993, warp <=0.0046 mm)
     "ffs_simulate": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_slicetime": "1.0.0",
     "ffs_spatial_xcorr": "1.0.0",
     "ffs_spherewarp": "1.1.1",  # 1.1.1: triangle inv/det via policy_linalg (CPU/CUDA unchanged)
-    "ffs_t2smap": "1.0.0",
+    "ffs_micare": "0.2.0",  # 0.2: robustica/melodic/infomax; FastICA in float64 where the device has it
+    "ffs_t2smap": "1.0.1",  # 1.0.1: all-timepoint loglin fit from the mean of logs (same math, E not E*T obs)
     "ffs_tps": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_tunewarp": "1.0.0",
     "ffs_util_3dmath": "1.0.0",

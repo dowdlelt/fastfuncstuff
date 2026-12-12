@@ -67,6 +67,7 @@ from .cost_blok import (
     lpa_value_pairs,
     lpc_value_pairs,
     prepare_blok_pairs,
+    prepare_local_pearson_pairs,
 )
 from .interp import (
     _compose_cpu_applies,
@@ -2307,6 +2308,50 @@ def _gn_accumulate(
 
         return gn_normal_eqs_cpu(g, hw, bt, scale, omega, res, mean_cols)
 
+    # Metal (MPS): exact basis-product SGEMM avoids materialising the huge (B, chunk, D*nb)
+    # steepest-descent tensor and hits peak MPS SGEMM throughput (1.2x-2.1x faster).
+    if (
+        g.device.type == "mps"
+        and mean_cols is None
+        and g.dtype == torch.float32
+        and res.dtype == torch.float32
+    ):
+        nb = bt.shape[1]
+        tri_r, tri_c = torch.triu_indices(nb, nb, device=g.device)
+        n_prod = int(tri_r.numel())
+        n_pairs = d * (d + 1) // 2
+        hmat = torch.zeros((b, ncol, ncol), device=g.device, dtype=torch.float32)
+        grad = torch.zeros((b, ncol), device=g.device, dtype=torch.float32)
+        v_chunk = min(v, max(4096, 10_000_000 // max(n_prod, 1)))
+        g_hw = g * hw
+        pair_idx = [(d1, d2) for d1 in range(d) for d2 in range(d1, d)]
+        for v0 in range(0, v, v_chunk):
+            v1 = min(v0 + v_chunk, v)
+            bt_c = bt[v0:v1]
+            p_mat = bt_c[:, tri_r] * bt_c[:, tri_c]  # (vc, n_prod)
+            om = omega[:, v0:v1].clamp_min(0.0)
+            inv_s = 1.0 / scale[:, v0:v1]
+            om_s = om * inv_s
+            om_s2 = om_s * inv_s
+            pairs = torch.cat(
+                [om_s2 * g_hw[d1, :, v0:v1] * g_hw[d2, :, v0:v1] for d1, d2 in pair_idx],
+                dim=0,
+            )
+            hp = plinalg.stable_mm(pairs, p_mat).reshape(n_pairs, b, n_prod)
+            for pi, (d1, d2) in enumerate(pair_idx):
+                blk = torch.zeros((b, nb, nb), device=g.device, dtype=torch.float32)
+                blk[:, tri_r, tri_c] = hp[pi]
+                blk[:, tri_c, tri_r] = hp[pi]
+                hmat[:, d1 * nb : (d1 + 1) * nb, d2 * nb : (d2 + 1) * nb] += blk
+                if d1 != d2:
+                    hmat[:, d2 * nb : (d2 + 1) * nb, d1 * nb : (d1 + 1) * nb] += blk.transpose(1, 2)
+            gr = torch.cat(
+                [om_s * g_hw[di, :, v0:v1] * res[:, v0:v1] for di in range(d)],
+                dim=0,
+            )
+            grad += plinalg.stable_mm(gr, bt_c).reshape(d, b, nb).permute(1, 0, 2).reshape(b, ncol)
+        return hmat, grad
+
     build = columns_fn if columns_fn is not None else _gn_weighted_columns
     hw_col = hw.reshape(1, 1, d, 1)
     hmat = torch.zeros((b, ncol, ncol), device=g.device, dtype=torch.float32)
@@ -2403,6 +2448,7 @@ def _gn_normal_eqs_local(
     kernel: Tensor,
     dims: tuple[int, int, int],
     columns_fn: Callable[..., Tensor] | None = None,
+    smoothed_weight: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Gauss-Newton normal equations for the **local** Pearson costs.
 
@@ -2441,9 +2487,13 @@ def _gn_normal_eqs_local(
     def sm(flat: Tensor) -> Tensor:
         return _batched_separable_smooth_3d(flat.reshape(b, 1, nzh, nyh, nxh), kernel).reshape(b, v)
 
-    sw = sm(omega).clamp_min(1e-10)
-    mw = sm(omega * w) / sw
-    sd = (sm(omega * w * w) / sw - mw * mw).clamp_min(1e-10).sqrt()
+    sw = sm(omega).clamp_min(1e-10) if smoothed_weight is None else smoothed_weight
+    ow = omega * w
+    # Smooth (omega*w, omega*w^2) in one batched 2*B pass instead of two separate calls.
+    both = torch.cat([ow, ow * w], dim=0).reshape(2 * b, 1, nzh, nyh, nxh)
+    both_sm = _batched_separable_smooth_3d(both, kernel).reshape(2, b, v)
+    mw = both_sm[0] / sw
+    sd = (both_sm[1] / sw - mw * mw).clamp_min(1e-10).sqrt()
 
     res = base_hat - (w - mw) / sd
     # No patch-wide centring here (the local statistics already did it), so the
@@ -2602,13 +2652,16 @@ def _improve_warp_batched(
     # The registry's neighbourhood metrics, evaluated per patch. They need the 3-D
     # block back, which a flat (B, V) patch trivially reshapes to.
     use_patch_metric = config.cost_method in PATCH_METRICS
-    blok_prep = None
+    score_pairs = None
     if use_blok:
         # use_blok is only set when the caller supplied the blok index volume.
         assert blok_index_vol is not None
         blok_idx_patches = blok_index_vol.reshape(-1)[_gather_idx]
         blok_prep = prepare_blok_pairs(blok_idx_patches, nblok)
-        _blok_value = lpc_value_pairs if config.cost_method == "lpc" else lpa_value_pairs
+        del blok_idx_patches
+        score_pairs = prepare_local_pearson_pairs(
+            base_patches, weight_patches, blok_prep, config.lpc_ppow
+        )
     batch_incor = None
     if not (use_blok or use_conv_lpa or use_patch_metric):
         batch_incor = BatchedIncrementalCorrelation(
@@ -2702,10 +2755,9 @@ def _improve_warp_batched(
                 cc_radius=config.cc_radius,
                 mind_radius=config.mind_radius,
             )
-        elif use_blok:
-            corr = _blok_value(
-                base_patches, warped_vals, weight_patches, blok_prep, config.lpc_ppow
-            )
+        elif score_pairs is not None:
+            value = score_pairs(warped_vals)
+            corr = -value if config.cost_method == "lpc" else value.abs()
         elif use_conv_lpa:
             corr = batched_lpa_cost(
                 base_patches,
@@ -2821,8 +2873,66 @@ def _improve_warp_batched(
         # gn_sign is -1 for lpc, which turns the residual into base_hat + w_hat.
         base_hat = gn_sign * (base_patches - bm) / bs
 
+        # Cache winning (warped, ax, ay, az) across GN cost evaluations so accepted steps
+        # reuse their composed warp and warped source in gn_normal_eqs and final write-back
+        # without re-running _eval_warp + _compose (~40-50% fewer compose passes).
+        _last_compose: list[tuple[Tensor, Tensor, Tensor, Tensor] | None] = [None]
+        _trial_compose: list[tuple[Tensor, Tensor, Tensor, Tensor] | None] = [None]
+        _best_compose: list[tuple[Tensor, Tensor, Tensor, Tensor] | None] = [None]
+
+        def _on_trial_take(take: Tensor | None) -> None:
+            cur = _last_compose[0]
+            if cur is None:
+                return
+            if take is None or _trial_compose[0] is None:
+                _trial_compose[0] = cur
+            else:
+                m = take.unsqueeze(-1)
+                prev = _trial_compose[0]
+                _trial_compose[0] = (
+                    torch.where(m, cur[0], prev[0]),
+                    torch.where(m, cur[1], prev[1]),
+                    torch.where(m, cur[2], prev[2]),
+                    torch.where(m, cur[3], prev[3]),
+                )
+
+        def _on_accept(better: Tensor) -> None:
+            tr = _trial_compose[0]
+            if tr is None:
+                return
+            if _best_compose[0] is None or bool(better.all()):
+                _best_compose[0] = tr
+            else:
+                m = better.unsqueeze(-1)
+                prev = _best_compose[0]
+                _best_compose[0] = (
+                    torch.where(m, tr[0], prev[0]),
+                    torch.where(m, tr[1], prev[1]),
+                    torch.where(m, tr[2], prev[2]),
+                    torch.where(m, tr[3], prev[3]),
+                )
+
         def gn_normal_eqs(active_params: Tensor) -> tuple[Tensor, Tensor]:
             with torch.no_grad():
+                cached = _best_compose[0]
+                if cached is not None:
+                    w_, ax_, ay_, az_ = cached
+                    if _compose_cpu_applies(source, global_warp_3ch, base_i, ax_):
+                        from .numba_kernels import sample_grad_3ch_cpu
+
+                        gall = sample_grad_3ch_cpu(
+                            source_grad_3ch, ax_, ay_, az_, base_i, base_j, base_k
+                        )
+                    else:
+                        sx = (ax_ + base_i).clamp(-0.499, nx - 0.501)
+                        sy = (ay_ + base_j).clamp(-0.499, ny - 0.501)
+                        sz = (az_ + base_k).clamp(-0.499, nz - 0.501)
+                        gall = batched_interp_3ch_packed(source_grad_3ch, sx, sy, sz).permute(
+                            1, 0, 2
+                        )
+                    if len(active_dims) < 3:
+                        gall = gall[list(active_dims)]
+                    return _gn_dispatch(w_, gall)
                 full = active_params @ expand_mat
                 hxd_, hyd_, hzd_ = _eval_warp(basis, full, half_widths, do_xyz)
                 if _compose_cpu_applies(source, global_warp_3ch, base_i, hxd_):
@@ -2900,12 +3010,47 @@ def _improve_warp_batched(
                     gn_kernel,
                     (nzh, nyh, nxh),
                     gn_columns,
+                    smoothed_weight=sw_b,
                 )
             return _gn_normal_eqs_3d(w_, gall, hw_active, bt, omega, wsum, base_hat, gn_columns)
 
         def gn_cost(active_params: Tensor) -> Tensor:
             with torch.no_grad():
-                return batched_cost(active_params)
+                full_params = active_params @ expand_mat
+                hxd, hyd, hzd = _eval_warp(basis, full_params, half_widths, do_xyz)
+                warped_vals, ah_xd, ah_yd, ah_zd = _compose(
+                    source,
+                    state.xd,
+                    state.yd,
+                    state.zd,
+                    hxd,
+                    hyd,
+                    hzd,
+                    ii_flat,
+                    jj_flat,
+                    kk_flat,
+                    ibots,
+                    jbots,
+                    kbots,
+                    nx,
+                    ny,
+                    nz,
+                    global_warp_3ch=global_warp_3ch,
+                    base_i=base_i,
+                    base_j=base_j,
+                    base_k=base_k,
+                )
+                _last_compose[0] = (warped_vals, ah_xd, ah_yd, ah_zd)
+                cost = patch_cost(warped_vals)
+                if use_penalty and pen_fac > 0:
+                    cost = cost + compute_penalty_batched(
+                        ah_xd.reshape(B, nzh, nyh, nxh),
+                        ah_yd.reshape(B, nzh, nyh, nxh),
+                        ah_zd.reshape(B, nzh, nyh, nxh),
+                        pen_fac,
+                        external_pen,
+                    )
+                return cost
 
         def polish_value_and_grad(active_params: Tensor) -> tuple[Tensor, Tensor]:
             """Cost and its gradient for the hybrid polish, without autograd through
@@ -2986,8 +3131,15 @@ def _improve_warp_batched(
             stop_rule=config.gn_stop_rule,
             ball_radius=ball_radius,
             step_fracs=(1.0, 0.5, 0.25) if config.gn_step_search else (1.0,),
+            on_trial_take=_on_trial_take,
+            on_accept=_on_accept,
         )
+        _final_cached = _best_compose[0]
+        _last_compose[0] = None
+        _trial_compose[0] = None
+        _best_compose[0] = None
         if use_hybrid and polish:
+            _final_cached = None
             best_params, _best_costs, polish_stats = optimize_warp_params_batched(
                 batched_cost,
                 B,
@@ -3009,6 +3161,7 @@ def _improve_warp_batched(
                 hit_budget=polish_stats.hit_budget,
             )
     else:
+        _final_cached = None
         best_params, _best_costs, opt_stats = optimize_warp_params_batched(
             batched_cost,
             B,
@@ -3027,31 +3180,35 @@ def _improve_warp_batched(
 
     # Apply optimized parameters - update global warp AND warped_source in one pass
     with torch.no_grad():
-        full_params = best_params @ expand_mat  # reuse pre-built expansion matrix
+        if _final_cached is not None:
+            warped_vals, ah_xd, ah_yd, ah_zd = _final_cached
+            _final_cached = None
+        else:
+            full_params = best_params @ expand_mat  # reuse pre-built expansion matrix
 
-        hxd, hyd, hzd = _eval_warp(basis, full_params, half_widths, do_xyz)
-        warped_vals, ah_xd, ah_yd, ah_zd = _compose(
-            source,
-            state.xd,
-            state.yd,
-            state.zd,
-            hxd,
-            hyd,
-            hzd,
-            ii_flat,
-            jj_flat,
-            kk_flat,
-            ibots,
-            jbots,
-            kbots,
-            nx,
-            ny,
-            nz,
-            global_warp_3ch=global_warp_3ch,
-            base_i=base_i,
-            base_j=base_j,
-            base_k=base_k,
-        )
+            hxd, hyd, hzd = _eval_warp(basis, full_params, half_widths, do_xyz)
+            warped_vals, ah_xd, ah_yd, ah_zd = _compose(
+                source,
+                state.xd,
+                state.yd,
+                state.zd,
+                hxd,
+                hyd,
+                hzd,
+                ii_flat,
+                jj_flat,
+                kk_flat,
+                ibots,
+                jbots,
+                kbots,
+                nx,
+                ny,
+                nz,
+                global_warp_3ch=global_warp_3ch,
+                base_i=base_i,
+                base_j=base_j,
+                base_k=base_k,
+            )
 
         # Write back warp AND warped_source. Patches in a phase overlap by a voxel at
         # their seams, so the winner at a shared voxel has to be the last patch in
@@ -3217,14 +3374,14 @@ def _improve_warp_batched_multi(
     # "outside-patch" fixed statistics, so it can't be tiled -- qwarp_batch
     # guards against those methods before reaching this point.
     use_blok = config.cost_method in ("lpc", "lpa")
-    blok_prep = None
-    _blok_value = None
+    score_pairs = None
     if use_blok:
         assert blok_index_vol is not None
         # (B, V); blok assignment identical per volume, so gather once and tile.
         blok_idx_patches = blok_index_vol.reshape(-1)[flat_idx].repeat(Na, 1)
         blok_prep = prepare_blok_pairs(blok_idx_patches, nblok)
-        _blok_value = lpc_value_pairs if config.cost_method == "lpc" else lpa_value_pairs
+        del blok_idx_patches
+        score_pairs = prepare_local_pearson_pairs(base_rep, weight_rep, blok_prep, config.lpc_ppow)
 
     # Per-volume source + warp for the active subset.
     src = sources_all[active_idx]  # (Na, nz, ny, nx)
@@ -3282,9 +3439,9 @@ def _improve_warp_batched_multi(
         warped_vals = warped_vals * mask_patches[None]  # (Na, P, V)
         warped_flat = warped_vals.reshape(B, -1)
 
-        if use_blok:
-            assert _blok_value is not None
-            corr = _blok_value(base_rep, warped_flat, weight_rep, blok_prep, config.lpc_ppow)
+        if score_pairs is not None:
+            value = score_pairs(warped_flat)
+            corr = -value if config.cost_method == "lpc" else value.abs()
         else:  # use_conv_lpa
             corr = batched_lpa_cost(
                 base_rep,

@@ -391,16 +391,30 @@ def _unit_phasor_neg(z: torch.Tensor) -> torch.Tensor:
     return z.conj() / safe
 
 
+def _normalize_dd_phase_inplace(dd_phase: torch.Tensor, dev: torch.device) -> None:
+    """Normalize *dd_phase* in-place to unit phasors ``conj(z)/|z|``, one z-slice at a time."""
+    nz = dd_phase.shape[2]
+    src_dev = dd_phase.device
+    for z in range(nz):
+        dd_z = dd_phase[:, :, z, :].to(dev, non_blocking=True)
+        u_z = _unit_phasor_neg(dd_z)
+        dd_phase[:, :, z, :] = u_z.to(src_dev, non_blocking=True)
+        del dd_z, u_z
+
+
 def _dd_phase_multiply_inplace(
     data: torch.Tensor,
     dd_phase: torch.Tensor,
     *,
     conjugate: bool = False,
+    is_unit: bool = False,
 ) -> None:
     """Apply or undo dd_phase in-place, one z-slice at a time.
 
     Uses ``conj(z)/|z|`` instead of ``exp(-j·angle(z))`` to avoid
     atan2+sin+cos — just abs+divide+conj which is ~3× faster per element.
+    When *is_unit* is True, *dd_phase* already holds pre-normalized unit
+    phasors ``conj(z)/|z|`` so no abs/where/div is repeated.
 
     Pass ``conjugate=True`` to undo/restore (multiply by ``exp(+j·angle)``
     instead of ``exp(-j·angle)``).
@@ -412,7 +426,7 @@ def _dd_phase_multiply_inplace(
     nz = data.shape[2]
     for z in range(nz):
         dd_z = dd_phase[:, :, z, :].to(dev, non_blocking=True)
-        u_z = _unit_phasor_neg(dd_z)
+        u_z = dd_z if is_unit else _unit_phasor_neg(dd_z)
         if conjugate:
             data[:, :, z, :] *= u_z.conj()
         else:
@@ -763,6 +777,167 @@ def _llr_denoise(
         method_name = "eigh (Gram)" if use_eigh else "svd"
         print(f"  Decomp method: {method_name}  (patch {M}×{N}, ratio {M / N:.1f})")
 
+    # --- Fast path: 2-D tile-factored Gram + grid scatter for g-factor pass ---
+    # When wz == 1, return_recon is False, use_eigh is True, and the patch grid is
+    # an exact multiple of (sx, sy) tiles (e.g. 14x14x1 with overlap=7 -> sx=sy=2 on
+    # even nx, ny), factor each patch's (N x N) Gram into disjoint (sx x sy) tile
+    # Grams summed over (kx_tiles x ky_tiles) with strictly additive in-place passes
+    # (zero subtraction -> no float32 cancellation, 49x fewer GEMM FLOPs, zero
+    # 5M-element index_add_ scatter).
+    kx_tiles = wx // sx if (wx % sx == 0) else 0
+    ky_tiles = wy // sy if (wy % sy == 0) else 0
+    regular_2d_tiles = (
+        not return_recon
+        and use_eigh
+        and not do_task
+        and wz == 1
+        and kx_tiles >= 2
+        and ky_tiles >= 2
+        and len(xs) > 0
+        and len(ys) > 0
+        and xs == [i * sx for i in range(len(xs))]
+        and ys == [j * sy for j in range(len(ys))]
+        and zs == list(range(nz))
+    )
+    if regular_2d_tiles:
+        nx_p, ny_p = len(xs), len(ys)
+        n_bx = nx_p + kx_tiles - 1
+        n_by = ny_p + ky_tiles - 1
+        nx_used, ny_used = n_bx * sx, n_by * sy
+        # Keep tile Grams L3/GPU-resident: 1 slice per chunk on CPU, up to 4 on GPU.
+        z_chunk = 1 if device.type == "cpu" else 4
+        idx_range_K = torch.arange(K, device=device).unsqueeze(0)
+        for z0 in range(0, nz, z_chunk):
+            z1 = min(nz, z0 + z_chunk)
+            dz_c = z1 - z0
+            v_sl = data[:nx_used, :ny_used, z0:z1, :]
+            if cross_device:
+                v_sl = v_sl.to(device)
+            vt = (
+                v_sl.reshape(n_bx, sx, n_by, sy, dz_c, nt)
+                .permute(4, 0, 2, 1, 3, 5)
+                .reshape(dz_c, n_bx, n_by, sx * sy, nt)
+            )
+            T = vt.mH @ vt  # (dz_c, n_bx, n_by, nt, nt)
+            del vt, v_sl
+            S = T[:, :, :ny_p].clone()
+            for k_off in range(1, ky_tiles):
+                S.add_(T[:, :, k_off : k_off + ny_p])
+            del T
+            G = S[:, :nx_p].clone()
+            for k_off in range(1, kx_tiles):
+                G.add_(S[:, k_off : k_off + nx_p])
+            del S
+            B_sl = dz_c * nx_p * ny_p
+            G_flat = G.reshape(B_sl, nt, nt)
+            del G
+            # Compute eigenvalues in svd_batch_size chunks, skipping zero-energy patches.
+            s0_chunks = []
+            for b0 in range(0, B_sl, svd_batch_size):
+                b1 = min(B_sl, b0 + svd_batch_size)
+                gb = G_flat[b0:b1]
+                tr = torch.diagonal(gb, dim1=-2, dim2=-1).real.sum(-1)
+                nz_mask = tr > 0
+                if bool(nz_mask.all()):
+                    ev = plinalg.eigvalsh(gb)
+                    s0_b = torch.sqrt(torch.clamp(ev.flip(1), min=0))
+                elif bool(nz_mask.any()):
+                    s0_b = torch.zeros((b1 - b0, K), dtype=torch.float32, device=device)
+                    ev = plinalg.eigvalsh(gb[nz_mask])
+                    s0_b[nz_mask] = torch.sqrt(torch.clamp(ev.flip(1), min=0))
+                else:
+                    s0_b = torch.zeros((b1 - b0, K), dtype=torch.float32, device=device)
+                s0_chunks.append(s0_b)
+            del G_flat
+            s0 = torch.cat(s0_chunks, dim=0)
+            del s0_chunks
+
+            if threshold_mode == "optimal":
+                weights = _optimal_shrinkage_weights(s0, noise_sigma, M, N)
+                idx_removed_vec = (weights == 0).sum(dim=1).float()
+                local_noise_vec = torch.full(
+                    (B_sl,), noise_sigma**2, device=device, dtype=torch.float32
+                )
+            elif threshold_mode == "mp":
+                cuts, mp_noise = _mp_hard_index_batch(s0, m=n_patch_voxels, n=nt)
+                weights = (idx_range_K < cuts.unsqueeze(1)).float()
+                idx_removed_vec = (K - cuts).float()
+                local_noise_vec = mp_noise
+            else:
+                weights = (s0 >= threshold_value).float()
+                idx_removed_vec = (weights == 0).sum(dim=1).float()
+                local_noise_vec = torch.full(
+                    (B_sl,), threshold_value**2 / max(1, nt), device=device, dtype=torch.float32
+                )
+            n_kept = (weights > 0).sum(dim=1)
+            if dof_floor > 0:
+                below = n_kept < dof_floor
+                n_dof_capped += int(below.sum().item())
+                if bool(below.any()):
+                    force = (idx_arange_K[None, :] < dof_floor) & below[:, None]
+                    weights = torch.maximum(weights, force.to(weights.dtype))
+                    n_kept = (weights > 0).sum(dim=1)
+                    idx_removed_vec = (K - n_kept).float()
+            s0_removed = s0 * (1.0 - weights)
+            e_rem_vec = torch.sqrt((s0_removed**2).sum(dim=1))
+            boundary_idx = torch.clamp(n_kept - 1, min=0).unsqueeze(1)
+            s0_boundary = torch.clamp(s0.gather(1, boundary_idx).squeeze(1), min=1e-8)
+            snr_w_vec = s0[:, 0] / s0_boundary
+            del s0, s0_removed, weights
+
+            # Grid-structured transpose scatter: (dz_c, nx_p, ny_p, 5) -> (nx_used, ny_used, dz_c)
+            vals5 = torch.stack(
+                (
+                    torch.ones(B_sl, dtype=torch.float32, device=device),
+                    idx_removed_vec.float(),
+                    local_noise_vec,
+                    e_rem_vec,
+                    snr_w_vec,
+                ),
+                dim=-1,
+            ).reshape(dz_c, nx_p, ny_p, 5)
+            tile_y = torch.zeros((dz_c, nx_p, n_by, 5), dtype=torch.float32, device=device)
+            for k_off in range(ky_tiles):
+                tile_y[:, :, k_off : k_off + ny_p, :].add_(vals5)
+            tile_xy = torch.zeros((dz_c, n_bx, n_by, 5), dtype=torch.float32, device=device)
+            for k_off in range(kx_tiles):
+                tile_xy[:, k_off : k_off + nx_p, :, :].add_(tile_y)
+            del vals5, tile_y
+            vox5 = (
+                tile_xy.repeat_interleave(sx, dim=1)
+                .repeat_interleave(sy, dim=2)
+                .permute(1, 2, 0, 3)
+            )
+            weight[:nx_used, :ny_used, z0:z1] = vox5[..., 0]
+            threshold_map[:nx_used, :ny_used, z0:z1] = vox5[..., 1]
+            noise_map[:nx_used, :ny_used, z0:z1] = vox5[..., 2]
+            energy_removed[:nx_used, :ny_used, z0:z1] = vox5[..., 3]
+            snr_weight[:nx_used, :ny_used, z0:z1] = vox5[..., 4]
+            del tile_xy, vox5
+            if pbar is not None:
+                pbar.update(B_sl)
+        if pbar is not None:
+            pbar.close()
+        inv_w = torch.where(
+            weight > 0, 1.0 / torch.clamp(weight, min=1.0), torch.zeros_like(weight)
+        )
+        noise_map *= inv_w
+        threshold_map *= inv_w
+        energy_removed *= inv_w
+        snr_weight *= inv_w
+        return (
+            torch.empty(0, device=device),
+            _LLRStats(
+                weight=weight,
+                noise_map=noise_map,
+                threshold_map=threshold_map,
+                energy_removed=energy_removed,
+                snr_weight=snr_weight,
+                n_dof_capped=n_dof_capped,
+                dof_floor=dof_floor,
+            ),
+        )
+
     # --- Vectorized patch I/O setup ---
     # 3D voxel offsets within a patch (M,) — for extraction via advanced indexing
     # This avoids data.contiguous() which would copy the entire volume.
@@ -806,6 +981,17 @@ def _llr_denoise(
         mats = data[xi, yi, zi, :]  # (B, M, nt) — on data_dev
         return mats.to(device) if cross_device else mats
 
+    def _extract_indices(idx_global: torch.Tensor) -> torch.Tensor:
+        """Extract a subset of patches (B_sub, M, nt) on `device` by global patch indices (CPU)."""
+        bx = corner_xs[idx_global]
+        by = corner_ys[idx_global]
+        bz = corner_zs[idx_global]
+        xi = (bx[:, None] + dx[None, :]).to(data_dev)
+        yi = (by[:, None] + dy[None, :]).to(data_dev)
+        zi = (bz[:, None] + dz[None, :]).to(data_dev)
+        mats = data[xi, yi, zi, :]
+        return mats.to(device) if cross_device else mats
+
     def _start(batch_start: int, B: int):
         """Extract and decompose one batch. Returns ``(queued, [payload])``: a finished
         batch, or a queued partial eigensolve for :func:`_finish`. The payload sits in
@@ -834,10 +1020,48 @@ def _llr_denoise(
                 # diagnostics that read discarded values use trace(G) instead --
                 # float64 on the host: Metal has none, and the discarded energy is
                 # the trace minus the kept eigenvalues, a difference of large numbers.
-                g_trace = torch.diagonal(G, dim1=-2, dim2=-1).real.to("cpu").to(torch.float64)
-                job = plinalg.EighAbove(G, subset_cut)
+                g_trace = (
+                    torch.diagonal(G, dim1=-2, dim2=-1).real.to("cpu").to(torch.float64).sum(-1)
+                )
+                # Exact Frobenius + Gershgorin upper bound: any patch with trace(G) < subset_cut
+                # or max_i sum_j |G_ij| < subset_cut has every eigenvalue strictly below
+                # subset_cut, so 0 components are kept and LAPACK can skip it completely.
+                active_cpu = g_trace >= subset_cut
+                if bool(active_cpu.any()):
+                    act_idx_dev = torch.nonzero(active_cpu, as_tuple=False).squeeze(-1).to(G.device)
+                    gersh = G[act_idx_dev].abs().sum(-1).amax(-1).to("cpu")
+                    keep_sub = gersh >= subset_cut
+                    if not bool(keep_sub.all()):
+                        active_cpu[torch.nonzero(active_cpu, as_tuple=False).squeeze(-1)] = keep_sub
+                n_act = int(active_cpu.sum().item())
+                if n_act == 0:
+                    del G, mats
+                    empty_s0 = torch.zeros((B, 1), dtype=torch.float32, device=device)
+                    empty_V = torch.zeros((B, N, 1), dtype=data.dtype, device=device)
+                    empty_nr = torch.zeros((B,), dtype=torch.long)
+                    out = (
+                        batch_start,
+                        B,
+                        flat_b,
+                        None,
+                        empty_s0,
+                        empty_V,
+                        None,
+                        None,
+                        None,
+                        True,
+                        g_trace,
+                        empty_nr,
+                    )
+                    return False, [out]
+                if n_act == B:
+                    job = plinalg.EighAbove(G, subset_cut)
+                    active_idx_cpu = None
+                else:
+                    active_idx_cpu = torch.nonzero(active_cpu, as_tuple=False).squeeze(-1)
+                    job = plinalg.EighAbove(G[active_idx_cpu.to(G.device)], subset_cut)
                 del G, mats
-                return True, [(batch_start, B, flat_b, g_trace.sum(-1), job)]
+                return True, [(batch_start, B, flat_b, g_trace, job, active_idx_cpu)]
             if return_recon:
                 eigvals, V = plinalg.eigh(G)  # ascending
                 del G
@@ -865,14 +1089,27 @@ def _llr_denoise(
         return False, [out]
 
     def _finish(item):
-        """A queued batch's result, with its patches extracted again for the
-        reconstruction: a gather costs milliseconds, where holding every queued
-        batch's patches would multiply the memory the guard planned for."""
-        batch_start, B, flat_b, g_trace, job = item
-        eigvals_kept, V, n_returned = job.result()
-        s0 = torch.sqrt(torch.clamp(eigvals_kept, min=0))  # (B, kmax) descending
+        """A queued batch's result, extracting patches only when reconstruction needs them."""
+        batch_start, B, flat_b, g_trace, job, active_idx_cpu = item
+        eigvals_kept, V_act, n_ret_act = job.result()
+        s0_act = torch.sqrt(torch.clamp(eigvals_kept, min=0))  # (B_act, kmax) descending
         del eigvals_kept
-        mats = _extract(batch_start, B)
+        if active_idx_cpu is None:
+            s0 = s0_act
+            V = V_act
+            n_returned = n_ret_act
+            mats = _extract(batch_start, B) if int(n_returned.max().item()) > 0 else None
+        else:
+            kmax = s0_act.shape[1]
+            s0 = torch.zeros((B, kmax), dtype=s0_act.dtype, device=s0_act.device)
+            V = torch.zeros((B, N, kmax), dtype=V_act.dtype, device=V_act.device)
+            n_returned = torch.zeros((B,), dtype=n_ret_act.dtype, device=n_ret_act.device)
+            act_dev = active_idx_cpu.to(s0.device)
+            s0[act_dev] = s0_act
+            V[act_dev] = V_act
+            n_returned[active_idx_cpu.to(n_returned.device)] = n_ret_act
+            del s0_act, V_act, n_ret_act
+            mats = None
         return (batch_start, B, flat_b, mats, s0, V, None, None, None, True, g_trace, n_returned)
 
     # Partial eigensolves run on the CPU lanes while this thread goes on to the next
@@ -976,23 +1213,50 @@ def _llr_denoise(
             del c_kept, kept_overlap, q_dev, v_kept
 
         if return_recon:
-            max_k = max(1, int(n_kept.max().item()))
+            max_k_all = int(n_kept.max().item())
 
             if use_eigh:
-                # Subspace projection: X_denoised = X @ V_k @ diag(mask) @ V_k^H
-                # This is exact and doesn't require U.  Truncation to max_k
-                # is always valid: any component beyond max_k is not kept by
-                # ANY patch in the batch, so V columns beyond max_k contribute
-                # nothing.  The per-patch mask handles variable k correctly.
-                V_k = V[:, :, :max_k]  # (B, N, max_k)
-                del V
-                coeff = mats @ V_k  # (B, M, max_k) — project into eigenspace
-                del mats
-                mask_k = weights[:, :max_k].unsqueeze(1)  # (B, 1, max_k)
-                coeff = coeff * mask_k  # scale by shrinkage weights
-                recon_batch = coeff @ V_k.mH  # (B, M, N)
-                del coeff, V_k
+                # Bucket active (n_kept > 0) patches by rank so one high-rank patch does not
+                # force hundreds of low-rank patches through wide matmuls, and skip zero-rank
+                # patches completely. For k > N // 2, mats @ (V_k * w @ V_k^H) uses fewer
+                # FLOPs than (mats @ V_k * w) @ V_k^H.
+                if max_k_all > 0:
+                    flat_b_2d = flat_b.reshape(B, M)
+                    n_kept_cpu = n_kept.to("cpu")
+                    # Bucket boundaries: (1..16), (17..48), (49..N//2), (N//2+1..N)
+                    half_n = max(48, N // 2)
+                    bounds = ((1, 16), (17, 48), (49, half_n), (half_n + 1, N))
+                    for lo_k, hi_k in bounds:
+                        if lo_k > max_k_all:
+                            break
+                        bmask_cpu = (n_kept_cpu >= lo_k) & (n_kept_cpu <= hi_k)
+                        if not bool(bmask_cpu.any()):
+                            continue
+                        b_idx_cpu = torch.nonzero(bmask_cpu, as_tuple=False).squeeze(-1)
+                        b_idx_dev = b_idx_cpu.to(device)
+                        bk = int(n_kept_cpu[b_idx_cpu].max().item())
+                        if mats is not None:
+                            m_sub = mats[b_idx_dev]
+                        else:
+                            m_sub = _extract_indices(b_idx_cpu + batch_start)
+                        V_k = V[b_idx_dev, :, :bk]
+                        w_k = weights[b_idx_dev, :bk].unsqueeze(1)
+                        if bk > N // 2:
+                            proj = (V_k * w_k) @ V_k.mH
+                            rec_sub = m_sub @ proj
+                            del proj
+                        else:
+                            coeff = (m_sub @ V_k) * w_k
+                            rec_sub = coeff @ V_k.mH
+                            del coeff
+                        del m_sub, V_k, w_k
+                        recon_flat.index_add_(
+                            0, flat_b_2d[b_idx_dev].reshape(-1), rec_sub.reshape(-1, nt)
+                        )
+                        del rec_sub
+                del V, mats
             else:
+                max_k = max(1, max_k_all)
                 # SVD truncated reconstruction with prefix safety check.
                 # Singular values from svd are guaranteed descending, so the
                 # keep mask is always a contiguous prefix (0..k-1).  Verify
@@ -1009,6 +1273,8 @@ def _llr_denoise(
                     s_masked = s * weights  # (B, K)
                     recon_batch = (u * s_masked.unsqueeze(1)) @ vh
                     del u, s, s_masked, vh
+                recon_flat.index_add_(0, flat_b, recon_batch.reshape(-1, nt))
+                del recon_batch
 
         # ---- Vectorized diagnostics (no per-patch .item() syncs) ----
         # Energy removed: Frobenius norm of removed signal per patch.
@@ -1035,10 +1301,7 @@ def _llr_denoise(
 
         del s0, s0_removed, weights
 
-        # ---- Scatter results back (vectorized index_add_) ----
-        if return_recon:
-            recon_flat.index_add_(0, flat_b, recon_batch.reshape(-1, nt))
-            del recon_batch
+        # ---- Scatter diagnostic results back (vectorized index_add_) ----
         weight_flat.index_add_(0, flat_b, ones_BM[: B * M])
 
         # Per-patch scalar diagnostics → expand to per-voxel → scatter
@@ -1708,8 +1971,14 @@ def _estimate_nordic_lambda(
     gen = torch.Generator().manual_seed(0)
     rnd = torch.randn((10, n_patch, n_timepoints), dtype=torch.float32, generator=gen)
     rnd = rnd.to(device)
-    svals = plinalg.svdvals(rnd)  # (10, min(n_patch, n_timepoints))
-    base = float(svals[:, 0].mean().item())
+    if n_patch >= 2 * n_timepoints:
+        # Exact top singular value from the smaller (N x N) symmetric Gram matrix.
+        gram = rnd.mT @ rnd
+        smax = torch.sqrt(torch.clamp(plinalg.eigvalsh(gram)[:, -1], min=0))
+        base = float(smax.mean().item())
+    else:
+        svals = plinalg.svdvals(rnd)  # (10, min(n_patch, n_timepoints))
+        base = float(svals[:, 0].mean().item())
     if is_complex:
         return base * math.sqrt(2.0) * measured_noise * factor_error
     else:
@@ -1747,6 +2016,22 @@ class _PreppedEcho:
     # in original data units. Populated only when cfg.add_mean; added onto the
     # magnitude residual at save time. None otherwise.
     raw_temporal_mean: np.ndarray | None = None
+
+
+def _real_volume(
+    magnitude: np.ndarray,
+    scale: float,
+    dev: torch.device,
+    *,
+    chunk: int = 16,
+) -> torch.Tensor:
+    """``magnitude / scale`` as float32 on ``dev``, in time chunks (for magnitude-only runs)."""
+    out = torch.empty(magnitude.shape, dtype=torch.float32, device=dev)
+    mag = torch.from_numpy(magnitude)
+    for start in range(0, magnitude.shape[-1], chunk):
+        sl = slice(start, start + chunk)
+        out[..., sl] = mag[..., sl].to(dev) / scale
+    return out
 
 
 def _complex_volume(
@@ -1828,9 +2113,12 @@ def _prepare_echo(
         absolute_scale = 1.0
     absolute_scale = max(absolute_scale, 1e-30)
 
-    # Complex64 even for magnitude-only (MATLAB's SVD pathway; imaginary part zero).
-    dtype = torch.complex64
-    II = _complex_volume(mag_np, phase_np if is_complex else None, absolute_scale, dev)
+    # Real float32 when magnitude-only (identical SVD/Gram spectrum, 2x less RAM,
+    # 3-4x faster Gram GEMM and eigendecomposition); complex64 when phase is used.
+    if is_complex:
+        II = _complex_volume(mag_np, phase_np, absolute_scale, dev)
+    else:
+        II = _real_volume(mag_np, absolute_scale, dev)
     nx, ny, nz, nt = II.shape
 
     # Trailing noise-only volumes calibrate the threshold but must not enter
@@ -1897,12 +2185,17 @@ def _prepare_echo(
         _remove_meanphase(II, mp_unit)
 
     dd_phase: torch.Tensor | None = None
+    dd_is_unit = False
     if effective_tp > 0:
         dd_phase = _compute_dd_phase(II, cfg.phase_filter_width, cfg.verbose)
         if effective_tp == 2:
             dd_phase = _apply_temporal_phase_correction(II, dd_phase, mode=2)
+        if effective_tp != 3:
+            # Pre-normalize once to unit phasors so all 4 apply/undo passes skip abs/where/div.
+            _normalize_dd_phase_inplace(dd_phase, dev)
+            dd_is_unit = True
         # Apply dd_phase in-place for g-factor pass (per z-slice)
-        _dd_phase_multiply_inplace(II, dd_phase)
+        _dd_phase_multiply_inplace(II, dd_phase, is_unit=dd_is_unit)
 
         # Move dd_phase to CPU — frees ~2.5 GiB GPU during g-factor LLR.
         # It will be transferred back per z-slice when needed.
@@ -1921,7 +2214,7 @@ def _prepare_echo(
     elif cfg.save_gfactor_map or cfg.nordic or cfg.mp_mode == 1:
         g_nvol = min(max(1, cfg.gfactor_nvols), nt_keep)
         if cfg.use_magn_for_gfactor:
-            g_data = torch.abs(II[..., :g_nvol]).to(dtype)
+            g_data = torch.abs(II[..., :g_nvol])
         else:
             g_data = II[..., :g_nvol]
 
@@ -1974,7 +2267,7 @@ def _prepare_echo(
     #    This avoids a full 4D clone by undoing+redoing dd_phase in-place.
     # ------------------------------------------------------------------
     if dd_phase is not None:
-        _dd_phase_multiply_inplace(II, dd_phase, conjugate=True)
+        _dd_phase_multiply_inplace(II, dd_phase, conjugate=True, is_unit=dd_is_unit)
     # II is now back to meanphase-corrected state
 
     # Divide by gfactor in-place
@@ -1990,10 +2283,12 @@ def _prepare_echo(
     # temporal_phase==3 correction (applied AFTER gfactor division, BEFORE dd_phase)
     if effective_tp == 3 and dd_phase is not None:
         dd_phase = _apply_temporal_phase_correction(II, dd_phase, mode=3)
+        _normalize_dd_phase_inplace(dd_phase, dev)
+        dd_is_unit = True
 
     # Apply DD_phase in-place (per z-slice)
     if dd_phase is not None:
-        _dd_phase_multiply_inplace(II, dd_phase)
+        _dd_phase_multiply_inplace(II, dd_phase, is_unit=dd_is_unit)
 
     # Clean nan/inf in-place, chunked: a whole-volume isfinite needs a full-width
     # copy of II for the abs it is built on, on top of its boolean.
@@ -2119,9 +2414,11 @@ def _finalize_echo(
         residual *= gfactor.to(residual.device)[..., None]
 
     if dd_phase is not None:
-        _dd_phase_multiply_inplace(denoised, dd_phase, conjugate=True)
+        _dd_phase_multiply_inplace(denoised, dd_phase, conjugate=True, is_unit=True)
         if residual is not None:
-            _dd_phase_multiply_inplace(residual, dd_phase.to(residual.device), conjugate=True)
+            _dd_phase_multiply_inplace(
+                residual, dd_phase.to(residual.device), conjugate=True, is_unit=True
+            )
         del dd_phase
         if dev.type == "cuda":
             torch.cuda.empty_cache()

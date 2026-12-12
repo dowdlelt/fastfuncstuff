@@ -390,6 +390,7 @@ class TissueFollowingSampler:
         self._srcs: dict[int, tuple[Tensor, ...]] = {}
         self._warped: dict[int, list[Tensor]] = {}
         self._slice_coords: dict[int, tuple[Tensor, Tensor, Tensor]] = {}
+        self._slope: dict[int, list[Tensor]] = {}
 
         # Decide whether the window's source frames fit alongside the coordinate
         # cache and the transient warp-composition workspace. Completed output
@@ -415,8 +416,10 @@ class TissueFollowingSampler:
         # frame later consumes it. Adjacent temporal windows overlap almost
         # completely, so retaining the bounded window turns O(nt*window) spatial
         # resamples into O(nt). Disable automatically when the extra output planes
-        # would crowd composition or source-frame storage.
-        self.cache_warped = avail > base_need + warped_cache_bytes
+        # would crowd composition or source-frame storage. The interior-tap slope
+        # cache rides on this flag and holds as many planes again, so count it too.
+        slope_cache_bytes = warped_cache_bytes
+        self.cache_warped = avail > base_need + warped_cache_bytes + slope_cache_bytes
         if verb >= 1:
             where = "device-cached" if self.cache_source else "streamed"
             taps = "cached" if self.cache_warped else "recomputed"
@@ -439,6 +442,7 @@ class TissueFollowingSampler:
                 self._srcs.pop(fc, None)
                 self._warped.pop(fc, None)
                 self._slice_coords.pop(fc, None)
+                self._slope.pop(fc, None)
         for fc in fcs:
             if fc not in self._coords:
                 self._coords[fc] = self.coords_fn(fc)
@@ -477,12 +481,16 @@ class TissueFollowingSampler:
                     torch.minimum(2 * back.abs(), 2 * fwd.abs()), (0.5 * (back + fwd)).abs()
                 )
                 rate.append(torch.where(same, mag * torch.sign(fwd), torch.zeros_like(h)))
-            sx, sy, sz = here
-            # Delta is piecewise linear in sz and a fraction of a volume moves the
-            # head a fraction of a voxel, so three passes settle well below 1e-3 vox.
-            for _ in range(3):
+            # Delta depends only on sz, so iterate sz alone and evaluate sx, sy once
+            # with the converged fraction.
+            sz = here[2]
+            frac = (interp_slice_times(sz, self.slice_times) - self.pose_time) / self.tr
+            sz = here[2] + frac * rate[2]
+            for _ in range(2):
                 frac = (interp_slice_times(sz, self.slice_times) - self.pose_time) / self.tr
-                sx, sy, sz = (h + frac * r for h, r in zip(here, rate, strict=True))
+                sz = here[2] + frac * rate[2]
+            sx = here[0] + frac * rate[0]
+            sy = here[1] + frac * rate[1]
             # A slice pose may move an edge sample a fraction of a voxel past the
             # volume where the volume pose had it inside. Hold it on the edge there,
             # as the plain resample does, so slice timing never loses coverage.
@@ -613,6 +621,14 @@ class TissueFollowingSampler:
             # weights renormalise over the rest.  Identical wherever all are inside.
             ok = self._inside(f)
             w = weights[f] * ok
+            # Center tap has delta[f] == delta_ref (shift == 0 identically).
+            if f == frame_idx:
+                for c in range(len(self.sources)):
+                    accs[c] = accs[c] + w * y[c]
+                wsum = wsum + w
+                for stale in [k for k in cache if k < f]:
+                    del cache[stale]
+                continue
             # Slide this tap from its true time onto the nominal grid (see class
             # docstring). shift == 0 without through-plane motion, which is what
             # makes the no-motion result identical to the frozen path.
@@ -620,18 +636,30 @@ class TissueFollowingSampler:
             fm, fp = (f - 1 if f - 1 in frames else None), (f + 1 if f + 1 in frames else None)
             if fm is not None or fp is not None:
                 lo_f, hi_f = (fm if fm is not None else f), (fp if fp is not None else f)
-                ylo = tap(lo_f) if lo_f != f else y
-                yhi = tap(hi_f) if hi_f != f else y
-                # Spacing in TR units between the two taps' TRUE acquisition times.
-                dt = (hi_f - lo_f) + (delta[hi_f] - delta[lo_f]) / self.tr
-                # Near-coincident taps carry no derivative information, and a
-                # neighbour outside the volume none at all; leaving the tap
-                # uncorrected there is strictly better than a bogus slope.
-                safe = (dt.abs() > 1e-3) & (self._inside(lo_f) > 0) & (self._inside(hi_f) > 0)
-                dt = torch.where(safe, dt, torch.ones_like(dt))
+                # Interior central-difference slopes (0 < f < nt - 1) depend only on
+                # (f-1, f+1), not on frame_idx: cache across the sliding window.
+                can_cache_slope = (
+                    self.cache_warped and fm is not None and fp is not None and 0 < f < self.nt - 1
+                )
+                slopes = self._slope.get(f) if can_cache_slope else None
+                if slopes is None:
+                    ylo = tap(lo_f) if lo_f != f else y
+                    yhi = tap(hi_f) if hi_f != f else y
+                    # Spacing in TR units between the two taps' TRUE acquisition times.
+                    dt = (hi_f - lo_f) + (delta[hi_f] - delta[lo_f]) / self.tr
+                    # Near-coincident taps carry no derivative information, and a
+                    # neighbour outside the volume none at all; leaving the tap
+                    # uncorrected there is strictly better than a bogus slope.
+                    safe = (dt.abs() > 1e-3) & (self._inside(lo_f) > 0) & (self._inside(hi_f) > 0)
+                    dt = torch.where(safe, dt, torch.ones_like(dt))
+                    slopes = [
+                        torch.where(safe, (yhi[c] - ylo[c]) / dt, torch.zeros_like(dt))
+                        for c in range(len(self.sources))
+                    ]
+                    if can_cache_slope:
+                        self._slope[f] = slopes
                 for c in range(len(self.sources)):
-                    slope = torch.where(safe, (yhi[c] - ylo[c]) / dt, torch.zeros_like(dt))
-                    accs[c] = accs[c] + w * (y[c] - shift * slope)
+                    accs[c] = accs[c] + w * (y[c] - shift * slopes[c])
             else:
                 for c in range(len(self.sources)):
                     accs[c] = accs[c] + w * y[c]

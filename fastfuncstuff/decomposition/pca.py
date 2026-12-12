@@ -146,12 +146,13 @@ class PCA:
         # Math: X X^T = U S^2 U^T, so we get same U (PC timecourses) from covariance SVD
         # Then compute loadings V from V = X^T U S^-1 if needed
         if n_features > 10 * n_samples:  # n_features >> n_samples (typical for fMRI)
-            # Covariance approach: SVD on (n_samples, n_samples) instead of (n_samples, n_features)
+            # Covariance approach: symmetric eigh on PSD (n_samples, n_samples) is faster
+            # than full SVD while giving identical eigenvalues and left singular vectors.
             cov = plinalg.stable_mm(X, X.T)  # (n_samples, n_samples)
-            svd_device = cpu_if_mps(self.device, "svd")
-            U, S_squared, _ = plinalg.svd(cov.to(svd_device), full_matrices=False)
-            U = U.to(self.device)
-            S_squared = S_squared.to(self.device)
+            eigh_device = cpu_if_mps(self.device, "eigh")
+            S_squared, U = plinalg.eigh(cov.to(eigh_device))
+            S_squared = S_squared.flip(0).to(self.device)
+            U = U.flip(1).to(self.device)
             S = torch.sqrt(torch.clamp(S_squared, min=0))  # Eigenvalues → singular values
 
             # Explained variance: S^2 / (n_samples - 1)
