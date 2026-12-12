@@ -3484,6 +3484,19 @@ def _shift1d_windowed_sinc(vol: torch.Tensor, shift, axis: int, radius: int = 3)
     if needs_grad:
         return _shift1d_lanczos_body(vol, shift, dim, n, radius)
 
+    if (
+        vol.device.type == "cpu"
+        and radius == 3
+        and isinstance(shift, torch.Tensor)
+        and shift.device == vol.device
+        and vol.dtype == shift.dtype == torch.float32
+        and shift.shape == vol.shape
+        and _shift1d_compile_allowed(vol.device)
+    ):
+        from .numba_kernels import lanczos3_pe_cpu
+
+        return lanczos3_pe_cpu(vol, shift, dim)
+
     body = _get_shift1d_body(vol.device)
     measuring = vol.device.type in _shift1d_compile_pending
     # Only time while the decision is still open: eager calls feed the budget,

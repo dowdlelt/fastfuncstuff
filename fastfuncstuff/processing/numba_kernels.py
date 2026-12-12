@@ -3025,3 +3025,60 @@ def bspline_sample_cpu(volume: Tensor, x: Tensor, y: Tensor, z: Tensor, degree: 
     with numba_threads():
         _bspline_sample_kernel(vol, xs, ys, zs, degree, out)
     return torch.from_numpy(out)
+
+
+@njit(parallel=True, cache=True)
+def _lanczos3_pe(src, shift, n, stride, out):
+    for p in prange(src.size):  # ty: ignore[not-iterable]
+        i = (p // stride) % n
+        coord = np.float32(i) + shift[p]
+        if not math.isfinite(coord):
+            out[p] = np.nan
+            continue
+        coord = min(np.float32(n + 2), max(np.float32(-3), coord))
+        left = int(math.floor(coord))
+        f = np.float64(coord) - left
+        if f == 0.0:
+            out[p] = src[p + (min(n - 1, max(0, left)) - i) * stride]
+            continue
+        step = 1
+        if f > 0.5:
+            f = 1.0 - f
+            left += 1
+            step = -1
+        # For integer j, normalisation cancels the common sin(pi*f).
+        # (-1)^j sin(pi*(f-j)/3) repeats every three taps. Reflect about
+        # the nearest node and scale by f² to avoid a pole near either end.
+        angle = math.pi / 3 * f
+        s = math.sin(angle)
+        c = (math.sqrt(3.0) / 2) * math.cos(angle)
+        a = (c - 0.5 * s) * f * f
+        b = (-c - 0.5 * s) * f * f
+        weights = (
+            a / (f + 2) ** 2,
+            b / (f + 1) ** 2,
+            s,
+            a / (f - 1) ** 2,
+            b / (f - 2) ** 2,
+            s * f * f / (f - 3) ** 2,
+        )
+        num = den = 0.0
+        for j in range(6):
+            tap = min(n - 1, max(0, left + (j - 2) * step))
+            num += weights[j] * src[p + (tap - i) * stride]
+            den += weights[j]
+        out[p] = num / den
+
+
+def lanczos3_pe_cpu(vol: Tensor, shift: Tensor, dim: int) -> Tensor:
+    """Normalised 1-D Lanczos-3, float32 coordinates and float64 tap sums."""
+    out = torch.empty_like(vol, memory_format=torch.contiguous_format)
+    _with_threads(
+        _lanczos3_pe,
+        vol.detach().contiguous().numpy().reshape(-1),
+        shift.detach().contiguous().numpy().reshape(-1),
+        vol.shape[dim],
+        out.stride(dim),
+        out.numpy().reshape(-1),
+    )
+    return out
