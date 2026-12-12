@@ -252,7 +252,7 @@ def run_micare(
     oc_clf = optcom[clf].contiguous()
     dc_clf = data_cat[clf].contiguous()
     ad_clf = adaptive[clf]
-    nbr = build_neighbor_table(clf_grid.cpu().numpy(), 1, device)
+    nbr = build_neighbor_table(clf_grid.cpu().numpy(), 1, torch.device("cpu")).numpy()
 
     pca = None
     kept = None

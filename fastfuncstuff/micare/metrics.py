@@ -8,9 +8,10 @@ per-component loop in tedana becomes one batched operation:
 * The pseudo-F maps use an echo-availability weight instead of tedana's loop over
   adaptive-mask values; a voxel with ``j`` good echoes sums over its first ``j``.
 * Cluster-extent thresholding labels every component (and both signs) in one
-  connected-components pass (:func:`cluster_sizes_batched`). tedana's iterative
-  ``threshold_to_match`` search runs all components in lockstep, one batched labelling
-  per round, reproducing its exact step sequence.
+  disjoint-set pass per map (numba, parallel over components). tedana's iterative
+  ``threshold_to_match`` search -- a relabelling per step -- becomes one sorted
+  union-find walk per component that yields the surviving count at every threshold,
+  so its exact step sequence is replayed with lookups.
 
 The scalar statistics at the end (Welch t-tests on unique values, rank scores) are a
 few hundred numbers and stay in numpy/scipy, where their tie and NaN semantics match.
@@ -23,10 +24,11 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 import torch
+from numba import njit, prange
 from scipy import stats
 from torch import Tensor
 
-from fastfuncstuff.stats.cluster_gpu import build_neighbor_table, cluster_sizes_batched
+from fastfuncstuff.stats.cluster_gpu import build_neighbor_table
 from fastfuncstuff.utils import widest_float_dtype
 
 F_MAX = 500.0
@@ -134,8 +136,64 @@ def _higher_percentile_abs(maps: Tensor, q: float) -> Tensor:
     return torch.kthvalue(maps.abs(), k, dim=0).values
 
 
+@njit(cache=True, parallel=True, boundscheck=False)
+def _keep_big_clusters(active: np.ndarray, nbr: np.ndarray, csize: int) -> np.ndarray:
+    """``active`` (C, V) -> voxels whose connected cluster (``nbr`` adjacency) has >= csize."""
+    n_col, v = active.shape
+    keep = np.zeros((n_col, v), dtype=np.bool_)
+    for c in prange(n_col):  # ty: ignore[not-iterable]
+        parent = np.full(v, -1, dtype=np.int64)
+        size = np.zeros(v, dtype=np.int64)
+        for a in range(v):
+            if not active[c, a]:
+                continue
+            parent[a] = a
+            size[a] = 1
+            for j in range(nbr.shape[1]):
+                b = nbr[a, j]
+                if b < 0 or parent[b] < 0:
+                    continue
+                ra = a
+                while parent[ra] != ra:
+                    parent[ra] = parent[parent[ra]]
+                    ra = parent[ra]
+                rb = b
+                while parent[rb] != rb:
+                    parent[rb] = parent[parent[rb]]
+                    rb = parent[rb]
+                if ra != rb:
+                    if size[ra] < size[rb]:
+                        ra, rb = rb, ra
+                    parent[rb] = ra
+                    size[ra] += size[rb]
+        for a in range(v):
+            if parent[a] >= 0:
+                r = a
+                while parent[r] != r:
+                    r = parent[r]
+                keep[c, a] = size[r] >= csize
+    return keep
+
+
+def keep_big_clusters(active: Tensor, nbr: Tensor | np.ndarray, csize: int) -> Tensor:
+    """``(B, V)`` boolean maps -> members of clusters of at least ``csize`` voxels.
+
+    A sorted-order disjoint-set walk per map on the CPU: at fMRI sizes this beats
+    iterative label propagation on any device, and the maps are a few MB to move.
+    """
+    keep = _keep_big_clusters(np.ascontiguousarray(active.cpu().numpy()), _nbr_np(nbr), csize)
+    return torch.from_numpy(keep).to(active.device)
+
+
+def _nbr_np(nbr: Tensor | np.ndarray) -> np.ndarray:
+    """Neighbour table as the int64 numpy array the kernels index."""
+    if isinstance(nbr, np.ndarray):
+        return nbr.astype(np.int64, copy=False)
+    return nbr.cpu().numpy().astype(np.int64)
+
+
 def cluster_threshold(
-    maps: Tensor, thresholds: Tensor, nbr: Tensor, csize: int, bisided: bool = True
+    maps: Tensor, thresholds: Tensor, nbr: Tensor | np.ndarray, csize: int, bisided: bool = True
 ) -> Tensor:
     """Binary cluster-extent map per column: ``>= thr`` (and ``<= -thr``) clusters of size >= csize.
 
@@ -148,7 +206,7 @@ def cluster_threshold(
         act = torch.cat([pos, neg], dim=0)
     else:
         act = pos
-    keep = cluster_sizes_batched(act, nbr) >= csize
+    keep = keep_big_clusters(act, nbr, csize)
     c = maps.shape[1]
     out = keep[:c]
     if bisided:
@@ -156,41 +214,104 @@ def cluster_threshold(
     return out.T  # (V, C)
 
 
-def threshold_to_match(maps: Tensor, n_sig: np.ndarray, nbr: Tensor, csize: int) -> Tensor:
-    """tedana ``threshold_to_match``, with all components searched in lockstep.
+@njit(cache=True, parallel=True, boundscheck=False)
+def _extent_curves(order: np.ndarray, nbr: np.ndarray, csize: int) -> np.ndarray:
+    """Per column: voxels in clusters >= csize after adding the top ``k`` voxels.
 
-    Each component lowers a rank threshold in steps of ``max(target // 10, 1)`` until
-    its cluster-extent map holds more than ``target`` voxels (or none), then steps back
-    once. Every round labels all still-searching components together.
+    ``order[:, c]`` lists in-mask voxels from the highest to the lowest statistic; each
+    is added to a disjoint-set forest, joined to its already-added neighbours, and the
+    count of voxels in big-enough clusters is kept incrementally. ``out[c, k]`` is that
+    count with ``k`` voxels added, i.e. at the threshold admitting exactly those.
+    """
+    v, n_col = order.shape
+    out = np.zeros((n_col, v + 1), dtype=np.int64)
+    for c in prange(n_col):  # ty: ignore[not-iterable]
+        parent = np.full(v, -1, dtype=np.int64)
+        size = np.zeros(v, dtype=np.int64)
+        big = 0
+        for k in range(v):
+            a = order[k, c]
+            parent[a] = a
+            size[a] = 1
+            if csize <= 1:
+                big += 1
+            for j in range(nbr.shape[1]):
+                b = nbr[a, j]
+                if b < 0 or parent[b] < 0:
+                    continue
+                ra = a
+                while parent[ra] != ra:
+                    parent[ra] = parent[parent[ra]]
+                    ra = parent[ra]
+                rb = b
+                while parent[rb] != rb:
+                    parent[rb] = parent[parent[rb]]
+                    rb = parent[rb]
+                if ra == rb:
+                    continue
+                sa, sb = size[ra], size[rb]
+                if sa >= csize:
+                    big -= sa
+                if sb >= csize:
+                    big -= sb
+                if sa < sb:
+                    ra, rb = rb, ra
+                parent[rb] = ra
+                size[ra] = sa + sb
+                if sa + sb >= csize:
+                    big += sa + sb
+            out[c, k + 1] = big
+    return out
+
+
+def threshold_to_match(
+    maps: Tensor, n_sig: np.ndarray, nbr: Tensor | np.ndarray, csize: int
+) -> Tensor:
+    """tedana ``threshold_to_match``: cluster-extent maps holding about ``n_sig`` voxels.
+
+    tedana lowers a rank threshold in steps of ``max(target // 10, 1)``, relabelling
+    every time, until the map holds more than ``target`` voxels (or none), then steps
+    back once. A rank threshold ``th`` admits the ``V - th + 1`` largest ``|maps|``
+    voxels, so one sorted union-find walk per component gives the surviving count at
+    every threshold (:func:`_extent_curves`); the search is then lookups, and only the
+    chosen threshold is labelled -- all components in one batch.
     """
     v, c = maps.shape
-    device = maps.device
-    order = maps.abs().argsort(dim=0)
-    ranks = torch.empty((v, c), dtype=torch.int64, device=device)
-    ranks.scatter_(
-        0, order, torch.arange(1, v + 1, device=device).unsqueeze(1).expand(v, c).contiguous()
-    )
     target = np.asarray(n_sig, dtype=np.int64)
-    out = torch.zeros((v, c), dtype=torch.bool, device=device)
-    thresh = v - target
-    step = np.maximum(target // 10, 1)
-    state = np.where(target > 0, 1, 0)  # 0 done, 1 searching, 2 final re-label
-    while (state > 0).any():
-        live = np.flatnonzero(state > 0)
-        th = torch.as_tensor(thresh[live], device=device)
+    order = maps.abs().argsort(dim=0, descending=True).to(torch.int64).cpu().numpy()
+    curves = _extent_curves(np.ascontiguousarray(order), _nbr_np(nbr), csize)
+
+    def found(comp: int, th: int) -> int:
+        return int(curves[comp, min(max(v - th + 1, 0), v)])
+
+    final = np.zeros(c, dtype=np.int64)
+    for comp in range(c):
+        tgt = int(target[comp])
+        if tgt <= 0:
+            continue
+        step, th = max(tgt // 10, 1), v - tgt
+        while True:
+            n = found(comp, th)
+            if th <= 0:
+                break
+            if tgt - n < 0 or n == 0:
+                th += step
+                break
+            th -= step
+        final[comp] = th
+
+    live = np.flatnonzero(target > 0)
+    out = torch.zeros((v, c), dtype=torch.bool, device=maps.device)
+    if live.size:
+        ranks = torch.empty((v, c), dtype=torch.int64, device=maps.device)
+        ranks.scatter_(
+            0,
+            torch.from_numpy(order).to(maps.device),
+            torch.arange(v, 0, -1, device=maps.device).unsqueeze(1).expand(v, c).contiguous(),
+        )
+        th = torch.as_tensor(final[live], device=maps.device)
         act = ranks[:, live].T >= th[:, None]
-        clmap = (cluster_sizes_batched(act, nbr) >= csize).T  # (V, n_live)
-        n_found = clmap.sum(dim=0).cpu().numpy()
-        for i, comp in enumerate(live):
-            if state[comp] == 2 or thresh[comp] <= 0:
-                out[:, comp] = clmap[:, i]
-                state[comp] = 0
-                continue
-            if target[comp] - n_found[i] < 0 or n_found[i] == 0:
-                thresh[comp] += step[comp]
-                state[comp] = 2
-            else:
-                thresh[comp] -= step[comp]
+        out[:, live] = keep_big_clusters(act, nbr, csize).T
     return out
 
 
@@ -243,7 +364,7 @@ def generate_metrics(
     tes: Tensor,
     n_independent: int | None = None,
     label: str = "ICA",
-    nbr: Tensor | None = None,
+    nbr: np.ndarray | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray, MetricMaps]:
     """Component table for the tedana_orig / meica / minimal trees.
 
@@ -256,7 +377,7 @@ def generate_metrics(
         tes: ``(E,)`` echo times (any unit; the F-statistics are scale-free).
         n_independent: independent echoes for the F-tests (EPTI); default ``E``.
         label: component-name prefix.
-        nbr: cached neighbour table for ``mask`` (built here if omitted).
+        nbr: cached neighbour table for ``mask`` (numpy; built here if omitted).
 
     Returns:
         ``(table, mixing_flipped, maps)``.
@@ -264,8 +385,9 @@ def generate_metrics(
     n_e = data_cat.shape[1]
     v = data_cat.shape[0]
     n_comp = mixing.shape[1]
-    if nbr is None:
-        nbr = build_neighbor_table(mask.cpu().numpy(), 1, data_cat.device)
+    nbr = _nbr_np(
+        build_neighbor_table(mask.cpu().numpy(), 1, torch.device("cpu")) if nbr is None else nbr
+    )
     f05, _, _ = f_bounds(n_independent or n_e)
     csize = cluster_min_size(v)
 
