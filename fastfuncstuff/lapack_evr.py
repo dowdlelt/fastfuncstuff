@@ -109,7 +109,8 @@ def eigh_above(a: np.ndarray, vl: float) -> tuple[np.ndarray, np.ndarray]:
     if info.value != 0:
         raise RuntimeError(f"{sym} workspace query failed: info={info.value}")
     lwork = max(1, int(np.real(q_work[0])))
-    lrwork = max(1, int(q_rwork[0]))
+    # Only complex EVR accepts RWORK and writes its workspace query.
+    lrwork = max(1, int(q_rwork[0])) if cplx else 0
     liwork = max(1, int(q_iwork[0]))
     call(
         np.empty(lwork, dtype=dt), lwork,
