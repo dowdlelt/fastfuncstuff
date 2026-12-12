@@ -127,3 +127,20 @@ def test_launch_failure_falls_back_to_portable(monkeypatch):
     got = lm._shift1d_windowed_sinc(vol, shift, 1, radius=3)
     assert torch.allclose(got, expected, atol=2e-6, rtol=2e-5)
     assert lm._fused_shift_unavailable
+
+
+def test_auto_slice_flow_routing_uses_per_slice_batch_and_respects_pins(monkeypatch):
+    from fastfuncstuff.cli.locomoco import _slice_flow_device
+
+    mps, cpu, cuda = map(torch.device, ("mps", "cpu", "cuda:1"))
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 10)
+    small = (64, 64, 100, 12)
+    assert _slice_flow_device(mps, None, small, 2) == cpu
+    assert _slice_flow_device(mps, "auto", (100, 64, 64, 12), 0) == cpu
+    assert _slice_flow_device(mps, "mps", small, 2) == mps
+    assert _slice_flow_device(cuda, None, small, 2) == cuda
+    assert _slice_flow_device(cpu, "cpu,10", small, 2) == cpu
+    assert _slice_flow_device(mps, None, (64, 64, 4, 300), 2) == mps
+    assert _slice_flow_device(mps, None, (240, 238, 29, 6), 2) == mps
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 2)
+    assert _slice_flow_device(mps, None, small, 2) == mps

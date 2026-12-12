@@ -26,6 +26,7 @@ see ``processing/locomoco.py`` for the method.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import shlex
 import sys
@@ -1914,7 +1915,8 @@ def create_parser() -> argparse.ArgumentParser:
     hw = p.add_argument_group("Hardware")
     add_device_arg(
         hw,
-        extra="On Apple Silicon, auto uses CPU; pass mps explicitly to experiment with Metal.",
+        extra="On Apple Silicon, auto prefers CPU for small single-axis 2-D flow jobs "
+        "and Metal for larger ones.",
     )
     add_batch_args(
         p,
@@ -1954,6 +1956,21 @@ _PRESETS = {
         "refine": 3,
     },
 }
+
+
+def _slice_flow_device(
+    device: torch.device, requested: str | None, shape: tuple[int, ...], slice_axis: int
+) -> torch.device:
+    """Static 2-D flow batches all frames of one slice per solver call."""
+    from fastfuncstuff.utils import cpu_if_mps
+
+    if requested and requested.lower() != "auto":
+        return device
+    # Stay below the smallest measured tie and keep Metal on thread-limited jobs.
+    batch = math.prod(n for axis, n in enumerate(shape) if axis != slice_axis)
+    if batch <= 64 * 64 * 12 and torch.get_num_threads() >= 10:
+        return cpu_if_mps(device, "locomoco_small_slice")
+    return device
 
 
 def _resolve_warp_interp(requested: str, *, rotaware: bool) -> str:
@@ -5454,6 +5471,14 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device | None) -> int:
     if data.ndim != 4:
         print(f"❌ -input must be 4D, got shape {data.shape}", file=sys.stderr)
         return 2
+    if (
+        args.backend == "flow"
+        and not (dual or rotaware or args.is_3dacq or args.phase or args.final_qwarp)
+        and args.ref == "median"
+        and args.warp_interp == "lanczos"
+        and args.warp_radius == 3
+    ):
+        device = _slice_flow_device(device, args.device, data.shape, slice_axis)
     affine = img.affine.copy()
     tr_sec = _resolve_tr(args, img) if args.events else None
     # Not gated on -events: every OUTPUT this run writes is on the source series'

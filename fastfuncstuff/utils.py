@@ -288,6 +288,10 @@ _MPS_CPU_OPS: dict[str, str] = {
     "local_acf": "torch 2.14 M4 Max, 10 threads, 16 bench units (localacf, 2026-12-12): CPU "
     "beats MPS at every size and by more as they grow: 22k mask voxels 1.9 vs 3.2 s "
     "(1.7x), 125k 3.4 vs 9.6 s (2.8x), 338k 7.2 vs 22.3 s (3.1x)",
+    "locomoco_small_slice": "torch 2.14 M4 Max, 10 CPU threads, ds003427, 29 slices, "
+    "single-PE flow with Lanczos-3, two runs per device. At 64x64x6 and 64x64x12 "
+    "CPU took 2.45-3.26 s vs Metal 3.67-5.18 s. At 128x128x6 they tied and "
+    "at 240x238x12 Metal took 4.81-5.70 s vs CPU 9.70-10.19 s.",
     "moco_registration": "torch 2.14 M4 Max, interleaved 3 rounds on real bench units: "
     "Numba CPU shear beats MPS rowconv by 1.6-1.8x across small and large EPIs "
     "(4.88 vs 8.61 s ds000030, 4.44 vs 7.83 s ds000210, 15.52 vs 24.37 s ds001168)",
