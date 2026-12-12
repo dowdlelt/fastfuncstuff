@@ -4225,7 +4225,9 @@ def _auto_lpa(base, source, config, base_header, source_header, matrix, warped, 
     slab); lpa finishes better on EPI with little GM-WM contrast (ds000210, ds003357)."""
     if config.verb >= 1:
         print(f"  -cost auto: weak lpc fit ({info.get('own_score', 0.0):.4f}), refitting on lpa")
-    info2: dict = {}
+    # Only this retry shares the inputs, grid and search objective. A start
+    # rescue or a re-anchor must search its own footprint.
+    info2: dict = {"reuse_coarse": info.get("coarse")}
     m2, w2 = _align(
         base, source, replace(config, cost="auto-lpa"), base_header, source_header,
         None, None, None, None, info2,
@@ -4645,17 +4647,21 @@ def _align(
     elif sample is not None:
         # Blok costs: joint (translation+rotation) subsampled coarse search, at
         # full resolution (no decimation) — see _coarse_search_joint.
-        trial_params_list = _deterministic(_coarse_search_joint)(
-            base_opt, source_opt, sample, ctx, config, bounds, device, verb
-        )
-        # The coarse pass allocates in far bigger blocks than the refinement
-        # (thousands of candidates x 40k points vs a handful x the full match
-        # set), and the caching allocator keeps them reserved afterwards. They
-        # are ours to reuse, so this costs nothing we need -- but holding ~6 GiB
-        # of dead blocks for the rest of the run makes the tool look like it
-        # owns the card, and starves anything else the user has on it.
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+        cached = info.pop("reuse_coarse", None) if info is not None else None
+        grid = (base_opt.shape, setup.crop_offset, tuple(setup.cmass_shift))
+        if cached is not None and cached[0] == grid:
+            trial_params_list = cached[1]
+            if verb >= 1:
+                print("  Reusing joint coarse poses for the alternate finish")
+        else:
+            trial_params_list = _deterministic(_coarse_search_joint)(
+                base_opt, source_opt, sample, ctx, config, bounds, device, verb
+            )
+            if info is not None and config.cost.lower() == "auto":
+                info["coarse"] = (grid, [p.copy() for p in trial_params_list])
+            # Release the coarse pass's multi-GiB scratch blocks for other GPU jobs.
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
     else:
         # Other costs: the split translation→rotation sweep on a downsampled grid.
         min_dim = min(base_opt.shape)

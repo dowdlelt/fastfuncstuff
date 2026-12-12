@@ -2367,3 +2367,39 @@ def test_auto_same_contrast_stays_at_identity():
     )
     matrix, _ = allineate(base, base.clone(), config=cfg)
     torch.testing.assert_close(matrix, torch.eye(4), atol=0.01, rtol=0)
+
+
+def test_auto_weak_retry_shares_only_the_coarse_search(monkeypatch):
+    import fastfuncstuff.processing.allineate as al
+
+    searches, finishes = [], []
+    refine = al._refine_progressive
+
+    def search(*args):
+        searches.append(args[4].cost)
+        return [al._identity_physical()]
+
+    def track_finish(*args, **kwargs):
+        finishes.append(args[4].cost)
+        return refine(*args, **kwargs)
+
+    monkeypatch.setattr(al, "_coarse_search_joint", search)
+    monkeypatch.setattr(al, "_refine_progressive", track_finish)
+    monkeypatch.setattr(al, "_common_scores", lambda st, src, mats: [0.01] * len(mats))
+    monkeypatch.setattr(al, "_WEAK_FIT_COST", float("inf"))
+    g = torch.Generator().manual_seed(7)
+    base = torch.rand(24, 24, 24, generator=g)
+    cfg = AffineAlignConfig(
+        device="cpu",
+        dof="rigid",
+        cost="auto",
+        cmass=False,
+        autoweight=False,
+        adam_iters_2x=2,
+        adam_iters_1x=2,
+        powell_maxfev=0,
+        verb=0,
+    )
+    allineate(base, base.clone(), config=cfg)
+    assert searches == ["auto"]
+    assert finishes == ["auto", "auto-lpa"]
