@@ -36,7 +36,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_design_spec": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.0",  # 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
-    "ffs_fitbasis": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
+    "ffs_fitbasis": "2.0.0",  # 2.0.0: fractional ridge rank fix
     "ffs_formwarp": "1.0.2",  # 1.0.2: separable LNCC, fused ITK inverter (warp r>=0.9999993); 1.0.1: auto device takes Metal on a Mac (was CPU; 12x at 1 mm)
     "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.0",
@@ -75,8 +75,8 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qwarp": "2.0.0",  # 2.0: deterministic sorted cost_blok reduction (Metal repeat runs had differed by ~5 mm); 1.0.1: Mac runs on Metal (was routed to CPU; 24x at MNI_T1a), -qwarp_recipe afni stays CPU
     "ffs_rbr": "1.0.0",
     "ffs_reml": "2.1.2",  # 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
-    "ffs_ridge": "3.0.2",  # 3.0.2: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_single": "3.1.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
+    "ffs_ridge": "4.0.0",  # 4.0.0: truncate numerical null directions in fractional ridge
+    "ffs_single": "4.0.0",  # 4.0.0: fractional ridge rank fix in ffs_ridge 4.0
     "ffs_sauna": "1.0.0",
     "ffs_segment": "2.0.0",  # 2.0: fused EM/PCG/warp prior (tissue maps r>=0.99993, warp <=0.0046 mm)
     "ffs_simulate": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)

@@ -94,6 +94,17 @@ def _gpu_interp_fracs(
     return (y0 + t * (y1 - y0)).T  # (n_fracs, n_targets)
 
 
+def _ridge_svd(X: torch.Tensor, device: torch.device):
+    # Match design_pinv. A missing trial can have a nonzero float32 singular
+    # value on CPU, and dividing by it can inflate betas by millions.
+    factor_device = cpu_if_mps(device, "svd")
+    U, S, Vt = plinalg.svd(X.to(factor_device), full_matrices=False)
+
+    tol = max(X.shape) * torch.finfo(X.dtype).eps * S[0]
+    rank = int((S > tol).sum().item())
+    return U[:, :rank], S[:rank], Vt[:rank], factor_device
+
+
 @torch.inference_mode()
 def _fit_ridge_svd_factors(
     X: torch.Tensor,
@@ -114,16 +125,7 @@ def _fit_ridge_svd_factors(
     X = X.to(device)
     y = y.to(device)
 
-    factor_device = cpu_if_mps(device, "svd")
-    U, S, Vt = plinalg.svd(X.to(factor_device), full_matrices=False)
-
-    tol = 1e-10 * S[0]
-    valid_mask = S > tol
-    n_valid = int(valid_mask.sum().item())
-    if n_valid < len(S):
-        S = S[valid_mask]
-        U = U[:, valid_mask]
-        Vt = Vt[valid_mask, :]
+    U, S, Vt, factor_device = _ridge_svd(X, device)
     if len(S) == 0:
         return None
 
@@ -236,15 +238,7 @@ def _fit_ridge_multiple_fracs(
         return coefs_flat.reshape(n_features, n_fracs, n_targets)
 
     X = X.to(device)
-    factor_device = cpu_if_mps(device, "svd")
-    U, S, Vt = plinalg.svd(X.to(factor_device), full_matrices=False)
-    tol = 1e-10 * S[0]
-    valid_mask = S > tol
-    n_valid = int(valid_mask.sum().item())
-    if n_valid < len(S):
-        S = S[valid_mask]
-        U = U[:, valid_mask]
-        Vt = Vt[valid_mask, :]
+    U, S, Vt, factor_device = _ridge_svd(X, device)
     n_valid_rank = len(S)
     if n_valid_rank == 0:
         return torch.zeros(n_features, n_fracs, n_targets)

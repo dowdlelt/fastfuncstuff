@@ -524,6 +524,23 @@ class TestFracridgeIntegration:
         )
 
 
+@pytest.mark.parametrize("chunk_size", [None, 3])
+@pytest.mark.parametrize("backend", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_missing_trial_preserves_identifiable_betas(chunk_size, backend):
+    if backend == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    g = torch.Generator().manual_seed(17)
+    design = torch.block_diag(*[torch.randn(100, 24, generator=g) for _ in range(4)])
+    design[:, -1] = 0
+    data = torch.randn(400, 7, generator=g)
+    fracs = np.array([0.3, 1.0], dtype=np.float32)
+    dev = torch.device(backend)
+    got = _fit_ridge_multiple_fracs(design, data, fracs, dev, chunk_size).cpu()
+    expected = _fit_ridge_multiple_fracs(design[:, :-1], data, fracs, dev, chunk_size).cpu()
+    torch.testing.assert_close(got[:-1], expected, atol=1e-5, rtol=1e-5)
+    assert got[-1].abs().max() < 1e-5
+
+
 def test_folded_qr_ridge_cv_matches_explicit_materialization():
     """Verify folded SVD+QR projection in _fit_ridge_chunk matches explicit per-fold refit."""
     from fastfuncstuff.glm.core import construct_polynomial_matrix
