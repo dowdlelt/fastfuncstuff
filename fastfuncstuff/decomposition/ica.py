@@ -1630,8 +1630,12 @@ def fastica_multi_restart(
     base_seed: int = 0,
     restart_chunk: int | None = None,
     verbose: bool = False,
+    w_init: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """:func:`fastica_batch` with the restart axis chunked to fit in memory.
+
+    ``w_init`` ``(n_restarts, k, k)``, if given, replaces the seeded starts and is
+    sliced along with the chunks.
 
     The working set is dominated by the ``(R, k, V)`` projection, so the number of
     restarts that fit at once falls out of the free memory divided by that per-restart
@@ -1668,6 +1672,7 @@ def fastica_multi_restart(
             tol=tol,
             base_seed=base_seed + start,
             verbose=verbose,
+            w_init=None if w_init is None else w_init[start : start + n_this],
         )
         outs.append(w)
         iters.append(it)

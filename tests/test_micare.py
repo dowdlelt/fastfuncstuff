@@ -254,6 +254,20 @@ def test_robustica_clusters_unmixing_rows_like_the_sources():
     np.testing.assert_array_equal(fit.labels, labels)
 
 
+def test_cluster_iq_from_sums_matches_similarity_matrix():
+    from fastfuncstuff.micare.ica import _cluster_iq
+
+    rng = np.random.default_rng(2)
+    y = rng.standard_normal((90, 8))
+    y /= np.linalg.norm(y, axis=1, keepdims=True)
+    labels = rng.integers(-1, 4, size=90)
+    cos = y @ y.T
+    for lab, iq in _cluster_iq(y, labels).items():
+        inn = labels == lab
+        ref = cos[np.ix_(inn, inn)].mean() - cos[np.ix_(inn, ~inn)].mean()
+        assert iq == pytest.approx(ref, abs=1e-12)
+
+
 def test_fastica_batch_dropping_converged_runs_changes_nothing():
     from fastfuncstuff.decomposition.ica import fastica_batch
 

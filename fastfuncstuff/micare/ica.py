@@ -19,7 +19,7 @@ import torch
 from torch import Tensor
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.decomposition.ica import fastica_batch
+from fastfuncstuff.decomposition.ica import fastica_multi_restart
 from fastfuncstuff.utils import linalg_device, widest_float_dtype
 
 ICA_METHODS = ("fastica", "robustica", "melodic", "infomax")
@@ -76,7 +76,9 @@ def _batch_from_seeds(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """FastICA from scikit-learn's start for each seed: ``RandomState(s).normal((n, n))``."""
     w0 = np.stack([np.random.RandomState(int(s)).normal(size=(n, n)) for s in seeds])
-    w, n_iter, conv = fastica_batch(
+    # Chunked over runs by free memory: the (R, k, V) projection is the working set,
+    # ~7 GB at 500 runs x 47 components x 78k voxels.
+    w, n_iter, conv = fastica_multi_restart(
         x1,
         len(w0),
         n,
@@ -119,12 +121,23 @@ def sklearn_fastica(
     return IcaFit(mixing=_zscore_cols(mixing), seed=seed, n_iter=it, converged=ok)
 
 
-def _cluster_iq(cos: np.ndarray, labels: np.ndarray) -> dict[int, float]:
-    """robustica ``compute_iq``: mean similarity inside a cluster minus outside it."""
+def _cluster_iq(y: np.ndarray, labels: np.ndarray) -> dict[int, float]:
+    """robustica ``compute_iq`` on unit rows ``y``: mean cosine inside a cluster minus
+    the mean cosine from it to everything else.
+
+    Block means of ``y y^T`` are bilinear, so they come from member sums -- ``O(N C)``
+    instead of the ``N x N`` similarity matrix (4.4 GB at 500 runs of 47).
+    """
+    total = y.sum(axis=0)
     out = {}
     for lab in np.unique(labels):
         inn = labels == lab
-        out[int(lab)] = float(cos[np.ix_(inn, inn)].mean() - cos[np.ix_(inn, ~inn)].mean())
+        n_in = int(inn.sum())
+        s_in = y[inn].sum(axis=0)
+        n_out = len(labels) - n_in
+        avg_in = float(s_in @ s_in) / n_in**2
+        avg_out = float(s_in @ (total - s_in)) / (n_in * n_out) if n_out else np.nan
+        out[int(lab)] = avg_in - avg_out
     return out
 
 
@@ -181,7 +194,8 @@ def robustica(
         method = "AgglomerativeClustering"
 
     # Per-run mixing (sklearn mixing_ = pinv(W K)), signed like the sources.
-    a_all = np.concatenate([np.linalg.pinv(w[r] @ k) for r in range(n_runs)], axis=1) * signs
+    # sklearn's mixing_ = pinv(W K) = pinv(K) W^-1: K has full row rank, W is square.
+    a_all = np.concatenate(list(np.linalg.pinv(k) @ np.linalg.inv(w)), axis=1) * signs
     x1n = x1 / float(np.sqrt(x1.shape[1]))  # sklearn's unscaled sources: S = w (K X^T)
     orientation = np.ones(n_runs * n)
     centroids = []
@@ -201,8 +215,11 @@ def robustica(
         raise ValueError("robustica: every source was an outlier; no components left")
     mixing = _zscore_cols(np.stack(centroids, axis=1))
 
-    ys = y * orientation[:, None]
-    iq = _cluster_iq(ys @ ys.T, labels)
+    # The index quality can differ from robustica's in the 5th digit: outliers sharing a
+    # run with the outlier "cluster"'s first member are exactly orthogonal to it, so
+    # robustica's pearsonr(...) > 0 orients them by rounding noise. It is QC only; the
+    # outliers never reach the mixing matrix.
+    iq = _cluster_iq(y * orientation[:, None], labels)
     index_quality = float(np.mean([v for lab, v in iq.items() if lab >= 0]))
     n_bad = int((~conv.astype(bool)).sum())
     return IcaFit(
