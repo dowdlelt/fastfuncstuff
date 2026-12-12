@@ -5194,6 +5194,487 @@ def affine_sample_local_pearson_cpu(
     return torch.from_numpy(agg.astype(out_dt)).to(source.dtype)
 
 
+@njit(parallel=True, cache=True)
+def _affine_overlap_sum_batch_kernel(src, mats, pts, weights, out):
+    nz, ny, nx = src.shape
+    B = mats.shape[0]
+    M = pts.shape[0]
+    for b_idx in prange(B):  # ty: ignore[not-iterable]
+        m00 = float(mats[b_idx, 0, 0])
+        m01 = float(mats[b_idx, 0, 1])
+        m02 = float(mats[b_idx, 0, 2])
+        m03 = float(mats[b_idx, 0, 3])
+        m10 = float(mats[b_idx, 1, 0])
+        m11 = float(mats[b_idx, 1, 1])
+        m12 = float(mats[b_idx, 1, 2])
+        m13 = float(mats[b_idx, 1, 3])
+        m20 = float(mats[b_idx, 2, 0])
+        m21 = float(mats[b_idx, 2, 1])
+        m22 = float(mats[b_idx, 2, 2])
+        m23 = float(mats[b_idx, 2, 3])
+        acc = 0.0
+        for m in range(M):
+            px = float(pts[m, 0])
+            py = float(pts[m, 1])
+            pz = float(pts[m, 2])
+            sx = m00 * px + m01 * py + m02 * pz + m03
+            sy = m10 * px + m11 * py + m12 * pz + m13
+            sz = m20 * px + m21 * py + m22 * pz + m23
+            acc += _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz) * float(weights[m])
+        out[b_idx] = acc
+
+
+@njit(parallel=True, cache=True)
+def _affine_overlap_sum_chunks_kernel(src, mats, pts, weights, n_chunks, partials):
+    nz, ny, nx = src.shape
+    B = mats.shape[0]
+    M = pts.shape[0]
+    chunk = (M + n_chunks - 1) // n_chunks
+    total = B * n_chunks
+    for idx in prange(total):  # ty: ignore[not-iterable]
+        b_idx = idx // n_chunks
+        c = idx - b_idx * n_chunks
+        s = c * chunk
+        e = s + chunk
+        if e > M:
+            e = M
+        m00 = float(mats[b_idx, 0, 0])
+        m01 = float(mats[b_idx, 0, 1])
+        m02 = float(mats[b_idx, 0, 2])
+        m03 = float(mats[b_idx, 0, 3])
+        m10 = float(mats[b_idx, 1, 0])
+        m11 = float(mats[b_idx, 1, 1])
+        m12 = float(mats[b_idx, 1, 2])
+        m13 = float(mats[b_idx, 1, 3])
+        m20 = float(mats[b_idx, 2, 0])
+        m21 = float(mats[b_idx, 2, 1])
+        m22 = float(mats[b_idx, 2, 2])
+        m23 = float(mats[b_idx, 2, 3])
+        acc = 0.0
+        for m in range(s, e):
+            px = float(pts[m, 0])
+            py = float(pts[m, 1])
+            pz = float(pts[m, 2])
+            sx = m00 * px + m01 * py + m02 * pz + m03
+            sy = m10 * px + m11 * py + m12 * pz + m13
+            sz = m20 * px + m21 * py + m22 * pz + m23
+            acc += _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz) * float(weights[m])
+        partials[b_idx, c] = acc
+
+
+def affine_overlap_sum_cpu(
+    src_cov: Tensor,
+    matrices: Tensor,
+    pts_np: np.ndarray,
+    weights_np: np.ndarray,
+) -> Tensor:
+    """Single-pass CPU ``(sample(src_cov, M, pts) * weights).sum(-1)`` with zero (B, M) buffer."""
+    B = matrices.shape[0]
+    src_np = np.ascontiguousarray(src_cov.detach().numpy())
+    mats_np = np.ascontiguousarray(matrices.detach().to(src_cov.dtype).numpy())
+    out_dt = np.float32 if src_cov.dtype == torch.float32 else np.float64
+    n_thr = max(1, torch.get_num_threads())
+    if B >= max(4, n_thr) or pts_np.shape[0] < 4096:
+        out = np.empty(B, dtype=np.float64)
+        _with_threads(_affine_overlap_sum_batch_kernel, src_np, mats_np, pts_np, weights_np, out)
+        return torch.from_numpy(out.astype(out_dt)).to(src_cov.dtype)
+    n_chunks = min(max(n_thr * 2, 4), 32)
+    partials = np.empty((B, n_chunks), dtype=np.float64)
+    _with_threads(
+        _affine_overlap_sum_chunks_kernel,
+        src_np,
+        mats_np,
+        pts_np,
+        weights_np,
+        n_chunks,
+        partials,
+    )
+    return torch.from_numpy(partials.sum(axis=1).astype(out_dt)).to(src_cov.dtype)
+
+
+@njit(inline="always")
+def _deposit_bilinear_y(y, j, wx0, wx1, yb, yi, nbm_f, nbm_i, hist):
+    yy = (y - yb) * yi
+    if yy < 0.0:
+        yy = 0.0
+    elif yy > nbm_f:
+        yy = nbm_f
+    kk = int(math.floor(yy))
+    if kk < 0:
+        kk = 0
+    elif kk > nbm_i - 1:
+        kk = nbm_i - 1
+    fy = yy - kk
+    y1 = 1.0 - fy
+    hist[j, kk] += wx0 * y1
+    hist[j + 1, kk] += wx1 * y1
+    hist[j, kk + 1] += wx0 * fy
+    hist[j + 1, kk + 1] += wx1 * fy
+
+
+@njit(parallel=True, cache=True)
+def _joint_hist_batch_kernel(
+    warped, jj, wx0, wx1, nbp, nww, has_clip, yb_clip, yt_clip, xyc_out, yc_out, live_out
+):
+    B, M = warped.shape
+    nbm_i = nbp - 2
+    nbm_f = float(nbm_i)
+    inv_nww = 1.0 / nww
+    for b in prange(B):  # ty: ignore[not-iterable]
+        if has_clip:
+            yb = yb_clip
+            yt = yt_clip
+        else:
+            yb = float(warped[b, 0])
+            yt = yb
+            for m in range(1, M):
+                v = float(warped[b, m])
+                if v < yb:
+                    yb = v
+                if v > yt:
+                    yt = v
+        if yt <= yb:
+            live_out[b] = 0.0
+            for j in range(nbp):
+                yc_out[b, j] = 0.0
+                for k in range(nbp):
+                    xyc_out[b, j, k] = 0.0
+            continue
+        live_out[b] = 1.0
+        span = yt - yb
+        if span < 1e-12:
+            span = 1e-12
+        yi = nbm_f / span
+        hist = np.zeros((nbp, nbp), dtype=np.float64)
+        for m in range(M):
+            _deposit_bilinear_y(
+                float(warped[b, m]),
+                int(jj[m]),
+                float(wx0[m]),
+                float(wx1[m]),
+                yb,
+                yi,
+                nbm_f,
+                nbm_i,
+                hist,
+            )
+        for k in range(nbp):
+            s = 0.0
+            for j in range(nbp):
+                v = hist[j, k] * inv_nww
+                xyc_out[b, j, k] = v
+                s += v
+            yc_out[b, k] = s
+
+
+@njit(parallel=True, cache=True)
+def _joint_hist_chunks_kernel(warped_row, jj, wx0, wx1, nbp, yb, yi, n_chunks, partials):
+    M = warped_row.shape[0]
+    nbm_i = nbp - 2
+    nbm_f = float(nbm_i)
+    chunk = (M + n_chunks - 1) // n_chunks
+    for c in prange(n_chunks):  # ty: ignore[not-iterable]
+        s = c * chunk
+        e = s + chunk
+        if e > M:
+            e = M
+        hist = partials[c]
+        for j in range(nbp):
+            for k in range(nbp):
+                hist[j, k] = 0.0
+        for m in range(s, e):
+            _deposit_bilinear_y(
+                float(warped_row[m]),
+                int(jj[m]),
+                float(wx0[m]),
+                float(wx1[m]),
+                yb,
+                yi,
+                nbm_f,
+                nbm_i,
+                hist,
+            )
+
+
+def build_joint_hist_cpu(
+    warped_np: np.ndarray,
+    jj_np: np.ndarray,
+    wx0_np: np.ndarray,
+    wx1_np: np.ndarray,
+    nbp: int,
+    nww: float,
+    source_clip: tuple[float, float] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """L1-cache bilinear 2-D joint histogram deposition on CPU (zero index_add)."""
+    B, M = warped_np.shape
+    has_clip = source_clip is not None
+    yb_c = float(source_clip[0]) if source_clip is not None else 0.0
+    yt_c = float(source_clip[1]) if source_clip is not None else 0.0
+    xyc = np.empty((B, nbp, nbp), dtype=np.float64)
+    yc = np.empty((B, nbp), dtype=np.float64)
+    live = np.empty(B, dtype=np.float64)
+    if M == 0:
+        xyc.fill(0.0)
+        yc.fill(0.0)
+        live.fill(0.0)
+        return xyc, yc, live
+    n_thr = max(1, torch.get_num_threads())
+    if B >= max(2, n_thr) or M < 8192:
+        _with_threads(
+            _joint_hist_batch_kernel,
+            warped_np,
+            jj_np,
+            wx0_np,
+            wx1_np,
+            nbp,
+            float(nww),
+            has_clip,
+            yb_c,
+            yt_c,
+            xyc,
+            yc,
+            live,
+        )
+        return xyc, yc, live
+    n_chunks = min(max(n_thr, 2), 16)
+    partials = np.empty((n_chunks, nbp, nbp), dtype=np.float64)
+    nbm_f = float(nbp - 2)
+    inv_nww = 1.0 / float(nww)
+    for b in range(B):
+        row = warped_np[b]
+        yb = yb_c if has_clip else float(row.min())
+        yt = yt_c if has_clip else float(row.max())
+        if yt <= yb:
+            live[b] = 0.0
+            xyc[b].fill(0.0)
+            yc[b].fill(0.0)
+            continue
+        live[b] = 1.0
+        yi = nbm_f / max(yt - yb, 1e-12)
+        _with_threads(
+            _joint_hist_chunks_kernel, row, jj_np, wx0_np, wx1_np, nbp, yb, yi, n_chunks, partials
+        )
+        h = partials.sum(axis=0) * inv_nww
+        xyc[b] = h
+        yc[b] = h.sum(axis=0)
+    return xyc, yc, live
+
+
+@njit(parallel=True, cache=True)
+def _affine_sample_joint_hist_batch_kernel(
+    src, mats, pts, jj, wx0, wx1, nbp, nww, has_clip, yb_clip, yt_clip, xyc_out, yc_out, live_out
+):
+    nz, ny, nx = src.shape
+    B = mats.shape[0]
+    M = pts.shape[0]
+    nbm_i = nbp - 2
+    nbm_f = float(nbm_i)
+    inv_nww = 1.0 / nww
+    for b in prange(B):  # ty: ignore[not-iterable]
+        m00 = float(mats[b, 0, 0])
+        m01 = float(mats[b, 0, 1])
+        m02 = float(mats[b, 0, 2])
+        m03 = float(mats[b, 0, 3])
+        m10 = float(mats[b, 1, 0])
+        m11 = float(mats[b, 1, 1])
+        m12 = float(mats[b, 1, 2])
+        m13 = float(mats[b, 1, 3])
+        m20 = float(mats[b, 2, 0])
+        m21 = float(mats[b, 2, 1])
+        m22 = float(mats[b, 2, 2])
+        m23 = float(mats[b, 2, 3])
+        if has_clip:
+            yb = yb_clip
+            yt = yt_clip
+            if yt <= yb:
+                live_out[b] = 0.0
+                for j in range(nbp):
+                    yc_out[b, j] = 0.0
+                    for k in range(nbp):
+                        xyc_out[b, j, k] = 0.0
+                continue
+            live_out[b] = 1.0
+            span = yt - yb
+            if span < 1e-12:
+                span = 1e-12
+            yi = nbm_f / span
+            hist = np.zeros((nbp, nbp), dtype=np.float64)
+            for m in range(M):
+                px = float(pts[m, 0])
+                py = float(pts[m, 1])
+                pz = float(pts[m, 2])
+                sx = m00 * px + m01 * py + m02 * pz + m03
+                sy = m10 * px + m11 * py + m12 * pz + m13
+                sz = m20 * px + m21 * py + m22 * pz + m23
+                y = _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz)
+                _deposit_bilinear_y(
+                    y, int(jj[m]), float(wx0[m]), float(wx1[m]), yb, yi, nbm_f, nbm_i, hist
+                )
+        else:
+            ybuf = np.empty(M, dtype=np.float64)
+            yb = 1e300
+            yt = -1e300
+            for m in range(M):
+                px = float(pts[m, 0])
+                py = float(pts[m, 1])
+                pz = float(pts[m, 2])
+                sx = m00 * px + m01 * py + m02 * pz + m03
+                sy = m10 * px + m11 * py + m12 * pz + m13
+                sz = m20 * px + m21 * py + m22 * pz + m23
+                y = _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz)
+                ybuf[m] = y
+                if y < yb:
+                    yb = y
+                if y > yt:
+                    yt = y
+            if yt <= yb:
+                live_out[b] = 0.0
+                for j in range(nbp):
+                    yc_out[b, j] = 0.0
+                    for k in range(nbp):
+                        xyc_out[b, j, k] = 0.0
+                continue
+            live_out[b] = 1.0
+            span = yt - yb
+            if span < 1e-12:
+                span = 1e-12
+            yi = nbm_f / span
+            hist = np.zeros((nbp, nbp), dtype=np.float64)
+            for m in range(M):
+                _deposit_bilinear_y(
+                    ybuf[m], int(jj[m]), float(wx0[m]), float(wx1[m]), yb, yi, nbm_f, nbm_i, hist
+                )
+        for k in range(nbp):
+            s = 0.0
+            for j in range(nbp):
+                v = hist[j, k] * inv_nww
+                xyc_out[b, j, k] = v
+                s += v
+            yc_out[b, k] = s
+
+
+@njit(parallel=True, cache=True)
+def _affine_sample_joint_hist_chunks_clipped_kernel(
+    src, mat, pts, jj, wx0, wx1, nbp, yb, yi, n_chunks, partials
+):
+    nz, ny, nx = src.shape
+    M = pts.shape[0]
+    nbm_i = nbp - 2
+    nbm_f = float(nbm_i)
+    m00 = float(mat[0, 0])
+    m01 = float(mat[0, 1])
+    m02 = float(mat[0, 2])
+    m03 = float(mat[0, 3])
+    m10 = float(mat[1, 0])
+    m11 = float(mat[1, 1])
+    m12 = float(mat[1, 2])
+    m13 = float(mat[1, 3])
+    m20 = float(mat[2, 0])
+    m21 = float(mat[2, 1])
+    m22 = float(mat[2, 2])
+    m23 = float(mat[2, 3])
+    chunk = (M + n_chunks - 1) // n_chunks
+    for c in prange(n_chunks):  # ty: ignore[not-iterable]
+        s = c * chunk
+        e = s + chunk
+        if e > M:
+            e = M
+        hist = partials[c]
+        for j in range(nbp):
+            for k in range(nbp):
+                hist[j, k] = 0.0
+        for m in range(s, e):
+            px = float(pts[m, 0])
+            py = float(pts[m, 1])
+            pz = float(pts[m, 2])
+            sx = m00 * px + m01 * py + m02 * pz + m03
+            sy = m10 * px + m11 * py + m12 * pz + m13
+            sz = m20 * px + m21 * py + m22 * pz + m23
+            y = _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz)
+            _deposit_bilinear_y(
+                y, int(jj[m]), float(wx0[m]), float(wx1[m]), yb, yi, nbm_f, nbm_i, hist
+            )
+
+
+def affine_sample_joint_hist_cpu(
+    source: Tensor,
+    matrices: Tensor,
+    pts_np: np.ndarray,
+    jj_np: np.ndarray,
+    wx0_np: np.ndarray,
+    wx1_np: np.ndarray,
+    nbp: int,
+    nww: float,
+    source_clip: tuple[float, float] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Single-pass CPU trilinear sample + L1-cache bilinear 2-D joint histogram."""
+    B = matrices.shape[0]
+    M = pts_np.shape[0]
+    src_np = np.ascontiguousarray(source.detach().numpy())
+    mats_np = np.ascontiguousarray(matrices.detach().to(source.dtype).numpy())
+    has_clip = source_clip is not None
+    yb_c = float(source_clip[0]) if source_clip is not None else 0.0
+    yt_c = float(source_clip[1]) if source_clip is not None else 0.0
+    xyc = np.empty((B, nbp, nbp), dtype=np.float64)
+    yc = np.empty((B, nbp), dtype=np.float64)
+    live = np.empty(B, dtype=np.float64)
+    if M == 0:
+        xyc.fill(0.0)
+        yc.fill(0.0)
+        live.fill(0.0)
+        return xyc, yc, live
+    n_thr = max(1, torch.get_num_threads())
+    if B >= max(2, n_thr) or not has_clip or M < 8192:
+        _with_threads(
+            _affine_sample_joint_hist_batch_kernel,
+            src_np,
+            mats_np,
+            pts_np,
+            jj_np,
+            wx0_np,
+            wx1_np,
+            nbp,
+            float(nww),
+            has_clip,
+            yb_c,
+            yt_c,
+            xyc,
+            yc,
+            live,
+        )
+        return xyc, yc, live
+    if yt_c <= yb_c:
+        xyc.fill(0.0)
+        yc.fill(0.0)
+        live.fill(0.0)
+        return xyc, yc, live
+    n_chunks = min(max(n_thr, 2), 16)
+    partials = np.empty((n_chunks, nbp, nbp), dtype=np.float64)
+    nbm_f = float(nbp - 2)
+    yi = nbm_f / max(yt_c - yb_c, 1e-12)
+    inv_nww = 1.0 / float(nww)
+    for b in range(B):
+        live[b] = 1.0
+        _with_threads(
+            _affine_sample_joint_hist_chunks_clipped_kernel,
+            src_np,
+            mats_np[b],
+            pts_np,
+            jj_np,
+            wx0_np,
+            wx1_np,
+            nbp,
+            yb_c,
+            yi,
+            n_chunks,
+            partials,
+        )
+        h = partials.sum(axis=0) * inv_nww
+        xyc[b] = h
+        yc[b] = h.sum(axis=0)
+    return xyc, yc, live
+
+
 # ---------------------------------------------------------------------------
 # Formwarp & Optiwarp fused CPU kernels
 # ---------------------------------------------------------------------------

@@ -437,3 +437,80 @@ def test_blok_assignment_matches_exhaustive_centres_with_ties(kind):
     result = assign_bloks_points(xyz, bloktype=kind, blokrad=1.0, device=DEV)
     assert result.nblok == result.n_populated == centres.shape[0]
     torch.testing.assert_close(result.index[: len(points)], expected)
+
+
+@pytest.mark.parametrize("batch", [1, 8])
+@pytest.mark.parametrize("clipped", [False, True])
+def test_fused_affine_joint_hist_and_overlap_match_pytorch(batch, clipped):
+    """Single-pass CPU sample+joint-hist and overlap-sum kernels match PyTorch."""
+    import numpy as np
+
+    from fastfuncstuff.processing.affine import sample_affine_at_points_batched
+    from fastfuncstuff.processing.numba_kernels import (
+        affine_overlap_sum_cpu,
+        affine_sample_joint_hist_cpu,
+    )
+
+    g = torch.Generator().manual_seed(77 + batch + (10 if clipped else 0))
+    src = torch.rand(18, 20, 16, generator=g) * 100.0
+    m = 5000
+    pts = torch.rand(m, 3, generator=g) * torch.tensor([17.0, 19.0, 15.0])
+    base = torch.rand(m, generator=g) * 100.0
+    weight = torch.rand(m, generator=g)
+    weight[::11] = 0.0  # exercise zero-weight filtering
+
+    mats = torch.eye(4).repeat(batch, 1, 1)
+    mats[:, :3, :3] += 0.05 * torch.randn(batch, 3, 3, generator=g)
+    mats[:, :3, 3] += 1.5 * torch.randn(batch, 3, generator=g)
+    if batch > 1:
+        mats[-1, :3, 3] = 500.0  # completely out of bounds -> constant 0 row
+
+    base_clip = (5.0, 95.0) if clipped else None
+    source_clip = (5.0, 95.0) if clipped else None
+
+    # Reference: PyTorch trilinear sample + autograd-path (non-Numba) joint hist.
+    warped = sample_affine_at_points_batched(src, mats, pts, zero_outside=True, interp="linear")
+    w_req = warped.clone().requires_grad_(True)
+    ref_h = ch.build_joint_hist(
+        base, w_req, weight=weight, base_clip=base_clip, source_clip=source_clip, batched=True
+    )
+    w_micho = (0.4, 0.2, 0.2, 0.4)
+    ref_combo = ch.combo_terms_from_hist(ref_h, w_micho).detach()
+
+    # Prepared CPU Numba joint hist from warped values
+    prep = ch.prepare_joint_hist_base(base, weight=weight, base_clip=base_clip)
+    fast_combo = ch.combo_terms(
+        base,
+        warped,
+        w_micho,
+        weight=weight,
+        base_clip=base_clip,
+        source_clip=source_clip,
+        batched=True,
+        prepared=prep,
+    )
+    torch.testing.assert_close(fast_combo, ref_combo, atol=1e-5, rtol=1e-5)
+
+    # Single-pass fused sample + joint hist (zero (B, M) buffer)
+    assert prep.cpu_pack is not None
+    jj_np, wx0_np, wx1_np, nww_f, xc1_norm_np, good_np = prep.cpu_pack
+    pts_np = pts.numpy()[good_np] if good_np is not None else pts.numpy()
+    xyc_np, yc_np, live_np = affine_sample_joint_hist_cpu(
+        src, mats, np.ascontiguousarray(pts_np), jj_np, wx0_np, wx1_np, prep.nbp, nww_f, source_clip
+    )
+    xc_np = live_np[:, None] * xc1_norm_np[None, :]
+    fused_h = ch.JointHist(
+        torch.from_numpy(xyc_np).to(src.dtype),
+        torch.from_numpy(xc_np).to(src.dtype),
+        torch.from_numpy(yc_np).to(src.dtype),
+        prep.nbp,
+    )
+    fused_combo = ch.combo_terms_from_hist(fused_h, w_micho)
+    torch.testing.assert_close(fused_combo, ref_combo, atol=2e-4, rtol=2e-4)
+
+    # Overlap sum kernel
+    ref_ov = (warped * weight).sum(dim=-1)
+    fused_ov = affine_overlap_sum_cpu(
+        src, mats, np.ascontiguousarray(pts.numpy()), np.ascontiguousarray(weight.numpy())
+    )
+    torch.testing.assert_close(fused_ov, ref_ov, atol=1e-3, rtol=1e-4)

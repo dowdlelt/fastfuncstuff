@@ -45,7 +45,6 @@ from .affine import (
     matrix_to_params,
     params_to_matrix,
     params_to_matrix_batched,
-    sample_affine_at_points,
     sample_affine_at_points_batched,
 )
 from .cost import (
@@ -59,7 +58,6 @@ from .cost_blok import (
     BlokSet,
     assign_bloks,
     assign_bloks_points,
-    local_pearson_value,
     local_pearson_value_batched_prepared,
     lpa_cost,
     lpa_cost_batched,
@@ -639,7 +637,14 @@ def _base_cost(name: str) -> str:
 _MICHO_BYTES_PER_POINT = 56
 
 
-def _micho_terms(ctx: CostContext, base_v: Tensor, warped_v: Tensor, weight_v) -> Tensor:
+def _micho_terms(
+    ctx: CostContext,
+    base_v: Tensor,
+    warped_v: Tensor,
+    weight_v,
+    *,
+    prepared: cost_hist.PreparedJointHistBase | None = None,
+) -> Tensor:
     """The lpc+/lpa+ extra terms, in ffs (higher == better) units.
 
     Each of AFNI's four extra functionals, converted to our sign convention, is
@@ -673,6 +678,7 @@ def _micho_terms(ctx: CostContext, base_v: Tensor, warped_v: Tensor, weight_v) -
             base_clip=ctx.base_clip,
             source_clip=ctx.source_clip,
             batched=batched,
+            prepared=prepared,
         )
 
     if not batched:
@@ -772,7 +778,10 @@ class CostContext:
         idx = self._micho_idx.get(n)
         if idx is None:
             g = torch.Generator(device="cpu").manual_seed(4242)
-            idx = torch.randperm(n, generator=g)[: self.micho_npts].to(device)
+            # Sort so consecutive points keep 3-D spatial locality in CPU L1/L2
+            # and GPU texture caches; the histogram sum is order-invariant.
+            idx, _ = torch.sort(torch.randperm(n, generator=g)[: self.micho_npts])
+            idx = idx.to(device)
             self._micho_idx[n] = idx
         return idx
 
@@ -984,6 +993,26 @@ def _overlap_penalty(ctx: CostContext, matrix: Tensor) -> Tensor:
     b = matrices.shape[0]
     if points.numel() == 0:
         return torch.zeros(() if single else (b,), device=matrices.device)
+    if (
+        ctx.src_cov is not None
+        and ctx.src_cov.device.type == "cpu"
+        and not (torch.is_grad_enabled() and (matrices.requires_grad or ctx.src_cov.requires_grad))
+        and not torch.compiler.is_compiling()
+    ):
+        from .numba_kernels import affine_overlap_sum_cpu
+
+        ov_cpu = getattr(ctx, "_ov_points_cpu", None)
+        if ov_cpu is None:
+            ov_cpu = (
+                np.ascontiguousarray(points.detach().to(ctx.src_cov.dtype).numpy()),
+                np.ascontiguousarray(weights.detach().to(ctx.src_cov.dtype).numpy()),
+            )
+            ctx._ov_points_cpu = ov_cpu  # type: ignore[attr-defined]
+        cov_sum = affine_overlap_sum_cpu(ctx.src_cov, matrices, ov_cpu[0], ov_cpu[1])
+        ov = cov_sum / max(ctx.ov_denom, 1e-6)
+        ovv = torch.clamp(9.95 - 10.0 * ov, min=0.0)
+        pen = ovv * ovv
+        return pen[0] if single else pen
     chunk = max(
         1,
         compute_registration_candidate_batch_size(
@@ -1713,8 +1742,6 @@ def _coarse_search_joint(
         and pearson_c.cpu_csr is not None
         and not torch.compiler.is_compiling()
     ):
-        import numpy as np
-
         from .cost_blok import _CMAX
         from .numba_kernels import affine_sample_local_pearson_cpu
 
@@ -2189,32 +2216,49 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
     is_lpc = ctx.name == "lpc"
     pearson_base = prepare_local_pearson_batched(base_pts, weight_s, blokset)
     fused_cpu = not _batch_is_free(source_stage.device)
-    # Single-pass CPU fused sample+local-Pearson path (no grad, linear, no micho):
-    # avoids compiling _trilinear_points_batched and materialising (T, M) buffers.
+    # Single-pass CPU fused sample+local-Pearson (+ optional fused joint-histogram)
+    # path (no grad, linear): avoids compiling _trilinear_points_batched and
+    # materialising (T, M) buffers.
     cpu_direct_pts = None
     if (
         source_stage.device.type == "cpu"
         and ctx.interp == "linear"
-        and ctx.micho is None
         and pearson_base.cpu_csr is not None
         and not torch.compiler.is_compiling()
     ):
-        import numpy as np
-
         cpu_direct_pts = np.ascontiguousarray(
             points_xyz.detach().to(source_stage.dtype).numpy()[pearson_base.cpu_csr[0]]
         )
+    micho_prep: cost_hist.PreparedJointHistBase | None = None
+    cpu_micho_pts: np.ndarray | None = None
+    if ctx.micho is not None:
+        b_flat = base_pts.reshape(-1)
+        w_flat = None if weight_s is None else weight_s.reshape(-1)
+        m_idx = ctx.micho_subset(b_flat.numel(), b_flat.device)
+        b_sub = b_flat[m_idx] if m_idx is not None else b_flat
+        w_sub = (w_flat[m_idx] if m_idx is not None else w_flat) if w_flat is not None else None
+        micho_prep = cost_hist.prepare_joint_hist_base(b_sub, weight=w_sub, base_clip=ctx.base_clip)
+        if (
+            cpu_direct_pts is not None
+            and not micho_prep.degenerate
+            and micho_prep.cpu_pack is not None
+        ):
+            pts_sub = points_xyz[m_idx] if m_idx is not None else points_xyz
+            pts_np = pts_sub.detach().to(source_stage.dtype).numpy()
+            good_np = micho_prep.cpu_pack[5]
+            if good_np is not None:
+                pts_np = pts_np[good_np]
+            cpu_micho_pts = np.ascontiguousarray(pts_np)
     # Available memory and point geometry are stable within one refinement stage.
     candidate_batch_steps: dict[int, int] = {}
 
     def fn(matrices: Tensor) -> Tensor:
-        if (
-            cpu_direct_pts is not None
-            and not torch.is_grad_enabled()
-            and pearson_base.cpu_csr is not None
-        ):
+        no_grad = not (
+            torch.is_grad_enabled() and (matrices.requires_grad or source_stage.requires_grad)
+        )
+        if cpu_direct_pts is not None and no_grad and pearson_base.cpu_csr is not None:
             from .cost_blok import _CMAX
-            from .numba_kernels import affine_sample_local_pearson_cpu
+            from .numba_kernels import affine_sample_joint_hist_cpu, affine_sample_local_pearson_cpu
 
             (
                 _g,
@@ -2246,6 +2290,37 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
                 ctx.ppow,
             )
             c = (-val) if is_lpc else val.abs()
+            if ctx.micho is not None and micho_prep is not None:
+                if micho_prep.degenerate or cpu_micho_pts is None or micho_prep.cpu_pack is None:
+                    z = torch.zeros(
+                        matrices.shape[0],
+                        micho_prep.nbp,
+                        micho_prep.nbp,
+                        dtype=source_stage.dtype,
+                        device=source_stage.device,
+                    )
+                    h = cost_hist.JointHist(z, z[:, :, 0].clone(), z[:, 0].clone(), micho_prep.nbp)
+                else:
+                    jj_np, wx0_np, wx1_np, nww_f, xc1_norm_np, _good_np = micho_prep.cpu_pack
+                    xyc_np, yc_np, live_np = affine_sample_joint_hist_cpu(
+                        source_stage,
+                        matrices,
+                        cpu_micho_pts,
+                        jj_np,
+                        wx0_np,
+                        wx1_np,
+                        micho_prep.nbp,
+                        nww_f,
+                        ctx.source_clip,
+                    )
+                    xc_np = live_np[:, None] * xc1_norm_np[None, :]
+                    h = cost_hist.JointHist(
+                        torch.from_numpy(xyc_np).to(source_stage.dtype),
+                        torch.from_numpy(xc_np).to(source_stage.dtype),
+                        torch.from_numpy(yc_np).to(source_stage.dtype),
+                        micho_prep.nbp,
+                    )
+                c = c + cost_hist.combo_terms_from_hist(h, ctx.micho)
             if ctx.ov_weight > 0.0 and ctx.src_cov is not None:
                 c = c - ctx.ov_weight * _overlap_penalty(ctx, matrices)
             return c
@@ -2256,7 +2331,7 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
         # so this is arithmetically identical. Autograd (Adam) can't be split
         # for free -- it retains the activations either way -- but there T is
         # only the trial count.
-        if not torch.is_grad_enabled() and matrices.shape[0] > 1:
+        if no_grad and matrices.shape[0] > 1:
             n_candidates = int(matrices.shape[0])
             step = candidate_batch_steps.get(n_candidates)
             if step is None:
@@ -2283,7 +2358,7 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
         val = local_pearson_value_batched_prepared(pearson_base, warped, ctx.ppow)  # (T,)
         c = (-val) if is_lpc else val.abs()
         if ctx.micho is not None:
-            c = c + _micho_terms(ctx, base_pts, warped, weight_s)
+            c = c + _micho_terms(ctx, base_pts, warped, weight_s, prepared=micho_prep)
         if ctx.ov_weight > 0.0 and ctx.src_cov is not None:
             c = c - ctx.ov_weight * _overlap_penalty(ctx, matrices)
         return c
@@ -2354,6 +2429,7 @@ def _pick_optimizer(requested: str, n_points: int, n_trials: int, n_free: int) -
 
 
 @cache_resample_plans()
+@torch.no_grad()
 def _refine_cmaes_batched(
     init_params_phys_list: list[np.ndarray],
     config: AffineAlignConfig,
@@ -2624,6 +2700,7 @@ def _refine_cmaes_batched(
     return best_phys, best_c.detach().cpu().numpy()
 
 
+@torch.no_grad()
 def _refine_pattern_batched(
     init_params_phys_list: list[np.ndarray],
     config: AffineAlignConfig,
@@ -3205,19 +3282,12 @@ def _refine_progressive(
     def _sampled_cost_fn(base_stage: Tensor, source_stage: Tensor, blokrad_stage, samp: SampleSet):
         base_pts = base_stage.reshape(-1)[samp.idx_flat]
         blokset_s = samp.blokset(blokrad_stage, device)
-        is_lpc = ctx.name == "lpc"
+        bcost = _batched_sampled_cost(
+            source_stage, samp.points_xyz, base_pts, samp.weight_s, blokset_s, ctx
+        )
 
         def fn(matrix: Tensor) -> Tensor:
-            warped_s = sample_affine_at_points(
-                source_stage, matrix, samp.points_xyz, zero_outside=True, interp=ctx.interp
-            )
-            val = local_pearson_value(base_pts, warped_s, samp.weight_s, blokset_s, ppow=ctx.ppow)
-            c = (-val) if is_lpc else val.abs()
-            if ctx.micho is not None:
-                c = c + _micho_terms(ctx, base_pts, warped_s, samp.weight_s)
-            if ctx.ov_weight > 0.0 and ctx.src_cov is not None:
-                c = c - ctx.ov_weight * _overlap_penalty(ctx, matrix)
-            return c
+            return bcost(matrix[None])[0]
 
         return fn
 
