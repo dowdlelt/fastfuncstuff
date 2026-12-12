@@ -366,6 +366,25 @@ def local_pearson_value(
     return agg * _overlap_factor(ok, blokset)
 
 
+def _csr_bin_sums(arrays, lens_np, bin_ptr):
+    """Per-bin sums of CSR-sorted arrays, deterministic, 0 for empty bins.
+
+    reduceat only over the non-empty bins: with every start strictly increasing it sums
+    a[start_i:start_i+1] and the last bin to the end. Clamping the starts of trailing empty
+    bins instead cut the last populated bin short by one point."""
+    import numpy as np
+
+    full = lens_np > 0
+    starts = bin_ptr[:-1][full]
+    out = []
+    for a in arrays:
+        s = np.zeros(lens_np.shape[0], dtype=a.dtype)
+        if starts.size:
+            s[full] = np.add.reduceat(a, starts)
+        out.append(s)
+    return out
+
+
 def _overlap_factor(ok: Tensor, blokset: BlokSet) -> Tensor:
     """Squared fraction of populated bloks that contributed (detached gate).
 
@@ -498,20 +517,7 @@ def prepare_local_pearson_batched(
         w_np = np.ascontiguousarray(w.detach().numpy())
         wb_np = np.ascontiguousarray(wb.detach().numpy())
         b_np = np.ascontiguousarray(b.detach().numpy())
-        # Deterministic CSR base sums on CPU (clamp trailing empty-bin offsets).
-        if nblok and w_np.size:
-            starts_np = np.minimum(bin_ptr[:-1], w_np.size - 1)
-            sw_np = np.add.reduceat(w_np, starts_np)
-            swx_np = np.add.reduceat(wb_np, starts_np)
-            swxx_np = np.add.reduceat(wb_np * b_np, starts_np)
-            empty_bins = lens_np == 0
-            sw_np[empty_bins] = 0.0
-            swx_np[empty_bins] = 0.0
-            swxx_np[empty_bins] = 0.0
-        else:
-            sw_np = np.zeros(nblok, dtype=w_np.dtype)
-            swx_np = np.zeros(nblok, dtype=w_np.dtype)
-            swxx_np = np.zeros(nblok, dtype=w_np.dtype)
+        sw_np, swx_np, swxx_np = _csr_bin_sums((w_np, wb_np, wb_np * b_np), lens_np, bin_ptr)
         sw = torch.from_numpy(np.ascontiguousarray(sw_np, dtype=w_np.dtype))
         swx = torch.from_numpy(np.ascontiguousarray(swx_np, dtype=w_np.dtype))
         swxx = torch.from_numpy(np.ascontiguousarray(swxx_np, dtype=w_np.dtype))
@@ -836,14 +842,7 @@ def prepare_local_pearson_pairs(
         w_np = np.ascontiguousarray(w_s.detach().numpy())
         wx_np = np.ascontiguousarray(wx_s.detach().numpy())
         x_np = np.ascontiguousarray(x_s.detach().numpy())
-        starts_np = np.minimum(bin_ptr[:-1], max(w_np.size - 1, 0))
-        sw_np = np.add.reduceat(w_np, starts_np)
-        swx_np = np.add.reduceat(wx_np, starts_np)
-        swxx_np = np.add.reduceat(wx_np * x_np, starts_np)
-        empty_bins = lens_np == 0
-        sw_np[empty_bins] = 0.0
-        swx_np[empty_bins] = 0.0
-        swxx_np[empty_bins] = 0.0
+        sw_np, swx_np, swxx_np = _csr_bin_sums((w_np, wx_np, wx_np * x_np), lens_np, bin_ptr)
         sw = torch.from_numpy(np.ascontiguousarray(sw_np, dtype=w_np.dtype))
         swx = torch.from_numpy(np.ascontiguousarray(swx_np, dtype=w_np.dtype))
         swxx = torch.from_numpy(np.ascontiguousarray(swxx_np, dtype=w_np.dtype))

@@ -2266,6 +2266,31 @@ def test_auto_cost_recovers_a_shift_on_an_inverted_contrast_pair():
     assert abs(float(matrix[0, 3]) - 2.0) < 0.6  # base voxel -> source voxel: x + 2
 
 
+def test_cpu_blok_base_sums_keep_every_point():
+    """The CPU's CSR base sums equal a plain index_add when the lattice ends in empty
+    bloks: clamped reduceat starts once dropped the last populated blok's final point,
+    moving the lpc/lpa cost ~3% off the CUDA value."""
+    from fastfuncstuff.processing.cost_blok import (
+        assign_bloks_points,
+        prepare_local_pearson_batched,
+    )
+
+    g = torch.Generator().manual_seed(1)
+    coords = torch.rand(20000, 3, generator=g, dtype=torch.float64) * 60.0
+    base = torch.rand(20000, generator=g, dtype=torch.float64)
+    bs = assign_bloks_points(coords, "tohd", 6.0, device=torch.device("cpu"))
+    idx = bs.index
+    assert (torch.bincount(idx[idx >= 0], minlength=bs.nblok)[-1] == 0).item()  # trailing empty
+    prep = prepare_local_pearson_batched(base, None, bs)
+    keep = idx >= 0
+    ref_sw = torch.zeros(bs.nblok, dtype=base.dtype).index_add(
+        0, idx[keep], torch.ones_like(base[keep])
+    )
+    ref_swx = torch.zeros(bs.nblok, dtype=base.dtype).index_add(0, idx[keep], base[keep])
+    torch.testing.assert_close(prep.weight_sum, ref_sw)
+    torch.testing.assert_close(prep.weighted_base_sum, ref_swx)
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
 def test_blok_segment_sums_match_cpu_and_repeat():
