@@ -35,6 +35,7 @@ fraction of voxels.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -616,48 +617,63 @@ def local_pearson_value_pairs(
     the allineate path is intentionally omitted -- 3dQwarp does not use it.
     Differentiable through ``warped``.
     """
-    device = warped.device
-    v = prep.valid
-    x = base.reshape(-1)[v]
-    y = warped.reshape(-1)[v]
-    w = weight.reshape(-1)[v]
+    return prepare_local_pearson_pairs(base, weight, prep, ppow)(warped)
+
+
+def prepare_local_pearson_pairs(
+    base: Tensor,
+    weight: Tensor,
+    prep: BlokPairs,
+    ppow: float = 1.0,
+) -> Callable[[Tensor], Tensor]:
+    """Bind the fixed patch data for one Qwarp phase, including its bin reductions."""
+    device = base.device
+    # Repeated boolean gathers would compact the same mask on every cost call.
+    pos = prep.valid.nonzero().flatten()
+    x = base.reshape(-1)[pos]
+    w = weight.reshape(-1)[pos]
     inv, P = prep.inv, prep.n_bins
 
     def _seg(vals: Tensor) -> Tensor:
         return torch.zeros(P, dtype=vals.dtype, device=device).index_add(0, inv, vals)
 
-    # Hoist w*x and w*y: left-to-right evaluation makes w*x*x == (w*x)*x, so
-    # reusing them is exact and drops three full-length multiplies per call.
     wx = w * x
-    wy = w * y
     sw = _seg(w)
     swx = _seg(wx)
     swxx = _seg(wx * x)
-    swy = _seg(wy)
-    swyy = _seg(wy * y)
-    swxy = _seg(wx * y)
     cnt = _seg(torch.ones_like(w))
-
     sw_safe = sw.clamp(min=1e-12)
     xv = swxx - swx * swx / sw_safe
-    yv = swyy - swy * swy / sw_safe
-    xy = swxy - swx * swy / sw_safe
+    valid_base = (cnt >= _MIN_BLOK_PTS) & (xv > 0) & (sw > 0)
 
-    ok = (cnt >= _MIN_BLOK_PTS) & (xv > 0) & (yv > 0) & (sw > 0)
-    denom = (xv * yv).clamp(min=1e-24).sqrt()
-    pcor = (xy / denom).clamp(-_CMAX, _CMAX)
-    p = torch.log((1.0 + pcor) / (1.0 - pcor))
-    pabs = p.abs() if ppow == 1.0 else p.abs().pow(ppow)
+    def score(warped: Tensor) -> Tensor:
+        y = warped.reshape(-1)[pos]
+        wy = w * y
+        swy = _seg(wy)
+        swyy = _seg(wy * y)
+        swxy = _seg(wx * y)
+        yv = swyy - swy * swy / sw_safe
+        xy = swxy - swx * swy / sw_safe
 
-    # Per-blok contributions, then reduce each blok into its patch.
-    contrib = torch.where(ok, sw * p * pabs, torch.zeros_like(p))
-    wcon = torch.where(ok, sw, torch.zeros_like(sw))
-    num = torch.zeros(prep.batch, dtype=contrib.dtype, device=device).index_add(
-        0, prep.bin_row, contrib
-    )
-    den = torch.zeros(prep.batch, dtype=wcon.dtype, device=device).index_add(0, prep.bin_row, wcon)
-    agg = 0.25 * num / den.clamp(min=1e-12)
-    return torch.where(den > 0, agg, torch.zeros_like(agg))
+        ok = valid_base & (yv > 0)
+        denom = (xv * yv).clamp(min=1e-24).sqrt()
+        pcor = (xy / denom).clamp(-_CMAX, _CMAX)
+        p = torch.log((1.0 + pcor) / (1.0 - pcor))
+        pabs = p.abs() if ppow == 1.0 else p.abs().pow(ppow)
+
+        # Per-blok contributions, then reduce each blok into its patch.
+        contrib = torch.where(ok, sw * p * pabs, torch.zeros_like(p))
+        wcon = torch.where(ok, sw, torch.zeros_like(sw))
+        num = torch.zeros(prep.batch, dtype=contrib.dtype, device=device).index_add(
+            0, prep.bin_row, contrib
+        )
+        den = torch.zeros(prep.batch, dtype=wcon.dtype, device=device).index_add(
+            0, prep.bin_row, wcon
+        )
+        agg = 0.25 * num / den.clamp(min=1e-12)
+        return torch.where(den > 0, agg, torch.zeros_like(agg))
+
+    return score
 
 
 def lpc_value_pairs(base, warped, weight, prep, ppow=1.0) -> Tensor:

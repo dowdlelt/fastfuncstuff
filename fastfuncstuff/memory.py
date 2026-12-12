@@ -1433,7 +1433,10 @@ def estimate_nonlinear_memory_bytes(
         # 24.66 M. 85 leaves margin over the larger. The previous 61 was fitted
         # before the level-0 global patch was measured at all, and predicted
         # 5.9 GiB for a run that took over 14 and died.
-        volume_equivalents = 85 + max(0, n_sources - 1) * 5
+        # Cached Pearson weights and weighted base add two planes per source.
+        # The compact gather replaces the discarded int64 patch index. GN
+        # also retains one smoothed weight plane throughout a phase.
+        volume_equivalents = 88 + max(0, n_sources - 1) * 7
     else:
         raise ValueError(f"Unknown nonlinear engine {engine!r}")
     fixed_overhead = 300 * 1024**2 if engine == "qwarp" else 0

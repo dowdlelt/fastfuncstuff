@@ -28,6 +28,7 @@ from fastfuncstuff.processing.cost_blok import (
     lpc_value_pairs,
     prepare_blok_pairs,
     prepare_local_pearson_batched,
+    prepare_local_pearson_pairs,
 )
 
 DEV = torch.device("cpu")
@@ -92,6 +93,27 @@ class TestLocalPearsonPairs:
         val = local_pearson_value_pairs(base, warped, weight, prep)
         ref = torch.stack([self._fisher_z_quarter(base[b], warped[b], weight[b]) for b in range(B)])
         assert torch.allclose(val, ref, atol=1e-5)
+
+    def test_prepared_pairs_reuse_only_fixed_moments(self):
+        rng = torch.Generator().manual_seed(7)
+        x = torch.randn(2, 100, generator=rng, dtype=torch.float64)
+        w = torch.rand(x.shape, generator=rng, dtype=x.dtype)
+        idx = torch.arange(2)[:, None].expand_as(x).clone()
+        idx[:, ::3] = -1
+        score = prepare_local_pearson_pairs(x, w, prepare_blok_pairs(idx, 2))
+        for sign in (-1, 1):
+            y = (sign * x + torch.randn(x.shape, generator=rng)).requires_grad_()
+            expected = torch.stack(
+                [
+                    self._fisher_z_quarter(x[i, keep], y[i, keep], w[i, keep])
+                    for i, keep in enumerate(idx >= 0)
+                ]
+            )
+            actual = score(y)
+            torch.testing.assert_close(actual, expected)
+            torch.testing.assert_close(
+                torch.autograd.grad(actual.sum(), y)[0], torch.autograd.grad(expected.sum(), y)[0]
+            )
 
     def test_mincor_gates_sparse_blok(self):
         # A blok with < 9 points contributes nothing -> value 0.

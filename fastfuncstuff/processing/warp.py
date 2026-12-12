@@ -67,6 +67,7 @@ from .cost_blok import (
     lpa_value_pairs,
     lpc_value_pairs,
     prepare_blok_pairs,
+    prepare_local_pearson_pairs,
 )
 from .interp import (
     _compose_cpu_applies,
@@ -2403,6 +2404,7 @@ def _gn_normal_eqs_local(
     kernel: Tensor,
     dims: tuple[int, int, int],
     columns_fn: Callable[..., Tensor] | None = None,
+    smoothed_weight: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Gauss-Newton normal equations for the **local** Pearson costs.
 
@@ -2441,7 +2443,7 @@ def _gn_normal_eqs_local(
     def sm(flat: Tensor) -> Tensor:
         return _batched_separable_smooth_3d(flat.reshape(b, 1, nzh, nyh, nxh), kernel).reshape(b, v)
 
-    sw = sm(omega).clamp_min(1e-10)
+    sw = sm(omega).clamp_min(1e-10) if smoothed_weight is None else smoothed_weight
     mw = sm(omega * w) / sw
     sd = (sm(omega * w * w) / sw - mw * mw).clamp_min(1e-10).sqrt()
 
@@ -2602,13 +2604,16 @@ def _improve_warp_batched(
     # The registry's neighbourhood metrics, evaluated per patch. They need the 3-D
     # block back, which a flat (B, V) patch trivially reshapes to.
     use_patch_metric = config.cost_method in PATCH_METRICS
-    blok_prep = None
+    score_pairs = None
     if use_blok:
         # use_blok is only set when the caller supplied the blok index volume.
         assert blok_index_vol is not None
         blok_idx_patches = blok_index_vol.reshape(-1)[_gather_idx]
         blok_prep = prepare_blok_pairs(blok_idx_patches, nblok)
-        _blok_value = lpc_value_pairs if config.cost_method == "lpc" else lpa_value_pairs
+        del blok_idx_patches
+        score_pairs = prepare_local_pearson_pairs(
+            base_patches, weight_patches, blok_prep, config.lpc_ppow
+        )
     batch_incor = None
     if not (use_blok or use_conv_lpa or use_patch_metric):
         batch_incor = BatchedIncrementalCorrelation(
@@ -2702,10 +2707,9 @@ def _improve_warp_batched(
                 cc_radius=config.cc_radius,
                 mind_radius=config.mind_radius,
             )
-        elif use_blok:
-            corr = _blok_value(
-                base_patches, warped_vals, weight_patches, blok_prep, config.lpc_ppow
-            )
+        elif score_pairs is not None:
+            value = score_pairs(warped_vals)
+            corr = -value if config.cost_method == "lpc" else value.abs()
         elif use_conv_lpa:
             corr = batched_lpa_cost(
                 base_patches,
@@ -2900,6 +2904,7 @@ def _improve_warp_batched(
                     gn_kernel,
                     (nzh, nyh, nxh),
                     gn_columns,
+                    smoothed_weight=sw_b,
                 )
             return _gn_normal_eqs_3d(w_, gall, hw_active, bt, omega, wsum, base_hat, gn_columns)
 
@@ -3217,14 +3222,14 @@ def _improve_warp_batched_multi(
     # "outside-patch" fixed statistics, so it can't be tiled -- qwarp_batch
     # guards against those methods before reaching this point.
     use_blok = config.cost_method in ("lpc", "lpa")
-    blok_prep = None
-    _blok_value = None
+    score_pairs = None
     if use_blok:
         assert blok_index_vol is not None
         # (B, V); blok assignment identical per volume, so gather once and tile.
         blok_idx_patches = blok_index_vol.reshape(-1)[flat_idx].repeat(Na, 1)
         blok_prep = prepare_blok_pairs(blok_idx_patches, nblok)
-        _blok_value = lpc_value_pairs if config.cost_method == "lpc" else lpa_value_pairs
+        del blok_idx_patches
+        score_pairs = prepare_local_pearson_pairs(base_rep, weight_rep, blok_prep, config.lpc_ppow)
 
     # Per-volume source + warp for the active subset.
     src = sources_all[active_idx]  # (Na, nz, ny, nx)
@@ -3282,9 +3287,9 @@ def _improve_warp_batched_multi(
         warped_vals = warped_vals * mask_patches[None]  # (Na, P, V)
         warped_flat = warped_vals.reshape(B, -1)
 
-        if use_blok:
-            assert _blok_value is not None
-            corr = _blok_value(base_rep, warped_flat, weight_rep, blok_prep, config.lpc_ppow)
+        if score_pairs is not None:
+            value = score_pairs(warped_flat)
+            corr = -value if config.cost_method == "lpc" else value.abs()
         else:  # use_conv_lpa
             corr = batched_lpa_cost(
                 base_rep,
