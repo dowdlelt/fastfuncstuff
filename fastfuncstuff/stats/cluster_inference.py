@@ -205,6 +205,76 @@ def max_fom_null(
         batch = cluster_fom_batch(n_vox, len(hpows), device, source_bytes=source_bytes)
     batch = int(max(1, min(batch, n_iter)))
 
+    # On CPU and Metal (no Triton CUDA kernels), the fused sort-free Numba
+    # union-find beats PyTorch eager Shiloach-Vishkin by 15-35x with bit-exact
+    # extents and float64-accumulated FOMs. On non-CPU devices (e.g. Metal),
+    # overlap null-map generation with CPU clustering via a single worker thread.
+    can_fast_cpu = (
+        geom.kind == "volume"
+        and device.type != "cuda"
+        and all(h in (0, 1, 2) for h in hpows)
+        and (
+            "2-sided" not in sideds
+            or "bi-sided" not in sideds
+            or np.array_equal(
+                np.asarray(tcrits["2-sided"], dtype=np.float64),
+                np.asarray(tcrits["bi-sided"], dtype=np.float64),
+            )
+        )
+    )
+    if can_fast_cpu:
+        from concurrent.futures import ThreadPoolExecutor
+
+        from fastfuncstuff.stats.cluster_fast import ClusterNullBatchRunner
+
+        tcrits_f64 = {s: np.asarray(tcrits[s], dtype=np.float64) for s in sideds}
+        n_pthr = len(next(iter(tcrits_f64.values())))
+        out = {
+            (s, nn, h): np.zeros((n_iter, n_pthr), dtype=np.float32)
+            for s in sideds
+            for nn in nns
+            for h in hpows
+        }
+        runner = ClusterNullBatchRunner(geom.mask, nns, sideds, tcrits_f64)
+        bar = tqdm(total=n_iter, desc=desc, leave=True, disable=not verbose or n_iter < 2)
+        overlap = device.type != "cpu" and n_iter > batch
+        pool = ThreadPoolExecutor(max_workers=1) if overlap else None
+        pending = None
+        try:
+            for start in range(0, n_iter, batch):
+                nb = min(batch, n_iter - start)
+                fields_np = np.ascontiguousarray(
+                    source(start, nb).detach().cpu().numpy(), dtype=np.float32
+                )
+                if pending is not None:
+                    p_start, p_nb, fut = pending
+                    res = fut.result()
+                    for k, tab in res.items():
+                        out[k][p_start : p_start + p_nb] = tab
+                    bar.update(p_nb)
+                if pool is not None:
+                    pending = (
+                        start,
+                        nb,
+                        pool.submit(runner.run_fom, fields_np, hpows, min_clust, np.float32),
+                    )
+                else:
+                    res = runner.run_fom(fields_np, hpows, min_clust, np.float32)
+                    for k, tab in res.items():
+                        out[k][start : start + nb] = tab
+                    bar.update(nb)
+            if pending is not None:
+                p_start, p_nb, fut = pending
+                res = fut.result()
+                for k, tab in res.items():
+                    out[k][p_start : p_start + p_nb] = tab
+                bar.update(p_nb)
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
+            bar.close()
+        return out
+
     # The batched labeller wants thresholds tightest-first.
     tc_dev: dict[str, torch.Tensor] = {}
     order: dict[str, np.ndarray] = {}

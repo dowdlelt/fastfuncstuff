@@ -104,8 +104,11 @@ def test_cluster_nulls_stay_inside_the_thread_budget(monkeypatch):
     def no_pool(*a, **k):
         raise AssertionError("process pool started at a 1-thread budget")
 
-    monkeypatch.setattr(cluster, "ProcessPoolExecutor", no_pool)
-    monkeypatch.setattr(clustsim, "ProcessPoolExecutor", no_pool)
+    import concurrent.futures
+
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", no_pool)
+    monkeypatch.setattr(cluster, "ProcessPoolExecutor", no_pool, raising=False)
+    monkeypatch.setattr(clustsim, "ProcessPoolExecutor", no_pool, raising=False)
     seen = []
     real = nk.numba_threads
     monkeypatch.setattr(nk, "numba_threads", lambda n=None: seen.append(n) or real(n))
@@ -126,3 +129,72 @@ def test_cluster_nulls_stay_inside_the_thread_budget(monkeypatch):
     finally:
         torch.set_num_threads(prev)
     assert seen and set(seen) == {1}  # once per progress slice
+
+
+def test_cluster_fom_runner_and_neighbor_table_match_reference():
+    """Fused FOM union-find matches cluster_fom_batched across NN, sidedness, hpow, min_clust."""
+    import torch
+
+    from fastfuncstuff.stats.cluster import accumulate_cluster_null
+    from fastfuncstuff.stats.cluster_fast import ClusterNullBatchRunner, build_neighbor_table_fast
+    from fastfuncstuff.stats.cluster_gpu import build_neighbor_table, cluster_fom_batched
+
+    rng = np.random.default_rng(42)
+    mask = np.zeros((16, 18, 14), dtype=bool)
+    mask[2:14, 2:16, 2:12] = True
+    n_vox = int(mask.sum())
+    t = (rng.standard_normal((10, n_vox)) * 2.5).astype(np.float32)
+    # Deliberately place adjacent positive and negative spikes to exercise _tails_touch
+    t[0, 0] = 6.0
+    t[0, 1] = -6.0
+    pthr = (0.05, 0.01, 0.001)
+    tcrits = {
+        "1-sided": np.array([1.7, 2.5, 3.3], dtype=np.float64),
+        "2-sided": np.array([2.0, 2.8, 3.6], dtype=np.float64),
+        "bi-sided": np.array([2.0, 2.8, 3.6], dtype=np.float64),
+    }
+
+    dev = torch.device("cpu")
+    for nn in (1, 2, 3):
+        fast_tbl = build_neighbor_table_fast(mask, nn)
+        ref_tbl = build_neighbor_table(mask, nn, dev).numpy()
+        np.testing.assert_array_equal(fast_tbl, ref_tbl)
+
+    nbr = {nn: build_neighbor_table(mask, nn, dev) for nn in (1, 2, 3)}
+    tc_dev = {s: torch.from_numpy(np.sort(tcrits[s])[::-1].copy()).float() for s in tcrits}
+    order = {s: np.argsort(-tcrits[s], kind="stable") for s in tcrits}
+    scratch = torch.full((10 * n_vox,), -1, dtype=torch.int32)
+
+    for sideds in (("1-sided", "2-sided", "bi-sided"), ("2-sided",)):
+        runner = ClusterNullBatchRunner(mask, (1, 2, 3), sideds, tcrits, n_threads=2)
+        got = runner.run_fom(t, hpows=(0, 1, 2), min_clust=3, dtype=np.float32)
+        ref = cluster_fom_batched(
+            torch.from_numpy(t), nbr, (1, 2, 3), sideds, tc_dev, (0, 1, 2), 3, scratch
+        )
+        for (s, nn, h), tab in ref.items():
+            ref_arr = np.zeros_like(got[(s, nn, h)])
+            ref_arr[:, order[s]] = tab.numpy()
+            np.testing.assert_allclose(got[(s, nn, h)], ref_arr, rtol=1e-5, atol=1e-5)
+
+    # accumulate_cluster_null(fast=False) must match ClusterNull.record for extent and mass
+    null_fast = accumulate_cluster_null(
+        t[:4],
+        mask,
+        dof=30,
+        pthr=pthr,
+        nns=(1, 2, 3),
+        sideds=("1-sided", "2-sided", "bi-sided"),
+        verbose=False,
+        fast=False,
+    )
+    ref_null = ClusterNull(pthr=pthr, nns=(1, 2, 3), sideds=("1-sided", "2-sided", "bi-sided"))
+    ref_null.init_storage(4)
+    for i in range(4):
+        vol = np.zeros(mask.shape, dtype=np.float32)
+        vol[mask] = t[i]
+        ref_null.record(i, vol, 30)
+    for k in ref_null.max_extent:
+        np.testing.assert_array_equal(null_fast.max_extent[k], ref_null.max_extent[k])
+        np.testing.assert_allclose(
+            null_fast.max_mass[k], ref_null.max_mass[k], rtol=1e-5, atol=1e-5
+        )
