@@ -463,9 +463,12 @@ Examples:
         help="Per-slice acquisition timing: text file (one time per line, "
         "seconds) or BIDS JSON with SliceTiming. When given, slice-timing "
         "correction is folded into the SAME resample as the warp chain "
-        "(Roche 2011 joint space-time) -- the data is interpolated once, and "
-        "the temporal shift follows the scanner slice each voxel lands in "
-        "after motion. Requires a 4-D -source and a TR. Works with -phase: the "
+        "(Roche 2011 joint space-time). Each contributing frame is sampled "
+        "directly at the mapped voxel or surface point. Between scanner slices, "
+        "one linearly interpolated acquisition time represents the spatial "
+        "sample. This approximation can attenuate fast signals when neighbouring "
+        "slices are acquired far apart. Requires a 4-D -source and a TR. "
+        "BIDS slice direction must be k or k- if specified. Works with -phase: the "
         "complex channels go through the same space-time resample.",
     )
     st_group.add_argument(
@@ -511,8 +514,8 @@ Examples:
         dest="follow_tissue",
         action="store_false",
         help="Force the frozen-pose (slow-motion-assumption) joint path instead of "
-        "the default tissue-following resample. Matches the pre-2026 behaviour and "
-        "a static 3dTshift-then-motion two-step.",
+        "the default tissue-following resample. All temporal neighbours use "
+        "the output frame's pose and its mapped acquisition time.",
     )
 
     st_group.add_argument(
