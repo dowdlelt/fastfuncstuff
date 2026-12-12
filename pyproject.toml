@@ -213,8 +213,9 @@ ffs_varpart = "fastfuncstuff.cli.varpart:main"
 # Benchmark / testing
 ffs_benchmark = "fastfuncstuff.cli.benchmark:main"
 ffs_profile = "fastfuncstuff.cli.profile:main"
-# Shell completions
+# Shell completions & fork daemon
 ffs_completion = "fastfuncstuff.cli.completion:main"
+ffs_daemon = "fastfuncstuff.cli.daemon:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

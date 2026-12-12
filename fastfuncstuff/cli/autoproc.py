@@ -1348,6 +1348,14 @@ def build_parser() -> argparse.ArgumentParser:
         "On a Mac, auto or mps uses Metal for the stages it helps and the CPU for the "
         "float64-only ones (ffs_blipflip, ffs_segment).",
     )
+    g.add_argument(
+        "-use_daemon",
+        action="store_true",
+        help="start a script-scoped ffs_daemon fork server at the top of the emitted "
+        "script (stopped on EXIT) so ffs_* stages skip repeated Python/torch/numba "
+        "import costs; emitted commands remain plain copy-pasteable CLI calls and "
+        "fall back to cold launch if ffs_daemon is absent.",
+    )
 
     g = p.add_argument_group("output format (nii | nii.gz/gz | nii.zst/zst)")
     g.add_argument(
@@ -3267,6 +3275,7 @@ def main(argv: list[str] | None = None) -> int:
     opt.nordic_save_resid = args.nordic_save_resid  # ty: ignore[missing-attribute]  # emitter reads via getattr
     opt.batch_overwrite = args.batch_overwrite
     opt.qc = not args.no_qc
+    opt.use_daemon = bool(args.use_daemon)
     # Output formats: keep the Options (config) default unless the user set one.
     if args.fmt is not None:
         opt.fmt = args.fmt
