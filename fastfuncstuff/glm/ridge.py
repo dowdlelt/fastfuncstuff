@@ -95,6 +95,86 @@ def _gpu_interp_fracs(
 
 
 @torch.inference_mode()
+def _fit_ridge_svd_factors(
+    X: torch.Tensor,
+    y: torch.Tensor,
+    fracs: np.ndarray,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Factor ``X`` via truncated SVD and solve per-target ridge alphas for ``fracs``.
+
+    Returns ``(Vt, S_sq, ols_coef_rotated, targetalphas_all)`` where:
+    - ``Vt``: ``(n_valid_rank, n_features)``
+    - ``S_sq``: ``(n_valid_rank,)``
+    - ``ols_coef_rotated``: ``(n_valid_rank, n_targets)`` = ``(U.T @ y) / S``
+    - ``targetalphas_all``: ``(n_fracs, n_targets)``
+
+    Returns ``None`` if ``X`` has zero valid singular values.
+    """
+    X = X.to(device)
+    y = y.to(device)
+
+    factor_device = cpu_if_mps(device, "svd")
+    U, S, Vt = plinalg.svd(X.to(factor_device), full_matrices=False)
+
+    tol = 1e-10 * S[0]
+    valid_mask = S > tol
+    n_valid = int(valid_mask.sum().item())
+    if n_valid < len(S):
+        S = S[valid_mask]
+        U = U[:, valid_mask]
+        Vt = Vt[valid_mask, :]
+    if len(S) == 0:
+        return None
+
+    S_min_sq = S[-1].item() ** 2
+    S_max_sq = S[0].item() ** 2
+    if factor_device != device:
+        U = U.to(device)
+        S = S.to(device)
+        Vt = Vt.to(device)
+
+    S_sq = S * S
+    SMALL_BIAS = 10e-3
+    BIG_BIAS = 10e3
+    val2 = SMALL_BIAS if S_min_sq == 0 else SMALL_BIAS * S_min_sq
+    val1 = BIG_BIAS * S_max_sq
+    log_min = np.floor(np.log10(val2))
+    log_max = np.ceil(np.log10(val1))
+    if (log_max - log_min) > 25:
+        log_min = log_max - 25
+
+    alphagrid = torch.cat(
+        [
+            torch.tensor([0.0], device=device, dtype=X.dtype),
+            torch.tensor(10 ** np.arange(log_min, log_max, 0.2), device=device, dtype=X.dtype),
+        ]
+    )
+    sclg = S_sq.unsqueeze(0) / (S_sq.unsqueeze(0) + alphagrid.unsqueeze(1))
+    sclg_sq = sclg * sclg
+
+    _ALPHA_FLOOR = 1e-30
+    log_alphagrid_dev = torch.log10(alphagrid.flip(0) + _ALPHA_FLOOR)
+    fracs_dev = torch.tensor(fracs, device=device, dtype=X.dtype)
+
+    Uty = U.T @ y
+    ols_coef_rotated = Uty / S.unsqueeze(1)
+    newlen = torch.sqrt(sclg_sq @ (ols_coef_rotated * ols_coef_rotated))
+    ols_len = newlen[0:1, :]
+    newlen = newlen / (ols_len + 1e-10)
+
+    zero_variance = ols_len.squeeze(0) < 1e-8
+    if zero_variance.any():
+        newlen[:, zero_variance] = 1.0
+
+    log_target_alphas_all = _gpu_interp_fracs(newlen.flip(0), log_alphagrid_dev, fracs_dev)
+    targetalphas_all = (10.0**log_target_alphas_all - _ALPHA_FLOOR).clamp(min=0.0)
+    if torch.isnan(targetalphas_all).any() or torch.isinf(targetalphas_all).any():
+        targetalphas_all = torch.nan_to_num(targetalphas_all, nan=0.0, posinf=1e10, neginf=0.0)
+    return Vt, S_sq, ols_coef_rotated, targetalphas_all
+
+
+@torch.inference_mode()
 def _fit_ridge_multiple_fracs(
     X: torch.Tensor,
     y: torch.Tensor,
@@ -136,45 +216,39 @@ def _fit_ridge_multiple_fracs(
         Coefficients for each fraction and target.
         Device: same as ``device`` when chunk_size is None; CPU otherwise.
     """
-    X = X.to(device)
-    chunk_mode = chunk_size is not None
-    if not chunk_mode:
-        y = y.to(device)
-
     n_samples, n_features = X.shape
     n_targets = y.shape[1]
     n_fracs = len(fracs)
+    chunk_mode = chunk_size is not None
 
-    # Metal has a native SVD now, but it loses to Apple's CPU LAPACK at design
-    # sizes (see utils._MPS_CPU_OPS). Factor the shared design on CPU, then copy
-    # its reusable factors once; all voxel-scale products remain on Metal.
+    if not chunk_mode:
+        factors = _fit_ridge_svd_factors(X, y, fracs, device)
+        if factors is None:
+            return torch.zeros(n_features, n_fracs, n_targets, device=device)
+        Vt, S_sq, ols_coef_rotated, targetalphas_all = factors
+        n_valid_rank = Vt.shape[0]
+        sc_all = S_sq.unsqueeze(1).unsqueeze(2) / (
+            S_sq.unsqueeze(1).unsqueeze(2) + targetalphas_all.unsqueeze(0)
+        )
+        ridge_coef_rotated_all = sc_all * ols_coef_rotated.unsqueeze(1)
+        ridge_flat = ridge_coef_rotated_all.reshape(n_valid_rank, n_fracs * n_targets)
+        coefs_flat = Vt.T @ ridge_flat
+        return coefs_flat.reshape(n_features, n_fracs, n_targets)
+
+    X = X.to(device)
     factor_device = cpu_if_mps(device, "svd")
     U, S, Vt = plinalg.svd(X.to(factor_device), full_matrices=False)
-
-    # Handle rank-deficiency: Filter out zero/tiny singular values
-    # This prevents 0/0 = NaN when computing sclg with alpha=0
-    tol = 1e-10 * S[0]  # Tolerance relative to largest singular value
+    tol = 1e-10 * S[0]
     valid_mask = S > tol
-    n_valid = valid_mask.sum().item()
-
+    n_valid = int(valid_mask.sum().item())
     if n_valid < len(S):
-        # Rank deficient - truncate to valid singular values
         S = S[valid_mask]
         U = U[:, valid_mask]
         Vt = Vt[valid_mask, :]
-
-    # Keep track of valid rank (may be less than n_features if rank-deficient)
     n_valid_rank = len(S)
-
-    # Edge case: completely rank-deficient (no valid singular values)
     if n_valid_rank == 0:
-        if chunk_mode:
-            return torch.zeros(n_features, n_fracs, n_targets)  # CPU
-        else:
-            return torch.zeros(n_features, n_fracs, n_targets, device=device)
+        return torch.zeros(n_features, n_fracs, n_targets)
 
-    # Read the two scalar bounds before moving CPU-factored MPS factors back to
-    # Metal, avoiding an accelerator synchronization for each ``.item()``.
     S_min_sq = S[-1].item() ** 2
     S_max_sq = S[0].item() ** 2
     if factor_device != device:
@@ -182,134 +256,55 @@ def _fit_ridge_multiple_fracs(
         S = S.to(device)
         Vt = Vt.to(device)
 
-    # Squared singular values
-    S_sq = S**2
-
-    # Create alpha grid for interpolation (log-spaced from small to large)
-    # Match fracridge exactly: BIG_BIAS = 10e3 = 10000, SMALL_BIAS = 10e-3 = 0.01
-    SMALL_BIAS = 10e-3  # 0.01
-    BIG_BIAS = 10e3  # 10000
-
-    # Match fracridge logic: if smallest singular value squared is zero, use SMALL_BIAS
-    if S_min_sq == 0:
-        val2 = SMALL_BIAS
-    else:
-        val2 = SMALL_BIAS * S_min_sq
-
+    S_sq = S * S
+    SMALL_BIAS = 10e-3
+    BIG_BIAS = 10e3
+    val2 = SMALL_BIAS if S_min_sq == 0 else SMALL_BIAS * S_min_sq
     val1 = BIG_BIAS * S_max_sq
-
-    # Log-spaced grid with step 0.2 (like fracridge BIAS_STEP = 0.2)
     log_min = np.floor(np.log10(val2))
     log_max = np.ceil(np.log10(val1))
-
-    # Limit grid size to avoid memory issues (max ~125 points with step 0.2)
-    if (log_max - log_min) > 25:  # 25 / 0.2 = 125 points
+    if (log_max - log_min) > 25:
         log_min = log_max - 25
 
-    # Include alpha=0 at the start (for pure OLS case)
     alphagrid = torch.cat(
         [
             torch.tensor([0.0], device=device, dtype=X.dtype),
             torch.tensor(10 ** np.arange(log_min, log_max, 0.2), device=device, dtype=X.dtype),
         ]
     )
-
-    # Compute coefficient scaling for each alpha in grid
-    # sclg = S^2 / (S^2 + alpha), shape: (n_alphas, n_valid_rank)
     sclg = S_sq.unsqueeze(0) / (S_sq.unsqueeze(0) + alphagrid.unsqueeze(1))
-    sclg_sq = sclg**2
+    sclg_sq = sclg * sclg
+    _ALPHA_FLOOR = 1e-30
+    log_alphagrid_dev = torch.log10(alphagrid.flip(0) + _ALPHA_FLOOR)
+    fracs_dev = torch.tensor(fracs, device=device, dtype=X.dtype)
 
-    # log10-alpha grid (shared across all chunks / all targets).
-    # Use log10(alpha + _ALPHA_FLOOR) rather than log(1+alpha).
-    # For small alphas (alpha ~ 1e-12), log(1+alpha) ≈ alpha ≈ 0, which
-    # collapses the entire interpolation domain to zero and maps all fracs
-    # to alpha=0 (OLS), disabling regularization entirely.
-    # log10 with a floor correctly separates alpha=0 from tiny positive alphas.
-    _ALPHA_FLOOR = 1e-30  # tiny constant so log10(0) stays finite
-    # Keep log-alpha grid on device — no CPU roundtrip needed
-    log_alphagrid_dev = torch.log10(alphagrid.flip(0) + _ALPHA_FLOOR)  # (n_alphas,)
-    fracs_dev = torch.tensor(fracs, device=device, dtype=X.dtype)  # (n_fracs,)
-
-    if not chunk_mode:
-        # ====================================================================
-        # Original single-pass path (y already on device)
-        # ====================================================================
-        Uty = U.T @ y  # (n_valid, n_targets)
-        ols_coef_rotated = Uty / S.unsqueeze(1)  # (n_valid, n_targets)
-
-        newlen = torch.sqrt(torch.einsum("aj,jt->at", sclg_sq, ols_coef_rotated**2))
-        ols_len = newlen[0:1, :]  # (1, n_targets)
-        newlen = newlen / (ols_len + 1e-10)  # (n_alphas, n_targets)
-
-        zero_variance = ols_len.squeeze() < 1e-8
+    coefs_cpu = torch.zeros(n_features, n_fracs, n_targets)
+    assert chunk_size is not None
+    for c0 in range(0, n_targets, chunk_size):
+        c1 = min(c0 + chunk_size, n_targets)
+        chunk = c1 - c0
+        y_chunk = y[:, c0:c1].to(device)
+        Uty_chunk = U.T @ y_chunk
+        ols_chunk = Uty_chunk / S.unsqueeze(1)
+        newlen_chunk = torch.sqrt(sclg_sq @ (ols_chunk * ols_chunk))
+        ols_len_chunk = newlen_chunk[0:1, :]
+        newlen_chunk = newlen_chunk / (ols_len_chunk + 1e-10)
+        zero_variance = ols_len_chunk.squeeze(0) < 1e-8
         if zero_variance.any():
-            newlen[:, zero_variance] = 1.0
+            newlen_chunk[:, zero_variance] = 1.0
+        log_target_alphas = _gpu_interp_fracs(newlen_chunk.flip(0), log_alphagrid_dev, fracs_dev)
+        targetalphas = (10.0**log_target_alphas - _ALPHA_FLOOR).clamp(min=0.0)
+        if torch.isnan(targetalphas).any() or torch.isinf(targetalphas).any():
+            targetalphas = torch.nan_to_num(targetalphas, nan=0.0, posinf=1e10, neginf=0.0)
+        sc_chunk = S_sq.unsqueeze(1).unsqueeze(2) / (
+            S_sq.unsqueeze(1).unsqueeze(2) + targetalphas.unsqueeze(0)
+        )
+        ridge_chunk = sc_chunk * ols_chunk.unsqueeze(1)
+        ridge_flat = ridge_chunk.reshape(n_valid_rank, n_fracs * chunk)
+        coefs_flat = Vt.T @ ridge_flat
+        coefs_cpu[:, :, c0:c1] = coefs_flat.reshape(n_features, n_fracs, chunk).cpu()
 
-        # Vectorized GPU interpolation — replaces per-target np.interp loop
-        log_target_alphas_all = _gpu_interp_fracs(
-            newlen.flip(0), log_alphagrid_dev, fracs_dev
-        )  # (n_fracs, n_targets) on device
-
-        targetalphas_all = (10.0**log_target_alphas_all - _ALPHA_FLOOR).clamp(min=0.0)
-
-        if torch.isnan(targetalphas_all).any() or torch.isinf(targetalphas_all).any():
-            targetalphas_all = torch.nan_to_num(targetalphas_all, nan=0.0, posinf=1e10, neginf=0.0)
-
-        sc_all = S_sq.unsqueeze(1).unsqueeze(2) / (
-            S_sq.unsqueeze(1).unsqueeze(2) + targetalphas_all.unsqueeze(0)
-        )  # (n_valid_rank, n_fracs, n_targets)
-
-        ridge_coef_rotated_all = sc_all * ols_coef_rotated.unsqueeze(1)
-
-        ridge_flat = ridge_coef_rotated_all.reshape(n_valid_rank, n_fracs * n_targets)
-        coefs_flat = Vt.T @ ridge_flat  # (n_features, n_fracs * n_targets)
-        coefs = coefs_flat.reshape(n_features, n_fracs, n_targets)
-        return coefs
-
-    else:
-        # ====================================================================
-        # Chunked path: y stays on CPU, accumulate coefs on CPU
-        # Peak GPU memory per chunk ≈ chunk_size * (n_valid * n_fracs + n_features) floats
-        # ====================================================================
-        coefs_cpu = torch.zeros(n_features, n_fracs, n_targets)  # CPU
-
-        for c0 in range(0, n_targets, chunk_size):
-            c1 = min(c0 + chunk_size, n_targets)
-            chunk = c1 - c0
-
-            y_chunk = y[:, c0:c1].to(device)  # (n_samples, chunk)
-            Uty_chunk = U.T @ y_chunk  # (n_valid, chunk)
-            ols_chunk = Uty_chunk / S.unsqueeze(1)  # (n_valid, chunk)
-
-            newlen_chunk = torch.sqrt(
-                torch.einsum("aj,jt->at", sclg_sq, ols_chunk**2)
-            )  # (n_alphas, chunk)
-            ols_len_chunk = newlen_chunk[0:1, :]  # (1, chunk)
-            newlen_chunk = newlen_chunk / (ols_len_chunk + 1e-10)
-
-            zero_variance = ols_len_chunk.squeeze(0) < 1e-8  # (chunk,)
-            if zero_variance.any():
-                newlen_chunk[:, zero_variance] = 1.0
-
-            # Vectorized GPU interpolation — replaces per-target np.interp loop
-            log_target_alphas = _gpu_interp_fracs(
-                newlen_chunk.flip(0), log_alphagrid_dev, fracs_dev
-            )  # (n_fracs, chunk) on device
-
-            targetalphas = (10.0**log_target_alphas - _ALPHA_FLOOR).clamp(min=0.0)
-            if torch.isnan(targetalphas).any() or torch.isinf(targetalphas).any():
-                targetalphas = torch.nan_to_num(targetalphas, nan=0.0, posinf=1e10, neginf=0.0)
-
-            sc_chunk = S_sq.unsqueeze(1).unsqueeze(2) / (
-                S_sq.unsqueeze(1).unsqueeze(2) + targetalphas.unsqueeze(0)
-            )  # (n_valid, n_fracs, chunk)
-
-            ridge_chunk = sc_chunk * ols_chunk.unsqueeze(1)  # (n_valid, n_fracs, chunk)
-            ridge_flat = ridge_chunk.reshape(n_valid_rank, n_fracs * chunk)
-            coefs_flat = Vt.T @ ridge_flat  # (n_features, n_fracs * chunk)
-            coefs_cpu[:, :, c0:c1] = coefs_flat.reshape(n_features, n_fracs, chunk).cpu()
-
-        return coefs_cpu
+    return coefs_cpu
 
 
 @dataclass
@@ -640,14 +635,13 @@ def _fit_ridge_chunk(
         - r2_by_frac: (chunk_voxels, n_fracs) R² for each fraction
         - r2_by_frac: (chunk_voxels, n_fracs) CV R² for each fraction
     """
-    from .xval import project_out_nuisance_per_run
+    from .xval import _cod_ratio, compute_qr_projectors, project_out_nuisance_per_run
 
     chunk_voxels, n_timepoints = data_chunk.shape
     n_trials = design_matrix.shape[1]
     n_fracs = len(fracs)
     n_runs = len(run_starts)
 
-    # Validate run_starts
     if len(run_starts) != n_runs:
         raise ValueError(
             f"run_starts has {len(run_starts)} elements but n_runs={n_runs}. "
@@ -655,241 +649,213 @@ def _fit_ridge_chunk(
             f"not including the total timepoints."
         )
 
-    # Compute run lengths using pattern from xval.py
-    # run_starts contains starting timepoints for each run, e.g., [0, 120, 240] for 3 runs of 120 TRs
     run_lengths = np.diff(run_starts + [n_timepoints])
+    design_dev = design_matrix.to(device)
+    cond_design_dev = condition_design.to(device)
+    trial_cond_dev = trial_condition_ids.to(device)
+    trial_run_dev = trial_run_ids.to(device) if trial_run_ids is not None else None
 
-    # Cross-validation loop with proper polynomial projection
-    predictions_by_frac = [
-        torch.zeros(chunk_voxels, n_timepoints, device=device) for _ in range(n_fracs)
-    ]
-    actual_test_clean = torch.zeros(chunk_voxels, n_timepoints, device=device)
-
-    fold_idx = 0
-    for train_runs, test_runs in cv_splits:
-        fold_idx += 1
-        # ========================================================================
-        # 1. Extract train data and build run_starts for train subset
-        # ========================================================================
-        train_tps = []
-        train_run_starts_local = [0]  # Run starts relative to concatenated train data
-        for run_idx in train_runs:
-            start_tp = run_starts[run_idx]
-            run_length = run_lengths[run_idx]
-            train_tps.extend(range(start_tp, start_tp + run_length))
-            train_run_starts_local.append(len(train_tps))
-        train_run_starts_local = train_run_starts_local[:-1]  # Remove last (it's the total length)
-
-        # ========================================================================
-        # Build training-trial mask BEFORE extracting design.
-        # Test-run trial columns would be near-zero in training data (only HRF
-        # tail leakage, not exact zero), causing condition numbers ~1e7 and
-        # catastrophically wrong betas.  Use ONLY training-run trial columns.
-        # ========================================================================
-        if trial_run_ids is not None:
-            train_runs_tensor = torch.tensor(
-                train_runs, dtype=trial_run_ids.dtype, device=trial_run_ids.device
-            )
-            train_trial_mask = torch.isin(trial_run_ids, train_runs_tensor)
-        else:
-            train_trial_mask = torch.ones(
-                trial_condition_ids.shape[0], dtype=torch.bool, device=trial_condition_ids.device
-            )
-
-        train_data = data_chunk[:, train_tps]  # (chunk_voxels, n_train_tps)
-        # Use only training-run trial columns → eliminates near-zero columns
-        train_design_raw = design_matrix[train_tps, :][
-            :, train_trial_mask
-        ]  # (n_train_tps, n_train_trials)
-        train_nuisance = [nuisance_per_run[i] for i in train_runs]
-
-        # ========================================================================
-        # 2. Project polynomials from train data and design
-        # ========================================================================
-        train_data_clean, train_design_clean = project_out_nuisance_per_run(
-            train_data,
-            train_design_raw,
-            train_nuisance,
-            train_run_starts_local,
-            device=device,
-        )
-
-        # ========================================================================
-        # 3. Fit ridge on cleaned train data (only training-trial columns)
-        # ========================================================================
-        train_data_clean_t = train_data_clean.T  # (n_train_tps, chunk_voxels)
-        # coefs_train: (n_train_trials, n_fracs, chunk_voxels)
-        coefs_train = _fit_ridge_multiple_fracs(
-            train_design_clean, train_data_clean_t, fracs, device
-        )
-
-        # ========================================================================
-        # 4. Extract test data and project polynomials
-        # ========================================================================
-        test_tps = []
-        test_run_starts_local = [0]
-        for run_idx in test_runs:
-            start_tp = run_starts[run_idx]
-            run_length = run_lengths[run_idx]
-            test_tps.extend(range(start_tp, start_tp + run_length))
-            test_run_starts_local.append(len(test_tps))
-        test_run_starts_local = test_run_starts_local[:-1]
-
-        test_data = data_chunk[:, test_tps]  # (chunk_voxels, n_test_tps)
-        test_nuisance = [nuisance_per_run[i] for i in test_runs]
-
-        # ========================================================================
-        # 5. Average single-trial betas within conditions, predict with condition design
-        # ========================================================================
-        n_conditions = int(trial_condition_ids.max().item()) + 1
-
-        # Project nuisance from both test data and condition design in one call
-        test_cond_design_raw = condition_design[test_tps, :]  # (n_test_tps, n_conditions)
-        test_data_clean, test_cond_design_clean = project_out_nuisance_per_run(
-            test_data,
-            test_cond_design_raw,
-            test_nuisance,
-            test_run_starts_local,
-            device=device,
-        )
-
-        # Condition-average betas from training-trial coefs.
-        # coefs_train rows correspond to trial_condition_ids[train_trial_mask].
-        cond_betas_all = torch.zeros(n_conditions, n_fracs, chunk_voxels, device=device)
-        train_cond_ids = trial_condition_ids[train_trial_mask]  # (n_train_trials,)
-
-        for cond_idx in range(n_conditions):
-            cond_mask = train_cond_ids == cond_idx
-            if cond_mask.sum() > 0:
-                # Average across training trials for this condition, all fractions
-                cond_betas_all[cond_idx, :, :] = coefs_train[cond_mask, :, :].mean(dim=0)
-
-        # Predict for all fractions at once
-        # test_cond_design_clean: (n_test_tps, n_conditions)
-        # cond_betas_all: (n_conditions, n_fracs, chunk_voxels)
-        # Result: (n_test_tps, n_fracs, chunk_voxels)
-        y_pred_all = torch.einsum("tc,cfv->tfv", test_cond_design_clean, cond_betas_all)
-
-        # Scatter predictions to output accumulators (vectorized)
-        test_tps_tensor = torch.tensor(test_tps, device=device)
-        for frac_idx in range(n_fracs):
-            predictions_by_frac[frac_idx][:, test_tps_tensor] = y_pred_all[:, frac_idx, :].T
-
-        # Store cleaned test data (vectorized)
-        actual_test_clean[:, test_tps_tensor] = test_data_clean
-
-    # Compute R² for each fraction (comparing cleaned data to predictions)
-    r2_by_frac = torch.zeros(chunk_voxels, n_fracs, device=device)
-
-    for frac_idx in range(n_fracs):
-        pred = predictions_by_frac[frac_idx]
-        r2_by_frac[:, frac_idx] = compute_r2_metric(actual_test_clean, pred, metric="cod")
-
-    # Select optimal fraction per voxel (highest CV R²)
-    xval_r2, best_frac_idx = r2_by_frac.max(dim=1)
-    # fracs is a numpy float64 array; force float32 so this is valid on MPS.
-    fracs_dev = torch.tensor(fracs, device=device, dtype=torch.float32)
-    optimal_fracs = fracs_dev[best_frac_idx]
-
-    # ========================================================================
-    # Refit on full data (all runs) with optimal fraction per voxel
-    # ========================================================================
-    # Project polynomials from full data and design
+    # Per-run nuisance projection is strictly run-local (block-diagonal), so
+    # projecting each run's data, single-trial design, and condition design once
+    # before the CV loop is mathematically identical to re-projecting inside
+    # every fold and in the final refit (zero cross-run leakage).
+    q_factors = compute_qr_projectors(nuisance_per_run, run_starts, device=device)
     data_clean, design_clean = project_out_nuisance_per_run(
         data_chunk,
-        design_matrix,
+        design_dev,
         nuisance_per_run,
         run_starts,
         device=device,
+        precomputed_q_factors=q_factors,
     )
+    cond_proj_runs = []
+    for run_idx in range(n_runs):
+        s_tp = run_starts[run_idx]
+        e_tp = s_tp + int(run_lengths[run_idx])
+        c_run = cond_design_dev[s_tp:e_tp, :]
+        Q = q_factors[run_idx]
+        cond_proj_runs.append(c_run - Q @ (Q.T @ c_run) if Q is not None else c_run)
+    cond_design_clean = torch.cat(cond_proj_runs, dim=0)
 
-    # Fit ridge for all fractions
-    data_clean_t = data_clean.T  # (n_timepoints, chunk_voxels)
-    coefs_final = _fit_ridge_multiple_fracs(design_clean, data_clean_t, fracs, device)
+    # Standard LORO CV partitions all timepoints disjointly across test folds;
+    # in that case SSE accumulates directly per fold with zero (F, V, T) buffer.
+    all_test_tps: list[int] = []
+    for _tr, te in cv_splits:
+        for run_idx in te:
+            s_tp = run_starts[run_idx]
+            all_test_tps.extend(range(s_tp, s_tp + int(run_lengths[run_idx])))
+    is_partition = len(all_test_tps) == n_timepoints and len(set(all_test_tps)) == n_timepoints
 
-    # Extract trial betas at optimal fraction for each voxel (vectorized)
-    # coefs_final: (n_trials, n_fracs, chunk_voxels)
-    # best_frac_idx: (chunk_voxels,) indices into n_fracs dimension
-    # Use advanced indexing to extract optimal betas for all voxels at once
-    voxel_indices = torch.arange(chunk_voxels, device=device)
-    betas_final = coefs_final[:, best_frac_idx, voxel_indices].T  # (chunk_voxels, n_trials)
+    if is_partition:
+        ss_res_by_frac = torch.zeros(chunk_voxels, n_fracs, device=device, dtype=data_clean.dtype)
+        predictions_by_frac: list[torch.Tensor] = []
+        actual_test_clean = data_clean
+    else:
+        ss_res_by_frac = torch.empty(0, device=device)
+        predictions_by_frac = [
+            torch.zeros(chunk_voxels, n_timepoints, device=device, dtype=data_clean.dtype)
+            for _ in range(n_fracs)
+        ]
+        actual_test_clean = torch.zeros(
+            chunk_voxels, n_timepoints, device=device, dtype=data_clean.dtype
+        )
 
-    # Compute final R² on nuisance-projected data using the fitted model
-    # coefficients at the selected fraction (pre-autoscale).
-    #
-    # IMPORTANT: GLMsingle-style autoscaling below includes an additive offset
-    # in beta space to align regularized and OLS beta distributions. That
-    # offset is intended for beta reporting and can distort time-series
-    # reconstruction if applied back through the design matrix. Therefore,
-    # in-sample R² must be evaluated before autoscaling.
-    y_pred_final = betas_final @ design_clean.T  # (chunk_voxels, n_timepoints)
-    r2_final = compute_r2_metric(data_clean, y_pred_final, metric="cod")
+    n_conditions = int(cond_design_clean.shape[1])
 
-    # ========================================================================
-    # Apply GLMsingle-style autoscaling to undo shrinkage bias (vectorized)
-    # ========================================================================
-    if autoscale:
-        # Find the index for frac=1.0 (pure OLS case)
-        frac_dists = np.abs(fracs - 1.0)
-        frac_ols_idx = int(np.argmin(frac_dists))
+    with torch.inference_mode():
+        for train_runs, test_runs in cv_splits:
+            train_tps: list[int] = []
+            for run_idx in train_runs:
+                s_tp = run_starts[run_idx]
+                train_tps.extend(range(s_tp, s_tp + int(run_lengths[run_idx])))
+            test_tps: list[int] = []
+            for run_idx in test_runs:
+                s_tp = run_starts[run_idx]
+                test_tps.extend(range(s_tp, s_tp + int(run_lengths[run_idx])))
 
-        # Extract unregularized betas for all voxels
-        betas_ols = coefs_final[:, frac_ols_idx, :].T  # (chunk_voxels, n_trials)
+            if trial_run_dev is not None:
+                train_runs_t = torch.tensor(train_runs, dtype=trial_run_dev.dtype, device=device)
+                train_trial_mask = torch.isin(trial_run_dev, train_runs_t)
+            else:
+                train_trial_mask = torch.ones(
+                    trial_cond_dev.shape[0], dtype=torch.bool, device=device
+                )
 
-        # Find voxels that need scaling (optimal frac < 0.99)
-        needs_scaling = optimal_fracs < 0.99
-        n_scale = int(needs_scaling.sum().item())
+            train_tps_t = torch.tensor(train_tps, dtype=torch.long, device=device)
+            test_tps_t = torch.tensor(test_tps, dtype=torch.long, device=device)
 
-        if n_scale > 0:
-            # Batch process all voxels that need scaling
-            regularized_batch = betas_final[needs_scaling, :]  # (n_scale, n_trials)
-            ols_batch = betas_ols[needs_scaling, :]  # (n_scale, n_trials)
+            train_data_clean = data_clean[:, train_tps_t]
+            train_design_clean = design_clean[train_tps_t][:, train_trial_mask]
+            test_data_clean = data_clean[:, test_tps_t]
+            test_cond_design_clean = cond_design_clean[test_tps_t, :]
 
-            # Skip autoscaling for near-constant regularized beta vectors.
-            # In this regime, fitting [scale, offset] is ill-conditioned and can
-            # produce extreme scales that explode individual trial betas.
-            reg_centered = regularized_batch - regularized_batch.mean(dim=1, keepdim=True)
-            reg_var = torch.mean(reg_centered**2, dim=1)
-            valid_variance = reg_var > 1e-8
+            if not is_partition:
+                actual_test_clean[:, test_tps_t] = test_data_clean
 
-            # Build design matrix for all voxels: [regularized, ones]
-            # X_batch: (n_scale, n_trials, 2)
-            ones = torch.ones(n_scale, n_trials, 1, dtype=regularized_batch.dtype, device=device)
-            X_batch = torch.cat([regularized_batch.unsqueeze(2), ones], dim=2)
+            factors = _fit_ridge_svd_factors(train_design_clean, train_data_clean.T, fracs, device)
+            y_test_t = test_data_clean.T  # (n_test_tps, chunk_voxels)
+            if factors is None:
+                if is_partition:
+                    ss_res_by_frac += (y_test_t * y_test_t).sum(dim=0).unsqueeze(1)
+                continue
 
-            # Solve batched OLS: [scale, offset] = (X'X)^{-1} X'y
-            # XtX: (n_scale, 2, 2), Xty: (n_scale, 2)
-            XtX = torch.bmm(X_batch.transpose(1, 2), X_batch)  # (n_scale, 2, 2)
-            Xty = torch.bmm(X_batch.transpose(1, 2), ols_batch.unsqueeze(2)).squeeze(
-                2
-            )  # (n_scale, 2)
+            Vt_tr, S_sq_tr, ols_rot_tr, targetalphas_tr = factors
+            # Fold condition-averaging A and test condition design into the SVD
+            # right-singular subspace: y_pred = ((X_test_cond @ A) @ Vt.T) @ W_rot.
+            # This avoids materialising (n_train_trials, n_fracs, chunk_voxels)
+            # single-trial betas and the per-condition Python averaging loop.
+            train_cond_ids = trial_cond_dev[train_trial_mask]
+            n_tr_trials = int(train_cond_ids.numel())
+            A = torch.zeros(
+                n_conditions, n_tr_trials, dtype=train_design_clean.dtype, device=device
+            )
+            if n_tr_trials > 0:
+                valid_c = (train_cond_ids >= 0) & (train_cond_ids < n_conditions)
+                c_ids = train_cond_ids[valid_c]
+                tr_cols = torch.arange(n_tr_trials, device=device)[valid_c]
+                counts = torch.bincount(c_ids, minlength=n_conditions).to(train_design_clean.dtype)
+                A[c_ids, tr_cols] = 1.0 / counts[c_ids].clamp(min=1.0)
+            if is_partition and 0 < n_conditions < test_cond_design_clean.shape[0]:
+                # Exact Pythagorean QR reduction: col(X_test_cond) = col(Q_c) has
+                # dim r <= n_conditions < T_test, so projecting y_test and M onto
+                # Q_c shrinks all n_fracs GEMMs and residual sums by T_test / r.
+                Q_c, R_c = plinalg.qr(test_cond_design_clean, mode="reduced")
+                y_tilde = Q_c.T @ y_test_t  # (r, chunk_voxels)
+                y_perp = y_test_t - Q_c @ y_tilde
+                ss_perp = (y_perp * y_perp).sum(dim=0)  # (chunk_voxels,)
+                M_tilde = (R_c @ A) @ Vt_tr.T  # (r, n_valid_rank)
+                for frac_idx in range(n_fracs):
+                    sc_f = S_sq_tr.unsqueeze(1) / (
+                        S_sq_tr.unsqueeze(1) + targetalphas_tr[frac_idx : frac_idx + 1, :]
+                    )
+                    diff = y_tilde - M_tilde @ (sc_f * ols_rot_tr)
+                    ss_res_by_frac[:, frac_idx] += ss_perp + (diff * diff).sum(dim=0)
+            else:
+                M = (test_cond_design_clean @ A) @ Vt_tr.T  # (n_test_tps, n_valid_rank)
+                for frac_idx in range(n_fracs):
+                    sc_f = S_sq_tr.unsqueeze(1) / (
+                        S_sq_tr.unsqueeze(1) + targetalphas_tr[frac_idx : frac_idx + 1, :]
+                    )
+                    yp_f = M @ (sc_f * ols_rot_tr)  # (n_test_tps, chunk_voxels)
+                    if is_partition:
+                        diff = y_test_t - yp_f
+                        ss_res_by_frac[:, frac_idx] += (diff * diff).sum(dim=0)
+                    else:
+                        predictions_by_frac[frac_idx][:, test_tps_t] = yp_f.T
 
-            # Add small regularization for stability
-            XtX = XtX + 1e-10 * torch.eye(2, device=device).unsqueeze(0)
+        if is_partition:
+            y_mean = data_clean.mean(dim=1, keepdim=True)
+            ss_tot = ((data_clean - y_mean) ** 2).sum(dim=1)
+            r2_by_frac = _cod_ratio(ss_res_by_frac, ss_tot.unsqueeze(1)).float()
+        else:
+            r2_by_frac = torch.zeros(chunk_voxels, n_fracs, device=device)
+            for frac_idx in range(n_fracs):
+                r2_by_frac[:, frac_idx] = compute_r2_metric(
+                    actual_test_clean, predictions_by_frac[frac_idx], metric="cod"
+                )
 
-            # Solve all systems at once
-            scale_offset_batch = plinalg.solve(XtX, Xty)  # (n_scale, 2)
-            scales = scale_offset_batch[:, 0]  # (n_scale,)
-            offsets = scale_offset_batch[:, 1]  # (n_scale,)
+        xval_r2, best_frac_idx = r2_by_frac.max(dim=1)
+        fracs_dev = torch.tensor(fracs, device=device, dtype=torch.float32)
+        optimal_fracs = fracs_dev[best_frac_idx]
 
-            # Revert to identity for unstable transforms
-            finite_mask = torch.isfinite(scales) & torch.isfinite(offsets)
-            in_range_mask = (scales > 0.0) & (scales < 100.0)
-            valid_mask = valid_variance & finite_mask & in_range_mask
-            invalid_mask = ~valid_mask
-            scales[invalid_mask] = 1.0
-            offsets[invalid_mask] = 0.0
+        # Refit on full already-projected data/design, reconstructing ONLY the
+        # selected fraction per voxel (+ OLS when autoscale=True) instead of
+        # multiplying Vt.T across all n_fracs fractions.
+        factors_final = _fit_ridge_svd_factors(design_clean, data_clean.T, fracs, device)
+        voxel_indices = torch.arange(chunk_voxels, device=device)
+        if factors_final is None:
+            betas_final = torch.zeros(chunk_voxels, n_trials, device=device, dtype=data_clean.dtype)
+            betas_ols = betas_final
+        else:
+            Vt_f, S_sq_f, ols_rot_f, targetalphas_f = factors_final
+            alpha_best = targetalphas_f[best_frac_idx, voxel_indices]
+            sc_best = S_sq_f.unsqueeze(1) / (S_sq_f.unsqueeze(1) + alpha_best.unsqueeze(0))
+            betas_final = (Vt_f.T @ (sc_best * ols_rot_f)).T
+            if autoscale:
+                frac_ols_idx = int(np.argmin(np.abs(fracs - 1.0)))
+                alpha_ols = targetalphas_f[frac_ols_idx, :]
+                sc_ols = S_sq_f.unsqueeze(1) / (S_sq_f.unsqueeze(1) + alpha_ols.unsqueeze(0))
+                betas_ols = (Vt_f.T @ (sc_ols * ols_rot_f)).T
+            else:
+                betas_ols = betas_final
 
-            # Apply transformations in batch
-            betas_final[needs_scaling, :] = scales.unsqueeze(
-                1
-            ) * regularized_batch + offsets.unsqueeze(1)
+        # Compute final in-sample R² before autoscaling (see note below).
+        y_pred_final = betas_final @ design_clean.T
+        r2_final = compute_r2_metric(data_clean, y_pred_final, metric="cod")
 
-    # Compute initial R² (OLS or closest to it)
-    # In fractional ridge: frac=1.0 is pure OLS, frac=0 is max regularization
-    # Use largest fraction in array (if it's 1.0, this is actual OLS)
-    frac_ols_idx = n_fracs - 1  # largest fraction
-    r2_initial = r2_by_frac[:, frac_ols_idx]
+        if autoscale:
+            needs_scaling = optimal_fracs < 0.99
+            n_scale = int(needs_scaling.sum().item())
+            if n_scale > 0:
+                regularized_batch = betas_final[needs_scaling, :]
+                ols_batch = betas_ols[needs_scaling, :]
+                reg_centered = regularized_batch - regularized_batch.mean(dim=1, keepdim=True)
+                reg_var = torch.mean(reg_centered**2, dim=1)
+                valid_variance = reg_var > 1e-8
+
+                ones = torch.ones(
+                    n_scale, n_trials, 1, dtype=regularized_batch.dtype, device=device
+                )
+                X_batch = torch.cat([regularized_batch.unsqueeze(2), ones], dim=2)
+                XtX = torch.bmm(X_batch.transpose(1, 2), X_batch)
+                Xty = torch.bmm(X_batch.transpose(1, 2), ols_batch.unsqueeze(2)).squeeze(2)
+                XtX = XtX + 1e-10 * torch.eye(2, device=device).unsqueeze(0)
+                scale_offset_batch = plinalg.solve(XtX, Xty)
+                scales = scale_offset_batch[:, 0]
+                offsets = scale_offset_batch[:, 1]
+
+                finite_mask = torch.isfinite(scales) & torch.isfinite(offsets)
+                in_range_mask = (scales > 0.0) & (scales < 100.0)
+                valid_mask = valid_variance & finite_mask & in_range_mask
+                invalid_mask = ~valid_mask
+                scales[invalid_mask] = 1.0
+                offsets[invalid_mask] = 0.0
+                betas_final[needs_scaling, :] = scales.unsqueeze(
+                    1
+                ) * regularized_batch + offsets.unsqueeze(1)
+
+        frac_ols_idx = n_fracs - 1
+        r2_initial = r2_by_frac[:, frac_ols_idx]
 
     return {
         "betas": betas_final,

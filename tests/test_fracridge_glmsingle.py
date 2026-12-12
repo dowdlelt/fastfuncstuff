@@ -524,5 +524,109 @@ class TestFracridgeIntegration:
         )
 
 
+def test_folded_qr_ridge_cv_matches_explicit_materialization():
+    """Verify folded SVD+QR projection in _fit_ridge_chunk matches explicit per-fold refit."""
+    from fastfuncstuff.glm.core import construct_polynomial_matrix
+    from fastfuncstuff.glm.ridge import _fit_ridge_chunk, _fit_ridge_multiple_fracs
+    from fastfuncstuff.glm.xval import compute_r2_metric, project_out_nuisance_per_run
+
+    torch.manual_seed(17)
+    dev = torch.device("cpu")
+    n_runs, n_tp_run, n_vox, n_conds = 4, 60, 25, 10
+    T = n_runs * n_tp_run
+    run_starts = [r * n_tp_run for r in range(n_runs)]
+    n_trials = n_runs * n_conds
+    k = torch.tensor([0.2, 0.8, 1.0, 0.5, 0.1], dtype=torch.float32)
+
+    X_trial = torch.zeros(T, n_trials)
+    X_cond = torch.zeros(T, n_conds)
+    trial_cids = torch.zeros(n_trials, dtype=torch.long)
+    trial_rids = torch.zeros(n_trials, dtype=torch.long)
+    idx = 0
+    for r in range(n_runs):
+        for c in range(n_conds):
+            t0 = r * n_tp_run + 2 + c * 5
+            X_trial[t0 : t0 + len(k), idx] = k
+            X_cond[t0 : t0 + len(k), c] += k
+            trial_cids[idx] = c
+            trial_rids[idx] = r
+            idx += 1
+
+    true_cond = torch.randn(n_vox, n_conds) * 2.0
+    Y = true_cond @ X_cond.T + torch.randn(n_vox, T) * 0.5
+    nuis = [construct_polynomial_matrix(n_tp_run, max_degree=2, device=dev) for _ in range(n_runs)]
+    fracs = np.array([0.1, 0.3, 0.6, 0.9, 1.0], dtype=np.float32)
+    cv_splits = [([j for j in range(n_runs) if j != r], [r]) for r in range(n_runs)]
+
+    got = _fit_ridge_chunk(
+        Y,
+        X_trial,
+        run_starts,
+        nuis,
+        fracs,
+        cv_splits,
+        trial_cids,
+        X_cond,
+        autoscale=True,
+        device=dev,
+        trial_run_ids=trial_rids,
+    )
+
+    # Explicit reference: per-fold projection + full coefs_train + per-condition mean + scatter
+    preds = [torch.zeros(n_vox, T) for _ in range(len(fracs))]
+    actual = torch.zeros(n_vox, T)
+    for tr_runs, te_runs in cv_splits:
+        tr_tps = [t for r in tr_runs for t in range(r * n_tp_run, (r + 1) * n_tp_run)]
+        te_tps = [t for r in te_runs for t in range(r * n_tp_run, (r + 1) * n_tp_run)]
+        tr_mask = torch.isin(trial_rids, torch.tensor(tr_runs))
+        tr_y, tr_x = project_out_nuisance_per_run(
+            Y[:, tr_tps],
+            X_trial[tr_tps][:, tr_mask],
+            [nuis[r] for r in tr_runs],
+            [i * n_tp_run for i in range(len(tr_runs))],
+            device=dev,
+        )
+        coefs = _fit_ridge_multiple_fracs(tr_x, tr_y.T, fracs, dev)
+        te_y, te_xc = project_out_nuisance_per_run(
+            Y[:, te_tps],
+            X_cond[te_tps],
+            [nuis[r] for r in te_runs],
+            [i * n_tp_run for i in range(len(te_runs))],
+            device=dev,
+        )
+        cb = torch.zeros(n_conds, len(fracs), n_vox)
+        tr_c = trial_cids[tr_mask]
+        for c in range(n_conds):
+            m = tr_c == c
+            if m.any():
+                cb[c] = coefs[m].mean(dim=0)
+        yp = torch.einsum("tc,cfv->tfv", te_xc, cb)
+        for fi in range(len(fracs)):
+            preds[fi][:, te_tps] = yp[:, fi, :].T
+        actual[:, te_tps] = te_y
+    ref_r2 = torch.stack([compute_r2_metric(actual, p, metric="cod") for p in preds], dim=1)
+    torch.testing.assert_close(got["r2_by_frac"], ref_r2, atol=1e-5, rtol=1e-5)
+
+    # Full-data selective refit matches full _fit_ridge_multiple_fracs
+    y_cl, x_cl = project_out_nuisance_per_run(Y, X_trial, nuis, run_starts, device=dev)
+    coefs_all = _fit_ridge_multiple_fracs(x_cl, y_cl.T, fracs, dev)
+    best_i = ref_r2.max(dim=1).indices
+    ref_betas_raw = coefs_all[:, best_i, torch.arange(n_vox)].T
+    got_no_as = _fit_ridge_chunk(
+        Y,
+        X_trial,
+        run_starts,
+        nuis,
+        fracs,
+        cv_splits,
+        trial_cids,
+        X_cond,
+        autoscale=False,
+        device=dev,
+        trial_run_ids=trial_rids,
+    )
+    torch.testing.assert_close(got_no_as["betas"], ref_betas_raw, atol=1e-5, rtol=1e-5)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
