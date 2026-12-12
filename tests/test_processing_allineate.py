@@ -2330,3 +2330,40 @@ def test_equal_shape_different_grid_uses_header_pull():
     )
     assert setup.align_matrix[0, 3].item() == -4
     torch.testing.assert_close(setup.source_opt, base, atol=1e-5, rtol=1e-5)
+
+
+def test_slab_cost_inverts_rigid_voxel_pull_with_anisotropy():
+    from fastfuncstuff.processing.allineate import _p2m_fns, _pivot_at, _source_sampled_cost
+
+    dims = (1.2, 2.4, 4.0)
+    with _pivot_at((23, 31, 37), dims, DEV):
+        pose = torch.tensor(
+            [[2.0, -1.0, 3.0, 26.0, -13.0, 7.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]], requires_grad=True
+        )
+        other = pose.detach().clone()
+        other[:, :6] *= -0.5
+        pulls = _p2m_fns()[1](torch.cat([pose, other]))
+        inverse = _source_sampled_cost(lambda m: m, dims, DEV)(pulls)
+        torch.testing.assert_close(inverse, torch.linalg.inv(pulls), atol=1e-5, rtol=1e-5)
+        inverse[:, :3, 3].sum().backward()
+        assert pose.grad is not None and torch.isfinite(pose.grad).all()
+        assert pose.grad[:, :6].abs().min() > 0
+
+
+def test_auto_same_contrast_stays_at_identity():
+    g = torch.Generator().manual_seed(7)
+    tex = torch.nn.functional.avg_pool3d(torch.rand(1, 1, 32, 32, 32, generator=g), 3, 1, 1)[0, 0]
+    base = _sphere_volume((32, 32, 32), center=(16, 16, 16), radius=12) * (1 + tex)
+    cfg = AffineAlignConfig(
+        device="cpu",
+        dof="rigid",
+        cost="auto",
+        ov=0.4,
+        coarse_n_rot=3,
+        adam_iters_2x=30,
+        adam_iters_1x=50,
+        powell_maxfev=0,
+        verb=0,
+    )
+    matrix, _ = allineate(base, base.clone(), config=cfg)
+    torch.testing.assert_close(matrix, torch.eye(4), atol=0.01, rtol=0)

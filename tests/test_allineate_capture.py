@@ -23,3 +23,22 @@ def test_capture_truth_on_oblique_slab():
     torch.testing.assert_close(same, original)
     challenge(base, affine, "medium", "mixed", 42)
     torch.testing.assert_close(base, original)
+
+
+def test_auto_recovers_a_displaced_thin_slab():
+    from fastfuncstuff.processing.allineate import AffineAlignConfig, allineate
+
+    g = torch.Generator().manual_seed(7)
+    noise = torch.rand(1, 1, 40, 48, 48, generator=g)
+    texture = torch.nn.functional.avg_pool3d(noise, 3, 1, 1)[0, 0]
+    z, y, x = torch.meshgrid(torch.arange(40), torch.arange(48), torch.arange(48), indexing="ij")
+    brain = ((x - 24) / 17) ** 2 + ((y - 24) / 20) ** 2 + ((z - 20) / 16) ** 2 < 1
+    base = brain * (1 + texture * 3)
+    affine = np.diag([3.0, 3.0, 3.0, 1.0])
+    moving, native, truth, pts = challenge(base, affine, "slab", "same", 42)
+    cfg = AffineAlignConfig(
+        device="cpu", dof="rigid", cost="auto", ov=0.4, coarse_n_rot=3, powell_maxfev=0, verb=0
+    )
+    matrix, _ = allineate(base, moving, cfg, {"affine": affine}, {"affine": native})
+    error = (native @ (matrix.numpy() - truth))[:3] @ np.c_[pts, np.ones(len(pts))].T
+    assert np.sqrt(np.mean(np.sum(error**2, axis=0))) < 1.5
