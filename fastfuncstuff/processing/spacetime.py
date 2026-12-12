@@ -223,16 +223,10 @@ def apply_spacetime_sample(
     delta = interp_slice_times(sz, slice_times)
     tcoord = frame_idx + (tzero - delta) / tr  # (onz, ony, onx)
 
-    # Absolute source coords -> displacement form expected by warp_image
-    # (output voxel (i,j,k) samples source at (i+xd, j+yd, k+zd)).
+    # Surface x indices can be in the millions. Subtracting them and adding
+    # them back in float32 loses the subvoxel position.
     onz, ony, onx = sz.shape
-    kk, jj, ii = torch.meshgrid(
-        torch.arange(onz, dtype=torch.float32, device=device),
-        torch.arange(ony, dtype=torch.float32, device=device),
-        torch.arange(onx, dtype=torch.float32, device=device),
-        indexing="ij",
-    )
-    xd, yd, zd = sx - ii, sy - jj, sz - kk
+    coords = (sx, sy, sz)
 
     half = _KERNEL_HALFWIDTH[tinterp]
     f_lo = int(math.floor(tcoord.min().item())) - (half - 1)
@@ -259,7 +253,7 @@ def apply_spacetime_sample(
             for f, _ in block
             for src in sources
         ]
-        warped = warp_image_multi(frames, xd, yd, zd, mode=interp)
+        warped = warp_image_multi(frames, *coords, mode=interp, sample_coords=coords)
         for tap_index, (_, w) in enumerate(block):
             offset = tap_index * len(sources)
             for c in range(len(sources)):
@@ -389,12 +383,6 @@ class TissueFollowingSampler:
         self.pose_time = pose_time
 
         onz, ony, onx = output_shape
-        self.kk, self.jj, self.ii = torch.meshgrid(
-            torch.arange(onz, dtype=torch.float32, device=device),
-            torch.arange(ony, dtype=torch.float32, device=device),
-            torch.arange(onx, dtype=torch.float32, device=device),
-            indexing="ij",
-        )
         self._coords: dict[int, tuple[Tensor, Tensor, Tensor]] = {}
         self._valid: dict[int, Tensor] = {}
         self._valid_volume: dict[int, Tensor] = {}
@@ -564,9 +552,9 @@ class TissueFollowingSampler:
             if self.cache_source
             else tuple(src[fc].to(self.device, dtype=torch.float32) for src in self.sources)
         )
-        xd, yd, zd = sx - self.ii, sy - self.jj, sz - self.kk
+        coords = (sx, sy, sz)
         # All channels share this pose -> one gather builds them together.
-        warped = warp_image_multi(frames, xd, yd, zd, mode=self.interp)
+        warped = warp_image_multi(frames, *coords, mode=self.interp, sample_coords=coords)
         result = [
             v.clamp_min(0.0) if self.no_neg_ch[c] else v
             for c, v in enumerate(warped)  # noqa: E501
@@ -617,8 +605,8 @@ class TissueFollowingSampler:
                 cache[f] = self._tap(f)
             return cache[f]
 
-        accs = [torch.zeros_like(self.ii) for _ in self.sources]
-        wsum = torch.zeros_like(self.ii)
+        accs = [torch.zeros_like(delta_ref) for _ in self.sources]
+        wsum = torch.zeros_like(delta_ref)
         for f in active:
             y = tap(f)
             # Out-of-volume taps carry no data: they drop out of the sum and the

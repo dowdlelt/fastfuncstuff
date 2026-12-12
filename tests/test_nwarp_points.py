@@ -147,3 +147,42 @@ def test_points_refuse_what_has_no_meaning_off_grid(tmp_path):
         nwarpforge(points=pts, dxyz=1.0, **kw)
     with pytest.raises(ValueError, match="anatomy"):
         nwarpforge(points=pts, master_path="WARP", **kw)
+
+
+@pytest.mark.parametrize("follow", [True, False])
+def test_joint_timing_at_fractional_surface_points_and_voxels(tmp_path, follow):
+    # A linear ramp in acquisition time and scanner x. The warp moves the
+    # read to slice 2.25, between differently timed interleaved slices.
+    times = np.array([0, 0.5, 0.25, 0.75])
+    x, _, z, t = np.indices((6, 4, 4, 7))
+    data = (x + t + times[z]).astype(np.float32)
+    src = tmp_path / "ramp.nii"
+    nib.Nifti1Image(data, np.eye(4)).to_filename(src)
+    motion = tmp_path / "shift.aff12.1D"
+    _write_aff1d(motion, [[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1.25]])
+    options = dict(
+        source_path=str(src),
+        master_path=str(src),
+        nwarp_specs=[str(motion)],
+        device=DEV,
+        verb=0,
+        auto_pad=False,
+        interp="linear",
+        tinterp="linear",
+        slice_times=times.tolist(),
+        tr=1.0,
+        tzero=0.125,
+        follow_tissue=follow,
+    )
+    out = tmp_path / "vol.nii"
+    nwarpforge(prefix=str(out), **options)
+    np.testing.assert_allclose(
+        nib.load(out).get_fdata()[2, 1, 1, 1:6], np.arange(1, 6) + 2.125, atol=2e-6
+    )
+    # The same read must be invariant to its ordinal in a dense mesh.
+    points = np.tile([2.123, 1.0, 1.0], (65550, 1))
+    got = nwarpforge(prefix="", points=points, **options)
+    assert got is not None
+    np.testing.assert_allclose(
+        got[1:6, [0, -1]].numpy(), np.tile((np.arange(1, 6) + 2.248)[:, None], (1, 2)), atol=2e-6
+    )
