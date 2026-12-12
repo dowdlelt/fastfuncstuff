@@ -3692,7 +3692,16 @@ def _prepare_grid(
     grid_matrix = None
     source_validity = None
     cross_grid = (
-        base_header is not None and source_header is not None and source_native.shape != base.shape
+        base_header is not None
+        and source_header is not None
+        and (
+            source_native.shape != base.shape
+            or (
+                "affine" in base_header
+                and "affine" in source_header
+                and not np.array_equal(base_header["affine"], source_header["affine"])
+            )
+        )
     )
     if force_cross_grid:
         # A decimated base is a different grid from the source by construction,

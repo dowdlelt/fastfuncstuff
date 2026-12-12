@@ -2315,3 +2315,18 @@ def test_blok_segment_sums_match_cpu_and_repeat():
         vals[dev] = [local_pearson_value_batched_prepared(prep, warped.to(dev)) for _ in range(3)]
     assert all(torch.equal(v, vals["cuda"][0]) for v in vals["cuda"])
     torch.testing.assert_close(vals["cuda"][0].cpu(), vals["cpu"][0], rtol=1e-4, atol=1e-5)
+
+
+def test_equal_shape_different_grid_uses_header_pull():
+    from fastfuncstuff.processing.allineate import _prepare_grid
+
+    base = _sphere_volume((32, 32, 32), center=(16, 16, 16), radius=8)
+    source = base.roll(-4, 2)
+    src_aff = np.eye(4)
+    src_aff[0, 3] = 4
+    cfg = AffineAlignConfig(cmass=False, autocrop=False, autoweight=False, cost="ls")
+    setup = _prepare_grid(
+        base, {"affine": np.eye(4)}, source, {"affine": src_aff}, cfg, torch.device("cpu"), 0
+    )
+    assert setup.align_matrix[0, 3].item() == -4
+    torch.testing.assert_close(setup.source_opt, base, atol=1e-5, rtol=1e-5)
