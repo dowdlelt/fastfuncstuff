@@ -817,6 +817,15 @@ def tfce_batch(
     return int(max(1, min(cap, n)))
 
 
+def mixture_voxel_chunk(n_voxels: int, n_maps: int, device: torch.device) -> int:
+    """Bound float64 ICA E-step scratch while keeping all rows on one EM clock."""
+    # The normaliser and three posteriors persist across tiles. Leave space
+    # for the next M step and the previous iteration's views as well.
+    per_column = max(1, n_maps) * 8
+    budget = get_available_memory(device, empty_cache=False) - 10 * per_column * n_voxels
+    return max(1, min(n_voxels, budget // (12 * per_column)))
+
+
 def bytes_per_voxel_finite_scan(n_timepoints: int) -> int:
     """Per-voxel peak of a whole-timeseries validity scan (non-finite, all-zero).
 

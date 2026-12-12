@@ -61,6 +61,7 @@ import torch
 from torch import Tensor
 
 from fastfuncstuff import policy_linalg as plinalg
+from fastfuncstuff.memory import mixture_voxel_chunk
 from fastfuncstuff.utils import to_linalg_f64
 
 __all__ = [
@@ -88,24 +89,55 @@ _VAR_FLOOR = 1e-4
 _EPS = 1e-12
 
 
-def _gamma_logpdf(x: Tensor, mean: Tensor, var: Tensor) -> Tensor:
-    """Log density of a Gamma parametrised by mean and variance, evaluated at ``x >= 0``.
+# At one million values a cold Numba build cost more than 20 EM steps saved.
+_FUSED_MIN_ELEMENTS = 4_000_000
 
-    shape = mean^2 / var, rate = mean / var. Values at or below zero get ``-inf`` so they
-    contribute no responsibility to a tail class.
-    """
-    mean = mean.clamp(min=_EPS)
-    var = var.clamp(min=_EPS)
+
+def _expectation(x, log_abs, mu_n, var_n, mu_p, var_p, mu_m, var_m, pi, chunk):
+    """One Gaussian and the single Gamma supported at each voxel."""
+    log_pi = torch.log(pi.clamp(min=_EPS))
+    mean = torch.cat((mu_p, mu_m), dim=1).clamp(min=_EPS)
+    var = torch.cat((var_p, var_m), dim=1).clamp(min=_EPS)
     shape = (mean * mean / var).clamp(min=_EPS)
     rate = (mean / var).clamp(min=_EPS)
-    xs = x.clamp(min=_EPS)
-    lp = shape * torch.log(rate) + (shape - 1.0) * torch.log(xs) - rate * xs - torch.lgamma(shape)
-    return torch.where(x > 0, lp, torch.full_like(lp, -float("inf")))
+    offset = shape * torch.log(rate)
+    lgamma = torch.lgamma(shape)
+    var_n = var_n.clamp(min=_EPS)
+    log_var = torch.log(2.0 * torch.pi * var_n)
+    if (
+        x.device.type == "cpu"
+        and x.numel() >= _FUSED_MIN_ELEMENTS
+        and not torch.compiler.is_compiling()
+    ):
+        from .mixture_cpu import responsibilities
 
+        noise = torch.cat((mu_n, var_n, log_var, log_pi[:, :1]), dim=1)
+        tails = torch.stack((shape, rate, offset, lgamma, log_pi[:, 1:]), dim=2)
+        return responsibilities(x, log_abs, noise, tails, _EPS)
 
-def _gauss_logpdf(x: Tensor, mean: Tensor, var: Tensor) -> Tensor:
-    var = var.clamp(min=_EPS)
-    return -0.5 * (torch.log(2.0 * torch.pi * var) + (x - mean) ** 2 / var)
+    def tile(x, log_abs):
+        ln = -0.5 * (log_var + (x - mu_n) ** 2 / var_n) + log_pi[:, :1]
+        pos = x > 0
+
+        def side(values):
+            return torch.where(pos, values[:, :1], values[:, 1:])
+
+        lt = side(offset) + side(shape - 1.0) * log_abs - side(rate) * x.abs().clamp(min=_EPS)
+        lt = (lt - side(lgamma) + side(log_pi[:, 1:])).masked_fill_(x == 0, -torch.inf)
+        norm = torch.logaddexp(ln, lt)
+        tail = torch.exp(lt - norm)
+        return norm, torch.stack(
+            (torch.exp(ln - norm), torch.where(pos, tail, 0.0), torch.where(pos, 0.0, tail))
+        )
+
+    if chunk >= x.shape[1]:
+        return tile(x, log_abs)
+    norm = x.new_empty(x.shape)
+    resp = x.new_empty((3, *x.shape))
+    for start in range(0, x.shape[1], chunk):
+        sl = slice(start, start + chunk)
+        norm[:, sl], resp[:, :, sl] = tile(x[:, sl], log_abs[:, sl])
+    return norm, resp
 
 
 def _robust_standardise(x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
@@ -156,16 +188,10 @@ def fit_gaussian_gamma_mixture(
     prev_ll = torch.full((k,), -float("inf"), dtype=x.dtype, device=dev)
     converged = torch.zeros(k, dtype=torch.bool, device=dev)
 
+    log_abs = x.abs().clamp_min_(_EPS).log_()
+    chunk = v if dev.type == "cpu" else mixture_voxel_chunk(v, k, dev)
     for _ in range(int(n_iter)):
-        # ---- E step ----
-        log_n = _gauss_logpdf(x, mu_n, var_n) + torch.log(pi[:, 0:1].clamp(min=_EPS))
-        log_p = _gamma_logpdf(x, mu_p, var_p) + torch.log(pi[:, 1:2].clamp(min=_EPS))
-        log_m = _gamma_logpdf(-x, mu_m, var_m) + torch.log(pi[:, 2:3].clamp(min=_EPS))
-
-        stacked = torch.stack([log_n, log_p, log_m], dim=0)  # (3, K, V)
-        log_norm = torch.logsumexp(stacked, dim=0)  # (K, V)
-        resp = torch.exp(stacked - log_norm.unsqueeze(0))  # (3, K, V)
-
+        log_norm, resp = _expectation(x, log_abs, mu_n, var_n, mu_p, var_p, mu_m, var_m, pi, chunk)
         ll = plinalg.stable_mean(log_norm, dim=1)
         converged = converged | ((ll - prev_ll).abs() < tol)
         prev_ll = ll
@@ -184,12 +210,11 @@ def fit_gaussian_gamma_mixture(
         var_n = var_n.clamp(min=_VAR_FLOOR)
 
         # Tail classes are fitted by moment matching on the side of the map they live on.
-        for sign, (mu_ref, var_ref) in ((1.0, ("p", None)), (-1.0, ("m", None))):
-            r = r_p if sign > 0 else r_m
+        # Unsupported responsibilities are exactly zero, so nk already
+        # contains the two masked weight sums.
+        for sign, w, side_idx in ((1.0, r_p, 1), (-1.0, r_m, 2)):
             xs = x if sign > 0 else -x
-            pos = (xs > 0).to(x.dtype)
-            w = r * pos
-            wn = plinalg.stable_sum(w, dim=1, keepdim=True).clamp(min=_EPS)
+            wn = nk[side_idx].unsqueeze(1)
             m = plinalg.stable_sum(w * xs, dim=1, keepdim=True) / wn
             s = plinalg.stable_sum(w * (xs - m) ** 2, dim=1, keepdim=True) / wn
 
@@ -209,14 +234,9 @@ def fit_gaussian_gamma_mixture(
                 mu_p, var_p = m, s
             else:
                 mu_m, var_m = m, s
-            del mu_ref, var_ref
-
-    # Final responsibilities at the fitted parameters.
-    log_n = _gauss_logpdf(x, mu_n, var_n) + torch.log(pi[:, 0:1].clamp(min=_EPS))
-    log_p = _gamma_logpdf(x, mu_p, var_p) + torch.log(pi[:, 1:2].clamp(min=_EPS))
-    log_m = _gamma_logpdf(-x, mu_m, var_m) + torch.log(pi[:, 2:3].clamp(min=_EPS))
-    stacked = torch.stack([log_n, log_p, log_m], dim=0)
-    resp = torch.exp(stacked - torch.logsumexp(stacked, dim=0).unsqueeze(0))
+    else:
+        # A converged loop breaks before the M step and already has these.
+        _, resp = _expectation(x, log_abs, mu_n, var_n, mu_p, var_p, mu_m, var_m, pi, chunk)
 
     return {
         "x_std": x,
