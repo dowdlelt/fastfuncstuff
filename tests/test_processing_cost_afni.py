@@ -419,3 +419,21 @@ class TestIncorClipate:
             (w * (x - xm) ** 2).sum() * (w * (y - ym) ** 2).sum()
         )
         assert float(got) == pytest.approx(float(torch.atanh(r)), rel=1e-4)
+
+
+@pytest.mark.parametrize("kind", ["cube", "rhdd", "tohd"])
+def test_blok_assignment_matches_exhaustive_centres_with_ties(kind):
+    from fastfuncstuff.processing.cost_blok import _lattice, assign_bloks_points
+
+    # Populate every centre equally so pruning does not conceal wrong tie breaks.
+    lat = torch.tensor(_lattice(kind, 1.0)[0], dtype=torch.float64)
+    axis = torch.arange(-4, 5, dtype=torch.float64)
+    centres = torch.cartesian_prod(axis, axis, axis) @ lat.T
+    samples = torch.arange(-1, 1.1, 0.5, dtype=torch.float64)
+    points = torch.cartesian_prod(samples, samples, samples)
+    # argmin keeps the first centre in lexicographic lattice order.
+    expected = ((points[:, None] - centres) ** 2).sum(-1).argmin(1)
+    xyz = torch.cat((points, centres.repeat_interleave(128, dim=0)))
+    result = assign_bloks_points(xyz, bloktype=kind, blokrad=1.0, device=DEV)
+    assert result.nblok == result.n_populated == centres.shape[0]
+    torch.testing.assert_close(result.index[: len(points)], expected)

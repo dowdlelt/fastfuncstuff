@@ -235,19 +235,22 @@ def _assign_xyz_to_bloks(
     lat = torch.tensor(lat_list, dtype=cdt, device=device)  # (3,3)
     invlat = plinalg.inv(lat)
 
-    # Nearest integer lattice index (AFNI: floor(pqr + 0.499)).
-    pqr = xyz @ invlat.T  # (N, 3)
-    base_lat = torch.floor(pqr + 0.499)  # (N, 3) float
+    # In lattice coordinates a cube extends 1/2 from its centre. RHDD
+    # extends at most 3/4: p=(x+y-z)/2 in radius units and each pair of
+    # signed coordinates sums to at most one. For TOHD p=(y+z)/2 and
+    # |y|+|z| <= 1.5. Thus only floor and floor+1 can contain the point
+    # along each axis. Keep the original lexicographic tie order.
+    pqr = xyz @ invlat.T
+    lower = torch.floor(pqr)
+    base_lat = torch.floor(pqr + 0.499)  # legacy id for unassigned points
 
-    # Search the 3x3x3 neighbourhood; keep the nearest centre whose polyhedron
-    # actually contains the point (a clean Voronoi partition).
     best_d2 = torch.full((xyz.shape[0],), float("inf"), dtype=cdt, device=device)
     best_lat = base_lat.clone()
     found = torch.zeros(xyz.shape[0], dtype=torch.bool, device=device)
-    for dp in (-1, 0, 1):
-        for dq in (-1, 0, 1):
-            for dr in (-1, 0, 1):
-                cand = base_lat + torch.tensor([dp, dq, dr], dtype=cdt, device=device)
+    for dp in (0, 1):
+        for dq in (0, 1):
+            for dr in (0, 1):
+                cand = lower + torch.tensor([dp, dq, dr], dtype=cdt, device=device)
                 centre = cand @ lat.T  # (N, 3)
                 off = xyz - centre
                 ins = _inside(off, bloktype, siz)
@@ -259,7 +262,15 @@ def _assign_xyz_to_bloks(
 
     # Map chosen lattice triples to contiguous blok ids.
     chosen = best_lat.round().to(torch.int64)  # (N, 3)
-    _, inverse = plinalg.unique_rows(chosen, return_inverse=True)
+    # Scalar keys preserve the lexicographic order of unique(dim=0) without
+    # materialising a Tensor object per row on CPU or transferring MPS rows.
+    radix = 1 << 21
+    if chosen.numel() and bool((chosen.abs() < radix // 2).all()):
+        p, q, r = chosen.unbind(1)
+        key = (p * radix + q) * radix + r
+        _, inverse = torch.unique(key, return_inverse=True)
+    else:
+        _, inverse = plinalg.unique_rows(chosen, return_inverse=True)
     index = inverse.clone()
     index[~found] = -1
     if valid_mask is not None:
