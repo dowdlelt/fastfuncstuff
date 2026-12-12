@@ -1651,6 +1651,22 @@ def _cmass_translation(base: Tensor, source: Tensor, grid_matrix: Tensor | None 
 # ---------------------------------------------------------------------------
 
 
+@torch.no_grad()
+def _rank_coarse_poses(
+    costs: Tensor, matrices: Tensor, nkeep: int, joint: Callable[[Tensor], Tensor] | None
+) -> tuple[Tensor, Tensor]:
+    """Return original seed indices and the winning score on the deciding objective."""
+    if joint is None:
+        values, top = costs.topk(nkeep)
+        return top, values[0]
+    # The cheap sweep sees only blurred correlation. A strong outline can
+    # occupy every polish slot despite poor tissue overlap. Score a shortlist
+    # with the actual joint objective before spending any optimizer steps.
+    pool = costs.topk(min(costs.numel(), 12 * nkeep)).indices
+    values, local = joint(matrices[pool]).topk(nkeep)
+    return pool[local], values[0]
+
+
 def _coarse_search_joint(
     base_opt: Tensor,
     source_opt: Tensor,
@@ -1672,7 +1688,8 @@ def _coarse_search_joint(
       2. scores them all on a small subset of the match points (batched, on a
          mild blur for a wide basin) — full-resolution points, not a distorted
          2x-downsample, so the ranking signal is real;
-      3. polishes the best NKEEP with a short subsampled joint Adam;
+      3. for auto, reranks a shortlist with the combined cost and overlap,
+         then polishes the best NKEEP with a short subsampled joint Adam;
       4. dedups by parameter distance and returns the best ``tbest``.
 
     All evaluation is point-wise (O(M)), so the joint search is cheaper than the
@@ -1817,7 +1834,11 @@ def _coarse_search_joint(
     # iters — and we polish them all in one batched Adam, which keeps the GPU
     # busy (launch-bound otherwise). The fine refinement does the heavy lifting.
     nkeep = min(B, config.tbest + 2)
-    top = costs.topk(nkeep).indices.tolist()
+    coarse_cost = _batched_sampled_cost(source_blur, pts_xyz, base_pts, weight_c, blokset_c, ctx_c)
+    top, best_score = _rank_coarse_poses(
+        costs, matrices, nkeep, coarse_cost if config.cost.lower().startswith("auto") else None
+    )
+    selected = seeds[top].cpu().numpy()
     movie = _movie.get()
     if movie is not None:
         # The sweep itself is one batched evaluation -- there is no sequence of states
@@ -1825,15 +1846,14 @@ def _coarse_search_joint(
         # polish that follows.
         movie.stage("coarse")
         movie.capture(
-            seeds[top[0]], f"best of {B} seeds  cost {float(costs[top[0]]):.6f}", pinned=True
+            seeds[top[0]], f"best of {B} seeds  cost {float(best_score):.6f}", pinned=True
         )
         movie.stage("coarse polish")
-    coarse_cost = _batched_sampled_cost(source_blur, pts_xyz, base_pts, weight_c, blokset_c, ctx_c)
     # Rigid polish, as AFNI's coarse pass (6 parameters, scale frozen): on a blurred
     # cross-contrast cost, freeing scale lets a seed shrink the source into whatever
     # spurious optimum the blur made -- the EPI->T1 lpc fits all ran to the 0.8 bound.
     out_phys, out_costs = _refine_adam_batched(
-        [seeds[i].cpu().numpy() for i in top],
+        list(selected),
         replace(config, dof="rigid"),
         bounds,
         device,

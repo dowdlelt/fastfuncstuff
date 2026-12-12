@@ -2420,3 +2420,23 @@ def test_coarse_match_points_span_the_sorted_domain():
     assert torch.bincount(coords[take, 2].long()).min() >= 6665
     assert coords[take, 2].max() == 5
     assert sample.coarse_indices(limit=len(indices)) == slice(None)
+
+
+def test_auto_reranks_before_pruning_and_preserves_pose_indices():
+    from fastfuncstuff.processing.allineate import _rank_coarse_poses
+
+    poses = torch.eye(4).repeat(100, 1, 1)
+    poses[:, 0, 3] = torch.arange(100)
+    outline = torch.arange(100).float()
+
+    def joint(batch):
+        assert not torch.is_grad_enabled()
+        assert len(batch) < len(poses)
+        return -(batch[:, 0, 3] - 93.25).square()
+
+    selected, score = _rank_coarse_poses(outline, poses, 2, joint)
+    assert selected.tolist() == [93, 94]
+    assert score == -0.0625
+    plain, score = _rank_coarse_poses(outline, poses, 2, None)
+    assert plain.tolist() == [99, 98]
+    assert score == 99
