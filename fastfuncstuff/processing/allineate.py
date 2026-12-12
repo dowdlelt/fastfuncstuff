@@ -1713,8 +1713,6 @@ def _coarse_search_joint(
         and pearson_c.cpu_csr is not None
         and not torch.compiler.is_compiling()
     ):
-        import numpy as np
-
         from .cost_blok import _CMAX
         from .numba_kernels import affine_sample_local_pearson_cpu
 
