@@ -2999,6 +2999,11 @@ def nwarpforge(
             # way ffs_slicetime/3dTshift do, so a GLM can read the sample time.
             from fastfuncstuff.io.afni import mark_slice_time_corrected
 
+            # JSON or -TR can override the source header. tzero is in seconds.
+            out_hdr.set_xyzt_units(out_hdr.get_xyzt_units()[0], "sec")
+            if output.ndim == 4:
+                out_hdr.set_data_shape(output.shape)
+                out_hdr["pixdim"][4] = tr
             mark_slice_time_corrected(out_hdr, tzero)
     except Exception as exc:
         import warnings

@@ -209,14 +209,18 @@ class TestLoadSliceTiming:
         for a, b in zip(loaded, timings, strict=False):
             assert a == pytest.approx(b)
 
-    def test_load_slice_timing_json(self, tmp_path):
+    @pytest.mark.parametrize("direction", [None, "j-", "unknown"])
+    def test_load_slice_timing_json(self, tmp_path, direction):
         import json
 
         timings = [0.0, 0.33, 0.66, 1.0]
         fpath = tmp_path / "slice_timing.json"
-        fpath.write_text(json.dumps({"SliceTiming": timings}))
-        loaded = load_slice_timing(fpath)
-        assert len(loaded) == len(timings)
+        metadata = {"SliceTiming": timings}
+        if direction is not None:
+            metadata["SliceEncodingDirection"] = direction
+        fpath.write_text(json.dumps(metadata))
+        with pytest.warns(UserWarning, match="SliceEncodingDirection.*Assuming k"):
+            assert load_slice_timing(fpath) == timings
 
 
 class TestShiftTimeseries:

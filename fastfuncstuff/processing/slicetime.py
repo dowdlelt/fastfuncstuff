@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -90,7 +91,16 @@ def load_slice_timing(path: str | Path) -> list[float]:
         data = json.loads(text)
         if "SliceTiming" not in data:
             raise ValueError(f"JSON file has no 'SliceTiming' field: {p}")
-        return [float(v) for v in data["SliceTiming"]]
+        times = [float(v) for v in data["SliceTiming"]]
+        direction = data.get("SliceEncodingDirection")
+        if direction not in ("k", "k-"):
+            issue = "missing" if direction is None else f"unsupported ({direction!r})"
+            warnings.warn(
+                f"SliceEncodingDirection is {issue} in {p}. Assuming k and using SliceTiming as listed.",
+                stacklevel=2,
+            )
+        # BIDS lists the highest slice index first for a negative direction.
+        return times[::-1] if direction == "k-" else times
 
     # Plain text: one value per line
     vals = []
