@@ -450,6 +450,122 @@ def _null_extents_batch(t_pv, lutp, pflat, deltas, w0, w1, w2,
     return ext_plus, ext_minus, ext_abs
 
 
+class ClusterNullBatchRunner:
+    """Reusable fused Numba cluster-extent null runner for one ``(mask, nns, sideds)``.
+
+    Precomputes the 1-voxel-padded neighbour lookup table (``lutp``, ``pflat``,
+    ``deltas``) and merged critical-threshold orderings once, then runs batches
+    in-process with multi-threaded Numba ``prange`` (zero pickling, zero
+    ``ProcessPoolExecutor`` overhead).
+    """
+
+    def __init__(
+        self,
+        mask: np.ndarray,
+        nns: tuple[int, ...],
+        sideds: tuple[str, ...],
+        tcrits_by_sided: dict[str, np.ndarray],
+        n_threads: int | None = None,
+    ) -> None:
+        self.nns = tuple(nns)
+        self.sideds = tuple(sideds)
+        self.n_threads = n_threads
+        self.n_pthr_1sided = len(tcrits_by_sided["1-sided"]) if "1-sided" in self.sideds else 0
+
+        nx, ny, nz = mask.shape
+        flat = np.flatnonzero(mask.ravel())
+        i, j, k = np.unravel_index(flat, mask.shape)
+        py, pz = ny + 2, nz + 2
+        self.pflat = np.ascontiguousarray(((i + 1) * py + (j + 1)) * pz + (k + 1))
+        lutp = np.full((nx + 2) * py * pz, -1, dtype=np.int32)
+        lutp[self.pflat] = np.arange(flat.size, dtype=np.int32)
+        self.lutp = lutp
+
+        offsets = _offsets_for_nn(3).astype(np.int64)
+        level = np.abs(offsets).sum(axis=1)
+        offsets = offsets[np.argsort(level, kind="stable")]
+        self.deltas = np.ascontiguousarray(
+            (offsets[:, 0] * py + offsets[:, 1]) * pz + offsets[:, 2]
+        )
+        self.w0, self.w1, self.w2 = (nn in self.nns for nn in _FOREST_NN)
+
+        self.want_two = "2-sided" in self.sideds or "bi-sided" in self.sideds
+        if (
+            "2-sided" in self.sideds
+            and "bi-sided" in self.sideds
+            and not np.array_equal(
+                np.asarray(tcrits_by_sided["2-sided"]),
+                np.asarray(tcrits_by_sided["bi-sided"]),
+            )
+        ):
+            raise ValueError("2-sided and bi-sided must share critical values")
+        two_vals = np.asarray(
+            tcrits_by_sided["2-sided" if "2-sided" in self.sideds else "bi-sided"]
+            if self.want_two
+            else [],
+            dtype=np.float64,
+        )
+        self.two_size = int(two_vals.size)
+        self.two_order = np.argsort(-two_vals, kind="stable")
+        self.tc_two = np.ascontiguousarray(two_vals[self.two_order])
+
+        plus_src: list[tuple[int, int, float]] = []
+        if "1-sided" in self.sideds:
+            plus_src += [(1, c, float(v)) for c, v in enumerate(tcrits_by_sided["1-sided"])]
+        if self.want_two:
+            plus_src += [(2, c, float(v)) for c, v in enumerate(two_vals)]
+        plus_src.sort(key=lambda r: -r[2])
+        self.plus_src = plus_src
+        self.tc_plus = np.array([r[2] for r in plus_src], dtype=np.float64)
+
+    def run(self, t_pv: np.ndarray) -> dict[tuple[str, int], np.ndarray]:
+        """Compute ``{(sided, nn): int64[P, npthr]}`` for one batch ``t_pv``."""
+        import numba
+        import torch
+
+        from fastfuncstuff.processing.numba_kernels import numba_threads
+
+        prev = numba.get_num_threads()
+        n_threads = max(1, min(int(self.n_threads or torch.get_num_threads()), prev))
+        n_perm = t_pv.shape[0]
+        with numba_threads(n_threads):
+            ext_plus, ext_minus, ext_abs = _null_extents_batch(
+                np.ascontiguousarray(t_pv, dtype=np.float32),
+                self.lutp,
+                self.pflat,
+                self.deltas,
+                self.w0,
+                self.w1,
+                self.w2,
+                self.tc_plus,
+                self.tc_two,
+                self.want_two,
+                "2-sided" in self.sideds,
+                max(1, min(n_perm, 4 * n_threads)),
+            )
+
+        out: dict[tuple[str, int], np.ndarray] = {}
+        for nn in self.nns:
+            f = _FOREST_NN.index(nn)
+            pos1 = np.zeros((n_perm, len(self.plus_src)), dtype=np.int64)
+            pos2 = np.zeros((n_perm, self.two_size), dtype=np.int64)
+            for col, (src, c, _v) in enumerate(self.plus_src):
+                (pos1 if src == 1 else pos2)[:, c] = ext_plus[:, f, col]
+            neg2 = np.zeros_like(pos2)
+            neg2[:, self.two_order] = ext_minus[:, f, :]
+            tails = np.maximum(pos2, neg2)
+            for sided in self.sideds:
+                if sided == "1-sided":
+                    out[(sided, nn)] = pos1[:, : self.n_pthr_1sided].copy()
+                elif sided == "bi-sided":
+                    out[(sided, nn)] = tails
+                else:
+                    ab = np.zeros_like(pos2)
+                    ab[:, self.two_order] = ext_abs[:, f, :]
+                    out[(sided, nn)] = np.where(ab >= 0, ab, tails)
+        return out
+
+
 def cluster_extent_null_batch(
     t_pv: np.ndarray,
     mask: np.ndarray,
@@ -465,82 +581,7 @@ def cluster_extent_null_batch(
     must share them. The same numbers as :func:`cluster_extent_one_perm`, from
     one threaded Numba pass over all perms.
     """
-    import numba
-    import torch
-
-    nx, ny, nz = mask.shape
-    flat = np.flatnonzero(mask.ravel())
-    i, j, k = np.unravel_index(flat, mask.shape)
-    py, pz = ny + 2, nz + 2
-    pflat = ((i + 1) * py + (j + 1)) * pz + (k + 1)
-    lutp = np.full((nx + 2) * py * pz, -1, dtype=np.int32)
-    lutp[pflat] = np.arange(flat.size, dtype=np.int32)
-    offsets = _offsets_for_nn(3).astype(np.int64)
-    level = np.abs(offsets).sum(axis=1)
-    offsets = offsets[np.argsort(level, kind="stable")]
-    deltas = np.ascontiguousarray((offsets[:, 0] * py + offsets[:, 1]) * pz + offsets[:, 2])
-    w0, w1, w2 = (nn in nns for nn in _FOREST_NN)
-
-    want_two = "2-sided" in sideds or "bi-sided" in sideds
-    if (
-        "2-sided" in sideds
-        and "bi-sided" in sideds
-        and not np.array_equal(
-            np.asarray(tcrits_by_sided["2-sided"]), np.asarray(tcrits_by_sided["bi-sided"])
-        )
-    ):
-        raise ValueError("2-sided and bi-sided must share critical values")
-    two_vals = np.asarray(
-        tcrits_by_sided["2-sided" if "2-sided" in sideds else "bi-sided"] if want_two else [],
-        dtype=np.float64,
-    )
-    two_order = np.argsort(-two_vals, kind="stable")
-    tc_two = np.ascontiguousarray(two_vals[two_order])
-    # The raw-t walk carries the 1-sided thresholds and the positive tail of the
-    # two-tailed ones; (source, original column) per merged column.
-    plus_src = []
-    if "1-sided" in sideds:
-        plus_src += [(1, c, float(v)) for c, v in enumerate(tcrits_by_sided["1-sided"])]
-    if want_two:
-        plus_src += [(2, c, float(v)) for c, v in enumerate(two_vals)]
-    plus_src.sort(key=lambda r: -r[2])
-    tc_plus = np.array([r[2] for r in plus_src], dtype=np.float64)
-
-    # numba.get_num_threads() is the pool size (NUMBA_NUM_THREADS, every CPU) unless
-    # something set it lower, and set_num_threads refuses more than the pool. The
-    # default is torch's count, the budget -device cpu,N set.
-    from fastfuncstuff.processing.numba_kernels import numba_threads
-
-    prev = numba.get_num_threads()
-    n_threads = max(1, min(int(n_threads or torch.get_num_threads()), prev))
-    n_perm = t_pv.shape[0]
-    with numba_threads(n_threads):
-        ext_plus, ext_minus, ext_abs = _null_extents_batch(
-            np.ascontiguousarray(t_pv, dtype=np.float32), lutp, pflat, deltas,
-            w0, w1, w2, tc_plus, tc_two, want_two, "2-sided" in sideds,
-            max(1, min(n_perm, 4 * n_threads)),
-        )  # fmt: skip
-
-    out: dict[tuple[str, int], np.ndarray] = {}
-    for nn in nns:
-        f = _FOREST_NN.index(nn)
-        pos1 = np.zeros((n_perm, len(plus_src)), dtype=np.int64)
-        pos2 = np.zeros((n_perm, two_vals.size), dtype=np.int64)
-        for col, (src, c, _v) in enumerate(plus_src):
-            (pos1 if src == 1 else pos2)[:, c] = ext_plus[:, f, col]
-        neg2 = np.zeros_like(pos2)
-        neg2[:, two_order] = ext_minus[:, f, :]
-        tails = np.maximum(pos2, neg2)
-        for sided in sideds:
-            if sided == "1-sided":
-                out[(sided, nn)] = pos1[:, : len(tcrits_by_sided["1-sided"])].copy()
-            elif sided == "bi-sided":
-                out[(sided, nn)] = tails
-            else:
-                ab = np.zeros_like(pos2)
-                ab[:, two_order] = ext_abs[:, f, :]
-                out[(sided, nn)] = np.where(ab >= 0, ab, tails)
-    return out
+    return ClusterNullBatchRunner(mask, nns, sideds, tcrits_by_sided, n_threads=n_threads).run(t_pv)
 
 
 # ---------------------------------------------------------------------------
