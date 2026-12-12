@@ -817,6 +817,50 @@ def tfce_batch(
     return int(max(1, min(cap, n)))
 
 
+def micare_voxel_chunk(
+    n_voxels: int,
+    n_echoes: int,
+    n_timepoints: int,
+    device: torch.device,
+    *,
+    n_components: int = 0,
+    curvefit: bool = False,
+) -> int:
+    """Budget float32 echo tiles, their working copies and component projections.
+
+    Include indexed input, log/weighted echo temporaries (LM has extra Jacobians),
+    optcom and regression scratch. Pseudo-F needs several E x C arrays. Global
+    component maps stay in host memory for streamed jobs.
+    """
+    t, e, c = n_timepoints, n_echoes, n_components
+    echo_copies = 20 if curvefit else 5
+    per_voxel = 4 * (echo_copies * e * t + 8 * t + (6 * e + 12) * c + 16 * e)
+    budget = get_available_memory(device, empty_cache=False) - 4 * (4 * t * c + 2 * c * c)
+    if budget < per_voxel:
+        raise MemoryError("Insufficient memory for one MICARE voxel and the component design")
+    return max(1, min(n_voxels, budget // per_voxel))
+
+
+def mapca_fft_batch(shape: torch.Size, device: torch.device) -> int:
+    """Bound padded float64 autocorrelation, spectra, log powers and FFT workspace."""
+    from math import prod
+
+    from scipy.fft import next_fast_len
+
+    padded = prod(next_fast_len(2 * n - 1, real=True) for n in shape)
+    batch = get_available_memory(device, empty_cache=False) // (8 * 8 * padded)
+    if batch < 1:
+        raise MemoryError("Insufficient memory for one padded MA-PCA entropy transform")
+    return batch
+
+
+def micare_decomposition_fits(n_voxels: int, n_timepoints: int, device: torch.device) -> bool:
+    """Allow float64 PCA maps, whitening, a single ICA restart and dense Gram workspace."""
+    return 8 * (8 * n_voxels * n_timepoints + 8 * n_timepoints**2) <= get_available_memory(
+        device, empty_cache=False
+    )
+
+
 def mixture_voxel_chunk(n_voxels: int, n_maps: int, device: torch.device) -> int:
     """Bound float64 ICA E-step scratch while keeping all rows on one EM clock."""
     # The normaliser and three posteriors persist across tiles. Leave space

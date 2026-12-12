@@ -58,6 +58,8 @@ def make_adaptive_mask(
     data: Tensor,
     methods: tuple[str, ...] = ("dropout",),
     threshold: int = 1,
+    *,
+    chunk_size: int | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Map of how many echoes have usable signal at each voxel.
 
@@ -70,6 +72,7 @@ def make_adaptive_mask(
         data: ``(V, E, T)`` masked multi-echo data.
         methods: any of ``"dropout"``, ``"decay"``, ``"none"``.
         threshold: minimum good-echo count to retain (values below set to 0).
+        chunk_size: bound time-series scratch while retaining a global dropout percentile.
 
     Returns:
         ``(mask, adaptive_mask)`` where ``mask`` is boolean ``(V,)`` and
@@ -83,16 +86,16 @@ def make_adaptive_mask(
     masks = []
 
     # Base mask: longest prefix of echoes with no NaN/<=0 sample at any timepoint.
-    bad = torch.isnan(data) | (data <= 0)
-    good_vox_echoes = (~bad.any(dim=-1)).to(torch.int64)  # (V, E)
-    # cumprod over a 0/1 row is 1 up to the first bad echo and 0 after, so its
-    # sum is exactly that prefix length — same integers as the sequential
-    # where() chain, without one kernel per echo.
-    base = torch.cumprod(good_vox_echoes, dim=1).sum(dim=1)
+    base = torch.empty(n_samples, device=data.device, dtype=torch.int64)
+    echo_means = data.new_empty((n_samples, n_echos))
+    chunk = chunk_size or n_samples
+    for start in range(0, n_samples, chunk):
+        sl = slice(start, start + chunk)
+        good = (data[sl] > 0).all(dim=-1)
+        base[sl] = torch.cumprod(good.to(torch.int64), dim=1).sum(dim=1)
+        if "dropout" in methods or "decay" in methods:
+            echo_means[sl] = data[sl].mean(dim=-1)
     masks.append(base)
-
-    if "dropout" in methods or "decay" in methods:
-        echo_means = data.mean(dim=-1)  # (V, E)
 
     if "dropout" in methods:
         first_echo = echo_means[echo_means[:, 0] != 0, 0]

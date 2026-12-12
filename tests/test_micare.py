@@ -32,7 +32,10 @@ def test_gram_eigh_reports_exact_null_as_zero():
     assert evals[-2] > 1.0
 
 
-def test_mapca_recovers_planted_order():
+@pytest.mark.parametrize("batch", [None, 2])
+def test_mapca_recovers_planted_order(monkeypatch, batch):
+    if batch:
+        monkeypatch.setattr("fastfuncstuff.memory.mapca_fft_batch", lambda *args: batch)
     rng = np.random.default_rng(1)
     mask = np.zeros((24, 24, 24), bool)
     mask[2:-2, 2:-2, 2:-2] = True
@@ -307,3 +310,37 @@ def test_constant_voxel_does_not_poison_component_metrics():
     )
     assert torch.count_nonzero(maps.weights[0]) == 0
     assert np.isfinite(table[["kappa", "rho", "normalized variance explained"]]).all().all()
+
+
+def test_micare_streaming_preserves_global_mask_and_classification(monkeypatch):
+    from fastfuncstuff import memory
+    from fastfuncstuff.micare.workflow import run_micare
+
+    rng = np.random.default_rng(23)
+    mask = torch.ones((10, 10, 10), dtype=torch.bool, device=CPU)
+    x = torch.tensor(rng.normal(0, 1, (1000, 3, 80)), dtype=torch.float32)
+    x += torch.tensor([110.0, 90.0, 70.0])[:, None]
+    x[::13, 2] = 0
+    x[::31] = 0
+    x[:150] *= 0.25
+    tes = torch.tensor([10.0, 30.0, 50.0])
+    mix = rng.standard_normal((80, 10))
+    ref = run_micare(x, tes, mask, mixing=mix, want_accepted=True)
+    monkeypatch.setattr(memory, "micare_voxel_chunk", lambda *args, **kwargs: 77)
+    got = run_micare(x, tes, mask, mixing=mix, want_accepted=True)
+    for name in ("adaptive", "optcom", "t2s", "s0", "denoised", "accepted_ts"):
+        torch.testing.assert_close(getattr(got, name), getattr(ref, name), rtol=1e-5, atol=1e-5)
+    assert got.table.classification.equals(ref.table.classification)
+    np.testing.assert_allclose(got.table[["kappa", "rho"]], ref.table[["kappa", "rho"]], rtol=1e-5)
+
+
+def test_micare_budget_accounts_for_echoes_and_components(monkeypatch):
+    from fastfuncstuff import memory
+
+    monkeypatch.setattr(memory, "get_available_memory", lambda *a, **kw: 64 * 1024**2)
+    dev = torch.device("cuda")
+    normal = memory.micare_voxel_chunk(100000, 3, 300, dev)
+    assert 0 < memory.micare_voxel_chunk(100000, 6, 300, dev) < normal < 100000
+    assert memory.micare_voxel_chunk(100000, 3, 300, dev, n_components=100) < normal
+    assert memory.micare_voxel_chunk(100000, 3, 300, dev, curvefit=True) < normal
+    assert not memory.micare_decomposition_fits(100000, 300, dev)

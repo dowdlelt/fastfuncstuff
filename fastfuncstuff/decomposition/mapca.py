@@ -27,6 +27,7 @@ import torch
 from scipy.signal.windows import parzen
 from torch import Tensor
 
+from fastfuncstuff import memory
 from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.utils import linalg_device
 
@@ -306,10 +307,17 @@ def mapca(
 
     # mapca walks the components in order and stops at the first i > 6 where more than
     # six of the first i depths equal their rounded median. That rule cannot fire before
-    # i = 7, which needs depth 7 computed, so the first eight run as one batch.
+    # i = 7, which needs depth 7 computed. Batch those eight within the FFT budget.
+    batch = memory.mapca_fft_batch(mask.shape, dev64)
+
     def depths_for(maps: Tensor, cols: np.ndarray) -> np.ndarray:
-        vols = torch.stack([_scatter(maps[:, c], mask) for c in cols])
-        return iid_subsample_depths(vols) + 1
+        values = np.empty(len(cols), dtype=np.int64)
+        for start in range(0, len(cols), batch):
+            sl = slice(start, start + batch)
+            vols = torch.stack([_scatter(maps[:, c], mask) for c in cols[sl]])
+            values[sl] = iid_subsample_depths(vols) + 1
+            del vols
+        return values
 
     first = min(8, idx.size)
     depths = list(depths_for(proj, idx[:first]))

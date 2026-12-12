@@ -27,7 +27,9 @@ import torch
 from numba import njit, prange
 from scipy import stats
 from torch import Tensor
+from tqdm.auto import trange
 
+from fastfuncstuff import memory
 from fastfuncstuff.decomposition.mapca import zscore_rows
 from fastfuncstuff.stats.cluster_gpu import build_neighbor_table
 from fastfuncstuff.utils import widest_float_dtype
@@ -87,6 +89,9 @@ def f_maps(
     adaptive: Tensor,
     tes: Tensor,
     n_independent: int | None = None,
+    *,
+    rows: Tensor | None = None,
+    compute_device: torch.device | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Pseudo-F maps for the TE-dependent (T2*) and TE-independent (S0) models.
 
@@ -95,9 +100,30 @@ def f_maps(
     signal (S0 model) and onto TE x mean signal (T2* model), over the voxel's good
     echoes only.
     """
-    v, n_e, _ = data_cat.shape
+    device = compute_device or data_cat.device
+    v, e, t = data_cat.shape
+    if rows is not None:
+        v = rows.numel()
+    c = mixing.shape[1]
+    chunk = memory.micare_voxel_chunk(v, e, t, device, n_components=c)
     design = np.column_stack([mixing, np.ones(mixing.shape[0])])
-    pt = _pinv_t(design, data_cat.device, data_cat.dtype)[:, :-1]  # (T, C)
+    pt = _pinv_t(design, device, data_cat.dtype)[:, :-1]
+    tes = tes.to(device)
+    if rows is None and chunk >= v and device == data_cat.device:
+        return _f_tile(data_cat, pt, adaptive, tes, n_independent)
+    ft, fs = data_cat.new_empty((v, c)), data_cat.new_empty((v, c))
+    for start in trange(0, v, chunk, desc="MICARE F maps", leave=True, disable=v <= chunk):
+        sl = slice(start, start + chunk)
+        block = data_cat[sl] if rows is None else data_cat.index_select(0, rows[sl])
+        a, b = _f_tile(block.to(device), pt, adaptive[sl].to(device), tes, n_independent)
+        ft[sl].copy_(a)
+        fs[sl].copy_(b)
+        del block, a, b
+    return ft, fs
+
+
+def _f_tile(data_cat, pt, adaptive, tes, n_independent):
+    n_e = data_cat.shape[1]
     betas = torch.einsum("vet,tc->vec", data_cat, pt)  # (V, E, C)
     mu = data_cat.mean(dim=2)  # (V, E)
     tes = tes.to(device=data_cat.device, dtype=data_cat.dtype)
@@ -362,6 +388,9 @@ def generate_metrics(
     n_independent: int | None = None,
     label: str = "ICA",
     nbr: np.ndarray | None = None,
+    *,
+    rows: Tensor | None = None,
+    compute_device: torch.device | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray, MetricMaps]:
     """Component table for the tedana_orig / meica / minimal trees.
 
@@ -374,13 +403,15 @@ def generate_metrics(
         tes: ``(E,)`` echo times (any unit; the F-statistics are scale-free).
         n_independent: independent echoes for the F-tests (EPTI); default ``E``.
         label: component-name prefix.
+        rows: classification indices if data_cat still covers the full base mask.
+        compute_device: device for streamed echo regressions.
         nbr: cached neighbour table for ``mask`` (numpy; built here if omitted).
 
     Returns:
         ``(table, mixing_flipped, maps)``.
     """
     n_e = data_cat.shape[1]
-    v = data_cat.shape[0]
+    v = optcom.shape[0]
     n_comp = mixing.shape[1]
     nbr = _nbr_np(
         build_neighbor_table(mask.cpu().numpy(), 1, torch.device("cpu")) if nbr is None else nbr
@@ -394,7 +425,9 @@ def generate_metrics(
     weights = weights * sgn
     mixing = mixing * signs[None, :]
     betas = optcom_betas(optcom, mixing)
-    f_t2, f_s0 = f_maps(data_cat, mixing, adaptive, tes, n_independent)
+    f_t2, f_s0 = f_maps(
+        data_cat, mixing, adaptive, tes, n_independent, rows=rows, compute_device=compute_device
+    )
 
     w_thr = _higher_percentile_abs(weights, PROPORTION_THRESHOLD)
     w_cl = cluster_threshold(weights, w_thr, nbr, csize)

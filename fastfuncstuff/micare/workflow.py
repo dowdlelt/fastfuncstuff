@@ -5,20 +5,23 @@ TE-dependence metrics -> decision tree -> removal of the rejected components.
 
 Defaults reproduce tedana's (``-tedpca aic``, FastICA logcosh seed 42, ``tedana_orig``),
 so the same inputs classify the same components; see ``docs``/wiki "ffs_micare".
-Everything voxel-sized lives on the compute device in float32; everything
-component-sized (T x T, C x C) is float64 on the CPU, where it is both exact and cheap.
+Oversized runs keep echoes and outputs on the host. Echo fitting, F maps and
+denoising stream to the compute device. Global PCA and ICA require a separate budget.
 """
 
 from __future__ import annotations
 
 import time
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
 import torch
 from torch import Tensor
+from tqdm.auto import trange
 
+from fastfuncstuff import memory
 from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.decomposition.mapca import MapcaResult, mapca, zscore_rows
 from fastfuncstuff.micare.ica import IcaFit, ffs_ica, robustica, sklearn_fastica
@@ -104,19 +107,27 @@ def denoise(
     accepted: np.ndarray,
     rejected: np.ndarray,
     want_accepted: bool,
+    *,
+    compute_device: torch.device | None = None,
 ) -> tuple[Tensor, Tensor | None]:
-    """tedana ``denoise_ts``: subtract the rejected components' fit, keeping the mean."""
-    p = np.linalg.pinv(mixing).T  # (T, C)
-    dm = optcom - optcom.mean(dim=1, keepdim=True)
-    dev, dt = optcom.device, optcom.dtype
-    betas = dm @ torch.from_numpy(np.ascontiguousarray(p)).to(device=dev, dtype=dt)
-    mix = torch.from_numpy(np.ascontiguousarray(mixing)).to(device=dev, dtype=dt)
-    rej = torch.as_tensor(rejected, device=dev, dtype=torch.long)
-    out = optcom - betas[:, rej] @ mix[:, rej].T if rej.numel() else optcom.clone()
-    acc_ts = None
-    if want_accepted:
-        acc = torch.as_tensor(accepted, device=dev, dtype=torch.long)
-        acc_ts = betas[:, acc] @ mix[:, acc].T
+    """Subtract rejected components while keeping the mean, sharing one inverse."""
+    dev, dt = compute_device or optcom.device, optcom.dtype
+    v, t = optcom.shape
+    chunk = memory.micare_voxel_chunk(v, 1, t, dev, n_components=mixing.shape[1])
+    p = torch.tensor(np.linalg.pinv(mixing).T, device=dev, dtype=dt)
+    mix = torch.tensor(mixing, device=dev, dtype=dt)
+    rej = torch.tensor(rejected, device=dev, dtype=torch.long)
+    acc = torch.tensor(accepted, device=dev, dtype=torch.long)
+    out = torch.empty_like(optcom)
+    acc_ts = torch.empty_like(optcom) if want_accepted else None
+    for start in trange(0, v, chunk, desc="MICARE denoise", leave=True, disable=v <= chunk):
+        sl = slice(start, start + chunk)
+        x = optcom[sl].to(dev)
+        betas = (x - x.mean(dim=1, keepdim=True)) @ p
+        out[sl].copy_(x - betas[:, rej] @ mix[:, rej].T if rej.numel() else x)
+        if acc_ts is not None:
+            acc_ts[sl].copy_(betas[:, acc] @ mix[:, acc].T)
+        del x, betas
     return out, acc_ts
 
 
@@ -125,6 +136,7 @@ def run_micare(
     tes: Tensor,
     mask: Tensor,
     *,
+    compute_device: torch.device | None = None,
     tedpca: str | int | float = "aic",
     tree: str = "tedana_orig",
     fittype: str = "loglin",
@@ -145,6 +157,7 @@ def run_micare(
 
     Args:
         data_cat: ``(V, E, T)`` float32 data inside ``mask`` (C-order voxels).
+        compute_device: accelerator for CPU-backed inputs. Stream if the full plan exceeds memory.
         tes: ``(E,)`` echo times in ms.
         mask: ``(nz, ny, nx)`` boolean base mask.
         tedpca: ``aic``/``kic``/``mdl``, an int (#components) or a float (variance).
@@ -157,38 +170,68 @@ def run_micare(
     Returns:
         :class:`MicareResult` over the base mask's voxels.
     """
-    device = data_cat.device
+    compute = compute_device or data_cat.device
     timings: dict[str, float] = {}
-    tm = _Timer(device, timings)
+    tm = _Timer(compute, timings)
     n_v, n_e, n_t = data_cat.shape
-
-    _, adaptive = me.make_adaptive_mask(data_cat, methods=tuple(masktype))
+    chunk = memory.micare_voxel_chunk(n_v, n_e, n_t, compute, curvefit=fittype == "curvefit")
+    # Keep the host copy for oversized jobs. Only classification indices, never
+    # a second full echo stack, are retained for subsequent metric calculation.
+    if chunk >= n_v and memory.micare_decomposition_fits(n_v, n_t, compute):
+        data_cat = data_cat.to(compute)
+    elif data_cat.device.type != "cpu":
+        data_cat = data_cat.cpu()
+    device = data_cat.device
+    if device != compute:
+        warnings.warn(
+            f"MICARE streaming echo blocks to {compute}; global masks and maps on CPU", stacklevel=2
+        )
+    tes = tes.to(compute)
+    _, adaptive = me.make_adaptive_mask(data_cat, methods=tuple(masktype), chunk_size=chunk)
     den = adaptive >= 1
     clf = adaptive >= 3
+    if not clf.any():
+        raise ValueError("MICARE requires voxels with at least three usable echoes")
     tm.mark("adaptive mask")
 
-    fit = me.fit_decay(
-        data_cat[den], tes, adaptive[den], fittype=fittype, fitmode="all", fit_all_timepoints=True
-    )
-    t2s_d, s0_d, _, _ = me.modify_t2s_s0_maps(fit["t2s"], fit["s0"], adaptive[den], tes)
-    t2s = torch.zeros(n_v, device=device, dtype=data_cat.dtype)
+    t2s = data_cat.new_zeros(n_v)
     s0 = torch.zeros_like(t2s)
-    t2s[den], s0[den] = t2s_d, s0_d
-    optcom = me.make_optcom(data_cat, tes, adaptive, t2s=t2s, combmode=combmode)
-    optcom[~den] = 0
+    optcom = data_cat.new_zeros((n_v, n_t))
+    den_idx = den.nonzero().flatten()
+    for start in trange(
+        0, len(den_idx), chunk, desc="MICARE echo fit", leave=True, disable=len(den_idx) <= chunk
+    ):
+        idx = den_idx[start : start + chunk]
+        block = data_cat.index_select(0, idx).to(compute)
+        ad = adaptive[idx].to(compute)
+        fit = me.fit_decay(block, tes, ad, fittype=fittype, fitmode="all", fit_all_timepoints=True)
+        # Only the limited maps use a percentile cap. MICARE uses the full maps.
+        t2, s, _, _ = me.modify_t2s_s0_maps(fit["t2s"], fit["s0"], ad, tes)
+        t2s[idx], s0[idx] = t2.to(device), s.to(device)
+        optcom[idx] = me.make_optcom(block, tes, ad, t2s=t2, combmode=combmode).to(device)
+        del block, fit, ad, t2, s
     tm.mark("T2* + optcom")
 
     clf_grid = torch.zeros(mask.shape, dtype=torch.bool, device=device)
     clf_grid[mask.to(device)] = clf
     oc_clf = optcom[clf].contiguous()
-    dc_clf = data_cat[clf].contiguous()
+    clf_idx = clf.nonzero().flatten()
     ad_clf = adaptive[clf]
     nbr = build_neighbor_table(clf_grid.cpu().numpy(), 1, torch.device("cpu")).numpy()
 
     pca = None
     kept = None
     if mixing is None:
-        kept, n_comp, pca = tedpca_reduce(oc_clf, clf_grid, tedpca)
+        decomp = compute
+        if compute.type != "cpu" and not memory.micare_decomposition_fits(
+            len(clf_idx), n_t, compute
+        ):
+            warnings.warn(
+                "MICARE global PCA and ICA exceed accelerator budget; using CPU for decomposition",
+                stacklevel=2,
+            )
+            decomp = torch.device("cpu")
+        kept, n_comp, pca = tedpca_reduce(oc_clf.to(decomp), clf_grid.to(decomp), tedpca)
         tm.mark("PCA")
 
     n_restarts = 0
@@ -221,9 +264,19 @@ def run_micare(
                 mixing=np.asarray(mixing, dtype=np.float64), seed=seed, n_iter=0, converged=True
             )
             mix_in = ica.mixing
-        table, mix_flipped, _ = generate_metrics(
-            dc_clf, oc_clf, mix_in, ad_clf, clf_grid, tes, n_independent, nbr=nbr
+        table, mix_flipped, maps = generate_metrics(
+            data_cat,
+            oc_clf,
+            mix_in,
+            ad_clf,
+            clf_grid,
+            tes,
+            n_independent,
+            nbr=nbr,
+            rows=clf_idx,
+            compute_device=compute,
         )
+        del maps
         tm.mark("metrics")
         sel = Selector(tree, n_echos=n_e, n_vols=n_t, n_independent=n_independent).select(table)
         tm.mark("selection")
@@ -243,14 +296,11 @@ def run_micare(
         sel.cross["fastica_convergence_warning_count"] = ica.n_nonconverged
         sel.cross["robustica_mean_index_quality"] = ica.index_quality
 
-    den_idx = den.nonzero().squeeze(1)
-    dn, acc_ts = denoise(optcom[den_idx], mix_flipped, sel.accepted, sel.rejected, want_accepted)
-    denoised = optcom.clone()
-    denoised[den_idx] = dn
-    accepted_ts = None
-    if acc_ts is not None:
-        accepted_ts = torch.zeros_like(optcom)
-        accepted_ts[den_idx] = acc_ts
+    # Outside the denoising mask optcom is zero, so both projections stay zero.
+    del kept, oc_clf
+    denoised, accepted_ts = denoise(
+        optcom, mix_flipped, sel.accepted, sel.rejected, want_accepted, compute_device=compute
+    )
     tm.mark("denoise")
 
     return MicareResult(

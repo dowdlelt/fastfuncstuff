@@ -188,7 +188,10 @@ def main(argv: list[str] | None = None) -> None:
         from fastfuncstuff.processing.mask import automask
 
         mask = automask(vols[0].mean(dim=0).to(device), device=device).cpu() > 0
-    data_cat = torch.stack([v[:, mask].T for v in vols], dim=1).contiguous().to(device)
+    data_cat = vols[0].new_empty((int(mask.sum()), len(vols), vols[0].shape[0]))
+    for e, v in enumerate(vols):
+        data_cat[:, e] = v[:, mask].T
+    del v
     del vols
     t_load = time.perf_counter() - t0
     n_v, n_e, n_t = data_cat.shape
@@ -200,8 +203,9 @@ def main(argv: list[str] | None = None) -> None:
         mixing = pd.read_table(args.mix).to_numpy(dtype=np.float64)
     res = run_micare(
         data_cat,
-        tes.to(device),
+        tes,
         mask,
+        compute_device=device,
         tedpca=_tedpca_value(args.tedpca),
         tree=args.tree,
         fittype=args.fittype,
@@ -223,9 +227,10 @@ def main(argv: list[str] | None = None) -> None:
     t_save = time.perf_counter()
     pre = f"{out}/{args.prefix}"
     ext = args.out_ext
-    mask_d = mask.to(device)
+    mask_d = mask.cpu()
 
     def grid(values: torch.Tensor) -> torch.Tensor:
+        values = values.cpu()
         if values.ndim == 1:
             g = torch.zeros(spatial, dtype=values.dtype, device=values.device)
             g[mask_d] = values
@@ -247,10 +252,11 @@ def main(argv: list[str] | None = None) -> None:
         from fastfuncstuff.micare.metrics import standardized_betas
 
         den = res.adaptive >= 1
-        z = torch.zeros((n_v, res.mixing.shape[1]), device=device, dtype=res.optcom.dtype)
+        z = torch.zeros(
+            (n_v, res.mixing.shape[1]), device=res.optcom.device, dtype=res.optcom.dtype
+        )
         z[den] = standardized_betas(res.optcom[den], res.mixing)
         jobs.append((grid(z), f"{pre}desc-ICA_stat-z_components{ext}", np.float32))
-    jobs = [(g.cpu(), path, dt) for g, path, dt in jobs]
     with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as ex:
         list(ex.map(lambda j: save_image(j[0], j[1], header_info=header, dtype=j[2]), jobs))
 
