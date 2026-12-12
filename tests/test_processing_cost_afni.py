@@ -246,7 +246,8 @@ class TestHistogramCosts:
 # ---------------------------------------------------------------------------
 
 
-def test_batched_histogram_is_the_same_arithmetic_as_one_at_a_time():
+@pytest.mark.parametrize("backend", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_batched_histogram_is_the_same_arithmetic_as_one_at_a_time(backend):
     """B candidates in one deposit must equal B deposits, values and gradients.
 
     This is the whole justification for the batched path: it exists only to save
@@ -254,6 +255,8 @@ def test_batched_histogram_is_the_same_arithmetic_as_one_at_a_time():
     it computes is a bug, not a trade-off.
     """
     g = torch.Generator().manual_seed(3)
+    if backend == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
     m, b = 4000, 6
     base = torch.rand(m, generator=g) * 100
     warped = torch.rand(b, m, generator=g) * 80 + 10
@@ -261,6 +264,7 @@ def test_batched_histogram_is_the_same_arithmetic_as_one_at_a_time():
     # histogram support, and every measure must read it as "no information".
     warped[2] = 0.0
     weight = torch.rand(m, generator=g) * 2
+    base, warped, weight = (x.to(backend) for x in (base, warped, weight))
     w_micho = (0.4, 0.2, 0.2, 0.4)
 
     for clips in ({}, {"base_clip": (0.0, 100.0), "source_clip": (0.0, 100.0)}):
