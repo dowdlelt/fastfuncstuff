@@ -1332,3 +1332,21 @@ def test_cli_style_sets_the_defaults_and_explicit_flags_win():
         4.0,
         3.0,
     )
+
+
+def test_local_cc_update_stays_bounded_on_flat_bright_patches():
+    """Float32 cancellation on a flat bright patch can yield vff < 0 while vmm > 0.
+
+    Previously ``abs(vff * vmm) > thr * scale^2`` passed while ``clamp(min=tiny)``
+    forced the denominator to ~1e-38, blowing cost up to ~-1e13 on real T1w images.
+    """
+    from fastfuncstuff.processing.formwarp import _local_cc_update
+
+    torch.manual_seed(0)
+    f = torch.full((24, 24, 24), 1000.1, dtype=torch.float32)
+    m = 500.0 + 300.0 * torch.randn(24, 24, 24, dtype=torch.float32)
+    w = torch.ones_like(f)
+
+    cost_cpu, uf_cpu, um_cpu = _local_cc_update(f, m, w, radius=4)
+    assert -1.01 <= float(cost_cpu) <= 0.0
+    assert all(torch.isfinite(u).all() for u in (*uf_cpu, *um_cpu))

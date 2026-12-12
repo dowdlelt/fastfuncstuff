@@ -5344,7 +5344,7 @@ def _local_cc_finish_kernel(
                 vfm = sfm - sf * mean_m
                 raw_prod = vff * vmm
                 prod = raw_prod if raw_prod > tiny_val else tiny_val
-                if abs(raw_prod) > thr_r2:
+                if vff > 0.0 and vmm > 0.0 and raw_prod > thr_r2:
                     r2 = (vfm * vfm) / prod
                 else:
                     r2 = 1.0
