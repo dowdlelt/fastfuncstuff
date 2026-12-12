@@ -103,7 +103,7 @@ def _cache_patch_svds(
     zi_all = (czs[:, None] + dz[None, :]).to(data_dev)
 
     s_out = torch.empty((total, k), dtype=torch.float32, device=device)
-    vh_out = torch.empty((total, k, n), dtype=torch.complex64, device=device)
+    vh_out = torch.empty((total, k, n), dtype=data.dtype, device=device)
 
     pbar = tqdm(total=total, desc="SVD cache", unit="patch") if verbose else None
     for b0 in range(0, total, svd_batch_size):
@@ -150,7 +150,7 @@ def _residual_magnitude_at_factor(
     """
     nx, ny, nz, nt = cache.shape
     nvox = nx * ny * nz
-    recon = torch.zeros((nvox, nt), dtype=torch.complex64, device=device)
+    recon = torch.zeros((nvox, nt), dtype=data.dtype, device=device)
     weight = torch.zeros(nvox, dtype=torch.float32, device=device)
     data_dev = data.device
     total = cache.s.shape[0]
@@ -162,7 +162,7 @@ def _residual_magnitude_at_factor(
             mats = mats.to(device)
         s = cache.s[b0:b1]  # (B, K)
         vh = cache.vh[b0:b1]  # (B, K, N)
-        kill = (s < lambda_threshold).to(torch.complex64)  # below threshold = removed
+        kill = (s < lambda_threshold).to(vh.dtype)  # below threshold = removed
         vh_kill = vh * kill[:, :, None]  # (B, K, N)
         proj = vh_kill.mH @ vh_kill  # (B, N, N) projector onto killed subspace
         resid = mats @ proj  # (B, M, N)
