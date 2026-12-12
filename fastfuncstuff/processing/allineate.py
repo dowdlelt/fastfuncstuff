@@ -1835,9 +1835,10 @@ def _coarse_search_joint(
     # busy (launch-bound otherwise). The fine refinement does the heavy lifting.
     nkeep = min(B, config.tbest + 2)
     coarse_cost = _batched_sampled_cost(source_blur, pts_xyz, base_pts, weight_c, blokset_c, ctx_c)
-    top, best_score = _rank_coarse_poses(
-        costs, matrices, nkeep, coarse_cost if config.cost.lower().startswith("auto") else None
-    )
+    # Many placements of a small slab have complete coverage. Preserve
+    # correlation leaders there and let overlap guide the continuous polish.
+    rerank = config.cost.lower().startswith("auto") and not ctx.small_source
+    top, best_score = _rank_coarse_poses(costs, matrices, nkeep, coarse_cost if rerank else None)
     selected = seeds[top].cpu().numpy()
     movie = _movie.get()
     if movie is not None:
@@ -3266,25 +3267,32 @@ def _source_sampled_cost(
     return score
 
 
-def _choose_auto_finish(
-    signed: Callable[[Tensor], Tensor],
-    trials,
-    starts: slice,
-    ctx: CostContext,
-    device: torch.device,
-    verb: int,
-) -> Callable[[Tensor], Tensor]:
-    """Probe sharp LPC once, before it can move a strong positive match away."""
+def _sharp_evidence(
+    cost: Callable[[Tensor], Tensor], trials, starts: slice, device: torch.device
+) -> tuple[float, float, float]:
+    """Probe the sharp candidates before refinement can move a good start away."""
     poses = torch.as_tensor(np.stack([p for _, p in trials]), device=device, dtype=torch.float32)
     with torch.no_grad():
-        scores = signed(_p2m_fns()[1](poses))
+        scores = cost(_p2m_fns()[1](poses))
         lo, hi = torch.aminmax(scores)
         # An inverse match at a header/cmass start can be real tissue contrast
         # even when every blurred trial has chased a stronger positive outline.
         initial = scores[starts]
         anchor = initial.max() if initial.numel() else scores.new_zeros(())
         positive, inverse, anchored = torch.stack([-lo, hi, anchor]).cpu().tolist()
-    if positive > max(_WEAK_FIT_COST, inverse) and anchored < _WEAK_FIT_COST:
+    return positive, inverse, anchored
+
+
+def _choose_auto_finish(
+    signed: Callable[[Tensor], Tensor],
+    evidence: tuple[float, float, float],
+    ctx: CostContext,
+    verb: int,
+) -> Callable[[Tensor], Tensor]:
+    # An outline alone can reach just above the weak-fit line on EPI/T1.
+    # Require twice that evidence to bypass the signed fit and its retry.
+    positive, inverse, anchored = evidence
+    if positive > max(2 * _WEAK_FIT_COST, inverse) and anchored < _WEAK_FIT_COST:
         ctx.name = "lpa"
     if verb >= 1:
         print(f"  -cost auto: positive {positive:.4f}, inverse {inverse:.4f}, using {ctx.name}")
@@ -3374,10 +3382,6 @@ def _refine_progressive(
         reverse = _build_sample_set(
             source, ctx.src_cov, voxdims, config.n_match, ctx.bloktype, device
         )
-        if reverse is not None:
-            sample = reverse
-            if verb >= 1:
-                print("  Refining on source slab points")
 
     def _stage_cost(fixed, moving, radius, samp, stage_ctx):
         if reverse is not None:
@@ -3391,6 +3395,21 @@ def _refine_progressive(
             stage_ctx,
         )
         return _source_sampled_cost(cost, voxdims, device) if reverse is not None else cost
+
+    if reverse is not None:
+        # A thin slab with weak internal structure can correlate mainly at
+        # its cut faces. Require evidence in the unblurred source tissue
+        # before committing the whole refinement to that sample domain.
+        probe = _stage_cost(base, source, ctx.blokrad_mm, reverse, ctx)
+        evidence = _sharp_evidence(probe, trials + late, slice(0, 0), device)
+        del probe
+        if max(evidence[:2]) < _WEAK_FIT_COST:
+            reverse = None
+        else:
+            sample = reverse
+        if verb >= 1:
+            side = "source" if reverse is not None else "base"
+            print(f"  Slab evidence {max(evidence[:2]):.4f}, refining on {side} points")
 
     # Stages: (sigma_vox, n_iters, lr, dedup_after). A blurred basin-widening
     # stage first (only when the volume is big enough for blurring to matter),
@@ -3450,7 +3469,8 @@ def _refine_progressive(
             # All trials in one batched Adam — T× the work per launch.
             bcost = _stage_cost(base_s, source_s, blokrad_stage, sample, stage_ctx)
             if sigma_vox == 0.0 and config.cost.lower() == "auto":
-                bcost = _choose_auto_finish(bcost, trials, starts, ctx, device, verb)
+                evidence = _sharp_evidence(bcost, trials, starts, device)
+                bcost = _choose_auto_finish(bcost, evidence, ctx, verb)
             stage_opt = _pick_optimizer(
                 config.optimizer,
                 sample.idx_flat.numel(),

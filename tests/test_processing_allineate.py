@@ -2440,3 +2440,28 @@ def test_auto_reranks_before_pruning_and_preserves_pose_indices():
     plain, score = _rank_coarse_poses(outline, poses, 2, None)
     assert plain.tolist() == [99, 98]
     assert score == 99
+
+
+def test_auto_preserves_inverse_finish_on_ambiguous_epi_outlines():
+    from fastfuncstuff.processing.allineate import (
+        CostContext,
+        _choose_auto_finish,
+        _identity_physical,
+        _sharp_evidence,
+    )
+
+    # The perturbed EPI/T1 pair had a stronger positive outline than inverse
+    # tissue at the start. Signed refinement recovered the tissue match.
+    trials = [(0.0, _identity_physical()) for _ in range(3)]
+
+    def signed(matrices):
+        return matrices.new_tensor([-0.0737, 0.0226, 0.01])
+
+    evidence = _sharp_evidence(signed, trials, slice(1, 3), DEV)
+    ctx = CostContext(name="lpc")
+    assert _choose_auto_finish(signed, evidence, ctx, 0) is signed
+    assert _choose_auto_finish(signed, (0.96, 0.17, 0.17), ctx, 0) is signed
+    assert ctx.name == "lpc"
+    absolute = _choose_auto_finish(signed, (0.96, 0.17, 0.01), ctx, 0)
+    assert ctx.name == "lpa"
+    torch.testing.assert_close(absolute(torch.eye(4)), signed(torch.eye(4)).abs())
