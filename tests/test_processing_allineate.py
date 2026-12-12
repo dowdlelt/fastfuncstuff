@@ -2403,3 +2403,20 @@ def test_auto_weak_retry_shares_only_the_coarse_search(monkeypatch):
     allineate(base, base.clone(), config=cfg)
     assert searches == ["auto"]
     assert finishes == ["auto", "auto-lpa"]
+
+
+def test_coarse_match_points_span_the_sorted_domain():
+    from fastfuncstuff.processing.allineate import SampleSet
+
+    # Six slices of 20k points. Taking a prefix used to skip four whole slices.
+    indices = torch.arange(120_000)
+    coords = torch.stack([indices % 200, indices // 200 % 100, indices // 20_000], 1).float()
+    sample = SampleSet(indices, coords, coords, torch.ones_like(indices).float())
+    take = sample.coarse_indices()
+    assert isinstance(take, torch.Tensor)
+    assert take.numel() == 40_000
+    assert (take.diff() > 0).all()
+    assert torch.equal(take, sample.coarse_indices())
+    assert torch.bincount(coords[take, 2].long()).min() >= 6665
+    assert coords[take, 2].max() == 5
+    assert sample.coarse_indices(limit=len(indices)) == slice(None)

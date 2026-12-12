@@ -828,6 +828,17 @@ class SampleSet:
         if self._blok_cache is None:
             self._blok_cache = {}
 
+    def coarse_indices(self, limit: int = 40_000) -> slice | Tensor:
+        """Sample the entire spatially sorted domain, preserving its memory order."""
+        n = self.idx_flat.numel()
+        if n <= limit:
+            return slice(None)
+        # One point per equal-population stratum. A prefix can exclude the
+        # superior brain entirely, a fixed stride can alias the row length.
+        rng = np.random.default_rng(2024)
+        edges = np.arange(limit + 1, dtype=np.int64) * n // limit
+        return torch.from_numpy(rng.integers(edges[:-1], edges[1:])).to(self.idx_flat.device)
+
     def blokset(self, blokrad_mm, device) -> BlokSet:
         key = None if blokrad_mm is None else round(blokrad_mm, 4)
         bs = self._blok_cache.get(key)
@@ -1676,11 +1687,12 @@ def _coarse_search_joint(
 
     # Coarse match points: a small subset of the refinement sample (AFNI scores
     # the coarse pass on far fewer points than the fine pass).
-    n_coarse = min(int(sample.idx_flat.numel()), 40000)
-    pts_xyz = sample.points_xyz[:n_coarse]
-    coords_mm = sample.coords_mm[:n_coarse]
-    weight_c = sample.weight_s[:n_coarse]
-    idx_c = sample.idx_flat[:n_coarse]
+    take = sample.coarse_indices()
+    pts_xyz = sample.points_xyz[take]
+    coords_mm = sample.coords_mm[take]
+    weight_c = sample.weight_s[take]
+    idx_c = sample.idx_flat[take]
+    n_coarse = idx_c.numel()
 
     blokrad_c = math.sqrt(ctx.blokrad_mm**2 + (sigma * vmean) ** 2) if ctx.blokrad_mm else None
     base_blur = _separable_smooth_3d(base_opt, sigma)
