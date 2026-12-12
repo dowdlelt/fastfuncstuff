@@ -23,7 +23,7 @@ import torch
 from tqdm.auto import tqdm
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.utils import get_device, to_factor_f64, to_tensor
+from fastfuncstuff.utils import cpu_if_mps, get_device, to_factor_f64, to_tensor
 
 
 class _RowCenteredPCAState:
@@ -837,6 +837,7 @@ class InfoMaxICA:
         random_state: int | None = None,
         whiten: bool = True,
         device: torch.device | None = None,
+        verbose: bool = True,
         # Accept but ignore FastICA-specific kwargs for CLI compatibility
         fun: str | None = None,
         anneal_every: int | None = None,  # deprecated, ignored
@@ -855,6 +856,7 @@ class InfoMaxICA:
         self.random_state = random_state
         self.whiten = whiten
         self.device = device if device is not None else get_device()
+        self.verbose = verbose
 
         # Fitted attributes
         self.components_: torch.Tensor | None = None
@@ -930,7 +932,11 @@ class InfoMaxICA:
         pca_components = pca_components_all[:n_components]  # (n_ica, V)
 
         # --- InfoMax optimization ---
-        W, n_iter, diag = self._infomax(pca_components, n_components)
+        # One host sync per 98-voxel mini-batch (blow-up and sign checks): launch-bound
+        # on any GPU, and on Metal slower than the CPU by 5x.
+        loop_dev = cpu_if_mps(pca_components.device, "infomax")
+        W, n_iter, diag = self._infomax(pca_components.to(loop_dev), n_components)
+        W = W.to(pca_components.device)
         self.n_iter_ = n_iter
         self.diagnostics_ = diag
 
@@ -1003,13 +1009,13 @@ class InfoMaxICA:
             lr = 0.015 / math.log(max(n_comp, 2))
         lr = max(MIN_LRATE, min(lr, MAX_LRATE))
 
-        W = torch.eye(n_comp, device=self.device, dtype=orig_dtype)
-        I_block = block * torch.eye(n_comp, device=self.device, dtype=orig_dtype)
+        W = torch.eye(n_comp, device=X.device, dtype=orig_dtype)
+        I_block = block * torch.eye(n_comp, device=X.device, dtype=orig_dtype)
         initial_W = W.clone()
 
         # Extended InfoMax state
-        signs = torch.ones(n_comp, 1, device=self.device, dtype=orig_dtype)
-        old_kk = torch.zeros(n_comp, device=self.device, dtype=orig_dtype)
+        signs = torch.ones(n_comp, 1, device=X.device, dtype=orig_dtype)
+        old_kk = torch.zeros(n_comp, device=X.device, dtype=orig_dtype)
         signcount_interval = 1  # check every N blocks initially
         signcount_since_change = 0
         SIGNCOUNT_THRESHOLD = 25
@@ -1032,13 +1038,13 @@ class InfoMaxICA:
             range(self.max_iter),
             desc="InfoMax ICA",
             leave=True,
-            disable=not getattr(self, "verbose", True),
+            disable=not self.verbose,
         )
         for step in pbar:
             n_iter = step
 
             # Permute data columns each epoch (GIFT-style stochastic gradient)
-            perm = torch.randperm(n_vox, device=self.device)
+            perm = torch.randperm(n_vox, device=X.device)
             X_perm = X[:, perm]
 
             # Number of complete blocks this epoch
@@ -1553,9 +1559,9 @@ def fastica_batch(
         w_init = torch.empty(n_restarts, n_components, n_features, device=device, dtype=dtype)
         for i in range(n_restarts):
             g = torch.Generator(device="cpu").manual_seed(int(base_seed) + i)
-            w_init[i] = torch.randn(
-                n_components, n_features, generator=g, dtype=torch.float32
-            ).to(device=device, dtype=dtype)
+            w_init[i] = torch.randn(n_components, n_features, generator=g, dtype=torch.float32).to(
+                device=device, dtype=dtype
+            )
 
     W = _symmetric_decorrelation_batch(w_init)
     del w_init
@@ -1574,14 +1580,17 @@ def fastica_batch(
     fused = _fused_logcosh_terms(X_white, n_components, fun)
 
     pbar = tqdm(range(max_iter), desc=f"FastICA x{n_restarts}", leave=True, disable=not verbose)
+    # Converged restarts leave the batch, so each result equals what it would have been
+    # had that restart run alone and the work shrinks as they finish.
+    live = torch.arange(n_restarts, device=device)
     try:
         for it in pbar:
-            W_old = W
+            W_old = W[live] if live.numel() < n_restarts else W
             if fused is not None:
                 term, g_prime_mean = fused(X_white, W_old)
                 W_new = term - g_prime_mean * W_old
             else:
-                wx = W @ X_white  # (R, k, V)
+                wx = W_old @ X_white  # (R_live, k, V)
                 g_wx, g_prime_mean = _nonlinearity_batch(wx, fun)
                 W_new = (g_wx @ X_white.T) * scale - g_prime_mean * W_old
                 del g_wx
@@ -1590,17 +1599,17 @@ def fastica_batch(
             # Per-restart convergence, same criterion as the single-restart path:
             # 1 - min |diag(W W_old^T)|.
             lim = torch.abs(torch.diagonal(W_new @ W_old.transpose(-2, -1), dim1=-2, dim2=-1))
-            delta = (1.0 - lim).amax(dim=-1)  # (R,)
+            delta = (1.0 - lim).amax(dim=-1)  # (R_live,)
 
-            # Freeze converged restarts so each result equals what it would have been
-            # had that restart run alone.
-            W = torch.where(active.view(-1, 1, 1), W_new, W_old)
-            n_iter = torch.where(active, torch.full_like(n_iter, it + 1), n_iter)
-            active = active & (delta >= tol)
+            W = W.index_copy(0, live, W_new) if live.numel() < n_restarts else W_new
+            n_iter[live] = it + 1
+            still = delta >= tol
+            active[live] = still
             if verbose:
-                pbar.set_postfix(active=int(active.sum()), delta=f"{delta.max().item():.2e}")
-            if not bool(active.any()):
+                pbar.set_postfix(active=int(still.sum()), delta=f"{delta.max().item():.2e}")
+            if not bool(still.any()):
                 break
+            live = live[still]
     finally:
         pbar.close()
         if saved_tf32 is not None:

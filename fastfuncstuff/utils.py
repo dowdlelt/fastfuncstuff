@@ -246,6 +246,10 @@ _MPS_CPU_OPS: dict[str, str] = {
     # These all work correctly on Metal now; they are simply slower than Apple's
     # CPU LAPACK at the matrix sizes we hand them (designs, folds, projectors).
     "svd": "torch 2.14: (1000,200) 6.2 ms vs 4.3 ms CPU (1.5x slower)",
+    # Extended InfoMax's natural-gradient loop: (34,98) mini-batches with a host sync
+    # each, ~105k of them in a run. Launch-bound on Metal.
+    "infomax": "torch 2.14 M4 Max: InfoMaxICA k=34, V=29k, 354 epochs: 25.2 s on MPS "
+    "(16.9 s of it in .item() syncs) vs 5.1 s CPU (5x slower)",
     # The batched case is a tie (1.17x to Metal at (2000,32,32)), and what follows a
     # Cholesky is a triangular solve, which loses 200x; so it goes with them.
     "cholesky": "torch 2.14: (500,500) 1.97 ms vs 0.20 ms CPU (10x slower); (60,60) 3.6x",

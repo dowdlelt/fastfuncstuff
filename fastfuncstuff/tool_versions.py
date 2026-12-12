@@ -43,7 +43,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_hrfopt": "2.0.2",  # 2.0.2: LORO -metric corr/corr2 scored as COD
     "ffs_hrftdv": "2.0.0",
     "ffs_hrftdv_plot": "1.0.0",
-    "ffs_ica": "1.0.2",  # 1.0.2: fused mixture EM (<=3.1e-12), tiled FastICA
+    "ffs_ica": "1.0.3",  # 1.0.3: InfoMax loop off Metal (5x), converged restarts leave the batch
     "ffs_info": "1.0.0",
     "ffs_laminar": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_laminar_sbi": "1.1.0",
