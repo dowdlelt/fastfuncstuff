@@ -302,6 +302,8 @@ def optimize_warp_params_gauss_newton(
     stop_rule: str = "first_reject",
     ball_radius: float | None = None,
     step_fracs: tuple[float, ...] = (1.0,),
+    on_trial_take: Callable[[Tensor | None], None] | None = None,
+    on_accept: Callable[[Tensor], None] | None = None,
 ) -> tuple[Tensor, Tensor, BatchOptStats]:
     """Levenberg-damped Gauss-Newton over B patches at once.
 
@@ -351,6 +353,10 @@ def optimize_warp_params_gauss_newton(
     """
     params = torch.zeros(B, n_params, device=device, dtype=torch.float32)
     best_costs = cost_fn(params).detach()
+    if on_trial_take is not None:
+        on_trial_take(None)
+    if on_accept is not None:
+        on_accept(torch.ones(B, dtype=torch.bool, device=device))
     best_params = params.clone()
     lam = torch.full((B, 1, 1), lam0, device=device, dtype=torch.float32)
     eye = torch.eye(n_params, device=device, dtype=torch.float32).expand(B, -1, -1)
@@ -394,10 +400,14 @@ def optimize_warp_params_gauss_newton(
             n_evals += 1
             if trial is None or trial_costs is None:
                 trial, trial_costs = cand, cand_costs
+                if on_trial_take is not None:
+                    on_trial_take(None)
             else:
                 take = cand_costs < trial_costs
                 trial = torch.where(take.unsqueeze(-1), cand, trial)
                 trial_costs = torch.where(take, cand_costs, trial_costs)
+                if on_trial_take is not None:
+                    on_trial_take(take)
         assert trial is not None and trial_costs is not None
 
         better = trial_costs < best_costs
@@ -406,6 +416,8 @@ def optimize_warp_params_gauss_newton(
         rel = (best_costs - trial_costs).abs() / best_costs.abs().clamp_min(1e-12)
         best_params = torch.where(better.unsqueeze(-1), trial, best_params)
         best_costs = torch.where(better, trial_costs, best_costs)
+        if on_accept is not None and bool(better.any()):
+            on_accept(better)
         # Classic Levenberg feedback, per patch: trust the model more when it
         # worked, less when it did not.
         lam = torch.where(

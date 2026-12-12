@@ -3814,3 +3814,690 @@ def segment_cg_solve_cpu(
         _with_threads(_cg_update_p_kernel, p_flat, z_flat, beta_cg)
         rz = rz_new
     return x
+
+
+@njit(parallel=True, cache=True)
+def _box_dilate_1d_x(src, dst, r):
+    nz, ny, nx = src.shape
+    for z in prange(nz):  # ty: ignore[not-iterable]
+        for y in range(ny):
+            last = -r - 1
+            for x in range(nx):
+                if src[z, y, x]:
+                    last = x
+                dst[z, y, x] = 1 if (x - last) <= r else 0
+            nxt = nx + r + 1
+            for x in range(nx - 1, -1, -1):
+                if src[z, y, x]:
+                    nxt = x
+                if (nxt - x) <= r:
+                    dst[z, y, x] = 1
+
+
+@njit(parallel=True, cache=True)
+def _box_dilate_1d_y(src, dst, r):
+    nz, ny, nx = src.shape
+    for z in prange(nz):  # ty: ignore[not-iterable]
+        for x in range(nx):
+            last = -r - 1
+            for y in range(ny):
+                if src[z, y, x]:
+                    last = y
+                dst[z, y, x] = 1 if (y - last) <= r else 0
+            nxt = ny + r + 1
+            for y in range(ny - 1, -1, -1):
+                if src[z, y, x]:
+                    nxt = y
+                if (nxt - y) <= r:
+                    dst[z, y, x] = 1
+
+
+@njit(parallel=True, cache=True)
+def _box_dilate_1d_z(src, dst, r):
+    nz, ny, nx = src.shape
+    for y in prange(ny):  # ty: ignore[not-iterable]
+        for x in range(nx):
+            last = -r - 1
+            for z in range(nz):
+                if src[z, y, x]:
+                    last = z
+                dst[z, y, x] = 1 if (z - last) <= r else 0
+            nxt = nz + r + 1
+            for z in range(nz - 1, -1, -1):
+                if src[z, y, x]:
+                    nxt = z
+                if (nxt - z) <= r:
+                    dst[z, y, x] = 1
+
+
+@njit(cache=True)
+def _l1_dilate_3d(mask_u8, k6):
+    """Exact 3-D L1 (6-connected) dilation by radius ``k6`` via 2-sweep Manhattan DT."""
+    nz, ny, nx = mask_u8.shape
+    inf = np.int32(k6 + 1)
+    dist = np.empty((nz, ny, nx), dtype=np.int32)
+    for z in range(nz):
+        for y in range(ny):
+            for x in range(nx):
+                if mask_u8[z, y, x]:
+                    d = np.int32(0)
+                else:
+                    d = inf
+                    if z > 0:
+                        cand = dist[z - 1, y, x] + 1
+                        if cand < d:
+                            d = cand
+                    if y > 0:
+                        cand = dist[z, y - 1, x] + 1
+                        if cand < d:
+                            d = cand
+                    if x > 0:
+                        cand = dist[z, y, x - 1] + 1
+                        if cand < d:
+                            d = cand
+                dist[z, y, x] = d
+    out = np.empty((nz, ny, nx), dtype=np.bool_)
+    for z in range(nz - 1, -1, -1):
+        for y in range(ny - 1, -1, -1):
+            for x in range(nx - 1, -1, -1):
+                d = dist[z, y, x]
+                if d > 0:
+                    if z + 1 < nz:
+                        cand = dist[z + 1, y, x] + 1
+                        if cand < d:
+                            d = cand
+                    if y + 1 < ny:
+                        cand = dist[z, y + 1, x] + 1
+                        if cand < d:
+                            d = cand
+                    if x + 1 < nx:
+                        cand = dist[z, y, x + 1] + 1
+                        if cand < d:
+                            d = cand
+                    dist[z, y, x] = d
+                out[z, y, x] = d <= k6
+    return out
+
+
+def dilate_octagonal_cpu(support: Tensor, radius: int) -> Tensor:
+    """Bit-identical Minkowski factorization of alternating 6/26-connected dilation."""
+    k26 = radius // 2
+    k6 = (radius + 1) // 2
+    cur = np.ascontiguousarray(support.detach().to(torch.uint8).numpy())
+    if k26 > 0:
+        tmp = np.empty_like(cur)
+        _with_threads(_box_dilate_1d_x, cur, tmp, k26)
+        _with_threads(_box_dilate_1d_y, tmp, cur, k26)
+        _with_threads(_box_dilate_1d_z, cur, tmp, k26)
+        cur = tmp
+    if k6 > 0:
+        out = _l1_dilate_3d(cur, k6)
+        return torch.from_numpy(out)
+    return torch.from_numpy(cur != 0)
+
+
+@njit_aten(parallel=True, cache=True)
+def _sample_grad_3ch_kernel(grad, ax, ay, az, bi, bj, bk, slo, sxhi, syhi, szhi, gout):
+    nz, ny, nx = grad.shape[1], grad.shape[2], grad.shape[3]
+    n = ax.shape[0]
+    block = 4096
+    for blk in prange((n + block - 1) // block):  # ty: ignore[not-iterable]
+        for p in range(blk * block, min(n, (blk + 1) * block)):
+            sx = min(max(ax[p] + bi[p], slo), sxhi)
+            sy = min(max(ay[p] + bj[p], slo), syhi)
+            sz = min(max(az[p] + bk[p], slo), szhi)
+            i0, j0, k0, oi, oj, ok, tnw, tne, tsw, tse, bnw, bne, bsw, bse = _corner_weights(
+                _border_index(sx, nx), _border_index(sy, ny), _border_index(sz, nz), nx, ny, nz
+            )
+            gout[0, p] = _sample_planar(
+                grad, 0, i0, j0, k0, oi, oj, ok, tnw, tne, tsw, tse, bnw, bne, bsw, bse
+            )
+            gout[1, p] = _sample_planar(
+                grad, 1, i0, j0, k0, oi, oj, ok, tnw, tne, tsw, tse, bnw, bne, bsw, bse
+            )
+            gout[2, p] = _sample_planar(
+                grad, 2, i0, j0, k0, oi, oj, ok, tnw, tne, tsw, tse, bnw, bne, bsw, bse
+            )
+
+
+def sample_grad_3ch_cpu(
+    grad_3ch: Tensor,
+    ax: Tensor,
+    ay: Tensor,
+    az: Tensor,
+    base_i: Tensor,
+    base_j: Tensor,
+    base_k: Tensor,
+) -> Tensor:
+    """Bit-identical grad-only companion to :func:`compose_and_sample_cpu`: returns ``(3, B, V)``."""
+    b, v = ax.shape
+    nz, ny, nx = grad_3ch.shape[1], grad_3ch.shape[2], grad_3ch.shape[3]
+    gout = np.empty((3, b * v), dtype=np.float32)
+    _with_threads(
+        _sample_grad_3ch_kernel,
+        grad_3ch.contiguous().numpy(),
+        ax.detach().contiguous().reshape(-1).numpy(),
+        ay.detach().contiguous().reshape(-1).numpy(),
+        az.detach().contiguous().reshape(-1).numpy(),
+        base_i.contiguous().reshape(-1).numpy(),
+        base_j.contiguous().reshape(-1).numpy(),
+        base_k.contiguous().reshape(-1).numpy(),
+        np.float32(-0.499),
+        np.float32(nx - 0.501),
+        np.float32(ny - 0.501),
+        np.float32(nz - 0.501),
+        gout,
+    )
+    return torch.from_numpy(gout).reshape(3, b, v)
+
+
+@njit(parallel=True, cache=True)
+def _local_pearson_pairs_bins_kernel(
+    warped_flat,
+    pos_sorted,
+    w_sorted,
+    wx_sorted,
+    bin_ptr,
+    sw,
+    sw_safe,
+    swx,
+    xv,
+    valid_base,
+    cmax,
+    ppow,
+    contrib_out,
+    wcon_out,
+):
+    n_bins = sw.shape[0]
+    for b in prange(n_bins):  # ty: ignore[not-iterable]
+        if not valid_base[b]:
+            contrib_out[b] = 0.0
+            wcon_out[b] = 0.0
+            continue
+        start = bin_ptr[b]
+        end = bin_ptr[b + 1]
+        swy = 0.0
+        swyy = 0.0
+        swxy = 0.0
+        for m in range(start, end):
+            y = float(warped_flat[pos_sorted[m]])
+            wy = float(w_sorted[m]) * y
+            swy += wy
+            swyy += wy * y
+            swxy += float(wx_sorted[m]) * y
+        sws = float(sw_safe[b])
+        yv = swyy - swy * swy / sws
+        if yv > 0.0:
+            xy = swxy - float(swx[b]) * swy / sws
+            denom = math.sqrt(max(float(xv[b]) * yv, 1e-24))
+            pcor = xy / denom
+            if pcor > cmax:
+                pcor = cmax
+            elif pcor < -cmax:
+                pcor = -cmax
+            p = math.log((1.0 + pcor) / (1.0 - pcor))
+            ap = abs(p)
+            pabs = ap if ppow == 1.0 else (ap**ppow)
+            ws = float(sw[b])
+            contrib_out[b] = ws * p * pabs
+            wcon_out[b] = ws
+        else:
+            contrib_out[b] = 0.0
+            wcon_out[b] = 0.0
+
+
+@njit(parallel=True, cache=True)
+def _local_pearson_pairs_reduce_kernel(contrib, wcon, patch_ptr, out):
+    n_patch = out.shape[0]
+    for p in prange(n_patch):  # ty: ignore[not-iterable]
+        num = 0.0
+        den = 0.0
+        for b in range(patch_ptr[p], patch_ptr[p + 1]):
+            num += contrib[b]
+            den += wcon[b]
+        out[p] = (0.25 * num / den) if den > 0.0 else 0.0
+
+
+def local_pearson_pairs_cpu(
+    warped: Tensor,
+    pos_sorted: np.ndarray,
+    w_sorted: np.ndarray,
+    wx_sorted: np.ndarray,
+    bin_ptr: np.ndarray,
+    patch_ptr: np.ndarray,
+    sw: np.ndarray,
+    sw_safe: np.ndarray,
+    swx: np.ndarray,
+    xv: np.ndarray,
+    valid_base: np.ndarray,
+    cmax: float,
+    ppow: float,
+) -> Tensor:
+    """Fused, deterministic CPU local-Pearson scorer for Qwarp patches (zero index_add)."""
+    n_bins = sw.shape[0]
+    n_patch = patch_ptr.shape[0] - 1
+    w_flat = np.ascontiguousarray(warped.detach().reshape(-1).numpy())
+    contrib = np.empty(n_bins, dtype=np.float64)
+    wcon = np.empty(n_bins, dtype=np.float64)
+    out = np.empty(n_patch, dtype=np.float32 if warped.dtype == torch.float32 else np.float64)
+    _with_threads(
+        _local_pearson_pairs_bins_kernel,
+        w_flat,
+        pos_sorted,
+        w_sorted,
+        wx_sorted,
+        bin_ptr,
+        sw,
+        sw_safe,
+        swx,
+        xv,
+        valid_base,
+        float(cmax),
+        float(ppow),
+        contrib,
+        wcon,
+    )
+    _with_threads(_local_pearson_pairs_reduce_kernel, contrib, wcon, patch_ptr, out)
+    return torch.from_numpy(out).to(warped.dtype)
+
+
+@njit(parallel=True, cache=True)
+def _local_pearson_batched_kernel(
+    warped_flat,
+    gather_sorted,
+    w_sorted,
+    wb_sorted,
+    bin_ptr,
+    sw,
+    sw_safe,
+    swx,
+    xv,
+    valid_base,
+    score_weight,
+    n_populated,
+    cmax,
+    ppow,
+    out,
+):
+    B = warped_flat.shape[0]
+    n_bins = sw.shape[0]
+    for b_idx in prange(B):  # ty: ignore[not-iterable]
+        row = warped_flat[b_idx]
+        num = 0.0
+        den = 0.0
+        n_ok = 0
+        for k in range(n_bins):
+            if not valid_base[k]:
+                continue
+            start = bin_ptr[k]
+            end = bin_ptr[k + 1]
+            swy = 0.0
+            swyy = 0.0
+            swxy = 0.0
+            for m in range(start, end):
+                y = float(row[gather_sorted[m]])
+                wy = float(w_sorted[m]) * y
+                swy += wy
+                swyy += wy * y
+                swxy += float(wb_sorted[m]) * y
+            sws = float(sw_safe[k])
+            yv = swyy - swy * swy / sws
+            if yv > 0.0:
+                xy = swxy - float(swx[k]) * swy / sws
+                denom = math.sqrt(max(float(xv[k]) * yv, 1e-24))
+                pcor = xy / denom
+                if pcor > cmax:
+                    pcor = cmax
+                elif pcor < -cmax:
+                    pcor = -cmax
+                p = math.log((1.0 + pcor) / (1.0 - pcor))
+                ap = abs(p)
+                pabs = ap if ppow == 1.0 else (ap**ppow)
+                ws = float(score_weight[k])
+                num += ws * p * pabs
+                den += ws
+                n_ok += 1
+        if den > 0.0:
+            agg = 0.25 * num / den
+            if n_populated > 0:
+                frac = float(n_ok) / float(n_populated)
+                if frac > 1.0:
+                    frac = 1.0
+                agg *= frac * frac
+            out[b_idx] = agg
+        else:
+            out[b_idx] = 0.0
+
+
+def local_pearson_batched_cpu(
+    warped_batch: Tensor,
+    gather_sorted: np.ndarray,
+    w_sorted: np.ndarray,
+    wb_sorted: np.ndarray,
+    bin_ptr: np.ndarray,
+    sw: np.ndarray,
+    sw_safe: np.ndarray,
+    swx: np.ndarray,
+    xv: np.ndarray,
+    valid_base: np.ndarray,
+    score_weight: np.ndarray,
+    n_populated: int,
+    cmax: float,
+    ppow: float,
+) -> Tensor:
+    """Fused deterministic CPU batched local-Pearson scorer (zero intermediates, zero index_add)."""
+    B = warped_batch.shape[0]
+    flat = np.ascontiguousarray(warped_batch.detach().reshape(B, -1).numpy())
+    out = np.empty(B, dtype=np.float32 if warped_batch.dtype == torch.float32 else np.float64)
+    _with_threads(
+        _local_pearson_batched_kernel,
+        flat,
+        gather_sorted,
+        w_sorted,
+        wb_sorted,
+        bin_ptr,
+        sw,
+        sw_safe,
+        swx,
+        xv,
+        valid_base,
+        score_weight,
+        int(n_populated),
+        float(cmax),
+        float(ppow),
+        out,
+    )
+    return torch.from_numpy(out).to(warped_batch.dtype)
+
+
+@njit(inline="always")
+def _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz):
+    """Exact match to ``affine._trilinear_points_batched`` with half-voxel OOB zero."""
+    if sx < -0.5 or sx > nx - 0.5 or sy < -0.5 or sy > ny - 0.5 or sz < -0.5 or sz > nz - 0.5:
+        return 0.0
+    if sx < 0.0:
+        sx = 0.0
+    elif sx > nx - 1.0:
+        sx = float(nx - 1)
+    if sy < 0.0:
+        sy = 0.0
+    elif sy > ny - 1.0:
+        sy = float(ny - 1)
+    if sz < 0.0:
+        sz = 0.0
+    elif sz > nz - 1.0:
+        sz = float(nz - 1)
+    x0 = int(math.floor(sx))
+    if x0 > nx - 2 and nx >= 2:
+        x0 = nx - 2
+    y0 = int(math.floor(sy))
+    if y0 > ny - 2 and ny >= 2:
+        y0 = ny - 2
+    z0 = int(math.floor(sz))
+    if z0 > nz - 2 and nz >= 2:
+        z0 = nz - 2
+    fx = sx - x0
+    fy = sy - y0
+    fz = sz - z0
+    x1 = x0 + 1 if nx > 1 else x0
+    y1 = y0 + 1 if ny > 1 else y0
+    z1 = z0 + 1 if nz > 1 else z0
+    omx = 1.0 - fx
+    omy = 1.0 - fy
+    c00 = src[z0, y0, x0] * omx + src[z0, y0, x1] * fx
+    c01 = src[z0, y1, x0] * omx + src[z0, y1, x1] * fx
+    c10 = src[z1, y0, x0] * omx + src[z1, y0, x1] * fx
+    c11 = src[z1, y1, x0] * omx + src[z1, y1, x1] * fx
+    c0 = c00 * omy + c01 * fy
+    c1 = c10 * omy + c11 * fy
+    return c0 * (1.0 - fz) + c1 * fz
+
+
+@njit(parallel=True, cache=True)
+def _affine_sample_local_pearson_batch_kernel(
+    src,
+    mats,
+    pts_sorted,
+    w_sorted,
+    wb_sorted,
+    bin_ptr,
+    sw,
+    sw_safe,
+    swx,
+    xv,
+    valid_base,
+    score_weight,
+    n_populated,
+    cmax,
+    ppow,
+    out,
+):
+    """Parallel over candidates B (used when B >= 8, e.g. coarse search & CMA-ES)."""
+    nz, ny, nx = src.shape
+    B = mats.shape[0]
+    n_bins = sw.shape[0]
+    for b_idx in prange(B):  # ty: ignore[not-iterable]
+        m00 = float(mats[b_idx, 0, 0])
+        m01 = float(mats[b_idx, 0, 1])
+        m02 = float(mats[b_idx, 0, 2])
+        m03 = float(mats[b_idx, 0, 3])
+        m10 = float(mats[b_idx, 1, 0])
+        m11 = float(mats[b_idx, 1, 1])
+        m12 = float(mats[b_idx, 1, 2])
+        m13 = float(mats[b_idx, 1, 3])
+        m20 = float(mats[b_idx, 2, 0])
+        m21 = float(mats[b_idx, 2, 1])
+        m22 = float(mats[b_idx, 2, 2])
+        m23 = float(mats[b_idx, 2, 3])
+        num = 0.0
+        den = 0.0
+        n_ok = 0
+        for k in range(n_bins):
+            if not valid_base[k]:
+                continue
+            start = bin_ptr[k]
+            end = bin_ptr[k + 1]
+            swy = 0.0
+            swyy = 0.0
+            swxy = 0.0
+            for m in range(start, end):
+                px = float(pts_sorted[m, 0])
+                py = float(pts_sorted[m, 1])
+                pz = float(pts_sorted[m, 2])
+                sx = m00 * px + m01 * py + m02 * pz + m03
+                sy = m10 * px + m11 * py + m12 * pz + m13
+                sz = m20 * px + m21 * py + m22 * pz + m23
+                y = _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz)
+                wy = float(w_sorted[m]) * y
+                swy += wy
+                swyy += wy * y
+                swxy += float(wb_sorted[m]) * y
+            sws = float(sw_safe[k])
+            yv = swyy - swy * swy / sws
+            if yv > 0.0:
+                xy = swxy - float(swx[k]) * swy / sws
+                denom = math.sqrt(max(float(xv[k]) * yv, 1e-24))
+                pcor = xy / denom
+                if pcor > cmax:
+                    pcor = cmax
+                elif pcor < -cmax:
+                    pcor = -cmax
+                p = math.log((1.0 + pcor) / (1.0 - pcor))
+                ap = abs(p)
+                pabs = ap if ppow == 1.0 else (ap**ppow)
+                ws = float(score_weight[k])
+                num += ws * p * pabs
+                den += ws
+                n_ok += 1
+        if den > 0.0:
+            agg = 0.25 * num / den
+            if n_populated > 0:
+                frac = float(n_ok) / float(n_populated)
+                if frac > 1.0:
+                    frac = 1.0
+                agg *= frac * frac
+            out[b_idx] = agg
+        else:
+            out[b_idx] = 0.0
+
+
+@njit(parallel=True, cache=True)
+def _affine_sample_local_pearson_bins_kernel(
+    src,
+    mats,
+    pts_sorted,
+    w_sorted,
+    wb_sorted,
+    bin_ptr,
+    sw,
+    sw_safe,
+    swx,
+    xv,
+    valid_base,
+    score_weight,
+    cmax,
+    ppow,
+    contrib_out,
+    wcon_out,
+    ok_out,
+):
+    """Parallel over (B * n_bins) for small candidate batches (e.g. Powell / small CMA)."""
+    nz, ny, nx = src.shape
+    B = mats.shape[0]
+    n_bins = sw.shape[0]
+    total = B * n_bins
+    for idx in prange(total):  # ty: ignore[not-iterable]
+        b_idx = idx // n_bins
+        k = idx - b_idx * n_bins
+        if not valid_base[k]:
+            contrib_out[b_idx, k] = 0.0
+            wcon_out[b_idx, k] = 0.0
+            ok_out[b_idx, k] = 0
+            continue
+        m00 = float(mats[b_idx, 0, 0])
+        m01 = float(mats[b_idx, 0, 1])
+        m02 = float(mats[b_idx, 0, 2])
+        m03 = float(mats[b_idx, 0, 3])
+        m10 = float(mats[b_idx, 1, 0])
+        m11 = float(mats[b_idx, 1, 1])
+        m12 = float(mats[b_idx, 1, 2])
+        m13 = float(mats[b_idx, 1, 3])
+        m20 = float(mats[b_idx, 2, 0])
+        m21 = float(mats[b_idx, 2, 1])
+        m22 = float(mats[b_idx, 2, 2])
+        m23 = float(mats[b_idx, 2, 3])
+        start = bin_ptr[k]
+        end = bin_ptr[k + 1]
+        swy = 0.0
+        swyy = 0.0
+        swxy = 0.0
+        for m in range(start, end):
+            px = float(pts_sorted[m, 0])
+            py = float(pts_sorted[m, 1])
+            pz = float(pts_sorted[m, 2])
+            sx = m00 * px + m01 * py + m02 * pz + m03
+            sy = m10 * px + m11 * py + m12 * pz + m13
+            sz = m20 * px + m21 * py + m22 * pz + m23
+            y = _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz)
+            wy = float(w_sorted[m]) * y
+            swy += wy
+            swyy += wy * y
+            swxy += float(wb_sorted[m]) * y
+        sws = float(sw_safe[k])
+        yv = swyy - swy * swy / sws
+        if yv > 0.0:
+            xy = swxy - float(swx[k]) * swy / sws
+            denom = math.sqrt(max(float(xv[k]) * yv, 1e-24))
+            pcor = xy / denom
+            if pcor > cmax:
+                pcor = cmax
+            elif pcor < -cmax:
+                pcor = -cmax
+            p = math.log((1.0 + pcor) / (1.0 - pcor))
+            ap = abs(p)
+            pabs = ap if ppow == 1.0 else (ap**ppow)
+            ws = float(score_weight[k])
+            contrib_out[b_idx, k] = ws * p * pabs
+            wcon_out[b_idx, k] = ws
+            ok_out[b_idx, k] = 1
+        else:
+            contrib_out[b_idx, k] = 0.0
+            wcon_out[b_idx, k] = 0.0
+            ok_out[b_idx, k] = 0
+
+
+def affine_sample_local_pearson_cpu(
+    source: Tensor,
+    matrices: Tensor,
+    pts_sorted: np.ndarray,
+    w_sorted: np.ndarray,
+    wb_sorted: np.ndarray,
+    bin_ptr: np.ndarray,
+    sw: np.ndarray,
+    sw_safe: np.ndarray,
+    swx: np.ndarray,
+    xv: np.ndarray,
+    valid_base: np.ndarray,
+    score_weight: np.ndarray,
+    n_populated: int,
+    cmax: float,
+    ppow: float,
+) -> Tensor:
+    """Single-pass CPU affine trilinear sample + local Pearson (zero (B, M) buffers)."""
+    B = matrices.shape[0]
+    src_np = np.ascontiguousarray(source.detach().numpy())
+    mats_np = np.ascontiguousarray(matrices.detach().to(source.dtype).numpy())
+    out_dt = np.float32 if source.dtype == torch.float32 else np.float64
+    if B >= max(8, torch.get_num_threads()):
+        out = np.empty(B, dtype=out_dt)
+        _with_threads(
+            _affine_sample_local_pearson_batch_kernel,
+            src_np,
+            mats_np,
+            pts_sorted,
+            w_sorted,
+            wb_sorted,
+            bin_ptr,
+            sw,
+            sw_safe,
+            swx,
+            xv,
+            valid_base,
+            score_weight,
+            int(n_populated),
+            float(cmax),
+            float(ppow),
+            out,
+        )
+        return torch.from_numpy(out).to(source.dtype)
+    n_bins = sw.shape[0]
+    contrib = np.empty((B, n_bins), dtype=np.float64)
+    wcon = np.empty((B, n_bins), dtype=np.float64)
+    ok = np.empty((B, n_bins), dtype=np.int32)
+    _with_threads(
+        _affine_sample_local_pearson_bins_kernel,
+        src_np,
+        mats_np,
+        pts_sorted,
+        w_sorted,
+        wb_sorted,
+        bin_ptr,
+        sw,
+        sw_safe,
+        swx,
+        xv,
+        valid_base,
+        score_weight,
+        float(cmax),
+        float(ppow),
+        contrib,
+        wcon,
+        ok,
+    )
+    num = contrib.sum(axis=1)
+    den = wcon.sum(axis=1)
+    agg = np.where(den > 0.0, 0.25 * num / np.maximum(den, 1e-12), 0.0)
+    if n_populated > 0:
+        frac = np.minimum(ok.sum(axis=1) / float(n_populated), 1.0)
+        agg = agg * (frac * frac)
+    return torch.from_numpy(agg.astype(out_dt)).to(source.dtype)

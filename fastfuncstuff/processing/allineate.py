@@ -60,7 +60,6 @@ from .cost_blok import (
     assign_bloks,
     assign_bloks_points,
     local_pearson_value,
-    local_pearson_value_batched,
     local_pearson_value_batched_prepared,
     lpa_cost,
     lpa_cost_batched,
@@ -912,11 +911,11 @@ def _build_sample_set(
     if budget >= n_dom:
         idx_flat = domain
     else:
-        # Deterministic subset so the cost surface is stable across iterations
-        # and reproducible across runs.
+        # Deterministic subset, sorted by flat voxel index so consecutive points have
+        # 3-D spatial locality in CPU cache and GPU texture cache across all costs.
         g = torch.Generator(device="cpu").manual_seed(12345)
         perm = torch.randperm(n_dom, generator=g)[:budget]
-        idx_flat = domain[perm.to(domain.device)]
+        idx_flat, _ = torch.sort(domain[perm.to(domain.device)])
 
     nxy = ny * nx
     z = torch.div(idx_flat, nxy, rounding_mode="floor")
@@ -1707,26 +1706,71 @@ def _coarse_search_joint(
     # --- batched subsampled evaluation of every seed ---
     matrices = _p2m_fns()[1](seeds)
     B = matrices.shape[0]
-    chunk = compute_registration_candidate_batch_size(
-        n_coarse,
-        B,
-        device,
-        bytes_per_point=batched_sample_bytes_per_point(ctx_c.interp),
-    )
-    costs = []
-    for s in range(0, B, chunk):
+    pearson_c = prepare_local_pearson_batched(base_pts, weight_c, blokset_c)
+    if (
+        source_blur.device.type == "cpu"
+        and ctx_c.interp == "linear"
+        and pearson_c.cpu_csr is not None
+        and not torch.compiler.is_compiling()
+    ):
+        import numpy as np
+
+        from .cost_blok import _CMAX
+        from .numba_kernels import affine_sample_local_pearson_cpu
+
+        (
+            gather_np,
+            w_np,
+            wb_np,
+            bin_ptr,
+            sw_np,
+            sws_np,
+            swx_np,
+            xv_np,
+            valid_base_np,
+            score_w_np,
+        ) = pearson_c.cpu_csr
+        pts_sorted = np.ascontiguousarray(pts_xyz.detach().to(source_blur.dtype).numpy()[gather_np])
         with torch.no_grad():
-            wb = sample_affine_at_points_batched(
+            val = affine_sample_local_pearson_cpu(
                 source_blur,
-                matrices[s : s + chunk],
-                pts_xyz,
-                zero_outside=True,
-                interp=ctx_c.interp,
-                fused_cpu=not _batch_is_free(source_blur.device),
+                matrices,
+                pts_sorted,
+                w_np,
+                wb_np,
+                bin_ptr,
+                sw_np,
+                sws_np,
+                swx_np,
+                xv_np,
+                valid_base_np,
+                score_w_np,
+                pearson_c.blokset.n_populated,
+                _CMAX,
+                ctx.ppow,
             )
-            val = local_pearson_value_batched(base_pts, wb, weight_c, blokset_c, ctx.ppow)
-        costs.append((-val) if is_lpc else val.abs())
-    costs = torch.cat(costs)
+        costs = (-val) if is_lpc else val.abs()
+    else:
+        chunk = compute_registration_candidate_batch_size(
+            n_coarse,
+            B,
+            device,
+            bytes_per_point=batched_sample_bytes_per_point(ctx_c.interp),
+        )
+        costs_list = []
+        for s in range(0, B, chunk):
+            with torch.no_grad():
+                wb = sample_affine_at_points_batched(
+                    source_blur,
+                    matrices[s : s + chunk],
+                    pts_xyz,
+                    zero_outside=True,
+                    interp=ctx_c.interp,
+                    fused_cpu=not _batch_is_free(source_blur.device),
+                )
+                val = local_pearson_value_batched_prepared(pearson_c, wb, ctx.ppow)
+            costs_list.append((-val) if is_lpc else val.abs())
+        costs = torch.cat(costs_list)
 
     # --- polish a few of the best seeds with a short joint subsampled Adam ---
     # The batched eval above already ranks 3000+ seeds, so we only polish a
@@ -2145,10 +2189,66 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
     is_lpc = ctx.name == "lpc"
     pearson_base = prepare_local_pearson_batched(base_pts, weight_s, blokset)
     fused_cpu = not _batch_is_free(source_stage.device)
+    # Single-pass CPU fused sample+local-Pearson path (no grad, linear, no micho):
+    # avoids compiling _trilinear_points_batched and materialising (T, M) buffers.
+    cpu_direct_pts = None
+    if (
+        source_stage.device.type == "cpu"
+        and ctx.interp == "linear"
+        and ctx.micho is None
+        and pearson_base.cpu_csr is not None
+        and not torch.compiler.is_compiling()
+    ):
+        import numpy as np
+
+        cpu_direct_pts = np.ascontiguousarray(
+            points_xyz.detach().to(source_stage.dtype).numpy()[pearson_base.cpu_csr[0]]
+        )
     # Available memory and point geometry are stable within one refinement stage.
     candidate_batch_steps: dict[int, int] = {}
 
     def fn(matrices: Tensor) -> Tensor:
+        if (
+            cpu_direct_pts is not None
+            and not torch.is_grad_enabled()
+            and pearson_base.cpu_csr is not None
+        ):
+            from .cost_blok import _CMAX
+            from .numba_kernels import affine_sample_local_pearson_cpu
+
+            (
+                _g,
+                w_np,
+                wb_np,
+                bin_ptr,
+                sw_np,
+                sws_np,
+                swx_np,
+                xv_np,
+                valid_base_np,
+                score_w_np,
+            ) = pearson_base.cpu_csr
+            val = affine_sample_local_pearson_cpu(
+                source_stage,
+                matrices,
+                cpu_direct_pts,
+                w_np,
+                wb_np,
+                bin_ptr,
+                sw_np,
+                sws_np,
+                swx_np,
+                xv_np,
+                valid_base_np,
+                score_w_np,
+                pearson_base.blokset.n_populated,
+                _CMAX,
+                ctx.ppow,
+            )
+            c = (-val) if is_lpc else val.abs()
+            if ctx.ov_weight > 0.0 and ctx.src_cov is not None:
+                c = c - ctx.ov_weight * _overlap_penalty(ctx, matrices)
+            return c
         # CMA-ES hands us population x trials matrices at once (289 of them for a
         # rigid fit at -tbest 16), and M is the full match-point set -- hundreds
         # of millions of sampled points, tens of GiB. Split the candidate axis

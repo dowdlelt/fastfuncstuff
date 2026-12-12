@@ -160,17 +160,48 @@ def add_background_band(
     support = base != 0
     if radius <= 0 or not support.any() or support.all():
         return weight
-    from .mask import _dilate_6conn_once
 
-    # Alternating 6- and 26-connected steps approximate a ball (an octagonal
-    # cross-section) rather than the cube that max-pooling alone would grow.
-    grown = support.float()[None, None]
-    for step in range(radius):
-        if step % 2:
-            grown = F.max_pool3d(grown, 3, stride=1, padding=1)
-        else:
-            grown = _dilate_6conn_once(grown)
-    band = (grown[0, 0] > 0.5) & ~support
+    # Alternating 6-connected (L1) and 26-connected (L_inf) dilations commute and are
+    # associative on a rectangular grid (monotone paths stay inside the bounding box).
+    # Factoring into one L_inf box dilation of radius k26 = radius // 2 plus one L1
+    # dilation of radius k6 = (radius + 1) // 2 is bit-identical and O(N) vs O(radius*N).
+    if support.device.type == "cpu" and not torch.compiler.is_compiling():
+        from .numba_kernels import dilate_octagonal_cpu
+
+        grown_mask = dilate_octagonal_cpu(support, radius)
+    else:
+        k26 = radius // 2
+        k6 = (radius + 1) // 2
+        grown_mask = support
+        if k26 > 0:
+            # Three 1-D prefix-sum box dilations: O(1) per voxel independent of k26.
+            for dim in (0, 1, 2):
+                n = grown_mask.shape[dim]
+                if k26 >= n - 1:
+                    grown_mask = grown_mask.any(dim=dim, keepdim=True).expand_as(grown_mask)
+                else:
+                    pad = [0, 0, 0, 0, 0, 0]
+                    ax = 2 - dim
+                    pad[2 * ax] = k26 + 1
+                    pad[2 * ax + 1] = k26
+                    cs = F.pad(grown_mask.to(torch.int32), pad).cumsum(dim=dim)
+                    win = 2 * k26 + 1
+                    grown_mask = (cs.narrow(dim, win, n) - cs.narrow(dim, 0, n)) > 0
+        if k6 > 0:
+            for _ in range(k6):
+                nxt = grown_mask.clone()
+                if grown_mask.shape[0] > 1:
+                    nxt[1:] |= grown_mask[:-1]
+                    nxt[:-1] |= grown_mask[1:]
+                if grown_mask.shape[1] > 1:
+                    nxt[:, 1:] |= grown_mask[:, :-1]
+                    nxt[:, :-1] |= grown_mask[:, 1:]
+                if grown_mask.shape[2] > 1:
+                    nxt[:, :, 1:] |= grown_mask[:, :, :-1]
+                    nxt[:, :, :-1] |= grown_mask[:, :, 1:]
+                grown_mask = nxt
+
+    band = grown_mask & ~support
     floor = level * float(weight[support].median())
     out = torch.where(band, weight.clamp(min=floor), weight)
     return _zero_edges(out, _edge_fades(base.shape, edge_fraction))

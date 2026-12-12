@@ -291,18 +291,25 @@ def evaluate_patch_warp_batched(
     # (B, n_basis) @ (n_basis, V) -> (B, V), through stable_mm on the CPU: a plain @ of
     # the level-0 field (1 x 8.6M) moved with the thread count on an M4 Max (NIREP16,
     # 12-06), and every later cost and step with it.
+    if do_xyz[0] and do_xyz[1] and do_xyz[2]:
+        # Scale the tiny (B, n_basis) parameters before multiplying so all 3 axes run in
+        # one GEMM and skip three full (B, V) output scalings.
+        scaled = torch.cat([dxci * x_params, dyci * y_params, dzci * z_params], dim=0)
+        out = plinalg.stable_mm(scaled, basis).reshape(3, B, V)
+        return out[0], out[1], out[2]
+
     if do_xyz[0]:
-        xd = dxci * plinalg.stable_mm(x_params, basis)
+        xd = plinalg.stable_mm(dxci * x_params, basis)
     else:
         xd = torch.zeros(B, V, device=basis.device)
 
     if do_xyz[1]:
-        yd = dyci * plinalg.stable_mm(y_params, basis)
+        yd = plinalg.stable_mm(dyci * y_params, basis)
     else:
         yd = torch.zeros(B, V, device=basis.device)
 
     if do_xyz[2]:
-        zd = dzci * plinalg.stable_mm(z_params, basis)
+        zd = plinalg.stable_mm(dzci * z_params, basis)
     else:
         zd = torch.zeros(B, V, device=basis.device)
 
