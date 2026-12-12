@@ -174,6 +174,49 @@ def fit_gaussian_gamma_mixture(
     k, v = x.shape
     dev = x.device
 
+    if dev.type == "cpu" and x.numel() >= _FUSED_MIN_ELEMENTS and not torch.compiler.is_compiling():
+        from .mixture_cpu import fit_mixture_em_cpu
+
+        (
+            mu_n_1d,
+            var_n_1d,
+            mu_p_1d,
+            var_p_1d,
+            mu_m_1d,
+            var_m_1d,
+            pi,
+            converged,
+            prev_ll,
+            resp,
+        ) = fit_mixture_em_cpu(
+            x,
+            int(n_iter),
+            float(tol),
+            _EPS,
+            _VAR_FLOOR,
+            MIN_SEPARATION_SD,
+            MIN_GAMMA_SHAPE,
+        )
+        return {
+            "x_std": x,
+            "centre": centre,
+            "scale": scale,
+            "mu_noise": mu_n_1d,
+            "var_noise": var_n_1d,
+            "mu_pos": mu_p_1d,
+            "var_pos": var_p_1d,
+            "mu_neg": mu_m_1d,
+            "var_neg": var_m_1d,
+            "pi_noise": pi[:, 0],
+            "pi_pos": pi[:, 1],
+            "pi_neg": pi[:, 2],
+            "p_noise": resp[0],
+            "p_pos": resp[1],
+            "p_neg": resp[2],
+            "converged": converged,
+            "log_likelihood": prev_ll,
+        }
+
     # Initialisation: background at the robust centre with unit spread, tails placed
     # symmetrically out in the wings. Deliberately wide -- the fit is bistable, and a
     # narrow-background start can converge to a solution that calls most of the map signal.
@@ -187,33 +230,70 @@ def fit_gaussian_gamma_mixture(
 
     prev_ll = torch.full((k,), -float("inf"), dtype=x.dtype, device=dev)
     converged = torch.zeros(k, dtype=torch.bool, device=dev)
+    resp_out = x.new_empty((3, k, v))
 
     log_abs = x.abs().clamp_min_(_EPS).log_()
-    chunk = v if dev.type == "cpu" else mixture_voxel_chunk(v, k, dev)
+    active = torch.arange(k, device=dev)
     for _ in range(int(n_iter)):
-        log_norm, resp = _expectation(x, log_abs, mu_n, var_n, mu_p, var_p, mu_m, var_m, pi, chunk)
+        if active.numel() == k:
+            xa, la = x, log_abs
+            mn, vn, mp, vp, mm, vm, pa = mu_n, var_n, mu_p, var_p, mu_m, var_m, pi
+        else:
+            xa, la = x[active], log_abs[active]
+            mn, vn = mu_n[active], var_n[active]
+            mp, vp = mu_p[active], var_p[active]
+            mm, vm = mu_m[active], var_m[active]
+            pa = pi[active]
+        chunk = v if dev.type == "cpu" else mixture_voxel_chunk(v, int(active.numel()), dev)
+        log_norm, resp = _expectation(xa, la, mn, vn, mp, vp, mm, vm, pa, chunk)
         ll = plinalg.stable_mean(log_norm, dim=1)
-        converged = converged | ((ll - prev_ll).abs() < tol)
-        prev_ll = ll
-        if bool(converged.all()):
-            break
+        newly_conv = (ll - prev_ll[active]).abs() < tol
+        prev_ll[active] = ll
+        active_upd = None
+        if bool(newly_conv.any()):
+            conv_global = active[newly_conv]
+            converged[conv_global] = True
+            resp_out[:, conv_global, :] = resp[:, newly_conv, :]
+            if bool(newly_conv.all()):
+                active = active[:0]
+                break
+            # Compact converged rows on CPU/CUDA immediately; on Metal compact only when
+            # at least 25% of the current batch has retired to avoid per-step recompiles.
+            still = ~newly_conv
+            if dev.type != "mps" or int(still.sum()) <= int(0.75 * active.numel()):
+                active = active[still]
+                xa, la = x[active], log_abs[active]
+                resp = resp[:, still, :]
+                mn, vn = mu_n[active], var_n[active]
+                mp, vp = mu_p[active], var_p[active]
+                mm, vm = mu_m[active], var_m[active]
+                pa = pi[active]
+            else:
+                still_mask = ~converged[active]
+                # Keep full shape on Metal but freeze converged parameters below.
+                active_upd = still_mask
+        else:
+            active_upd = None
 
         # ---- M step ----
-        nk = plinalg.stable_sum(resp, dim=2).clamp(min=_EPS)  # (3, K)
-        pi = (nk / float(v)).T.clamp(min=_EPS)
-        pi = pi / pi.sum(dim=1, keepdim=True)
+        nk = plinalg.stable_sum(resp, dim=2).clamp(min=_EPS)  # (3, ka)
+        pi_new = (nk / float(v)).T.clamp(min=_EPS)
+        pi_new = pi_new / pi_new.sum(dim=1, keepdim=True)
 
         r_n, r_p, r_m = resp[0], resp[1], resp[2]
 
-        mu_n = plinalg.stable_sum(r_n * x, dim=1, keepdim=True) / nk[0].unsqueeze(1)
-        var_n = plinalg.stable_sum(r_n * (x - mu_n) ** 2, dim=1, keepdim=True) / nk[0].unsqueeze(1)
-        var_n = var_n.clamp(min=_VAR_FLOOR)
+        mn_new = plinalg.stable_sum(r_n * xa, dim=1, keepdim=True) / nk[0].unsqueeze(1)
+        vn_new = plinalg.stable_sum(r_n * (xa - mn_new) ** 2, dim=1, keepdim=True) / nk[
+            0
+        ].unsqueeze(1)
+        vn_new = vn_new.clamp(min=_VAR_FLOOR)
 
         # Tail classes are fitted by moment matching on the side of the map they live on.
         # Unsupported responsibilities are exactly zero, so nk already
         # contains the two masked weight sums.
+        mp_new, vp_new, mm_new, vm_new = mp, vp, mm, vm
         for sign, w, side_idx in ((1.0, r_p, 1), (-1.0, r_m, 2)):
-            xs = x if sign > 0 else -x
+            xs = xa if sign > 0 else -xa
             wn = nk[side_idx].unsqueeze(1)
             m = plinalg.stable_sum(w * xs, dim=1, keepdim=True) / wn
             s = plinalg.stable_sum(w * (xs - m) ** 2, dim=1, keepdim=True) / wn
@@ -221,9 +301,9 @@ def fit_gaussian_gamma_mixture(
             # Separation: an activation class must stand clear of the background, or it is
             # just modelling the background a second time.
             floor = (
-                mu_n.abs() + MIN_SEPARATION_SD * torch.sqrt(var_n)
+                mn_new.abs() + MIN_SEPARATION_SD * torch.sqrt(vn_new)
                 if sign > 0
-                else (-mu_n + MIN_SEPARATION_SD * torch.sqrt(var_n))
+                else (-mn_new + MIN_SEPARATION_SD * torch.sqrt(vn_new))
             )
             m = torch.maximum(m, floor.clamp(min=_EPS))
             # Shape: keep the Gamma unimodal with an interior mode.
@@ -231,12 +311,46 @@ def fit_gaussian_gamma_mixture(
             s = torch.minimum(s, m * m / MIN_GAMMA_SHAPE)
 
             if sign > 0:
-                mu_p, var_p = m, s
+                mp_new, vp_new = m, s
             else:
-                mu_m, var_m = m, s
+                mm_new, vm_new = m, s
+
+        if active_upd is not None:
+            m1 = active_upd[:, None]
+            mu_n[active] = torch.where(m1, mn_new, mn)
+            var_n[active] = torch.where(m1, vn_new, vn)
+            mu_p[active] = torch.where(m1, mp_new, mp)
+            var_p[active] = torch.where(m1, vp_new, vp)
+            mu_m[active] = torch.where(m1, mm_new, mm)
+            var_m[active] = torch.where(m1, vm_new, vm)
+            pi[active] = torch.where(m1, pi_new, pa)
+        else:
+            mu_n[active] = mn_new
+            var_n[active] = vn_new
+            mu_p[active] = mp_new
+            var_p[active] = vp_new
+            mu_m[active] = mm_new
+            var_m[active] = vm_new
+            pi[active] = pi_new
     else:
-        # A converged loop breaks before the M step and already has these.
-        _, resp = _expectation(x, log_abs, mu_n, var_n, mu_p, var_p, mu_m, var_m, pi, chunk)
+        # Components that hit n_iter without converging need posteriors at final params.
+        still_unconv = ~converged
+        if bool(still_unconv.any()):
+            idx = still_unconv.nonzero(as_tuple=False).squeeze(1)
+            chunk = v if dev.type == "cpu" else mixture_voxel_chunk(v, int(idx.numel()), dev)
+            _, resp_final = _expectation(
+                x[idx],
+                log_abs[idx],
+                mu_n[idx],
+                var_n[idx],
+                mu_p[idx],
+                var_p[idx],
+                mu_m[idx],
+                var_m[idx],
+                pi[idx],
+                chunk,
+            )
+            resp_out[:, idx, :] = resp_final
 
     return {
         "x_std": x,
@@ -251,9 +365,9 @@ def fit_gaussian_gamma_mixture(
         "pi_noise": pi[:, 0],
         "pi_pos": pi[:, 1],
         "pi_neg": pi[:, 2],
-        "p_noise": resp[0],
-        "p_pos": resp[1],
-        "p_neg": resp[2],
+        "p_noise": resp_out[0],
+        "p_pos": resp_out[1],
+        "p_neg": resp_out[2],
         "converged": converged,
         "log_likelihood": prev_ll,
     }

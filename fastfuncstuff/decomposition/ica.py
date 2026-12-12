@@ -427,6 +427,14 @@ class FastICA:
             torch.backends.cuda.matmul.allow_tf32 = False
 
         # FastICA iterations
+        # On CPU for large (K, V) matrices, tile the voxel axis so wx_tile stays in L2
+        # cache instead of allocating and streaming a multi-hundred-MB wx matrix per iter.
+        use_voxel_tiling = (
+            X.device.type == "cpu"
+            and self.fun in ("pow3", "logcosh", "cube")
+            and (n_components * n_samples) > 1_000_000
+        )
+        v_tile = 16384
         pbar = tqdm(
             range(self.max_iter),
             desc="FastICA",
@@ -436,17 +444,48 @@ class FastICA:
         for n_iter in pbar:  # noqa: B007
             W_old = W.clone()
 
-            # 1. Linear projection — (k,k) @ (k,V), fine in float32
-            wx = W @ X
+            if use_voxel_tiling:
+                term1 = torch.zeros_like(W)
+                g_prime_acc = torch.zeros(n_components, 1, device=X.device, dtype=X.dtype)
+                for v0 in range(0, n_samples, v_tile):
+                    v1 = min(v0 + v_tile, n_samples)
+                    x_tile = X[:, v0:v1]
+                    wx_tile = W @ x_tile
+                    if self.fun == "pow3":
+                        g_prime_acc += plinalg.stable_sum(wx_tile, dim=1, keepdim=True)
+                        wx_tile.square_()
+                    elif self.fun == "logcosh":
+                        wx_tile.tanh_()
+                        g_prime_acc += plinalg.stable_sum(wx_tile.square(), dim=1, keepdim=True)
+                    else:  # cube
+                        sq = wx_tile.square()
+                        g_prime_acc += plinalg.stable_sum(sq, dim=1, keepdim=True)
+                        wx_tile.mul_(sq)
+                        del sq
+                    term1.addmm_(wx_tile, x_tile.T)
+                    del wx_tile
+                if self.fun == "pow3":
+                    g_prime_mean = g_prime_acc * scale
+                    term1.mul_(3.0 * scale)
+                elif self.fun == "logcosh":
+                    g_prime_mean = 1.0 - g_prime_acc * scale
+                    term1.mul_(scale)
+                else:  # cube
+                    g_prime_mean = (3.0 * scale) * g_prime_acc
+                    term1.mul_(scale)
+            else:
+                # 1. Linear projection — (k,k) @ (k,V), fine in float32
+                wx = W @ X
 
-            # 2. Apply nonlinearity in-place, get g_wx and g_prime_mean
-            # g_wx is wx modified in-place; g_prime_mean is (n_comp, 1)
-            g_wx, g_prime_mean = g_and_gprime(wx)
+                # 2. Apply nonlinearity in-place, get g_wx and g_prime_mean
+                # g_wx is wx modified in-place; g_prime_mean is (n_comp, 1)
+                g_wx, g_prime_mean = g_and_gprime(wx)
 
-            # 3. Update rule (Symmetric)
-            # (g_wx @ X.T) / N -> (n_comp, n_samp) @ (n_samp, n_feat) -> (n_comp, n_feat)
-            term1 = plinalg.stable_mm(g_wx, X.T) * scale
-            del g_wx  # free (n_comp, n_samp) before allocating term2
+                # 3. Update rule (Symmetric)
+                # (g_wx @ X.T) / N -> (n_comp, n_samp) @ (n_samp, n_feat) -> (n_comp, n_feat)
+                term1_scale = 3.0 * scale if self.fun == "pow3" else scale
+                term1 = plinalg.stable_mm(g_wx, X.T) * term1_scale
+                del g_wx  # free (n_comp, n_samp) before allocating term2
 
             # Term 2: E[g'(w^T x)] w -> g_prime_mean * W
             W = term1 - g_prime_mean * W
@@ -501,7 +540,16 @@ class FastICA:
         # CUDA card against well under a millisecond here, so the round trip of
         # a matrix this small pays for itself many times over.
         orig_dtype = W.dtype
-        U, S, Vt = plinalg.svd(to_factor_f64(W), full_matrices=False)
+        W64 = to_factor_f64(W)
+        # Symmetric eigh on W @ W.T avoids full SVD when well-conditioned (faster on
+        # CPU and GPU); fall back to SVD if near-singular so precision never degrades.
+        C = W64 @ W64.T
+        evals, evecs = plinalg.eigh(C)
+        if evals.numel() > 0 and float(evals[0]) > 1e-12 * max(float(evals[-1]), 1e-30):
+            inv_sqrt = evals.rsqrt()
+            out = (evecs * inv_sqrt) @ (evecs.T @ W64)
+            return out.to(device=W.device, dtype=orig_dtype)
+        U, S, Vt = plinalg.svd(W64, full_matrices=False)
         return (U @ Vt).to(device=W.device, dtype=orig_dtype)
 
     @staticmethod
@@ -645,7 +693,7 @@ class FastICA:
                 for j in range(0, n_samp, chunk):
                     x_sum += plinalg.stable_sum(x[:, j : j + chunk], dim=1, keepdim=True)
                 g_prime_mean = x_sum / n_samp  # E[u], not 2*E[u]
-                x.pow_(2).mul_(3.0)  # g(u) = 3*u^2
+                x.square_()  # factor 3.0 folded into term1_scale to skip a full pass
                 return x, g_prime_mean
 
             return g_pow3_combined
