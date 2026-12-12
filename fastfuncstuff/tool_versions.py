@@ -83,7 +83,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_slicetime": "1.0.0",
     "ffs_spatial_xcorr": "1.0.0",
     "ffs_spherewarp": "1.1.1",  # 1.1.1: triangle inv/det via policy_linalg (CPU/CUDA unchanged)
-    "ffs_micare": "0.1.0",  # 0.1: tedana_orig workflow port
+    "ffs_micare": "0.2.0",  # 0.2: robustica/melodic/infomax; FastICA in float64 where the device has it
     "ffs_t2smap": "1.0.1",  # 1.0.1: all-timepoint loglin fit from the mean of logs (same math, E not E*T obs)
     "ffs_tps": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_tunewarp": "1.0.0",

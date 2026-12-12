@@ -72,10 +72,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "-masktype", nargs="+", default=["dropout"], choices=["dropout", "decay", "none"]
     )
-    p.add_argument("-seed", type=int, default=42, help="FastICA seed (tedana --seed).")
-    p.add_argument("-maxit", type=int, default=500, help="FastICA iterations per attempt.")
     p.add_argument(
-        "-maxrestart", type=int, default=10, help="Reseeded FastICA attempts on failure."
+        "-ica_method",
+        default="fastica",
+        choices=["fastica", "robustica", "melodic", "infomax"],
+        help="ICA on the reduced data:\n"
+        "  fastica    tedana's default: scikit-learn FastICA (logcosh), reproduced exactly\n"
+        "  robustica  tedana's robustica: DBSCAN consensus of -n_robust_runs FastICA runs\n"
+        "  melodic    ffs_ica's MELODIC-style FastICA (row-centred whitening, pow3)\n"
+        "  infomax    ffs_ica's extended InfoMax (GIFT/EEGLAB runica)",
+    )
+    p.add_argument(
+        "-n_robust_runs",
+        type=int,
+        default=30,
+        help="FastICA runs robustica clusters (tedana --n-robust-runs). All run as one "
+        "batch on the device, so more runs cost little.",
+    )
+    p.add_argument(
+        "-ica_fun",
+        default=None,
+        choices=["logcosh", "pow3", "cube", "exp"],
+        help="FastICA contrast. Default: logcosh for fastica/robustica (tedana's), "
+        "pow3 for melodic (MELODIC's). Ignored by infomax.",
+    )
+    p.add_argument("-seed", type=int, default=42, help="ICA seed (tedana --seed).")
+    p.add_argument("-maxit", type=int, default=500, help="ICA iterations per attempt.")
+    p.add_argument(
+        "-maxrestart",
+        type=int,
+        default=10,
+        help="Reseeded ICA attempts when FastICA fails to converge or no component is "
+        "BOLD-like (not robustica, which tedana never restarts).",
     )
     p.add_argument(
         "-n_independent_echos",
@@ -179,6 +207,9 @@ def main(argv: list[str] | None = None) -> None:
         fittype=args.fittype,
         combmode=args.combmode,
         masktype=tuple(args.masktype),
+        ica_method=args.ica_method,
+        ica_fun=args.ica_fun,
+        n_robust_runs=args.n_robust_runs,
         seed=args.seed,
         max_iter=args.maxit,
         max_restart=args.maxrestart,
@@ -240,6 +271,17 @@ def main(argv: list[str] | None = None) -> None:
         "ica_iterations": res.ica.n_iter,
         "ica_converged": res.ica.converged,
         "n_restarts": res.n_restarts,
+        "ica_method": res.ica.method,
+        **(
+            {
+                "robustica_clustering": res.ica.clustering,
+                "robustica_mean_index_quality": res.ica.index_quality,
+                "robustica_runs_not_converged": res.ica.n_nonconverged,
+                "robustica_n_outliers": int((res.ica.labels == -1).sum()),
+            }
+            if res.ica.labels is not None
+            else {}
+        ),
         "timings_s": {"load": t_load, **res.timings, "save": time.perf_counter() - t_save},
     }
     if res.pca is not None:
@@ -258,8 +300,16 @@ def main(argv: list[str] | None = None) -> None:
     if verb >= 1:
         print(
             f"  {info['n_components']} components: {info['n_accepted']} accepted, "
-            f"{info['n_rejected']} rejected (ICA seed {res.ica.seed}, {res.ica.n_iter} iterations)"
+            f"{info['n_rejected']} rejected ({res.ica.method} seed {res.ica.seed}, "
+            f"{res.ica.n_iter} iterations)"
         )
+        if res.ica.labels is not None:
+            print(
+                f"  robustica: {args.n_robust_runs} runs, {res.ica.clustering}, "
+                f"{info['robustica_n_outliers']} outlier sources, "
+                f"{res.ica.n_nonconverged} runs not converged, "
+                f"mean index quality {res.ica.index_quality:.3f}"
+            )
         tim = " | ".join(f"{k} {v:.2f}s" for k, v in info["timings_s"].items())
         print(f"  {tim}")
         print(f"Time: {time.perf_counter() - t0:.2f}s")

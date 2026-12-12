@@ -1,6 +1,6 @@
 """ME-ICA denoising pipeline (tedana's ``tedana_workflow`` core), on the GPU.
 
-adaptive mask -> T2*/S0 -> optimal combination -> MA-PCA reduction -> FastICA ->
+adaptive mask -> T2*/S0 -> optimal combination -> MA-PCA reduction -> ICA ->
 TE-dependence metrics -> decision tree -> removal of the rejected components.
 
 Defaults reproduce tedana's (``-tedpca aic``, FastICA logcosh seed 42, ``tedana_orig``),
@@ -20,21 +20,13 @@ import torch
 from torch import Tensor
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.decomposition.ica import fastica_batch
 from fastfuncstuff.decomposition.mapca import MapcaResult, mapca, zscore_rows
+from fastfuncstuff.micare.ica import IcaFit, ffs_ica, robustica, sklearn_fastica
 from fastfuncstuff.micare.metrics import generate_metrics
 from fastfuncstuff.micare.selection import Selector
 from fastfuncstuff.processing import multiecho as me
 from fastfuncstuff.stats.cluster_gpu import build_neighbor_table
 from fastfuncstuff.utils import linalg_device
-
-
-@dataclass
-class IcaFit:
-    mixing: np.ndarray  # (T, C) z-scored, before metric sign flips
-    seed: int
-    n_iter: int
-    converged: bool
 
 
 @dataclass
@@ -106,73 +98,6 @@ def tedpca_reduce(
     return kept, n, res
 
 
-def _sklearn_whiten(x: Tensor, n: int) -> tuple[Tensor, np.ndarray]:
-    """scikit-learn's FastICA whitening of ``x`` (V samples x T features).
-
-    Centre each feature over samples, take the left singular vectors of the (T, V)
-    transpose with the sign convention ``u *= sign(u[0])``, and scale so the whitened
-    rows have unit variance. Returns ``(X1 (n, V), K (n, T))``.
-    """
-    v = x.shape[0]
-    xc = x - x.mean(dim=0, keepdim=True)
-    g = plinalg.stable_mm(xc.T, xc)
-    g64 = g.to(linalg_device(g.device)).to(torch.float64)
-    evals, u = plinalg.eigh(0.5 * (g64 + g64.T))
-    evals, u = evals.flip(0)[:n].clamp_min(1e-300), u.flip(1)[:, :n]
-    u = u * torch.sign(u[0:1, :])
-    k = (u / evals.sqrt()).T  # (n, T)
-    x1 = (k.to(device=x.device, dtype=x.dtype) @ xc.T) * float(np.sqrt(v))
-    return x1, k.cpu().numpy()
-
-
-def sklearn_fastica(
-    data: Tensor,
-    n_components: int,
-    seed: int = 42,
-    max_iter: int = 500,
-    max_restart: int = 10,
-    tol: float = 1e-4,
-    verbose: bool = False,
-) -> IcaFit:
-    """tedana ``f_ica``: sklearn FastICA (parallel, logcosh), reseeding on non-convergence.
-
-    The starting matrices are numpy ``RandomState(seed).normal`` draws, exactly as
-    scikit-learn makes them, so seed 42 here starts where tedana's seed 42 starts. The
-    first seed runs alone; if it fails, every remaining seed runs as one batch and the
-    first to converge (in seed order) is taken -- the answer tedana's sequential loop
-    would reach, in one pass.
-    """
-    x1, k = _sklearn_whiten(data, n_components)
-
-    def run(seeds: list[int]):
-        w0 = np.stack(
-            [np.random.RandomState(s).normal(size=(n_components, n_components)) for s in seeds]
-        )
-        return fastica_batch(
-            x1,
-            len(seeds),
-            n_components,
-            fun="logcosh",
-            max_iter=max_iter,
-            tol=tol,
-            verbose=verbose,
-            w_init=torch.from_numpy(w0),
-        )
-
-    w, n_iter, conv = run([seed])
-    chosen, it, ok = 0, int(n_iter[0]), bool(conv[0])
-    if not ok and max_restart > 0:
-        seeds = list(range(seed + 1, seed + 1 + max_restart))
-        w, n_iter, conv = run(seeds)
-        conv_np = conv.cpu().numpy()
-        chosen = int(np.argmax(conv_np)) if conv_np.any() else len(seeds) - 1
-        seed, it, ok = seeds[chosen], int(n_iter[chosen]), bool(conv_np[chosen])
-    w_np = w[chosen].cpu().to(torch.float64).numpy()
-    mixing = np.linalg.pinv(w_np @ k)  # (T, n); the unit-variance rescale cancels in the z-score
-    mixing = (mixing - mixing.mean(axis=0)) / mixing.std(axis=0)
-    return IcaFit(mixing=mixing, seed=seed, n_iter=it, converged=ok)
-
-
 def denoise(
     optcom: Tensor,
     mixing: np.ndarray,
@@ -205,6 +130,9 @@ def run_micare(
     fittype: str = "loglin",
     combmode: str = "t2s",
     masktype: tuple[str, ...] = ("dropout",),
+    ica_method: str = "fastica",
+    ica_fun: str | None = None,
+    n_robust_runs: int = 30,
     seed: int = 42,
     max_iter: int = 500,
     max_restart: int = 10,
@@ -221,6 +149,9 @@ def run_micare(
         mask: ``(nz, ny, nx)`` boolean base mask.
         tedpca: ``aic``/``kic``/``mdl``, an int (#components) or a float (variance).
         tree: built-in tree name or a tedana-format JSON path.
+        ica_method: ``fastica``/``robustica`` (tedana's) or ``melodic``/``infomax``
+            (ffs_ica's); see :mod:`fastfuncstuff.micare.ica`.
+        ica_fun: FastICA contrast; default ``logcosh`` (tedana) or ``pow3`` (melodic).
         mixing: a fixed ``(T, C)`` mixing matrix (skips PCA and ICA, like ``--mix``).
 
     Returns:
@@ -264,10 +195,25 @@ def run_micare(
     cur_seed = seed
     while True:
         if kept is not None:
-            ica = sklearn_fastica(
-                kept, n_comp, cur_seed, max_iter, max_restart - n_restarts, verbose=verbose
-            )
-            n_restarts = ica.seed - seed
+            if ica_method == "fastica":
+                ica = sklearn_fastica(
+                    kept,
+                    n_comp,
+                    cur_seed,
+                    max_iter,
+                    max_restart - n_restarts,
+                    fun=ica_fun or "logcosh",
+                    verbose=verbose,
+                )
+                n_restarts = ica.seed - seed
+            elif ica_method == "robustica":
+                ica = robustica(
+                    kept, n_comp, cur_seed, n_robust_runs, max_iter, fun=ica_fun or "logcosh"
+                )
+            elif ica_method in ("melodic", "infomax"):
+                ica = ffs_ica(kept, n_comp, ica_method, cur_seed, max_iter, fun=ica_fun or "pow3")
+            else:
+                raise ValueError(f"unknown ICA method {ica_method!r}")
             mix_in = ica.mixing
             tm.mark("ICA")
         else:
@@ -281,11 +227,21 @@ def run_micare(
         tm.mark("metrics")
         sel = Selector(tree, n_echos=n_e, n_vols=n_t, n_independent=n_independent).select(table)
         tm.mark("selection")
-        if sel.n_likely_bold > 0 or kept is None or n_restarts >= max_restart:
+        # tedana never restarts robustica: the consensus is already over many seeds.
+        if (
+            sel.n_likely_bold > 0
+            or kept is None
+            or ica_method == "robustica"
+            or n_restarts >= max_restart
+        ):
             break
         # tedana: no BOLD-like component -> rerun ICA from the next seed.
         cur_seed = ica.seed + 1
         n_restarts += 1
+
+    if ica.method == "robustica":
+        sel.cross["fastica_convergence_warning_count"] = ica.n_nonconverged
+        sel.cross["robustica_mean_index_quality"] = ica.index_quality
 
     den_idx = den.nonzero().squeeze(1)
     dn, acc_ts = denoise(optcom[den_idx], mix_flipped, sel.accepted, sel.rejected, want_accepted)

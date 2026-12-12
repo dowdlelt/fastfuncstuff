@@ -13,9 +13,9 @@ import scipy.ndimage as ndi
 import torch
 
 from fastfuncstuff.decomposition.mapca import _gram_eigh, mapca, zscore_rows
+from fastfuncstuff.micare.ica import sklearn_fastica
 from fastfuncstuff.micare.metrics import cluster_min_size, f_maps, threshold_to_match
 from fastfuncstuff.micare.selection import BUILTIN_TREES, Selector
-from fastfuncstuff.micare.workflow import sklearn_fastica
 from fastfuncstuff.processing import multiecho as me
 from fastfuncstuff.stats.cluster_gpu import build_neighbor_table, cluster_sizes_batched
 
@@ -213,3 +213,68 @@ def test_entropy_rates_match_mapca_recipe():
         got = entropy_rates(torch.from_numpy(vols))
         ref = [_ent_rate_mapca(v) for v in vols]
         np.testing.assert_allclose(got, ref, rtol=1e-10)
+
+
+def _planted_reduced(seed: int, v: int = 6000, t: int = 60, k: int = 6):
+    rng = np.random.default_rng(seed)
+    src = rng.laplace(size=(v, k)) ** 3  # strongly super-Gaussian spatial maps
+    tcs = rng.standard_normal((k, t))
+    return torch.from_numpy(src @ tcs + 0.05 * rng.standard_normal((v, t))), tcs
+
+
+def _best_abs_r(mixing: np.ndarray, tcs: np.ndarray) -> np.ndarray:
+    k = tcs.shape[0]
+    r = np.abs(np.corrcoef(tcs, mixing.T)[:k, k:])
+    return r.max(axis=1)
+
+
+def test_robustica_clusters_unmixing_rows_like_the_sources():
+    # robustica clusters the V-long sources; micare clusters the unmixing rows, which is
+    # exact only because every run shares one whitening with orthonormal K X^T rows.
+    from sklearn.cluster import DBSCAN
+
+    from fastfuncstuff.micare.ica import _batch_from_seeds, _sklearn_whiten, robustica
+
+    x, tcs = _planted_reduced(3)
+    n, runs = 6, 12
+    fit = robustica(x, n, seed=7, n_runs=runs)
+    assert fit.mixing.shape[1] == n
+    assert _best_abs_r(fit.mixing, tcs).min() > 0.99
+
+    x1, _ = _sklearn_whiten(x, n)
+    seeds = np.random.RandomState(7).randint(0, runs * 100, size=runs)
+    w, _, _ = _batch_from_seeds(x1, n, seeds, "logcosh", 500, 1e-4, False)
+    xn = x1.numpy() / np.sqrt(x1.shape[1])
+    s_all = np.concatenate([w[r] @ xn for r in range(runs)])  # (R n, V) sources
+    signs = np.ones(runs * n)
+    for r in range(1, runs):
+        c = np.corrcoef(s_all[:n], s_all[r * n : (r + 1) * n])[:n, n:]
+        signs[r * n : (r + 1) * n] = np.sign(c[np.abs(c).argmax(0), np.arange(n)])
+    labels = DBSCAN(eps=0.5, min_samples=runs // 2).fit(s_all * signs[:, None]).labels_
+    np.testing.assert_array_equal(fit.labels, labels)
+
+
+def test_fastica_batch_dropping_converged_runs_changes_nothing():
+    from fastfuncstuff.decomposition.ica import fastica_batch
+
+    x, _ = _planted_reduced(4)
+    from fastfuncstuff.micare.ica import _sklearn_whiten
+
+    x1, _ = _sklearn_whiten(x, 6)
+    w0 = torch.from_numpy(np.random.default_rng(5).standard_normal((5, 6, 6)))
+    w, it, conv = fastica_batch(x1, 5, 6, max_iter=300, w_init=w0)
+    assert len(set(it.tolist())) > 1  # runs stop at different iterations
+    for r in range(5):
+        wr, itr, _ = fastica_batch(x1, 1, 6, max_iter=300, w_init=w0[r : r + 1])
+        assert int(itr[0]) == int(it[r])
+        torch.testing.assert_close(wr[0], w[r], rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("method", ["melodic", "infomax"])
+def test_ffs_ica_methods_recover_planted_sources(method):
+    from fastfuncstuff.micare.ica import ffs_ica
+
+    x, tcs = _planted_reduced(6)
+    fit = ffs_ica(x.float(), 6, method, seed=1, max_iter=500)
+    assert fit.mixing.shape == (x.shape[1], 6)
+    assert _best_abs_r(fit.mixing, tcs).min() > 0.98
