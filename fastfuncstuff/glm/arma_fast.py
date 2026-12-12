@@ -392,9 +392,7 @@ def semiseparable_search_available(device: torch.device) -> bool:
     return False
 
 
-def _torch_linv_cols_batch(
-    M: Tensor, inv_s: Tensor, alpha: Tensor, beta: Tensor
-) -> Tensor:
+def _torch_linv_cols_batch(M: Tensor, inv_s: Tensor, alpha: Tensor, beta: Tensor) -> Tensor:
     """Pure-PyTorch O(G*T*K) forward recurrence fallback (works on any device)."""
     G, T = inv_s.shape
     K = M.shape[1]
@@ -409,9 +407,7 @@ def _torch_linv_cols_batch(
     return out
 
 
-def _torch_linv_t_cols_batch(
-    Q_batch: Tensor, inv_s: Tensor, alpha: Tensor, beta: Tensor
-) -> Tensor:
+def _torch_linv_t_cols_batch(Q_batch: Tensor, inv_s: Tensor, alpha: Tensor, beta: Tensor) -> Tensor:
     """Pure-PyTorch O(G*T*K) backward recurrence fallback (works on any device)."""
     G, T, K = Q_batch.shape
     out = torch.empty_like(Q_batch)
@@ -530,8 +526,12 @@ class SemiseparableWhitener(RunWhitener):
 
 def stack_semisep_cols(whiteners: Sequence[SemiseparableWhitener], M: Tensor) -> Tensor:
     """``[w.cols(M) for w in whiteners]`` as one (G, T, K) tensor in O(G*T*K)."""
-    inv_s = torch.stack([w.inv_s for w in whiteners]).to(device=M.device, dtype=M.dtype).contiguous()
-    alpha = torch.stack([w.alpha for w in whiteners]).to(device=M.device, dtype=M.dtype).contiguous()
+    inv_s = (
+        torch.stack([w.inv_s for w in whiteners]).to(device=M.device, dtype=M.dtype).contiguous()
+    )
+    alpha = (
+        torch.stack([w.alpha for w in whiteners]).to(device=M.device, dtype=M.dtype).contiguous()
+    )
     beta = torch.stack([w.beta for w in whiteners]).to(device=M.device, dtype=M.dtype).contiguous()
     Mc = M.contiguous()
     if Mc.device.type == "cpu":
@@ -547,9 +547,7 @@ def stack_semisep_cols(whiteners: Sequence[SemiseparableWhitener], M: Tensor) ->
     return _torch_linv_cols_batch(Mc, inv_s, alpha, beta)
 
 
-def stack_semisep_t_cols(
-    whiteners: Sequence[SemiseparableWhitener], Q_batch: Tensor
-) -> Tensor:
+def stack_semisep_t_cols(whiteners: Sequence[SemiseparableWhitener], Q_batch: Tensor) -> Tensor:
     """``[w.t_cols(Q_batch[i]) for i, w in enumerate(whiteners)]`` -> (G, T, K)."""
     inv_s = (
         torch.stack([w.inv_s for w in whiteners])
@@ -719,9 +717,7 @@ def arma11_semiseparable_whiteners(
     return whiteners, logdet, param_list
 
 
-def _energy_all_pairs(
-    Y: Tensor, inv_s_gt: Tensor, alpha_gt: Tensor, beta_gt: Tensor
-) -> Tensor:
+def _energy_all_pairs(Y: Tensor, inv_s_gt: Tensor, alpha_gt: Tensor, beta_gt: Tensor) -> Tensor:
     """Compute ||L_g^-1 y_v||^2 -> (V, G) float64 on CPU (Numba) or CUDA (Triton)."""
     Yc = Y.contiguous()
     # Transpose (G, T) -> (T, G) contiguous for SIMD-over-G / coalesced Triton loads.
@@ -810,7 +806,7 @@ def _eval_lik_all_pairs(
             proj = plinalg.stable_mm(Y_batch[v0:v1], P_flat).view(v1 - v0, G, K)
             energy[v0:v1] -= proj.pow(2).sum(dim=2, dtype=torch.float64)
 
-    const_f64 = const_g.to(device=dev, dtype=torch.float64)
+    const_f64 = const_g.to(dev).to(torch.float64)
     lik = (const_f64.unsqueeze(0) + float(T_minus_K) * torch.log(energy + 1e-10)).to(dt)
     return lik
 
@@ -883,9 +879,7 @@ def search_semisep_hierarchical(
                 all_keys.append(k)
     G_total = len(all_keys)
 
-    all_whiteners: list[SemiseparableWhitener] = [
-        precomputed_grid[k]["whitener"] for k in all_keys
-    ]
+    all_whiteners: list[SemiseparableWhitener] = [precomputed_grid[k]["whitener"] for k in all_keys]
     all_P: list[Tensor] = [precomputed_grid[k]["P"].to(device=dev, dtype=dt) for k in all_keys]
     all_const = torch.tensor(
         [
@@ -1058,9 +1052,7 @@ def search_semisep_hierarchical(
             cand_g_t = torch.from_numpy(cand_g)
             valid_c = cand_g_t >= 0
             safe_g = cand_g_t.clamp(min=0)
-            lik_c = (
-                all_const[safe_g] + float(T_minus_K) * torch.log(E_t + 1e-10)
-            ).to(dt)
+            lik_c = (all_const[safe_g] + float(T_minus_K) * torch.log(E_t + 1e-10)).to(dt)
             lik_c = torch.where(valid_c, lik_c, torch.full_like(lik_c, float("inf")))
             best_c_lik, best_c_slot = torch.min(lik_c, dim=1)
             improve = best_c_lik < best_lik

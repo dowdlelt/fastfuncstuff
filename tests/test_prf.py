@@ -44,7 +44,7 @@ def test_png_stimulus_directory_uses_natural_frame_order(tmp_path, monkeypatch):
     def fake_imread(path):
         return np.full((2, 3), values[path.name], dtype=np.float32)
 
-    monkeypatch.setattr("fastfuncstuff.cli.pyrf.mpimg.imread", fake_imread)
+    monkeypatch.setattr("matplotlib.image.imread", fake_imread)  # imported inside the loader
 
     movie = _load_png_directory(tmp_path)
 
