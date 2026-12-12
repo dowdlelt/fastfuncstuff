@@ -1145,7 +1145,7 @@ def _lowrank_frame_plan(
             occ_r = torch.nonzero(row_max > 0, as_tuple=False).squeeze(1)
             occ_c = torch.nonzero(F.abs().amax(dim=0) > 0, as_tuple=False).squeeze(1)
             sub = F[occ_r][:, occ_c]
-            U_s, S_s, Vh_s = torch.linalg.svd(sub, full_matrices=False)
+            U_s, S_s, Vh_s = plinalg.svd(sub, full_matrices=False)
             rk = int((S_s > tol * float(S_s[0].item())).sum().item())
             if rk == 0:
                 continue
