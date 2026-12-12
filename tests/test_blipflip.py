@@ -1030,8 +1030,11 @@ def test_anat_misaligned_along_pe_does_not_drag_the_field():
 @pytest.mark.parametrize("with_anat", [False, True])
 def test_cuda_graphed_cg_matches_eager(with_anat):
     # The per-level CG replays one captured iteration against buffers the linearisation is
-    # copied into; across several Gauss-Newton steps it must give exactly the eager result.
-    # With an anat, the residual graphs also read a target rewritten in place every step.
+    # copied into; across several Gauss-Newton steps it must give the eager result. With an
+    # anat, the residual graphs also read a target rewritten in place every step. Eager CUDA
+    # now scores with the fused single-pass cost, so the two differ in summation order, not
+    # bit for bit: measured 0.04 Hz max (0.003 with the anat) on this ~8 Hz field, the size
+    # of main's own CPU-vs-CUDA spread here (0.018 Hz).
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
     true, _, scans = _make_exact_pair()
@@ -1049,7 +1052,9 @@ def test_cuda_graphed_cg_matches_eager(with_anat):
 
     eager, graphed = run(False), run(True)
     assert [lv.iters for lv in eager.levels] == [lv.iters for lv in graphed.levels]
-    assert torch.equal(eager.field_hz, graphed.field_hz)
+    torch.testing.assert_close(graphed.field_hz, eager.field_hz, rtol=0, atol=0.1)
+    r = torch.corrcoef(torch.stack([eager.field_hz.flatten(), graphed.field_hz.flatten()]))
+    assert r[0, 1] > 0.99999
 
 
 def test_blip_down_on_a_shifted_fov_is_regridded_onto_blip_up():
