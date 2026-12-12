@@ -1336,21 +1336,37 @@ def precompute_autocorr_grid(
     """
     import time as _time
 
+    from fastfuncstuff.glm.arma_fast import (
+        arma11_semiseparable_whiteners,
+        semiseparable_search_available,
+    )
     from fastfuncstuff.utils import cpu_if_mps
 
     build_device = torch.device("cpu") if cholesky_on_cpu else cpu_if_mps(device, "cholesky")
     a_grid, b_grid = ensure_zero_in_grid(a_grid.to(build_device), b_grid.to(build_device))
 
     chol_start = _time.time()
-    whiteners, logdet_Rcorr_batch, param_list = arma11_whiteners(
-        a_grid.to(dtype),
-        b_grid.to(dtype),
-        n_timepoints,
-        run_starts=run_starts,
-        tau=tau,
-        device=build_device,
-        dtype=dtype,
-    )
+    use_semisep = not _REML_MODE.afni_faithful and semiseparable_search_available(device)
+    if use_semisep:
+        whiteners, logdet_Rcorr_batch, param_list = arma11_semiseparable_whiteners(
+            a_grid.to(dtype),
+            b_grid.to(dtype),
+            n_timepoints,
+            run_starts=run_starts,
+            tau=tau,
+            device=build_device,
+            dtype=dtype,
+        )
+    else:
+        whiteners, logdet_Rcorr_batch, param_list = arma11_whiteners(
+            a_grid.to(dtype),
+            b_grid.to(dtype),
+            n_timepoints,
+            run_starts=run_starts,
+            tau=tau,
+            device=build_device,
+            dtype=dtype,
+        )
     if verbose:
         n_total = len(a_grid) * len(b_grid)
         if param_list:
@@ -1463,17 +1479,21 @@ def precompute_reml_grid(
     # if it fits). Chunked over pairs: X_w and Q are n_pairs × T × K each, which
     # for 100 runs × 164 TRs × 401 columns is GBs — no longer the whiteners, but
     # still more than one batch should hold.
+    from fastfuncstuff.glm.arma_fast import SemiseparableWhitener, stack_semisep_t_cols
+
+    has_semisep = isinstance(whiteners[0], SemiseparableWhitener)
     storage = whiteners[0].device
     work = device if device.type == "cuda" else storage
     n_t, n_k = X.shape
     bpe = torch.empty(0, dtype=dtype).element_size()
-    per_pair = n_t * n_k * bpe * 4  # X_w, Q, the triangular-solve workspace, margin
+    per_pair = n_t * n_k * bpe * (5 if has_semisep else 4)
     if storage.type == "cuda":
-        # X_w and Q only stay on the card when they fit comfortably (80% of the
-        # planner's budget); the search streams them per pair from the CPU
-        # otherwise.
+        # X_w, Q (and P when semiseparable) only stay on the card when they fit
+        # comfortably (80% of the planner's budget); the search streams them
+        # per pair from the CPU otherwise.
         budget = get_available_memory(storage, empty_cache=False)
-        if 2 * n_valid * n_t * n_k * bpe > 0.8 * budget:
+        n_mats = 3 if has_semisep else 2
+        if n_mats * n_valid * n_t * n_k * bpe > 0.8 * budget:
             storage = torch.device("cpu")
     if work.type == "cuda":
         budget = get_available_memory(work, empty_cache=False)
@@ -1487,6 +1507,7 @@ def precompute_reml_grid(
     X_work = X.to(device=work, dtype=dtype)
     X_w_batch = torch.empty(n_valid, n_t, n_k, dtype=dtype, device=storage)
     Q_batch = torch.empty_like(X_w_batch)
+    P_batch = torch.empty_like(X_w_batch) if has_semisep else None
     logdet_XwTXw_batch = torch.empty(n_valid, dtype=dtype, device=storage)
     used_qr = False
     for c0 in range(0, n_valid, chunk):
@@ -1505,6 +1526,8 @@ def precompute_reml_grid(
         )
         X_w_batch[c0:c1] = Xw.to(storage)
         Q_batch[c0:c1] = Q.to(storage)
+        if P_batch is not None:
+            P_batch[c0:c1] = stack_semisep_t_cols(whiteners[c0:c1], Q).to(storage)
         del Xw, Q, diag
     if used_qr and verbose:
         print("  Cholesky of X'X failed (rank-deficient X); used QR.")
@@ -1513,9 +1536,10 @@ def precompute_reml_grid(
         torch.cuda.empty_cache()
 
     # One entry per pair. X_w is kept for the GLS fit; Q gives the Pythagorean
-    # RSS = ||Y_w||² - ||Q'Y_w||² in the search.
+    # RSS = ||Y_w||² - ||Q'Y_w||² in the search; P = L^-T Q lets the O(T)
+    # semiseparable path evaluate Q'Y_w = P'Y without materializing Y_w.
     for i, (a_val, b_val) in enumerate(param_list):
-        precomputed[(a_val, b_val)] = {
+        entry = {
             "whitener": whiteners[i],
             "X_w": X_w_batch[i],
             "Q": Q_batch[i],
@@ -1524,6 +1548,9 @@ def precompute_reml_grid(
             "a": a_val,
             "b": b_val,
         }
+        if P_batch is not None:
+            entry["P"] = P_batch[i]
+        precomputed[(a_val, b_val)] = entry
     if debug_memory:
         total = sum(w.nbytes for w in whiteners) + X_w_batch.nbytes + Q_batch.nbytes
         print(
@@ -1955,6 +1982,27 @@ def search_voxels_precomputed_grid(
         Y_batch = Y_batch.to(device)
     Y_batch = _residualize_reml_search_data(X, Y_batch)
 
+    if param_list and not _REML_MODE.afni_faithful and not enable_timing:
+        from fastfuncstuff.glm.arma_fast import (
+            SemiseparableWhitener,
+            search_semisep_exhaustive,
+            semiseparable_search_available,
+        )
+
+        first_entry = precomputed_grid[param_list[0]]
+        if (
+            "P" in first_entry
+            and isinstance(first_entry.get("whitener"), SemiseparableWhitener)
+            and semiseparable_search_available(device)
+        ):
+            return search_semisep_exhaustive(
+                Y_batch,
+                param_list,
+                precomputed_grid,
+                n_timepoints - n_regressors,
+                return_profile=return_profile,
+            )
+
     # Allocate full surface array if requested: (n_voxels, n_valid_pairs)
     if return_profile:
         surface = torch.empty(n_voxels_batch, len(param_list), device=device, dtype=_dtype)
@@ -2113,6 +2161,31 @@ def search_voxels_precomputed_grid_hierarchical(
     pnb = (n_b - 1).bit_length() - 1
     ltop = max(0, min(pna, pnb) - 2)
     levels = list(range(ltop, -1, -1))
+
+    if param_list and not _REML_MODE.afni_faithful:
+        from fastfuncstuff.glm.arma_fast import (
+            SemiseparableWhitener,
+            search_semisep_hierarchical,
+            semiseparable_search_available,
+        )
+
+        first_entry = precomputed_grid[param_list[0]]
+        if (
+            "P" in first_entry
+            and isinstance(first_entry.get("whitener"), SemiseparableWhitener)
+            and semiseparable_search_available(device)
+        ):
+            return search_semisep_hierarchical(
+                Y_batch,
+                key_table,
+                precomputed_grid,
+                a_vals_sorted,
+                b_vals_sorted,
+                zero_a_idx,
+                zero_b_idx,
+                levels,
+                T_minus_K,
+            )
 
     if verbose:
         from tqdm.auto import tqdm as _tqdm
