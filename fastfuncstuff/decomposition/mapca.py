@@ -96,47 +96,114 @@ def _parzen_padded(n: int) -> np.ndarray:
     return w
 
 
-def entropy_rate(vol: Tensor) -> float:
-    """Entropy rate of a 3-D field (mapca ``ent_rate_sp`` with its smoothing window).
+def _lag_layout(n: int, dtype: torch.dtype, device: torch.device) -> tuple[Tensor, Tensor]:
+    """Overlap count and Parzen taper per lag, lag ``l`` at index ``l mod (2n-1)``."""
+    lags = np.abs(np.concatenate([np.arange(0, n), np.arange(-(n - 1), 0)]))
+    count = torch.as_tensor(n - lags, dtype=dtype, device=device)
+    taper = torch.as_tensor(np.fft.ifftshift(_parzen_padded(n)), dtype=dtype, device=device)
+    return count, taper
 
-    The full linear autocorrelation is ``ifft(|fft|^2)`` at size ``2n-1`` per axis,
-    rolled so lag 0 sits in the middle, then normalised by the overlap count at each
-    lag, tapered by a separable Parzen window, and turned back into a power spectrum.
+
+def _rfft3(x: Tensor, s: list[int] | None = None) -> Tensor:
+    """``rfftn`` over the last three axes; on the CPU through scipy's threaded pocketfft.
+
+    torch's CPU FFT on a non-MKL build (macOS arm64) is single-threaded: a batch of
+    eight 96x180x180 transforms took 83 ms there against 24 ms in scipy with workers.
     """
-    dims = vol.shape
-    if vol.ndim != 3 or min(dims) == 1:
-        raise ValueError("entropy_rate needs a 3-D volume with every axis > 1")
-    sd = vol.std(unbiased=False)
-    if float(sd) == 0:
-        raise ValueError("entropy_rate: constant volume")
-    x = vol / sd
-    full = tuple(2 * n - 1 for n in dims)
-    spec = torch.fft.rfftn(x, s=full)
-    corr = torch.fft.irfftn(spec.real.square() + spec.imag.square(), s=full)
-    corr = torch.roll(corr, shifts=tuple(n - 1 for n in dims), dims=(0, 1, 2))
-    tri = [
-        torch.as_tensor(
-            np.concatenate([np.arange(1, n + 1), np.arange(n - 1, 0, -1)]),
-            dtype=x.dtype,
-            device=x.device,
+    if x.device.type == "cpu":
+        import scipy.fft as sfft
+
+        out = sfft.rfftn(x.numpy(), s=s, axes=(-3, -2, -1), workers=torch.get_num_threads())
+        return torch.from_numpy(out)
+    return torch.fft.rfftn(x, s=s, dim=(-3, -2, -1))
+
+
+def _irfft3(x: Tensor, s: list[int]) -> Tensor:
+    if x.device.type == "cpu":
+        import scipy.fft as sfft
+
+        out = sfft.irfftn(x.numpy(), s=s, axes=(-3, -2, -1), workers=torch.get_num_threads())
+        return torch.from_numpy(out)
+    return torch.fft.irfftn(x, s=s, dim=(-3, -2, -1))
+
+
+def entropy_rates(vols: Tensor) -> np.ndarray:
+    """Entropy rate of each 3-D field in ``vols`` ``(B, a, b, c)`` (mapca ``ent_rate_sp``).
+
+    mapca's recipe: the full linear autocorrelation (``2n-1`` lags per axis), normalised
+    by the overlap count at each lag, tapered by a separable Parzen window, transformed
+    back into a power spectrum ``P``; the rate is ``0.5 log(2 pi e) + sum(log P) /
+    (2 sum P)`` over the ``(2n-1)^3`` frequencies. Computed exactly, but cheaper:
+
+    * the autocorrelation is ``|FFT|^2`` at an FFT-friendly padded size (any size
+      ``>= 2n-1`` gives the same linear lags), not at ``2n-1``, which is often a product
+      of awkward primes;
+    * with lag 0 at index 0 the tapered autocorrelation is real and even, so its
+      spectrum is real and Hermitian-symmetric: ``rfftn`` gives every distinct
+      frequency, and those off the last axis's zero bin count twice (``2n-1`` is odd,
+      so there is no Nyquist bin);
+    * every volume in the batch shares one transform.
+    """
+    from scipy.fft import next_fast_len
+
+    if vols.ndim != 4 or min(vols.shape[1:]) == 1:
+        raise ValueError("entropy_rates needs (B, a, b, c) volumes with every axis > 1")
+    dims = vols.shape[1:]
+    sd = vols.flatten(1).std(dim=1, unbiased=False)
+    if bool((sd == 0).any()):
+        raise ValueError("entropy_rates: constant volume")
+    x = vols / sd.view(-1, 1, 1, 1)
+    full = [2 * n - 1 for n in dims]
+    pad = [next_fast_len(f, real=True) for f in full]
+    spec = _rfft3(x, s=pad)
+    corr = _irfft3(spec.real.square() + spec.imag.square(), s=pad)
+    for ax, (n, p) in enumerate(zip(dims, pad, strict=True)):
+        idx = torch.as_tensor(
+            np.concatenate([np.arange(0, n), np.arange(p - n + 1, p)]), device=x.device
         )
-        for n in dims
-    ]
-    count = tri[0][:, None, None] * tri[1][None, :, None] * tri[2][None, None, :]
-    win = [torch.as_tensor(_parzen_padded(n), dtype=x.dtype, device=x.device) for n in dims]
-    taper = win[0][:, None, None] * win[1][None, :, None] * win[2][None, None, :]
-    corr = corr / count * taper
-    power = torch.fft.fftn(corr).abs().clamp_min(1e-4)
-    return float(0.5 * np.log(2 * np.pi * np.e) + power.log().sum() / 2 / power.sum())
+        corr = corr.index_select(ax + 1, idx)
+    for ax, n in enumerate(dims):
+        count, taper = _lag_layout(n, x.dtype, x.device)
+        shape = [1, 1, 1, 1]
+        shape[ax + 1] = -1
+        corr = corr * (taper / count).view(shape)
+    power = _rfft3(corr.contiguous()).abs().clamp_min(1e-4)
+    w = torch.full((power.shape[-1],), 2.0, dtype=x.dtype, device=x.device)
+    w[0] = 1.0
+    log_sum = (power.log() * w).sum(dim=(1, 2, 3))
+    p_sum = (power * w).sum(dim=(1, 2, 3))
+    return (0.5 * np.log(2 * np.pi * np.e) + log_sum / 2 / p_sum).cpu().numpy()
+
+
+def entropy_rate(vol: Tensor) -> float:
+    """Entropy rate of one 3-D field; see :func:`entropy_rates`."""
+    return float(entropy_rates(vol.unsqueeze(0))[0])
+
+
+def iid_subsample_depths(vols: Tensor, ent_ref: float = 1.41) -> np.ndarray:
+    """Per volume, the smallest decimation ``j`` (stride ``j+1``) that looks i.i.d.
+
+    All volumes are decimated together, one batched entropy rate per stride, until
+    every one has crossed ``ent_ref``.
+    """
+    out = np.full(vols.shape[0], -1, dtype=np.int64)
+    for j in range(min(vols.shape[1:]) - 1):
+        todo = np.flatnonzero(out < 0)
+        if todo.size == 0:
+            break
+        sub = vols[torch.as_tensor(todo, device=vols.device)][:, :: j + 1, :: j + 1, :: j + 1]
+        if min(sub.shape[1:]) == 1:
+            break
+        rates = entropy_rates(sub)
+        out[todo[rates > ent_ref]] = j
+    if (out < 0).any():
+        raise ValueError("Ill conditioned data, can not estimate independent samples.")
+    return out
 
 
 def iid_subsample_depth(vol: Tensor, ent_ref: float = 1.41) -> int:
     """Smallest decimation (``j``, stride ``j+1``) at which the field looks i.i.d."""
-    for j in range(min(vol.shape) - 1):
-        sub = vol[:: j + 1, :: j + 1, :: j + 1]
-        if entropy_rate(sub) > ent_ref:
-            return j
-    raise ValueError("Ill conditioned data, can not estimate independent samples.")
+    return int(iid_subsample_depths(vol.unsqueeze(0), ent_ref)[0])
 
 
 def eigenspectrum_adjust(lam: np.ndarray, n: float, p: int) -> np.ndarray:
@@ -237,15 +304,26 @@ def mapca(
         idx = np.arange(dfs - n_tp, dfs)
     idx = np.unique(idx)
 
-    depths = []
-    for i, comp in enumerate(idx):
-        vol = _scatter(proj[:, comp], mask)
-        depths.append(iid_subsample_depth(vol) + 1)
+    # mapca walks the components in order and stops at the first i > 6 where more than
+    # six of the first i depths equal their rounded median. That rule cannot fire before
+    # i = 7, which needs depth 7 computed, so the first eight run as one batch.
+    def depths_for(maps: Tensor, cols: np.ndarray) -> np.ndarray:
+        vols = torch.stack([_scatter(maps[:, c], mask) for c in cols])
+        return iid_subsample_depths(vols) + 1
+
+    first = min(8, idx.size)
+    depths = list(depths_for(proj, idx[:first]))
+    i = first - 1
+    while True:
         if i > 6:
             tmp = np.asarray(depths[:i], dtype=float)
             if np.sum(tmp == np.round(np.median(tmp))) > 6:
                 depths = depths[:i]
                 break
+        i += 1
+        if i >= idx.size:
+            break
+        depths.append(int(depths_for(proj, idx[i : i + 1])[0]))
     depths_arr = np.asarray(depths, dtype=float)
     depth = int(np.round(np.median(depths_arr)))
     cap = int(np.floor((n_samples / n_t) ** (1 / 3)))

@@ -180,3 +180,36 @@ def test_every_tree_ends_with_accept_or_reject(tree):
     sel = Selector(tree, n_echos=4, n_vols=200, n_independent=None).select(table)
     assert set(sel.table.classification) <= {"accepted", "rejected"}
     assert len(sel.accepted) + len(sel.rejected) == n
+
+
+def _ent_rate_mapca(data: np.ndarray) -> float:
+    """mapca's ent_rate_sp, verbatim in structure: direct fftconvolve autocorrelation."""
+    from scipy.signal import fftconvolve
+    from scipy.signal.windows import parzen
+
+    dims = data.shape
+    data = data / np.std(data)
+    corr = fftconvolve(data, np.flip(data))
+    tri = [np.hstack((np.arange(1, n + 1), np.arange(n - 1, 0, -1))) for n in dims]
+    corr /= tri[0][:, None, None] * tri[1][None, :, None] * tri[2][None, None, :]
+    win = []
+    for n in dims:
+        m = int(np.ceil(n / 10))
+        w = np.zeros(2 * n - 1)
+        w[n - m - 1 : n + m] = parzen(2 * m + 1)
+        win.append(w)
+    corr *= win[0][:, None, None] * win[1][None, :, None] * win[2][None, None, :]
+    p = np.abs(np.fft.fftshift(np.fft.fftn(corr)))
+    p[p < 1e-4] = 1e-4
+    return 0.5 * np.log(2 * np.pi * np.e) + np.sum(np.log(p)) / 2 / np.sum(p)
+
+
+def test_entropy_rates_match_mapca_recipe():
+    from fastfuncstuff.decomposition.mapca import entropy_rates
+
+    rng = np.random.default_rng(8)
+    for shape in [(11, 14, 9), (16, 13, 20)]:
+        vols = np.stack([ndi.gaussian_filter(rng.standard_normal(shape), s) for s in (0.0, 1.2)])
+        got = entropy_rates(torch.from_numpy(vols))
+        ref = [_ent_rate_mapca(v) for v in vols]
+        np.testing.assert_allclose(got, ref, rtol=1e-10)
