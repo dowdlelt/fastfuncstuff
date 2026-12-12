@@ -2531,16 +2531,16 @@ def moco_spacetime(
     # and no nested slice-timing (avoid recursion).
     from dataclasses import replace
 
-    # The CPU/MPS shear approximation is accurate for a one-shot rigid fit, but
-    # its interpolation residual is re-fit and compounded by this alternating loop.
-    # It reverses the expected reduction in stimulus-correlated motion, so keep
-    # the sensitive refinement on the exact gather; CUDA uses its fused batch path.
+    # The old eager CPU shear compounded interpolation residuals in this
+    # alternating loop, whereas the fused Numba CPU shear matches the Triton
+    # math to ~4e-7. Keep MPS on gather (no fused shear kernel there).
     est_cfg = replace(
         config,
         slice_times=None,
         skip_resample=True,
         verb=max(0, config.verb - 1),
-        use_shear=config.use_shear and device.type == "cuda",
+        use_shear=config.use_shear
+        and (device.type == "cuda" or batched_shear_available(device, config.interp)),
     )
 
     result: MocoResult | None = None
