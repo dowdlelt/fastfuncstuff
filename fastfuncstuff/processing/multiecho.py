@@ -162,11 +162,24 @@ def fit_loglinear(y: Tensor, tes: Tensor, weights: Tensor | None = None) -> tupl
         apply :func:`modify_t2s_s0_maps`.
     """
     w = torch.ones_like(y) if weights is None else weights
-    logy = torch.log(y.abs() + 1.0)
+    return fit_loglinear_log(torch.log(y.abs() + 1.0), tes, w, out_dtype=y.dtype)
+
+
+def fit_loglinear_log(
+    logy: Tensor, tes: Tensor, w: Tensor, out_dtype: torch.dtype | None = None
+) -> tuple[Tensor, Tensor]:
+    """:func:`fit_loglinear` on already-logged ``log(|S| + 1)`` observations.
+
+    Fitting every (echo, timepoint) jointly with one S0/T2* per voxel repeats the same
+    two-column design at each timepoint, so its normal equations are ``T`` times those
+    of the per-echo temporal mean of the logs: pass ``log(|S|+1).mean(time)`` here to
+    get tedana's all-timepoint fit from ``E`` observations instead of ``E * T``.
+    """
+    out_dtype = out_dtype or logy.dtype
     # Design columns c0 = 1, c1 = -TE. Work in float64 for the closed-form solve;
     # MPS has no float64, so it computes in float32 there (full-batch over voxels,
     # so a CPU fallback would be a large transfer — use -device cpu for full precision).
-    dtype = widest_float_dtype(y.device)
+    dtype = widest_float_dtype(logy.device)
     te = tes.to(dtype)
     w = w.to(dtype)
     logy = logy.to(dtype)
@@ -184,7 +197,7 @@ def fit_loglinear(y: Tensor, tes: Tensor, weights: Tensor | None = None) -> tupl
 
     t2s = 1.0 / beta1
     s0 = torch.exp(beta0)
-    return t2s.to(y.dtype), s0.to(y.dtype)
+    return t2s.to(out_dtype), s0.to(out_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -423,6 +436,11 @@ def fit_decay(
     """
     device = device or data_cat.device
     avail = availability_weights(adaptive_mask, data_cat.shape[1])
+    if fittype == "loglin" and fitmode == "all" and fit_all_timepoints:
+        w = avail if weights is None else avail * weights
+        mean_log = torch.log(data_cat.abs() + 1.0).mean(dim=2)
+        t2s, s0 = fit_loglinear_log(mean_log, tes, w, out_dtype=data_cat.dtype)
+        return {"t2s": t2s, "s0": s0}
     y, tes_long, w, restore = _flatten_for_fit(
         data_cat, tes, avail, fitmode, fit_all_timepoints, weights
     )

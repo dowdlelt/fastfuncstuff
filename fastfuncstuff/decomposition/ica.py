@@ -1507,6 +1507,7 @@ def fastica_batch(
     tol: float = 1e-4,
     base_seed: int = 0,
     verbose: bool = False,
+    w_init: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run ``n_restarts`` symmetric FastICA fits simultaneously on shared whitened data.
 
@@ -1527,6 +1528,9 @@ def fastica_batch(
     base_seed : int
         Restart ``i`` is initialised from ``base_seed + i``, matching the seeds the
         sequential path would have used.
+    w_init : (R, k, k) tensor, optional
+        Explicit starting matrices instead of the seeded draws -- e.g. numpy
+        ``RandomState(seed).normal`` to reproduce scikit-learn's FastICA run.
 
     Returns
     -------
@@ -1537,13 +1541,21 @@ def fastica_batch(
     n_features, n_samples = X_white.shape
     device, dtype = X_white.device, X_white.dtype
 
-    # Same per-restart seeding as the sequential path, so results are comparable.
-    w_init = torch.empty(n_restarts, n_components, n_features, device=device, dtype=dtype)
-    for i in range(n_restarts):
-        g = torch.Generator(device="cpu").manual_seed(int(base_seed) + i)
-        w_init[i] = torch.randn(n_components, n_features, generator=g, dtype=torch.float32).to(
-            device=device, dtype=dtype
-        )
+    if w_init is not None:
+        if tuple(w_init.shape) != (n_restarts, n_components, n_features):
+            raise ValueError(
+                f"w_init must be {(n_restarts, n_components, n_features)}, got "
+                f"{tuple(w_init.shape)}"
+            )
+        w_init = w_init.to(device=device, dtype=dtype)
+    else:
+        # Same per-restart seeding as the sequential path, so results are comparable.
+        w_init = torch.empty(n_restarts, n_components, n_features, device=device, dtype=dtype)
+        for i in range(n_restarts):
+            g = torch.Generator(device="cpu").manual_seed(int(base_seed) + i)
+            w_init[i] = torch.randn(
+                n_components, n_features, generator=g, dtype=torch.float32
+            ).to(device=device, dtype=dtype)
 
     W = _symmetric_decorrelation_batch(w_init)
     del w_init
