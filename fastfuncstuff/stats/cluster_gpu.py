@@ -58,6 +58,13 @@ def build_neighbor_table(
     """
     shape = mask.shape
     flat_idx = np.flatnonzero(mask.ravel())
+    if flat_idx.size >= 4096:
+        try:
+            from fastfuncstuff.stats.cluster_fast import build_neighbor_table_fast
+
+            return torch.from_numpy(build_neighbor_table_fast(mask, nn)).to(device)
+        except Exception:
+            pass
     v_total = int(np.prod(shape))
     # volume flat index -> in-mask index, -1 outside
     lookup = np.full(v_total, -1, dtype=np.int64)

@@ -86,6 +86,214 @@ class JointHist:
         return self.xyc.dim() == 3
 
 
+@dataclass(frozen=True)
+class PreparedJointHistBase:
+    """Base-only joint-histogram quantities reused across candidate evaluations."""
+
+    good: Tensor | None
+    jj: Tensor
+    wx0: Tensor
+    wx1: Tensor
+    xc1_norm: Tensor
+    nww: Tensor
+    nbp: int
+    degenerate: bool
+    dtype: torch.dtype
+    device: torch.device
+    # Pre-packed contiguous CPU arrays: (jj_np, wx0_np, wx1_np, nww_f, xc1_norm_np, good_np)
+    cpu_pack: tuple | None = None
+
+
+def prepare_joint_hist_base(
+    base: Tensor,
+    weight: Tensor | None = None,
+    nbin: int | None = None,
+    base_clip: tuple[float, float] | None = None,
+) -> PreparedJointHistBase:
+    """Precompute the base-side binning and marginal once for a fixed base/weight set."""
+    import numpy as np
+
+    x = base.reshape(-1)
+    good: Tensor | None = None
+    if weight is not None:
+        w = weight.reshape(-1)
+        g = w > 0
+        if not bool(g.all()):
+            good = g
+            x = x[g]
+            w = w[g]
+    else:
+        w = torch.ones_like(x)
+
+    n = int(x.numel())
+    if nbin is None:
+        nbin = compute_nbin(n)
+    nbm = nbin - 1
+    nbp = nbin + 1
+    device = x.device
+    dtype = x.dtype
+
+    if n == 0:
+        empty_l = torch.empty(0, dtype=torch.long, device=device)
+        empty_f = torch.empty(0, dtype=dtype, device=device)
+        z1 = torch.zeros(nbp, dtype=dtype, device=device)
+        return PreparedJointHistBase(
+            good=good,
+            jj=empty_l,
+            wx0=empty_f,
+            wx1=empty_f,
+            xc1_norm=z1,
+            nww=torch.ones((), dtype=dtype, device=device),
+            nbp=nbp,
+            degenerate=True,
+            dtype=dtype,
+            device=device,
+            cpu_pack=None,
+        )
+
+    xd = x.detach()
+    xb = base_clip[0] if base_clip else float(xd.min())
+    xt = base_clip[1] if base_clip else float(xd.max())
+    if xt <= xb:
+        empty_l = torch.empty(0, dtype=torch.long, device=device)
+        empty_f = torch.empty(0, dtype=dtype, device=device)
+        z1 = torch.zeros(nbp, dtype=dtype, device=device)
+        return PreparedJointHistBase(
+            good=good,
+            jj=empty_l,
+            wx0=empty_f,
+            wx1=empty_f,
+            xc1_norm=z1,
+            nww=torch.ones((), dtype=dtype, device=device),
+            nbp=nbp,
+            degenerate=True,
+            dtype=dtype,
+            device=device,
+            cpu_pack=None,
+        )
+
+    xi = nbm / (xt - xb)
+    xx = ((xd - xb) * xi).clamp(0.0, nbm)
+    jj = xx.floor().clamp(0, nbm - 1).long()
+    fx = xx - jj.to(xx.dtype)
+    wx0 = (1.0 - fx) * w
+    wx1 = fx * w
+    nww = w.sum().clamp(min=1e-12)
+
+    xc1 = torch.zeros(nbp, dtype=dtype, device=device)
+    xc1.index_add_(0, jj, wx0)
+    xc1.index_add_(0, jj + 1, wx1)
+    xc1_norm = xc1 / nww
+
+    cpu_pack = None
+    if device.type == "cpu":
+        good_np = None if good is None else np.ascontiguousarray(good.numpy())
+        cpu_pack = (
+            np.ascontiguousarray(jj.numpy(), dtype=np.int64),
+            np.ascontiguousarray(wx0.detach().numpy(), dtype=np.float64),
+            np.ascontiguousarray(wx1.detach().numpy(), dtype=np.float64),
+            float(nww.item()),
+            np.ascontiguousarray(xc1_norm.detach().numpy(), dtype=np.float64),
+            good_np,
+        )
+
+    return PreparedJointHistBase(
+        good=good,
+        jj=jj,
+        wx0=wx0,
+        wx1=wx1,
+        xc1_norm=xc1_norm,
+        nww=nww,
+        nbp=nbp,
+        degenerate=False,
+        dtype=dtype,
+        device=device,
+        cpu_pack=cpu_pack,
+    )
+
+
+def build_joint_hist_prepared(
+    prep: PreparedJointHistBase,
+    warped: Tensor,
+    source_clip: tuple[float, float] | None = None,
+    batched: bool = False,
+) -> JointHist:
+    """Deposit warped candidate(s) into a 2D joint histogram using prepared base tables."""
+    y = warped.reshape(warped.shape[0], -1) if batched else warped.reshape(1, -1)
+    nb = y.shape[0]
+    nbp = prep.nbp
+    nbm = nbp - 2
+    device = y.device
+    dtype = y.dtype
+
+    def _out(xyc: Tensor, xc: Tensor, yc: Tensor) -> JointHist:
+        return JointHist(xyc, xc, yc, nbp) if batched else JointHist(xyc[0], xc[0], yc[0], nbp)
+
+    if prep.degenerate:
+        z = torch.zeros(nb, nbp, nbp, dtype=dtype, device=device)
+        return _out(z, z[:, :, 0].clone(), z[:, 0].clone())
+
+    if (
+        prep.cpu_pack is not None
+        and device.type == "cpu"
+        and not (torch.is_grad_enabled() and y.requires_grad)
+        and not torch.compiler.is_compiling()
+    ):
+        import numpy as np
+
+        from .numba_kernels import build_joint_hist_cpu
+
+        jj_np, wx0_np, wx1_np, nww_f, xc1_norm_np, good_np = prep.cpu_pack
+        y_np = y.detach().numpy()
+        if good_np is not None:
+            y_np = y_np[:, good_np]
+        y_np = np.ascontiguousarray(y_np)
+        xyc_np, yc_np, live_np = build_joint_hist_cpu(
+            y_np, jj_np, wx0_np, wx1_np, nbp, nww_f, source_clip
+        )
+        xc_np = live_np[:, None] * xc1_norm_np[None, :]
+        xyc = torch.from_numpy(xyc_np).to(dtype)
+        xc = torch.from_numpy(xc_np).to(dtype)
+        yc = torch.from_numpy(yc_np).to(dtype)
+        return _out(xyc, xc, yc)
+
+    if prep.good is not None:
+        y = y[:, prep.good]
+
+    yd = y.detach()
+    if source_clip:
+        yb = torch.full((nb, 1), float(source_clip[0]), device=device, dtype=dtype)
+        yt = torch.full((nb, 1), float(source_clip[1]), device=device, dtype=dtype)
+    else:
+        yb = yd.min(dim=1, keepdim=True).values
+        yt = yd.max(dim=1, keepdim=True).values
+
+    live = (yt > yb).to(dtype)
+    yi = nbm / (yt - yb).clamp(min=1e-12)
+    yy = ((y - yb) * yi).clamp(0.0, nbm)
+    kk = yy.floor().clamp(0, nbm - 1).long()
+    fy = yy - kk.to(dtype)
+    y1_l = (1.0 - fy) * live
+    fy_l = fy * live
+
+    row = torch.arange(nb, device=device)[:, None]
+    base_idx = (prep.jj[None, :] * nbp + kk) + row * (nbp * nbp)
+    wx0 = prep.wx0[None, :]
+    wx1 = prep.wx1[None, :]
+    xyc = torch.zeros(nb * nbp * nbp, dtype=dtype, device=device)
+    xyc.index_add_(0, base_idx.reshape(-1), (wx0 * y1_l).reshape(-1))
+    xyc.index_add_(0, (base_idx + nbp).reshape(-1), (wx1 * y1_l).reshape(-1))
+    xyc.index_add_(0, (base_idx + 1).reshape(-1), (wx0 * fy_l).reshape(-1))
+    xyc.index_add_(0, (base_idx + nbp + 1).reshape(-1), (wx1 * fy_l).reshape(-1))
+    xyc = xyc.reshape(nb, nbp, nbp) / prep.nww
+
+    # Because wx0 + wx1 == w for every point, summing xyc over the x-bin axis
+    # recovers the exact normalized y marginal without two extra index_add_ scatters.
+    yc = xyc.sum(dim=-2)
+    xc = prep.xc1_norm[None, :] * live
+    return _out(xyc, xc, yc)
+
+
 def build_joint_hist(
     base: Tensor,
     warped: Tensor,
@@ -107,84 +315,8 @@ def build_joint_hist(
     histograms cost barely more than one. The flag is explicit because ``warped``
     is just as often a 3-D volume, which flattens to a single histogram.
     """
-    x = base.reshape(-1)
-    y = warped.reshape(warped.shape[0], -1) if batched else warped.reshape(1, -1)
-    if weight is not None:
-        w = weight.reshape(-1)
-        good = w > 0
-        x, w, y = x[good], w[good], y[:, good]
-    else:
-        w = torch.ones_like(x)
-
-    nb, n = y.shape
-    if nbin is None:
-        nbin = compute_nbin(n)
-    nbm = nbin - 1
-    nbp = nbin + 1
-    device = x.device
-
-    def _out(xyc: Tensor, xc: Tensor, yc: Tensor) -> JointHist:
-        return JointHist(xyc, xc, yc, nbp) if batched else JointHist(xyc[0], xc[0], yc[0], nbp)
-
-    # Bin extents define the (fixed) histogram support and carry no gradient.
-    xd, yd = x.detach(), y.detach()
-    xb = base_clip[0] if base_clip else float(xd.min())
-    xt = base_clip[1] if base_clip else float(xd.max())
-    if source_clip:
-        yb = torch.full((nb, 1), float(source_clip[0]), device=device, dtype=y.dtype)
-        yt = torch.full((nb, 1), float(source_clip[1]), device=device, dtype=y.dtype)
-    else:
-        # Without a clip range each candidate spans its own warped values, exactly
-        # as a one-at-a-time build would.
-        yb = yd.min(dim=1, keepdim=True).values
-        yt = yd.max(dim=1, keepdim=True).values
-    if xt <= xb:
-        z = torch.zeros(nb, nbp, nbp, device=device)
-        return _out(z, z[:, :, 0].clone(), z[:, 0].clone())
-    # A candidate whose warped values are all one number (a transform that fell
-    # entirely outside the source) has no histogram; its row stays zero, which is
-    # what every measure below reads as "no information".
-    live = (yt > yb).to(y.dtype)
-
-    xi = nbm / (xt - xb)
-    yi = nbm / (yt - yb).clamp(min=1e-12)
-
-    xx = ((x - xb) * xi).clamp(0.0, nbm)
-    yy = ((y - yb) * yi).clamp(0.0, nbm)
-    jj = xx.floor().clamp(0, nbm - 1).long()  # bin index (detached path)
-    kk = yy.floor().clamp(0, nbm - 1).long()
-    fx = xx - jj.to(xx.dtype)  # fractional offset (carries gradient via warped)
-    fy = yy - kk.to(yy.dtype)
-    x1 = 1.0 - fx
-    y1 = 1.0 - fy
-
-    # Linear indices into each candidate's (nbp, nbp) joint histogram, offset by
-    # the candidate so one deposit fills the whole stack.
-    row = torch.arange(nb, device=device)[:, None]
-    base_idx = (jj[None, :] * nbp + kk) + row * (nbp * nbp)
-    wl = w * live
-    xyc = torch.zeros(nb * nbp * nbp, device=device)
-    xyc.index_add_(0, base_idx.reshape(-1), (x1 * y1 * wl).reshape(-1))
-    xyc.index_add_(0, (base_idx + nbp).reshape(-1), (fx * y1 * wl).reshape(-1))  # (jj+1, kk)
-    xyc.index_add_(0, (base_idx + 1).reshape(-1), (x1 * fy * wl).reshape(-1))  # (jj, kk+1)
-    xyc.index_add_(0, (base_idx + nbp + 1).reshape(-1), (fx * fy * wl).reshape(-1))
-    xyc = xyc.reshape(nb, nbp, nbp)
-
-    # The x marginal depends only on the base points, so it is one histogram
-    # broadcast across the candidates (scaled by the same liveness).
-    xc1 = torch.zeros(nbp, device=device)
-    xc1.index_add_(0, jj, x1 * w)
-    xc1.index_add_(0, jj + 1, fx * w)
-    xc = xc1[None, :] * live
-
-    kidx = kk + row * nbp
-    yc = torch.zeros(nb * nbp, device=device)
-    yc.index_add_(0, kidx.reshape(-1), (y1 * wl).reshape(-1))
-    yc.index_add_(0, (kidx + 1).reshape(-1), (fy * wl).reshape(-1))
-    yc = yc.reshape(nb, nbp)
-
-    nww = w.sum().clamp(min=1e-12)
-    return _out(xyc / nww, xc / nww, yc / nww)
+    prep = prepare_joint_hist_base(base, weight=weight, nbin=nbin, base_clip=base_clip)
+    return build_joint_hist_prepared(prep, warped, source_clip=source_clip, batched=batched)
 
 
 # ---------------------------------------------------------------------------
@@ -346,29 +478,9 @@ def hel_cost(base, warped, weight=None, nbin=None, base_clip=None, source_clip=N
     return 1.0 - aff
 
 
-def combo_terms(
-    base,
-    warped,
-    weights: tuple[float, float, float, float],
-    weight=None,
-    nbin=None,
-    base_clip=None,
-    source_clip=None,
-    batched: bool = False,
-) -> Tensor:
-    """Weighted (hel, mi, nmi, crA) sum in ffs convention, from ONE histogram.
-
-    ``batched`` scores a (B, M) stack of candidates and returns (B,).
-
-    This is the extra half of AFNI's lpc+/lpa+ combination. Calling the four
-    ``*_cost`` helpers instead would build four *identical* joint histograms —
-    the dominant cost in the combination (a build is ~1.4 ms on 900k points,
-    against ~0.9 ms for the whole local-Pearson cost it is being added to), so
-    sharing the histogram is most of the difference between a usable combined
-    cost and an unusable one.
-    """
+def combo_terms_from_hist(h: JointHist, weights: tuple[float, float, float, float]) -> Tensor:
+    """Weighted (hel, mi, nmi, crA) sum in ffs convention from a prebuilt ``JointHist``."""
     w_hel, w_mi, w_nmi, w_cra = weights
-    h = build_joint_hist(base, warped, weight, nbin, base_clip, source_clip, batched)
     total = None
 
     def _add(acc, term):
@@ -386,6 +498,35 @@ def combo_terms(
         shape = h.xyc.shape[:1] if h.batched else ()
         return torch.zeros(shape, device=h.xyc.device)
     return total
+
+
+def combo_terms(
+    base,
+    warped,
+    weights: tuple[float, float, float, float],
+    weight=None,
+    nbin=None,
+    base_clip=None,
+    source_clip=None,
+    batched: bool = False,
+    prepared: PreparedJointHistBase | None = None,
+) -> Tensor:
+    """Weighted (hel, mi, nmi, crA) sum in ffs convention, from ONE histogram.
+
+    ``batched`` scores a (B, M) stack of candidates and returns (B,).
+
+    This is the extra half of AFNI's lpc+/lpa+ combination. Calling the four
+    ``*_cost`` helpers instead would build four *identical* joint histograms —
+    the dominant cost in the combination (a build is ~1.4 ms on 900k points,
+    against ~0.9 ms for the whole local-Pearson cost it is being added to), so
+    sharing the histogram is most of the difference between a usable combined
+    cost and an unusable one.
+    """
+    if prepared is not None:
+        h = build_joint_hist_prepared(prepared, warped, source_clip=source_clip, batched=batched)
+    else:
+        h = build_joint_hist(base, warped, weight, nbin, base_clip, source_clip, batched)
+    return combo_terms_from_hist(h, weights)
 
 
 def cr_cost(

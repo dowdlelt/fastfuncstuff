@@ -616,7 +616,12 @@ def _local_cc_update(
     ok = (vff > thr) & (vmm > thr) & (w > 0)
     raw_prod = vff * vmm
     prod = raw_prod.clamp(min=torch.finfo(f.dtype).tiny)
-    r2 = torch.where(raw_prod.abs() > thr * scale * scale, vfm * vfm / prod, torch.ones_like(prod))
+    # Require both variances positive: float32 cancellation on a flat bright window
+    # can make vff slightly negative while vmm > 0, giving raw_prod < 0 with
+    # |raw_prod| > thr * scale^2, which previously clamped prod to tiny (~1e-38)
+    # and blew r^2 up to ~1e13.
+    r2_ok = (vff > 0) & (vmm > 0) & (raw_prod > thr * scale * scale)
+    r2 = torch.where(r2_ok, vfm * vfm / prod, torch.ones_like(prod))
     common = 2.0 * vfm / prod
     fa, ma = f - mean_f, m - mean_m
     zero = torch.zeros_like(f)

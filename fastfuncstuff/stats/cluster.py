@@ -561,10 +561,10 @@ def accumulate_cluster_null(
         return null
 
     if fast:
-        # One threaded Numba pass (cluster_fast.cluster_extent_null_batch): the
-        # same tables as the per-perm workers below, without the process pool.
+        # One threaded Numba pass (ClusterNullBatchRunner): the same tables as
+        # the per-perm workers below, without the process pool.
         # Called in slices only so the bar moves.
-        from fastfuncstuff.stats.cluster_fast import cluster_extent_null_batch
+        from fastfuncstuff.stats.cluster_fast import ClusterNullBatchRunner
 
         tcrits = {
             s: (
@@ -574,13 +574,59 @@ def accumulate_cluster_null(
             )
             for s in sideds
         }
+        runner = ClusterNullBatchRunner(mask, nns, sideds, tcrits, n_threads=n_jobs)
         step = max(1, -(-n_perms // 20))
         bar = tqdm(total=n_perms, desc="cluster null", leave=True, disable=not verbose)
         for p0 in range(0, n_perms, step):
             p1 = min(p0 + step, n_perms)
-            res = cluster_extent_null_batch(t[p0:p1], mask, nns, sideds, tcrits, n_threads=n_jobs)
+            res = runner.run(t[p0:p1])
             for k, v in res.items():
                 null.max_extent[k][p0:p1] = v
+            bar.update(p1 - p0)
+        bar.close()
+        return null
+
+    # Non-fast mode needs both max_extent (h=0) and max_mass (h=1): reuse the
+    # same threaded Numba FOM runner instead of forking a ProcessPoolExecutor.
+    can_fast_mass = (
+        "2-sided" not in sideds
+        or "bi-sided" not in sideds
+        or np.array_equal(
+            np.asarray(
+                tcrits_override["2-sided"]
+                if tcrits_override is not None
+                else [_t_critical(p, dof, "2-sided") for p in pthr],
+                dtype=np.float64,
+            ),
+            np.asarray(
+                tcrits_override["bi-sided"]
+                if tcrits_override is not None
+                else [_t_critical(p, dof, "bi-sided") for p in pthr],
+                dtype=np.float64,
+            ),
+        )
+    )
+    if can_fast_mass:
+        from fastfuncstuff.stats.cluster_fast import ClusterNullBatchRunner
+
+        tcrits = {
+            s: (
+                np.asarray(tcrits_override[s], dtype=np.float64)
+                if tcrits_override is not None
+                else np.array([_t_critical(p, dof, s) for p in pthr], dtype=np.float64)
+            )
+            for s in sideds
+        }
+        runner = ClusterNullBatchRunner(mask, nns, sideds, tcrits, n_threads=n_jobs)
+        step = max(1, -(-n_perms // 20))
+        bar = tqdm(total=n_perms, desc="cluster null", leave=True, disable=not verbose)
+        for p0 in range(0, n_perms, step):
+            p1 = min(p0 + step, n_perms)
+            res = runner.run_fom(t[p0:p1], hpows=(0, 1), min_clust=1, dtype=np.float64)
+            for s in sideds:
+                for nn in nns:
+                    null.max_extent[(s, nn)][p0:p1] = res[(s, nn, 0)].astype(np.int64)
+                    null.max_mass[(s, nn)][p0:p1] = res[(s, nn, 1)]
             bar.update(p1 - p0)
         bar.close()
         return null

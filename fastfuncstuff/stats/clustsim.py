@@ -49,8 +49,6 @@ from __future__ import annotations
 import html
 import math
 import re
-from collections import deque
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -62,8 +60,6 @@ from fastfuncstuff.stats.cluster import (
     DEFAULT_NN,
     DEFAULT_SIDED,
     ClusterNull,
-    _null_worker_chunk,
-    _null_worker_init,
 )
 from fastfuncstuff.utils import ParallelNormalCPU, batched_ifftn, linalg_device
 
@@ -621,53 +617,41 @@ def simulate_cluster_null(
             null.max_extent[k][start : start + pc] = v
         bar.update(pc)
 
-    if n_jobs <= 1:
-        _null_worker_init(sim.mask, 1, pthr, nns, sideds, True, tcrits)
+    # Fused sort-free Numba batch clustering (one pass across all NNs and merged
+    # thresholds, zero ProcessPoolExecutor pickling). When generation runs on an
+    # accelerator (e.g. MPS), overlap batch i+1 generation with batch i CPU CCL
+    # on a single thread; on CPU run sequentially so torch and Numba don't contend.
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastfuncstuff.stats.cluster_fast import ClusterNullBatchRunner
+
+    runner = ClusterNullBatchRunner(sim.mask, nns, sideds, tcrits, n_threads=n_jobs)
+    overlap = sim.device.type != "cpu"
+    if not overlap:
         try:
             for start in range(0, n_iter, batch):
                 nb = min(batch, n_iter - start)
                 fields = sim.generate(nb).cpu().numpy()
-                _, me, _ = _null_worker_chunk((start, fields))
-                _store(start, me)
+                _store(start, runner.run(fields))
         finally:
             bar.close()
         return null
 
-    import multiprocessing as mp
-
-    ctx = mp.get_context("fork") if "fork" in mp.get_all_start_methods() else None
-    pool = ProcessPoolExecutor(
-        max_workers=n_jobs,
-        mp_context=ctx,
-        initializer=_null_worker_init,
-        initargs=(sim.mask, 1, pthr, nns, sideds, True, tcrits),
-    )
-    # Chunk small enough that every worker gets several, so the tail of a
-    # batch doesn't leave cores idle.
-    chunk = max(1, batch // (n_jobs * 4))
-    inflight: deque = deque()
-    max_inflight = n_jobs * 8
-    try:
-        for start in range(0, n_iter, batch):
-            nb = min(batch, n_iter - start)
-            fields = sim.generate(nb).cpu().numpy()
-            for s in range(0, nb, chunk):
-                e = min(s + chunk, nb)
-                inflight.append(
-                    pool.submit(_null_worker_chunk, (start + s, np.ascontiguousarray(fields[s:e])))
-                )
-            del fields
-            # Drain far enough to bound memory, but leave the pool fed so the
-            # next batch's generation overlaps the clustering still running.
-            while len(inflight) > max_inflight:
-                pstart, me, _ = inflight.popleft().result()
-                _store(pstart, me)
-        while inflight:
-            pstart, me, _ = inflight.popleft().result()
-            _store(pstart, me)
-    finally:
-        bar.close()
-        pool.shutdown(wait=True)
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        pending = None
+        try:
+            for start in range(0, n_iter, batch):
+                nb = min(batch, n_iter - start)
+                fields = sim.generate(nb).cpu().numpy()
+                if pending is not None:
+                    pstart, fut = pending
+                    _store(pstart, fut.result())
+                pending = (start, ex.submit(runner.run, fields))
+            if pending is not None:
+                pstart, fut = pending
+                _store(pstart, fut.result())
+        finally:
+            bar.close()
 
     return null
 
