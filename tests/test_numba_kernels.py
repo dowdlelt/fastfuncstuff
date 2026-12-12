@@ -509,3 +509,133 @@ def test_segment_bspline2_grad_and_gmm_1ch_match_torch():
     got_resp, got_ll = gmm_responsibilities_1ch_cpu(corrected, prior, means, covs, mix, tissue_of)
     torch.testing.assert_close(got_resp, ref_resp, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(got_ll, ref_ll, rtol=1e-5, atol=1e-5)
+
+
+def test_formwarp_and_optiwarp_kernels_match_torch():
+    """Fused CPU/separable formwarp & optiwarp kernels match PyTorch references."""
+    import torch.nn.functional as F
+
+    from fastfuncstuff.processing.cost import _conv1d_along_axis, _make_kernel_1d
+    from fastfuncstuff.processing.formwarp import (
+        _LOCAL_CC_EPS,
+        _box_sum_3d_separable,
+        _central_diff_zero_edge,
+    )
+    from fastfuncstuff.processing.numba_kernels import (
+        box_sum_3d_cpu,
+        flow_hs_cpu,
+        invert_field_itk_cpu,
+        local_cc_update_cpu,
+    )
+
+    g = torch.Generator().manual_seed(13)
+    # 1) 3-D box sum: both normal (dim >= 2r+1) and narrow (dim < 2r+1) shapes.
+    for shape, r in [((11, 13, 12), 2), ((5, 11, 4), 4)]:
+        x = torch.randn(3, *shape, dtype=torch.float32, generator=g)
+        k = 2 * r + 1
+        ref = F.avg_pool3d(
+            F.pad(x[None], (r, r, r, r, r, r)),
+            kernel_size=k,
+            stride=1,
+        )[0] * float(k**3)
+        got_sep = _box_sum_3d_separable(x[None], r)[0]
+        got_cpu = box_sum_3d_cpu(x, r)
+        torch.testing.assert_close(got_sep, ref, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(got_cpu, ref, rtol=1e-4, atol=1e-4)
+
+    # 2) local_cc_update_cpu vs tensor reference
+    f = torch.rand(12, 14, 13, dtype=torch.float32, generator=g) * 100.0
+    m = f * 0.8 + torch.randn(12, 14, 13, dtype=torch.float32, generator=g) * 5.0
+    w = (torch.rand(12, 14, 13, dtype=torch.float32, generator=g) > 0.2).float()
+    r = 2
+    wf, wm = w * f, w * m
+    sums = _box_sum_3d_separable(torch.stack((w, wf, wm, wf * f, wm * m, wf * m))[None], r)[0]
+    n, sf, sm, sff, smm, sfm = sums.unbind(0)
+    n_safe = n.clamp(min=1e-6)
+    mf, mm = sf / n_safe, sm / n_safe
+    vff, vmm, vfm = sff - sf * mf, smm - sm * mm, sfm - sf * mm
+    scale = torch.maximum(f.abs().max(), m.abs().max()).clamp(min=1e-6)
+    thr = _LOCAL_CC_EPS * scale * scale
+    ok = (vff > thr) & (vmm > thr) & (w > 0)
+    raw_prod = vff * vmm
+    prod = raw_prod.clamp(min=torch.finfo(f.dtype).tiny)
+    r2 = torch.where(raw_prod.abs() > thr * scale * scale, vfm * vfm / prod, torch.ones_like(prod))
+    common = 2.0 * vfm / prod
+    fa, ma = f - mf, m - mm
+    zero = torch.zeros_like(f)
+    cm = torch.where(ok, common * (fa - vfm / vmm.clamp(min=thr) * ma), zero)
+    cf = torch.where(ok, common * (ma - vfm / vff.clamp(min=thr) * fa), zero)
+    gfx, gfy, gfz = _central_diff_zero_edge(f)
+    gmx, gmy, gmz = _central_diff_zero_edge(m)
+    valid = (w > 0) & (n > 0)
+    ref_cost = -(r2 * valid).sum() / valid.sum().clamp(min=1)
+    got_cost, got_uf, got_um = local_cc_update_cpu(f, m, w, r, _LOCAL_CC_EPS, n)
+    torch.testing.assert_close(got_cost, ref_cost, rtol=1e-4, atol=1e-4)
+    for a, b in zip(got_uf, (cf * gfx, cf * gfy, cf * gfz), strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-3, atol=1e-3)
+    for a, b in zip(got_um, (cm * gmx, cm * gmy, cm * gmz), strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-3, atol=1e-3)
+
+    # 3) invert_field_itk_cpu vs grid_sample fixed-point reference
+    nz, ny, nx = 10, 11, 12
+    dx = torch.randn(nz, ny, nx, generator=g) * 0.25
+    dy = torch.randn(nz, ny, nx, generator=g) * 0.25
+    dz = torch.randn(nz, ny, nx, generator=g) * 0.25
+    ix0, iy0, iz0 = -dx.clone(), -dy.clone(), -dz.clone()
+    got_inv = invert_field_itk_cpu((dx, dy, dz), (ix0, iy0, iz0), 12, 1e-3, 1e-3)
+    # Reference using ATen grid_sample with zero padding
+    kk, jj, ii = torch.meshgrid(
+        torch.arange(nz, dtype=torch.float32),
+        torch.arange(ny, dtype=torch.float32),
+        torch.arange(nx, dtype=torch.float32),
+        indexing="ij",
+    )
+    rx, ry, rz = ix0.clone(), iy0.clone(), iz0.clone()
+    d_stack = torch.stack((dx, dy, dz), dim=0)[None]
+    for it in range(12):
+        gx = 2.0 * (ii + rx) / (nx - 1) - 1.0
+        gy = 2.0 * (jj + ry) / (ny - 1) - 1.0
+        gz = 2.0 * (kk + rz) / (nz - 1) - 1.0
+        grid = torch.stack((gx, gy, gz), dim=-1)[None]
+        s = F.grid_sample(d_stack, grid, mode="bilinear", padding_mode="zeros", align_corners=True)[
+            0
+        ]
+        ex, ey, ez = rx + s[0], ry + s[1], rz + s[2]
+        norms = torch.sqrt(ex * ex + ey * ey + ez * ez)
+        mx, mn = float(norms.max()), float(norms.mean())
+        eps = 0.75 if it == 0 else 0.5
+        factor = torch.where(
+            norms > eps * mx, eps * mx / norms.clamp(min=1e-30), torch.ones_like(norms)
+        )
+        scale = eps * factor
+        rx, ry, rz = rx - scale * ex, ry - scale * ey, rz - scale * ez
+        for c in (rx, ry, rz):
+            c[0] = 0.0
+            c[-1] = 0.0
+            c[:, 0] = 0.0
+            c[:, -1] = 0.0
+            c[..., 0] = 0.0
+            c[..., -1] = 0.0
+        if mx <= 1e-3 or mn <= 1e-3:
+            break
+    for a, b in zip(got_inv, (rx, ry, rz), strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5)
+
+    # 4) flow_hs_cpu vs packed tensor Horn-Schunck
+    warped = torch.randn(10, 11, 12, generator=g)
+    fixed = torch.randn(10, 11, 12, generator=g)
+    gx, gy, gz = (torch.randn(10, 11, 12, generator=g) for _ in range(3))
+    k1d = _make_kernel_1d("gauss", 1.0, warped.device).to(dtype=warped.dtype)
+    got_hs = flow_hs_cpu(warped, fixed, gx, gy, gz, 1.5, 6, k1d)
+    diff = warped - fixed
+    inv_d = 1.0 / (1.5 * 1.5 + gx * gx + gy * gy + gz * gz).clamp(min=1e-6)
+    d3 = torch.zeros((1, 3, *warped.shape), dtype=warped.dtype)
+    g3 = torch.stack((gx, gy, gz), dim=0)[None]
+    for _ in range(6):
+        a3 = d3
+        for axis in (2, 3, 4):
+            a3 = _conv1d_along_axis(a3, k1d, axis, 3)
+        resid = ((g3 * a3).sum(dim=1, keepdim=True) + diff[None, None]) * inv_d[None, None]
+        d3 = a3 - g3 * resid
+    for a, b in zip(got_hs, (d3[0, 0], d3[0, 1], d3[0, 2]), strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5)

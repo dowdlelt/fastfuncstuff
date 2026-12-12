@@ -4501,3 +4501,539 @@ def affine_sample_local_pearson_cpu(
         frac = np.minimum(ok.sum(axis=1) / float(n_populated), 1.0)
         agg = agg * (frac * frac)
     return torch.from_numpy(agg.astype(out_dt)).to(source.dtype)
+
+
+# ---------------------------------------------------------------------------
+# Formwarp & Optiwarp fused CPU kernels
+# ---------------------------------------------------------------------------
+
+
+@njit(parallel=True, cache=True)
+def _box_sum_x_zero_pad(src, dst, r):
+    c_n, nz, ny, nx = src.shape
+    for idx in prange(c_n * nz):  # ty: ignore[not-iterable]
+        c = idx // nz
+        z = idx - c * nz
+        for y in range(ny):
+            acc = 0.0
+            hi0 = min(r + 1, nx)
+            for x in range(hi0):
+                acc += float(src[c, z, y, x])
+            for x in range(nx):
+                dst[c, z, y, x] = acc
+                add_i = x + r + 1
+                if add_i < nx:
+                    acc += float(src[c, z, y, add_i])
+                sub_i = x - r
+                if sub_i >= 0:
+                    acc -= float(src[c, z, y, sub_i])
+
+
+@njit(parallel=True, cache=True)
+def _box_sum_y_zero_pad(src, dst, r):
+    c_n, nz, ny, nx = src.shape
+    for idx in prange(c_n * nz):  # ty: ignore[not-iterable]
+        c = idx // nz
+        z = idx - c * nz
+        for x in range(nx):
+            acc = 0.0
+            hi0 = min(r + 1, ny)
+            for y in range(hi0):
+                acc += float(src[c, z, y, x])
+            for y in range(ny):
+                dst[c, z, y, x] = acc
+                add_i = y + r + 1
+                if add_i < ny:
+                    acc += float(src[c, z, add_i, x])
+                sub_i = y - r
+                if sub_i >= 0:
+                    acc -= float(src[c, z, sub_i, x])
+
+
+@njit(parallel=True, cache=True)
+def _box_sum_z_zero_pad(src, dst, r):
+    c_n, nz, ny, nx = src.shape
+    for idx in prange(c_n * ny):  # ty: ignore[not-iterable]
+        c = idx // ny
+        y = idx - c * ny
+        for x in range(nx):
+            acc = 0.0
+            hi0 = min(r + 1, nz)
+            for z in range(hi0):
+                acc += float(src[c, z, y, x])
+            for z in range(nz):
+                dst[c, z, y, x] = acc
+                add_i = z + r + 1
+                if add_i < nz:
+                    acc += float(src[c, add_i, y, x])
+                sub_i = z - r
+                if sub_i >= 0:
+                    acc -= float(src[c, sub_i, y, x])
+
+
+def box_sum_3d_cpu(vol_4d: Tensor, radius: int) -> Tensor:
+    """Exact zero-padded 3-D box sum over ``(C, D, H, W)`` in O(1) ops/voxel (float64 accum)."""
+    src = np.ascontiguousarray(vol_4d.detach().numpy())
+    if radius <= 0:
+        return torch.from_numpy(src.copy())
+    tmp = np.empty_like(src)
+    out = np.empty_like(src)
+    _with_threads(_box_sum_x_zero_pad, src, tmp, radius)
+    _with_threads(_box_sum_y_zero_pad, tmp, out, radius)
+    _with_threads(_box_sum_z_zero_pad, out, tmp, radius)
+    return torch.from_numpy(tmp)
+
+
+@njit(parallel=True, cache=True)
+def _local_cc_prepare_5ch_kernel(f, m, w, out5):
+    nz, ny, nx = f.shape
+    for z in prange(nz):  # ty: ignore[not-iterable]
+        for y in range(ny):
+            for x in range(nx):
+                wv = w[z, y, x]
+                fv = f[z, y, x]
+                mv = m[z, y, x]
+                wf = wv * fv
+                wm = wv * mv
+                out5[0, z, y, x] = wf
+                out5[1, z, y, x] = wm
+                out5[2, z, y, x] = wf * fv
+                out5[3, z, y, x] = wm * mv
+                out5[4, z, y, x] = wf * mv
+
+
+@njit(parallel=True, cache=True)
+def _local_cc_finish_kernel(
+    f,
+    m,
+    w,
+    n_box,
+    sums5,
+    thr,
+    thr_r2,
+    tiny_val,
+    ufx,
+    ufy,
+    ufz,
+    umx,
+    umy,
+    umz,
+    slice_r2,
+    slice_cnt,
+):
+    nz, ny, nx = f.shape
+    dt = f.dtype
+    for z in prange(nz):  # ty: ignore[not-iterable]
+        z_r2 = 0.0
+        z_cnt = np.int64(0)
+        z_in = 0 < z < nz - 1
+        for y in range(ny):
+            y_in = 0 < y < ny - 1
+            for x in range(nx):
+                wv = float(w[z, y, x])
+                nv = float(n_box[z, y, x])
+                if wv <= 0.0 or nv <= 0.0:
+                    ufx[z, y, x] = dt.type(0.0)
+                    ufy[z, y, x] = dt.type(0.0)
+                    ufz[z, y, x] = dt.type(0.0)
+                    umx[z, y, x] = dt.type(0.0)
+                    umy[z, y, x] = dt.type(0.0)
+                    umz[z, y, x] = dt.type(0.0)
+                    continue
+                n_safe = nv if nv > 1e-10 else 1e-10
+                sf = float(sums5[0, z, y, x])
+                sm = float(sums5[1, z, y, x])
+                sff = float(sums5[2, z, y, x])
+                smm = float(sums5[3, z, y, x])
+                sfm = float(sums5[4, z, y, x])
+                mean_f = sf / n_safe
+                mean_m = sm / n_safe
+                vff = sff - sf * mean_f
+                vmm = smm - sm * mean_m
+                vfm = sfm - sf * mean_m
+                raw_prod = vff * vmm
+                prod = raw_prod if raw_prod > tiny_val else tiny_val
+                if abs(raw_prod) > thr_r2:
+                    r2 = (vfm * vfm) / prod
+                else:
+                    r2 = 1.0
+                z_r2 += r2
+                z_cnt += 1
+                if vff > thr and vmm > thr:
+                    common = 2.0 * vfm / prod
+                    fa = float(f[z, y, x]) - mean_f
+                    ma = float(m[z, y, x]) - mean_m
+                    vmm_c = vmm if vmm > thr else thr
+                    vff_c = vff if vff > thr else thr
+                    cm = common * (fa - (vfm / vmm_c) * ma)
+                    cf = common * (ma - (vfm / vff_c) * fa)
+                    x_in = 0 < x < nx - 1
+                    gfx = 0.5 * (float(f[z, y, x + 1]) - float(f[z, y, x - 1])) if x_in else 0.0
+                    gfy = 0.5 * (float(f[z, y + 1, x]) - float(f[z, y - 1, x])) if y_in else 0.0
+                    gfz = 0.5 * (float(f[z + 1, y, x]) - float(f[z - 1, y, x])) if z_in else 0.0
+                    gmx = 0.5 * (float(m[z, y, x + 1]) - float(m[z, y, x - 1])) if x_in else 0.0
+                    gmy = 0.5 * (float(m[z, y + 1, x]) - float(m[z, y - 1, x])) if y_in else 0.0
+                    gmz = 0.5 * (float(m[z + 1, y, x]) - float(m[z - 1, y, x])) if z_in else 0.0
+                    ufx[z, y, x] = dt.type(cf * gfx)
+                    ufy[z, y, x] = dt.type(cf * gfy)
+                    ufz[z, y, x] = dt.type(cf * gfz)
+                    umx[z, y, x] = dt.type(cm * gmx)
+                    umy[z, y, x] = dt.type(cm * gmy)
+                    umz[z, y, x] = dt.type(cm * gmz)
+                else:
+                    ufx[z, y, x] = dt.type(0.0)
+                    ufy[z, y, x] = dt.type(0.0)
+                    ufz[z, y, x] = dt.type(0.0)
+                    umx[z, y, x] = dt.type(0.0)
+                    umy[z, y, x] = dt.type(0.0)
+                    umz[z, y, x] = dt.type(0.0)
+        slice_r2[z] = z_r2
+        slice_cnt[z] = z_cnt
+
+
+def local_cc_update_cpu(
+    f: Tensor, m: Tensor, weight: Tensor, radius: int, local_cc_eps: float, n_box: Tensor | None
+) -> tuple[Tensor, tuple[Tensor, Tensor, Tensor], tuple[Tensor, Tensor, Tensor]]:
+    """Fused O(1)-sliding-window CPU implementation of ``formwarp._local_cc_update``."""
+    f_np = np.ascontiguousarray(f.detach().numpy())
+    m_np = np.ascontiguousarray(m.detach().numpy())
+    w_np = np.ascontiguousarray(weight.detach().numpy())
+    nz, ny, nx = f_np.shape
+    np_dt = f_np.dtype
+    if n_box is None:
+        n_np = box_sum_3d_cpu(weight[None], radius)[0].numpy()
+    else:
+        n_np = np.ascontiguousarray(n_box.detach().numpy())
+
+    ch5 = np.empty((5, nz, ny, nx), dtype=np_dt)
+    _with_threads(_local_cc_prepare_5ch_kernel, f_np, m_np, w_np, ch5)
+    if radius > 0:
+        tmp = np.empty_like(ch5)
+        _with_threads(_box_sum_x_zero_pad, ch5, tmp, radius)
+        _with_threads(_box_sum_y_zero_pad, tmp, ch5, radius)
+        _with_threads(_box_sum_z_zero_pad, ch5, tmp, radius)
+        sums5 = tmp
+    else:
+        sums5 = ch5
+
+    scale = max(float(np.abs(f_np).max()), float(np.abs(m_np).max()), 1e-10)
+    thr = local_cc_eps * scale * scale
+    thr_r2 = thr * scale * scale
+    tiny_val = float(torch.finfo(f.dtype).tiny)
+
+    ufx = np.empty_like(f_np)
+    ufy = np.empty_like(f_np)
+    ufz = np.empty_like(f_np)
+    umx = np.empty_like(f_np)
+    umy = np.empty_like(f_np)
+    umz = np.empty_like(f_np)
+    slice_r2 = np.empty(nz, dtype=np.float64)
+    slice_cnt = np.empty(nz, dtype=np.int64)
+    _with_threads(
+        _local_cc_finish_kernel,
+        f_np,
+        m_np,
+        w_np,
+        n_np,
+        sums5,
+        thr,
+        thr_r2,
+        tiny_val,
+        ufx,
+        ufy,
+        ufz,
+        umx,
+        umy,
+        umz,
+        slice_r2,
+        slice_cnt,
+    )
+    cnt = max(int(slice_cnt.sum()), 1)
+    cost = torch.tensor(-float(slice_r2.sum()) / float(cnt), dtype=f.dtype)
+    return (
+        cost,
+        (torch.from_numpy(ufx), torch.from_numpy(ufy), torch.from_numpy(ufz)),
+        (torch.from_numpy(umx), torch.from_numpy(umy), torch.from_numpy(umz)),
+    )
+
+
+@njit(inline="always")
+def _trilinear_zeros_3ch(d, nx, ny, nz, x, y, z):
+    """Exact match to ``F.grid_sample(d, ..., padding_mode='zeros', align_corners=True)``."""
+    if nx == 1:
+        x = 0.0
+    if ny == 1:
+        y = 0.0
+    if nz == 1:
+        z = 0.0
+    if x <= -1.0 or x >= nx or y <= -1.0 or y >= ny or z <= -1.0 or z >= nz:
+        return 0.0, 0.0, 0.0
+    x0 = int(math.floor(x))
+    y0 = int(math.floor(y))
+    z0 = int(math.floor(z))
+    fx = x - x0
+    fy = y - y0
+    fz = z - z0
+    omx = 1.0 - fx
+    omy = 1.0 - fy
+    omz = 1.0 - fz
+    x1 = x0 + 1
+    y1 = y0 + 1
+    z1 = z0 + 1
+    if x0 >= 0 and x1 < nx and y0 >= 0 and y1 < ny and z0 >= 0 and z1 < nz:
+        w000 = omz * omy * omx
+        w001 = omz * omy * fx
+        w010 = omz * fy * omx
+        w011 = omz * fy * fx
+        w100 = fz * omy * omx
+        w101 = fz * omy * fx
+        w110 = fz * fy * omx
+        w111 = fz * fy * fx
+        s0 = (
+            d[0, z0, y0, x0] * w000
+            + d[0, z0, y0, x1] * w001
+            + d[0, z0, y1, x0] * w010
+            + d[0, z0, y1, x1] * w011
+            + d[0, z1, y0, x0] * w100
+            + d[0, z1, y0, x1] * w101
+            + d[0, z1, y1, x0] * w110
+            + d[0, z1, y1, x1] * w111
+        )
+        s1 = (
+            d[1, z0, y0, x0] * w000
+            + d[1, z0, y0, x1] * w001
+            + d[1, z0, y1, x0] * w010
+            + d[1, z0, y1, x1] * w011
+            + d[1, z1, y0, x0] * w100
+            + d[1, z1, y0, x1] * w101
+            + d[1, z1, y1, x0] * w110
+            + d[1, z1, y1, x1] * w111
+        )
+        s2 = (
+            d[2, z0, y0, x0] * w000
+            + d[2, z0, y0, x1] * w001
+            + d[2, z0, y1, x0] * w010
+            + d[2, z0, y1, x1] * w011
+            + d[2, z1, y0, x0] * w100
+            + d[2, z1, y0, x1] * w101
+            + d[2, z1, y1, x0] * w110
+            + d[2, z1, y1, x1] * w111
+        )
+        return s0, s1, s2
+    # Boundary rim: zero outside [0, n-1].
+    s0 = s1 = s2 = 0.0
+    for kz in range(2):
+        iz = z0 + kz
+        if iz < 0 or iz >= nz:
+            continue
+        wz = omz if kz == 0 else fz
+        for ky in range(2):
+            iy = y0 + ky
+            if iy < 0 or iy >= ny:
+                continue
+            wzy = wz * (omy if ky == 0 else fy)
+            for kx in range(2):
+                ix = x0 + kx
+                if ix < 0 or ix >= nx:
+                    continue
+                wt = wzy * (omx if kx == 0 else fx)
+                s0 += d[0, iz, iy, ix] * wt
+                s1 += d[1, iz, iy, ix] * wt
+                s2 += d[2, iz, iy, ix] * wt
+    return s0, s1, s2
+
+
+@njit(parallel=True, cache=True)
+def _sample_field_zeros_kernel(d, ex, ey, ez, ox, oy, oz):
+    _, nz, ny, nx = d.shape
+    dt = ex.dtype
+    for z in prange(nz):  # ty: ignore[not-iterable]
+        fz = float(z)
+        for y in range(ny):
+            fy = float(y)
+            for x in range(nx):
+                s0, s1, s2 = _trilinear_zeros_3ch(
+                    d,
+                    nx,
+                    ny,
+                    nz,
+                    float(x) + float(ex[z, y, x]),
+                    fy + float(ey[z, y, x]),
+                    fz + float(ez[z, y, x]),
+                )
+                ox[z, y, x] = dt.type(s0)
+                oy[z, y, x] = dt.type(s1)
+                oz[z, y, x] = dt.type(s2)
+
+
+def sample_field_zeros_cpu(
+    field: tuple[Tensor, Tensor, Tensor], xd: Tensor, yd: Tensor, zd: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Fused CPU ``formwarp._sample_field_zeros`` (zero meshgrid allocations)."""
+    d = np.ascontiguousarray(torch.stack(field).detach().numpy())
+    ex = np.ascontiguousarray(xd.detach().numpy())
+    ey = np.ascontiguousarray(yd.detach().numpy())
+    ez = np.ascontiguousarray(zd.detach().numpy())
+    ox = np.empty_like(ex)
+    oy = np.empty_like(ey)
+    oz = np.empty_like(ez)
+    _with_threads(_sample_field_zeros_kernel, d, ex, ey, ez, ox, oy, oz)
+    return torch.from_numpy(ox), torch.from_numpy(oy), torch.from_numpy(oz)
+
+
+@njit(parallel=True, cache=True)
+def _invert_itk_residual_kernel(d, ex, ey, ez, cx, cy, cz, norms, slice_max, slice_sum):
+    _, nz, ny, nx = d.shape
+    dt = ex.dtype
+    for z in prange(nz):  # ty: ignore[not-iterable]
+        fz = float(z)
+        z_max = 0.0
+        z_sum = 0.0
+        for y in range(ny):
+            fy = float(y)
+            for x in range(nx):
+                vx = float(ex[z, y, x])
+                vy = float(ey[z, y, x])
+                vz = float(ez[z, y, x])
+                s0, s1, s2 = _trilinear_zeros_3ch(d, nx, ny, nz, float(x) + vx, fy + vy, fz + vz)
+                rx = vx + s0
+                ry = vy + s1
+                rz = vz + s2
+                cx[z, y, x] = dt.type(rx)
+                cy[z, y, x] = dt.type(ry)
+                cz[z, y, x] = dt.type(rz)
+                nrm = math.sqrt(rx * rx + ry * ry + rz * rz)
+                norms[z, y, x] = dt.type(nrm)
+                if nrm > z_max:
+                    z_max = nrm
+                z_sum += nrm
+        slice_max[z] = z_max
+        slice_sum[z] = z_sum
+
+
+@njit(parallel=True, cache=True)
+def _invert_itk_update_kernel(ex, ey, ez, cx, cy, cz, norms, eps, cap):
+    nz, ny, nx = ex.shape
+    dt = ex.dtype
+    for z in prange(nz):  # ty: ignore[not-iterable]
+        z_edge = z == 0 or z == nz - 1
+        for y in range(ny):
+            y_edge = y == 0 or y == ny - 1
+            for x in range(nx):
+                if z_edge or y_edge or x == 0 or x == nx - 1:
+                    ex[z, y, x] = dt.type(0.0)
+                    ey[z, y, x] = dt.type(0.0)
+                    ez[z, y, x] = dt.type(0.0)
+                    continue
+                nrm = float(norms[z, y, x])
+                scale = eps * (cap / max(nrm, 1e-30)) if nrm > cap else eps
+                ex[z, y, x] = dt.type(float(ex[z, y, x]) - scale * float(cx[z, y, x]))
+                ey[z, y, x] = dt.type(float(ey[z, y, x]) - scale * float(cy[z, y, x]))
+                ez[z, y, x] = dt.type(float(ez[z, y, x]) - scale * float(cz[z, y, x]))
+
+
+def invert_field_itk_cpu(
+    d: tuple[Tensor, Tensor, Tensor],
+    init: tuple[Tensor, Tensor, Tensor] | None,
+    max_iter: int,
+    mean_tol: float,
+    max_tol: float,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Fused in-place CPU ``formwarp._invert_field_itk`` (zero meshgrids, zero clones)."""
+    d_np = np.ascontiguousarray(torch.stack(d).detach().numpy())
+    _, nz, ny, nx = d_np.shape
+    np_dt = d_np.dtype
+    if init is None:
+        ex = np.zeros((nz, ny, nx), dtype=np_dt)
+        ey = np.zeros((nz, ny, nx), dtype=np_dt)
+        ez = np.zeros((nz, ny, nx), dtype=np_dt)
+    else:
+        ex = np.array(init[0].detach().numpy(), dtype=np_dt, copy=True, order="C")
+        ey = np.array(init[1].detach().numpy(), dtype=np_dt, copy=True, order="C")
+        ez = np.array(init[2].detach().numpy(), dtype=np_dt, copy=True, order="C")
+    cx = np.empty_like(ex)
+    cy = np.empty_like(ey)
+    cz = np.empty_like(ez)
+    norms = np.empty_like(ex)
+    slice_max = np.empty(nz, dtype=np.float64)
+    slice_sum = np.empty(nz, dtype=np.float64)
+    inv_n = 1.0 / float(max(nz * ny * nx, 1))
+    for it in range(max_iter):
+        _with_threads(
+            _invert_itk_residual_kernel, d_np, ex, ey, ez, cx, cy, cz, norms, slice_max, slice_sum
+        )
+        max_n = float(slice_max.max())
+        mean_n = float(slice_sum.sum()) * inv_n
+        eps = 0.75 if it == 0 else 0.5
+        _with_threads(_invert_itk_update_kernel, ex, ey, ez, cx, cy, cz, norms, eps, eps * max_n)
+        if max_n <= max_tol or mean_n <= mean_tol:
+            break
+    return torch.from_numpy(ex), torch.from_numpy(ey), torch.from_numpy(ez)
+
+
+@njit(parallel=True, cache=True)
+def _hs_jacobi_step_kernel(ax, ay, az, gx, gy, gz, diff, inv_denom, dx, dy, dz):
+    nz, ny, nx = ax.shape
+    dt = ax.dtype
+    for z in prange(nz):  # ty: ignore[not-iterable]
+        for y in range(ny):
+            for x in range(nx):
+                gxv = float(gx[z, y, x])
+                gyv = float(gy[z, y, x])
+                gzv = float(gz[z, y, x])
+                axv = float(ax[z, y, x])
+                ayv = float(ay[z, y, x])
+                azv = float(az[z, y, x])
+                resid = (gxv * axv + gyv * ayv + gzv * azv + float(diff[z, y, x])) * float(
+                    inv_denom[z, y, x]
+                )
+                dx[z, y, x] = dt.type(axv - gxv * resid)
+                dy[z, y, x] = dt.type(ayv - gyv * resid)
+                dz[z, y, x] = dt.type(azv - gzv * resid)
+
+
+def flow_hs_cpu(
+    warped: Tensor,
+    fixed: Tensor,
+    gx: Tensor,
+    gy: Tensor,
+    gz: Tensor,
+    alpha: float,
+    n_iter: int,
+    kernel_1d: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Fused CPU Horn-Schunck Jacobi loop (reuses buffers across all ``n_iter`` steps)."""
+    diff = np.ascontiguousarray((warped - fixed).detach().numpy())
+    gxn = np.ascontiguousarray(gx.detach().numpy())
+    gyn = np.ascontiguousarray(gy.detach().numpy())
+    gzn = np.ascontiguousarray(gz.detach().numpy())
+    inv_denom = np.ascontiguousarray(
+        1.0 / np.maximum(alpha * alpha + gxn * gxn + gyn * gyn + gzn * gzn, 1e-10)
+    )
+    weights = np.ascontiguousarray(kernel_1d.detach().to(torch.float64).numpy())
+    nz, ny, nx = diff.shape
+    np_dt = diff.dtype
+    d3 = np.zeros((3, nz, ny, nx), dtype=np_dt)
+    for _ in range(n_iter):
+        a3 = d3
+        if nz > 1:
+            a3 = correlate1d_cpu(a3, weights, 0, False)
+        if ny > 1:
+            a3 = correlate1d_cpu(a3, weights, 1, False)
+        if nx > 1:
+            a3 = correlate1d_cpu(a3, weights, 2, False)
+        _with_threads(
+            _hs_jacobi_step_kernel,
+            a3[0],
+            a3[1],
+            a3[2],
+            gxn,
+            gyn,
+            gzn,
+            diff,
+            inv_denom,
+            d3[0],
+            d3[1],
+            d3[2],
+        )
+    return torch.from_numpy(d3[0]), torch.from_numpy(d3[1]), torch.from_numpy(d3[2])

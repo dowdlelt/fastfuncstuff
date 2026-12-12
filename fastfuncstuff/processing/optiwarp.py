@@ -105,7 +105,7 @@ from .formwarp import (
 )
 from .interp import warp_image, warp_image_linear
 from .mask import cross_fill_no_data
-from .nwarpforge import NonlinearWarp, compose_warp_then_warp
+from .nwarpforge import NonlinearWarp, compose_warp_then_warp, make_voxel_grid_plan
 
 _EPS = 1e-6
 
@@ -353,14 +353,14 @@ def prep_intensity(vol: Tensor, mode: str, sigma: float, mask: Tensor | None = N
     raise ValueError(f"unknown match mode {mode!r}; choose from {MATCH_MODES}")
 
 
-def _compose(a: Field, b: Field) -> Field:
+def _compose(a: Field, b: Field, grid_plan=None) -> Field:
     """Compose displacement fields: apply ``a`` first, then ``b``."""
     hdr: dict = {}
-    c = compose_warp_then_warp(NonlinearWarp(*a, hdr), NonlinearWarp(*b, hdr))
+    c = compose_warp_then_warp(NonlinearWarp(*a, hdr), NonlinearWarp(*b, hdr), grid_plan=grid_plan)
     return c.xd, c.yd, c.zd
 
 
-def _exp_field(v: Field, max_norm: float = 0.5, max_squarings: int = 8) -> Field:
+def _exp_field(v: Field, max_norm: float = 0.5, max_squarings: int = 8, grid_plan=None) -> Field:
     """Exponentiate a stationary velocity field by scaling-and-squaring.
 
     ``exp(v)`` is the displacement field of the flow that ``v`` generates in unit time.
@@ -383,12 +383,12 @@ def _exp_field(v: Field, max_norm: float = 0.5, max_squarings: int = 8) -> Field
     scale = 0.5**n
     f: Field = (v[0] * scale, v[1] * scale, v[2] * scale)
     for _ in range(n):
-        f = _compose(f, f)
+        f = _compose(f, f, grid_plan=grid_plan)
     return f
 
 
 def _step_with_fold_guard(
-    update: Field, fwd: Field, cfg: OptiwarpConfig
+    update: Field, fwd: Field, cfg: OptiwarpConfig, grid_plan=None
 ) -> tuple[Field, Tensor, int]:
     """Apply one update to the running field without letting it fold locally.
 
@@ -400,7 +400,7 @@ def _step_with_fold_guard(
 
     def _apply(u: Field) -> tuple[Field, Tensor]:
         if cfg.step_mode == "diffeo":
-            cand = _compose(_exp_field(u), fwd)
+            cand = _compose(_exp_field(u, grid_plan=grid_plan), fwd, grid_plan=grid_plan)
         elif cfg.step_mode == "additive":
             cand = (fwd[0] + u[0], fwd[1] + u[1], fwd[2] + u[2])
         else:
@@ -536,32 +536,46 @@ def _flow_lk(
     """
     diff = warped - fixed
 
-    def box(v: Tensor) -> Tensor:
-        if weight is not None:
-            v = v * weight
-        return _separable_smooth_3d(v, float(radius), kernel_type="box")
-
     hessian = tuple(_grad3(g) for g in grad) if gradient_weight > 0 else ()
     reference_grad = (
         fixed_grad if fixed_grad is not None else (_grad3(fixed) if gradient_weight > 0 else grad)
     )
 
-    def moment(i: int, j: int) -> Tensor:
+    def raw_moment(i: int, j: int) -> Tensor:
         value = grad[i] * grad[j]
         for row in hessian:
             value = value + gradient_weight * row[i] * row[j]
-        return box(value)
+        return value * weight if weight is not None else value
 
-    def rhs(i: int) -> Tensor:
+    def raw_rhs(i: int) -> Tensor:
         value = grad[i] * diff
         for channel, row in enumerate(hessian):
             value = value + gradient_weight * row[i] * (grad[channel] - reference_grad[channel])
-        return -box(value)
+        return -(value * weight) if weight is not None else -value
 
-    a11, a22, a33 = moment(0, 0), moment(1, 1), moment(2, 2)
-    a12, a13, a23 = moment(0, 1), moment(0, 2), moment(1, 2)
-    b1, b2, b3 = rhs(0), rhs(1), rhs(2)
+    # Batch all 9 moment/RHS channels into one separable box smooth instead of 9 calls.
+    from .cost import _conv1d_along_axis, _make_kernel_1d
+
+    stack9 = torch.stack(
+        (
+            raw_moment(0, 0),
+            raw_moment(1, 1),
+            raw_moment(2, 2),
+            raw_moment(0, 1),
+            raw_moment(0, 2),
+            raw_moment(1, 2),
+            raw_rhs(0),
+            raw_rhs(1),
+            raw_rhs(2),
+        ),
+        dim=0,
+    )[None]
     hessian = ()
+    k1d = _make_kernel_1d("box", float(radius), warped.device).to(dtype=warped.dtype)
+    for axis in (2, 3, 4):
+        if stack9.shape[axis] > 1:
+            stack9 = _conv1d_along_axis(stack9, k1d, axis, 9)
+    a11, a22, a33, a12, a13, a23, b1, b2, b3 = stack9[0].unbind(0)
 
     # Ridge scaled to the typical structure-tensor magnitude, so `reg` is unitless.
     tiny = torch.finfo(warped.dtype).tiny
@@ -608,18 +622,27 @@ def _flow_hs(
     absorbed into ``alpha``).
     """
     gx, gy, gz = grad
+    if warped.device.type == "cpu" and not torch.compiler.is_compiling():
+        from .cost import _make_kernel_1d
+        from .numba_kernels import flow_hs_cpu
+
+        k1d = _make_kernel_1d("gauss", 1.0, warped.device).to(dtype=warped.dtype)
+        return flow_hs_cpu(warped, fixed, gx, gy, gz, alpha, n_iter, k1d)
     diff = warped - fixed
-    denom = (alpha * alpha + gx * gx + gy * gy + gz * gz).clamp(min=_EPS)
-    dx = torch.zeros_like(warped)
-    dy = torch.zeros_like(warped)
-    dz = torch.zeros_like(warped)
+    inv_denom = 1.0 / (alpha * alpha + gx * gx + gy * gy + gz * gz).clamp(min=_EPS)
+    from .cost import _conv1d_along_axis, _make_kernel_1d
+
+    k1d = _make_kernel_1d("gauss", 1.0, warped.device).to(dtype=warped.dtype)
+    d3 = torch.zeros((1, 3, *warped.shape), dtype=warped.dtype, device=warped.device)
+    g3 = torch.stack((gx, gy, gz), dim=0)[None]
     for _ in range(n_iter):
-        ax, ay, az = _smooth_field(dx, dy, dz, 1.0)
-        resid = (gx * ax + gy * ay + gz * az + diff) / denom
-        dx = ax - gx * resid
-        dy = ay - gy * resid
-        dz = az - gz * resid
-    return dx, dy, dz
+        a3 = d3
+        for axis in (2, 3, 4):
+            if a3.shape[axis] > 1:
+                a3 = _conv1d_along_axis(a3, k1d, axis, 3)
+        resid = ((g3 * a3).sum(dim=1, keepdim=True) + diff[None, None]) * inv_denom[None, None]
+        d3 = a3 - g3 * resid
+    return d3[0, 0], d3[0, 1], d3[0, 2]
 
 
 def _flow_update(
@@ -693,6 +716,7 @@ def _optiflow_level(
         torch.arange(nx, dtype=fixed.dtype, device=fixed.device),
         indexing="ij",
     )
+    grid_plan = make_voxel_grid_plan((nz, ny, nx), fixed.device)
 
     # Two running bests: lowest-cost *legal*, and lowest-cost of any kind. The second
     # is a fallback for a level that inherits an already-folded field from the level
@@ -710,6 +734,10 @@ def _optiflow_level(
         fixed_moments = _smoothed_weighted_fixed_moments_3d(
             fixed, weight, cfg.lpa_sigma, cfg.lpa_kernel
         )
+    elif cfg.metric == "cc":
+        fixed_moments = _smoothed_weighted_fixed_moments_3d(
+            fixed, weight, float(cfg.cc_radius), "box"
+        )
 
     bar = None
     if _tqdm is not None and cfg.verb >= 1 and n_iter >= 5:
@@ -720,20 +748,38 @@ def _optiflow_level(
             warped = warp_image_linear(moving, fwd[0], fwd[1], fwd[2], voxel_grid=voxel_grid)
 
             if fixed_moments is not None:
-                moments = _smoothed_weighted_moments_3d_from_fixed(
-                    warped,
-                    fixed,
-                    weight,
-                    cfg.lpa_sigma,
-                    cfg.lpa_kernel,
-                    fixed_moments,
-                )
-                correlation = (
-                    _lpa_from_moments(moments, weight)
-                    if cfg.metric == "lpa"
-                    else _lpc_from_moments(moments, weight)
-                )
-                cost_val = float(-correlation)
+                if cfg.metric == "cc":
+                    moments = _smoothed_weighted_moments_3d_from_fixed(
+                        warped,
+                        fixed,
+                        weight,
+                        float(cfg.cc_radius),
+                        "box",
+                        fixed_moments,
+                    )
+                    wn = moments[0].clamp(min=_EPS)
+                    am = moments[1] / wn
+                    bm = moments[2] / wn
+                    cov = moments[5] / wn - am * bm
+                    va = (moments[3] / wn - am * am).clamp(min=_EPS)
+                    vb = (moments[4] / wn - bm * bm).clamp(min=_EPS)
+                    cc = cov * cov / (va * vb)
+                    cost_val = float(-(weight * cc).sum() / weight.sum().clamp(min=_EPS))
+                else:
+                    moments = _smoothed_weighted_moments_3d_from_fixed(
+                        warped,
+                        fixed,
+                        weight,
+                        cfg.lpa_sigma,
+                        cfg.lpa_kernel,
+                        fixed_moments,
+                    )
+                    correlation = (
+                        _lpa_from_moments(moments, weight)
+                        if cfg.metric == "lpa"
+                        else _lpc_from_moments(moments, weight)
+                    )
+                    cost_val = float(-correlation)
             else:
                 cost_val = float(
                     image_metric(
@@ -797,7 +843,7 @@ def _optiflow_level(
             # the local anti-fold damping happen inside, because the guard needs the
             # composed-and-smoothed field to judge and there is no reason to build it
             # twice.
-            fwd, jac, damped = _step_with_fold_guard((ux, uy, uz), fwd, cfg)
+            fwd, jac, damped = _step_with_fold_guard((ux, uy, uz), fwd, cfg, grid_plan=grid_plan)
             n_damped += 1 if damped else 0
             if flags:
                 fwd = _apply_axis_flags(fwd[0], fwd[1], fwd[2], flags)
