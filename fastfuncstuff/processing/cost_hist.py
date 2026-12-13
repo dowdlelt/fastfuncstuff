@@ -27,7 +27,15 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
+from ..utils import quantiles
+
 _LOG2E = 1.4426950408889634  # 1/log(2): nats -> bits, matches AFNI's 1.4427
+
+
+def _clip_quantile(data: Tensor, q: float) -> float:
+    if data.dtype == torch.float32 and data.numel() > 1 << 24:
+        return quantiles(data, (q,))[0]
+    return float(data.quantile(q).item())
 
 
 def compute_nbin(ndata: int) -> int:
@@ -43,7 +51,7 @@ def _clip_level(data: Tensor, frac: float) -> float:
         return 0.0
     # THD_cliplevel iterates; a quantile of the positive part is a faithful,
     # cheap stand-in for the histogram-peak heuristic used by AFNI.
-    return float(pos.quantile(frac).item())
+    return _clip_quantile(pos, frac)
 
 
 def clip_range(data: Tensor) -> tuple[float, float] | None:
@@ -58,7 +66,7 @@ def clip_range(data: Tensor) -> tuple[float, float] | None:
     if float(d.min()) < 0.0:
         return None
     cbot = _clip_level(d, 0.321)
-    ctop = float(d.quantile(0.987).item())
+    ctop = _clip_quantile(d, 0.987)
     if ctop > 6.543 * cbot:
         ctop = 6.543 * cbot
     if cbot >= ctop:

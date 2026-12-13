@@ -34,6 +34,15 @@ from fastfuncstuff.processing.cost_blok import (
 DEV = torch.device("cpu")
 
 
+def test_histogram_clip_range_above_torch_quantile_limit():
+    # Both the positive subset and the full image can exceed the limit.
+    volume = torch.ones((257, 256, 256), device=DEV)
+    volume[1:128].fill_(4.0)
+    volume[0, 0].zero_()
+
+    assert ch.clip_range(volume) == (1.0, 4.0)
+
+
 def _structured(shape=(40, 40, 40), seed=0):
     """A smooth-ish structured volume (blobs + noise)."""
     torch.manual_seed(seed)
