@@ -435,6 +435,8 @@ def test_progress_counts_medians_and_flags_a_hung_unit(tmp_path):
     text = format_progress(list(rows.values()))
     assert "<- slow" in text  # 500 s running against a 20 s median
     assert "ETA >0m40s" in text  # 2 pending x 20 s / 1 worker, fwhm unknown
+    wl.reset("running")
+    assert "4 units left, 0 running; ETA >1m00s" in format_progress(wl.progress())
 
 
 def test_gpu_busy_returns_at_once_on_an_idle_card(monkeypatch):

@@ -447,7 +447,7 @@ def run(
                 wl.finish(
                     u["id"], "failed", f"{type(e).__name__}: {e}\n{traceback.format_exc()[-2000:]}"
                 )
-                print(f"    FAILED: {type(e).__name__}: {str(e)[:300]}", flush=True)
+                print(f"    FAILED: {type(e).__name__}: {str(e).rstrip()[-300:]}", flush=True)
         if not keep:
             # A host set prunes like this machine (regenerable outputs go once scored) unless
             # exported with -keep_outputs; keep and host files always stay.
@@ -477,7 +477,8 @@ def format_progress(rows: list[dict]) -> str:
     time on this worklist, by the number of units running now: a pool works through one
     check after another, so every worker counts toward whichever check is next. A check
     with nothing finished here has no median and adds '?' (its ETA is a lower bound)."""
-    workers = max(1, sum(r["running"] for r in rows))
+    running = sum(r["running"] for r in rows)
+    workers = max(1, running)
     head = f"{'check':<12} {'pending':>7} {'run':>4} {'done':>5} {'fail':>5} {'excl':>5}  {'median':>8} {'oldest run':>10}  {'eta':>8}"  # fmt: skip
     lines, total, unknown = [head], 0.0, False
     for r in rows:
@@ -494,7 +495,7 @@ def format_progress(rows: list[dict]) -> str:
         )
     left = sum(r["pending"] + r["running"] for r in rows)
     lines.append(
-        f"{left} units left, {workers} running; ETA {'>' if unknown else ''}{_hms(total)}"
+        f"{left} units left, {running} running; ETA {'>' if unknown else ''}{_hms(total)}"
         + (" ('?' = no finished unit of that check yet)" if unknown else "")
     )
     return "\n".join(lines)
