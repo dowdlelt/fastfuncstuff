@@ -51,3 +51,15 @@ def test_interior_contrast_preserves_rim_and_inverts_deep_texture():
     moving, _, _, _ = challenge(base, np.eye(4), "identity", "interior", 42)
     torch.testing.assert_close(moving[1:4], base[1:4])
     assert moving[10, 10, 9] > moving[10, 10, 10]
+
+
+def test_ngf_polish_recovers_inverted_translation():
+    from scripts.bench_allineate_capture import polish_ngf
+
+    base = torch.rand((16, 18, 20), generator=torch.Generator().manual_seed(7))
+    source = 1 - base
+    affine = np.diag([2.0, 3.0, 4.0, 1.0])
+    initial = np.eye(4)
+    initial[0, 3] = 0.4
+    result = polish_ngf(base, source, affine, initial)
+    assert np.linalg.norm(result[:3, 3]) < 0.1
