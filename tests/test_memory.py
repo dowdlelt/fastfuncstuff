@@ -242,6 +242,51 @@ class TestGetAvailableMemory:
         result = get_available_memory(device)
         assert result > 0
 
+    def test_mps_memory_respects_watermark_allocated_and_empty_cache(self, monkeypatch):
+        """MPS budget tracks Metal's working-set cap, live allocations, and cache flush."""
+        from fastfuncstuff import utils as utils_mod
+
+        gib = 1024**3
+        emptied = []
+        monkeypatch.setattr(torch.mps, "empty_cache", lambda: emptied.append(True))
+        monkeypatch.setattr(torch.mps, "recommended_max_memory", lambda: 20 * gib)
+        monkeypatch.setattr(torch.mps, "current_allocated_memory", lambda: 6 * gib)
+        monkeypatch.setattr(torch.mps, "driver_allocated_memory", lambda: 9 * gib)
+        monkeypatch.setattr(utils_mod, "host_memory_available", lambda: 16 * gib)
+        monkeypatch.delenv("PYTORCH_MPS_HIGH_WATERMARK_RATIO", raising=False)
+        monkeypatch.delenv("FFS_MAX_RAM_GB", raising=False)
+
+        mps = torch.device("mps")
+        # mps_free = 20 - 6 = 14 GiB; host_free = 16 + (9 - 6) = 19 GiB -> min = 14 * 0.5 = 7 GiB
+        assert get_available_memory(mps, empty_cache=True) == 7 * gib
+        assert len(emptied) == 1
+
+        # empty_cache=False skips the flush
+        assert get_available_memory(mps, empty_cache=False) == 7 * gib
+        assert len(emptied) == 1
+
+        # High watermark ratio < 1 tightens mps_limit: 0.5 * 20 = 10 -> 10 - 6 = 4 -> * 0.5 = 2 GiB
+        monkeypatch.setenv("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.5")
+        assert get_available_memory(mps, empty_cache=False) == 2 * gib
+
+        # Host RAM tighter than Metal cap wins
+        monkeypatch.delenv("PYTORCH_MPS_HIGH_WATERMARK_RATIO", raising=False)
+        monkeypatch.setattr(torch.mps, "driver_allocated_memory", lambda: 6 * gib)
+        monkeypatch.setattr(utils_mod, "host_memory_available", lambda: 4 * gib)
+        assert get_available_memory(mps, empty_cache=False) == 2 * gib
+
+    def test_empty_device_cache_routes_cuda_and_mps(self, monkeypatch):
+        from fastfuncstuff.memory import empty_device_cache
+
+        calls = []
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("cuda"))
+        monkeypatch.setattr(torch.mps, "empty_cache", lambda: calls.append("mps"))
+        empty_device_cache(None)
+        empty_device_cache(torch.device("cpu"))
+        empty_device_cache(torch.device("cuda"))
+        empty_device_cache(torch.device("mps"))
+        assert calls == ["cuda", "mps"]
+
 
 class TestEstimateChunkSize:
     """Tests for estimate_chunk_size function."""

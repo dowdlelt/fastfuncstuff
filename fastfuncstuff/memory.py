@@ -210,6 +210,16 @@ def _reserved_and_allocated(device: torch.device) -> tuple[int, int]:
     )
 
 
+def empty_device_cache(device: torch.device | None) -> None:
+    """Release cached-but-unallocated allocator blocks on CUDA or MPS."""
+    if device is None:
+        return
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    elif device.type == "mps":
+        torch.mps.empty_cache()
+
+
 def get_available_memory(
     device: torch.device,
     safety_factor: float | None = None,
@@ -224,11 +234,11 @@ def get_available_memory(
         Target compute device
     safety_factor : float, optional
         Fraction of available memory to use (0 < safety_factor <= 1).
-        If None, uses config defaults (0.5 for GPU, 0.75 for CPU).
+        If None, uses config defaults (0.5 for GPU/MPS, 0.75 for CPU).
     empty_cache : bool, default True
-        Release the CUDA caching allocator's free blocks before measuring, so
-        the driver sees them as free. This forces a device sync and churns the
-        allocator, so hot paths that size a chunk on *every* call (e.g. the
+        Release the CUDA/MPS caching allocator's free blocks before measuring,
+        so the driver sees them as free. This forces a device sync and churns
+        the allocator, so hot paths that size a chunk on *every* call (e.g. the
         separable resampler) should pass ``False``; the figure stays correct
         either way, since cached-but-unallocated blocks are added back below.
 
@@ -239,10 +249,14 @@ def get_available_memory(
 
     Notes
     -----
-    - For GPU: free memory as the *driver* reports it (so memory held by other
+    - For CUDA: free memory as the *driver* reports it (so memory held by other
       processes on the card is excluded), plus this process's cached-but-
       unallocated blocks, times gpu_safety_factor (default 50%)
-    - For CPU and MPS: host RAM from ``utils.host_memory_available`` (psutil, capped by
+    - For MPS: minimum of Metal's working-set headroom (``recommended_max_memory``,
+      capped by ``PYTORCH_MPS_HIGH_WATERMARK_RATIO`` and ``FFS_MAX_RAM_GB``, minus
+      ``current_allocated_memory``) and host RAM headroom (``host_memory_available``
+      plus cached-but-unallocated Metal blocks), times gpu_safety_factor (50%)
+    - For CPU: host RAM from ``utils.host_memory_available`` (psutil, capped by
       a container memory limit and ``FFS_MAX_RAM_GB``), times cpu_safety_factor (75%)
     """
     config = get_memory_config()
@@ -267,9 +281,38 @@ def get_available_memory(
             return int(free * safety_factor)
         except Exception:
             return 2 * 1024**3
+    elif device.type == "mps":
+        from .utils import host_memory_available
+
+        if safety_factor is None:
+            safety_factor = config.gpu_safety_factor
+        try:
+            if empty_cache:
+                torch.mps.empty_cache()
+            rec_max = int(torch.mps.recommended_max_memory())
+            allocated = int(torch.mps.current_allocated_memory())
+            driver = int(torch.mps.driver_allocated_memory())
+            mps_limit = rec_max
+            wm = os.environ.get("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "").strip()
+            if wm:
+                try:
+                    ratio = float(wm)
+                    if 0.0 < ratio < 1.0:
+                        mps_limit = int(rec_max * ratio)
+                except ValueError:
+                    pass
+            cap_gb = os.environ.get("FFS_MAX_RAM_GB", "").strip()
+            if cap_gb:
+                try:
+                    mps_limit = min(mps_limit, int(float(cap_gb) * 1024**3))
+                except ValueError:
+                    pass
+            mps_free = max(0, mps_limit - allocated)
+            host_free = host_memory_available() + max(0, driver - allocated)
+            return int(min(mps_free, host_free) * safety_factor)
+        except Exception:
+            return int(host_memory_available() * safety_factor)
     else:
-        # CPU and MPS (unified memory) both draw on host RAM; the helper also honours
-        # a container's memory limit and the per-process FFS_MAX_RAM_GB budget.
         from .utils import host_memory_available
 
         if safety_factor is None:

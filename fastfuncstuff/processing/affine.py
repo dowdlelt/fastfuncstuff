@@ -31,10 +31,11 @@ from fastfuncstuff.memory import get_available_memory
 
 from .interp import _grid_sample_3d, _separable_resample_3d, wsinc5_resample_3d
 
-# Cache of constant homogeneous output-grid coordinates, keyed by
-# (shape, device, dtype).  The grid is rebuilt on every apply_affine call
-# otherwise, which dominates the per-iteration cost during optimization.
-_GRID_CACHE: dict[tuple, Tensor] = {}
+# Cache of the most recent homogeneous output-grid coordinates per (device, dtype).
+# Keeping one entry per (device, dtype) preserves 100% hits in fixed-shape
+# optimizer loops while preventing multi-hundred-MB grids from piling up across
+# pyramid rungs or datasets (bug-of-record: 895 MiB pinned on MPS in allineate).
+_GRID_CACHE: dict[tuple[torch.device, torch.dtype], tuple[tuple[int, int, int], Tensor]] = {}
 
 
 def _homogeneous_grid(
@@ -45,26 +46,28 @@ def _homogeneous_grid(
     Rows are (x, y, z, 1) in reshape(-1) (z, y, x) order.  Cached because the
     grid is constant across optimizer iterations; only the matrix changes.
     """
-    key = (tuple(shape), device, dtype)
-    coords = _GRID_CACHE.get(key)
-    if coords is None:
-        onz, ony, onx = shape
-        kk, jj, ii = torch.meshgrid(
-            torch.arange(onz, dtype=dtype, device=device),
-            torch.arange(ony, dtype=dtype, device=device),
-            torch.arange(onx, dtype=dtype, device=device),
-            indexing="ij",
-        )
-        coords = torch.stack(
-            [
-                ii.reshape(-1),
-                jj.reshape(-1),
-                kk.reshape(-1),
-                torch.ones(onz * ony * onx, device=device, dtype=dtype),
-            ],
-            dim=0,
-        )  # (4, N)
-        _GRID_CACHE[key] = coords
+    shape_t = tuple(shape)
+    key = (device, dtype)
+    entry = _GRID_CACHE.get(key)
+    if entry is not None and entry[0] == shape_t:
+        return entry[1]
+    onz, ony, onx = shape_t
+    kk, jj, ii = torch.meshgrid(
+        torch.arange(onz, dtype=dtype, device=device),
+        torch.arange(ony, dtype=dtype, device=device),
+        torch.arange(onx, dtype=dtype, device=device),
+        indexing="ij",
+    )
+    coords = torch.stack(
+        [
+            ii.reshape(-1),
+            jj.reshape(-1),
+            kk.reshape(-1),
+            torch.ones(onz * ony * onx, device=device, dtype=dtype),
+        ],
+        dim=0,
+    )  # (4, N)
+    _GRID_CACHE[key] = (shape_t, coords)
     return coords
 
 
@@ -521,7 +524,14 @@ def _slab_src_coords(
 
 
 def _z_slab_size(
-    onz: int, ony: int, onx: int, device: torch.device, dtype: torch.dtype, live_per_voxel: int
+    onz: int,
+    ony: int,
+    onx: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    live_per_voxel: int,
+    *,
+    empty_cache: bool = False,
 ) -> int:
     """How many output z-slices fit in the memory budget at once.
 
@@ -533,7 +543,7 @@ def _z_slab_size(
     itemsize = torch.empty((), dtype=dtype).element_size()
     per_z = max(ony * onx * live_per_voxel * itemsize, 1)
     try:
-        budget = get_available_memory(device)
+        budget = get_available_memory(device, empty_cache=empty_cache)
     except Exception:
         # Never let a memory probe be the thing that fails the resample.
         budget = 1 << 30
@@ -594,13 +604,28 @@ def apply_affine(
                 | (src_z < -0.5)
                 | (src_z > snz - 0.5)
             )
-            out[oob] = 0.0
+            # masked_fill_ avoids boolean fancy indexing's nonzero() int64 index
+            # tensor (624 MiB on a 313x320x320 partial-FOV volume on MPS).
+            out.masked_fill_(oob, 0.0)
         return out
 
     slab = _z_slab_size(onz, ony, onx, device, dtype, live_per_voxel=16)
     if slab >= onz:
-        # Whole-volume path: keeps the cached grid, which is what makes the
-        # thousands of calls in the optimizer loop cheap.
+        if zero_outside:
+            # One-shot prep/final resample: reuse an existing cached grid if one
+            # happens to match, otherwise avoid pinning a (4, N) grid for one call.
+            entry = _GRID_CACHE.get((device, dtype))
+            if entry is not None and entry[0] == (onz, ony, onx):
+                src_coords = matrix @ entry[1]
+                return _slab(
+                    src_coords[0].reshape(onz, ony, onx),
+                    src_coords[1].reshape(onz, ony, onx),
+                    src_coords[2].reshape(onz, ony, onx),
+                )
+            sx, sy, sz = _slab_src_coords(matrix, 0, onz, ony, onx, device, dtype)
+            return _slab(sx, sy, sz)
+        # Whole-volume optimizer path: keeps the cached grid, which is what makes
+        # the thousands of calls in the optimizer loop cheap.
         coords = _homogeneous_grid((onz, ony, onx), device, dtype)
         src_coords = matrix @ coords  # (4, N)
         return _slab(
@@ -655,12 +680,12 @@ def apply_affine_wsinc5(
             | (src_z < -0.5)
             | (src_z > snz - 0.5)
         )
-        out[oob] = 0.0
+        out.masked_fill_(oob, 0.0)
         return out
 
     # Higher per-voxel budget than the trilinear path: the 11-tap separable
     # resampler holds its own intermediates on top of the coordinate grids.
-    slab = _z_slab_size(onz, ony, onx, device, dtype, live_per_voxel=28)
+    slab = _z_slab_size(onz, ony, onx, device, dtype, live_per_voxel=28, empty_cache=True)
 
     if slab >= onz:
         sx, sy, sz = _slab_src_coords(matrix, 0, onz, ony, onx, device, dtype)
@@ -718,12 +743,12 @@ def apply_affine_interp(
                 | (src_z < -0.5)
                 | (src_z > snz - 0.5)
             )
-            out[oob] = 0.0
+            out.masked_fill_(oob, 0.0)
         return out
 
     # As in apply_affine_wsinc5: the separable multi-tap resamplers carry their
     # own intermediates on top of the coordinate grids.
-    slab = _z_slab_size(onz, ony, onx, device, dtype, live_per_voxel=28)
+    slab = _z_slab_size(onz, ony, onx, device, dtype, live_per_voxel=28, empty_cache=True)
 
     if slab >= onz:
         sx, sy, sz = _slab_src_coords(matrix, 0, onz, ony, onx, device, dtype)

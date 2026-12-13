@@ -447,6 +447,28 @@ class TestApplyAffineSlabChunking:
         slab = affine_mod._z_slab_size(640, 640, 640, torch.device("cpu"), torch.float32, 16)
         assert slab >= 1
 
+    def test_grid_cache_skips_one_shot_zero_outside_and_evicts_old_shapes(self):
+        """One-shot zero_outside resamples must not pin (4, N) grids, and
+        optimizer grids keep only the latest shape per (device, dtype)."""
+        from fastfuncstuff.processing import affine as affine_mod
+
+        affine_mod._GRID_CACHE.clear()
+        src = torch.ones(8, 8, 8, device=DEV)
+        m = torch.eye(4, device=DEV)
+
+        # zero_outside=True is the one-shot prep/final path: must not populate _GRID_CACHE.
+        out = affine_mod.apply_affine(src, m, (10, 10, 10), zero_outside=True)
+        assert out.shape == (10, 10, 10)
+        assert (out[9, 9, 9]).item() == 0.0
+        assert len(affine_mod._GRID_CACHE) == 0
+
+        # zero_outside=False populates one entry and replaces it when shape changes.
+        affine_mod.apply_affine(src, m, (8, 8, 8), zero_outside=False)
+        assert affine_mod._GRID_CACHE[(DEV, torch.float32)][0] == (8, 8, 8)
+        affine_mod.apply_affine(src, m, (9, 9, 9), zero_outside=False)
+        assert len(affine_mod._GRID_CACHE) == 1
+        assert affine_mod._GRID_CACHE[(DEV, torch.float32)][0] == (9, 9, 9)
+
 
 class TestInterpAutograd:
     """The optimizers (allineate/qwarp refine) backward through the resample."""

@@ -31,7 +31,7 @@ from scipy.optimize import minimize
 from torch import Tensor
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.memory import compute_registration_candidate_batch_size
+from fastfuncstuff.memory import compute_registration_candidate_batch_size, empty_device_cache
 from fastfuncstuff.utils import widest_float_dtype
 
 from . import cost_hist
@@ -4247,8 +4247,14 @@ def allineate(
         matrix, warped, info = _rescue_weak_start(
             base, source, config, base_header, source_header, matrix, warped, info
         )
+        dev = _align_device(base, config)
         if not _reanchor_wanted(config, info, base_header, source_header):
+            info.clear()
             return matrix, warped
+        # Drop the initial pass's score closure (which holds its full _GridSetup)
+        # before starting up to three additional alignment passes.
+        info.clear()
+        empty_device_cache(dev)
         from .affine import voxel_matrix_to_dicom
 
         voxdims = _voxdims_from_header(base_header)
@@ -4279,6 +4285,7 @@ def allineate(
             # Only keep a pass that scores better on ONE set of match points: each fit's
             # own cost sits on its own domain, and re-anchoring moves the domain.
             scores = pass_info["score"]([matrix, nxt]) if "score" in pass_info else None
+            pass_info.clear()
             # From a weak fit (no local correlation yet) a pass counts only if it climbs out
             # of the weak range and doubles: noise moves a wrong-cost fit 0.0172 -> 0.0175,
             # while a start far from the data that finds the real peak goes 0.04 -> 0.5.
@@ -4297,6 +4304,7 @@ def allineate(
                     )
                 break
             matrix, warped = nxt, nxt_warped
+            empty_device_cache(dev)
             if config.verb >= 1:
                 gain = f", yardstick {scores[0]:.4f} -> {scores[1]:.4f}" if scores else ""
                 print(f"  Re-anchor pass {k + 1}: source corners moved {moved:.2f} mm{gain}")
@@ -4325,7 +4333,9 @@ def _auto_lpa(base, source, config, base_header, source_header, matrix, warped, 
         print(f"  -cost auto: |local r| lpc fit {scores[0]:.4f}, lpa fit {scores[1]:.4f} "
               f"-> keeping {'lpa' if keep_lpa else 'lpc'}")  # fmt: skip
     if keep_lpa:
+        info.clear()
         return m2, w2, info2, replace(config, cost="auto-lpa")
+    info2.clear()
     return matrix, warped, info, config
 
 
@@ -4375,7 +4385,11 @@ def _rescue_weak_start(base, source, config, base_header, source_header, matrix,
             f"  Start rescue: {chosen} {scores[0]:.4f}, {other} {scores[1]:.4f} on a common "
             f"yardstick -> keeping the {other if keep_second else chosen} fit"
         )
-    return (m2, w2, info2) if keep_second else (matrix, warped, info)
+    if keep_second:
+        info.clear()
+        return m2, w2, info2
+    info2.clear()
+    return matrix, warped, info
 
 
 def _common_scores(
@@ -4767,9 +4781,8 @@ def _align(
             )
             if info is not None and config.cost.lower() == "auto":
                 info["coarse"] = (grid, [p.copy() for p in trial_params_list])
-            # Release the coarse pass's multi-GiB scratch blocks for other GPU jobs.
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
+            # Release the coarse pass's multi-GiB scratch blocks for other GPU/MPS jobs.
+            empty_device_cache(device)
     else:
         # Other costs: the split translation→rotation sweep on a downsampled grid.
         min_dim = min(base_opt.shape)
