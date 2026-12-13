@@ -2606,3 +2606,21 @@ def test_weak_slab_needs_evidence_to_switch_domains(monkeypatch, base_peak, expe
         skip_blur=True,
     )
     assert seen == ["source", "base", expected]
+
+
+def test_inverse_rescue_keeps_distinct_correlation_leaders():
+    from fastfuncstuff.processing.allineate import _rank_coarse_poses
+
+    poses = torch.eye(4).repeat(6, 1, 1)
+    poses[:, 0, 3] = torch.tensor([6, 5, 4, 3, 2, 7])
+    selected, score = _rank_coarse_poses(
+        torch.arange(6).float(),
+        poses,
+        4,
+        lambda batch: batch[:, 0, 3],
+        preserve_correlation=True,
+    )
+    # Both rankings want 5. Keep the next two correlation leaders instead of
+    # wasting a slot on a duplicate or letting the joint score evict both.
+    assert selected.tolist() == [5, 0, 4, 3]
+    assert score == 7

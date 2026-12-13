@@ -13,8 +13,7 @@ brain's middle, so the matching ``-partial_*`` flag limits cmass to the covered 
 (AFNI's own advice; see ``partial_axes``). Both tools fit rigid (``-rigid_body`` /
 ``-rigid``), as autoproc does; their 12-parameter default is not what anyone here aligns an
 EPI to its own T1 with. Its EPI-to-anatomy matrix is applied to the
-mean with wsinc5 on the T1 grid, as ffs writes its own output. ffs_allineate runs at its
-defaults apart from -rigid, since the defaults are what users get. Bare 3dAllineate is not run: EPI to
+mean with wsinc5 on the T1 grid, as ffs writes its own output. ffs_allineate runs rigid LPC, LPA and auto with the same source mask and interpolation. Bare 3dAllineate is not run: EPI to
 anatomy is align_epi_anat's job, not 3dAllineate's (it aligned 24 of 51 units here), so
 it measured misuse rather than AFNI.
 
@@ -79,11 +78,14 @@ from .base import (
 # shear (distortion is not affine), and autoproc's own EPI->anat step is -rigid. Both tools
 # default to a 12-parameter affine (align_epi_anat's -Allineate_opts carries -warp aff),
 # which let align_epi_anat scale Forest unit 662 by 1.13 to fit a slab.
-ARGS = ["-rigid", "-cost", "lpc", "-source_automask", "-final", "wsinc5"]
+FFS_ARMS = {
+    side: ["-rigid", "-cost", cost, "-source_automask", "-final", "wsinc5"]
+    for side, cost in (("ffs", "lpc"), ("ffs_lpa", "lpa"), ("ffs_auto", "auto"))
+}
+ARGS = FFS_ARMS["ffs"]
 # lpa (|local r|) as a second ffs arm: on contrast-free short-TR EPI lpc has no inverse
 # contrast to find and slid ds006947 slabs 23-72 mm off; lpa landed on the header pose (12-04).
 NIIMATH_LPC = ["-cost", "lpc", "-source_automask"]  # niimath on align_epi_anat's (and ffs's) cost
-ARGS_LPA = ["-rigid", "-cost", "lpa", "-source_automask", "-final", "wsinc5"]
 
 # align_epi_anat.py as afni_proc.py writes it (db_mod.py, align block) plus the options
 # its help recommends for EPI to anatomy; the -partial_* flag is added per unit.
@@ -293,15 +295,15 @@ class AllineateCheck(Check):
     reference = "AFNI align_epi_anat.py (lpc+ZZ -giant_move, -partial_* per unit)"
     ffs_only_ok = True
     report = ReportSpec(
-        summary="Mean EPI to the subject's stripped T1w, rigid: ffs_allineate -rigid against "
+        summary="Mean EPI to the subject's stripped T1w, rigid: ffs_allineate LPC, LPA and auto against "
         "align_epi_anat.py -rigid_body (lpc+ZZ -giant_move, -partial_* where the EPI covers part "
         "of the brain).",
         tools={"ref": "align_epi_anat.py", "niimath": "niimath -allineate",
-               "niimath_lpc": "niimath -allineate -cost lpc", "ffs": "ffs_allineate",
-               "ffs_lpa": "ffs_allineate -cost lpa", "header": "headers (no fit)"},
+               "niimath_lpc": "niimath -allineate -cost lpc", "ffs": "ffs_allineate -cost lpc",
+               "ffs_auto": "ffs_allineate -cost auto", "ffs_lpa": "ffs_allineate -cost lpa", "header": "headers (no fit)"},
         timing={"ref": "align_epi_anat.py", "ref_niimath": "niimath -allineate",
-                "ref_niimath_lpc": "niimath -allineate -cost lpc", "ffs": "ffs_allineate",
-                "ffs_lpa": "ffs_allineate -cost lpa"},
+                "ref_niimath_lpc": "niimath -allineate -cost lpc", "ffs": "ffs_allineate -cost lpc",
+                "ffs_auto": "ffs_allineate -cost auto", "ffs_lpa": "ffs_allineate -cost lpa"},
         references=("ref", "niimath", "ref_niimath", "niimath_lpc", "ref_niimath_lpc", "header"),
         metrics=(
             Metric("truth.aligned_{tool}", "Aligned (tissue judge)", better="higher", kind="rate",
@@ -326,16 +328,20 @@ class AllineateCheck(Check):
                    better="lower", line=2.0, line_label="2 mm", log=True,
                    note="RMS distance between the two affines over the T1's brain voxels, "
                    "restricted to units where align_epi_anat passed the tissue judge.", headline=True),
+            Metric("reference.affine_rms_auto_when_ref_aligned_mm",
+                   "Auto vs align_epi_anat (ref aligned), RMS displacement (mm)",
+                   better="lower", line=2.0, line_label="2 mm", log=True),
             Metric("reference.affine_rms_mm", "ffs vs align_epi_anat, RMS displacement (mm)",
                    better="none", log=True,
                    note="Context only: RMS distance across all units including ref failures."),
         ),
-        speedup=(("ffs", "ref"), ("ffs", "ref_niimath"), ("ffs", "ref_niimath_lpc"), ("ffs_lpa", "ref")),
+        speedup=(("ffs", "ref"), ("ffs", "ref_niimath"), ("ffs", "ref_niimath_lpc"), ("ffs_lpa", "ref"), ("ffs_auto", "ref")),
         difficulty=("data.epi_extent_min_mm", "EPI extent along its thinnest axis (mm)"),
         code=("fastfuncstuff.cli.allineate", "fastfuncstuff.benchmark.checks.allineate"),
         since="233a9541",  # -cost lpc+ZZ back to lpc,
         judged=(
             ("truth.aligned_{tool}", "ffs", "ref", 0.0),
+            ("truth.aligned_{tool}", "ffs_auto", "ref", 0.0),
         ),
     )  # fmt: skip
 
@@ -414,7 +420,7 @@ class AllineateCheck(Check):
                    "-no_invwarp", "-device", device], work, log, timeout_s=1800)  # fmt: skip
 
         threads = cpu_threads()
-        out = {s: work / s for s in ("ref", "ffs")}
+        out = {s: work / s for s in ("ref", *FFS_ARMS)}
         for d in out.values():
             d.mkdir(exist_ok=True)
 
@@ -453,22 +459,21 @@ class AllineateCheck(Check):
                 "tool": "align_epi_anat.py", "version": afni_version("3dAllineate"),
                 "args": aea_args, "apply": "3dAllineate -1Dmatrix_apply -final wsinc5",
             }  # fmt: skip
-        t = timed(
-            ["ffs_allineate", "-base", str(brain), "-source", str(mean),
-             "-prefix", str(out["ffs"] / "al.nii.gz"),
-             "-1Dmatrix_save", str(out["ffs"] / "al.aff12.1D"), *ARGS, "-device", device],
-            work, log, timeout_s=self.timeout_s,
-        )  # fmt: skip
-        res.timings.append(("ffs", device.split(",")[0], t, ffs_threads(device)))
-        out["ffs_lpa"] = work / "ffs_lpa"
-        out["ffs_lpa"].mkdir(exist_ok=True)
-        t = timed(
-            ["ffs_allineate", "-base", str(brain), "-source", str(mean),
-             "-prefix", str(out["ffs_lpa"] / "al.nii.gz"),
-             "-1Dmatrix_save", str(out["ffs_lpa"] / "al.aff12.1D"), *ARGS_LPA, "-device", device],
-            work, log, timeout_s=self.timeout_s,
-        )  # fmt: skip
-        res.timings.append(("ffs_lpa", device.split(",")[0], t, ffs_threads(device)))
+        version = ffs_version()
+        for side, args in FFS_ARMS.items():
+            t = timed(
+                ["ffs_allineate", "-base", str(brain), "-source", str(mean),
+                 "-prefix", str(out[side] / "al.nii.gz"),
+                 "-1Dmatrix_save", str(out[side] / "al.aff12.1D"), *args, "-device", device],
+                work, log, timeout_s=self.timeout_s,
+            )  # fmt: skip
+            res.timings.append((side, device.split(",")[0], t, ffs_threads(device)))
+            res.provenance[side] = {
+                "tool": "ffs_allineate",
+                **version,
+                "args": args,
+                "device": device,
+            }
 
         # the headers' own pose, scored like a tool
         from nibabel.processing import resample_from_to
@@ -478,16 +483,16 @@ class AllineateCheck(Check):
         write_aff12(out["header"] / "al.aff12.1D", header_aff12(b.affine, e.affine))
         nib.save(resample_from_to(e, b, order=1), str(out["header"] / "al.nii.gz"))
 
-        al = {s: out[s] / "al.nii.gz" for s in ("ref", "ffs", "ffs_lpa", "header")}
+        al = {s: out[s] / "al.nii.gz" for s in ("ref", *FFS_ARMS, "header")}
         arm_sides = (
             self._run_arms(brain, mean, work, log, res, threads) if self.with_reference else {}
         )
         for s, d in arm_sides.items():
             out[s], al[s] = d, d / "al.nii"
         sides = (
-            ("ref", "ffs", "ffs_lpa", "header", *arm_sides)
+            ("ref", *FFS_ARMS, "header", *arm_sides)
             if self.with_reference
-            else ("ffs", "ffs_lpa", "header")
+            else (*FFS_ARMS, "header")
         )
         ijk = np.argwhere(mask)[:: max(1, int(mask.sum() // 200000))]
         ras = apply_affine(b.affine, ijk)
@@ -515,6 +520,8 @@ class AllineateCheck(Check):
                     "scale_ref": float(abs(np.linalg.det(m_ref[:3, :3])) ** (1 / 3)),
                 }
             )
+            ref_metrics["affine_rms_auto_mm"] = rms_displacement(m_ref, mats["ffs_auto"], rai)
+            ref_metrics["aligned_r_auto"] = float(np.corrcoef(x, imgs["ffs_auto"][mask])[0, 1])
             for s in arm_sides:
                 ref_metrics[f"affine_rms_vs_ref_{s}"] = rms_displacement(m_ref, mats[s], rai)
                 ref_metrics[f"affine_rms_vs_ffs_{s}"] = rms_displacement(m_ffs, mats[s], rai)
@@ -570,20 +577,17 @@ class AllineateCheck(Check):
             )
         res.metrics["truth"] = truth
         if self.with_reference:
-            res.metrics["reference"]["affine_rms_when_ref_aligned_mm"] = (
-                res.metrics["reference"]["affine_rms_mm"]
-                if truth["aligned_ref"] > 0.5
-                else float("nan")
-            )
+            for suffix in ("", "_auto"):
+                ref_metrics[f"affine_rms{suffix}_when_ref_aligned_mm"] = (
+                    ref_metrics[f"affine_rms{suffix}_mm"]
+                    if truth["aligned_ref"] > 0.5
+                    else float("nan")
+                )
         res.artifacts += [(out[s] / "allcost.txt", "keep") for s in sides]
         res.artifacts += [(al[s], "regenerable") for s in sides]
         res.artifacts += [(out[s] / "al.aff12.1D", "keep") for s in sides]
         res.artifacts += [(mean, "keep"), (log, "keep")]
         res.artifacts += [(f, "regenerable") for f in sorted(seg.parent.glob("*.nii.gz"))]
-        res.provenance["ffs"] = {"tool": "ffs_allineate", **ffs_version(), "args": ARGS,
-                                 "device": device}  # fmt: skip
-        res.provenance["ffs_lpa"] = {"tool": "ffs_allineate", **ffs_version(), "args": ARGS_LPA,
-                                     "device": device}  # fmt: skip
         res.provenance["inputs_prep"] = {
             "epi": "3dTstat -mean",
             "t1": "ffs_segment -brain (bias-corrected, GM+WM+CSF > 0.95)",

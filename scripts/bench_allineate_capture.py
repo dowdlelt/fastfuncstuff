@@ -13,15 +13,19 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from scipy.ndimage import affine_transform
+from scipy.ndimage import affine_transform, distance_transform_edt
+from scipy.optimize import minimize
 from scipy.spatial.transform import Rotation
 
 from fastfuncstuff.benchmark.checks.allineate import rms_displacement
 from fastfuncstuff.cli.allineate import build_align_config, parse_args
 from fastfuncstuff.cli_help import FfsArgumentParser
 from fastfuncstuff.cli_utils import add_device_arg, setup_device
+from fastfuncstuff.processing.affine import apply_affine
 from fastfuncstuff.processing.allineate import allineate
+from fastfuncstuff.processing.bbr import ngf_eta
 from fastfuncstuff.processing.io import load_image
+from fastfuncstuff.processing.metrics import _grad3, ngf_volume_cost
 from fastfuncstuff.utils import REGISTRATION_TF32
 
 # Translation norm in mm, rotation angle in degrees, fractional source z extent.
@@ -62,7 +66,15 @@ def challenge(volume, affine, case, contrast, seed):
         invert = tissue.clone()
         if contrast == "mixed":
             invert[..., : src.shape[-1] // 2] = False
-        src[invert] = inverted[invert]
+        if contrast == "interior":
+            # Keep the outer 3 mm and blend through the next 6 mm to avoid
+            # creating a sharp synthetic interface for gradient-based scores.
+            spacing = np.linalg.norm(affine[:3, :3], axis=0)[::-1]
+            depth = distance_transform_edt(tissue.numpy(), sampling=spacing)
+            blend = torch.from_numpy(np.clip((depth - 3) / 6, 0, 1)).to(src)
+            src.lerp_(inverted, blend)
+        else:
+            src[invert] = inverted[invert]
     points = tissue.nonzero().flip(1).numpy().astype(float)
     if angle or mm:
         truth = np.linalg.solve(native, error @ affine)
@@ -78,20 +90,62 @@ def challenge(volume, affine, case, contrast, seed):
     return torch.from_numpy(moving), native, truth, points[valid]
 
 
+def polish_ngf(base, source, affine, initial):
+    """CPU experiment: bounded rigid correction about the base centre in world space."""
+    centre = affine[:3, :3] @ ((np.array(base.shape[::-1]) - 1) / 2) + affine[:3, 3]
+    best = (float("inf"), initial)
+    eta = ngf_eta(_grad3(base))
+
+    def objective(p):
+        nonlocal best
+        delta = np.eye(4)
+        delta[:3, :3] = Rotation.from_rotvec(np.deg2rad(p[3:])).as_matrix()
+        delta[:3, 3] = centre - delta[:3, :3] @ centre + p[:3]
+        pull = initial @ np.linalg.solve(affine, delta @ affine)
+        warped = apply_affine(
+            source, torch.as_tensor(pull).to(source), tuple(base.shape), zero_outside=True
+        )
+        value = float(ngf_volume_cost(base, warped, eta=eta))
+        if value < best[0]:
+            best = (value, pull)
+        return value
+
+    minimize(
+        objective,
+        np.zeros(6),
+        method="L-BFGS-B",
+        bounds=[(-5, 5)] * 6,
+        options={"eps": 0.01, "maxiter": 15, "maxls": 5},
+    )
+    return best[1]
+
+
 def main():
     parser = FfsArgumentParser(description=__doc__)
     parser.add_argument("-input", type=Path, required=True)
     parser.add_argument("-case", choices=list(CASES), nargs="+", default=list(CASES))
     parser.add_argument(
-        "-contrast", choices=["same", "inverse", "mixed"], nargs="+", default=["same"]
+        "-contrast", choices=["same", "inverse", "mixed", "interior"], nargs="+", default=["same"]
     )
     parser.add_argument("-cost", nargs="+", default=["auto"])
     parser.add_argument("-seed", type=int, nargs="+", default=[42])
     parser.add_argument("-n_rot", type=int)
+    parser.add_argument(
+        "-judge_ngf",
+        action="store_true",
+        help="Score aligned images by gradient orientation outside the fit timer",
+    )
+    parser.add_argument(
+        "-probe_ngf",
+        action="store_true",
+        help="Measure a separate CPU-only NGF polish after fitting",
+    )
     parser.add_argument("-verbose", action="store_true")
     add_device_arg(parser)
     args = parser.parse_args()
     dev = setup_device(args.device, tf32=REGISTRATION_TF32)
+    if args.probe_ngf and dev.type != "cpu":
+        parser.error("-probe_ngf requires -device cpu")
     base, header = load_image(args.input)
     if base.ndim != 3:
         raise ValueError("Supply a 3-D reference")
@@ -111,6 +165,16 @@ def main():
                     if dev.type != "cpu":
                         torch.accelerator.synchronize(dev)
                     elapsed = time.perf_counter() - t0
+                    extra = {}
+                    if args.probe_ngf:
+                        start = time.perf_counter()
+                        polished = polish_ngf(base, src, header["affine"], matrix)
+                        extra["polish_seconds"] = time.perf_counter() - start
+                        extra["polish_mm"] = rms_displacement(
+                            native @ polished, native @ truth, pts
+                        )
+                    if args.judge_ngf:
+                        extra["ngf"] = float(ngf_volume_cost(base.to(out), out))
                     after = rms_displacement(native @ matrix, native @ truth, pts)
                     print(
                         json.dumps(
@@ -125,6 +189,7 @@ def main():
                                 before_mm=before,
                                 after_mm=after,
                                 seconds=elapsed,
+                                **extra,
                             )
                         ),
                         flush=True,

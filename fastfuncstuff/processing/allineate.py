@@ -1659,7 +1659,12 @@ def _cmass_translation(base: Tensor, source: Tensor, grid_matrix: Tensor | None 
 
 @torch.no_grad()
 def _rank_coarse_poses(
-    costs: Tensor, matrices: Tensor, nkeep: int, joint: Callable[[Tensor], Tensor] | None
+    costs: Tensor,
+    matrices: Tensor,
+    nkeep: int,
+    joint: Callable[[Tensor], Tensor] | None,
+    *,
+    preserve_correlation: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Return original seed indices and the winning score on the deciding objective."""
     if joint is None:
@@ -1670,6 +1675,14 @@ def _rank_coarse_poses(
     # with the actual joint objective before spending any optimizer steps.
     pool = costs.topk(min(costs.numel(), 12 * nkeep)).indices
     values, local = joint(matrices[pool]).topk(nkeep)
+    # On a second start, hedge against the joint score discarding a good
+    # inverse basin. Fill the remaining slots in correlation order, without
+    # duplicating poses or increasing the polish budget.
+    if preserve_correlation and nkeep >= 2:
+        leaders = local[: nkeep - nkeep // 2]
+        order = torch.arange(pool.numel(), device=pool.device)
+        order[leaders] = pool.numel()
+        local = torch.cat((leaders, order.topk(nkeep // 2, largest=False).indices))
     return pool[local], values[0]
 
 
@@ -1844,7 +1857,15 @@ def _coarse_search_joint(
     # Many placements of a small slab have complete coverage. Preserve
     # correlation leaders there and let overlap guide the continuous polish.
     rerank = config.cost.lower().startswith("auto") and not ctx.small_source
-    top, best_score = _rank_coarse_poses(costs, matrices, nkeep, coarse_cost if rerank else None)
+    top, best_score = _rank_coarse_poses(
+        costs,
+        matrices,
+        nkeep,
+        coarse_cost if rerank else None,
+        preserve_correlation=config.cost == "auto-lpc"
+        and config.force_start == "headers"
+        and config.dof == "rigid",
+    )
     selected = seeds[top].cpu().numpy()
     movie = _movie.get()
     if movie is not None:
