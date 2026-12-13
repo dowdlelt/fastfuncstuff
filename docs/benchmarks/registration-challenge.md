@@ -72,3 +72,31 @@ The optional probe uses the existing dense normalized gradient fields (NGF) metr
 The inverse rows were measured before caching the fixed reference gradient scale. The full and slab interior cases reproduced after caching. These synthetic pairs share texture even after inversion. Test real independent acquisitions, noise, anisotropic resolution and FOV boundaries before enabling any automatic NGF correction. Dense voxel gradients and zero-padded slab edges may bias the result.
 
 The eight medium and large inverse and mixed CPU controls on ds000210 and ds001168 from [Linux validation](linux-reg-and-stats.md) remained within 3 mm after the rescue change (worst 1.037 mm). No NGF correction was used for these controls.
+
+## Real EPI to T1 replay, 13 December 2026
+
+**Keep the NGF step experimental.** On the ten pairs where AFNI passed the existing tissue checks, auto passed all ten. The median RMS distance to AFNI was 0.883 mm for auto, 0.972 mm for archived LPC and 1.125 mm after NGF. Nine of ten moved farther from AFNI under NGF. Agreement with AFNI is a comparison, not ground truth. Positive WM boundary fraction improved on six of ten and median contrast improved on five. In ds001168 the fraction dropped from 80.2% to 66.3% and contrast from 0.168 to 0.088, despite both poses passing. A pass alone misses this regression.
+
+[Replay script](../../scripts/bench_allineate_real.py) at f1d487ce. Use the existing benchmark EPI means, stripped T1, mask, WM posterior and saved matrices. Run with `-device cuda,0 -prepared /path/to/prepared /path/to/units/allineate/dataset/unit...`. If stripped inputs were pruned, reproduce the logged ffs_segment command into the alternate root under dataset/unit/seg, keeping the same T1. The script runs rigid auto with source automasking and evaluates all poses using wsinc5 and the benchmark tissue functions. The archived LPC column uses stored fits from earlier revisions. In particular HiHiFaces 434 has an old failed fit on disk. A [recent explicit LPC rerun](linux-reg-and-stats.md) was 0.308 mm there.
+
+Rows 1–8 came from the main units directory. The first two had prepared inputs. Six segmentations were regenerated using the logged inputs and TPM on CUDA. The last three came from hostsets/epyc17s-submit-1212, with the same ds000031 session 001 T1 as unit003327. These four ds000031 sessions are repeated observations. An additional ds004440 unit003724 was excluded because the epyc4-20261127 archive had an empty brain mask and WM map. The replay now rejects empty maps. No reserved ds000117 data was used.
+
+RMS distances are in mm. WM is the percentage of valid GM/WM boundary points with brighter GM. The existing checks require more than 60% positive and over 70% of bright EPI inside the dilated brain.
+
+| Unit | LPC mm | Auto mm | NGF mm | AFNI WM | LPC WM | Auto WM | NGF WM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ds002603 unit000309 | 0.375 | 0.386 | 0.758 | 70.6 | 70.2 | 70.2 | 69.6 |
+| HiHiFaces unit000434 | 31.606 | 0.340 | 0.398 | 66.7 | 52.1 | 66.6 | 66.7 |
+| ds000030 unit003281 | 0.826 | 0.826 | 1.263 | 72.9 | 73.7 | 73.7 | 73.8 |
+| ds000031 unit003327 | 1.062 | 1.018 | 1.115 | 76.5 | 77.9 | 78.2 | 78.0 |
+| ds000210 unit003387 | 29.193 | 18.571 | 18.280 | 51.1 | 53.8 | 49.0 | 50.4 |
+| ds001168 unit003447 | 0.123 | 0.121 | 2.659 | 80.4 | 80.2 | 80.2 | 66.3 |
+| Forest unit000664 | 1.314 | 1.221 | 1.223 | 70.4 | 70.8 | 70.2 | 67.8 |
+| HiHiFaces unit000433 | 0.577 | 0.135 | 0.366 | 70.3 | 71.0 | 70.9 | 71.2 |
+| ds000031 unit003328 | 0.900 | 0.939 | 1.235 | 75.7 | 74.8 | 75.1 | 75.9 |
+| ds000031 unit003333 | 1.143 | 1.117 | 1.022 | 76.3 | 74.8 | 75.0 | 77.1 |
+| ds000031 unit003335 | 1.044 | 1.133 | 1.136 | 75.5 | 72.1 | 72.4 | 76.7 |
+
+The RTX 5070 Ti probe uses the existing dense NGF metric with 32 Adam steps on a roughly 2 mm reference lattice, rotating about the reference centre in physical units. Keep the lowest objective including the initial pose. Median additional time was 0.40 s across all 11 pairs. Timings include some concurrent activity. This is a different optimizer and lattice from the synthetic CPU probe. Both the synthetic texture match and the tissue contrast assumption limit generalization.
+
+Visual review favoured auto over NGF on ds001168. This is a separate observation from the WM scores. For ds000210 neither AFNI nor auto passed the WM check. Further rigid CUDA fits on those same inputs yielded 47.7% positive for LPC+ZZ, 48.5% for LPA+ZZ, 49.6% for NMI and 50.0% for MI. Treat this unit as unresolved. Inspect the acquisition contrast and anatomy before attributing the disagreement to registration or changing the judge.
