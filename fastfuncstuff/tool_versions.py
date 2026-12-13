@@ -33,7 +33,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_decompose": "2.0.0",  # 2.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_deconvolve": "2.0.0",  # 1.0.1: LORO -cv_metric corr/corr2/sse scored as COD; 2.0: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_denoisatorial": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_denoise": "4.0.3",  # 4.0: short runs lost 2 directions to zero-padded drift before PCA; no TF32 on CUDA; 4.0.3: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
+    "ffs_denoise": "4.0.4",  # 4.0.4: stream single-trial PC scoring in voxel batches
     "ffs_design_spec": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.1",  # 1.1.1: guard nuisance SVD on long censored passbands. 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
@@ -77,7 +77,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_rbr": "1.0.0",
     "ffs_reml": "2.1.2",  # 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
     "ffs_ridge": "4.0.0",  # 4.0.0: truncate numerical null directions in fractional ridge
-    "ffs_single": "4.0.0",  # 4.0.0: fractional ridge rank fix in ffs_ridge 4.0
+    "ffs_single": "4.0.1",  # 4.0.1: bounded PC scoring in ffs_denoise
     "ffs_sauna": "1.0.0",
     "ffs_segment": "2.0.0",  # 2.0: fused EM/PCG/warp prior (tissue maps r>=0.99993, warp <=0.0046 mm)
     "ffs_simulate": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)

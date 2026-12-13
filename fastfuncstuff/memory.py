@@ -2269,6 +2269,13 @@ def estimate_chunk_size(
         bytes_per_voxel = bytes_per_voxel_arma_gls(
             n_timepoints, n_regressors, has_glts=n_trials > 1
         )
+    elif operation == "single_trial_pc_cv":
+        # All PC counts share a voxel batch. Allow for the host beta stack,
+        # its normalized copy, device upload, squared betas and fold gathers.
+        # SSE also accumulates sums and squares on a dense run x condition grid.
+        # n_regressors counts conditions, n_designs counts candidate PC counts.
+        bytes_per_voxel = bytes_per_voxel_glm(n_timepoints, n_trials)
+        bytes_per_voxel += 4 * n_designs * (8 * n_trials + 4 * n_runs * n_regressors)
     elif operation == "ridge_cv":
         bytes_per_voxel = bytes_per_voxel_ridge_cv(n_timepoints, n_regressors, n_fractions)
     elif operation == "slicetime":
@@ -2288,6 +2295,9 @@ def estimate_chunk_size(
 
     # Get available memory (uses config defaults if safety_factor is None)
     available_bytes = get_available_memory(device, safety_factor, empty_cache=empty_cache)
+    if operation == "single_trial_pc_cv" and device.type == "cuda":
+        # The pinned beta stack and normalized copy live in host RAM.
+        available_bytes = min(available_bytes, get_available_memory(torch.device("cpu")))
 
     # Estimate chunk size based on memory
     if bytes_per_voxel > 0:

@@ -2934,7 +2934,6 @@ def main():
             generate_cv_splits,
             metric_higher_is_better,
             project_out_nuisance_per_run,
-            single_trial_cv_helper,
         )
 
         print()
@@ -3333,85 +3332,27 @@ def main():
             # held-out trial betas against same-condition training-run betas.
             print("  Scoring in single-trial beta space (-cv_design single)")
 
-            # Determine n_trials from the design
-            n_trials_st = n_trial_cols  # stim vector columns are not trials
+            from fastfuncstuff.glm.nested_nuisance import score_single_trial_pcs
 
-            # Collect all betas: (n_pc_counts, n_voxels, n_trials) on CPU
-            all_st_betas = torch.zeros(n_pc_counts, n_voxels_st, n_trials_st)
-
-            # Every PC count's single-trial betas. The nuisance sets are nested (one more
-            # component per run each count), so they come from one fit per HRF group plus
-            # rank-one updates (glm/nested_nuisance.py); an ill-conditioned design falls
-            # back to refitting each count.
-            from fastfuncstuff.glm.nested_nuisance import betas_over_nested_nuisance
-
-            def _refit(n_pcs: int, design_2d: torch.Tensor, rows) -> torch.Tensor:
-                blocks = []
-                for run_idx in range(n_runs):
-                    run_nuisance = nuisance_per_run[run_idx]
-                    if n_pcs > 0:
-                        # PCs live with the data (host memory when it does not fit
-                        # the card); the drift block is built on the compute device.
-                        pcs = noise_pcs_per_run[run_idx][:, :n_pcs].to(run_nuisance.device)
-                        run_nuisance = torch.cat([run_nuisance, pcs], dim=1)
-                    blocks.append(run_nuisance)
-                full_design = torch.cat([design_2d, torch.block_diag(*blocks)], dim=1)
-                glm_results = fit_glm(
-                    cv_data if rows is None else cv_data[rows],
-                    full_design,
-                    tr=args.tr,
-                    max_poly_degree=-1,  # block-diag nuisance already has per-run constants
-                    device=device,
-                    verbose=False,
-                    task_indices=list(range(design_2d.shape[1])),  # trials + stim vectors
-                )
-                assert glm_results.betas is not None  # set by fit_glm above
-                return glm_results.betas[:, :n_trials_st].cpu()
-
-            groups = (
-                [(st_design[h], hrf_indices_dev == h) for h in unique_hrfs]
-                if per_voxel_st
-                else [(st_design, None)]
-            )
-            n_refit = 0
-            for design_2d, rows in tqdm(
-                groups, desc="  Fitting PC counts", disable=not args.verb >= 1
-            ):
-                betas = betas_over_nested_nuisance(
-                    cv_data if rows is None else cv_data[rows],
-                    design_2d,
-                    nuisance_per_run,
-                    noise_pcs_per_run,
-                    run_starts,
-                    n_pc_counts,
-                    n_trials_st,
-                    device=device,
-                )
-                if betas is None:
-                    n_refit += 1
-                    betas = torch.stack([_refit(n, design_2d, rows) for n in range(n_pc_counts)])
-                if rows is None:
-                    all_st_betas[:] = betas
-                else:
-                    all_st_betas[:, rows.cpu()] = betas
-            if n_refit:
-                print(f"  {n_refit} HRF group(s) refit per count (ill-conditioned design)")
-
-            # Batch beta-space CV across all PC counts at once
-            print("  Computing beta-space CV R² for all PC counts (batch)...")
-            xval = single_trial_cv_helper(
-                all_st_betas,
+            r2_maps_st, n_refit = score_single_trial_pcs(
+                cv_data,
+                st_design,
+                nuisance_per_run,
+                noise_pcs_per_run,
+                run_starts,
+                n_pc_counts,
                 trial_cond_ids,
                 trial_run_ids,
                 cv_splits,
+                hrf_indices=hrf_indices_dev if per_voxel_st else None,
+                tr=args.tr,
                 metric=args.cv_metric,
                 zscore_by_run=args.zscore_by_run,
-                reference_variant_idx=0,  # 0 PCs = unregularized baseline for z-score stats
                 device=device,
-                verbose=False,
+                verbose=args.verb >= 1,
             )
-            r2_maps_st = xval["r2"].T.cpu()  # (n_voxels, n_pc_counts)
-            del all_st_betas
+            if n_refit:
+                print(f"  {n_refit} HRF group(s) refit per count (ill-conditioned design)")
         else:
             # Condition-level timeseries CV.  The PC count is a property of the
             # noise, not of the task parcellation, so it can be learned from the
