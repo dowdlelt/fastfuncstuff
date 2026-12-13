@@ -16,7 +16,12 @@ end
 assert(isfile(fullfile(apdir, 'analyzePRF.m')), ...
        'Set ANALYZEPRF_DIR to the folder containing analyzePRF.m (tried %s)', apdir);
 addpath(genpath(apdir));
-assert(strncmp(which('posrect'), apdir, numel(apdir)), 'posrect shadowed: %s', which('posrect'));
+% MATLAB resolves symlinks in which() (e.g. ~/Dropbox -> Library/CloudStorage/Dropbox).
+posrect_path = which('posrect');
+assert(~isempty(posrect_path) && ...
+       strcmp(char(java.io.File(posrect_path).getCanonicalPath()), ...
+              char(java.io.File(fullfile(apdir, 'utilities', 'posrect.m')).getCanonicalPath())), ...
+       'posrect shadowed: %s', posrect_path);
 in = load(infile);
 nruns = numel(in.data);
 stim = cellfun(@double, in.stimulus(:)', 'UniformOutput', false);

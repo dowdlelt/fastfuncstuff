@@ -19,6 +19,48 @@ from fastfuncstuff.benchmark.checks.pyrf import (
 )
 
 
+def test_matlab_driver_accepts_symlink_and_rejects_shadow(tmp_path):
+    import os
+    import subprocess
+
+    from fastfuncstuff.benchmark.checks.pyrf import DRIVER_M
+
+    matlab = os.environ.get("FFS_MATLAB")
+    if not matlab:
+        pytest.skip("set FFS_MATLAB to exercise the MATLAB path guard")
+    toolbox = tmp_path / "analyzePRF"
+    (toolbox / "utilities").mkdir(parents=True)
+    (toolbox / "analyzePRF.m").touch()
+    (toolbox / "utilities/posrect.m").write_text("function y=posrect(x)\ny=x;\nend\n")
+    alias = tmp_path / "alias"
+    alias.symlink_to(toolbox, target_is_directory=True)
+    # Stop at load(), before the driver can launch a parallel pool.
+    (tmp_path / "check_paths.m").write_text("""
+        addpath(getenv('DRIVER_DIR'));
+        try
+            run_analyzeprf('missing_sentinel.mat', 'unused.mat', 1);
+            error('Expected a missing input');
+        catch err
+            assert(contains(err.message, 'missing_sentinel.mat'), err.message);
+        end
+        copyfile(which('posrect'), fullfile(pwd, 'posrect.m'));
+        rehash;
+        try
+            run_analyzeprf('missing_sentinel.mat', 'unused.mat', 1);
+            error('Expected a shadowing error');
+        catch err
+            assert(contains(err.message, 'posrect shadowed:'), err.message);
+        end
+    """)
+    subprocess.run(
+        [matlab, "-singleCompThread", "-batch", "check_paths"],
+        cwd=tmp_path,
+        env={**os.environ, "ANALYZEPRF_DIR": str(alias), "DRIVER_DIR": str(DRIVER_M.parent)},
+        check=True,
+        timeout=90,
+    )
+
+
 def _bar_apertures(size=24, frames=40, n_runs=2):
     """Different sweeps per run (horizontal, then vertical bars), as in ds004496."""
     runs = []
