@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from scipy.ndimage import affine_transform
+from scipy.ndimage import affine_transform, distance_transform_edt
 from scipy.spatial.transform import Rotation
 
 from fastfuncstuff.benchmark.checks.allineate import rms_displacement
@@ -22,6 +22,7 @@ from fastfuncstuff.cli_help import FfsArgumentParser
 from fastfuncstuff.cli_utils import add_device_arg, setup_device
 from fastfuncstuff.processing.allineate import allineate
 from fastfuncstuff.processing.io import load_image
+from fastfuncstuff.processing.metrics import ngf_volume_cost
 from fastfuncstuff.utils import REGISTRATION_TF32
 
 # Translation norm in mm, rotation angle in degrees, fractional source z extent.
@@ -62,7 +63,15 @@ def challenge(volume, affine, case, contrast, seed):
         invert = tissue.clone()
         if contrast == "mixed":
             invert[..., : src.shape[-1] // 2] = False
-        src[invert] = inverted[invert]
+        if contrast == "interior":
+            # Keep the outer 3 mm and blend through the next 6 mm to avoid
+            # creating a sharp synthetic interface for gradient-based scores.
+            spacing = np.linalg.norm(affine[:3, :3], axis=0)[::-1]
+            depth = distance_transform_edt(tissue.numpy(), sampling=spacing)
+            blend = torch.from_numpy(np.clip((depth - 3) / 6, 0, 1)).to(src)
+            src.lerp_(inverted, blend)
+        else:
+            src[invert] = inverted[invert]
     points = tissue.nonzero().flip(1).numpy().astype(float)
     if angle or mm:
         truth = np.linalg.solve(native, error @ affine)
@@ -83,11 +92,16 @@ def main():
     parser.add_argument("-input", type=Path, required=True)
     parser.add_argument("-case", choices=list(CASES), nargs="+", default=list(CASES))
     parser.add_argument(
-        "-contrast", choices=["same", "inverse", "mixed"], nargs="+", default=["same"]
+        "-contrast", choices=["same", "inverse", "mixed", "interior"], nargs="+", default=["same"]
     )
     parser.add_argument("-cost", nargs="+", default=["auto"])
     parser.add_argument("-seed", type=int, nargs="+", default=[42])
     parser.add_argument("-n_rot", type=int)
+    parser.add_argument(
+        "-judge_ngf",
+        action="store_true",
+        help="Score aligned images by gradient orientation outside the fit timer",
+    )
     parser.add_argument("-verbose", action="store_true")
     add_device_arg(parser)
     args = parser.parse_args()
@@ -111,6 +125,9 @@ def main():
                     if dev.type != "cpu":
                         torch.accelerator.synchronize(dev)
                     elapsed = time.perf_counter() - t0
+                    extra = {}
+                    if args.judge_ngf:
+                        extra["ngf"] = float(ngf_volume_cost(base.to(out), out))
                     after = rms_displacement(native @ matrix, native @ truth, pts)
                     print(
                         json.dumps(
@@ -125,6 +142,7 @@ def main():
                                 before_mm=before,
                                 after_mm=after,
                                 seconds=elapsed,
+                                **extra,
                             )
                         ),
                         flush=True,

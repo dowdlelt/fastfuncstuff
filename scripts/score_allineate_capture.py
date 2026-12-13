@@ -31,9 +31,17 @@ def score(rows, costs, tolerance=3.0):
         raise ValueError("Expected one device and rotation density per report")
     arms = ["auto", *costs]
     pairs = []
+    judge = any("ngf" in row for fits in groups.values() for row in fits.values())
     for key, fits in groups.items():
         if set(fits) != set(arms):
             raise ValueError(f"Unmatched costs for {key}: {set(fits) ^ set(arms)}")
+        extra = {}
+        if judge:
+            if not all(math.isfinite(row.get("ngf", math.nan)) for row in fits.values()):
+                raise ValueError(f"Incomplete NGF scores for {key}")
+            # Select without access to the known pose. Auto wins exact ties.
+            chosen = min(arms, key=lambda arm: fits[arm]["ngf"])
+            extra = dict(ngf_choice=chosen, ngf_mm=fits[chosen]["after_mm"])
         best = min(costs, key=lambda c: fits[c]["after_mm"])
         reference = fits[best]["after_mm"]
         auto = fits["auto"]["after_mm"]
@@ -47,6 +55,7 @@ def score(rows, costs, tolerance=3.0):
                 best_cost=best,
                 best_mm=reference,
                 gap_mm=auto - reference,
+                **extra,
             )
         )
     summary = {}

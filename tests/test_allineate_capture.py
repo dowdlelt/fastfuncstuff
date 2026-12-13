@@ -42,3 +42,12 @@ def test_auto_recovers_a_displaced_thin_slab():
     matrix, _ = allineate(base, moving, cfg, {"affine": affine}, {"affine": native})
     error = (native @ (matrix.numpy() - truth))[:3] @ np.c_[pts, np.ones(len(pts))].T
     assert np.sqrt(np.mean(np.sum(error**2, axis=0))) < 1.5
+
+
+def test_interior_contrast_preserves_rim_and_inverts_deep_texture():
+    base = torch.zeros(21, 21, 21)
+    base[1:-1, 1:-1, 1:-1] = 100
+    base[10, 10, 9] = 80
+    moving, _, _, _ = challenge(base, np.eye(4), "identity", "interior", 42)
+    torch.testing.assert_close(moving[1:4], base[1:4])
+    assert moving[10, 10, 9] > moving[10, 10, 10]

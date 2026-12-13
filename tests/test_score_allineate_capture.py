@@ -40,3 +40,12 @@ def test_reject_incomplete_or_mixed_runs():
     ):
         with pytest.raises(ValueError):
             score(bad, ["lpa", "lpc"])
+
+
+def test_ngf_choice_does_not_peek_at_truth():
+    rows = [dict(row, ngf={"auto": 0.6, "lpa": 0.5, "lpc": 0.4}[row["cost"]]) for row in runs()]
+    result = score(rows, ["lpa", "lpc"])
+    assert result["pairs"][0]["ngf_mm"] == 8
+    del rows[-1]["ngf"]
+    with pytest.raises(ValueError, match="Incomplete NGF"):
+        score(rows, ["lpa", "lpc"])
