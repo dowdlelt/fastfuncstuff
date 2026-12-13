@@ -573,9 +573,9 @@ Examples:
     search_group.add_argument(
         "-no_start_rescue",
         action="store_true",
-        help="Keep a weak fit (local correlation under 0.05) as it is. By default it is "
-        "refitted from the start (headers or cmass) the start costs passed over, and the "
-        "better of the two on one yardstick is kept; only a failing fit pays for this.",
+        help="Skip the alternate start for weak fits (local correlation under 0.05) and "
+        "the native-grid check for rigid auto inverse fits after a fractional cmass shift. "
+        "By default both poses are compared on the same points.",
     )
     search_group.add_argument(
         "-cmass_partial",

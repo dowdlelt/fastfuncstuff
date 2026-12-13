@@ -3793,6 +3793,7 @@ class _GridSetup:
     bounds: np.ndarray
     sample: SampleSet | None
     init_params: Tensor
+    native_alternative: bool = False
     start_footprint: Tensor | None = None
     """Base voxels the source's field of view covered at the start pose (None: all)."""
     brain_weight: Tensor | None = None
@@ -4143,6 +4144,7 @@ def _prepare_grid(
         bounds=bounds,
         sample=sample,
         init_params=init_params,
+        native_alternative=not cross_grid and bool(np.any(cmass_shift != np.rint(cmass_shift))),
         start_footprint=source_validity,
         brain_weight=brain_weight if source_validity is not None else None,
     )
@@ -4312,22 +4314,36 @@ def _rescue_weak_start(base, source, config, base_header, source_header, matrix,
     never finds its basin (434: lpc 0.17 from the headers alone, 0.02 by default). A
     second fit gives it its own footprint; both are scored on one yardstick."""
     chosen = info.get("start")
+    # On a shared grid only the header start sees unresampled tissue. A
+    # fractional cmass shift can blur inverse contrast enough to move even a
+    # strong rigid fit (1.72 mm vs 0.44 mm on ds000210).
+    native_check = (
+        config.cost == "auto-lpc"
+        and config.dof == "rigid"
+        and chosen == "cmass"
+        and info.get("native_alternative", False)
+    )
     if (
         not config.start_rescue
         or config.force_start is not None
         or chosen is None
-        or info.get("own_score", 1.0) >= _WEAK_FIT_COST
+        or (not native_check and info.get("own_score", 1.0) >= _WEAK_FIT_COST)
     ):
         return matrix, warped, info
     other = "headers" if chosen == "cmass" else "cmass"
     if config.verb >= 1:
-        print(f"  Weak fit from the {chosen} start: refitting from the {other} start")
+        reason = "Checking native grid" if native_check else "Weak fit"
+        print(f"  {reason} from the {chosen} start: refitting from the {other} start")
     info2: dict = {}
     m2, w2 = _align(
         base, source, replace(config, force_start=other), base_header, source_header,
         None, None, None, None, info2,
     )  # fmt: skip
     scores = info2["score"]([matrix, m2]) if "score" in info2 else None
+    # A native header fit has no cut footprint and therefore no score
+    # callback with weights. Use the first grid for both poses in that case.
+    if scores is None and "score" in info:
+        scores = info["score"]([matrix, m2])
     keep_second = scores is not None and scores[1] > scores[0]
     if config.verb >= 1 and scores is not None:
         print(
@@ -4633,6 +4649,7 @@ def _align(
         )  # fmt: skip
     if info is not None and other_start is not None:
         info["start"] = "cmass" if config.cmass else "headers"
+        info["native_alternative"] = setup.native_alternative
     base_opt, source_opt, weight_opt = setup.base_opt, setup.source_opt, setup.weight_opt
     weight = setup.weight
     ctx, voxdims, bounds, sample = setup.ctx, setup.voxdims, setup.bounds, setup.sample

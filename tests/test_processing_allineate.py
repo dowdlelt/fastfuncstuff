@@ -2209,6 +2209,38 @@ def test_weak_fit_is_refitted_from_the_other_start(monkeypatch):
     assert al._rescue_weak_start(None, None, off, None, None, first, "first", weak)[1] == "first"
 
 
+def test_auto_inverse_compares_native_and_shifted_on_one_footprint(monkeypatch):
+    import fastfuncstuff.processing.allineate as al
+
+    shifted = torch.eye(4)
+    native = shifted.clone()
+    native[0, 3] = 1.0
+    calls = []
+
+    def align(base, source, config, *args):
+        calls.append(config.force_start)
+        args[-1]["score"] = lambda mats: None  # native grid has no cut footprint
+        return native, "native"
+
+    def compare(mats):
+        assert mats[0] is shifted and mats[1] is native
+        return [0.88, 0.98]
+
+    monkeypatch.setattr(al, "_align", align)
+    cfg = AffineAlignConfig(cost="auto-lpc", dof="rigid", verb=0)
+    info = dict(start="cmass", own_score=0.88, native_alternative=True, score=compare)
+
+    def choose(config):
+        return al._rescue_weak_start(None, None, config, None, None, shifted, "first", info)[1]
+
+    assert choose(cfg) == "native"
+    assert choose(replace(cfg, cost="lpc")) == "first"
+    assert choose(replace(cfg, start_rescue=False)) == "first"
+    info["native_alternative"] = False
+    assert choose(cfg) == "first"
+    assert calls == ["headers"]
+
+
 def test_partial_slab_cmass_uses_slab_band_not_whole_brain():
     """An occipital coronal slab sits inferior to the whole-brain centroid: matching its
     in-plane centroid against only the base voxels inside the slab's A-P band avoids a
