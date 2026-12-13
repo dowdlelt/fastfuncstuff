@@ -809,3 +809,43 @@ def test_physio_reads_vendor_column_names_and_a_bare_string_columns(tmp_path):
         f.write("".join(f"{i}\n" for i in range(50)))
     rec = _recording(_read_physio(q, {"Columns": "cardiac"}), {"SamplingFrequency": 10})
     assert list(rec) == ["cardiac"] and rec["cardiac"][1].size == 50
+
+
+def test_allineate_ffs_only_scores_auto_separately(tmp_path, monkeypatch):
+    import nibabel as nib
+
+    from fastfuncstuff.benchmark.checks import allineate as check
+
+    runner = check.AllineateCheck()
+    runner.with_reference = False
+    monkeypatch.setattr(runner, "trim_noise", lambda epi, *args: (epi, 0))
+    monkeypatch.setattr(runner, "reuse_prepared", lambda *args: True)
+    monkeypatch.setattr(runner, "reuse_prepared_dir", lambda *args: True)
+    seg = tmp_path / "seg"
+    seg.mkdir()
+    mean = tmp_path / "epi_mean.nii.gz"
+    data = np.random.default_rng(42).random((20, 20, 20), dtype=np.float32)
+    image = nib.Nifti1Image(data, np.eye(4))
+    for path in (mean, seg / "t1_brain.nii.gz", seg / "t1_brainmask.nii.gz", seg / "t1_c2.nii.gz"):
+        nib.save(image, path)
+
+    def fake_timed(cmd, cwd, log, **kwargs):
+        if cmd[0] == "ffs_allineate":
+            assert cmd[cmd.index("-device") + 1] == "cpu,3"
+            mat = np.eye(4)
+            if cmd[cmd.index("-cost") + 1] == "auto":
+                mat[0, 3] = 2
+            check.write_aff12(cmd[cmd.index("-1Dmatrix_save") + 1], mat)
+            nib.save(image, cmd[cmd.index("-prefix") + 1])
+        else:
+            log.write_text("lpc = 0.1")
+        return 1.0
+
+    monkeypatch.setattr(check, "timed", fake_timed)
+    result = runner.run("unit", {"epi": mean, "t1": seg / "t1_brain.nii.gz"}, tmp_path, "cpu,3")
+    assert result.metrics["reference"]["header_rms_ffs_auto_mm"] == 2
+    assert result.metrics["reference"]["header_rms_ffs_mm"] == 0
+    assert "aligned_ffs_auto" in result.metrics["truth"]
+    assert {row[0] for row in result.timings} == {"ffs", "ffs_lpa", "ffs_auto"}
+    assert "auto" in result.provenance["ffs_auto"]["args"]
+    assert (tmp_path / "ffs_auto" / "al.aff12.1D", "keep") in result.artifacts
