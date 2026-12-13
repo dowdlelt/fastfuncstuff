@@ -2497,14 +2497,17 @@ def test_coarse_match_points_span_the_sorted_domain():
     indices = torch.arange(120_000)
     coords = torch.stack([indices % 200, indices // 200 % 100, indices // 20_000], 1).float()
     sample = SampleSet(indices, coords, coords, torch.ones_like(indices).float())
-    take = sample.coarse_indices()
+    take = sample.coarse_indices("auto")
     assert isinstance(take, torch.Tensor)
     assert take.numel() == 40_000
     assert (take.diff() > 0).all()
-    assert torch.equal(take, sample.coarse_indices())
+    assert torch.equal(take, sample.coarse_indices("auto-lpc"))
+    assert torch.equal(take, sample.coarse_indices("lpa"))
+    # Explicit LPC must retain the pre-auto candidate ordering on large slabs.
+    assert torch.equal(indices[sample.coarse_indices("lpc")], indices[:40_000])
     assert torch.bincount(coords[take, 2].long()).min() >= 6665
     assert coords[take, 2].max() == 5
-    assert sample.coarse_indices(limit=len(indices)) == slice(None)
+    assert sample.coarse_indices("auto", limit=len(indices)) == slice(None)
 
 
 def test_auto_reranks_before_pruning_and_preserves_pose_indices():

@@ -830,11 +830,15 @@ class SampleSet:
         if self._blok_cache is None:
             self._blok_cache = {}
 
-    def coarse_indices(self, limit: int = 40_000) -> slice | Tensor:
-        """Sample the entire spatially sorted domain, preserving its memory order."""
+    def coarse_indices(self, cost: str, limit: int = 40_000) -> slice | Tensor:
+        """Stratify the sorted domain except for the original signed LPC search."""
         n = self.idx_flat.numel()
         if n <= limit:
             return slice(None)
+        # Explicit LPC lost the HiHiFaces slab by 32 mm when its original
+        # coarse candidates were replaced. LPA needs the full span on that pair.
+        if cost.lower() == "lpc":
+            return slice(limit)
         # One point per equal-population stratum. A prefix can exclude the
         # superior brain entirely, a fixed stride can alias the row length.
         rng = np.random.default_rng(2024)
@@ -1706,7 +1710,7 @@ def _coarse_search_joint(
 
     # Coarse match points: a small subset of the refinement sample (AFNI scores
     # the coarse pass on far fewer points than the fine pass).
-    take = sample.coarse_indices()
+    take = sample.coarse_indices(config.cost)
     pts_xyz = sample.points_xyz[take]
     coords_mm = sample.coords_mm[take]
     weight_c = sample.weight_s[take]
