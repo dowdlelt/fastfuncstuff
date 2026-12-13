@@ -41,3 +41,34 @@ This compares complete search strategies. To isolate the cost function itself, s
 | slab | mixed | 0.306 | 0.501 | 54.054 | 0.422 | 7.871 |
 
 Auto recovered five of six cases within 3 mm. The full inverse case is the first avoidable miss. Replay auto and LPC+ZZ with verbose logging to isolate the start, shortlist and finishing decisions before changing thresholds. Auto beat every explicit fit on all three slabs.
+
+## Automatic inverse rescue and NGF experiment
+
+On the rigid auto-LPC retry from the headers, keep half of the existing polish slots for joint leaders and fill the rest in correlation order, skipping duplicate indices. The ds000030 inverse miss fell from 3.838 to 0.173 mm. The first search, slab-specific shortlist and explicit costs are unchanged. This does not impose a new search pass. The number of distinct poses surviving polish can still change runtime.
+
+The new `interior` control changes polarity gradually with distance inside a thresholded tissue mask. Preserve the first 3 mm and blend to full inversion at 9 mm. This is a stress test of conflicting polarity, not an anatomical segmentation. On this full-volume case auto, LPA+ZZ and LPC+ZZ gave 2.932, 2.606 and 4.002 mm. With `-judge_ngf` the scorer independently chose LPA+ZZ on the full volume and auto on the slab. This comparison still requires running all three fits.
+
+For a single-fit experiment, run the following from the same environment as above.
+
+```bash
+python scripts/bench_allineate_capture.py -input "$epi" -device cpu,2 \
+  -case medium slab -contrast same mixed inverse interior \
+  -cost auto -n_rot 5 -seed 113 -probe_ngf > polish.jsonl
+```
+
+The optional probe uses the existing dense normalized gradient fields (NGF) metric. Squaring the gradient dot product allows polarity to differ at each voxel. L-BFGS-B corrects the native pull about the reference centre with per-axis bounds of 5 mm and 5 degrees. It sees image intensities only. The reported displacement uses known motion after selection. The finite-difference CPU experiment runs separately from the registration timer. It does not change the returned CLI transform.
+
+| Coverage | Contrast | Auto mm | After NGF mm |
+|---|---|---:|---:|
+| medium | interior | 2.932 | 0.073 |
+| medium | inverse | 0.173 | 0.072 |
+| medium | mixed | 0.483 | 0.027 |
+| medium | same | 0.129 | 0.068 |
+| slab | interior | 0.173 | 0.088 |
+| slab | inverse | 0.157 | 0.096 |
+| slab | mixed | 0.306 | 0.297 |
+| slab | same | 0.203 | 0.055 |
+
+The inverse rows were measured before caching the fixed reference gradient scale. The full and slab interior cases reproduced after caching. These synthetic pairs share texture even after inversion. Test real independent acquisitions, noise, anisotropic resolution and FOV boundaries before enabling any automatic NGF correction. Dense voxel gradients and zero-padded slab edges may bias the result.
+
+The eight medium and large inverse and mixed CPU controls on ds000210 and ds001168 from [Linux validation](linux-reg-and-stats.md) remained within 3 mm after the rescue change (worst 1.037 mm). No NGF correction was used for these controls.
