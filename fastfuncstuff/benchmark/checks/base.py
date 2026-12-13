@@ -194,7 +194,15 @@ def cpu_threads() -> int:
 
 def ffs_threads(device: str) -> int | None:
     """Threads behind an ffs timing: the CPU budget on -device cpu, None on a GPU."""
-    return cpu_threads() if device.startswith("cpu") else None
+    if not device.startswith("cpu"):
+        return None
+    if "," in device:
+        from ...cli_utils import parse_device_arg
+
+        _, override, _ = parse_device_arg(device)
+        if override is not None:
+            return override
+    return cpu_threads()
 
 
 STEADY_FRAC = 0.05

@@ -849,3 +849,12 @@ def test_allineate_ffs_only_scores_auto_separately(tmp_path, monkeypatch):
     assert {row[0] for row in result.timings} == {"ffs", "ffs_lpa", "ffs_auto"}
     assert "auto" in result.provenance["ffs_auto"]["args"]
     assert (tmp_path / "ffs_auto" / "al.aff12.1D", "keep") in result.artifacts
+
+
+def test_ffs_timing_honours_explicit_cpu_threads(monkeypatch):
+    from fastfuncstuff.benchmark.checks.base import ffs_threads
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "12")
+    assert ffs_threads("cpu") == 12
+    assert ffs_threads("cpu,3") == 3
+    assert ffs_threads("cuda,3") is None
