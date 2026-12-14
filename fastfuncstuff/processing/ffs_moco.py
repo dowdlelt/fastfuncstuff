@@ -794,7 +794,7 @@ def batched_gn_estimate(
         params = identity_params(device=device, dtype=dtype)[None].repeat(B, 1)
     else:
         params = init_params.clone()
-    incumbent = params.clone()
+    incumbent_mse = incumbent_valid = None
     active = torch.ones(B, dtype=torch.bool, device=device)
     n_iters = torch.full((B,), max_iter, dtype=torch.int32, device=device)
     invalid = torch.zeros(B, dtype=torch.bool, device=device)
@@ -820,6 +820,9 @@ def batched_gn_estimate(
                 own[r] = JtWJ_r
         return w, own
 
+    def score(diff: Tensor, weights: Tensor) -> Tensor:
+        return (weights * diff.square()).sum(1) / weights.sum(1).clamp_min(1e-10)
+
     all_rows = torch.arange(B, device=device)
     # CPU: warp and reduce each volume on one thread (no (B, N) residual).
     fused_rhs = device.type == "cpu"
@@ -829,20 +832,36 @@ def batched_gn_estimate(
         rows = all_rows if bool(active.all()) else active.nonzero(as_tuple=True)[0]
         mats = p2m_batched_fn(params[rows])  # (A,4,4)
         w_a, own = support_weights(mats)
+        score_initial = it == 0 and init_params is not None
         if fused_rhs:
+            # Keep the existing float32 matmul for restricted rows. Save only
+            # those warps unless the fine pass also needs its initial score.
+            ri = torch.tensor(list(own), dtype=torch.long) if own else None
+            keep = all_rows if score_initial else ri
+            save = None if keep is None else (keep, sources.new_empty((keep.numel(), N)))
             JtWr, valid_a = shear_gn_rhs_cpu(
-                sources, rows, mats, shape, interp, base_flat, weight_flat_1d, WJ
+                sources, rows, mats, shape, interp, base_flat, weight_flat_1d, WJ, save=save
             )
             JtWr = JtWr.to(dtype)
-            if own:  # volumes leaving the source: their own weights, unfused
-                ri = torch.tensor(list(own), dtype=torch.long)
-                warped_o, _ = shear_resample_batched(sources[rows[ri]], mats[ri], shape, interp)
-                res_o = w_a[ri] * (base_flat[None] - warped_o.reshape(ri.numel(), N))
+            if ri is not None:
+                assert save is not None
+                warped_o = save[1][ri] if score_initial else save[1]
+                res_o = w_a[ri] * (base_flat[None] - warped_o)
                 JtWr[ri] = res_o @ WJ.t()
+                del res_o, warped_o
+            if score_initial:
+                assert save is not None
+                incumbent_mse = score(base_flat[None] - save[1], w_a)
+            del save
         else:
             warped, valid_a = shear_resample_batched(sources[rows], mats, shape, interp)
-            residual = w_a * (base_flat[None] - warped.reshape(rows.numel(), N))
-            JtWr = residual @ WJ.t()  # (A,6)
+            diff = base_flat[None] - warped.reshape(rows.numel(), N)
+            JtWr = (w_a * diff) @ WJ.t()
+            if score_initial:
+                incumbent_mse = score(diff, w_a)
+            del warped, diff
+        if score_initial:
+            incumbent_valid = valid_a
         valid = torch.ones(B, dtype=torch.bool, device=device)
         valid[rows] = valid_a
         invalid = invalid | ~valid
@@ -869,25 +888,18 @@ def batched_gn_estimate(
                 break
 
     if init_params is not None:
-        # A supplied initializer is a fitted result from the previous stage. Retain
-        # it volume by volume where the attempted fine solve finishes worse. The
-        # ordinary one-pass path avoids these two extra resamples entirely.
-        incumbent_warped, incumbent_valid = shear_resample_batched(
-            sources, p2m_batched_fn(incumbent), shape, interp
-        )
+        # The first fine iteration already evaluated the coarse solution.
+        candidate_mats = p2m_batched_fn(params)
         candidate_warped, candidate_valid = shear_resample_batched(
-            sources, p2m_batched_fn(params), shape, interp
+            sources, candidate_mats, shape, interp
         )
-        w_inc, _ = support_weights(p2m_batched_fn(incumbent))
-        w_can, _ = support_weights(p2m_batched_fn(params))
-        incumbent_mse = (w_inc * (base_flat[None] - incumbent_warped.reshape(B, N)) ** 2).sum(
-            1
-        ) / w_inc.sum(1).clamp_min(1e-10)
-        candidate_mse = (w_can * (base_flat[None] - candidate_warped.reshape(B, N)) ** 2).sum(
-            1
-        ) / w_can.sum(1).clamp_min(1e-10)
+        if max_iter <= 0:
+            return params, n_iters, ~candidate_valid
+        assert incumbent_mse is not None and incumbent_valid is not None
+        w_can, _ = support_weights(candidate_mats)
+        candidate_mse = score(base_flat[None] - candidate_warped.reshape(B, N), w_can)
         keep_incumbent = incumbent_valid & (~candidate_valid | (incumbent_mse < candidate_mse))
-        params = torch.where(keep_incumbent[:, None], incumbent, params)
+        params = torch.where(keep_incumbent[:, None], init_params, params)
         invalid = invalid | ~incumbent_valid | ~candidate_valid
     return params, n_iters, invalid
 

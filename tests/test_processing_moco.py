@@ -836,3 +836,32 @@ def test_afni_motion_params_batched_matches_per_matrix():
         ref = matrix_to_params(M[b])[:6].numpy().copy()
         ref[:3] = -t_c
         np.testing.assert_allclose(got[b], ref, atol=1e-9)
+
+
+def test_batched_fine_pass_keeps_only_improved_steps():
+    """The same x step improves one ramp and worsens its mirror at the centre."""
+    from fastfuncstuff.processing.ffs_moco import batched_gn_estimate
+
+    shape = (5, 5, 5)
+    x = torch.arange(-2, 3, dtype=torch.float32).expand(shape)
+    sources = torch.stack([x - 1, -x - 1])
+    weight = torch.zeros(x.numel())
+    weight[x.numel() // 2] = 1
+    wj = torch.zeros(6, x.numel())
+    wj[0] = weight
+    init = identity_params(device=DEV).repeat(2, 1)
+    params, _, _ = batched_gn_estimate(
+        sources,
+        torch.zeros_like(weight),
+        weight,
+        wj,
+        _gram_normal_eq(wj, DEV),
+        shape,
+        1,
+        "linear",
+        0.01,
+        0.02,
+        False,
+        init_params=init,
+    )
+    torch.testing.assert_close(params[:, 0], torch.tensor([1.0, 0.0]))

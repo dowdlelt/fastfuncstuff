@@ -600,9 +600,15 @@ def test_fused_gn_rhs_matches_explicit_residual():
     w = torch.rand(N, generator=g)
     WJ = torch.randn(6, N, generator=g)
     sel = torch.tensor([5, 0, 3])
-    rhs, valid = S.shear_gn_rhs_cpu(src, sel, M[sel], (nz, ny, nx), "heptic", base, w, WJ)
+    # Restricted plans are indexed within the active subset, not the source batch.
+    keep = torch.tensor([2, 0])
+    saved = torch.empty(2, N)
+    rhs, valid = S.shear_gn_rhs_cpu(
+        src, sel, M[sel], (nz, ny, nx), "heptic", base, w, WJ, save=(keep, saved)
+    )
     assert bool(valid.all())
     warped, _ = S.shear_resample_batched(src[sel], M[sel], (nz, ny, nx), "heptic")
+    torch.testing.assert_close(saved, warped[keep].reshape(2, N))
     ref = (w * (base - warped.reshape(3, N))).double() @ WJ.double().t()
     torch.testing.assert_close(rhs, ref, rtol=1e-5, atol=1e-4)
 

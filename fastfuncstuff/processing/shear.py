@@ -1044,17 +1044,21 @@ def shear_gn_rhs_cpu(
     base_flat: Tensor,
     weight_flat: Tensor,
     WJ: Tensor,
+    save: tuple[Tensor, Tensor] | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Gauss-Newton RHS ``w (base - warp) @ WJ.T`` for ``sources[sel]``, fused.
 
     The CPU estimator's inner step: each volume is warped by its 4-shear plan and
     reduced against the 6 Jacobian columns on one thread, so the (B, N) warped
-    batch and residual never exist. Returns (rhs (P,6) float64, valid (P,)).
+    batch and residual need not be materialized. Optional save=(indices, out)
+    retains flattened warps for the specified plan indices in that order. Returns (rhs (P,6) float64, valid (P,)).
     """
     from .numba_kernels import shear4_gn_rhs_cpu
 
     ax, a4, b4, sft, valid = _cpu_shear_plans(matrices, shape)
-    rhs = shear4_gn_rhs_cpu(sources, sel, ax, a4, b4, sft, valid, mode, base_flat, weight_flat, WJ)
+    rhs = shear4_gn_rhs_cpu(
+        sources, sel, ax, a4, b4, sft, valid, mode, base_flat, weight_flat, WJ, save
+    )
     return rhs, valid
 
 

@@ -1244,7 +1244,7 @@ def _shear4_per_volume(out, ax, a, b, s, mode, valid):
 
 
 @njit(parallel=True, cache=True)
-def _shear4_gn_rhs(src, sel, ax, a, b, s, mode, valid, base, wt, wj, rhs):
+def _shear4_gn_rhs(src, sel, ax, a, b, s, mode, valid, base, wt, wj, rhs, slots, saved):
     """Gauss-Newton right-hand side per volume, fused with its warp.
 
     For plan ``p`` (volume ``sel[p]`` of ``src``): warp a thread-local copy, then
@@ -1259,6 +1259,8 @@ def _shear4_gn_rhs(src, sel, ax, a, b, s, mode, valid, base, wt, wj, rhs):
         if valid[p]:
             _shear4_volume(v, ax, a, b, s, mode, p)
         flat = v.reshape(-1)
+        if slots.size and slots[p] >= 0:
+            saved[slots[p], :] = flat
         r0 = r1 = r2 = r3 = r4 = r5 = 0.0
         for n in range(nvox):
             r = wt[n] * (base[n] - flat[n])
@@ -1333,9 +1335,20 @@ def shear4_gn_rhs_cpu(
     base_flat: Tensor,
     weight_flat: Tensor,
     WJ: Tensor,
+    save: tuple[Tensor, Tensor] | None = None,
 ) -> Tensor:
     """(P, 6) float64 ``sum w (base - warp(sources[sel])) WJ`` per plan, fused."""
     rhs = np.zeros((sel.shape[0], 6), dtype=np.float64)
+    if save is None:
+        slots = np.empty(0, dtype=np.int64)
+        saved = np.empty((0, 0), dtype=np.float32)
+    else:
+        indices, out = save
+        if out.shape != (indices.numel(), base_flat.numel()):
+            raise ValueError("Expected one flattened output per saved warp")
+        slots = np.full(sel.numel(), -1, dtype=np.int64)
+        slots[indices.numpy()] = np.arange(indices.numel())
+        saved = out.numpy()
     src = sources.detach().contiguous().numpy()
     with numba_threads():
         _shear4_gn_rhs(
@@ -1351,6 +1364,8 @@ def shear4_gn_rhs_cpu(
             weight_flat.detach().to(torch.float32).contiguous().numpy(),
             WJ.detach().to(torch.float32).contiguous().numpy(),
             rhs,
+            slots,
+            saved,
         )
     return torch.from_numpy(rhs)
 
