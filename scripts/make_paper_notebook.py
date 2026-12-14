@@ -43,6 +43,7 @@ def knobbed(src: str) -> str:
     src = re.sub(r'"(wspace|hspace)": ([0-9.]+)', r'"\1": K.\1 * \2', src)
     src = re.sub(r"\b(wspace|hspace)=([0-9.]+)", r"\1=K.\1 * \2", src)
     src = re.sub(r"(R\._wrap\(.*?), (\d+)\)", r"\1, _wrapn(\2))", src)
+    src = src.replace("pt=10.0", "pt=_area(10.0)")
     return src.replace("R._save(", "save(")
 
 

@@ -379,7 +379,7 @@ def _arch_mark(ax, x, y, arch, s=26):
                linewidths=0.6 if filled else 1.2, zorder=3)  # fmt: skip
 
 
-def _dist(ax, v, yy, col, filled, step, rng, pcol=None, band=None) -> None:
+def _dist(ax, v, yy, col, filled, step, rng, pcol=None, band=None, pt=10.0) -> None:
     """Points (at most 400, jittered; pcol colours each) and a box: IQR, median tick,
     5th-95th whiskers. ``band`` (a label per point) gives each label its own strip of the
     row, in sorted order, so one dataset's points sit together."""
@@ -393,7 +393,7 @@ def _dist(ax, v, yy, col, filled, step, rng, pcol=None, band=None) -> None:
         u, idx = np.unique(lab, return_inverse=True)
         w = 0.72 / len(u)
         jit = -0.36 + w * (idx + rng.uniform(0.1, 0.9, len(keep)))
-    ax.scatter(v[keep], yy + jit * step, s=3 if pcol is None else 4,
+    ax.scatter(v[keep], yy + jit * step, s=3 if pcol is None else pt,
                lw=0, alpha=0.35 if pcol is None else 0.7, rasterized=True, zorder=2,
                color=col if pcol is None else np.asarray(pcol)[keep])  # fmt: skip
     q5, q25, q50, q75, q95 = np.percentile(v, [5, 25, 50, 75, 95])
@@ -812,6 +812,9 @@ ORACLE = (
     ("allineate", ("truth.edge_r_{tool}",), "EPI to T1", "edge agreement with the T1 (r)"),
     ("melodic", ("reference.matched_r_median_{tool}",), "ICA", "matched |r| with MELODIC, median"),
 )  # fmt: skip
+# x range per ORACLE panel where the full range hides the comparison: motion R² past 0.6 is
+# the same few very short runs for every tool
+ORACLE_XLIM = {"Motion correction": (0.0, 0.6)}
 BASELINE = {"affine", "raw", "moco", "header"}  # no correction: the floor each tool starts from
 ROLE = {"ffs": "#257de0", "reference": "#4d4d4d", "baseline": "#b3b3b3"}
 
@@ -872,7 +875,9 @@ def oracle_panels(data: dict) -> pd.DataFrame:
             note = f"{v.mean():.0%} of {len(v)} runs right" if len(v) else ""
         rows.append({"panel": k, "check": check, "title": title,
                      "xlabel": xlabel + ("  (← better)" if lower else "  (better →)"),
-                     "cohort": keys[0].startswith("cohort:"), "note": note})  # fmt: skip
+                     "cohort": keys[0].startswith("cohort:"), "note": note,
+                     "xmin": ORACLE_XLIM.get(title, (None, None))[0],
+                     "xmax": ORACLE_XLIM.get(title, (None, None))[1]})  # fmt: skip
     return pd.DataFrame(rows)
 
 
@@ -929,6 +934,8 @@ def fig_oracle(orc: pd.DataFrame, panels: pd.DataFrame, out: Path, stem: str, nc
         ax.set_xlabel(R._wrap(pm.xlabel, 30), fontsize=9.5)
         ax.tick_params(axis="x", labelsize=8.5)
         ax.xaxis.set_major_locator(MaxNLocator(4))
+        if pd.notna(pm.xmin):
+            ax.set_xlim(pm.xmin, pm.xmax)
         R._grid(ax, "x")
         ax.set_title(R._wrap(pm.title, 21), fontsize=10.5, loc="left", fontweight="bold")
     roles = [Line2D([], [], ls="", marker="s", ms=8, color=c, label=n) for n, c in
