@@ -136,7 +136,10 @@ def speed_table(data: dict) -> pd.DataFrame:
             sp.append(s[~s.estimated.fillna(False).astype(bool)].assign(check=check))
     sp = pd.concat(sp, ignore_index=True)
     fast = sp.pair.str.split(" vs ").str[1].str.contains("|".join(FAST_TOOLS))
-    return sp[R.headline_pairs(sp) | fast].assign(fast=fast)
+    sp = sp[R.headline_pairs(sp) | fast].assign(fast=fast)
+    # fig 3b's headline: computed over the drawn machines, stored so the figure data stands alone
+    on = sp[sp.ffs_arch.isin(ARCH)]
+    return sp.assign(headline=R.headline_pairs(on).reindex(sp.index, fill_value=False))
 
 
 def _manifests(root: Path, datasets) -> dict[str, list[dict]]:
@@ -233,15 +236,35 @@ def unit_grades(data: dict) -> pd.DataFrame:
     return g.sort_values("o").drop_duplicates(["check", "unit_id"], keep="last").drop(columns="o")
 
 
-def fig_variety(root: Path, data: dict, out: Path, stem: str) -> dict:
+def variety_tables(root: Path, data: dict) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """fig 1's inputs: acquisitions (a, b), units per check by grade (c), and the tile counts."""
+    per_ds = pd.concat([df.dataset for _, df, _ in data.values()]).value_counts()
+    acq = acquisitions(root, per_ds.index)
+    acq["units"] = acq.dataset.map(per_ds)
+    grade = unit_grades(data)
+    cnt = pd.DataFrame(
+        [(c, len(df), df.dataset.nunique()) for c, (_, df, _) in data.items()],
+        columns=["check", "units", "datasets"],
+    ).sort_values("units")
+    tally = grade.groupby(["check", "grade"]).size().unstack(fill_value=0)
+    cnt = cnt.join(tally.reindex(columns=list(GRADE), fill_value=0), on="check").fillna(0)
+    cnt["unscored"] = cnt.units - cnt[list(GRADE)].sum(axis=1)
+    subjects = {
+        (ds, json.loads(k).get("sub") if isinstance(k, str) else k)
+        for _, df, _ in data.values()
+        for ds, k in zip(df.dataset, df.unit_key, strict=True)
+    }
+    stats = {"acq": acq, "units": int(cnt.units.sum()), "checks": len(cnt),
+             "datasets": len(per_ds), "subjects": len(subjects)}  # fmt: skip
+    return acq, cnt, stats
+
+
+def fig_variety(acq: pd.DataFrame, cnt: pd.DataFrame, out: Path, stem: str) -> str:
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
     from matplotlib.patches import Patch
     from matplotlib.ticker import FuncFormatter
 
-    per_ds = pd.concat([df.dataset for _, df, _ in data.values()]).value_counts()
-    acq = acquisitions(root, per_ds.index)
-    acq["units"] = acq.dataset.map(per_ds)
     fig, (ax_a, ax_b, ax_c) = plt.subplots(
         1, 3, figsize=(10.4, 3.5), gridspec_kw={"width_ratios": [1.15, 1.0, 1.05], "wspace": 0.42}
     )
@@ -268,14 +291,6 @@ def fig_variety(root: Path, data: dict, out: Path, stem: str) -> dict:
     _bold(ax_a, "a", "Acquisition space")
     _bold(ax_b, "b", "Run size")
 
-    grade = unit_grades(data)
-    cnt = pd.DataFrame(
-        [(c, len(df), df.dataset.nunique()) for c, (_, df, _) in data.items()],
-        columns=["check", "units", "datasets"],
-    ).sort_values("units")
-    tally = grade.groupby(["check", "grade"]).size().unstack(fill_value=0)
-    cnt = cnt.join(tally.reindex(columns=list(GRADE), fill_value=0), on="check").fillna(0)
-    cnt["unscored"] = cnt.units - cnt[list(GRADE)].sum(axis=1)
     y = np.arange(len(cnt))
     # stacked on a log axis: each segment spans its share of the bar's log length, so a
     # single red unit in 1600 still shows as a sliver instead of vanishing at the left
@@ -307,13 +322,7 @@ def fig_variety(root: Path, data: dict, out: Path, stem: str) -> dict:
     _bold(ax_c, "c", "Units tested, per check")
     R._save(fig, out, stem, acq)
     cnt.to_csv(out / f"{stem}_grades.csv", index=False)
-    subjects = {
-        (ds, json.loads(k).get("sub") if isinstance(k, str) else k)
-        for _, df, _ in data.values()
-        for ds, k in zip(df.dataset, df.unit_key, strict=True)
-    }
-    return {"stem": stem, "acq": acq, "units": int(cnt.units.sum()), "checks": len(cnt),
-            "datasets": len(per_ds), "subjects": len(subjects)}  # fmt: skip
+    return stem
 
 
 def fig_agreement(par: pd.DataFrame, jud: pd.DataFrame, out: Path, stem: str) -> str:
@@ -444,7 +453,7 @@ def fig_speed(sp: pd.DataFrame, out: Path, stem: str) -> str:
 
     # b: what a speed-up is worth: each check's headline comparison by time per unit;
     # colour is the tool, shape the machine
-    tt = sp[R.headline_pairs(sp)].groupby(["check", "pair", "ffs_arch"]).agg(
+    tt = sp[sp.headline].groupby(["check", "pair", "ffs_arch"]).agg(
         n=("speedup", "size"), ref_s=("ref_s", "median"), ffs_s=("ffs_s", "median")).reset_index()  # fmt: skip
     tt = tt[tt.n >= 3]
     lim = (0.3, max(tt.ref_s.max(), tt.ffs_s.max()) * 2)
@@ -842,11 +851,36 @@ def _role(suffix: str, name: str) -> str:
     return "baseline" if suffix in BASELINE else "ffs" if name.startswith("ffs_") else "reference"
 
 
-def fig_oracle(orc: pd.DataFrame, data: dict, out: Path, stem: str, ncol: int = 3) -> str:
+def oracle_panels(data: dict) -> pd.DataFrame:
+    """Per ORACLE panel: title, x label with its better-arrow, whether it is a cohort summary,
+    and a note drawn in the corner (physio's share of runs right)."""
+    rows = []
+    for k, (check, keys, title, xlabel) in enumerate(ORACLE):
+        if keys[0].startswith("cohort:"):
+            lower = keys[0] == "cohort:hd95"
+        else:
+            m = (
+                next((m for m in data[check][0].metrics if m.key == keys[0]), None)
+                if check in data
+                else None
+            )
+            lower = m is not None and m.better == "lower"
+        note = ""
+        if check == "physio" and check in data:  # the rate it is judged on, beside the locking
+            col = "truth.card_right" if "card" in keys[0] else "truth.resp_right"
+            v = pd.to_numeric(data[check][1].get(col), errors="coerce").dropna()
+            note = f"{v.mean():.0%} of {len(v)} runs right" if len(v) else ""
+        rows.append({"panel": k, "check": check, "title": title,
+                     "xlabel": xlabel + ("  (← better)" if lower else "  (better →)"),
+                     "cohort": keys[0].startswith("cohort:"), "note": note})  # fmt: skip
+    return pd.DataFrame(rows)
+
+
+def fig_oracle(orc: pd.DataFrame, panels: pd.DataFrame, out: Path, stem: str, ncol: int = 3) -> str:
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
 
-    nrow = -(-len(ORACLE) // ncol)
+    nrow = -(-len(panels) // ncol)
     fig, axs = plt.subplots(nrow, ncol, figsize=(12.0, 3.4 * nrow + 0.5), squeeze=False)
     rng = np.random.default_rng(0)
     order = {"baseline": 0, "reference": 1, "ffs": 2}
@@ -861,14 +895,14 @@ def fig_oracle(orc: pd.DataFrame, data: dict, out: Path, stem: str, ncol: int = 
         if g.empty:
             ax.set_visible(False)
             continue
-        check, keys, title, xlabel = ORACLE[k]
+        pm = panels.iloc[k]
         rows = (g.groupby("row").role.first().map(order).reset_index()
                 .sort_values(["role", "row"]).row.tolist())  # fmt: skip
         for i, h in enumerate(g[g.row == n] for n in rows):
             col = ROLE[h.role.iloc[0]]
             if i % 2 == 0:
                 ax.axhspan(i - 0.5, i + 0.5, color="#f1f1f1", lw=0, zorder=0)
-            if keys[0].startswith("cohort:"):  # median dot, whisker out to the bad tail
+            if pm.cohort:  # median dot, whisker out to the bad tail
                 med, tail = (
                     float(h.loc[h.unit_id == q, "value"].iloc[0]) for q in ("median", "tail")
                 )
@@ -890,27 +924,17 @@ def fig_oracle(orc: pd.DataFrame, data: dict, out: Path, stem: str, ncol: int = 
                 )
         ax.set_yticks(range(len(rows)), rows, fontsize=9)
         ax.set_ylim(len(rows) - 0.5, -0.5)
-        if keys[0].startswith("cohort:"):
-            arrow = "  (← better)" if keys[0] == "cohort:hd95" else "  (better →)"
-        else:
-            m = next(m for m in data[check][0].metrics if m.key == keys[0])
-            arrow = "  (← better)" if m.better == "lower" else "  (better →)"
-        if check == "physio":  # the rate the check is judged on, beside the locking it rests on
-            df = data[check][1]
-            col = "truth.card_right" if "card" in keys[0] else "truth.resp_right"
-            v = pd.to_numeric(df.get(col), errors="coerce").dropna()
-            if len(v):
-                ax.text(0.02, 0.04, f"{v.mean():.0%} of {len(v)} runs right", transform=ax.transAxes,
-                        fontsize=8.5, color=INK2)  # fmt: skip
-        ax.set_xlabel(R._wrap(xlabel + arrow, 30), fontsize=9.5)
+        if isinstance(pm.note, str) and pm.note:
+            ax.text(0.02, 0.04, pm.note, transform=ax.transAxes, fontsize=8.5, color=INK2)
+        ax.set_xlabel(R._wrap(pm.xlabel, 30), fontsize=9.5)
         ax.tick_params(axis="x", labelsize=8.5)
         ax.xaxis.set_major_locator(MaxNLocator(4))
         R._grid(ax, "x")
-        ax.set_title(R._wrap(title, 21), fontsize=10.5, loc="left", fontweight="bold")
+        ax.set_title(R._wrap(pm.title, 21), fontsize=10.5, loc="left", fontweight="bold")
     roles = [Line2D([], [], ls="", marker="s", ms=8, color=c, label=n) for n, c in
              (("ffs", ROLE["ffs"]), ("reference tool", ROLE["reference"]),
               ("no correction", ROLE["baseline"]))]  # fmt: skip
-    spare = axs.flat[len(ORACLE) :]
+    spare = axs.flat[len(panels) :]
     if len(spare):  # the key sits in an empty grid slot, so no strip is reserved above
         spare[0].set_visible(True)
         spare[0].axis("off")
@@ -994,6 +1018,40 @@ def recorded_seconds(check: str, timings: pd.DataFrame) -> float:
     return total - float(shared.seconds.sum())
 
 
+def threshold_table(data: dict) -> pd.DataFrame:
+    """Every pass line behind fig 1c and fig 2, for writing the text: the headline metric's
+    rule, the band graded "just misses", and the judged pairs' tie margins."""
+    rows = []
+    for check, (spec, _, _) in data.items():
+        for m in (m for m in spec.metrics if m.headline):
+            if m.kind == "rate":
+                rule, band = "right / wrong per unit", "none (a unit is right or wrong)"
+            elif m.line is None or m.better == "none":
+                continue
+            elif m.better == "lower":
+                rule, band = f"≤ {m.line:g}", f"≤ {2 * m.line:g}"
+            else:
+                room = 1 - m.line if m.line < 1 else abs(m.line) * 0.1
+                rule, band = f"≥ {m.line:g}", f"≥ {m.line - room:g}"
+            rows.append({"check": check, "kind": "parity", "metric": m.label, "pass": rule,
+                         "just_misses": band, "about": m.note})  # fmt: skip
+        labels = {m.key: m for m in spec.metrics}
+        for key, f, r, tie in spec.judged:
+            m = labels.get(key)
+            rows.append({"check": check, "kind": "judged", "metric": (m.label if m else key),
+                         "pass": f"{_short(spec.tools.get(f, f))} not worse than {_short(spec.tools.get(r, r))} by > {tie:g}",
+                         "just_misses": f"worse by ≤ {3 * tie:g}" if tie > 0 else "none (tie margin 0)",
+                         "about": m.note if m else ""})  # fmt: skip
+    return pd.DataFrame(rows)
+
+
+def export_figdata(dest: Path, **tables: pd.DataFrame) -> None:
+    """Each figure's inputs as CSV, for notebooks/bench_paper_figures.ipynb."""
+    dest.mkdir(parents=True, exist_ok=True)
+    for name, t in tables.items():
+        t.to_csv(dest / f"{name}.csv", index=False)
+
+
 def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
     import jinja2
 
@@ -1006,13 +1064,24 @@ def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
             f.unlink()
     data = load_all(root)
     par, jud, sp = parity_table(data), judged_table(data), speed_table(data)
-    var = fig_variety(root, data, out, "fig1_variety")
+    acq, cnt, var = variety_tables(root, data)
+    size, orc, panels, tab = (
+        run_sizes(root, data),
+        oracle_table(root, data),
+        oracle_panels(data),
+        thread_table(root),
+    )
+    export_figdata(out / "figdata", acq=acq, units_per_check=cnt, parity=par.drop(columns="bad"),
+                   judged=jud.drop(columns="losers"), speed=sp,
+                   run_sizes=size.rename_axis(["check", "unit_id"]).rename("size").reset_index(),
+                   oracle=orc, oracle_panels=panels, threads=tab, thresholds=threshold_table(data))  # fmt: skip
+    var["stem"] = fig_variety(acq, cnt, out, "fig1_variety")
     agree = fig_agreement(par, jud, out, "fig2_agreement")
     speed = fig_speed(sp, out, "fig3_speed")
-    startup = fig_startup(sp, run_sizes(root, data), out, "fig3s_startup")
-    oracle = fig_oracle(oracle_table(root, data), data, out, "fig4_oracle")
+    startup = fig_startup(sp, size, out, "fig3s_startup")
+    oracle = fig_oracle(orc, panels, out, "fig4_oracle")
     per_tool = fig_per_tool(sp, out, "fig5_per_tool")
-    threads = fig_threads(thread_table(root), out, "fig6_threads")
+    threads = fig_threads(tab, out, "fig6_threads")
     a = var["acq"]
     hours = sum(recorded_seconds(c, t) for c, (_, _, t) in data.items()) / 3600
     tiles = [(f"{var['units']:,}", f"units scored, {var['checks']} checks"), (str(var["datasets"]), "datasets"),
