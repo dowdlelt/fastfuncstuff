@@ -36,7 +36,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_denoise": "4.0.3",  # 4.0: short runs lost 2 directions to zero-padded drift before PCA; no TF32 on CUDA; 4.0.3: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_design_spec": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
-    "ffs_fc": "1.1.0",  # 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
+    "ffs_fc": "1.1.1",  # 1.1.1: guard nuisance SVD on long censored passbands. 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
     "ffs_fitbasis": "2.0.0",  # 2.0.0: fractional ridge rank fix
     "ffs_formwarp": "2.0.0",  # 2.0.0: exclude nonpositive local variances from LNCC
     "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
@@ -117,7 +117,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_surf2vox": "1.0.0",
     "ffs_util_surfplot": "1.0.0",
     "ffs_util_tcorr": "1.0.0",
-    "ffs_util_tproject": "1.1.1",  # 1.1: -recipe afni (damped psinv parity); 1.1.1: SVD fallback
+    "ffs_util_tproject": "2.0.0",  # 2.0: reject silent non-orthogonal nuisance SVD results. 1.1: -recipe afni (damped psinv parity); 1.1.1: SVD fallback
     "ffs_util_updatedof": "1.0.0",
     "ffs_util_warpqc": "1.0.0",
     "ffs_varpart": "1.0.0",

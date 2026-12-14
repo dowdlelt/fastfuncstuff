@@ -269,6 +269,15 @@ def _left_svd(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
     try:
         u, s, _ = plinalg.svd(torch.as_tensor(mat), full_matrices=False)
+        # On ds006947 (1769 x 1600), two-thread MKL returned unit-length
+        # columns with pairwise dot products up to 0.9999998 without raising.
+        # Check the upper triangle in blocks to avoid a second full Gram matrix.
+        for start in range(0, u.shape[1], 256):
+            block = u[:, start : start + 256]
+            gram = block.T @ u[:, start:]
+            gram.diagonal().sub_(1)
+            if not gram.abs().max().item() < 1e-8:
+                raise torch.linalg.LinAlgError("non-orthogonal nuisance SVD")
         return u.numpy(), s.numpy()
     except torch.linalg.LinAlgError:
         # Stopband sines are near-orthogonal, so most singular values repeat, and MKL's
