@@ -409,22 +409,29 @@ def run_queue(jobs, args, flags, stop, stamp):
                 cmd += ["-max_units", str(limit)]
                 remaining -= limit
             cmds.append(cmd)
+            before_run = r
             for cmd in cmds:
                 if args.plan:
                     print(command_line(root, cmd))
                 else:
+                    # Resets refresh the rows. A bounded retry can leave old failures
+                    # and interrupted claims outside the selected IDs.
+                    before_run = rows[check]
                     launch(cmd, root, log, jobs, check)
             ran = True
             if not args.plan:
                 after = rows[check]
-                if after["failed"] > (0 if args.retry_failed else r["failed"]):
-                    print(f"{after['failed']} failed in {check}. See {log}")
+                new_failures = after["failed"] - before_run["failed"]
+                if new_failures > 0:
+                    print(f"{new_failures} failed in {check}. See {log}")
                     failed = True
                 if stop_requested(stop) or (after["pending"] and (low := disk_low(root))):
                     break
-                if after["pending"] and after["pending"] >= count:
+                if after["pending"] and after["pending"] >= before_run["pending"]:
                     raise RuntimeError(f"No progress on {check}. See {log}")
-                if after["running"] or (after["pending"] and remaining != 0):
+                if after["running"] > before_run["running"] or (
+                    after["pending"] and remaining != 0
+                ):
                     raise RuntimeError(f"Unfinished {check}. See {log}")
         if ran and not args.no_submit:
             out = root.with_name(f"{root.name}-submit-{stamp}")
@@ -444,9 +451,13 @@ def run_queue(jobs, args, flags, stop, stamp):
             print("Stopped after active units. Remaining work stays pending.")
             return 130
         if not any(r["pending"] or r["running"] for rows in jobs.values() for r in rows.values()):
-            print("Queue finished with failures." if failed else "Queue finished.")
+            outstanding = sum(r["failed"] for rows in jobs.values() for r in rows.values())
+            if outstanding:
+                print(f"No pending units. {outstanding} failed earlier or during this run.")
+            else:
+                print("Queue finished.")
         elif remaining == 0:
-            print("Unit limit reached. Remaining work stays pending.")
+            print("Unit limit reached. Remaining work is unchanged.")
         elif stop is not None and time.time() >= stop:
             print("Deadline reached. Remaining work stays pending.")
     return int(failed)

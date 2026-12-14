@@ -222,6 +222,35 @@ def test_queue_budget_limits_retry_reset(tmp_path, capsys):
     w.close()
 
 
+@pytest.mark.parametrize("old_state", ["failed", "running"])
+def test_bounded_recovery_only_reports_failures_in_selected_units(
+    tmp_path, monkeypatch, capsys, old_state
+):
+    root = host(tmp_path / "demo", ("moco",))
+    w = Worklist(root / bb.WORKLIST)
+    w.add_units("moco", "demo", [({"sub": "2"}, [])])
+    for _ in range(2):
+        unit = w.claim_next()
+        if old_state == "failed":
+            w.finish(unit["id"], "failed", "bad input")
+
+    def succeed(cmd, root, log, jobs, check):
+        if "-run" in cmd:
+            w.finish(w.claim_next()["id"])
+        else:
+            assert cmd[-2:] == ["-unit_ids", "1"]
+            w.reset(old_state, check, [1])
+        bb.refresh(jobs)
+
+    monkeypatch.setattr(bb, "launch", succeed)
+    flag = "-retry_failed" if old_state == "failed" else "-reset_running"
+    assert main([str(root), "-device", "cpu", flag, "-max_units", "1", "-no_submit"]) == 0
+    assert "failed in moco" not in capsys.readouterr().out
+    row = bb.snapshot(root)[1]["moco"]
+    assert row["done"] == row[old_state] == 1
+    w.close()
+
+
 def test_deadline_crossed_during_gpu_probe_leaves_unit_pending(tmp_path, monkeypatch):
     from fastfuncstuff.benchmark import work
 

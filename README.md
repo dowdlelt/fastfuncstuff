@@ -33,7 +33,10 @@ worker. A bounded run uses one worker and shares the unit limit across folders.
 `-sides ffs` skips slow references on checks that support it. The optional
 FireANTs CUDA comparison still runs for MNI.
 
-A deadline stops new claims and allows active fits to finish. Rerunning the
+A deadline or the first Ctrl-C stops new claims and lets active fits finish
+before packaging. A second Ctrl-C forces an exit and can leave running claims.
+Keep AFNI work paths free of spaces. Some AFNI programs split them internally
+even when the launcher quotes the command correctly. Rerunning the
 command picks up pending work. Use `-retry_failed` to requeue failures. After
 an interruption, verify all old workers exited before using `-reset_running`.
 A queue lock guards against concurrent BigBench launches on the same folders.
