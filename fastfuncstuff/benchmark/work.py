@@ -616,6 +616,13 @@ def main(argv: list[str] | None = None) -> int:
         "from current tool code only.",
     )
     p.add_argument(
+        "-font_scale",
+        type=float,
+        default=1.0,
+        help="With -paper: multiply every font size by this (the canvas grows by its 0.7 "
+        "power), for figures cut up into slides or posters.",
+    )
+    p.add_argument(
         "-stale_scope",
         choices=("imports", "entry"),
         default="imports",
@@ -915,7 +922,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.paper:
         from .paper import build_paper
 
-        print(build_paper(args.root, Path(args.paper)))
+        print(build_paper(args.root, Path(args.paper), args.font_scale))
     elif args.results:
         from .hostset import hostsets
 

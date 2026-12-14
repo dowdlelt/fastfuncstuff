@@ -645,9 +645,25 @@ def _style():
     })  # fmt: skip
 
 
+# Set by `work -paper -font_scale`: text grows by FONT_SCALE while the canvas grows only by
+# k**0.7, so text gets bigger relative to the plot without panels colliding.
+FONT_SCALE = 1.0
+
+
+def _scale_text(fig, k: float) -> None:
+    import matplotlib.text
+
+    w, h = fig.get_size_inches()
+    fig.set_size_inches(w * k**0.7, h * k**0.7)
+    for t in fig.findobj(matplotlib.text.Text):
+        t.set_fontsize(t.get_fontsize() * k)
+
+
 def _save(fig, out: Path, stem: str, data: pd.DataFrame) -> str:
     import matplotlib.pyplot as plt
 
+    if FONT_SCALE != 1.0:
+        _scale_text(fig, FONT_SCALE)
     fig.savefig(out / f"{stem}.svg", bbox_inches="tight")
     fig.savefig(out / f"{stem}.pdf", bbox_inches="tight")
     plt.close(fig)

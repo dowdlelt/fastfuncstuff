@@ -912,10 +912,11 @@ def recorded_seconds(check: str, timings: pd.DataFrame) -> float:
     return total - float(shared.seconds.sum())
 
 
-def build_paper(root: Path, out: Path) -> Path:
+def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
     import jinja2
 
     R._style()
+    R.FONT_SCALE = font_scale
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     for f in out.iterdir():
