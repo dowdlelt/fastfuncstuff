@@ -159,8 +159,9 @@ SCRIPT_TO_MODULE: dict[str, str] = {
     "ffs_xval_r2": "fastfuncstuff.cli.xval_r2",
 }
 
+# BigBench owns the interactive terminal and must receive interrupts alongside its workers.
 EXCLUDED_SCRIPTS: frozenset[str] = frozenset(
-    {"pyrsos", "pyr", "ffs_viewer", "ffs_dataviz", "ffs_daemon"}
+    {"pyrsos", "pyr", "ffs_viewer", "ffs_dataviz", "ffs_daemon", "ffs_bigbench"}
 )
 
 # Preload list for the fork server parent. Strictly pure-import modules:
