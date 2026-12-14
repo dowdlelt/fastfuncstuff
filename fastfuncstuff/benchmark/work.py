@@ -717,6 +717,11 @@ def main(argv: list[str] | None = None) -> int:
         help="-export_hostset: keep units another ingested host already finished (default "
         "leaves them out). For a new architecture, where re-timing the same units is the point.",
     )
+    p.add_argument(
+        "-paper_after",
+        metavar="DIR",
+        help="With -run: rebuild the short report and explorer in DIR when the run ends.",
+    )
     p.add_argument("-check", help="Only run units of this check (with -run).")
     p.add_argument("-max_units", type=int, default=10**9, help="Stop after this many units.")
     # The pool's own: a worker that reruns, alone, the units it stopped for memory.
@@ -760,8 +765,11 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     if args.root is None:
         p.error("-root is required (or set FFS_BENCH_ROOT / FFS_BENCHMARK_DATA_DIR)")
+    # A service starts in another folder, so a relative root names nothing there.
+    args.root = args.root.expanduser().resolve()
     if args.manifests is None:
         args.manifests = args.root / "manifests"
+    args.manifests = args.manifests.expanduser().resolve()
 
     if args.harvest_refstore:  # needs no worklist: it only reads unit dirs
         import os
@@ -847,6 +855,10 @@ def main(argv: list[str] | None = None) -> int:
 
         # bundled host-set manifests name their data as ${FFS_BENCH_ROOT}/data/<ds>
         os.environ.setdefault("FFS_BENCH_ROOT", str(args.root))
+        # A bare service has no conda env on PATH, and every ffs_* tool fails to start.
+        bindir = str(Path(sys.executable).parent)
+        if bindir not in os.environ.get("PATH", "").split(os.pathsep):
+            os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
         if os.environ.get("FFS_BENCH_CPUS"):  # a pool worker: its own cores, inherited by tools
             from .workers import pin_to
 
@@ -869,6 +881,10 @@ def main(argv: list[str] | None = None) -> int:
             datasets=tuple(args.datasets),
             ids=tuple(args.unit_ids or ()),
         )
+        if args.paper_after:
+            from .paper import build_paper
+
+            print(build_paper(args.root, Path(args.paper_after), args.font_scale))
     elif args.revalidate:
         import os
 

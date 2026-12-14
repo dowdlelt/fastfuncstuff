@@ -758,3 +758,29 @@ def test_watch_finds_roots_and_summarises_a_finished_check(tmp_path):
     assert "2 done, 1 failed" in line and "RuntimeError: boom" in line
     assert w.idle() and w.tick() == []  # said once
     w.close()
+
+
+def test_run_resolves_a_relative_root_and_finds_tools(tmp_path, monkeypatch):
+    """A service starts elsewhere: a relative -root and a bare PATH failed every unit."""
+    import os
+    import sys
+    from pathlib import Path
+
+    from fastfuncstuff.benchmark import work
+    from fastfuncstuff.benchmark.worklist import Worklist
+
+    seen = {}
+
+    def fake_run(wl, root, manifests, *a, **k):
+        seen["root"], seen["manifests"] = root, manifests
+        seen["path"] = os.environ["PATH"].split(os.pathsep)
+
+    monkeypatch.setattr(work, "run", fake_run)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "/usr/bin")
+    (tmp_path / "b").mkdir()
+    Worklist(tmp_path / "b" / "worklist.sqlite").close()
+    work.main(["-root", "b", "-run", "-device", "cpu"])
+    assert seen["root"] == tmp_path / "b" and seen["root"].is_absolute()
+    assert seen["manifests"] == tmp_path / "b" / "manifests"
+    assert str(Path(sys.executable).parent) in seen["path"]
