@@ -818,7 +818,7 @@ class _ApertureRun:
         already-compressed run (the per-type streams, say) could not be handed
         to them.
         """
-        frames = self.frames.to(device=device, dtype=dtype)
+        frames = self.frames.to(device=device).to(dtype=dtype)
         inverse = self.inverse.to(device=device)
         if frames is self.frames and inverse is self.inverse:
             return self
@@ -1665,7 +1665,8 @@ def _refine_css_batch(
 
     The polish is skipped when the exponent is held (the fixed-exponent stage and
     the linear Gaussian cannot reach the small-exponent regime it exists for),
-    when the data already are that dtype, and on a device that lacks it (Metal).
+    or when the data already have that dtype. Metal runs just the double pass
+    on CPU so no tensors cross devices inside the Gauss-Newton loop.
     It runs in half-size sub-chunks, because float64 doubles every working
     tensor and the chunk was sized for the data's dtype.
     """
@@ -1681,26 +1682,26 @@ def _refine_css_batch(
         hrf_group,
     )
     polish = config.polish_dtype
-    if (
-        polish is None
-        or config.fix_exponent
-        or data.dtype == polish
-        or widest_float_dtype(data.device) != polish
-    ):
+    if polish is None or config.fix_exponent or data.dtype == polish:
         return first
 
-    runs = [run.to(dtype=polish) for run in _compress_aperture_runs(stimulus_runs, stimulus_shape)]
+    target = linalg_device(data.device) if polish == torch.float64 else data.device
+    runs = [
+        run.to(device=target, dtype=polish)
+        for run in _compress_aperture_runs(stimulus_runs, stimulus_shape)
+    ]
     applier = _as_applier(hrf)
-    polish_hrf = _HRFApplier(applier.hrfs.to(polish))
+    polish_hrf = _HRFApplier(applier.hrfs.to(target).to(polish))
     if isinstance(nuisance_per_run, _NuisanceBases):
         # A float32 Q is orthonormal only to ~1e-7; refactor its span in float64.
         polish_nuisance: _NuisanceBases | Sequence[torch.Tensor] | None = _NuisanceBases(
             tuple(
-                None if q is None else plinalg.qr(q.to(polish))[0] for q in nuisance_per_run.bases
+                None if q is None else plinalg.qr(q.to(target).to(polish))[0]
+                for q in nuisance_per_run.bases
             )
         )
     elif nuisance_per_run is not None:
-        polish_nuisance = [n.to(polish) for n in nuisance_per_run]
+        polish_nuisance = [n.to(target).to(polish) for n in nuisance_per_run]
     else:
         polish_nuisance = None
     polish_config = replace(config, polish_dtype=None)
@@ -1709,12 +1710,12 @@ def _refine_css_batch(
     parts = []
     for start in range(0, n_voxels, step):
         rows = slice(start, start + step)
-        group = None if hrf_group is None else hrf_group[rows]
+        group = None if hrf_group is None else hrf_group[rows].to(target)
         parts.append(
             _refine_css_batch_once(
-                data[rows].to(polish),
+                data[rows].to(target).to(polish),
                 runs,
-                first[0][rows].to(polish),
+                first[0][rows].to(target).to(polish),
                 polish_hrf,
                 stimulus_shape,
                 run_starts,
@@ -1726,13 +1727,13 @@ def _refine_css_batch(
     merged = [torch.cat([part[i] for part in parts]) for i in range(7)]
     dtype = data.dtype
     return (
-        merged[0].to(dtype),
-        merged[1].to(dtype),
-        merged[2].to(dtype),
-        merged[3].to(dtype),
-        merged[4].to(dtype),
-        first[5] + merged[5],
-        merged[6],
+        merged[0].to(data.device, dtype),
+        merged[1].to(data.device, dtype),
+        merged[2].to(data.device, dtype),
+        merged[3].to(data.device, dtype),
+        merged[4].to(data.device, dtype),
+        first[5] + merged[5].to(data.device),
+        merged[6].to(data.device),
     )
 
 
@@ -2697,9 +2698,9 @@ def prediction_dtype(
     held-out R2 or a response amplitude -- scores a different function: on a
     ds003787 sample that moved held-out R2 by more than half a point on most
     small-exponent vertices and peak amplitude by more than 25% on a fifth.
-    Falls back to ``dtype`` wherever the polish would not have run either.
+    Metal evaluates the polished model on the same CPU used for refinement.
     """
-    if polish_dtype is None or widest_float_dtype(device) != polish_dtype:
+    if polish_dtype is None or widest_float_dtype(linalg_device(device)) != polish_dtype:
         return dtype
     return polish_dtype
 
@@ -2726,17 +2727,18 @@ def _predict_selected_prfs(
         (n_timepoints, parameters.shape[0]), device=parameters.device, dtype=dtype
     )
     runs = _compress_aperture_runs(stimulus_runs, stimulus_shape)
+    target = linalg_device(parameters.device) if model_dtype == torch.float64 else parameters.device
     if model_dtype != dtype:
-        runs = [run.to(dtype=model_dtype) for run in runs]
+        runs = [run.to(device=target, dtype=model_dtype) for run in runs]
     for selected_hrf in hrf_index.unique(sorted=True).tolist():
         indices = torch.nonzero(hrf_index == selected_hrf, as_tuple=False).squeeze(1)
-        hrf = hrf_library[selected_hrf].to(model_dtype)
+        hrf = hrf_library[selected_hrf].to(target).to(model_dtype)
         for start in range(0, indices.numel(), voxel_chunk_size):
             chunk = indices[start : start + voxel_chunk_size]
             prediction[:, chunk] = (
-                _css_prediction(runs, parameters[chunk].to(model_dtype), hrf, stimulus_shape).to(
-                    dtype
-                )
+                _css_prediction(
+                    runs, parameters[chunk].to(target).to(model_dtype), hrf, stimulus_shape
+                ).to(parameters.device, dtype)
                 * gain[chunk]
             )
     return prediction
@@ -2789,13 +2791,16 @@ def prf_response_peak(
     out_device, dtype = parameters.device, parameters.dtype
     device = device or out_device
     model_dtype = model_dtype or dtype
+    projection_device = device
+    if model_dtype == torch.float64:
+        device = linalg_device(device)
     # Compressed and moved once: the frame table is the same for every chunk,
     # and deduplicating a run costs a unique() over the whole aperture.
     runs = [
         run.to(device=device, dtype=model_dtype)
         for run in _compress_aperture_runs(stimulus_runs, stimulus_shape)
     ]
-    hrf_library = hrf_library.to(device=device, dtype=model_dtype)
+    hrf_library = hrf_library.to(device).to(model_dtype)
     peak = torch.zeros(parameters.shape[0], device=out_device, dtype=dtype)
     for selected_hrf in hrf_index.unique(sorted=True).tolist():
         indices = torch.nonzero(hrf_index == selected_hrf, as_tuple=False).squeeze(1)
@@ -2806,13 +2811,15 @@ def prf_response_peak(
             chunk = indices[start : start + voxel_chunk_size]
             prediction = _css_prediction(
                 runs,
-                parameters[chunk].to(device=device, dtype=model_dtype),
+                parameters[chunk].to(device).to(model_dtype),
                 applier,
                 stimulus_shape,
-            ).to(dtype)
+            ).to(projection_device, dtype)
             if run_starts is not None:
                 prediction = _project_per_run(prediction, nuisance_per_run, run_starts)
-            peak[chunk] = (prediction.amax(dim=0) * gain[chunk].to(device)).to(out_device)
+            peak[chunk] = (prediction.amax(dim=0) * gain[chunk].to(projection_device)).to(
+                out_device
+            )
     return peak
 
 

@@ -399,7 +399,14 @@ def test_selected_predictions_evaluate_the_model_in_the_polish_dtype():
     assert prediction_dtype(None, torch.device("cpu"), torch.float32) == torch.float32
 
 
-def test_float64_polish_never_loses_to_float32_and_keeps_dtype():
+def test_metal_polished_predictions_use_double_even_without_native_double():
+    device = torch.device("mps")
+    assert prediction_dtype(torch.float64, device, torch.float32) == torch.float64
+    assert prediction_dtype(None, device, torch.float32) == torch.float32
+
+
+@pytest.mark.parametrize("backend", ["cpu", pytest.param("mps", marks=pytest.mark.gpu)])
+def test_float64_polish_never_loses_to_float32_and_keeps_dtype(backend):
     """The -refine_precision polish runs on a float32 fit and only ever helps.
 
     Small-exponent, small-sigma voxels are where float32 and float64 disagree
@@ -407,6 +414,8 @@ def test_float64_polish_never_loses_to_float32_and_keeps_dtype():
     scored on the float64 objective it optimises. It starts from the float32
     answer and accepts only improvements, so no voxel may come out worse.
     """
+    if backend == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("requires Metal")
     stimulus_shape = (16, 16)
     frames = []
     for column in range(0, 16, 2):
@@ -453,7 +462,7 @@ def test_float64_polish_never_loses_to_float32_and_keeps_dtype():
         hrf.float().unsqueeze(0),
         run_starts,
         nuisance_per_run=[n.float() for n in nuisance],
-        device=torch.device("cpu"),
+        device=torch.device(backend),
     )
     fits = {
         name: refine_prf_supergrid(
@@ -464,7 +473,7 @@ def test_float64_polish_never_loses_to_float32_and_keeps_dtype():
             hrf.float().unsqueeze(0),
             run_starts,
             nuisance_per_run=[n.float() for n in nuisance],
-            device=torch.device("cpu"),
+            device=torch.device(backend),
             config=PRFRefinementConfig(stagewise_exponent=True, polish_dtype=polish),
         )
         for name, polish in (("float32", None), ("polish", torch.float64))

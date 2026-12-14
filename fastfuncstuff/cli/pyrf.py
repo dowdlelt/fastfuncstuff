@@ -842,7 +842,7 @@ def create_parser() -> argparse.ArgumentParser:
             "float32 alone was >0.5 R2 points worse on 17%% of voxels; the polish "
             "matches analyzePRF or better at ~5x the float32 refinement cost. "
             "'float32' skips it. Metal has no float64, so on MPS the polish is "
-            "skipped with a note"
+            "run on CPU along with float64 model prediction"
         ),
     )
     model.add_argument(
@@ -2712,7 +2712,7 @@ def main(argv: list[str] | None = None) -> int:
     ):
         print(
             f"  Note: {device.type} has no float64, so the -refine_precision polish is "
-            "skipped; small-exponent fits are float32 (use -device cpu for the polish)"
+            "running on CPU, as are float64 model predictions"
         )
     hrf_r2_map = None
     canonical_results = None

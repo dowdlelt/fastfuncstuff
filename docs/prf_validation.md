@@ -405,8 +405,10 @@ Apple GPUs.
 
 `-refine_precision float32` skips the polish: the whole-cortex fit takes 29 s instead
 of 42 s, with different results at small `n`. Apple's
-Metal has no float64, so on MPS the polish is skipped with a note. Use `-device cpu`
-there for analyzePRF-equivalent fits.
+On Metal, the grid and initial refinement stay on MPS. Since pRF results version
+5, the default polish runs on CPU in float64. Held-out predictions and response
+peaks use that same precision. Use `-refine_precision float32` to skip this step
+when reproducing older MPS fits.
 
 The polished parameters must also be *evaluated* in float64: held-out predictions and
 response amplitudes use the polish precision. Before this was fixed, float64 fits were
