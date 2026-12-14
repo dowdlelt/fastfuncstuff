@@ -187,8 +187,55 @@ def acquisitions(root: Path, datasets) -> pd.DataFrame:
     return pd.DataFrame(rows).drop_duplicates(["dataset", "tr_s", "voxel_mm3"])
 
 
+GRADE = {"pass": "#2370cd", "marginal": "#f0b400", "fail": "#c62828"}
+GRADE_LABEL = {"pass": "matches", "marginal": "just misses", "fail": "fails"}
+UNSCORED = "#c8c8c8"
+XMIN_C = 8
+
+
+def _margin_grade(v: float, line: float, better: str) -> str:
+    """pass on the right side of line; marginal within twice the allowed error (a lower-is-
+    better limit doubled, or a higher-is-better correlation's distance from 1 doubled)."""
+    if better == "lower":
+        return "pass" if v <= line else "marginal" if v <= 2 * line else "fail"
+    if v >= line:
+        return "pass"
+    room = 1 - line if line < 1 else abs(line) * 0.1
+    return "marginal" if v >= line - room else "fail"
+
+
+def unit_grades(data: dict) -> pd.DataFrame:
+    """check, unit_id, grade: the worst over the check's headline metrics and judged pairs.
+    A judged pair grades a loss to the reference within three ties as marginal."""
+    rows = []
+    for check, (spec, df, _) in data.items():
+        for m in (m for m in spec.metrics if m.headline):
+            d = R.metric_long(df, m, spec)
+            for uid, v in zip(d.unit_id, d.value, strict=True):
+                if m.kind == "rate":
+                    bad = (v >= 0.5) if m.better == "lower" else (v < 0.5)
+                    rows.append((check, uid, "fail" if bad else "pass"))
+                elif m.line is not None and m.better != "none":
+                    rows.append((check, uid, _margin_grade(float(v), m.line, m.better)))
+        better = {m.key: m.better for m in spec.metrics}
+        for key, f, r, tie in spec.judged:
+            cols = key.format(tool=f), key.format(tool=r)
+            if not all(c in df for c in cols):
+                continue
+            a, b = (pd.to_numeric(df[c], errors="coerce") for c in cols)
+            diff = (a - b) * (1 if better.get(key, "higher") == "higher" else -1)
+            ok = diff.notna()
+            for uid, dv in zip(df.unit_id[ok], diff[ok], strict=True):
+                g = "pass" if dv >= -tie else "marginal" if tie > 0 and dv >= -3 * tie else "fail"
+                rows.append((check, uid, g))
+    g = pd.DataFrame(rows, columns=["check", "unit_id", "grade"])
+    g["o"] = g.grade.map({"pass": 0, "marginal": 1, "fail": 2})
+    return g.sort_values("o").drop_duplicates(["check", "unit_id"], keep="last").drop(columns="o")
+
+
 def fig_variety(root: Path, data: dict, out: Path, stem: str) -> dict:
     import matplotlib.pyplot as plt
+    from matplotlib.patches import Patch
     from matplotlib.lines import Line2D
     from matplotlib.ticker import FuncFormatter
 
@@ -221,12 +268,25 @@ def fig_variety(root: Path, data: dict, out: Path, stem: str) -> dict:
     _bold(ax_a, "a", "Acquisition space")
     _bold(ax_b, "b", "Run size")
 
+    grade = unit_grades(data)
     cnt = pd.DataFrame(
         [(c, len(df), df.dataset.nunique()) for c, (_, df, _) in data.items()],
         columns=["check", "units", "datasets"],
     ).sort_values("units")
+    tally = grade.groupby(["check", "grade"]).size().unstack(fill_value=0)
+    cnt = cnt.join(tally.reindex(columns=list(GRADE), fill_value=0), on="check").fillna(0)
+    cnt["unscored"] = cnt.units - cnt[list(GRADE)].sum(axis=1)
     y = np.arange(len(cnt))
-    ax_c.barh(y, cnt.units, color="#2370cd", height=0.62, zorder=2)
+    # stacked on a log axis: each segment spans its share of the bar's log length, so a
+    # single red unit in 1600 still shows as a sliver instead of vanishing at the left
+    lo = np.log10(XMIN_C)
+    left = np.zeros(len(cnt))
+    span = np.log10(cnt.units.to_numpy(float)) - lo
+    for g, col in {**GRADE, "unscored": UNSCORED}.items():
+        w = span * cnt[g].to_numpy(float) / cnt.units.to_numpy(float)
+        x0, x1 = 10 ** (lo + left), 10 ** (lo + left + w)
+        ax_c.barh(y, x1 - x0, left=x0, color=col, height=0.62, zorder=2, lw=0)
+        left += w
     for yi, (_, r) in zip(y, cnt.iterrows(), strict=True):
         ax_c.text(
             r.units * 1.08,
@@ -237,10 +297,16 @@ def fig_variety(root: Path, data: dict, out: Path, stem: str) -> dict:
             color=INK2,
         )
     ax_c.set_yticks(y, cnt.check, fontsize=9.5)
-    ax_c.set(xscale="log", xlim=(8, cnt.units.max() * 6), xlabel="units scored on current code")
+    ax_c.set(
+        xscale="log", xlim=(XMIN_C, cnt.units.max() * 6), xlabel="units scored on current code"
+    )
+    ax_c.legend(handles=[Patch(color=c, label=GRADE_LABEL[g]) for g, c in GRADE.items()]
+                + ([Patch(color=UNSCORED, label="no pass line")] if cnt.unscored.any() else []),
+                loc="lower right", fontsize=8.5, handlelength=1.0)  # fmt: skip
     R._grid(ax_c, "x")
     _bold(ax_c, "c", "Units tested, per check")
     R._save(fig, out, stem, acq)
+    cnt.to_csv(out / f"{stem}_grades.csv", index=False)
     subjects = {
         (ds, json.loads(k).get("sub") if isinstance(k, str) else k)
         for _, df, _ in data.values()
@@ -400,10 +466,10 @@ def fig_speed(sp: pd.DataFrame, out: Path, stem: str) -> str:
         sub = tt[tt.check.isin(checks)]
         order = [c for c in checks if c in set(sub.check)]
         for _, r in sub.iterrows():
-            axc.scatter(r.ref_s, r.ffs_s, marker=ARCH[r.ffs_arch][2], s=30, zorder=3, lw=0.6,
+            axc.scatter(r.ref_s, r.ffs_s, marker=ARCH[r.ffs_arch][2], s=80, zorder=3, lw=0.8,
                         color=TOOL_COLORS[order.index(r.check)], edgecolors="white")  # fmt: skip
         names = sub.drop_duplicates("check").set_index("check").pair.map(_short)
-        axc.legend(handles=[Line2D([], [], ls="", marker="o", ms=5, color=TOOL_COLORS[i], label=names[c])
+        axc.legend(handles=[Line2D([], [], ls="", marker="o", ms=8, color=TOOL_COLORS[i], label=names[c])
                             for i, c in enumerate(order)],
                    loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=1, fontsize=8.5)  # fmt: skip
         axc.set(xscale="log", yscale="log", xlim=lim, ylim=lim, xlabel="reference time per unit (s)",
@@ -411,12 +477,13 @@ def fig_speed(sp: pd.DataFrame, out: Path, stem: str) -> str:
         axc.set_box_aspect(1)
         R._grid(axc)
         _bold(axc, f"b{k + 1}", R._wrap(family, 26))
-        if k == 0:  # machines, by shape, once for the row
-            leg = axc.legend(handles=[Line2D([], [], ls="", marker=mk, ms=5, color=INK2, label=n)
+        if k == len(FAMILIES) - 1:  # machines, by shape, once for the row, clear of the data
+            leg = axc.legend(handles=[Line2D([], [], ls="", marker=mk, ms=8, color=INK2, label=n)
                                       for n, _, mk, _ in ARCH.values()],
-                             loc="upper left", fontsize=8, title="machine", title_fontsize=8.5)  # fmt: skip
+                             loc="upper left", fontsize=8.5,
+                             title="machine", title_fontsize=9)  # fmt: skip
             axc.add_artist(leg)
-            axc.legend(handles=[Line2D([], [], ls="", marker="o", ms=5, color=TOOL_COLORS[i], label=names[c])
+            axc.legend(handles=[Line2D([], [], ls="", marker="o", ms=8, color=TOOL_COLORS[i], label=names[c])
                                 for i, c in enumerate(order)],
                        loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=1, fontsize=8.5)  # fmt: skip
     R._save(fig, out, stem, med)
@@ -769,15 +836,16 @@ def _role(suffix: str, name: str) -> str:
     return "baseline" if suffix in BASELINE else "ffs" if name.startswith("ffs_") else "reference"
 
 
-def fig_oracle(orc: pd.DataFrame, data: dict, out: Path, stem: str, ncol: int = 5) -> str:
+def fig_oracle(orc: pd.DataFrame, data: dict, out: Path, stem: str, ncol: int = 3) -> str:
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
 
     nrow = -(-len(ORACLE) // ncol)
-    fig, axs = plt.subplots(nrow, ncol, figsize=(11.0, 3.1 * nrow + 0.5), squeeze=False)
+    fig, axs = plt.subplots(nrow, ncol, figsize=(12.0, 3.4 * nrow + 0.5), squeeze=False)
     rng = np.random.default_rng(0)
     order = {"baseline": 0, "reference": 1, "ffs": 2}
     import matplotlib as mpl
+    from matplotlib.ticker import MaxNLocator
 
     names = sorted(orc.dataset.dropna().unique()) if "dataset" in orc else []
     cmap = mpl.colormaps["tab20"]  # deliberately many hues: one per dataset, fixed by name
@@ -830,13 +898,21 @@ def fig_oracle(orc: pd.DataFrame, data: dict, out: Path, stem: str, ncol: int = 
                         fontsize=8.5, color=INK2)  # fmt: skip
         ax.set_xlabel(R._wrap(xlabel + arrow, 30), fontsize=9.5)
         ax.tick_params(axis="x", labelsize=8.5)
+        ax.xaxis.set_major_locator(MaxNLocator(4))
         R._grid(ax, "x")
         ax.set_title(R._wrap(title, 21), fontsize=10.5, loc="left", fontweight="bold")
-    fig.legend(handles=[Line2D([], [], ls="", marker="s", ms=6, color=c, label=n) for n, c in
-                        (("ffs", ROLE["ffs"]), ("reference tool", ROLE["reference"]),
-                         ("no correction", ROLE["baseline"]))],
-               loc="upper center", ncol=3, fontsize=10, frameon=False)  # fmt: skip
-    fig.tight_layout(rect=(0, 0, 1, 1 - 0.3 / fig.get_figheight()), w_pad=1.2)
+    roles = [Line2D([], [], ls="", marker="s", ms=8, color=c, label=n) for n, c in
+             (("ffs", ROLE["ffs"]), ("reference tool", ROLE["reference"]),
+              ("no correction", ROLE["baseline"]))]  # fmt: skip
+    spare = axs.flat[len(ORACLE) :]
+    if len(spare):  # the key sits in an empty grid slot, so no strip is reserved above
+        spare[0].set_visible(True)
+        spare[0].axis("off")
+        spare[0].legend(handles=roles, loc="center", fontsize=10, frameon=False)
+        fig.tight_layout(w_pad=1.2)
+    else:
+        fig.legend(handles=roles, loc="upper center", ncol=3, fontsize=10, frameon=False)
+        fig.tight_layout(rect=(0, 0, 1, 1 - 0.3 / fig.get_figheight()), w_pad=1.2)
     R._save(fig, out, stem, orc)
     return stem
 
