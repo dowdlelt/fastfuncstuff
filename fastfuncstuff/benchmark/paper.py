@@ -235,8 +235,8 @@ def unit_grades(data: dict) -> pd.DataFrame:
 
 def fig_variety(root: Path, data: dict, out: Path, stem: str) -> dict:
     import matplotlib.pyplot as plt
-    from matplotlib.patches import Patch
     from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
     from matplotlib.ticker import FuncFormatter
 
     per_ds = pd.concat([df.dataset for _, df, _ in data.values()]).value_counts()
