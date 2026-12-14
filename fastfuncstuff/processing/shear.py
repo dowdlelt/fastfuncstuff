@@ -411,24 +411,16 @@ def _shear_xzyx(q: Tensor, d: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
 
 def _norm_3shear(ax: Tensor, scl: Tensor, valid: Tensor) -> Tensor:
     """Max shear (stretch) magnitude over the first 3 shears; BIG if invalid."""
-    B = ax.shape[0]
-    top = torch.zeros(B, device=ax.device, dtype=scl.dtype)
-    for ii in range(3):
-        jj = ax[:, ii]
-        o1 = (jj + 1) % 3
-        o2 = (jj + 2) % 3
-        v1 = scl[torch.arange(B), ii, o1].abs()
-        v2 = scl[torch.arange(B), ii, o2].abs()
-        top = torch.maximum(top, torch.maximum(v1, v2))
+    off_axis = torch.arange(3, device=ax.device) != ax[:, :3, None]
+    top = scl[:, :3].abs().masked_fill(~off_axis, 0).amax(dim=(1, 2))
     return torch.where(valid, top, torch.full_like(top, _BIG_NORM))
 
 
-def _permute_back(ax: Tensor, scl: Tensor, sft: Tensor, pi: list[int]):
-    """permute_3shear: ax->pi[ax]; scl[:, ii, pi[j]] = scl_in[:, ii, j]."""
-    aout = torch.tensor(pi, device=ax.device)[ax]  # (B,4)
-    scl_out = torch.empty_like(scl)
-    for j in range(3):
-        scl_out[:, :, pi[j]] = scl[:, :, j]
+def _permute_back(ax: Tensor, scl: Tensor, sft: Tensor, pi: Tensor | list[int]):
+    """Undo one shared axis permutation or a different one for each volume."""
+    order = torch.as_tensor(pi, device=ax.device).expand(ax.shape[0], 3)
+    aout = order.gather(1, ax)
+    scl_out = torch.empty_like(scl).scatter_(2, order[:, None].expand_as(scl), scl)
     return aout, scl_out, sft
 
 
@@ -454,23 +446,14 @@ def _shear_best(q: Tensor, d: Tensor, common: bool = False):
     # quarter of the run spent decomposing 4x4 matrices. Measured 1829 -> 314 us
     # for the six (5.8x). Every reduction inside is per lane, so stacking the
     # permutations along the batch changes nothing about the result.
-    perms = [list(pi) for pi in _PERMS]
-    idxs = [torch.tensor(pi, device=device) for pi in perms]
-    # permute_dmat33 / permute_dfvec3: qq[i,j]=q[pi[i],pi[j]], xx[i]=d[pi[i]]
-    qq_all = torch.cat([q[:, i][:, :, i] for i in idxs], dim=0)  # (6B, 3, 3)
-    xx_all = torch.cat([d[:, i] for i in idxs], dim=0)  # (6B, 3)
+    perms = torch.tensor(_PERMS, device=device)
+    qq_all = q[:, perms[:, :, None], perms[:, None, :]].transpose(0, 1).reshape(-1, 3, 3)
+    xx_all = d[:, perms].transpose(0, 1).reshape(-1, 3)
     ax_all, scl_all, sft_all, valid_all = _shear_xzyx(qq_all, xx_all)
 
-    plans = []
-    norms = []
-    for k, pi in enumerate(perms):
-        lanes = slice(k * B, (k + 1) * B)
-        ax, scl, sft = _permute_back(ax_all[lanes], scl_all[lanes], sft_all[lanes], pi)
-        valid = valid_all[lanes]
-        plans.append((ax, scl, sft, valid))
-        norms.append(_norm_3shear(ax, scl, valid))
-
-    norms = torch.stack(norms, dim=1)  # (B,6)
+    # Relabeling axes preserves the maximum off-axis coefficient. Score in
+    # factorization order, then undo only the winning permutation per volume.
+    norms = _norm_3shear(ax_all, scl_all, valid_all).reshape(6, B).t()
     if common:
         # Lanes no permutation can factor (identity, exact single-axis) take
         # their own route downstream, so they do not get a vote.
@@ -481,7 +464,10 @@ def _shear_best(q: Tensor, d: Tensor, common: bool = False):
             big = torch.full_like(norms[0], _BIG_NORM)
             worst = torch.where(ok, torch.where(voters[:, None], norms, 0.0).max(dim=0).values, big)
             k = int(worst.argmin())
-            ax_k, scl_k, sft_k, _ = plans[k]
+            lanes = slice(k * B, (k + 1) * B)
+            ax_k, scl_k, sft_k = _permute_back(
+                ax_all[lanes], scl_all[lanes], sft_all[lanes], perms[k]
+            )
             # Valid is not well conditioned: near a lane's degenerate axis the
             # factorization returns large cancelling shears, whose zero-filled
             # slice-axis step lost content and sent GN 7 mm astray on a sweep of
@@ -491,10 +477,8 @@ def _shear_best(q: Tensor, d: Tensor, common: bool = False):
             return ax_k, scl_k, sft_k, voters & fine
     best = norms.argmin(dim=1)
     any_valid = norms.min(dim=1).values < _BIG_NORM
-    ar = torch.arange(B, device=device)
-    ax = torch.stack([p[0] for p in plans], dim=1)[ar, best]
-    scl = torch.stack([p[1] for p in plans], dim=1)[ar, best]
-    sft = torch.stack([p[2] for p in plans], dim=1)[ar, best]
+    lanes = best * B + torch.arange(B, device=device)
+    ax, scl, sft = _permute_back(ax_all[lanes], scl_all[lanes], sft_all[lanes], perms[best])
     return ax, scl, sft, any_valid
 
 
@@ -588,36 +572,25 @@ def rigid_matrix_to_shears(matrix: Tensor, shape: tuple[int, int, int], common: 
     )
     near_id = (trace >= 2.99999) & (esum / trace.clamp(min=1e-12) < 1.0e-6)
 
-    ax, scl, sft, any_valid = _shear_best(q, d, common=common)
-    shared = common and bool((ax == ax[:1]).all())
-
-    # overwrite near-identity lanes with a trivial plan (shifts d only)
-    if bool(near_id.any()):
-        if shared:
-            # Same axis order as the batch: zero shears, each axis's shift on its
-            # last step (the order is a,b,c,a, so the first step carries none).
-            order = ax[0].tolist()
-            triv_ax = ax[:1].expand(B, 4)
-            triv_scl = torch.zeros(B, 4, 3, device=device, dtype=dtype)
-            cols = []
-            for st, a_st in enumerate(order):
-                triv_scl[:, st, a_st] = 1.0
-                last = a_st not in order[st + 1 :]
-                cols.append(d[:, a_st] if last else torch.zeros_like(d[:, 0]))
-            triv_sft = torch.stack(cols, dim=-1)
-        else:
-            triv_ax = torch.tensor([0, 1, 2, 0], device=device).expand(B, 4)
-            triv_scl = torch.zeros(B, 4, 3, device=device, dtype=dtype)
-            triv_scl[:, 0, 0] = 1.0
-            triv_scl[:, 1, 1] = 1.0
-            triv_scl[:, 2, 2] = 1.0
-            triv_scl[:, 3, 0] = 1.0
-            triv_sft = torch.stack([torch.zeros_like(d[:, 0]), d[:, 1], d[:, 2], d[:, 0]], dim=-1)
-        m = near_id
-        ax = torch.where(m[:, None], triv_ax, ax)
-        scl = torch.where(m[:, None, None], triv_scl, scl)
-        sft = torch.where(m[:, None], triv_sft, sft)
-        any_valid = any_valid | near_id
+    # GN starts a whole batch at identity. Avoid the six-way search when
+    # every result would be overwritten, but still check reconstruction below.
+    plan = None if not common and bool(near_id.all()) else _shear_best(q, d, common=common)
+    if plan is not None and not bool(near_id.any()):
+        ax, scl, sft, any_valid = plan
+    else:
+        order = [0, 1, 2, 0]
+        if common and plan is not None and bool((plan[0] == plan[0][:1]).all()):
+            order = plan[0][0].tolist()
+        # Axis order a,b,c,a: the repeated axis gets its shift on the last step.
+        ax = torch.tensor(order, device=device).expand(B, 4)
+        scl = torch.eye(3, device=device, dtype=dtype)[ax]
+        sft = torch.stack([torch.zeros_like(d[:, 0]), *(d[:, i] for i in order[1:])], dim=-1)
+        any_valid = near_id
+        if plan is not None:
+            ax = torch.where(near_id[:, None], ax, plan[0])
+            scl = torch.where(near_id[:, None, None], scl, plan[1])
+            sft = torch.where(near_id[:, None], sft, plan[2])
+            any_valid = near_id | plan[3]
 
     # Safety net: the plan must reproduce the requested pull. In float64 this
     # rejects only the genuinely degenerate exact-single-axis rotation (where the

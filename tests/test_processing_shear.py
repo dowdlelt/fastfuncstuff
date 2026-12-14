@@ -634,3 +634,18 @@ def test_batched_cpu_shear_single_axis_rotation():
     assert bool(valid.all())
     ref = torch.stack([S.shear_resample(vol, M[i], (nz, ny, nx), "wsinc5") for i in range(3)])
     torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+
+
+def test_translation_only_batch_matches_mixed_plans_and_rejects_scale():
+    shape = (16, 20, 24)
+    mats = torch.eye(4, dtype=torch.float64).repeat(3, 1, 1)
+    mats[1, :3, 3] = torch.tensor([0.3, -1.5, 2.0])
+    # A diagonal contraction also passes the off-axis test, but must fail
+    # reconstruction even when we bypass the permutation search.
+    mats[2, 0, 0] = 0.9
+    alone = rigid_matrix_to_shears(mats, shape)
+    rotation = _rigid_matrix(0, 0, 0, 1, 2, 3).double()
+    mixed = rigid_matrix_to_shears(torch.cat([mats, rotation[None]]), shape)
+    assert alone[3].tolist() == [True, True, False]
+    for a, b in zip(alone, mixed, strict=True):
+        torch.testing.assert_close(a, b[:3])
