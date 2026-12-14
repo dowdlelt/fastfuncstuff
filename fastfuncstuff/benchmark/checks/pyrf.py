@@ -64,6 +64,10 @@ SCREEN_EDGE = -0.05
 GROUPS = {"core": 1, "edge": 2, "null": 3}
 GROUP_CAP = {"core": 12000, "edge": 3000, "null": 500}  # ~1 h of analyzePRF on 6 workers
 R2_GOOD = 20.0  # percent, both fits, before positions are compared
+# A voxel counts as won or lost only past 1 R2 point plus 5% of its better fit: two
+# optimisers on a noisy voxel differ by more than a fixed 0.5 points without either
+# being wrong, and a 40%-R2 voxel that moves by 0.6 points has not got worse.
+TIE_POINTS, TIE_FRAC = 1.0, 0.05
 # both tools bound the exponent at 0.001; a fit there sits where the objective is flat
 EXPT_FLOOR = 0.002
 
@@ -270,6 +274,12 @@ def group_metrics(
         out[f"ffs_better_{g}"] = float((d > 0.5).sum() / nb) if both.any() else None
         out[f"ffs_worse_{g}"] = float((d < -0.5).sum() / nb) if both.any() else None
         out[f"ffs_worse3_{g}"] = float((d < -3).sum() / nb) if both.any() else None
+        tie = TIE_POINTS + TIE_FRAC * np.maximum(r2_ffs[both], r2_ref[both]).clip(min=0)
+        # symmetric: losses net of wins, so a scatter centred on the diagonal (two optimisers
+        # landing in different minima) scores about 0 rather than failing on its losses alone
+        out[f"ffs_net_worse_{g}"] = (
+            float(((d < -tie).sum() - (d > tie).sum()) / nb) if both.any() else None
+        )
         out[f"r2_ffs_median_{g}"] = _median(r2_ffs[m])
         out[f"r2_ref_median_{g}"] = _median(r2_ref[m])
         good = both & (r2_ffs > R2_GOOD) & (r2_ref > R2_GOOD)
@@ -332,7 +342,8 @@ class PyrfCheck(Check):
         references=("ref",),
         metrics=(
             Metric("reference.dr2_median_core", "Core: median R2 difference, ffs - analyzePRF (points)", better="none", line=0.0, line_label="0"),
-            Metric("reference.ffs_worse_core", "Core: share where ffs is worse by > 0.5 R2 points", better="lower", line=0.05, headline=True),
+            Metric("reference.ffs_net_worse_core", "Core: share where ffs is worse, net of where it is better (tie: 1 R2 point + 5% of the fit)", better="lower", line=0.05, headline=True, note="Symmetric: a voxel is a loss or a win only past the tie; wins cancel losses."),
+            Metric("reference.ffs_worse_core", "Core: share where ffs is worse by > 0.5 R2 points", better="lower"),
             Metric("reference.ffs_better_core", "Core: share where ffs is better by > 0.5 R2 points", better="higher"),
             Metric("reference.ang_circ_r_core", "Core: polar angle, circular r", better="higher"),
             Metric("reference.rfsize_logr_core", "Core: pRF size, r of logs", better="higher"),

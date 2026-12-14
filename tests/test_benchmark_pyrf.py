@@ -132,6 +132,8 @@ def test_group_metrics_separate_the_groups():
     ref["finite"][0] = False
     m = group_metrics(labels, r2_ffs, r2_ref, ffs, ref)
     assert m["ffs_worse_core"] == 0 and m["ffs_worse3_edge"] == 0.5
+    assert m["ffs_net_worse_edge"] == 0.5  # 5 points is past the 1 + 5% x 50 = 3.5 tie
+
     assert m["nonfinite_ref_core"] == 1 and m["nonfinite_ffs_core"] == 0
     assert "expt_floor_ffs_core" not in m  # only reported when exponents are given
     ffs["exponent"] = np.r_[np.full(5, 0.001), np.full(35, 0.5)]
@@ -153,3 +155,18 @@ def test_stable_mat_keeps_bytes_only_for_the_same_data(tmp_path):
     assert p.read_bytes() == first  # header time would otherwise change the store key
     write_stable_mat(p, {"x": np.arange(6.0)})  # new voxels must reach analyzePRF
     assert p.read_bytes() != first and not (tmp_path / "in.mat.tmp").exists()
+
+
+def test_net_worse_is_symmetric_and_scales_the_tie():
+    labels = np.ones(40, int)
+    r2_ref = np.full(40, 40.0)
+    r2_ffs = r2_ref.copy()
+    r2_ffs[:10] -= 5  # ten losses past the 3-point tie at R2 40
+    r2_ffs[10:20] += 5  # ten wins: they cancel
+    fin = np.ones(40, bool)
+    par = {"angle": np.zeros(40), "eccentricity": np.ones(40), "rfsize": np.ones(40), "finite": fin}
+    m = group_metrics(labels, r2_ffs, r2_ref, par, dict(par))
+    assert m["ffs_worse_core"] == 0.25 and m["ffs_net_worse_core"] == 0
+    r2_ffs[10:20] = 40 - 2.5  # inside the tie at R2 40, though past the old 0.5-point line
+    m = group_metrics(labels, r2_ffs, r2_ref, par, dict(par))
+    assert m["ffs_net_worse_core"] == 0.25 and m["ffs_worse_core"] == 0.5
