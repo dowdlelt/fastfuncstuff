@@ -771,6 +771,16 @@ def create_parser() -> argparse.ArgumentParser:
         help="Lower bound on the CSS exponent (analyzePRF exptlowerbound)",
     )
     model.add_argument(
+        "-sigma_lower_bound",
+        type=float,
+        default=0.5,
+        help=(
+            "Lower bound on the pRF sigma, in stimulus pixels after any downsampling. A "
+            "narrower Gaussian is a single pixel whatever its size, so below this the fit "
+            "trades sigma against gain without limit and stalls; analyzePRF has no bound"
+        ),
+    )
+    model.add_argument(
         "-hrf-select",
         "-hrf_select",
         type=_hrf_select_spec,
@@ -2699,6 +2709,7 @@ def main(argv: list[str] | None = None) -> int:
         damping=args.gn_damping,
         step_tolerance=args.gn_step_tol,
         min_exponent=args.expt_lower_bound,
+        min_sigma=args.sigma_lower_bound,
         fix_exponent=args.model_mode == 3,
         stagewise_exponent=args.model_mode == 1,
         polish_dtype=torch.float64 if args.refine_precision == "polish" else None,

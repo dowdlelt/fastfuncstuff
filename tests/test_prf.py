@@ -474,7 +474,11 @@ def test_float64_polish_never_loses_to_float32_and_keeps_dtype(backend):
             run_starts,
             nuisance_per_run=[n.float() for n in nuisance],
             device=torch.device(backend),
-            config=PRFRefinementConfig(stagewise_exponent=True, polish_dtype=polish),
+            # the sub-pixel truth (sigma 0.4) is the float32/float64 disagreement under test,
+            # so the default half-pixel floor is lifted to reach it
+            config=PRFRefinementConfig(
+                stagewise_exponent=True, polish_dtype=polish, min_sigma=1e-3
+            ),
         )
         for name, polish in (("float32", None), ("polish", torch.float64))
     }

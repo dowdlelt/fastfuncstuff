@@ -104,7 +104,11 @@ class PRFRefinementConfig:
     max_iter: int = 50
     damping: float = 1e-3
     step_tolerance: float = 1e-4
-    min_sigma: float = 1e-3
+    # In stimulus pixels. Below about half a pixel the Gaussian is one pixel whatever its
+    # size: sigma and gain trade off without limit (gains past 1e20), the position
+    # gradient vanishes and Gauss-Newton stalls in that corner. On ds004496 unit 6995 a
+    # 1e-3 floor lost 76 voxels to analyzePRF by > 0.5 R2 points; 0.5 lost 11 and won 119.
+    min_sigma: float = 0.5
     min_exponent: float = 1e-3
     max_line_search: int = 4
     # After refining in the data's dtype, refine again from that answer in this
