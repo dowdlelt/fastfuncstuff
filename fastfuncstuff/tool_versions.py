@@ -20,6 +20,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_autoproc": "1.1.0",  # 1.1: -use_daemon
     "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
+    "ffs_bigbench": "1.0.0",
     "ffs_blind_denoise": "1.0.1",  # 1.0.1: create -out folder before training
     "ffs_blipflip": "3.0.1",  # 3.0.1: fused CG / Kronecker penalty (field r=0.99999988); 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
     "ffs_bsds": "1.0.0",
