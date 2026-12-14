@@ -54,7 +54,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_locomoco": "1.0.2",  # 1.0.2: fused Lanczos-3 pulls, single-reference LK pyramid
     "ffs_medic": "1.0.0",
     "ffs_megre": "1.0.0",
-    "ffs_moco": "1.0.3",  # reuse restricted and initial fine-pass warps
+    "ffs_moco": "1.0.4",  # reuse warps and batch CPU estimation blur
     "ffs_motsim": "1.0.0",
     "ffs_nordic": "1.0.4",  # 1.0.4: real float32 magnitude path, tile-factored g-factor Gram (r=0.9999981); 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
     "ffs_nwarp": "1.0.1",  # 1.0.1: cached interior-tap slopes in the tissue-following sampler

@@ -865,3 +865,11 @@ def test_batched_fine_pass_keeps_only_improved_steps():
         init_params=init,
     )
     torch.testing.assert_close(params[:, 0], torch.tensor([1.0, 0.0]))
+
+
+def test_batched_blur_preserves_independent_frames():
+    frames = torch.zeros(3, 5, 11, 13)
+    frames[0, 0, 2, 4] = 1
+    frames[2, -1, 7, 9] = 3
+    expected = torch.stack([_blur_volume(v, 4.0) for v in frames])
+    torch.testing.assert_close(_blur_volume(frames, 4.0), expected)

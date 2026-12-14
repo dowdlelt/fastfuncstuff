@@ -1259,10 +1259,7 @@ def _estimation_smoothed(config: MocoConfig) -> bool:
 def _estimation_view(vol: Tensor, config: MocoConfig) -> Tensor:
     """The (optionally batched) volume the estimator sees: -blur, then the slice low-pass."""
     if config.blur_fwhm > 0:
-        if vol.ndim == 4:
-            vol = torch.stack([_blur_volume(v, config.blur_fwhm) for v in vol])
-        else:
-            vol = _blur_volume(vol, config.blur_fwhm)
+        vol = _blur_volume(vol, config.blur_fwhm)
     sigma = _slice_lowpass_sigma(config)
     if sigma > 0:
         if vol.ndim == 4:
@@ -1277,6 +1274,12 @@ def _blur_volume(vol: Tensor, fwhm: float) -> Tensor:
     if fwhm <= 0:
         return vol
     sigma = fwhm / 2.355
+    if vol.ndim == 4:
+        # CPU clamped convolution treats each volume independently. Keep the
+        # accelerator workspace bounded to one volume for the isotropic blur.
+        if vol.device.type == "cpu":
+            return _separable_smooth_3d(vol[:, None], sigma)[:, 0]
+        return torch.stack([_separable_smooth_3d(v, sigma) for v in vol])
     return _separable_smooth_3d(vol, sigma)
 
 
@@ -1359,7 +1362,7 @@ def _run_batched_estimation(
         init_params = None
         if coarse is not None:
             bf_c, wf1_c, WJ_c, JtWJ_c = coarse
-            srcs_coarse = torch.stack([_blur_volume(srcs_raw[i], coarse_fwhm) for i in range(B)])
+            srcs_coarse = _blur_volume(srcs_raw, coarse_fwhm)
             ccfg = _coarse_config(config)
             init_params, _, _ = batched_gn_estimate(
                 srcs_coarse,
