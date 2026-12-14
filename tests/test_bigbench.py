@@ -167,3 +167,100 @@ def test_watch_exits_when_launcher_releases_queue_with_pending(tmp_path, monkeyp
     monkeypatch.setattr(bb, "locked", lambda root: next(state))
     monkeypatch.setattr(bb.time, "sleep", lambda s: None)
     assert main([str(root), "-watch"]) == 0
+
+
+def test_summary_separates_overlapping_pipeline_times():
+    from fastfuncstuff.benchmark.work import timing_summary
+
+    text = timing_summary(
+        [
+            ("ffs_affine", "cuda", 20, 1),
+            ("ffs_formwarp", "cuda", 28, 1),
+            ("ffs_qwarp", "cuda", 43, 1),
+            ("ref_fireants", "cuda", 44, 1),
+        ],
+        148,
+    )
+    assert "wall 148.0 s" in text and "ffs_formwarp (cuda) 28.0 s" in text
+    assert "ref_fireants (cuda) 44.0 s" in text
+    assert "ref 0.0" not in text and "91.0" not in text
+
+
+def test_stop_packages_completed_work_without_launching_next_check(tmp_path, monkeypatch):
+    import signal
+
+    root = host(tmp_path / "demo")
+    calls = []
+
+    def drain(cmd, root, log, jobs, check):
+        calls.append(check)
+        w = Worklist(root / bb.WORKLIST)
+        unit = w.claim_next(check=check)
+        signal.raise_signal(signal.SIGINT)
+        assert bb.stop_requested()
+        w.finish(unit["id"])
+        w.close()
+        bb.refresh(jobs)
+
+    monkeypatch.setattr(bb, "launch", drain)
+    assert main([str(root), "-device", "cpu"]) == 130
+    assert calls == ["moco"] and not bb.stop_requested() and not bb.locked(root)
+    rows = bb.snapshot(next(tmp_path.glob("demo-submit-*")))[1]
+    assert rows["moco"]["done"] == 1 and rows["allineate"]["pending"] == 1
+
+
+def test_queue_budget_limits_retry_reset(tmp_path, capsys):
+    root = host(tmp_path / "local", ("moco",))
+    w = Worklist(root / bb.WORKLIST)
+    w.add_units("moco", "demo", [({"sub": "2"}, [])])
+    for _ in range(2):
+        w.finish(w.claim_next()["id"], "failed", "bad input")
+    assert main([str(root), "-device", "cpu", "-retry_failed", "-max_units", "1", "-plan"]) == 0
+    assert "-retry_failed -check moco -unit_ids 1" in capsys.readouterr().out
+    assert w.reset("failed", "moco", [1]) == 1
+    assert w.status()[0]["n"] == 1
+    w.close()
+
+
+def test_deadline_crossed_during_gpu_probe_leaves_unit_pending(tmp_path, monkeypatch):
+    from fastfuncstuff.benchmark import work
+
+    root = host(tmp_path / "local", ("moco",))
+    w = Worklist(root / bb.WORKLIST)
+    monkeypatch.setattr(work, "_load_checks", lambda previous: {"moco": object})
+    monkeypatch.setattr(work, "disk_low", lambda root: None)
+    marker = tmp_path / "stop"
+    monkeypatch.setenv("FFS_BENCH_STOP_FILE", str(marker))
+    monkeypatch.setattr(work, "gpu_busy", lambda device: marker.touch())
+    assert work.run(w, root, root / "manifests", None, 1, "cuda", True) == 0
+    assert bb.snapshot(root)[1]["moco"]["pending"] == 1
+    marker.unlink()
+    w.finish(w.claim_next()["id"])
+    monkeypatch.setattr(work, "gpu_busy", lambda device: pytest.fail("waiting on an empty queue"))
+    assert work.run(w, root, root / "manifests", None, 1, "cuda", True) == 0
+    w.close()
+
+
+def test_manifest_error_fails_claim_instead_of_stranding_it(tmp_path, monkeypatch):
+    from fastfuncstuff.benchmark import work
+
+    root = host(tmp_path / "demo", ("moco",))
+    w = Worklist(root / bb.WORKLIST)
+    monkeypatch.setattr(work, "_load_checks", lambda previous: {"moco": object})
+    monkeypatch.setattr(work, "disk_low", lambda root: None)
+    assert work.run(w, root, root / "manifests", None, 1, "cpu", True) == 1
+    assert bb.snapshot(root)[1]["moco"]["failed"] == 1
+    w.close()
+
+
+def test_plan_quotes_environment_and_paths(tmp_path, monkeypatch, capsys):
+    import shlex
+
+    monkeypatch.delenv("FFS_TPM", raising=False)
+    (tmp_path / "TPM.nii").touch()
+    root = host(tmp_path / "space and ' quote", ("moco",))
+    assert main([str(root), "-plan", "-device", "cpu"]) == 0
+    cmd = next(line for line in capsys.readouterr().out.splitlines() if " -run " in line)
+    words = shlex.split(cmd)
+    assert words[:2] == [f"FFS_BENCH_ROOT={root}", f"FFS_TPM={tmp_path}/TPM.nii"]
+    assert words[words.index("-root") + 1] == str(root)

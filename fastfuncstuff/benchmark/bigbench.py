@@ -7,15 +7,17 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import ExitStack, closing, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .watch import WORKLIST, _connect
-from .work import _hms, deadline_from, disk_low
+from .work import _hms, deadline_from, disk_low, stop_requested
 from .worklist import progress_of
 
 
@@ -118,7 +120,7 @@ def current_unit(root, check):
 
 
 def render(jobs, active=None, *, live=False):
-    width = min(100, max(60, shutil.get_terminal_size().columns - 2))
+    width = min(100, max(20, shutil.get_terminal_size().columns - 2))
 
     def style(text, code):
         text = "".join(ch for ch in text if ch.isprintable())[:width]
@@ -138,7 +140,7 @@ def render(jobs, active=None, *, live=False):
             done, run, left, fail, skip = counts
             total = sum(counts)
             n = int(12 * (done + fail + skip) / total)
-            running = active == (root, check) or run
+            running = (active == (root, check) and left) or run
             prefix = "▶" if running else "!" if fail else "✓" if not left else "·"
             eta = _hms(left * r["median_s"] / run) if run and left and r["median_s"] else "-"
             line = f"{prefix} {check:<14} {'█' * n}{'░' * (12 - n)} {done:4}/{total:<4} {run:4} {left:5} {fail:5} {skip:5} {eta:>8}"
@@ -150,7 +152,7 @@ def render(jobs, active=None, *, live=False):
     done, run, left, fail, skip = totals
     total = sum(totals)
     pct = (done + fail + skip) / total
-    slots = width - 24
+    slots = max(1, width - 24)
     n = int(slots * pct)
     return "\n".join(
         [
@@ -195,15 +197,31 @@ def refresh(jobs):
                 rows[check] = current[check]
 
 
-def launch(cmd, root, log, jobs, check):
-    env = dict(os.environ, FFS_BENCH_ROOT=str(root))
-    if (root.parent / "TPM.nii").is_file():
+def worker_env(root):
+    env = {"FFS_BENCH_ROOT": str(root)}
+    if "FFS_TPM" not in os.environ and (root.parent / "TPM.nii").is_file():
         env.setdefault("FFS_TPM", str(root.parent / "TPM.nii"))
-    print(f"\n▶ {root.name} / {check}   log {log}", flush=True)
+    return env
+
+
+def command_line(root, cmd):
+    assignments = " ".join(f"{key}={shlex.quote(value)}" for key, value in worker_env(root).items())
+    return f"{assignments} {shlex.join(cmd)}"
+
+
+def launch(cmd, root, log, jobs, check):
+    if "-run" in cmd:
+        print(f"\n▶ {root.name} / {check}   log {log}", flush=True)
     with log.open("ab") as out:
-        out.write((shlex.join(cmd) + "\n").encode())
+        out.write((command_line(root, cmd) + "\n").encode())
         out.flush()
-        child = subprocess.Popen(cmd, env=env, stdout=out, stderr=subprocess.STDOUT)
+        child = subprocess.Popen(
+            cmd,
+            env={**os.environ, **worker_env(root)},
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
         display = Display()
         try:
             while child.poll() is None:
@@ -215,9 +233,11 @@ def launch(cmd, root, log, jobs, check):
                     tail = f.read().decode(errors="replace").strip().splitlines()
                 detail = (
                     tail[-1]
-                    if tail and not tail[-1].startswith(sys.executable)
+                    if tail and not tail[-1].startswith("FFS_BENCH_ROOT=")
                     else "Starting workers…"
                 )
+                if stop_requested():
+                    detail = "Stop requested. Finishing active units before packaging. Ctrl-C again forces exit."
                 with suppress(sqlite3.OperationalError):
                     display.update(jobs, (root, check), detail)
                 try:
@@ -233,6 +253,19 @@ def launch(cmd, root, log, jobs, check):
     if child.returncode:
         raise RuntimeError(f"Worker exited {child.returncode}. See {log}")
     refresh(jobs)
+    if "-run" in cmd:
+        with log.open("rb") as f:
+            f.seek(max(0, log.stat().st_size - 8192))
+            last = next(
+                (
+                    line
+                    for line in reversed(f.read().decode(errors="replace").splitlines())
+                    if "done: wall " in line or "FAILED:" in line
+                ),
+                "",
+            )
+        if last:
+            print(last.strip(), flush=True)
 
 
 def locked(root):
@@ -247,6 +280,34 @@ def locked(root):
     except FileNotFoundError:
         pass
     return False
+
+
+@contextmanager
+def drain_on_interrupt():
+    """Workers live in separate sessions. A run-specific file reaches pool children
+    even when the signal arrives between worker launches."""
+    with TemporaryDirectory(prefix="ffs-bigbench-") as directory:
+        marker = Path(directory) / "stop"
+        previous = os.environ.get("FFS_BENCH_STOP_FILE")
+        os.environ["FFS_BENCH_STOP_FILE"] = str(marker)
+
+        def request_stop(signum, frame):
+            if marker.exists():
+                raise KeyboardInterrupt
+            marker.touch()
+
+        handlers = {
+            sig: signal.signal(sig, request_stop) for sig in (signal.SIGINT, signal.SIGTERM)
+        }
+        try:
+            yield
+        finally:
+            for sig, old in handlers.items():
+                signal.signal(sig, old)
+            if previous is None:
+                os.environ.pop("FFS_BENCH_STOP_FILE", None)
+            else:
+                os.environ["FFS_BENCH_STOP_FILE"] = previous
 
 
 def execute(args):
@@ -285,6 +346,7 @@ def execute(args):
         if not args.plan:
             import fcntl
 
+            locks.enter_context(drain_on_interrupt())
             for root in jobs:
                 handle = locks.enter_context((root / ".bigbench.lock").open("a"))
                 try:
@@ -306,16 +368,19 @@ def execute(args):
 def run_queue(jobs, args, flags, stop, stamp):
     remaining = args.max_units
     failed = False
+    low = None
     for root, rows in jobs.items():
         base = [sys.executable, "-u", "-m", "fastfuncstuff.benchmark.work", "-root", str(root)]
         ran = False
         for check, r in rows.items():
             recover = r["running"] if args.reset_running else 0
             count = r["pending"] + (r["failed"] if args.retry_failed else 0) + recover
-            if not count or remaining == 0 or (stop is not None and time.time() >= stop):
+            if stop_requested(stop) or remaining == 0:
+                break
+            if not count:
                 continue
-            if low := disk_low(root):
-                raise RuntimeError(f"{root} disk low ({low})")
+            if not args.plan and (low := disk_low(root)):
+                break
             if Path(check).name != check:
                 raise ValueError(f"Invalid check name {check!r}")
             log = root / f"bigbench-{stamp}-{check}.log"
@@ -335,13 +400,18 @@ def run_queue(jobs, args, flags, stop, stamp):
                             "SELECT id FROM units WHERE check_name=? AND (status='pending' OR (? AND status='failed') OR (? AND status='running')) ORDER BY id LIMIT ?",
                             (check, args.retry_failed, args.reset_running, limit),
                         )
-                        cmd += ["-unit_ids", *(str(row[0]) for row in ids)]
+                        subset = ["-unit_ids", *(str(row[0]) for row in ids)]
+                        if len(subset) == 1:
+                            raise RuntimeError(f"Queue changed while selecting {check}")
+                        for reset in cmds:
+                            reset.extend(subset)
+                        cmd.extend(subset)
                 cmd += ["-max_units", str(limit)]
                 remaining -= limit
             cmds.append(cmd)
             for cmd in cmds:
                 if args.plan:
-                    print(f"FFS_BENCH_ROOT={shlex.quote(str(root))} {shlex.join(cmd)}")
+                    print(command_line(root, cmd))
                 else:
                     launch(cmd, root, log, jobs, check)
             ran = True
@@ -350,15 +420,11 @@ def run_queue(jobs, args, flags, stop, stamp):
                 if after["failed"] > (0 if args.retry_failed else r["failed"]):
                     print(f"{after['failed']} failed in {check}. See {log}")
                     failed = True
-                if (
-                    after["pending"]
-                    and after["pending"] >= count
-                    and (stop is None or time.time() < stop)
-                ):
+                if stop_requested(stop) or (after["pending"] and (low := disk_low(root))):
+                    break
+                if after["pending"] and after["pending"] >= count:
                     raise RuntimeError(f"No progress on {check}. See {log}")
-                if after["running"] or (
-                    after["pending"] and remaining != 0 and (stop is None or time.time() < stop)
-                ):
+                if after["running"] or (after["pending"] and remaining != 0):
                     raise RuntimeError(f"Unfinished {check}. See {log}")
         if ran and not args.no_submit:
             out = root.with_name(f"{root.name}-submit-{stamp}")
@@ -370,10 +436,15 @@ def run_queue(jobs, args, flags, stop, stamp):
                 out.mkdir()
                 submit(root, out)
                 print(f"SYNC {out}", flush=True)
+        if low:
+            raise RuntimeError(f"{root} disk low ({low}). Remaining work stays pending.")
     if not args.plan:
         Display().update(jobs)
+        if stop_requested():
+            print("Stopped after active units. Remaining work stays pending.")
+            return 130
         if not any(r["pending"] or r["running"] for rows in jobs.values() for r in rows.values()):
-            print("Queue finished.")
+            print("Queue finished with failures." if failed else "Queue finished.")
         elif remaining == 0:
             print("Unit limit reached. Remaining work stays pending.")
         elif stop is not None and time.time() >= stop:

@@ -233,12 +233,18 @@ class Worklist:
             (status, time.time(), error, unit_id),
         )
 
-    def reset(self, status: str = "failed", check: str | None = None) -> int:
+    def reset(
+        self, status: str = "failed", check: str | None = None, ids: Iterable[int] | None = None
+    ) -> int:
         """Return units in ``status`` (e.g. failed, or running after a crash) to pending."""
         q, args = "UPDATE units SET status='pending', claimed_by=NULL WHERE status=?", [status]
         if check:
             q += " AND check_name=?"
             args.append(check)
+        if ids is not None:
+            only = list(ids)
+            q += f" AND id IN ({','.join('?' * len(only))})"
+            args.extend(only)
         return self.db.execute(q, args).rowcount
 
     # -- recording ---------------------------------------------------------

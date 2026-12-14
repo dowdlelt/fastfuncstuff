@@ -900,6 +900,18 @@ th{background:#f6f6f6}td.u{font-family:ui-monospace,monospace;font-size:.9em;col
 </body></html>"""
 
 
+def recorded_seconds(check: str, timings: pd.DataFrame) -> float:
+    """Count the common MNI affine once while preserving each end-to-end comparison."""
+    total = float(timings.seconds.sum())
+    if check != "warp_mni" or timings.empty:
+        return total
+    key = ["host", "unit_id", "device"]
+    affine = timings.loc[timings.side == "ffs_affine", [*key, "seconds"]]
+    pipelines = timings.side.isin(["ffs_formwarp", "ffs_qwarp", "ffs_optiwarp_hs", "ref_fireants"])
+    shared = timings.loc[pipelines, key].merge(affine, on=key, validate="m:1")
+    return total - float(shared.seconds.sum())
+
+
 def build_paper(root: Path, out: Path) -> Path:
     import jinja2
 
@@ -919,9 +931,9 @@ def build_paper(root: Path, out: Path) -> Path:
     per_tool = fig_per_tool(sp, out, "fig5_per_tool")
     threads = fig_threads(thread_table(root), out, "fig6_threads")
     a = var["acq"]
-    hours = sum(float(t.seconds.sum()) for _, _, t in data.values()) / 3600
+    hours = sum(recorded_seconds(c, t) for c, (_, _, t) in data.items()) / 3600
     tiles = [(f"{var['units']:,}", f"units scored, {var['checks']} checks"), (str(var["datasets"]), "datasets"),
-             (f"{var['subjects']:,}", "subjects"), (f"{hours:,.0f} h", "tool wall time kept"),
+             (f"{var['subjects']:,}", "subjects"), (f"{hours:,.0f} h", "recorded tool time"),
              (str(len(a.vendor.dropna().unique())), "scanner vendors")]  # fmt: skip
     fixed = ", ".join(f"{v:.1f} s on the {ARCH[k][0]}" for k, v in startup["fixed"].items())
     bd = BATCH_DEMO
@@ -953,7 +965,7 @@ def build_paper(root: Path, out: Path) -> Path:
         "MELODIC against itself), the share of units where ffs is better, tied or worse.",
         "<b>a</b> Speed-up of every unit (points) per comparison and hardware class; boxes span the "
         "interquartile range with the median marked, whiskers the 5th to 95th percentile. The "
-        "reference runs on the same host's CPU. Each check's longest-running comparison plus every one "
+        "reference runs on the same host. FireANTs uses CUDA. Each check's longest-running comparison plus every one "
         "against niimath or ANTs; fewer than three units on a machine are left out. ffs_moco against "
         "niimath has its own section below (start-up time). <b>b</b> Median time per unit of each check's headline comparison, by tool family: colour is the "
         "tool, shape the machine; diagonals mark 1×, 10×, 100×. A speed-up matters where the reference "

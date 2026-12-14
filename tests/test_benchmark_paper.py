@@ -43,3 +43,19 @@ def test_headline_share_against_line_and_lower_is_better_rate():
     assert trans.share == pytest.approx(2 / 3)
     # a lower-is-better rate fails only where it is 1 (the old report counted every 0)
     assert t.loc["ffs_x vs refx: wrong"].share == pytest.approx(3 / 4)
+
+
+def test_mni_tool_time_counts_shared_affine_once_per_run():
+    t = pd.DataFrame(
+        [
+            ("a", 9, "cuda", "ffs_affine", 20),
+            ("a", 9, "cuda", "ffs_qwarp", 46),
+            ("a", 9, "cuda", "ref_fireants", 43),
+            ("a", 9, "cpu", "ref", 100),
+            ("b", 9, "cuda", "ffs_affine", 12),
+            ("b", 9, "cuda", "ffs_formwarp", 21),
+        ],
+        columns=["host", "unit_id", "device", "side", "seconds"],
+    )
+    assert paper.recorded_seconds("warp_mni", t) == 20 + 26 + 23 + 100 + 12 + 9
+    assert t.seconds.tolist() == [20, 46, 43, 100, 12, 21]

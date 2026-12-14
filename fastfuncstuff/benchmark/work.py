@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -98,7 +99,6 @@ def gpu_busy(device: str, min_free_gb: float = 6.0, util_pct: float = 20.0) -> s
     utilization belongs to someone else's fit. Idle contexts (a viewer, a notebook kernel)
     hold a few hundred MB at 0 % and must not block a night's run."""
     import subprocess
-    import time
 
     if not device.startswith("cuda"):
         return None
@@ -274,7 +274,7 @@ def _start_prefetch(wl, manifests, cache: Path, check, checks, rerun_only, datas
         m = _manifest(manifests, nxt["dataset"])
     except Exception:
         return None
-    if m["source"]["kind"] != "s3":
+    if m.get("source", {}).get("kind") != "s3":
         return None
     rels = json.loads(nxt["inputs"])
 
@@ -287,6 +287,20 @@ def _start_prefetch(wl, manifests, cache: Path, check, checks, rerun_only, datas
     t = threading.Thread(target=go, name=f"prefetch-{nxt['id']}", daemon=True)
     t.start()
     return t
+
+
+def stop_requested(until: float | None = None) -> bool:
+    """BigBench gives all descendants one run-specific stop file, including pool retries."""
+    path = os.environ.get("FFS_BENCH_STOP_FILE")
+    return (until is not None and time.time() >= until) or bool(path and Path(path).exists())
+
+
+def timing_summary(timings, elapsed: float) -> str:
+    """Each recorded side is a separate measurement. Several may share a fit."""
+    parts = [f"wall {elapsed:.1f} s"]
+    for side, device, seconds, _ in timings:
+        parts.append(f"{side} ({device}) {seconds:.1f} s")
+    return " | ".join(parts)
 
 
 def run(
@@ -304,7 +318,6 @@ def run(
     datasets: tuple[str, ...] = (),
     ids: tuple[int, ...] = (),
 ) -> int:
-    import time
 
     from .fetch import fetch, sha256
 
@@ -319,16 +332,11 @@ def run(
         if low := disk_low(root):
             print(f"disk low ({low}); leaving the rest pending", flush=True)
             break
-        if until is not None and time.time() >= until:
-            print("stop time reached; leaving the rest pending", flush=True)
+        if stop_requested(until):
+            print("Stopping before the next claim. Remaining work stays pending.", flush=True)
             break
-        busy = gpu_busy(device)
-        if busy:
-            print(f"GPU in use by someone else ({busy}); waiting {gpu_wait_s:.0f} s", flush=True)
-            time.sleep(gpu_wait_s)
-            continue
         cache = root / "cache"
-        u = wl.claim_next(
+        selection = dict(
             check=check,
             known_checks=checks,
             rerun_only=rerun_only,
@@ -336,23 +344,46 @@ def run(
             datasets=datasets,
             ids=ids,
         )
+        # A busy GPU should never hold up a completed queue. Recheck the deadline
+        # after sampling utilization because the busy probe itself can take 10 seconds.
+        if device.startswith("cuda"):
+            if wl.claim_next(**selection, peek=True) is None:
+                break
+            busy = gpu_busy(device)
+            if busy:
+                end = time.time() + gpu_wait_s
+                if until is not None:
+                    end = min(end, until)
+                print(
+                    f"GPU busy ({busy}). Waiting up to {max(0, end - time.time()):.0f} s.",
+                    flush=True,
+                )
+                while not stop_requested(until) and (delay := end - time.time()) > 0:
+                    time.sleep(min(delay, 1.0))
+                continue
+        if stop_requested(until):
+            break
+        u = wl.claim_next(**selection)
         if u is None:
             break
-        prefetch = _start_prefetch(wl, manifests, cache, check, checks, rerun_only, datasets, ids)
         started = time.time()
-        key = json.loads(u["unit_key"])
-        label = f"[{u['id']}] {u['check_name']} {u['dataset']} {' '.join(f'{k}-{v}' for k, v in key.items())}"
-        print(label, flush=True)
-        work = root / "units" / u["check_name"] / u["dataset"] / f"unit{u['id']:06d}"
-        from .census import unit_exclusion
-
-        why = unit_exclusion(_manifest(manifests, u["dataset"]), u["check_name"], key)
-        if why:  # curated after the unit was planned
-            wl.finish(u["id"], "excluded", why)
-            print(f"    excluded: {why}", flush=True)
-            continue
+        n_done += 1
         try:
+            key = json.loads(u["unit_key"])
+            label = f"[{u['id']}] {u['check_name']} {u['dataset']} {' '.join(f'{k}-{v}' for k, v in key.items())}"
+            print(label, flush=True)
+            work = root / "units" / u["check_name"] / u["dataset"] / f"unit{u['id']:06d}"
+            from .census import unit_exclusion
+
             m = _manifest(manifests, u["dataset"])
+            if why := unit_exclusion(m, u["check_name"], key):
+                wl.finish(u["id"], "excluded", why)
+                print(f"    excluded: {why}", flush=True)
+                continue
+            if n_done < max_units and not stop_requested(until):
+                prefetch = _start_prefetch(
+                    wl, manifests, cache, check, checks, rerun_only, datasets, ids
+                )
             paths, _ = fetch(m, json.loads(u["inputs"]), root / "cache")
             # Every cached input, not only the ones this unit downloaded: with parallel
             # workers another unit may have fetched it, and the last user prunes it.
@@ -399,17 +430,13 @@ def run(
             wl.record_provenance(u["id"], "host", get_hardware_info(device))
             wl.record_provenance(u["id"], "worker", worker_info())
             wl.finish(u["id"], "done")
-            t = {s: sec for s, _, sec, _ in res.timings}
-            # Multi-tool checks time each ffs tool on its own side (ffs_qwarp, ...).
-            ffs_s = t.get("ffs", sum(v for s, v in t.items() if s.startswith("ffs_")))
-            if not ffs_s:  # a thread sweep: sides are ffs@<count>; this is all of them
-                ffs_s = sum(v for s, v in t.items() if s.startswith("ffs"))
+            summary = timing_summary(res.timings, time.time() - started)
             ref_m = res.metrics.get("reference", {})
             if not ref_m and (th := res.metrics.get("threads")):
                 keys = ("bit_identical", "max_rel_diff", "threads_pack", "speedup_best")
                 ref_m = {k: th.get(k) for k in keys}
             brief = ", ".join(f"{k}={v:.4g}" for k, v in list(ref_m.items())[:4] if v is not None)
-            print(f"    done: ref {t.get('ref', 0):.1f} s, ffs {ffs_s:.1f} s | {brief}", flush=True)
+            print(f"    done: {summary}" + (f" | {brief}" if brief else ""), flush=True)
         except Exception as e:  # a bad unit is recorded, the loop goes on
             # By name: _load_checks reloads checks.base between units, so the class a check
             # raises is not the one imported when the runner started.
@@ -433,7 +460,6 @@ def run(
                 freed += trim_cache(cache, cap, wl.inputs_of(), disk_reserve_bytes(cache))
             if freed:
                 print(f"    pruned {freed / 1e6:.0f} MB", flush=True)
-        n_done += 1
     if prefetch is not None:  # a daemon thread killed at exit would leave a .part file
         prefetch.join()
     return n_done
@@ -863,9 +889,9 @@ def main(argv: list[str] | None = None) -> int:
     elif args.progress:
         print(format_progress(wl.progress()))
     elif args.retry_failed:
-        print(f"{wl.reset('failed', args.check)} units back to pending")
+        print(f"{wl.reset('failed', args.check, args.unit_ids)} units back to pending")
     elif args.reset_running:
-        print(f"{wl.reset('running', args.check)} units back to pending")
+        print(f"{wl.reset('running', args.check, args.unit_ids)} units back to pending")
     elif args.redo:
         n = redo(wl, args.root, args.redo, args.tools)
         what = (
