@@ -839,15 +839,52 @@ def oracle_table(root: Path, data: dict) -> pd.DataFrame:
                                  "value": sc[f"pair_{score}_{q}"], "role": _role(tool, spec.tools.get(tool, tool))})  # fmt: skip
             continue
         better = {m.key: m for m in spec.metrics}
+        phase = dict(zip(df.unit_id, df.phase, strict=True)) if "phase" in df else {}
+        label = {}
+        if phase:  # each row carries the rate it is judged on: runs whose phase locked on
+            right = pd.to_numeric(df.get(keys[0].replace("_plv", "_right")), errors="coerce")
+            for has, (name, rank) in PHASE_ROWS.items():
+                w = right[df.phase == has].dropna()
+                label[has] = (f"{name}\n{w.mean():.0%} of {len(w)} right" if len(w) else name, rank)
         for key in keys:
             d = R.metric_long(df, better[key], spec)
             tissue = (key.split(".")[1].split("_")[0].upper() + ": ") if len(keys) > 1 else ""
             for r in d.to_dict("records"):
                 tool = str(r["tool"] or "")
-                rows.append({"panel": k, "row": tissue + _short(tool or spec.timing.get("ffs")),
+                row, rank = tissue + _short(tool or spec.timing.get("ffs")), 0
+                if r["unit_id"] in phase:  # physio: runs given phase images on top
+                    row, rank = label[bool(phase[r["unit_id"]])]
+                rows.append({"panel": k, "row": row, "rank": rank,
                              "unit_id": r["unit_id"], "value": r["value"], "dataset": r["dataset"],
                              "role": _role(str(r["suffix"]), tool or "ffs_")})  # fmt: skip
     return pd.DataFrame(rows)
+
+
+PHASE_ROWS = {True: ("with phase", 0), False: ("magnitude only", 1)}
+
+
+def tag_physio_phase(root: Path, data: dict) -> None:
+    """Add physio's ``phase`` column: whether ffs_physio was given the run's phase images
+    (it takes them whenever the dataset has one per magnitude echo)."""
+    import sqlite3
+
+    if "physio" not in data:
+        return
+    had: dict = {}
+    for _, path in R.worklist_files(root):
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            got = db.execute(
+                "SELECT dataset, unit_key, inputs FROM units WHERE check_name = 'physio'"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            got = []
+        finally:
+            db.close()
+        for ds, key, inputs in got:
+            had[(ds, key)] = had.get((ds, key), False) or "phase" in (inputs or "")
+    df = data["physio"][1]
+    df["phase"] = [had.get((d, k), False) for d, k in zip(df.dataset, df.unit_key, strict=True)]
 
 
 def _role(suffix: str, name: str) -> str:
@@ -872,7 +909,8 @@ def oracle_panels(data: dict) -> pd.DataFrame:
         if check == "physio" and check in data:  # the rate it is judged on, beside the locking
             col = "truth.card_right" if "card" in keys[0] else "truth.resp_right"
             v = pd.to_numeric(data[check][1].get(col), errors="coerce").dropna()
-            note = f"{v.mean():.0%} of {len(v)} runs right" if len(v) else ""
+            # the split rows carry their own rates; the pooled one only when nothing is split
+            note = "" if "phase" in data[check][1] else f"{v.mean():.0%} of {len(v)} runs right"
         rows.append({"panel": k, "check": check, "title": title,
                      "xlabel": xlabel + ("  (← better)" if lower else "  (better →)"),
                      "cohort": keys[0].startswith("cohort:"), "note": note,
@@ -901,8 +939,10 @@ def fig_oracle(orc: pd.DataFrame, panels: pd.DataFrame, out: Path, stem: str, nc
             ax.set_visible(False)
             continue
         pm = panels.iloc[k]
-        rows = (g.groupby("row").role.first().map(order).reset_index()
-                .sort_values(["role", "row"]).row.tolist())  # fmt: skip
+        g = g.assign(rank=g["rank"].fillna(0)) if "rank" in g else g.assign(rank=0)
+        rows = (g.groupby("row").agg(role=("role", "first"), rank=("rank", "first"))
+                .assign(role=lambda d: d.role.map(order)).reset_index()
+                .sort_values(["role", "rank", "row"]).row.tolist())  # fmt: skip
         for i, h in enumerate(g[g.row == n] for n in rows):
             col = ROLE[h.role.iloc[0]]
             if i % 2 == 0:
@@ -1070,6 +1110,7 @@ def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
         if f.is_file() and f.suffix in (".csv", ".pdf", ".svg", ".html"):
             f.unlink()
     data = load_all(root)
+    tag_physio_phase(root, data)
     par, jud, sp = parity_table(data), judged_table(data), speed_table(data)
     acq, cnt, var = variety_tables(root, data)
     size, orc, panels, tab = (
