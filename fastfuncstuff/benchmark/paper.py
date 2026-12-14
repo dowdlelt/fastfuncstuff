@@ -788,10 +788,12 @@ def fig_threads(tab: pd.DataFrame, out: Path, stem: str) -> str | None:
 
 # Scores against a judge neither tool optimises: (check, metric keys, title, x label). A
 # key without {tool} is the ffs tool's alone (physio has no reference tool, the recording is
-# the judge); None is warp_mni's cohort file.
+# the judge); "cohort:<score>" reads warp_mni's cohort file, which keeps no per-pair scores.
 ORACLE = (
     ("warp_pair", ("truth.dice_mean_{tool}",), "Brain to brain (NIREP16)", "label Dice, manual labels"),
-    ("warp_mni", None, "Brain to MNI (Mindboggle101)", "pairwise DKT31 Dice in MNI"),
+    ("warp_pair", ("truth.hd95_mean_{tool}",), "Brain to brain, boundaries", "label HD95 (mm), mean over labels"),
+    ("warp_mni", ("cohort:dice",), "Brain to MNI (Mindboggle101)", "pairwise DKT31 Dice in MNI"),
+    ("warp_mni", ("cohort:hd95",), "Brain to MNI, boundaries", "pairwise DKT31 HD95 in MNI (mm)"),
     ("segment", ("truth.gm_dice_{tool}", "truth.wm_dice_{tool}"), "Segmentation", "Dice with manual labels"),
     ("physio", ("truth.card_plv",), "Cardiac phase, from BOLD alone", "phase locking with the pulse recording"),
     ("physio", ("truth.resp_plv",), "Respiratory phase, from BOLD alone", "phase locking with the belt"),
@@ -807,18 +809,22 @@ ROLE = {"ffs": "#257de0", "reference": "#4d4d4d", "baseline": "#b3b3b3"}
 
 def oracle_table(root: Path, data: dict) -> pd.DataFrame:
     """unit_id, panel, row, role, value for every ORACLE score; warp_mni's cohort adds a
-    median and 5th percentile per tool (it keeps no per-pair scores)."""
+    median and a bad tail per tool: the 5th percentile of Dice, the 95th of HD95."""
     rows = []
     for k, (check, keys, _, _) in enumerate(ORACLE):
         if check not in data:
             continue
         spec, df, _ = data[check]
-        if keys is None:
+        if keys[0].startswith("cohort:"):
+            score = keys[0].split(":")[1]
+            tail = "p05" if score == "dice" else "p95"
             cohs = sorted((Path(root) / "units" / check / "Mindboggle101").glob("cohort_*.json"))
             for tool, sc in (json.loads(cohs[-1].read_text())["scores"] if cohs else {}).items():
-                for q in ("median", "p05"):
-                    rows.append({"panel": k, "row": spec.tools.get(tool, tool), "unit_id": q,
-                                 "value": sc[f"pair_dice_{q}"], "role": _role(tool, spec.tools.get(tool, tool))})  # fmt: skip
+                for q, name in (("median", "median"), (tail, "tail")):
+                    if sc.get(f"pair_{score}_{q}") is None:
+                        continue
+                    rows.append({"panel": k, "row": spec.tools.get(tool, tool), "unit_id": name,
+                                 "value": sc[f"pair_{score}_{q}"], "role": _role(tool, spec.tools.get(tool, tool))})  # fmt: skip
             continue
         better = {m.key: m for m in spec.metrics}
         for key in keys:
@@ -862,11 +868,11 @@ def fig_oracle(orc: pd.DataFrame, data: dict, out: Path, stem: str, ncol: int = 
             col = ROLE[h.role.iloc[0]]
             if i % 2 == 0:
                 ax.axhspan(i - 0.5, i + 0.5, color="#f1f1f1", lw=0, zorder=0)
-            if keys is None:  # cohort summary: median dot, whisker down to the 5th percentile
-                med, p05 = (
-                    float(h.loc[h.unit_id == q, "value"].iloc[0]) for q in ("median", "p05")
+            if keys[0].startswith("cohort:"):  # median dot, whisker out to the bad tail
+                med, tail = (
+                    float(h.loc[h.unit_id == q, "value"].iloc[0]) for q in ("median", "tail")
                 )
-                ax.hlines(i, p05, med, color=col, lw=1.2, zorder=3)
+                ax.hlines(i, tail, med, color=col, lw=1.2, zorder=3)
                 ax.scatter(
                     [med], [i], s=26, color=col, zorder=4, edgecolors="white", linewidths=0.6
                 )
@@ -884,11 +890,11 @@ def fig_oracle(orc: pd.DataFrame, data: dict, out: Path, stem: str, ncol: int = 
                 )
         ax.set_yticks(range(len(rows)), rows, fontsize=9)
         ax.set_ylim(len(rows) - 0.5, -0.5)
-        if keys is not None:
+        if keys[0].startswith("cohort:"):
+            arrow = "  (← better)" if keys[0] == "cohort:hd95" else "  (better →)"
+        else:
             m = next(m for m in data[check][0].metrics if m.key == keys[0])
             arrow = "  (← better)" if m.better == "lower" else "  (better →)"
-        else:
-            arrow = "  (better →)"
         if check == "physio":  # the rate the check is judged on, beside the locking it rests on
             df = data[check][1]
             col = "truth.card_right" if "card" in keys[0] else "truth.resp_right"
@@ -1054,7 +1060,7 @@ def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
         "Scores against a judge neither tool optimises, every unit a point (boxes: interquartile range "
         "and median, whiskers 5th to 95th percentile). Blue ffs, dark gray the reference tools, light "
         "gray no correction (affine only, raw data, headers). Brain to MNI: the Mindboggle101 cohort "
-        "keeps only summaries, the median pairwise Dice (dot) and its 5th percentile (whisker). Physio: "
+        "keeps only summaries, the median pairwise Dice or HD95 (dot) and its worst 5% (whisker: the 5th percentile of Dice, the 95th of HD95). HD95 is the 95th-percentile distance between matching label boundaries, in mm. Physio: "
         "ffs_physio finds the cardiac and respiratory phase from the BOLD data alone; the recording "
         "judges it, and the share of runs whose rate is right is printed beside it.",
         "<b>a</b> Speed-up of one job over its own 1-thread time (median unit per tool), by tool "
