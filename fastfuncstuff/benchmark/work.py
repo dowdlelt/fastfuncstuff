@@ -535,6 +535,46 @@ def redo(wl, root: Path, check: str, tools: list[str]) -> int:
     return len(rows)
 
 
+_SERVICE_ENV = ("PATH", "HOME", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "OMP_NUM_THREADS")
+_SERVICE_ENV_PREFIXES = ("FFS_", "FSL", "AFNI", "ANTS", "FREESURFER", "SUBJECTS_DIR", "MATLAB")
+
+
+def service_env(env: dict[str, str]) -> dict[str, str]:
+    """The environment a benchmark service needs from the launching shell."""
+    return {
+        k: v for k, v in env.items()
+        if k in _SERVICE_ENV or k.startswith(_SERVICE_ENV_PREFIXES)
+    }  # fmt: skip
+
+
+def _drop_flag(argv: list[str], flag: str) -> list[str]:
+    out, skip = [], False
+    for a in argv:
+        if skip:
+            skip = False
+        elif a.replace("-", "_").lstrip("_") == flag:
+            skip = True
+        else:
+            out.append(a)
+    return out
+
+
+def start_service(name: str, memory_max: str, argv: list[str]) -> int:
+    """Re-launch this ``-run`` as a systemd user service with the shell's environment."""
+    import subprocess
+
+    child = _drop_flag(_drop_flag(argv, "service"), "memory_max")
+    cmd = ["systemd-run", "--user", "--unit", name, "-p", f"MemoryMax={memory_max}",
+           f"--working-directory={Path.cwd()}"]  # fmt: skip
+    for k, v in service_env(dict(os.environ)).items():
+        cmd += ["-E", f"{k}={v}"]
+    cmd += [sys.executable, "-u", "-m", "fastfuncstuff.benchmark.work", *child]
+    rc = subprocess.run(cmd).returncode
+    if rc == 0:
+        print(f"started {name}: journalctl --user -u {name} -f")
+    return rc
+
+
 def main(argv: list[str] | None = None) -> int:
     p = FfsArgumentParser(prog="python -m fastfuncstuff.benchmark.work", description=__doc__)
     p.add_argument(
@@ -718,6 +758,17 @@ def main(argv: list[str] | None = None) -> int:
         "leaves them out). For a new architecture, where re-timing the same units is the point.",
     )
     p.add_argument(
+        "-service",
+        metavar="NAME",
+        help="With -run: start the run as the systemd user service NAME, carrying this "
+        "shell's PATH, HOME, FFS_*, FSL and AFNI settings (a bare service has none of them).",
+    )
+    p.add_argument(
+        "-memory_max",
+        default="40G",
+        help="MemoryMax of the -service (default 40G).",
+    )
+    p.add_argument(
         "-paper_after",
         metavar="DIR",
         help="With -run: rebuild the short report and explorer in DIR when the run ends.",
@@ -832,6 +883,11 @@ def main(argv: list[str] | None = None) -> int:
         for h in hostsets(wl):
             print(f"{h['label']:<12} {h['uuid'][:8]}  {h['hostname'] or '?':<16} "
                   f"{h['cpu_model'] or '?':<40} done {h['n_done']} failed {h['n_failed']}  {h['path']}")  # fmt: skip
+    elif args.run and args.service:
+        wl.close()
+        return start_service(
+            args.service, args.memory_max, argv if argv is not None else sys.argv[1:]
+        )
     elif args.run and args.workers != 1:
         from .workers import launch
 

@@ -784,3 +784,13 @@ def test_run_resolves_a_relative_root_and_finds_tools(tmp_path, monkeypatch):
     assert seen["root"] == tmp_path / "b" and seen["root"].is_absolute()
     assert seen["manifests"] == tmp_path / "b" / "manifests"
     assert str(Path(sys.executable).parent) in seen["path"]
+
+
+def test_service_carries_tool_settings_and_drops_its_own_flags():
+    """A bare service lacked PATH, then FFS_TPM: every unit failed for the environment."""
+    from fastfuncstuff.benchmark.work import _drop_flag, service_env
+
+    env = service_env({"PATH": "/x", "FFS_TPM": "/t.nii", "FSLDIR": "/f", "DISPLAY": ":0"})
+    assert env == {"PATH": "/x", "FFS_TPM": "/t.nii", "FSLDIR": "/f"}
+    argv = ["-run", "-service", "pyrf-a", "-memory-max", "8G", "-check", "pyrf"]
+    assert _drop_flag(_drop_flag(argv, "service"), "memory_max") == ["-run", "-check", "pyrf"]
