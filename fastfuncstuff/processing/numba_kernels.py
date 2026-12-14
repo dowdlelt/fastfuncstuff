@@ -1050,6 +1050,17 @@ _f32 = np.float32
 _ROW_PAD = 16  # zeros either side of a gathered row (see _shift_row)
 
 
+# AFNI's raw shear window uses 0.19999, not exactly 1/5.
+_SHEAR_ANGLE = math.pi * 0.19999
+_SHEAR_COS = np.cos(_SHEAR_ANGLE * np.arange(-4, 6))
+_SHEAR_SIN = np.sin(_SHEAR_ANGLE * np.arange(-4, 6))
+
+
+@njit(inline="always")
+def _wsinc_window(c):
+    return 0.4243801 + 0.4973406 * c + 0.0782793 * (2.0 * c * c - 1.0)
+
+
 @njit(inline="always")
 def _shear_row_weights(x, mode, w):
     """AFNI floor-kernel weights at fraction ``x`` in [0, 1) into ``w``; returns the
@@ -1088,16 +1099,18 @@ def _shear_row_weights(x, mode, w):
     if mode == 0:
         w[0] = 1.0
         return 0, 1
-    for t in range(10):  # wsinc5, raw, taps -4..5
-        d = abs(x - (t - 4))
-        pd = math.pi * d
-        sc = math.sin(pd) / pd if d > 0.01 else 1.0 - 1.6449341 * d * d
-        mx = 0.19999 * d
-        w[t] = sc * (
-            0.4243801
-            + 0.4973406 * math.cos(math.pi * mx)
-            + 0.0782793 * math.cos(2.0 * math.pi * mx)
-        )
+    # As in _separable_taps, integer offsets only flip the sinc numerator's
+    # sign. Shears retain their own small-distance expansion and raw weights.
+    # Reflect about 0.5 to avoid cancellation near pi for the k=1 tap.
+    sp = math.sin(math.pi * min(x, 1.0 - x))
+    ca = math.cos(_SHEAR_ANGLE * x)
+    sa = math.sin(_SHEAR_ANGLE * x)
+    for t in range(10):
+        u = x - (t - 4)
+        d = abs(u)
+        sc = (-sp if t & 1 else sp) / (math.pi * u) if d > 0.01 else 1.0 - 1.6449341 * d * d
+        c = ca * _SHEAR_COS[t] + sa * _SHEAR_SIN[t]
+        w[t] = sc * _wsinc_window(c)
     return -4, 10
 
 
@@ -3491,7 +3504,7 @@ def _separable_taps(fx, kid, irad, wrad, wcut, hamming, ck, sk, w):  # pragma: n
                     if hamming:
                         w[j] = sinc * (0.53836 + 0.46164 * c)
                     else:
-                        w[j] = sinc * (0.4243801 + 0.4973406 * c + 0.0782793 * (2.0 * c * c - 1.0))
+                        w[j] = sinc * _wsinc_window(c)
                 tot += w[j]
                 continue
             sinc = 1.0 if d < 1e-7 else math.sin(math.pi * d) / (math.pi * d)

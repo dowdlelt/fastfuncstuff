@@ -649,3 +649,19 @@ def test_translation_only_batch_matches_mixed_plans_and_rejects_scale():
     assert alone[3].tolist() == [True, True, False]
     for a, b in zip(alone, mixed, strict=True):
         torch.testing.assert_close(a, b[:3])
+
+
+def test_wsinc_row_weights_match_raw_taps_at_sinc_transition():
+    """Both central taps cross the small-distance branch, at opposite row ends."""
+    from fastfuncstuff.processing.numba_kernels import SHEAR_MODE_ID, _shear_row_weights
+    from fastfuncstuff.processing.shear import _shear_taps
+
+    x = torch.tensor(
+        [0, 1e-14, 0.009999, 0.01, 0.010001, 0.25, 0.5, 0.989999, 0.99, 0.990001, 1 - 1e-14],
+        dtype=torch.float64,
+    )
+    offsets, reference = _shear_taps(x, "wsinc5")
+    weights = torch.empty(len(x), len(offsets), dtype=x.dtype)
+    for fraction, row in zip(x.tolist(), weights, strict=True):
+        _shear_row_weights(fraction, SHEAR_MODE_ID["wsinc5"], row.numpy())
+    torch.testing.assert_close(weights, torch.stack(reference, dim=1), rtol=0, atol=2e-15)
