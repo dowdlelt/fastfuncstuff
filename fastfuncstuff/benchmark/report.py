@@ -71,19 +71,30 @@ def arch_label(device: str, cpu_model: str | None, gpu: str | None) -> str:
     return f"{short_cpu(cpu_model)} (CPU)"
 
 
+# A unit queued for a rerun keeps its last result until the new one replaces it: a redo
+# must not make the bench look smaller than what has been tested.
+_HAS_RESULT = (
+    "(status='done' OR (status IN ('pending','running') AND finished_at IS NOT NULL"
+    " AND EXISTS (SELECT 1 FROM metrics WHERE metrics.unit_id=units.id)))"
+)
+
+
 def _read_db(path: Path, check: str, host: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     """(one wide row per finished unit, timings long) from one worklist file."""
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
         units = pd.read_sql(
-            "SELECT id AS unit_id, dataset, unit_key, finished_at FROM units"
-            " WHERE check_name=? AND status='done'",
+            "SELECT id AS unit_id, dataset, unit_key, finished_at, status != 'done' AS rerunning"
+            f" FROM units WHERE check_name=? AND {_HAS_RESULT}",
             db,
             params=(check,),
         )
         if units.empty:
             return pd.DataFrame(), pd.DataFrame()
-        q = "SELECT unit_id, {cols} FROM {t} WHERE unit_id IN (SELECT id FROM units WHERE check_name=? AND status='done')"
+        q = (
+            "SELECT unit_id, {cols} FROM {t} WHERE unit_id IN "
+            f"(SELECT id FROM units WHERE check_name=? AND {_HAS_RESULT})"
+        )
         met = pd.read_sql(
             q.format(cols="judge || '.' || metric AS key, value", t="metrics"), db, params=(check,)
         )
@@ -453,7 +464,7 @@ def load_check(
         .drop(columns="_c")
         .copy()
     )
-    if not include_stale and ref_tools:
+    if ref_tools:
         latest = _fill_reference_columns(latest, everything, ref_tools)
     return allruns, latest.sort_values("unit_id").reset_index(drop=True), tim
 

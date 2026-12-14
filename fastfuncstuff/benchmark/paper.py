@@ -76,7 +76,7 @@ def load_all(root: Path) -> dict:
                 root,
                 name,
                 spec.code,
-                False,
+                True,  # old results count until their rerun replaces them (12-14)
                 tuple(spec.references),
                 spec.since,
                 since_device=spec.since_device,

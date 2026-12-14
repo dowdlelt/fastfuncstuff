@@ -544,3 +544,18 @@ def test_since_device_ages_only_that_devices_runs(tmp_path, monkeypatch):
     code = ("fastfuncstuff.cli.allineate",)
     _, df, tim = load_check(root, "toy", code, since_device=(("mps", "fixsha"),))
     assert sorted(df.unit_id) == ids[1:] and set(tim.unit_id) == set(ids[1:])
+
+
+def test_a_unit_queued_for_rerun_keeps_its_last_result(tmp_path):
+    """A redo used to drop units from the report until they reran (pyrf: 30 -> 1)."""
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": s}, ["x"]) for s in ("01", "02", "03")])
+    ids = [wl.claim_next()["id"] for _ in range(3)]
+    for uid in ids[:2]:
+        _run(wl, uid, "sha00000", 0.2, "cpu", "AMD EPYC 9555 64-Core Processor")
+    wl.reset("done", "toy", [ids[0]])  # queued for a rerun; ids[2] never finished
+    wl.close()
+    _, df, _ = load_check(root, "toy", include_stale=True)
+    assert sorted(df.unit_id) == sorted(ids[:2])
+    assert df.set_index("unit_id").rerunning.astype(bool).to_dict() == {ids[0]: True, ids[1]: False}
