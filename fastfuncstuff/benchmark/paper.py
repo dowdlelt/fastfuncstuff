@@ -1030,7 +1030,7 @@ table{border-collapse:collapse;font-size:.92em}td,th{border-bottom:1px solid #dd
 th{background:#f6f6f6}td.u{font-family:ui-monospace,monospace;font-size:.9em;color:#555}
 </style></head><body>
 <h1>fastfuncstuff against the reference tools</h1>
-<div class="sub">Built {{built}} from {{sources}}. Current tool code only. Every figure has a PDF and a CSV beside it.</div>
+<div class="sub">Built {{built}} from {{sources}}. Current tool code only. Every figure has a PDF and a CSV beside it. <a href="explore.html">Interactive explorer</a>: every unit clickable.</div>
 <div class="tiles">{% for v, k in tiles %}<div><b>{{v}}</b><span>{{k}}</span></div>{% endfor %}</div>
 <h2>1. Many kinds of data, tested many times</h2>
 <figure><img src="{{variety}}.svg"><figcaption>{{caps[0]}}</figcaption></figure>
@@ -1123,6 +1123,9 @@ def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
                    judged=jud.drop(columns="losers"), speed=sp,
                    run_sizes=size.rename_axis(["check", "unit_id"]).rename("size").reset_index(),
                    oracle=orc, oracle_panels=panels, threads=tab, thresholds=threshold_table(data))  # fmt: skip
+    from .explorer import build_explorer
+
+    build_explorer(root, data, sp, orc, panels, acq, size, out)
     var["stem"] = fig_variety(acq, cnt, out, "fig1_variety")
     agree = fig_agreement(par, jud, out, "fig2_agreement")
     speed = fig_speed(sp, out, "fig3_speed")

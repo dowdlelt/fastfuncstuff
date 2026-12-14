@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ffs benchmark explorer</title>
+<script src="__PLOTLY__"></script>
+<style>
+ body{margin:0;font:14px/1.4 system-ui,sans-serif;color:#222;display:grid;grid-template-columns:1fr 420px;height:100vh}
+ #main{display:flex;flex-direction:column;min-width:0}
+ header{padding:8px 14px;border-bottom:1px solid #ddd;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+ header h1{font-size:17px;margin:0}
+ nav button{border:1px solid #bbb;background:#f6f6f6;padding:5px 12px;border-radius:4px;cursor:pointer;margin-right:4px}
+ nav button.on{background:#2370cd;color:#fff;border-color:#2370cd}
+ .ctl{padding:6px 14px;display:flex;gap:12px;flex-wrap:wrap;align-items:center;border-bottom:1px solid #eee}
+ .ctl label{font-size:12px;color:#555}
+ select,input{font-size:13px;max-width:360px}
+ #plot{flex:1;min-height:0}
+ aside{border-left:1px solid #ddd;overflow:auto;padding:10px 14px;background:#fafafa}
+ aside h2{font-size:15px;margin:4px 0 2px}
+ aside h3{font-size:12px;margin:12px 0 3px;color:#666;text-transform:uppercase;letter-spacing:.04em}
+ table{border-collapse:collapse;width:100%;font-size:12px}
+ td{padding:1px 4px;vertical-align:top;border-bottom:1px solid #eee}
+ td:first-child{color:#555;width:48%;word-break:break-word}
+ .pill{display:inline-block;padding:0 7px;border-radius:9px;color:#fff;font-size:12px}
+ a.u{color:#2370cd;cursor:pointer;text-decoration:underline}
+ .hl{background:#fff3c4}
+ .muted{color:#888;font-size:12px}
+</style></head><body>
+<div id="main">
+ <header><h1>ffs benchmark explorer</h1>
+  <nav><button data-v="units" class="on">Units</button><button data-v="oracle">Oracle judges</button><button data-v="speed">Speed</button><button data-v="datasets">Datasets</button></nav>
+  <span class="muted" id="built"></span></header>
+ <div class="ctl" id="ctl"></div>
+ <div id="plot"></div>
+</div>
+<aside id="detail"><p class="muted">Click any point. Everything known about that unit shows here, with links to the same run in other checks.</p></aside>
+<script>
+const D = __DATA__;
+const U = Object.fromEntries(D.units.map(u => [u.id, u]));
+const GC = Object.assign({unscored: "#c8c8c8"}, D.grade_colors);
+const PAL = ["#2370cd","#e07b00","#2e9e4f","#c62828","#7b52ab","#8c564b","#d6479b","#6b6b6b","#a6a600","#11a3b8",
+             "#1f3f7a","#f2a65a","#7fc97f","#ef8a8a","#beaed4","#c49c94","#f7b6d2","#bbbbbb","#dbdb8d","#9edae5"];
+document.getElementById("built").textContent = `built ${D.built} · ${D.units.length.toLocaleString()} units · ${Object.keys(D.datasets).length} datasets`;
+const fmt = v => v == null ? "—" : typeof v === "number" ? (Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-3 && v) ? v.toExponential(3) : +v.toPrecision(5)) : v;
+const esc = s => String(s).replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+const keyStr = k => Object.entries(k).map(([a,b]) => `${a}-${b}`).join(" ");
+const runKey = u => u.ds + "|" + (u.key.sub||"") + "|" + (u.key.ses||"") + "|" + (u.key.acq||u.key.task||"") + "|" + (u.key.run||"");
+const sameRun = {};
+D.units.forEach(u => (sameRun[runKey(u)] ??= []).push(u.id));
+
+// ---------- detail panel ----------
+function rows(obj) { return Object.entries(obj).filter(([,v]) => v != null && v !== "").map(([k,v]) => `<tr><td>${esc(k)}</td><td>${esc(fmt(v))}</td></tr>`).join(""); }
+function show(id) {
+  const u = U[id]; if (!u) { document.getElementById("detail").innerHTML = `<p class="muted">${esc(id)}: cohort summary, no single unit.</p>`; return; }
+  const ds = D.datasets[u.ds] || {}, ck = D.checks[u.check];
+  const mets = ck.order.filter(c => c in u.m).map(c => {
+    const i = ck.metrics[c], line = i.line != null ? ` <span class="muted">(line ${i.line}, ${i.better})</span>` : "";
+    return `<tr class="${i.headline ? "hl" : ""}"><td title="${esc(c)}">${esc(i.label)}${line}</td><td>${fmt(u.m[c])}</td></tr>`; }).join("");
+  const others = (sameRun[runKey(u)] || []).filter(x => x !== id).map(x => `<a class="u" onclick="show('${x}')">${x}</a> <span class="pill" style="background:${GC[U[x].grade]}">${U[x].grade}</span>`).join("<br>");
+  const orc = D.oracle.filter(o => o.id === id).map(o => `<tr><td>${esc(o.title)} · ${esc(o.row.replace("\n"," "))}</td><td>${fmt(o.v)}</td></tr>`).join("");
+  const sp = D.speed.filter(s => s.id === id).map(s => `<tr><td>${esc(s.pair)} (${esc(s.arch)})</td><td>${fmt(s.ffs)} s vs ${fmt(s.ref)} s = ${fmt(s.x)}×${s.est ? " est." : ""}</td></tr>`).join("");
+  document.getElementById("detail").innerHTML = `
+   <h2>${esc(u.check)} · ${esc(u.ds)}</h2><div class="muted">link: #unit=${esc(id)}</div>
+   <div>${esc(keyStr(u.key))} <span class="pill" style="background:${GC[u.grade]}">${u.grade}</span>
+   ${u.stale ? '<span class="pill" style="background:#999">stale</span>' : ""}${u.unverified ? '<span class="pill" style="background:#999">unverified</span>' : ""}</div>
+   <div class="muted">${esc(ck.summary || "")}</div>
+   <h3>Dataset</h3><table>${rows({name: ds.name, "subjects in this check": u.subjects, license: ds.license, "size (GB)": ds.gb})}</table>
+   <h3>Acquisition</h3><table>${rows(Object.assign({}, u.acq, {"run size (vox×vols)": u.run_size, "phase given": u.phase}))}</table>
+   <h3>Scores</h3><table>${mets}</table>
+   ${orc ? `<h3>Oracle panels</h3><table>${orc}</table>` : ""}
+   ${sp ? `<h3>Speed</h3><table>${sp}</table>` : ""}
+   ${Object.keys(u.time).length ? `<h3>Tool seconds (median)</h3><table>${rows(u.time)}</table>` : ""}
+   <h3>Where it ran</h3><table>${rows({host: u.host, device: u.device, cpu: u.cpu, gpu: u.gpu, threads: u.threads, "ffs sha": u.sha, finished: u.finished, "unit id": u.uid})}</table>
+   ${others ? `<h3>Same run, other checks</h3>${others}` : ""}`;
+}
+
+// ---------- controls ----------
+const ctl = document.getElementById("ctl");
+function sel(name, opts, val, label) {
+  return `<label>${label}<br><select id="${name}">${opts.map(([v,t]) => `<option value="${esc(v)}" ${v===val?"selected":""}>${esc(t)}</option>`).join("")}</select></label>`;
+}
+const S = {view: "units", check: "moco", y: null, x: "acq:TR (s)", color: "grade", logx: false, logy: false, ds: "", pair: null, panel: null};
+const ATTRS = [["acq:TR (s)","TR (s)"],["acq:n_vols","volumes"],["acq:voxel_mm3","voxel volume (mm³)"],["acq:n_vox","voxels per volume"],
+  ["run_size","run size (vox×vols)"],["acq:field (T)","field (T)"],["acq:multiband","multiband"],["acq:echoes","echoes"],["time:ffs s","ffs seconds"],["ds","dataset"],["finished","finished"]];
+const COLORS = [["grade","grade"],["ds","dataset"],["acq:vendor","vendor"],["acq:field (T)","field"],["acq:readout","2D/3D"],["host","host"],["device","device"],["phase","phase given"]];
+function get(u, f) {
+  if (f.startsWith("acq:")) return u.acq[f.slice(4)];
+  if (f.startsWith("time:")) return u.time[f.slice(5)];
+  if (f.startsWith("m:")) return u.m[f.slice(2)];
+  return u[f];
+}
+function controls() {
+  let h = "";
+  const dsf = `<label>dataset filter<br><input id="ds" value="${esc(S.ds)}" placeholder="ds003540, Forest…"></label>`;
+  if (S.view === "units") {
+    const ck = D.checks[S.check];
+    if (!S.y || !(S.y.slice(2) in ck.metrics)) S.y = "m:" + ck.order[0];
+    h += sel("check", Object.keys(D.checks).sort().map(c => [c, `${c} (${D.units.filter(u => u.check===c).length})`]), S.check, "check");
+    h += sel("y", ck.order.map(c => ["m:"+c, (ck.metrics[c].headline ? "★ " : "") + ck.metrics[c].label]), S.y, "y: score");
+    h += sel("x", ATTRS.concat(ck.order.map(c => ["m:"+c, "score: " + ck.metrics[c].label])), S.x, "x");
+    h += sel("color", COLORS, S.color, "colour");
+    h += `<label><input type="checkbox" id="logx" ${S.logx?"checked":""}> log x</label><label><input type="checkbox" id="logy" ${S.logy?"checked":""}> log y</label>` + dsf;
+  } else if (S.view === "speed") {
+    const pairs = [...new Set(D.speed.map(s => s.pair))].sort();
+    S.pair ??= pairs[0];
+    h += sel("pair", pairs.map(p => [p, `${p} (${D.speed.filter(s => s.pair===p).length})`]), S.pair, "comparison");
+    h += sel("color", [["arch","machine"],["ds","dataset"],["grade","grade"]], ["arch","ds","grade"].includes(S.color) ? S.color : "arch", "colour") + dsf;
+  } else if (S.view === "oracle") {
+    h += dsf + `<span class="muted">Each panel: points are units (jittered), blue ffs, dark gray references, light gray no correction.</span>`;
+  } else h += `<span class="muted">Every acquisition: TR against voxel volume, size = units from that dataset. Click for the dataset's tally.</span>`;
+  ctl.innerHTML = h;
+  ctl.querySelectorAll("select,input").forEach(e => e.onchange = () => {
+    S[e.id] = e.type === "checkbox" ? e.checked : e.value; controls(); draw(); });
+}
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("nav button").forEach(x => x.classList.toggle("on", x === b));
+  S.view = b.dataset.v; controls(); draw(); });
+
+// ---------- views ----------
+const P = document.getElementById("plot");
+const dsOk = u => !S.ds || S.ds.split(/[ ,]+/).some(t => t && (u.ds||"").toLowerCase().includes(t.toLowerCase()));
+function groups(items, f) { const g = {}; items.forEach(i => (g[f(i) ?? "—"] ??= []).push(i)); return g; }
+function colorOf(k, i, field) { return field === "grade" ? (GC[k] || "#999") : PAL[i % PAL.length]; }
+function hover(u) { return `${u.ds} ${keyStr(u.key)}<br>${u.grade}`; }
+
+function drawUnits() {
+  const us = D.units.filter(u => u.check === S.check && dsOk(u) && get(u, S.y) != null && get(u, S.x) != null);
+  const g = groups(us, u => String(get(u, S.color)));
+  const keys = Object.keys(g).sort((a,b) => g[b].length - g[a].length);
+  const tr = keys.map((k,i) => ({type: us.length > 3000 ? "scattergl" : "scatter", mode: "markers", name: `${k} (${g[k].length})`,
+    x: g[k].map(u => get(u, S.x)), y: g[k].map(u => get(u, S.y)), customdata: g[k].map(u => u.id),
+    text: g[k].map(hover), hovertemplate: "%{text}<extra></extra>",
+    marker: {size: 8, opacity: .75, color: colorOf(k, i, S.color), line: {width: .5, color: "#fff"}}}));
+  const m = D.checks[S.check].metrics[S.y.slice(2)], shapes = [];
+  if (m.line != null) shapes.push({type: "line", xref: "paper", x0: 0, x1: 1, y0: m.line, y1: m.line, line: {dash: "dash", color: "#c62828"}});
+  const lab = f => (ATTRS.find(a => a[0]===f)||[])[1] || (D.checks[S.check].metrics[f.slice(2)]||{}).label || f;
+  Plotly.react(P, tr, {margin: {t: 30, l: 70, r: 10, b: 60}, shapes, hovermode: "closest", title: {text: m.note || "", font: {size: 12}},
+    xaxis: {title: lab(S.x), type: S.logx ? "log" : S.x === "ds" ? "category" : "-"}, yaxis: {title: m.label, type: S.logy ? "log" : "-"},
+    legend: {itemclick: "toggle"}}, {responsive: true});
+}
+
+function drawOracle() {
+  const os = D.oracle.filter(o => !U[o.id] || dsOk(U[o.id]));
+  const byP = groups(os, o => o.panel), pids = Object.keys(byP).map(Number).sort((a,b) => a-b);
+  const ncol = 3, nrow = Math.ceil(pids.length / ncol), tr = [], lay = {margin: {t: 30, l: 150, r: 10, b: 30}, showlegend: false, hovermode: "closest", annotations: []};
+  const RC = {ffs: "#2370cd", reference: "#555", baseline: "#bbb"};
+  pids.forEach((p, i) => {
+    const ax = i ? i + 1 : "", r = Math.floor(i / ncol), c = i % ncol, pts = byP[p];
+    const rowsOrd = [...new Set(pts.sort((a,b) => ({ffs:0,reference:1,baseline:2}[a.role] - {ffs:0,reference:1,baseline:2}[b.role]) || a.rank - b.rank).map(o => o.row))];
+    lay["xaxis"+ax] = {domain: [c/ncol + .09, (c+1)/ncol - .01], anchor: "y"+ax, title: {text: pts[0].xlabel, font: {size: 10}}};
+    lay["yaxis"+ax] = {domain: [1 - (r+1)/nrow + .09, 1 - r/nrow - .035], anchor: "x"+ax, tickvals: rowsOrd.map((_,j) => -j), ticktext: rowsOrd.map(s => s.replace("\n","<br>")), tickfont: {size: 9}, range: [-rowsOrd.length + .4, .6], zeroline: false};
+    lay.annotations.push({text: `<b>${pts[0].title}</b>`, xref: "paper", yref: "paper", x: (c+.55)/ncol, y: 1 - r/nrow - .01, showarrow: false, font: {size: 12}});
+    Object.entries(groups(pts, o => o.role)).forEach(([role, g]) => tr.push({type: "scattergl", mode: "markers", xaxis: "x"+ax, yaxis: "y"+ax,
+      x: g.map(o => o.v), y: g.map(o => -rowsOrd.indexOf(o.row) + (Math.random() - .5) * .5), customdata: g.map(o => o.id),
+      text: g.map(o => `${o.row.replace("\n"," ")}<br>${o.ds || "cohort " + o.id.split(":")[1]} ${U[o.id] ? keyStr(U[o.id].key) : ""}<br>${fmt(o.v)}`),
+      hovertemplate: "%{text}<extra></extra>", marker: {size: 7, opacity: .6, color: RC[role]}}));
+  });
+  Plotly.react(P, tr, lay, {responsive: true});
+}
+
+function drawSpeed() {
+  const ss = D.speed.filter(s => s.pair === S.pair && (!U[s.id] || dsOk(U[s.id])));
+  const field = ["arch","ds","grade"].includes(S.color) ? S.color : "arch";
+  const g = groups(ss, s => field === "grade" ? (U[s.id]||{}).grade : s[field]);
+  const keys = Object.keys(g).sort();
+  const tr = keys.map((k,i) => ({type: "scattergl", mode: "markers", name: `${k} (${g[k].length})`, x: g[k].map(s => s.ref), y: g[k].map(s => s.ffs),
+    customdata: g[k].map(s => s.id), text: g[k].map(s => `${s.ds} ${U[s.id] ? keyStr(U[s.id].key) : ""}<br>${s.host}: ${fmt(s.x)}×${s.est ? " (est.)" : ""}`),
+    hovertemplate: "%{text}<extra></extra>", marker: {size: 8, opacity: .7, color: colorOf(k, i, field), symbol: g[k].map(s => s.est ? "circle-open" : "circle")}}));
+  const all = ss.flatMap(s => [s.ffs, s.ref]).filter(v => v > 0), lo = Math.min(...all) / 2, hi = Math.max(...all) * 2;
+  [1, 10, 100].forEach(f => tr.push({x: [lo, hi], y: [lo / f, hi / f], mode: "lines", line: {color: "#ccc", dash: f === 1 ? "solid" : "dot"}, hoverinfo: "skip", showlegend: false}));
+  Plotly.react(P, tr, {margin: {t: 20, l: 70, r: 10, b: 60}, hovermode: "closest",
+    xaxis: {type: "log", title: "reference seconds", range: [Math.log10(lo), Math.log10(hi)]}, yaxis: {type: "log", title: "ffs seconds", range: [Math.log10(lo), Math.log10(hi)]}}, {responsive: true});
+}
+
+function drawDatasets() {
+  const g = groups(D.acq, a => a.kind);
+  const tr = Object.entries(g).map(([k, as], i) => ({type: "scatter", mode: "markers", name: k, x: as.map(a => a.tr_s), y: as.map(a => a.voxel_mm3),
+    customdata: as.map(a => "ds:" + a.dataset), text: as.map(a => `${a.dataset} · ${a.field || "?"} ${a.vendor || ""}<br>TR ${a.tr_s} s, ${fmt(a.voxel_mm3)} mm³, ${a.n_vols} vols<br>${a.units} units`),
+    hovertemplate: "%{text}<extra></extra>", marker: {size: as.map(a => 6 + 3 * Math.sqrt(a.units)), sizemode: "diameter", opacity: .6, color: PAL[i]}}));
+  Plotly.react(P, tr, {margin: {t: 20, l: 70, r: 10, b: 60}, hovermode: "closest", xaxis: {type: "log", title: "TR (s)"}, yaxis: {type: "log", title: "voxel volume (mm³)"}}, {responsive: true});
+}
+function showDataset(ds) {
+  const us = D.units.filter(u => u.ds === ds), info = D.datasets[ds] || {};
+  const per = groups(us, u => u.check);
+  const t = Object.entries(per).sort().map(([c, g]) => {
+    const n = k => g.filter(u => u.grade === k).length;
+    return `<tr><td><a class="u" onclick="S.view='units';S.check='${c}';S.ds='${ds}';document.querySelector('nav button[data-v=units]').click()">${c}</a></td><td>${g.length} units: ${["pass","marginal","fail","unscored"].map(k => n(k) ? `<span class="pill" style="background:${GC[k]}">${n(k)}</span>` : "").join(" ")}</td></tr>`; }).join("");
+  const acqs = [...new Map(us.map(u => [u.acq.acq, u.acq])).values()].filter(a => a.acq);
+  document.getElementById("detail").innerHTML = `<h2>${esc(ds)}</h2><div class="muted">${esc(info.name || "")}</div>
+   <table>${rows({subjects: info.n_subjects, license: info.license, "size (GB)": info.gb, units: us.length})}</table>
+   <h3>Checks</h3><table>${t}</table>${acqs.map(a => `<h3>${esc(a.acq)}</h3><table>${rows(a)}</table>`).join("")}`;
+}
+
+function draw() {
+  ({units: drawUnits, oracle: drawOracle, speed: drawSpeed, datasets: drawDatasets})[S.view]();
+  P.removeAllListeners?.("plotly_click");
+  P.on("plotly_click", e => { const id = e.points[0].customdata; if (!id) return; String(id).startsWith("ds:") ? showDataset(id.slice(3)) : show(id); });
+}
+// #oracle, #speed, #datasets open a view; #unit=moco:12 opens that unit's check and its details.
+const h0 = decodeURIComponent(location.hash.slice(1));
+if (h0.startsWith("unit=") && U[h0.slice(5)]) { S.check = U[h0.slice(5)].check; controls(); draw(); show(h0.slice(5)); }
+else if (["units","oracle","speed","datasets"].includes(h0)) document.querySelector(`nav button[data-v=${h0}]`).click(); else { controls(); draw(); }
+</script></body></html>
