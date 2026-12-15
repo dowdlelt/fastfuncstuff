@@ -356,6 +356,21 @@ def test_redo_of_a_check_without_tool_folders_reruns_whole_units(tmp_path):
     assert wl.db.execute("SELECT status FROM units").fetchone()[0] == "pending"
 
 
+def test_redo_with_unit_ids_sends_back_only_those_units(tmp_path):
+    """-redo allineate -unit_ids 3400 once sent all 67 finished units back to pending."""
+    from fastfuncstuff.benchmark.work import redo
+
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("slicetime", "dsA", [({"sub": s}, ["bold.nii.gz"]) for s in ("01", "02")])
+    ids = [wl.claim_next()["id"] for _ in range(2)]
+    for i in ids:
+        wl.finish(i, "done")
+    assert redo(wl, root, "slicetime", [], (ids[1],)) == 1
+    st = dict(wl.db.execute("SELECT id, status FROM units").fetchall())
+    assert st == {ids[0]: "done", ids[1]: "pending"}
+
+
 def test_submit_sends_keep_files_and_leaves_host_outputs(tmp_path):
     """A host syncs back its scores plus the small keep set; warp fields (host) stay there,
     and ingest reads the slim bundle like a full host set."""

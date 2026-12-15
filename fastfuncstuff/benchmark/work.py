@@ -500,7 +500,7 @@ def format_progress(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def redo(wl, root: Path, check: str, tools: list[str]) -> int:
+def redo(wl, root: Path, check: str, tools: list[str], ids: tuple[int, ...] = ()) -> int:
     """Send finished units of ``check`` back to pending with ``tools`` marked stale.
 
     For a tool whose code changed while its command line did not: ``timed_cached`` keys on
@@ -513,6 +513,8 @@ def redo(wl, root: Path, check: str, tools: list[str]) -> int:
         "SELECT id, dataset FROM units WHERE check_name=? AND status IN ('done', 'failed')",
         (check,),
     ).fetchall()
+    if ids:  # a redo of one unit once sent all 67 allineate units back (12-15)
+        rows = [r for r in rows if r["id"] in set(ids)]
     seen: set[str] = set()
     tool_dirs = False
     for r in rows:
@@ -972,7 +974,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.reset_running:
         print(f"{wl.reset('running', args.check, args.unit_ids)} units back to pending")
     elif args.redo:
-        n = redo(wl, args.root, args.redo, args.tools)
+        n = redo(wl, args.root, args.redo, args.tools, tuple(args.unit_ids or ()))
         what = (
             f"{' '.join(args.tools)} will refit"
             if args.tools
