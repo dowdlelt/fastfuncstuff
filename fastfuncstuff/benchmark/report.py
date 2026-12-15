@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .report_spec import Metric, ReportSpec
+from .report_spec import WARM, Metric, ReportSpec
 
 PROV_KEYS = {
     "host": ("cpu_model", "gpu", "n_physical_cores"),
@@ -568,7 +568,6 @@ def failures(d: pd.DataFrame, m: Metric) -> pd.DataFrame:
 
 # Suffix of an ffs timing side recorded through ffs_daemon (``work -run -warm``): the same
 # tool forked from a process that has already imported it, so it skips Python startup.
-WARM = "_warm"
 
 
 def warm_spec(spec: ReportSpec) -> ReportSpec:

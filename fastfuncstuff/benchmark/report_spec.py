@@ -10,6 +10,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+# suffix of an ffs timing side run through a warm ffs_daemon (work -warm)
+WARM = "_warm"
+
 
 @dataclass(frozen=True)
 class Metric:

@@ -475,7 +475,7 @@ def _run_units(
             all_refs = set(spec.references) if spec is not None else set()
             for side, dev, sec, thr in res.timings:
                 if warm and side not in all_refs:
-                    from .report import WARM
+                    from .report_spec import WARM  # not .report: that needs pandas
 
                     side += WARM
                 wl.record_timing(u["id"], side, dev, sec, thr)
