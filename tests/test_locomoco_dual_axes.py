@@ -399,11 +399,13 @@ def test_cli_pe_dir2_implies_3d_and_writes_two_signed_flows(tmp_path):
 
 
 def test_cli_two_value_pe_dir_is_sugar_for_both(tmp_path):
+    # No -is_3depi: two encode axes imply it. The old 2-D two-in-plane reading of
+    # this command line crashed on the CLI's per-axis flag pairs for three months.
     inp = _mkseries(tmp_path)
     stem = str(tmp_path / "o")
     rc = _run(
         [
-            "-input", inp, "-prefix", stem, "-pe_dir", "x", "y", "-is_3depi",
+            "-input", inp, "-prefix", stem, "-pe_dir", "x", "y",
             "-ref", "0", "-device", "cpu", "-no_movie", "-no_warp", "-levels", "1",
             "-iters", "1",
         ]
