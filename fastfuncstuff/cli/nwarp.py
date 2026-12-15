@@ -1,9 +1,9 @@
 """CLI for GPU-accelerated multi-warp composition and application.
 
-Command: nwarpforge (registered as entry point in pyproject.toml)
+Command: ffs_nwarp (registered as entry point in pyproject.toml)
 
 Usage:
-    nwarpforge -source input.nii -nwarp 'warp1.nii mat.1D warp2.nii' -master template.nii -prefix output.nii
+    ffs_nwarp -source input.nii -nwarp 'warp1.nii mat.1D warp2.nii' -master template.nii -prefix output.nii
 
 Equivalent to AFNI's 3dNwarpApply but with GPU acceleration and wsinc5 interpolation.
 """
@@ -75,20 +75,20 @@ def parse_args(
 
 Examples:
   # Apply single warp:
-  nwarpforge -source subj.nii -nwarp warp.nii -prefix out.nii
+  ffs_nwarp -source subj.nii -nwarp warp.nii -prefix out.nii
 
   # Compose warp + affine matrix:
-  nwarpforge -source epi.nii -nwarp 'warp.nii matrix.aff12.1D' -master template.nii -prefix out.nii
+  ffs_nwarp -source epi.nii -nwarp 'warp.nii matrix.aff12.1D' -master template.nii -prefix out.nii
 
   # Full preprocessing chain (motion + warp to template):
-  nwarpforge -source epi.nii \\
+  ffs_nwarp -source epi.nii \\
       -nwarp 'template_warp.nii motion_correct.aff12.1D fieldmap_warp.nii' \\
       -master template.nii \\
       -interp wsinc5 \\
       -prefix epi_in_template.nii
 
   # 4D time series with per-volume motion matrices:
-  nwarpforge -source epi_4d.nii \\
+  ffs_nwarp -source epi_4d.nii \\
       -nwarp 'template_warp.nii motion_matrices.aff12.1D' \\
       -master template.nii \\
       -prefix epi_4d_warped.nii

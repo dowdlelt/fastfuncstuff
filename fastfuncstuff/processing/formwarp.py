@@ -1857,12 +1857,14 @@ def _syn_level(
             umx, umy, umz = _apply_void_guard(umx, umy, umz, guard, config.void_guard)
 
         # Normalize the update so the largest displacement step is grad_step.
+        # sqrt after max: one scalar instead of a volume, and bit-identical
+        # because IEEE sqrt is monotone and correctly rounded.
         if config.step_norm == "per_half":
-            scale_f = config.grad_step / torch.sqrt(ufx**2 + ufy**2 + ufz**2).max().clamp(min=_EPS)
-            scale_m = config.grad_step / torch.sqrt(umx**2 + umy**2 + umz**2).max().clamp(min=_EPS)
+            scale_f = config.grad_step / (ufx**2 + ufy**2 + ufz**2).max().sqrt().clamp(min=_EPS)
+            scale_m = config.grad_step / (umx**2 + umy**2 + umz**2).max().sqrt().clamp(min=_EPS)
         else:
-            norm = torch.sqrt(ufx**2 + ufy**2 + ufz**2 + umx**2 + umy**2 + umz**2)
-            scale_f = scale_m = config.grad_step / norm.max().clamp(min=_EPS)
+            norm_sq = ufx**2 + ufy**2 + ufz**2 + umx**2 + umy**2 + umz**2
+            scale_f = scale_m = config.grad_step / norm_sq.max().sqrt().clamp(min=_EPS)
 
         if config.update_rule == "compose":
             # ITK SyN: the moving image's update moves the fixed half and vice versa,

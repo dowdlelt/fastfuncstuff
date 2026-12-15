@@ -126,7 +126,10 @@ def _linear_detrend(ts: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     t_var = (t_centered * t_centered).sum()
 
     means = ts.mean(dim=1)
-    slopes = ((ts - means[:, None]) * t_centered[None, :]).sum(dim=1) / t_var
+    # Centre before the product: ts @ t_centered alone is the same slope in exact
+    # arithmetic (t_centered sums to zero) but cancels ~45x worse in float32 on
+    # a 3600-TR run at fMRI baselines of ~1e4.
+    slopes = ((ts - means[:, None]) @ t_centered) / t_var
     intercepts = means
 
     trend = intercepts[:, None] + slopes[:, None] * t_centered[None, :]

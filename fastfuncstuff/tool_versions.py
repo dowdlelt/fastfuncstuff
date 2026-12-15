@@ -81,7 +81,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_sauna": "1.0.0",
     "ffs_segment": "2.0.0",  # 2.0: fused EM/PCG/warp prior (tissue maps r>=0.99993, warp <=0.0046 mm)
     "ffs_simulate": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_slicetime": "1.0.0",
+    "ffs_slicetime": "1.0.1",  # 1.0.1: detrend slope as a centred matvec (last-bit float32 change)
     "ffs_spatial_xcorr": "1.0.0",
     "ffs_spherewarp": "1.1.1",  # 1.1.1: triangle inv/det via policy_linalg (CPU/CUDA unchanged)
     "ffs_micare": "0.2.0",  # 0.2: robustica/melodic/infomax; FastICA in float64 where the device has it

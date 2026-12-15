@@ -833,7 +833,7 @@ def _optiflow_level(
                 ux, uy, uz = _apply_void_guard(ux, uy, uz, guard, cfg.void_guard)
             if flags:
                 ux, uy, uz = _apply_axis_flags(ux, uy, uz, flags)
-            mag = float(torch.sqrt(ux**2 + uy**2 + uz**2).max())
+            mag = float((ux**2 + uy**2 + uz**2).max().sqrt())
             if mag > _EPS and mag > cfg.max_step:
                 s = cfg.max_step / mag
                 ux, uy, uz = ux * s, uy * s, uz * s

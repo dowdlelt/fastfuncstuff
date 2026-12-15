@@ -359,7 +359,7 @@ Notes:
         help="HRF model: 'spmg1' (default), 'spmg2', 'spmg3', 'glmsingle'. "
         "SPMG2 = canonical + temporal derivative (2 basis per trial). "
         "SPMG3 = canonical + time + dispersion derivatives (3 basis per trial). "
-        "NOTE: FIR/TENT not supported in single-trial mode - use 3dDenoisefast instead.",
+        "NOTE: FIR/TENT not supported in single-trial mode - use ffs_denoise instead.",
     )
     add_microtime_offset_arg(proc_opts)
     add_device_arg(proc_opts)
@@ -597,7 +597,7 @@ def main():
     # Validate: FIR is incompatible with single-trial
     if is_fir_model:
         print("ERROR: FIR/TENT models are incompatible with single-trial estimation")
-        print("  Use 3dDenoisefast or ffs_reml for FIR/TENT analysis")
+        print("  Use ffs_denoise or ffs_reml for FIR/TENT analysis")
         sys.exit(1)
 
     # SPMG2/SPMG3 with HRF library is incompatible (checked in create_single_trial_design)
