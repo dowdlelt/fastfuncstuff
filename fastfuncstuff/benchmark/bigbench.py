@@ -90,6 +90,7 @@ def settings(args):
         str(threads),
         "-sides",
         args.sides,
+        *(["-warm"] if getattr(args, "warm", False) else []),
     ]
 
 
@@ -335,6 +336,8 @@ def execute(args):
     worker = "worker" if pool == "1" else "workers"
     thread = "thread" if threads == "1" else "threads"
     budget = "all pending" if args.max_units is None else f"limit {args.max_units}"
+    if "-warm" in flags:
+        budget += "    ·    warm start (ffs_daemon)"
     print(
         f"  {device.upper()}    ·    {pool} {worker} × {threads} {thread}    ·    {sides} sides    ·    {budget}",
         flush=True,

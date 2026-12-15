@@ -35,6 +35,13 @@ def build_parser():
         help="Skip slow references where supported with ffs.",
     )
     p.add_argument(
+        "-warm",
+        action="store_true",
+        help="Start ffs tools through a private ffs_daemon per worker and record warm "
+        "timings beside the cold ones. Meant for reruns of units already timed cold. "
+        "Without it every tool starts cold, whatever FFS_DAEMON says.",
+    )
+    p.add_argument(
         "-reset_running",
         action="store_true",
         help="Recover interrupted claims only after verifying all old workers exited.",

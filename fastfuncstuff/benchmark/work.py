@@ -303,7 +303,66 @@ def timing_summary(timings, elapsed: float) -> str:
     return " | ".join(parts)
 
 
-def run(
+class _BenchDaemon:
+    """A private ffs_daemon for one bench worker (``-run -warm``).
+
+    Its own socket, never the user's: that one may be serving their processing, and it is
+    not pinned to this worker's cores or thread budget. Started after the worker pins
+    itself, so the daemon and every tool it forks inherit the pin."""
+
+    def __init__(self) -> None:
+        from ..daemon import default_socket_path
+
+        self.sock = os.path.join(
+            os.path.dirname(default_socket_path()), f"bench-{os.getpid()}.sock"
+        )
+
+    def ensure(self) -> int:
+        """Start the daemon if it is not up (it idles out during a long reference run);
+        return how many requests it has served."""
+        from ..daemon import query_daemon, start_background
+
+        st = query_daemon("status", sock_path=self.sock) or start_background(
+            self.sock, idle_timeout=7200.0
+        )
+        return int(st.get("requests", 0))
+
+    def served(self) -> int:
+        from ..daemon import query_daemon
+
+        return int((query_daemon("status", sock_path=self.sock) or {}).get("requests", 0))
+
+    def stop(self) -> None:
+        from ..daemon import stop_daemon
+
+        stop_daemon(self.sock)
+
+
+def run(*args, warm: bool = False, **kwargs) -> int:
+    """Run units with every ffs tool started cold, or with ``warm`` through a private
+    ffs_daemon (timings then recorded as ``<side>_warm``). Either way the bench decides,
+    not the shell: a user's FFS_DAEMON=1 would otherwise turn cold timings warm."""
+    saved = {k: os.environ.get(k) for k in ("FFS_DAEMON", "FFS_DAEMON_SOCK")}
+    os.environ.pop("FFS_DAEMON_SOCK", None)
+    os.environ["FFS_DAEMON"] = "0"
+    daemon = _BenchDaemon() if warm else None
+    if daemon is not None:
+        os.environ["FFS_DAEMON"] = "1"
+        os.environ["FFS_DAEMON_SOCK"] = daemon.sock
+        daemon.ensure()
+    try:
+        return _run_units(*args, daemon=daemon, **kwargs)
+    finally:
+        if daemon is not None:
+            daemon.stop()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _run_units(
     wl,
     root: Path,
     manifests: Path,
@@ -317,6 +376,7 @@ def run(
     rerun_only: bool = False,
     datasets: tuple[str, ...] = (),
     ids: tuple[int, ...] = (),
+    daemon: _BenchDaemon | None = None,
 ) -> int:
 
     from .fetch import fetch, sha256
@@ -400,7 +460,11 @@ def run(
             chk.curation = unit_curation(m, key.get("acq"))
             if chk.curation["sidecar"] or chk.curation["noise_volumes"] is not None or chk.curation["events_columns"]:  # fmt: skip
                 wl.record_provenance(u["id"], "curation", chk.curation)
+            served0 = daemon.ensure() if daemon is not None else 0
             res = chk.run(key, paths, work, device)
+            # Warm only if the daemon really served this unit: a client that cannot reach
+            # it falls back to a cold start without a word.
+            warm = daemon is not None and daemon.served() > served0
             for judge, vals in res.metrics.items():
                 wl.record_metrics(u["id"], judge, vals)
             spec = getattr(chk, "report", None)
@@ -408,7 +472,12 @@ def run(
             n_old = wl.drop_metrics_before(u["id"], started, keep_suffixes=refs)
             if n_old:
                 print(f"    dropped {n_old} scores this run did not re-record", flush=True)
+            all_refs = set(spec.references) if spec is not None else set()
             for side, dev, sec, thr in res.timings:
+                if warm and side not in all_refs:
+                    from .report import WARM
+
+                    side += WARM
                 wl.record_timing(u["id"], side, dev, sec, thr)
             for path, retention in res.artifacts:
                 wl.record_artifact(u["id"], path, retention)
@@ -424,7 +493,14 @@ def run(
 
                 if tools := tools_of(spec.code):
                     wl.record_provenance(u["id"], "versions", {t: tool_version(t) for t in tools})
-            wl.record_provenance(u["id"], "run", {"sides": "all" if chk.with_reference else "ffs"})
+            wl.record_provenance(
+                u["id"],
+                "run",
+                {
+                    "sides": "all" if chk.with_reference else "ffs",
+                    "start": "warm" if warm else "cold",
+                },
+            )
             from ..benchmark.arch import get_hardware_info
 
             wl.record_provenance(u["id"], "host", get_hardware_info(device))
@@ -790,6 +866,15 @@ def main(argv: list[str] | None = None) -> int:
         "exported to other hosts.",
     )
     p.add_argument(
+        "-warm",
+        action="store_true",
+        help="-run: start each ffs tool through a private ffs_daemon per worker, skipping "
+        "Python startup, and record its time as <side>_warm next to the cold one (the "
+        "report draws both; cold stays the headline). Scores are recorded as usual, so a "
+        "warm rerun doubles as a check that the daemon leaks no state. Without -warm every "
+        "tool starts cold, whatever FFS_DAEMON says.",
+    )
+    p.add_argument(
         "-sides",
         choices=("all", "ffs"),
         default="all",
@@ -902,6 +987,7 @@ def main(argv: list[str] | None = None) -> int:
         child += ["-until", args.until] if args.until else []
         child += ["-keep"] if args.keep else []
         child += ["-sides", args.sides]
+        child += ["-warm"] if args.warm else []
         child += ["-rerun_only"] if args.rerun_only else []
         child += ["-datasets", *args.datasets] if args.datasets else []
         wl.close()
@@ -939,6 +1025,7 @@ def main(argv: list[str] | None = None) -> int:
             rerun_only=args.rerun_only,
             datasets=tuple(args.datasets),
             ids=tuple(args.unit_ids or ()),
+            warm=args.warm,
         )
         if args.paper_after:
             from .paper import build_paper

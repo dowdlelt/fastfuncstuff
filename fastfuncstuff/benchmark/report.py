@@ -566,8 +566,40 @@ def failures(d: pd.DataFrame, m: Metric) -> pd.DataFrame:
     return d[d.value > m.line] if m.better == "lower" else d[d.value < m.line]
 
 
+# Suffix of an ffs timing side recorded through ffs_daemon (``work -run -warm``): the same
+# tool forked from a process that has already imported it, so it skips Python startup.
+WARM = "_warm"
+
+
+def warm_spec(spec: ReportSpec) -> ReportSpec:
+    """``spec`` with the ffs sides of each speed-up pair swapped for their warm timings."""
+    import dataclasses
+
+    refs = set(spec.references)
+
+    def warm(sides: str) -> str:
+        return "+".join(s if s in refs else s + WARM for s in sides.split("+"))
+
+    return dataclasses.replace(
+        spec,
+        speedup=tuple((warm(fs), rs) for fs, rs in spec.speedup),
+        timing=spec.timing
+        | {s + WARM: f"{name} (warm)" for s, name in spec.timing.items() if s not in refs},
+    )
+
+
 def speedups(tim: pd.DataFrame, spec: ReportSpec) -> pd.DataFrame:
-    """Per unit and host: reference seconds / ffs seconds, for each spec pair and ffs device."""
+    """Per unit and host: reference seconds / ffs seconds, for each spec pair and ffs device.
+    Warm-start timings, where a unit has them, add their own rows (``warm`` True), against
+    the same reference; cold stays the headline."""
+    cold = _speedups(tim, spec).assign(warm=False)
+    if tim.empty or not tim.side.str.endswith(WARM).any():
+        return cold
+    warm = _speedups(tim, warm_spec(spec)).assign(warm=True)
+    return pd.concat([cold, warm], ignore_index=True)
+
+
+def _speedups(tim: pd.DataFrame, spec: ReportSpec) -> pd.DataFrame:
     rows = []
     for ffs_sides, ref_sides in spec.speedup:
         fs, rs = ffs_sides.split("+"), ref_sides.split("+")

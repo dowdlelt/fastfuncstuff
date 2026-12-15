@@ -623,3 +623,24 @@ def test_split_check_carries_old_units_until_replaced(tmp_path):
     assert set(tim.side) == {"ffs_clustsim", "ref_clustsim"}
     _, quick, _ = load_check(root, "group")
     assert set(quick.unit_id) == set(old)  # the split leaves the t-test units alone
+
+
+def test_warm_timings_add_rows_and_never_take_the_headline():
+    import pandas as pd
+
+    from fastfuncstuff.benchmark import paper
+    from fastfuncstuff.benchmark.report import speedups
+
+    spec = ReportSpec(summary="t", tools={}, timing={"ref": "reftool", "ffs": "ffstool"},
+                      references=("ref",), speedup=(("ffs", "ref"),))  # fmt: skip
+    rows = [("ref", "cpu", 30.0), ("ffs", "cuda", 3.0), ("ffs_warm", "cuda", 1.5)]
+    tim = pd.DataFrame(
+        [{"host": "h", "unit_id": 1, "dataset": "d", "side": s, "device": dev, "seconds": sec,
+          "arch": "x86", "host.cpu_model": "cpu"} for s, dev, sec in rows]
+    )  # fmt: skip
+    sp = speedups(tim, spec).set_index("warm")
+    assert sp.loc[False, "speedup"] == 10.0 and sp.loc[True, "speedup"] == 20.0
+    assert sp.loc[True, "pair"] == "ffstool (warm) vs reftool"
+    # same reference time: a tie the alphabet would hand to "(warm)"
+    table = paper.speed_table({"toy": (spec, None, tim.assign(arch=next(iter(paper.ARCH))))})
+    assert table.loc[table.headline, "warm"].tolist() == [False]

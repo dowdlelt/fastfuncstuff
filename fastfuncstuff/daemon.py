@@ -365,8 +365,8 @@ def maybe_dispatch_from_cli_init() -> None:
     module = SCRIPT_TO_MODULE.get(prog)
     if module is None and sys.argv[0] == "-m":
         # `python -m fastfuncstuff.cli.X`: argv[0] stays "-m" while the package imports, and
-        # the module name is only in orig_argv. The bench launches tools this way so a host
-        # gets a new tool on `git pull` alone, and those calls should not skip the daemon.
+        # the module name is only in orig_argv. Scripts and users launch tools this way
+        # too, and those calls should not skip the daemon.
         orig = getattr(sys, "orig_argv", [])
         name = orig[orig.index("-m") + 1] if "-m" in orig[:-1] else ""
         prog = next((s for s, m in SCRIPT_TO_MODULE.items() if m == name), "")

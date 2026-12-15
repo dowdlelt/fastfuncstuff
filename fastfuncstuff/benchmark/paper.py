@@ -151,7 +151,8 @@ def speed_table(data: dict) -> pd.DataFrame:
     # Every comparison is drawn; headline marks the one per check where the time is.
     sp = sp.assign(fast=fast)
     # fig 3b's headline: computed over the drawn machines, stored so the figure data stands alone
-    on = sp[sp.ffs_arch.isin(ARCH)]
+    # a warm pair ties its cold twin on reference time; the headline stays cold
+    on = sp[sp.ffs_arch.isin(ARCH) & ~sp.warm]
     return sp.assign(headline=R.headline_pairs(on).reindex(sp.index, fill_value=False))
 
 
