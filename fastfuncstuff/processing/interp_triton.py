@@ -149,20 +149,24 @@ def _resample_xy_kernel(
     zp,
     planes,
     n_points,
-    nx: tl.constexpr,
-    ny: tl.constexpr,
-    nz: tl.constexpr,
+    nx,
+    ny,
+    nz,
     MODE: tl.constexpr,
     H: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Contract X/Y for one Z tap per program-row.
+    """Contract X/Y for paired wsinc5 planes or a single heptic plane.
+
+    Two accumulators share the window weights without changing either plane's
+    reduction order. Keep the grid dimensions dynamic so different shapes can
+    reuse the expensive compiled kernel when their alignment matches.
 
     Indices stay int32: the caller caps the chunk so ``ntaps * n_points`` -- which
     reaches 2**31 an order of magnitude sooner than ``n_points`` alone -- fits.
     """
     p = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    kt = tl.program_id(1)
+    kt = tl.program_id(1) * (2 if MODE == 72 else 1)
     kz = kt - (H - 1)
     pmask = p < n_points
     x = tl.load(xp + p, mask=pmask, other=-1.0)
@@ -180,6 +184,9 @@ def _resample_xy_kernel(
     xb, yb, zb = tl.floor(x).to(tl.int32), tl.floor(y).to(tl.int32), tl.floor(z).to(tl.int32)
     fx, fy = x - xb, y - yb
     iz = tl.minimum(tl.maximum(zb + kz, 0), nz - 1)
+    if MODE == 72:
+        iz_next = tl.minimum(tl.maximum(zb + kz + 1, 0), nz - 1)
+        acc_next = tl.zeros([BLOCK], tl.float32)
     sx = tl.zeros([BLOCK], tl.float32)
     sy = tl.zeros([BLOCK], tl.float32)
     acc = tl.zeros([BLOCK], tl.float32)
@@ -194,8 +201,13 @@ def _resample_xy_kernel(
                 sx += wx
             val = tl.load(source + (iz * ny + iy) * nx + ix, mask=inside, other=0.0)
             acc += val * wx * wy
+            if MODE == 72:
+                val_next = tl.load(source + (iz_next * ny + iy) * nx + ix, mask=inside, other=0.0)
+                acc_next += val_next * wx * wy
     norm = tl.where(MODE == 72, 1.0 / (tl.maximum(sx, 1.0e-10) * tl.maximum(sy, 1.0e-10)), 1.0)
     tl.store(planes + kt * n_points + p, acc * norm, mask=pmask)
+    if MODE == 72:
+        tl.store(planes + (kt + 1) * n_points + p, acc_next * norm, mask=pmask)
 
 
 @triton.jit
@@ -264,7 +276,8 @@ def separable_resample_3d_triton(
             end = min(start + chunk, x.numel())
             xc, yc, zc = x[start:end], y[start:end], z[start:end]
             planes = torch.empty((ntaps, end - start), dtype=source.dtype, device=source.device)
-            _resample_xy_kernel[(triton.cdiv(end - start, block), ntaps)](
+            rows = h if kernel == "wsinc5" else ntaps
+            _resample_xy_kernel[(triton.cdiv(end - start, block), rows)](
                 src,
                 xc,
                 yc,
