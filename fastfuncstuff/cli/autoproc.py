@@ -112,7 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument(
         "-save_plan",
         metavar="FILE",
-        help="Export the resolved plan to JSON. Combine with -show_plan for preview only.",
+        help="Export the resolved plan to JSON, SVG or standalone HTML. Combine with -show_plan for preview only.",
     )
     g.add_argument("-out", help="output script path (default: proc_sub-<id>.sh)")
     g.add_argument("-work_dir", "-work-dir", help="working dir baked into the script (OUT)")
@@ -3382,16 +3382,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.show_plan or args.save_plan:
         import json
 
-        from fastfuncstuff.autoproc import report
+        from fastfuncstuff.autoproc import figure, report
 
         if args.show_plan and args.exec:
             raise SystemExit("-show_plan is read-only and cannot be combined with -exec")
         details = report.describe(plan, args.bids_dir, work_dir)
         if args.save_plan:
             dest = Path(args.save_plan)
-            if dest.suffix != ".json":
-                raise SystemExit("-save_plan needs a .json filename")
-            dest.write_text(json.dumps(details, indent=2) + "\n")
+            if dest.suffix == ".json":
+                content = json.dumps(details, indent=2)
+            elif dest.suffix == ".svg":
+                content = figure.svg(details)
+            elif dest.suffix == ".html":
+                content = figure.page(details)
+            else:
+                raise SystemExit("-save_plan needs a .json, .svg or .html filename")
+            dest.write_text(content + "\n")
         if args.show_plan:
             print(report.summary(details, args.show_plan))
             return 0

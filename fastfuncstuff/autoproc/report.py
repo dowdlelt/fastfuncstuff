@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from . import config, emit, glm
-from .family import family_dir
+from .family import family_dir, signature
 from .plan import Plan
 
 
@@ -59,6 +59,8 @@ def describe(plan: Plan, root: str, work_dir: str) -> dict:
                     task=pr.bold.task,
                     input=str(pr.bold.mag_path),
                     fieldmap=pr.fmap.fmap_id if pr.fmap else None,
+                    field_kind=("GRE" if pr.fmap.is_b0 else "PE") if pr.fmap else "",
+                    inherited=pr.fmap_inherited,
                     sbref=pr.use_sbref,
                     multiecho=pr.bold.is_multiecho,
                     transforms=list(reversed(pr.warp_chain)),
@@ -77,10 +79,18 @@ def describe(plan: Plan, root: str, work_dir: str) -> dict:
             if not any(token in r["transforms"] for r in runs):
                 skipped.append(f"{key} ({reason})")
         families.append(
-            dict(folder=label, reference=sub.ref_session, runs=runs, models=models, skipped=skipped)
+            dict(
+                folder=label,
+                geometry=signature(sub.runs[0].bold).describe(),
+                reference=sub.ref_session,
+                runs=runs,
+                models=models,
+                skipped=skipped,
+            )
         )
     return dict(
         subject=plan.subject,
+        run_glm=opt.run_glm,
         recipe=opt.recipe,
         device=opt.device,
         work_dir=work_dir,

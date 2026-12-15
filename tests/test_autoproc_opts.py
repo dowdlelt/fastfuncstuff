@@ -473,3 +473,18 @@ def test_show_plan_is_read_only(tmp_path, capsys):
     assert family["models"][0]["sources"]["motsim"] == "saved for inspection"
     assert "skipped (no events)" in capsys.readouterr().out
     assert not work.exists() and not out.exists()
+
+
+def test_plan_figures_use_resolved_chain_and_escape_labels():
+    from xml.etree import ElementTree
+
+    from fastfuncstuff.autoproc import figure, report
+
+    plan = build_plan(_subject(), Options(go_to_anat=False, locomoco=True, device="cpu"))
+    details = report.describe(plan, "/bids", "project & analysis")
+    details["subject"] = "subject <example>"
+    root = ElementTree.fromstring(figure.svg(details))
+    assert "Rigid + locomoco" in "".join(root.itertext())
+    page = figure.page(details)
+    assert "project &amp; analysis" in page and "subject &lt;example&gt;" in page
+    assert "stage02.moco." in page
