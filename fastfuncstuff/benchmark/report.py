@@ -348,6 +348,34 @@ def version_state(
     return False, not reproduced
 
 
+def _carry_split_units(
+    root: Path, check: str, runs: list[pd.DataFrame], tims: list[pd.DataFrame]
+) -> tuple[list[pd.DataFrame], list[pd.DataFrame]]:
+    """Add the units of the checks ``check`` was split out of (``ReportSpec.carried_from``)
+    that recorded one of its timing sides and have no replacement of its own yet."""
+    from .checks import CHECKS
+
+    spec = getattr(CHECKS.get(check), "report", None)
+    if spec is None or not spec.carried_from:
+        return runs, tims
+    native = {(d, k) for u in runs for d, k in zip(u.dataset, u.unit_key, strict=True)}
+    sides = set(spec.timing)
+    runs, tims = list(runs), list(tims)
+    for old in spec.carried_from:
+        dropped = _excluded_ids(root, old)
+        for host, path in worklist_files(root):
+            u, t = _read_db(path, old, host)
+            if u.empty:
+                continue
+            ids = set(t.unit_id[t.side.isin(sides)]) - set(dropped)
+            fresh = [(d, k) not in native for d, k in zip(u.dataset, u.unit_key, strict=True)]
+            keep = u.unit_id.isin(ids) & pd.Series(fresh, index=u.index)
+            if keep.any():
+                runs.append(u[keep])
+                tims.append(t[t.unit_id.isin(u.unit_id[keep]) & t.side.isin(sides)])
+    return runs, tims
+
+
 def load_check(
     root: Path,
     check: str,
@@ -389,6 +417,7 @@ def load_check(
         if not u.empty:
             runs.append(u)
             tims.append(t)
+    runs, tims = _carry_split_units(root, check, runs, tims)
     if not runs:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     allruns = pd.concat(runs, ignore_index=True).copy()

@@ -14,11 +14,11 @@ import pytest
 def test_wave2_checks_registered_with_valid_specs():
     from fastfuncstuff.benchmark.checks import CHECKS
 
-    expected = {"fwhm", "clustsim", "localacf", "nwarp", "deconvolve", "group"}
+    expected = {"fwhm", "clustsim", "localacf", "nwarp", "deconvolve", "group", "group_clustsim"}
     assert expected <= set(CHECKS)
     for name in expected:
         cls = CHECKS[name]
-        assert cls.ffs_only_ok is (name not in {"fwhm", "nwarp", "deconvolve"})
+        assert cls.ffs_only_ok is (name not in {"fwhm", "nwarp", "deconvolve", "group"})
         spec = cls.report
         assert spec is not None and spec.code
         for mod in spec.code:
@@ -410,7 +410,7 @@ def test_deconvolve_design_gate_and_ffs_only(tmp_path, monkeypatch):
 
 def test_group_plan_and_ffs_only_run(tmp_path, monkeypatch):
     from fastfuncstuff.benchmark.checks import group as grp_mod
-    from fastfuncstuff.benchmark.checks.group import GROUP_SIZE, GroupCheck
+    from fastfuncstuff.benchmark.checks.group import GROUP_SIZE, GroupCheck, GroupClustsimCheck
 
     chk = GroupCheck()
     small_man = {
@@ -465,8 +465,19 @@ def test_group_plan_and_ffs_only_run(tmp_path, monkeypatch):
     chk.with_reference = False
     res = chk.run({}, inputs, tmp_path / "grp_w", "cpu")
     assert all(c[0] != "3dttest++" for c in cmds)
-    assert [t[0] for t in res.timings] == ["ffs", "ffs_clustsim"]
+    # the quick check must never pay for the permutations: they are group_clustsim's
+    assert not any("-clustsim" in c for c in cmds)
+    assert [t[0] for t in res.timings] == ["ffs"]
     assert res.metrics["reference"]["n_subjects"] == float(GROUP_SIZE)
+
+    cmds.clear()
+    cs = GroupClustsimCheck()
+    cs.curation = {}
+    cs.with_reference = False
+    res_cs = cs.run({}, inputs, tmp_path / "grp_cs", "cpu")
+    group_cmds = [c for c in cmds if c[0] == "ffs_group"]
+    assert len(group_cmds) == 1 and "-clustsim" in group_cmds[0]
+    assert [t[0] for t in res_cs.timings] == ["ffs_clustsim"]
 
 
 def test_group_parse_clustsim_1d_and_fallback(tmp_path):
@@ -565,7 +576,9 @@ def test_physio_start_contradicting_a_scan_length_recording_is_ignored():
     meta = {"SamplingFrequency": 50.0, "StartTime": -192.0}
     assert recording_start(meta, 30000, 600.0, 2.5)[0] == 0.0  # 600 s log, 600 s scan
     # A curated StartTime override is always honoured even on a scan-length recording
-    t0, rule = recording_start({"SamplingFrequency": 400.0, "StartTime": -5.5}, 240000, 600.0, 0.556, curated=True)
+    t0, rule = recording_start(
+        {"SamplingFrequency": 400.0, "StartTime": -5.5}, 240000, 600.0, 0.556, curated=True
+    )
     assert t0 == -5.5 and "curated" in rule
     meta["StartTime"] = -1.0  # a small lead on a slightly longer log stays as declared
     assert recording_start(meta, 30050, 600.0, 2.5)[0] == -1.0

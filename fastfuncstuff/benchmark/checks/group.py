@@ -1,7 +1,10 @@
-"""group: ffs_group against AFNI 3dttest++ (two-sample+cov, Welch, paired, and -clustsim)."""
+"""group: ffs_group against AFNI 3dttest++ (two-sample+cov, Welch, paired);
+group_clustsim: the same units' permutation -clustsim, which takes minutes where the
+t-tests take a second, so it is its own check that a quick rerun can leave out."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -85,25 +88,37 @@ def _bucket_diffs(ref_path: Path, ffs_path: Path, mask: Path) -> dict[str, float
     }
 
 
+@dataclass
+class _Prepared:
+    """One unit's 16 MNI-aligned, normalised, smoothed subject maps and where to fit."""
+
+    res: UnitResult
+    log: Path
+    mask: Path
+    n_mask: int
+    covs: Path
+    set_a: list[str]
+    set_b: list[str]
+    set_all: list[str]
+    ref_dir: Path
+    ffs_dir: Path
+    outputs: dict[str, tuple[Path | None, Path]] = field(default_factory=dict)
+
+
 class GroupCheck(Check):
     name = "group"
-    description = "Group stats & permutation ClustSim: ffs_group vs 3dttest++ on 2 mm MNI maps"
+    description = "Group t-tests: ffs_group vs 3dttest++ on 2 mm MNI maps"
     needs = [["@ds:labels_cohort_head"], ["@ds:labels_cohort"], ["@ds:anat_t1"]]
     sampling = "breadth"
     reference = "AFNI 3dttest++"
-    ffs_only_ok = True
+    ffs_only_ok = False  # reference ~1 s: -sides ffs runs it whole
     timeout_s = 3600.0
     report = ReportSpec(
-        summary="Group t-tests (two-sample + covariate, Welch, paired) and 10,000-permutation "
-        "-clustsim on 16 MNI-aligned subject maps: ffs_group against AFNI 3dttest++.",
+        summary="Group t-tests (two-sample + covariate, Welch, paired) on 16 MNI-aligned "
+        "subject maps: ffs_group against AFNI 3dttest++.",
         tools={"ref": "3dttest++", "ffs": "ffs_group"},
-        timing={
-            "ref": "3dttest++ (2samp+cov)",
-            "ffs": "ffs_group (2samp+cov)",
-            "ref_clustsim": "3dttest++ -Clustsim",
-            "ffs_clustsim": "ffs_group -clustsim",
-        },
-        references=("ref", "ref_clustsim"),
+        timing={"ref": "3dttest++ (2samp+cov)", "ffs": "ffs_group (2samp+cov)"},
+        references=("ref",),
         metrics=(
             Metric("reference.twosamp_t_max_diff", "Two-sample+cov Tstat, max |Δ| vs 3dttest++",
                    better="lower", line=1e-4, line_label="1e-4", headline=True),
@@ -111,16 +126,10 @@ class GroupCheck(Check):
                    better="lower", line=1e-4, line_label="1e-4"),
             Metric("reference.paired_t_max_diff", "Paired Tstat, max |Δ| vs 3dttest++",
                    better="lower", line=1e-4, line_label="1e-4"),
-            Metric("reference.clustsim_nn1_bisided_rel_diff_med",
-                   "Permutation ClustSim NN1 bi-sided median rel diff",
-                   better="lower", line=0.05, line_label="5%"),
-            Metric("reference.clustsim_p001_a05_nn1_bisided_abs_diff",
-                   "Permutation ClustSim |Δ vox| at p=0.001, alpha=0.05",
-                   better="lower"),
         ),
-        speedup=(("ffs", "ref"), ("ffs_clustsim", "ref_clustsim")),
+        speedup=(("ffs", "ref"),),
         difficulty=("reference.n_mask_voxels", "2 mm MNI voxels"),
-        code=("fastfuncstuff.cli.group", "fastfuncstuff.stats.clustsim", "fastfuncstuff.benchmark.checks.group"),
+        code=("fastfuncstuff.cli.group", "fastfuncstuff.benchmark.checks.group"),
     )  # fmt: skip
 
     def plan(self, manifest, index, n):
@@ -161,6 +170,11 @@ class GroupCheck(Check):
     def run(
         self, key: dict[str, Any], inputs: dict[str, Path], work: Path, device: str
     ) -> UnitResult:
+        p = self._prepare(inputs, work, device)
+        self._fit(p, device)
+        return p.res
+
+    def _prepare(self, inputs: dict[str, Path], work: Path, device: str) -> _Prepared:
         import nibabel as nib
 
         subj_inputs = list(inputs.values())[:GROUP_SIZE]
@@ -228,106 +242,102 @@ class GroupCheck(Check):
             (log, "keep"),
         ]
 
-        set_a = [item for lbl, p in subjs[:8] for item in (lbl, str(p))]
-        set_b = [item for lbl, p in subjs[8:] for item in (lbl, str(p))]
-        set_all = [item for lbl, p in subjs for item in (lbl, str(p))]
-
         ref_dir, ffs_dir = work / "ref", work / "ffs"
         ref_dir.mkdir(exist_ok=True)
         ffs_dir.mkdir(exist_ok=True)
+        return _Prepared(
+            res=res,
+            log=log,
+            mask=m_2mm,
+            n_mask=int(m_arr.sum()),
+            covs=cov_path,
+            set_a=[item for lbl, p in subjs[:8] for item in (lbl, str(p))],
+            set_b=[item for lbl, p in subjs[8:] for item in (lbl, str(p))],
+            set_all=[item for lbl, p in subjs for item in (lbl, str(p))],
+            ref_dir=ref_dir,
+            ffs_dir=ffs_dir,
+        )
+
+    def _run_both(
+        self,
+        p: _Prepared,
+        device: str,
+        name: str,
+        args_body: list[str],
+        *,
+        timed_cs: bool = False,
+        extra_ffs: list[str] = (),
+    ) -> tuple[Path | None, Path]:
+        """Fit one test with 3dttest++ (unless ffs-only) and ffs_group; record timings."""
+        res, log, ref_dir, ffs_dir = p.res, p.log, p.ref_dir, p.ffs_dir
         threads = cpu_threads()
         dev = device.split(",")[0]
-
-        def _run_both(
-            name: str,
-            args_body: list[str],
-            *,
-            timed_cs: bool = False,
-            extra_ffs: list[str] = (),
-        ) -> tuple[Path | None, Path]:
-            f_out = ffs_dir / f"{name}.nii.gz"
-            f_cmd = [
-                "ffs_group",
-                "-overwrite",
-                *args_body,
-                *extra_ffs,
-                "-prefix",
-                f_out.name,
-                "-device",
-                device,
-            ]
-            r_out = ref_dir / f"{name}.nii.gz"
-            if self.with_reference:
-                r_extra = ["-Clustsim", "-prefix_clustsim", "cs_sim"] if timed_cs else []
-                # 3dttest++ -Clustsim rejects an absolute -prefix; cwd=ref_dir keeps both relative.
-                r_cmd = ["3dttest++", "-overwrite", *args_body, *r_extra, "-prefix", r_out.name]
-                if timed_cs:
-                    dt_r = timed_cached(
-                        r_cmd,
-                        ref_dir / f"{name}.timing.json",
-                        [r_out],
-                        ref_dir,
-                        log,
-                        timeout_s=self.timeout_s,
-                        env={"OMP_NUM_THREADS": str(threads)},
-                    )
-                    res.timings.append(("ref_clustsim", "cpu", dt_r, threads))
-                elif name == "two":
-                    dt_r = timed(r_cmd, ref_dir, log, timeout_s=self.timeout_s)
-                    res.timings.append(("ref", "cpu", dt_r, threads))
-                else:
-                    timed(r_cmd, ref_dir, log, timeout_s=self.timeout_s)
-                res.artifacts.append((r_out, "regenerable"))
-            else:
-                r_out = None
-
-            dt_f = timed(f_cmd, ffs_dir, log, timeout_s=self.timeout_s)
+        f_out = ffs_dir / f"{name}.nii.gz"
+        f_cmd = [
+            "ffs_group",
+            "-overwrite",
+            *args_body,
+            *extra_ffs,
+            "-prefix",
+            f_out.name,
+            "-device",
+            device,
+        ]
+        r_out = ref_dir / f"{name}.nii.gz"
+        if self.with_reference:
+            r_extra = ["-Clustsim", "-prefix_clustsim", "cs_sim"] if timed_cs else []
+            # 3dttest++ -Clustsim rejects an absolute -prefix; cwd=ref_dir keeps both relative.
+            r_cmd = ["3dttest++", "-overwrite", *args_body, *r_extra, "-prefix", r_out.name]
             if timed_cs:
-                res.timings.append(("ffs_clustsim", dev, dt_f, ffs_threads(device)))
+                dt_r = timed_cached(
+                    r_cmd,
+                    ref_dir / f"{name}.timing.json",
+                    [r_out],
+                    ref_dir,
+                    log,
+                    timeout_s=self.timeout_s,
+                    env={"OMP_NUM_THREADS": str(threads)},
+                )
+                res.timings.append(("ref_clustsim", "cpu", dt_r, threads))
             elif name == "two":
-                res.timings.append(("ffs", dev, dt_f, ffs_threads(device)))
-            res.artifacts.append((f_out, "regenerable"))
-            return r_out, f_out
+                dt_r = timed(r_cmd, ref_dir, log, timeout_s=self.timeout_s)
+                res.timings.append(("ref", "cpu", dt_r, threads))
+            else:
+                timed(r_cmd, ref_dir, log, timeout_s=self.timeout_s)
+            res.artifacts.append((r_out, "regenerable"))
+        else:
+            r_out = None
 
-        r_two, f_two = _run_both(
-            "two",
-            [
-                "-mask",
-                str(m_2mm),
-                "-covariates",
-                str(cov_path),
-                "-center",
-                "DIFF",
-                "-setA",
-                "G1",
-                *set_a,
-                "-setB",
-                "G2",
-                *set_b,
-            ],
-        )
-        r_welch, f_welch = _run_both(
-            "welch",
-            ["-mask", str(m_2mm), "-unpooled", "-setA", "G1", *set_a, "-setB", "G2", *set_b],
-        )
-        r_pair, f_pair = _run_both(
-            "paired", ["-mask", str(m_2mm), "-paired", "-setA", "G1", *set_a, "-setB", "G2", *set_b]
-        )
-        r_cs, f_cs = _run_both(
-            "cs",
-            ["-mask", str(m_2mm), "-setA", "G1", *set_all],
-            timed_cs=True,
-            extra_ffs=["-clustsim", "-niter", str(CLUSTSIM_NITER)],
-        )
+        dt_f = timed(f_cmd, ffs_dir, log, timeout_s=self.timeout_s)
+        if timed_cs:
+            res.timings.append(("ffs_clustsim", dev, dt_f, ffs_threads(device)))
+        elif name == "two":
+            res.timings.append(("ffs", dev, dt_f, ffs_threads(device)))
+        res.artifacts.append((f_out, "regenerable"))
+        return r_out, f_out
 
+    def _fit(self, p: _Prepared, device: str) -> None:
+        """The three t-tests: a second each, the reference included."""
+        mask, a, b = str(p.mask), p.set_a, p.set_b
+        r_two, f_two = self._run_both(
+            p, device, "two",
+            ["-mask", mask, "-covariates", str(p.covs), "-center", "DIFF",
+             "-setA", "G1", *a, "-setB", "G2", *b],
+        )  # fmt: skip
+        r_welch, f_welch = self._run_both(
+            p, device, "welch", ["-mask", mask, "-unpooled", "-setA", "G1", *a, "-setB", "G2", *b]
+        )
+        r_pair, f_pair = self._run_both(
+            p, device, "paired", ["-mask", mask, "-paired", "-setA", "G1", *a, "-setB", "G2", *b]
+        )
         metrics: dict[str, float | None] = {
-            "n_mask_voxels": float(m_arr.sum()),
+            "n_mask_voxels": float(p.n_mask),
             "n_subjects": float(GROUP_SIZE),
         }
-        if self.with_reference and r_two and r_welch and r_pair and r_cs:
-            d_two = _bucket_diffs(r_two, f_two, m_2mm)
-            d_welch = _bucket_diffs(r_welch, f_welch, m_2mm)
-            d_pair = _bucket_diffs(r_pair, f_pair, m_2mm)
+        if self.with_reference and r_two and r_welch and r_pair:
+            d_two = _bucket_diffs(r_two, f_two, p.mask)
+            d_welch = _bucket_diffs(r_welch, f_welch, p.mask)
+            d_pair = _bucket_diffs(r_pair, f_pair, p.mask)
             metrics.update(
                 {
                     "twosamp_beta_max_diff": d_two["b0_max_diff"],
@@ -337,15 +347,53 @@ class GroupCheck(Check):
                     "paired_t_max_diff": d_pair["b1_max_diff"],
                 }
             )
-            r_tabs = _read_ttest_clustsim(r_cs, ref_dir / "cs_sim")
-            f_tabs = read_clustsim_tables_from(f_cs)
-            cs_cmp = compare_clustsim_tables(r_tabs, f_tabs)
-            metrics.update({f"clustsim_{k}": v for k, v in cs_cmp.items()})
-            res.artifacts.append((ref_dir / "cs.timing.json", "keep"))
-            res.artifacts += [(p, "keep") for p in sorted(ref_dir.glob("cs_sim*.NN*.1D"))]
-            res.provenance["ref"] = {"tool": "3dttest++", "version": afni_version("3dttest++")}
+            p.res.provenance["ref"] = {"tool": "3dttest++", "version": afni_version("3dttest++")}
+        p.res.metrics["reference"] = metrics
+        p.res.provenance["ffs"] = {"tool": "ffs_group", **ffs_version(), "device": device}
 
-        res.metrics["reference"] = metrics
-        res.provenance["ffs"] = {"tool": "ffs_group", **ffs_version(), "device": device,
-                                 "clustsim_niter": CLUSTSIM_NITER}  # fmt: skip
-        return res
+
+class GroupClustsimCheck(GroupCheck):
+    name = "group_clustsim"
+    description = "Group permutation ClustSim: ffs_group -clustsim vs 3dttest++ -Clustsim"
+    ffs_only_ok = True  # the reference is minutes of permutations; -sides ffs skips it
+    report = ReportSpec(
+        summary="10,000-permutation -clustsim on 16 MNI-aligned subject maps: ffs_group "
+        "against AFNI 3dttest++ -Clustsim.",
+        tools={"ref_clustsim": "3dttest++ -Clustsim", "ffs_clustsim": "ffs_group -clustsim"},
+        timing={"ref_clustsim": "3dttest++ -Clustsim", "ffs_clustsim": "ffs_group -clustsim"},
+        references=("ref_clustsim",),
+        metrics=(
+            Metric("reference.clustsim_nn1_bisided_rel_diff_med",
+                   "Permutation ClustSim NN1 bi-sided median rel diff",
+                   better="lower", line=0.05, line_label="5%", headline=True),
+            Metric("reference.clustsim_p001_a05_nn1_bisided_abs_diff",
+                   "Permutation ClustSim |Δ vox| at p=0.001, alpha=0.05",
+                   better="lower"),
+        ),
+        speedup=(("ffs_clustsim", "ref_clustsim"),),
+        carried_from=("group",),  # one check until 12-15
+        difficulty=("reference.n_mask_voxels", "2 mm MNI voxels"),
+        code=("fastfuncstuff.cli.group", "fastfuncstuff.stats.clustsim", "fastfuncstuff.benchmark.checks.group"),
+    )  # fmt: skip
+
+    def _fit(self, p: _Prepared, device: str) -> None:
+        r_cs, f_cs = self._run_both(
+            p, device, "cs", ["-mask", str(p.mask), "-setA", "G1", *p.set_all],
+            timed_cs=True, extra_ffs=["-clustsim", "-niter", str(CLUSTSIM_NITER)],
+        )  # fmt: skip
+        metrics: dict[str, float | None] = {
+            "n_mask_voxels": float(p.n_mask),
+            "n_subjects": float(GROUP_SIZE),
+        }
+        if self.with_reference and r_cs:
+            r_tabs = _read_ttest_clustsim(r_cs, p.ref_dir / "cs_sim")
+            f_tabs = read_clustsim_tables_from(f_cs)
+            metrics.update(
+                {f"clustsim_{k}": v for k, v in compare_clustsim_tables(r_tabs, f_tabs).items()}
+            )
+            p.res.artifacts.append((p.ref_dir / "cs.timing.json", "keep"))
+            p.res.artifacts += [(f, "keep") for f in sorted(p.ref_dir.glob("cs_sim*.NN*.1D"))]
+            p.res.provenance["ref"] = {"tool": "3dttest++", "version": afni_version("3dttest++")}
+        p.res.metrics["reference"] = metrics
+        p.res.provenance["ffs"] = {"tool": "ffs_group", **ffs_version(), "device": device,
+                                   "clustsim_niter": CLUSTSIM_NITER}  # fmt: skip

@@ -14,7 +14,7 @@ from .deconvolve import DeconvolveCheck
 from .fc import FcCheck
 from .fwhm import FwhmCheck
 from .glmsingle import GlmsingleCheck
-from .group import GroupCheck
+from .group import GroupCheck, GroupClustsimCheck
 from .localacf import LocalAcfCheck
 from .locomoco import LocomocoCheck
 from .melodic import MelodicCheck
@@ -55,6 +55,7 @@ CHECKS: dict[str, type[Check]] = {
         NwarpCheck,
         DeconvolveCheck,
         GroupCheck,
+        GroupClustsimCheck,
         TprojectCheck,
         GlmsingleCheck,
         PyrfCheck,

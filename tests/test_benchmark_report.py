@@ -588,3 +588,38 @@ def test_a_unit_excluded_locally_leaves_the_report_from_every_host(tmp_path):
     wl.close()
     _, df, tim = load_check(root, "toy", include_stale=True)
     assert list(df.unit_id) == [ids[1]] and set(tim.unit_id) == {ids[1]}
+
+
+def test_split_check_carries_old_units_until_replaced(tmp_path):
+    """group_clustsim was split out of group: the clustsim results of old group units
+    count for it until a group_clustsim unit with the same key replaces them, and old
+    units without a clustsim timing (or a later quick-only group run) do not."""
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    keys = [({"acq": "T1w-head", "group": f"g{i:02d}"}, ["x"]) for i in range(3)]
+    wl.add_units("group", "dsA", keys)
+    old = [wl.claim_next()["id"] for _ in range(3)]
+    for i, uid in enumerate(old):
+        wl.record_metrics(uid, "reference", {"twosamp_t_max_diff": 1e-6})
+        wl.record_timing(uid, "ffs", "cuda", 1.0, None)
+        if i < 2:  # the third unit is a post-split quick-only group run
+            wl.record_metrics(uid, "reference", {"clustsim_nn1_bisided_rel_diff_med": 0.5})
+            wl.record_timing(uid, "ffs_clustsim", "cuda", 9.0, None)
+            wl.record_timing(uid, "ref_clustsim", "cpu", 600.0, 6)
+        wl.record_provenance(uid, "ffs", {"ffs_sha": "sha00000"})
+        wl.finish(uid, "done")
+    wl.add_units("group_clustsim", "dsA", keys[:1])
+    new = wl.claim_next()["id"]
+    wl.record_metrics(new, "reference", {"clustsim_nn1_bisided_rel_diff_med": 0.01})
+    wl.record_timing(new, "ffs_clustsim", "cuda", 8.0, None)
+    wl.record_timing(new, "ref_clustsim", "cpu", 600.0, 6)
+    wl.record_provenance(new, "ffs", {"ffs_sha": "sha00000"})
+    wl.finish(new, "done")
+    wl.close()
+
+    _, df, tim = load_check(root, "group_clustsim")
+    got = dict(zip(df.unit_id, df["reference.clustsim_nn1_bisided_rel_diff_med"], strict=True))
+    assert got == {new: 0.01, old[1]: 0.5}  # g00 replaced, g01 carried, g02 has no clustsim
+    assert set(tim.side) == {"ffs_clustsim", "ref_clustsim"}
+    _, quick, _ = load_check(root, "group")
+    assert set(quick.unit_id) == set(old)  # the split leaves the t-test units alone
