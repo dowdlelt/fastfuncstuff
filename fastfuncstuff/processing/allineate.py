@@ -3989,6 +3989,7 @@ class _GridSetup:
     weight: Tensor | None
     weight_opt: Tensor | None
     align_matrix: Tensor
+    cmass_matrix: Tensor
     cmass_shift: np.ndarray
     """The (dx, dy, dz) voxel shift baked into ``align_matrix``, for a caller that needs
     the placement before it (the movie's opening frame) or wants to report it."""
@@ -4017,7 +4018,6 @@ def _prepare_grid(
     save_automask_path: str | None = None,
     save_weight_path: str | None = None,
     force_cross_grid: bool = False,
-    keep_small_cmass: bool = False,
 ) -> _GridSetup:
     """Resample the source onto ``base``'s grid and build the cost machinery."""
     source_native = source_native.to(device)
@@ -4118,23 +4118,22 @@ def _prepare_grid(
         if verb >= 1:
             t = cmass_shift
             print(f"  Center-of-mass shift: dx={t[0]:.2f}, dy={t[1]:.2f}, dz={t[2]:.2f} voxels")
-        # On a matching grid, a sub-1.5-voxel cmass shift is already inside any
-        # fine optimizer's basin. Baking it into ``source_on_base`` via trilinear
-        # resampling adds double-interpolation blur (degrading EPI-to-EPI parity
-        # from 0.04 deg to ~0.3 deg) and triggers a redundant second _prepare_grid
-        # in _header_or_cmass_start. Leave source_native untouched instead.
-        if (
-            not cross_grid
-            and not keep_small_cmass
-            and config.force_start != "cmass"
-            and float(np.linalg.norm(cmass_shift)) < 1.5
-        ):
-            cmass_shift = np.zeros(3)
 
     g = grid_matrix if grid_matrix is not None else torch.eye(4, device=device)
     cmass_mat = torch.eye(4, device=device)
     cmass_mat[:3, 3] = torch.as_tensor(cmass_shift, device=device, dtype=cmass_mat.dtype)
-    align_matrix = g @ cmass_mat
+    cmass_matrix = g @ cmass_mat
+    align_matrix = cmass_matrix
+    # Keep the measured placement for -save_cmass even when we skip a
+    # pre-resample to avoid double interpolation on nearly aligned grids.
+    if (
+        not cross_grid
+        and config.cmass_direct is None
+        and config.force_start != "cmass"
+        and float(np.linalg.norm(cmass_shift)) < 1.5
+    ):
+        cmass_shift = np.zeros(3)
+        align_matrix = g
 
     if cross_grid or bool(np.any(cmass_shift != 0.0)):
         source_validity = _compute_source_validity_mask(
@@ -4355,6 +4354,7 @@ def _prepare_grid(
         weight=weight,
         weight_opt=weight_opt,
         align_matrix=align_matrix,
+        cmass_matrix=cmass_matrix,
         cmass_shift=cmass_shift,
         crop_offset=crop_offset,
         ctx=ctx,
@@ -4899,8 +4899,11 @@ def _align(
         save_automask_path=None if full_to_work is not None else save_automask_path,
         save_weight_path=None if full_to_work is not None else save_weight_path,
         force_cross_grid=full_to_work is not None,
-        keep_small_cmass=save_cmass_path is not None,
     )
+    # Header selection may replace the entire setup and discard the estimate.
+    cmass_final = setup.cmass_matrix
+    if full_to_work is not None:
+        cmass_final = cmass_final @ full_to_work
     with _deterministic_scatter():
         setup, config, other_start = _header_or_cmass_start(
             setup, base, base_header, source_native, source_header, config, device, verb,
@@ -5187,7 +5190,7 @@ def _align(
             setup.voxdims,
             setup.sample,
         )
-        init_params, full_to_work = setup.init_params, None
+        full_to_work = None
         source_native = source_native.to(device)
 
     if info is not None:
@@ -5233,12 +5236,10 @@ def _align(
 
     # Optional diagnostic: write the source positioned by the cmass shift alone
     # (no refinement), so the placement can be eyeballed and reproduced or
-    # hand-tuned via -cmass_direct. With identity residual this is exactly
-    # ``align_matrix`` — the baked-in shift applied to the native source.
+    # hand-tuned via -cmass_direct.
     if save_cmass_path is not None:
         from .io import save_image
 
-        cmass_final = _residual_to_final(params_to_matrix(init_params), setup, full_to_work)
         if config.final_interp == "wsinc5":
             cmass_warped = apply_affine_wsinc5(source_native, cmass_final, base_out.shape)
         else:

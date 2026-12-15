@@ -2732,3 +2732,29 @@ def test_small_same_grid_cmass_skips_pre_resample_blur():
     source_far = _sphere_volume((24, 24, 24), center=(15.0, 12.0, 12.0), radius=6)
     setup_far = _prepare_grid(base, None, source_far, None, cfg, DEV, 0)
     assert float(np.linalg.norm(setup_far.cmass_shift)) >= 2.0
+
+
+def test_save_cmass_preserves_fit_and_reports_skipped_shift(tmp_path):
+    from fastfuncstuff.processing.io import load_image
+
+    base = _sphere_volume((24, 24, 24), center=(12, 12, 12), radius=6)
+    source = torch.roll(base, 1, dims=2)
+    cfg = AffineAlignConfig(
+        device="cpu",
+        cost="ls",
+        twopass=False,
+        autocrop=False,
+        autoweight=False,
+        adam_iters_1x=0,
+        adam_iters_2x=0,
+        powell_maxfev=0,
+        final_interp="linear",
+        verb=0,
+    )
+    path = tmp_path / "cmass.nii"
+    expected = allineate(base, source, cfg)
+    actual = allineate(base, source, cfg, save_cmass_path=str(path))
+    torch.testing.assert_close(actual, expected)
+    saved, _ = load_image(path, device=DEV)
+    torch.testing.assert_close(saved, base, atol=1e-5, rtol=0)
+    torch.testing.assert_close(actual[1], source, atol=1e-5, rtol=0)
