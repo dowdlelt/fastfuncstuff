@@ -767,6 +767,17 @@ def bytes_per_voxel_spectral(n_timepoints: int) -> int:
     return int(n_timepoints * (4 + 8 + 8 + 4) * 1.5)
 
 
+def bytes_per_voxel_locomoco3d(n_axes: int, n_echoes: int) -> int:
+    """Per-voxel, per-frame peak of one batched 3-D locomoco flow solve.
+
+    Measured on CUDA at B=8-16 (ds004943, 148x148x16): ~58 B/voxel for one encode
+    axis and ~121 for two, ~1-2 more per extra echo, with each echo's fixed and
+    moving volumes (and their pyramids, x1.15) held outside the solve. Rounded up:
+    64 per axis, 16 per echo for those inputs, 8 for the field and resample out.
+    """
+    return 64 * n_axes + 16 * n_echoes + 8
+
+
 def bytes_per_slice_spikehunt(n_timepoints: int, ny: int, nx: int, window: int) -> int:
     """Per-slice peak of the spikehunt k-space scoring pass.
 

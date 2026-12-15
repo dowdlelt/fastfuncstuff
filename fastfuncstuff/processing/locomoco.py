@@ -365,7 +365,9 @@ def jitter_recovery(
     return slope, r
 
 
-def _weighted_step_rms(weight: torch.Tensor, comps: list[torch.Tensor]) -> torch.Tensor:
+def _weighted_step_rms(
+    weight: torch.Tensor, comps: list[torch.Tensor], per_item: bool = False
+) -> torch.Tensor:
     """Size of one LK update, weighted by where the data can actually constrain it.
 
     ``comps`` are the per-axis update fields and ``weight`` the pooled gradient energy the
@@ -374,13 +376,15 @@ def _weighted_step_rms(weight: torch.Tensor, comps: list[torch.Tensor]) -> torch
     path, and it keeps a small, LOCAL displacement visible where a plain rms over the
     volume would bury it under the stationary majority.
 
-    Returns a 0-dim tensor and deliberately does not synchronise — the callers record one
-    of these per iteration and copy the whole stack off the device once per sweep.
+    Returns a 0-dim tensor (``(B,)`` with ``per_item``, one per batched frame) and
+    deliberately does not synchronise — the callers record one of these per iteration and
+    copy the whole stack off the device once per sweep.
     """
     num = comps[0] * comps[0]
     for c in comps[1:]:
         num = num + c * c
-    return ((weight * num).sum() / weight.sum().clamp_min(1e-12)).sqrt()
+    dims = tuple(range(1, num.ndim)) if per_item else None
+    return ((weight * num).sum(dims) / weight.sum(dims).clamp_min(1e-12)).sqrt()
 
 
 def optical_flow_lk_2d(
@@ -4215,6 +4219,53 @@ def _time_window(series: torch.Tensor, dim: int, first_n: int | None) -> torch.T
     return series
 
 
+def _frame_chunk(
+    n_vox: int, n_axes: int, n_echoes: int, device: torch.device, backend: str = "flow"
+) -> int:
+    """How many frames one batched 3-D solve takes.
+
+    Flow is exact per frame, so batching it changes nothing (bit-identical, measured on
+    CUDA). xcorr is not: its sweep stop and confidence floor are pooled over the batch,
+    so it stays one frame at a time. So does the CPU, where 16 frames fall out of cache
+    (104 -> 162 s, ds004943) and the conv's rounding moves with the batch size. Capped
+    at 16, past which the GPU solve stops getting faster.
+    """
+    if backend != "flow" or device.type == "cpu":
+        return 1
+    from ..memory import bytes_per_voxel_locomoco3d, get_available_memory
+
+    per = bytes_per_voxel_locomoco3d(n_axes, n_echoes) * n_vox
+    avail = get_available_memory(device, empty_cache=False)
+    return max(1, min(16, avail // max(per, 1)))
+
+
+def _frame_batches(nt: int, chunk: int, solo: int | None = None) -> list[tuple[int, int]]:
+    """``[t0, t1)`` ranges of at most ``chunk`` frames; frame ``solo`` gets its own."""
+    out = []
+    t = 0
+    while t < nt:
+        t1 = min(nt, t + chunk)
+        if solo is not None and t <= solo < t1:
+            if t < solo:
+                out.append((t, solo))
+            out.append((solo, solo + 1))
+            t = solo + 1
+            continue
+        out.append((t, t1))
+        t = t1
+    return out
+
+
+def _frames_to(vol4d: torch.Tensor, t0: int, t1: int, device: torch.device) -> torch.Tensor:
+    """Host ``(X, Y, Z, T)`` frames ``[t0, t1)`` as a device batch ``(B, X, Y, Z)``."""
+    return vol4d[..., t0:t1].to(device).permute(3, 0, 1, 2).contiguous()
+
+
+def _frames_from(dst: torch.Tensor, t0: int, t1: int, batch: torch.Tensor) -> None:
+    """Write a device batch ``(B, X, Y, Z)`` into host ``dst[..., t0:t1]``."""
+    dst[..., t0:t1] = batch.permute(1, 2, 3, 0).cpu()
+
+
 _SELECT_SLAB_BYTES = 256 << 20
 
 
@@ -4749,15 +4800,34 @@ def _run_3dacq_plain(
 
     # Estimation prep: optional intensity match and spatial high-pass (raw kept for the
     # resample), then the existing estimation blur. Identity at the defaults. v is a
-    # single (X,Y,Z) vol.
+    # batch (B,X,Y,Z); every step is per volume, so batching changes nothing.
     def _prep(v: torch.Tensor) -> torch.Tensor:
         x = _spatial_highpass3d(
-            _match_prep(v[None], match, match_sigma, pe_axis=pe_axis, ngf_eta_q=ngf_eta_q),
+            _match_prep(v, match, match_sigma, pe_axis=pe_axis, ngf_eta_q=ngf_eta_q),
             hpf_sigma,
         )
         if smooth_sigma > 0:
             x = _blur3d_b(x, smooth_sigma)
-        return x[0]
+        return x
+
+    def _resample_frames(dst, fields, ax_list, desc):
+        """Resample every raw frame by ``fields`` (host ``(X,Y,Z,T)``) into ``dst``."""
+        step = _frame_chunk(nx * ny * nz, len(ax_list), 1, device)
+        for t0, t1 in tqdm(
+            _frame_batches(nt, step), desc=desc, unit="batch", leave=True, disable=nt < 3
+        ):
+            _frames_from(
+                dst,
+                t0,
+                t1,
+                _shift3d_axes(
+                    _frames_to(vol4d, t0, t1, device),
+                    [_frames_to(f, t0, t1, device) for f in fields],
+                    ax_list,
+                    mode=warp_interp,
+                    radius=warp_radius,
+                ),
+            )
 
     # Dual runs also carry the per-voxel separability of the two axes (flow backend).
     sep_field = torch.zeros(nx, ny, nz, nt) if (dual and backend == "flow") else None
@@ -4799,56 +4869,64 @@ def _run_3dacq_plain(
         # One reference, or one per task-state bin. The prep runs per TEMPLATE, not per
         # frame, so a paired run costs n_bins preps instead of 1 — not n_frames.
         if paired_bins is None:
-            fxb_all = [_prep(ref_vol)]
-
-            def _fixed(_t: int) -> torch.Tensor:
-                return fxb_all[0]
+            fxb_all = _prep(ref_vol[None])
         else:
-            fxb_all = [_prep(ref_vol[b].to(device)) for b in range(ref_vol.shape[0])]
-
-            def _fixed(t: int) -> torch.Tensor:
-                return fxb_all[int(paired_bins[t])]
+            fxb_all = _prep(ref_vol.to(device))
+        bins = None if paired_bins is None else torch.as_tensor(paired_bins).long()
 
         disps = [torch.zeros(nx, ny, nz, nt) for _ in axes]
         corrected = torch.zeros(nx, ny, nz, nt)
         conv_acc: list[torch.Tensor] | None = [] if backend == "flow" else None
-        for t in tqdm(range(nt), desc="locomoco 3D", unit="frame", leave=True, disable=nt < 3):
-            mv = vol4d[..., t].to(device)
+        # The gate resamples every frame again from the gated field, so the
+        # ungated resample here would be thrown away.
+        resample_here = null_axis is None and soft_xyz is None
+        chunk = _frame_chunk(nx * ny * nz, len(axes), 1, device, backend)
+        bar = tqdm(total=nt, desc="locomoco 3D", unit="frame", leave=True, disable=nt < 3)
+        for t0, t1 in _frame_batches(nt, chunk, curve_frame if xc else None):
+            mv = _frames_to(vol4d, t0, t1, device)
             mvb = _prep(mv)
-            fxb = _fixed(t)
+            if bins is None:
+                fxb = fxb_all.expand_as(mvb).contiguous()
+            else:
+                fxb = fxb_all[bins[t0:t1].to(fxb_all.device)]
             conf_acc: list[torch.Tensor] | None = [] if xc else None
-            curve_acc: list[torch.Tensor] | None = [] if (xc and t == curve_frame) else None
+            curve_acc: list[torch.Tensor] | None = [] if (xc and t0 == curve_frame) else None
             sep_acc: list[torch.Tensor] | None = [] if sep_field is not None else None
             d = flow3d(
-                [fxb[None]],
-                [mvb[None]],
+                [fxb],
+                [mvb],
                 conf_out=conf_acc,
                 curve_out=curve_acc,
                 sep_out=sep_acc,
                 conv_out=conv_acc,
             )
-            if null_axis is None:
-                corrected[..., t] = _shift3d_axes(
-                    mv[None], d, axes, mode=warp_interp, radius=warp_radius
-                )[0].cpu()
+            if resample_here:
+                _frames_from(
+                    corrected,
+                    t0,
+                    t1,
+                    _shift3d_axes(mv, d, axes, mode=warp_interp, radius=warp_radius),
+                )
             for k in range(len(axes)):
-                disps[k][..., t] = d[k][0].cpu()
+                _frames_from(disps[k], t0, t1, d[k])
             if conf_field is not None and conf_acc:
                 # Dual: a voxel is only as trustworthy as its WEAKER axis, so the two
                 # searchlight qualities combine by min. `sep_map` is where the dual-only
                 # ambiguity (which axis was indeterminate) is recorded.
-                c = conf_acc[0][0]
+                c = conf_acc[0]
                 for extra in conf_acc[1:]:
-                    c = torch.minimum(c, extra[0])
-                conf_field[..., t] = c.cpu()
+                    c = torch.minimum(c, extra)
+                _frames_from(conf_field, t0, t1, c)
             if sep_acc:
-                sep_field[..., t] = sep_acc[0][0].cpu()
+                _frames_from(sep_field, t0, t1, sep_acc[0])
+            bar.update(t1 - t0)
             if curve_acc is not None:
                 curve_box["curve"] = (
                     torch.stack(curve_acc, 0)[:, 0].permute(1, 2, 3, 0).contiguous()
                 )
                 rr = float(max(1, int(np.ceil(max_shift[0]))))
                 curve_box["offsets"] = torch.arange(-rr, rr + 1e-6, trial_step[0])
+        bar.close()
         if null_axis is not None:
             # Inside the refine loop on purpose. Each pass rebuilds its reference from
             # `corrected`, so a field that still carries the spurious component bakes
@@ -4883,16 +4961,8 @@ def _run_3dacq_plain(
                         "large slope somewhere; raise -pe_null_min_r2."
                     )
             enc = disps[:n_encoded]
-            for t in tqdm(
-                range(nt), desc="null-axis resample", unit="frame", leave=True, disable=nt < 3
-            ):
-                corrected[..., t] = _shift3d_axes(
-                    vol4d[..., t].to(device)[None],
-                    [e[..., t].to(device) for e in enc],
-                    axes[:n_encoded],
-                    mode=warp_interp,
-                    radius=warp_radius,
-                )[0].cpu()
+            if soft_xyz is None:  # else the gate resamples from the gated field
+                _resample_frames(corrected, enc, axes[:n_encoded], "null-axis resample")
         if conv_acc:
             # The ONE synchronisation: every frame's record has stayed on the device, so
             # this is a single (nt, nlev, n_iters) copy per estimate rather than a stall
@@ -4922,14 +4992,7 @@ def _run_3dacq_plain(
         if soft_xyz is None:
             return d, corr
         d = [x * soft_xyz[..., None] for x in d]
-        for t in range(nt):
-            corr[..., t] = _shift3d_axes(
-                vol4d[..., t].to(device)[None],
-                [x[..., t].to(device)[None] for x in d],
-                axes,
-                mode=warp_interp,
-                radius=warp_radius,
-            )[0].cpu()
+        _resample_frames(corr, d, axes, "gated resample")
         return d, corr
 
     def _estimate_gated(ref_vol):
@@ -5534,7 +5597,7 @@ def optical_flow_lk_3d_axes(
                 ]
             if conv_out is not None:
                 # a[0][0] is the pooled gradient energy the solve already built.
-                iter_steps.append(_weighted_step_rms(a[0][0], upd))
+                iter_steps.append(_weighted_step_rms(a[0][0], upd, per_item=True))
             for i, k in enumerate(act):
                 disp[k] = disp[k] + upd[i]
                 if max_disp[k] is not None:
@@ -5542,7 +5605,7 @@ def optical_flow_lk_3d_axes(
         if conv_out is not None and iter_steps:
             conv_steps.append(torch.stack(iter_steps))
     if conv_out is not None and conv_steps:
-        conv_out.append(torch.stack(conv_steps))
+        conv_out.extend(torch.stack(conv_steps).unbind(-1))  # one (nlev, n_iters) per frame
     if sep_out is not None and sep_map is not None:
         # sep only exists on levels that actually solved 2+ axes together. With per-axis
         # level counts the finest levels can be single-axis, so the last map we have may
@@ -6041,18 +6104,30 @@ def estimate_residual_flow_multiecho(
 
     # Estimation prep: optional spatial high-pass (raw kept for the resample), then the
     # existing estimation blur. Identity when both sigmas are 0. v is a single (X,Y,Z) vol.
-    def _prep(v: torch.Tensor) -> torch.Tensor:
+    def _prep_b(v: torch.Tensor) -> torch.Tensor:
         # Cross-TIME matching, applied per echo and to both sides. Each echo is normalised
         # against itself, so the TE relationship the joint solve depends on is untouched:
-        # `alphas` scales the DISPLACEMENT field, never the intensities.
+        # `alphas` scales the DISPLACEMENT field, never the intensities. v is (B,X,Y,Z)
+        # and every step is per volume.
         x = _spatial_highpass3d(
-            _match_prep(v[None], match, match_sigma, sw_axis, pe_axis=pe_axis, ngf_eta_q=ngf_eta_q),
+            _match_prep(v, match, match_sigma, sw_axis, pe_axis=pe_axis, ngf_eta_q=ngf_eta_q),
             hpf_sigma,
             sw_axis,
         )
         if smooth_sigma > 0:
             x = _blur3d_b(x, smooth_sigma, sw_axis)
-        return x[0]
+        return x
+
+    def _prep(v: torch.Tensor) -> torch.Tensor:
+        return _prep_b(v[None])[0]
+
+    def _batches(tag: str, flow: bool):
+        chunk = _frame_chunk(nx * ny * nz, n_ax, e, device, "flow" if flow else "xcorr")
+        bar = tqdm(total=nt, desc=f"me {tag}", unit="frame", leave=True, disable=nt < 3)
+        for t0, t1 in _frame_batches(nt, chunk):
+            yield t0, t1
+            bar.update(t1 - t0)
+        bar.close()
 
     refs = [_prep(_select_ref_vol(v, ref_mode, first_n).to(device)) for v in vols]
 
@@ -6101,14 +6176,11 @@ def estimate_residual_flow_multiecho(
         """Each echo solved ALONE, ``(n_ax, e, nx, ny, nz, nt)`` — the input to alpha learning."""
         out = torch.zeros(n_ax, e, nx, ny, nz, nt)
         for j in range(e):
-            for t in tqdm(
-                range(nt), desc=f"me {tag} e{j + 1}/{e}", unit="frame", leave=True, disable=nt < 3
-            ):
-                mv = vols[j][..., t].to(device).contiguous()
-                mvb = _prep(mv)
-                fields = flow3d([cur_refs[j][None]], [mvb[None]])
+            for t0, t1 in _batches(f"{tag} e{j + 1}/{e}", backend == "flow"):
+                mvb = _prep_b(_frames_to(vols[j], t0, t1, device))
+                fields = flow3d([cur_refs[j].expand_as(mvb).contiguous()], [mvb])
                 for k in range(n_ax):
-                    out[k, j, ..., t] = fields[k][0].cpu()
+                    _frames_from(out[k, j], t0, t1, fields[k])
         return out
 
     def _project(flat: torch.Tensor, k: int) -> torch.Tensor:
@@ -6119,12 +6191,12 @@ def estimate_residual_flow_multiecho(
     def _joint_lk(cur_refs: list[torch.Tensor], tag: str) -> list[torch.Tensor]:
         out = [torch.zeros(nx, ny, nz, nt) for _ in axes]
         conv_acc: list[torch.Tensor] = []
-        for t in tqdm(range(nt), desc=f"me {tag}", unit="frame", leave=True, disable=nt < 3):
-            movs = [_prep(vols[j][..., t].to(device).contiguous()) for j in range(e)]
+        for t0, t1 in _batches(tag, True):
+            movs = [_prep_b(_frames_to(vols[j], t0, t1, device)) for j in range(e)]
             sep_acc: list[torch.Tensor] | None = [] if (dual and sep_field is not None) else None
             fields = optical_flow_lk_3d_axes(
-                [r[None] for r in cur_refs],
-                [m[None] for m in movs],
+                [r.expand_as(movs[0]).contiguous() for r in cur_refs],
+                movs,
                 axes,
                 alphas,
                 n_levels=n_levels,
@@ -6139,9 +6211,9 @@ def estimate_residual_flow_multiecho(
                 slicewise_axis=sw_axis,
             )
             for k in range(n_ax):
-                out[k][..., t] = fields[k][0].cpu()
+                _frames_from(out[k], t0, t1, fields[k])
             if sep_acc and sep_field is not None:
-                sep_field[..., t] = sep_acc[0][0].cpu()
+                _frames_from(sep_field, t0, t1, sep_acc[0])
         if conv_acc:
             # One synchronisation per sweep, not one per iteration — see _joint_lk's
             # counterpart in the single-echo 3-D path.
@@ -6204,14 +6276,23 @@ def estimate_residual_flow_multiecho(
 
     def _corrected_echo(cur_w: list[torch.Tensor], j: int) -> torch.Tensor:
         out = torch.zeros(nx, ny, nz, nt)
-        for t in range(nt):
-            out[..., t] = _shift3d_axes(
-                vols[j][..., t].to(device).contiguous()[None],
-                [float(alphas[k, j]) * cur_w[k][..., t].to(device)[None] for k in range(n_ax)],
-                axes,
-                mode=warp_interp,
-                radius=warp_radius,
-            )[0].cpu()
+        chunk = _frame_chunk(nx * ny * nz, n_ax, 1, device)
+        for t0, t1 in _frame_batches(nt, chunk):
+            _frames_from(
+                out,
+                t0,
+                t1,
+                _shift3d_axes(
+                    _frames_to(vols[j], t0, t1, device),
+                    [
+                        float(alphas[k, j]) * _frames_to(cur_w[k], t0, t1, device)
+                        for k in range(n_ax)
+                    ],
+                    axes,
+                    mode=warp_interp,
+                    radius=warp_radius,
+                ),
+            )
         return out
 
     # Phase 1: learn alpha, then the initial shared field. When learning, factor ONE

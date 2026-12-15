@@ -51,7 +51,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_laminar_tdv": "1.0.0",
     "ffs_laminascope": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_librarian": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_locomoco": "1.1.0",  # 1.1.0: -pe_dir A B implies 3-D, -not_slicewise; 1.0.3: one transposing copy of the input series; 1.0.2: fused Lanczos-3 pulls, single-reference LK pyramid
+    "ffs_locomoco": "1.1.1",  # 1.1.1: 3-D and multi-echo flow solves batch frames on the GPU; 1.1.0: -pe_dir A B implies 3-D, -not_slicewise; 1.0.3: one transposing copy of the input series; 1.0.2: fused Lanczos-3 pulls, single-reference LK pyramid
     "ffs_medic": "1.0.0",
     "ffs_megre": "1.0.0",
     "ffs_moco": "1.0.3",  # 1.0.3: reused warps in the two-pass fit, batched CPU blur, shear plan search and faster wsinc5; 1.0.1: -cost quad rigid in mm (default wls unchanged); 1.0.2: shear plan factored on CPU float64; CPU -tpattern uses the fused shear
