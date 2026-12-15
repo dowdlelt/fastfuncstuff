@@ -17,15 +17,27 @@ def _model(task, runs, opt, root, folder):
         state = "disabled"
     requested, skipped = glm.nuisance_specs(task, opt, runs)
     selected = requested if events and opt.run_glm else []
-    if selected is requested and path.is_file() and not opt.glm_spec_overwrite:
+    if events and opt.run_glm and path.is_file() and not opt.glm_spec_overwrite:
         selected = load_spec(path).nuisance
         state = glm._kept_status(path, task, opt, runs)
     names = list(dict.fromkeys(s.label for s in selected))
+    rest = opt.rest_analysis if glm.rest_target(opt, runs) else []
+    fc_names = (
+        list(dict.fromkeys(n.label for n in requested if n.label != "denoise"))
+        if "fc" in rest
+        else []
+    )
     sources = {}
     for key, entry in config.GLM_ORTVEC.items():
         required = entry.get("requires")
         if key in names:
             status = "in design"
+        elif key in fc_names:
+            status = "FC nuisance"
+        elif key == "denoise" and (len(runs) < 2 or not events):
+            status = "off"
+        elif key == "micare" and not any(p.bold.is_multiecho for p in runs):
+            status = "off"
         elif required and not getattr(opt, required):
             status = "requested but unavailable" if key in skipped else "off"
         elif entry["transform"] == "deriv":
@@ -34,10 +46,8 @@ def _model(task, runs, opt, root, folder):
             status = "saved for inspection"
         sources[key] = status
     return dict(
-        rest=opt.rest_analysis if glm.rest_target(opt, runs) else [],
-        fc_nuisance=list(dict.fromkeys(n.label for n in requested))
-        if "fc" in opt.rest_analysis and glm.rest_target(opt, runs)
-        else [],
+        rest=rest,
+        fc_nuisance=fc_names,
         selection=(
             [("HRF full fit" if len(runs) == 1 else "HRF cross-validation")]
             if opt.hrfopt and events
@@ -151,8 +161,12 @@ def summary(report: dict, view: str = "overview") -> str:
             f"\n{family['folder']}  ·  {len(family['runs'])} run(s)  ·  reference session {family['reference'] or '—'}"
         )
         if view != "analysis":
+            lines.append("  " + family["geometry"])
             for run in family["runs"]:
                 lines.append(f"  {run['id']}  " + " → ".join(run["transforms"]))
+                if run["fieldmap"]:
+                    origin = "inherited" if run["inherited"] else "assigned"
+                    lines.append(f"    {run['field_kind']} {run['fieldmap']} ({origin})")
                 if view == "registration":
                     lines += [
                         f"    {run['input']} → {run['output']}",
@@ -160,6 +174,11 @@ def summary(report: dict, view: str = "overview") -> str:
                     ]
             if family["skipped"]:
                 lines.append("  Skipped  " + ", ".join(family["skipped"]))
+            if view == "registration":
+                tokens = {t.removeprefix("w") for run in family["runs"] for t in run["transforms"]}
+                for key, backend in report["backends"].items():
+                    if key in tokens and (key != "anat_nl" or report["anat_method"] == "register"):
+                        lines.append(f"  {key}  {backend}  {report['stage_options'][key]}")
         if view != "registration":
             for model in family["models"]:
                 lines.append(f"  {model['task']}  ·  {model['runs']} run(s)  ·  {model['state']}")
@@ -174,6 +193,9 @@ def summary(report: dict, view: str = "overview") -> str:
                 if "ica" in model["rest"]:
                     lines.append(f"    ICA blur (mm)  {report['ica_blur_mm'] or 'off'}")
                 if view == "analysis":
-                    lines.append("    " + model["design"])
+                    if model["blur_mm"]:
+                        lines.append(f"    GLM blur (mm)  {model['blur_mm']}")
+                    if model["events"] and report["run_glm"]:
+                        lines.append("    " + model["design"])
                     lines.extend("    " + s for s in model["events"])
     return "\n".join(lines)

@@ -170,7 +170,9 @@ def _fake_subject(root, name, tsnr, censor):
 
 def test_report_tables_and_page(tmp_path):
     d = _fake_subject(tmp_path, "sub-01", 60.0, 0.3)
+    (d / "autoproc_plan.html").write_text("plan")
     out = build_report(d)
+    assert "autoproc_plan.html" in out["html"].read_text()
     tsv = out["tsv"].read_text().splitlines()
     assert tsv[0].split("\t") == ["label", "moco.tsnr_median", "moco.censor_frac"]
     assert len(tsv) == 3
@@ -326,6 +328,7 @@ def test_glm_check_flags_task_correlated_motion(tmp_path):
     checks.glm_check(rec, 1, info, fstat=f, affine=np.eye(4))
     assert rec.metrics["task_nuisance_r"].value > 0.8  # 0.88 measured: box + 0.3 SD noise
     assert rec.flagged() == ["task_nuisance_r"]
+    assert rec.metrics["design_rank"].value == 5
     assert rec.metrics["dof"].value == n - 5
     assert {f["check"] for f in rec.figures} == {"design", "fstat"}
 

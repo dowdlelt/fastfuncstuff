@@ -815,6 +815,8 @@ def glm_check(
     dof = int(keep.sum()) - p
     rec.metric("n_timepoints", int(keep.sum()), "TRs", "time points in the fit (after censoring)")
     rec.metric("n_regressors", p, "", "design columns")
+    rank = int(np.linalg.matrix_rank(Xg)) if Xg.size else 0
+    rec.metric("design_rank", rank, "", "rank of the uncensored design", warn_lt=p)
     rec.metric("n_task", len(task), "", "task columns")
     rec.metric("dof", dof, "", "residual degrees of freedom", warn_lt=20)
     sd = Xg.std(axis=0)

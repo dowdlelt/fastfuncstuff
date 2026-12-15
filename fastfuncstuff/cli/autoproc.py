@@ -2216,7 +2216,7 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
             "-ref_file given without -ref_transforms/-ref_file_anat: the reference is assumed to "
             "already be in anat space."
         )
-    if opt.anat_source != "grandmean":
+    if opt.anat_source != "grandmean" and opt.anat_source != "auto":
         if not opt.go_to_anat:
             warnings.append("-anat_source is ignored with -no_anat (there is no anat step).")
         elif opt.has_grand_ref:
@@ -2247,7 +2247,7 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
         elif not any(s.fmaps for s in subject.sessions) or not opt.distortion or opt.medic:
             warnings.append(
                 f"-anat_source {opt.anat_source} needs fieldmaps; falling back to grandmean "
-                "(ffs_segment is what recovers the distortion in that case)."
+                "for the anatomical reference."
             )
     # A bad -motsim spec is a typo, and the script it would write runs for hours
     # before ffs_moco rejects it.
@@ -3538,14 +3538,17 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
 
-    if args.show_plan or args.save_plan:
+    if args.show_plan or args.save_plan or opt.qc:
         import json
 
         from fastfuncstuff.autoproc import figure, report
 
         if args.show_plan and args.exec:
             raise SystemExit("-show_plan is read-only and cannot be combined with -exec")
-        details = report.describe(plan, args.bids_dir, work_dir)
+        try:
+            details = report.describe(plan, args.bids_dir, work_dir)
+        except (ValueError, OSError) as exc:
+            raise SystemExit(f"Cannot resolve processing plan: {exc}") from exc
         if args.save_plan:
             dest = Path(args.save_plan)
             if dest.suffix == ".json":
@@ -3607,6 +3610,13 @@ def main(argv: list[str] | None = None) -> int:
     n_stim = len(list((Path(work_dir) / STIMULI_DIR).glob("*.tsv")))
     if n_stim:
         print(f"  {n_stim} events TSV(s) copied to {STIMULI_DIR}/ (what the specs name)")
+    if opt.qc:
+        for family in details["families"]:
+            qc_dir = Path(work_dir) / family["folder"] / "qc"
+            qc_dir.mkdir(parents=True, exist_ok=True)
+            (qc_dir / "autoproc_plan.html").write_text(
+                figure.page({**details, "families": [family]})
+            )
     log_path = out_path.with_suffix(".log")
     run_cmd = f"bash {shlex.quote(str(out_path))} 2>&1 | tee {shlex.quote(str(log_path))}"
     if not args.exec:
