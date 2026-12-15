@@ -915,6 +915,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g.add_argument("-no_locomoco_events", action="store_true", help=argparse.SUPPRESS)
 
+    g = p.add_argument_group("Task model selection")
+    g.add_argument(
+        "-hrfopt",
+        action="store_true",
+        help="Estimate per-voxel HRFs before the volume GLM. One run uses full-data selection.",
+    )
+    g.add_argument("-hrfopt_opts", default="", help="Additional ffs_hrfopt settings.")
+    g.add_argument(
+        "-denoise",
+        action="store_true",
+        help="Select noise PCs by cross-validation for tasks with at least two runs per family.",
+    )
+    g.add_argument("-denoise_opts", default="", help="Additional ffs_denoise settings.")
     g = p.add_argument_group("Resting-state analysis")
     g.add_argument(
         "-rest_analysis",
@@ -1860,7 +1873,17 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
             errors.append(f"FC input missing: {path}")
     if opt.ica_blur is not None and opt.ica_blur <= 0:
         errors.append("-ica_blur must be positive")
-    for key in opt.rest_analysis:
+    if (opt.hrfopt or opt.denoise) and (not opt.run_glm or opt.glm_stim_vec):
+        errors.append("Task model selection needs an event GLM without continuous stimulus vectors")
+    if opt.denoise and (opt.glm_drop_first or opt.glm_drop_last):
+        errors.append(
+            "Denoise PCs need the full run grid. Specify trimming before preprocessing or disable GLM trimming."
+        )
+    for key in [
+        *opt.rest_analysis,
+        *(["hrfopt"] if opt.hrfopt else []),
+        *(["denoise"] if opt.denoise else []),
+    ]:
         extra = getattr(opt, key + "_opts")
         errors.extend(optcheck.check_opts(key, extra, module=key))
         if any(
@@ -2497,6 +2520,8 @@ def _resolve_glm_ortvec(args, recipe: dict) -> list[str]:
                 names.append("locomoco")
             if args.physio and args.physio_mode != "clean":
                 names.append("physio")
+        if args.denoise:
+            names.append("denoise")
         if args.micare and args.micare_mode == "regressors":
             names.append("micare")
         if args.motsim is not None:
@@ -3144,7 +3169,7 @@ def _absolutize_inputs(args) -> None:
 
 def _opt_flag_spellings() -> set[str]:
     """Both spellings of every ``-*_opts`` flag (stage overrides plus -glm_opts)."""
-    keys = (*config.STAGE_OPT_KEYS, "glm", "micare", "fc", "ica")
+    keys = (*config.STAGE_OPT_KEYS, "glm", "micare", "fc", "ica", "hrfopt", "denoise")
     return {f"-{k}_opts" for k in keys} | {f"-{k.replace('_', '-')}-opts" for k in keys}
 
 
@@ -3327,6 +3352,10 @@ def main(argv: list[str] | None = None) -> int:
         fc_opts=args.fc_opts,
         ica_opts=args.ica_opts,
         ica_blur=args.ica_blur,
+        hrfopt=args.hrfopt,
+        hrfopt_opts=args.hrfopt_opts,
+        denoise=args.denoise,
+        denoise_opts=args.denoise_opts,
         micare=args.micare,
         micare_mode=args.micare_mode,
         micare_opts=args.micare_opts,

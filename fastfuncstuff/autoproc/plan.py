@@ -60,6 +60,10 @@ class Options:
     ica_opts: str = ""
     ica_blur: float | None = None
 
+    hrfopt: bool = False
+    hrfopt_opts: str = ""
+    denoise: bool = False
+    denoise_opts: str = ""
     micare: bool = False
     micare_mode: str = "regressors"
     micare_opts: str = ""

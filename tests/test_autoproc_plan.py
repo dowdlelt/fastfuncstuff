@@ -4685,6 +4685,7 @@ def test_recipe_preview_matches_written_design(tmp_path, recipe, flags, expected
 
 def test_micare_per_run_and_zero_selected_components(tmp_path, monkeypatch):
     import numpy as np
+
     from fastfuncstuff.autoproc.emit import model_input
     from fastfuncstuff.autoproc.glm import nuisance_specs
     from fastfuncstuff.cli.design_spec import _resolve_nuisance_for_compile
@@ -4728,3 +4729,29 @@ def test_rest_is_per_task_and_independent_of_glm():
     assert "-censor stage12.censor.task-rest.1D" in script
     assert "motion_deriv:deriv 1" in script
     subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+
+def test_selection_reuses_timing_and_never_reads_pending_pcs(tmp_path, monkeypatch):
+    from fastfuncstuff.autoproc.bids import scan_subject
+    from fastfuncstuff.autoproc.glm import spec_path, write_design_specs
+    from fastfuncstuff.cli.design_spec import resolve_spec_timing
+
+    _bids_with_events(tmp_path)
+    opt = Options(denoise=True, hrfopt=True, glm_ortvec=["denoise"], device="cpu", go_to_anat=False)
+    plan = build_plan(scan_subject(tmp_path, "ME1"), opt)
+    script = write_script(plan, str(tmp_path), bids_root=str(tmp_path))
+    assert (
+        script.index("ffs_hrfopt " + chr(92))
+        < script.index("ffs_denoise " + chr(92))
+        < script.index("ffs_reml " + chr(92))
+    )
+    assert script.count('-hrfopt_prefix "stage11.hrfopt.task-floc.nii$GLM_FMT"') == 2
+    write_design_specs(plan, str(tmp_path), str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    st = resolve_spec_timing(spec_path("floc", opt), selection=True)
+    assert len(st.onset_files) == 2 and st.ortvec_run == []
+    with pytest.raises(FileNotFoundError):
+        resolve_spec_timing(spec_path("floc", opt))
+    plan.runs.pop()
+    script = write_script(plan, str(tmp_path), bids_root=str(tmp_path))
+    assert "skipping denoise" in script and "ffs_denoise " + chr(92) not in script

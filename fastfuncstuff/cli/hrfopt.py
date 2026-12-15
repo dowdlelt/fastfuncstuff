@@ -186,6 +186,10 @@ Notes:
         help="Input fMRI dataset(s). Multiple files = multiple runs.",
     )
     required.add_argument(
+        "-selection_spec",
+        help="Read task onsets, drift and nuisance from a design TOML before component selection. Excludes the denoise output columns.",
+    )
+    required.add_argument(
         "-onsets",
         nargs="+",
         required=False,
@@ -654,6 +658,10 @@ def main():
         sys.exit(0)
 
     args = parser.parse_args()
+    if args.selection_spec:
+        from fastfuncstuff.cli.design_spec import apply_selection_spec
+
+        apply_selection_spec(args)
 
     pfx = parse_prefix(args.prefix)
     args.prefix = pfx.stem  # overwrite with clean stem

@@ -36,6 +36,11 @@ def spec_path(task: str, opt=None) -> str:
     tag = ""
     if opt is not None and opt.event_filters.get(task) and opt.glm_label:
         tag = f"{opt.glm_label}."
+    if opt:
+        if opt.micare:
+            tag += f"micare_{opt.micare_mode}."
+        if opt.denoise:
+            tag += "denoise."
     return f"stage{STAGE_NUMBERS['design']:02d}.design.{tag}task-{task}.toml"
 
 
@@ -251,6 +256,9 @@ def nuisance_specs(task: str, opt, runs=None) -> tuple[list, list[str]]:
 
     out, skipped = [], []
     for name in opt.glm_ortvec:
+        if name == "denoise" and runs is not None and len(runs) < 2:
+            skipped.append(name)
+            continue
         entry = config.GLM_ORTVEC[name]
         req = entry.get("requires")
         if req and not getattr(opt, req, False):
@@ -264,7 +272,10 @@ def nuisance_specs(task: str, opt, runs=None) -> tuple[list, list[str]]:
             for i, pr in enumerate(runs, 1):
                 if name == "micare" and not pr.bold.is_multiecho:
                     continue
-                filename = entry["pattern"].replace("*task-{task}*", _frag(pr))
+                if name == "denoise":
+                    filename = entry["pattern"].format(task=task).replace("*", f"{i:02d}")
+                else:
+                    filename = entry["pattern"].replace("*task-{task}*", _frag(pr))
                 out.append(
                     NuisanceSpec(
                         label=name,

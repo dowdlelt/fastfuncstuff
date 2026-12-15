@@ -38,6 +38,16 @@ def _model(task, runs, opt, root, folder):
         fc_nuisance=list(dict.fromkeys(n.label for n in requested))
         if "fc" in opt.rest_analysis and glm.rest_target(opt, runs)
         else [],
+        selection=(
+            [("HRF full fit" if len(runs) == 1 else "HRF cross-validation")]
+            if opt.hrfopt and events
+            else []
+        )
+        + (
+            [("denoise skipped (one run)" if len(runs) == 1 else "denoise cross-validation")]
+            if opt.denoise and events
+            else []
+        ),
         task=task,
         runs=len(runs),
         events=events,
@@ -157,6 +167,8 @@ def summary(report: dict, view: str = "overview") -> str:
                 for source, status in model["sources"].items():
                     if status not in ("off", "in design"):
                         lines.append(f"    {source:<16} {status}")
+                if model["selection"]:
+                    lines.append("    " + ", ".join(model["selection"]))
                 if "fc" in model["rest"]:
                     lines.append("    FC nuisance  " + (", ".join(model["fc_nuisance"]) or "none"))
                 if "ica" in model["rest"]:

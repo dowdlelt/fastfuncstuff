@@ -1706,6 +1706,10 @@ def _preflight(plan: Plan, bids_root: str | None = None) -> str:
 
         if any(rest_target(opt, prs) for prs in runs_by_task(plan).values()):
             tools.extend("ffs_" + key for key in opt.rest_analysis)
+    if opt.hrfopt:
+        tools.append("ffs_hrfopt")
+    if opt.denoise:
+        tools.append("ffs_denoise")
     if opt.micare and _any_me(plan):
         tools.append("ffs_micare")
     if opt.physio:
@@ -5805,6 +5809,8 @@ def _stage_rest(plan):
                 flags.append(f"-censor {_task_censor_path(task)}")
             lines.append("fc_nuisance=()")
             for n in nuisance_specs(task, opt, prs)[0]:
+                if n.label == "denoise":
+                    continue
                 label = n.label + (":" + n.transform if n.transform != "none" else "")
                 run = n.scope.split(":")[1]
                 add = f"fc_nuisance+=(-ortvec_run {shlex.quote(n.file)} {label} {run})"
@@ -5828,6 +5834,55 @@ def _stage_rest(plan):
             flags.append(shlex.join(shlex.split(opt.ica_opts)))
             lines.append(_ffs("ffs_ica", flags, indent=""))
     return "\n".join(lines)
+
+
+def _selection_calls(plan, task, prs, finals, spec):
+    opt = plan.options
+    base = [
+        f"-input {finals}",
+        f"-selection_spec {spec}",
+        '-device "$DEVICE"',
+        *_design_timing_flags(opt, "-tr"),
+    ]
+    if _glm_mask(plan):
+        base.append('-mask "$GLM_MASK"')
+    if _censoring_on(opt):
+        base.append(f"-ortvec {_task_censor_path(task)} censor:spikes")
+    if opt.glm_drop_first:
+        base.append(f"-drop_first {opt.glm_drop_first}")
+    if opt.glm_drop_last:
+        base.append(f"-drop_last {opt.glm_drop_last}")
+    calls = []
+    hrf = []
+    if opt.hrfopt:
+        prefix = f'"stage11.hrfopt.task-{task}.nii$GLM_FMT"'
+        calls.append(
+            _ffs(
+                "ffs_hrfopt",
+                [*base, f"-prefix {prefix}", shlex.join(shlex.split(opt.hrfopt_opts))],
+                indent="",
+            )
+        )
+        hrf = [f"-hrfopt_prefix {prefix}"]
+    if opt.denoise:
+        if len(prs) < 2:
+            calls.append(
+                f'echo "task-{task}: skipping denoise (cross-validation needs at least two runs)"'
+            )
+        else:
+            calls.append(
+                _ffs(
+                    "ffs_denoise",
+                    [
+                        *base,
+                        *hrf,
+                        f'-prefix "stage11.denoise.task-{task}.nii$GLM_FMT"',
+                        shlex.join(shlex.split(opt.denoise_opts)),
+                    ],
+                    indent="",
+                )
+            )
+    return calls, hrf
 
 
 def _stage_stats(plan: Plan, bids_root: str | None) -> str:
@@ -5911,6 +5966,10 @@ def _stage_stats(plan: Plan, bids_root: str | None) -> str:
                 f"# NOTE -glm_ortvec {' '.join(skipped)} skipped: the stage that writes "
                 "those regressors is not in this pipeline."
             )
+        if opt.hrfopt or opt.denoise:
+            calls, hrf = _selection_calls(plan, task, prs, finals, spec)
+            out.extend(calls)
+            common.extend(hrf)
         out.append(_ffs("ffs_reml", [f"-input {finals}", f"-spec {spec}", *common], indent=""))
         out.append(_stats_guard_close(task))
         out += _phasereg_glm(plan, task, prs, spec, tag, blur)

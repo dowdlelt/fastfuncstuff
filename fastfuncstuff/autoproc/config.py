@@ -262,6 +262,12 @@ DEFAULT_FINAL_INTERP = "wsinc5"
 #              with a warning (asking for locomoco PCs without locomoco).
 # ---------------------------------------------------------------------------
 GLM_ORTVEC: dict[str, dict[str, str]] = {
+    "denoise": {
+        "pattern": "stage11.denoise.task-{task}_run*_selected.1D",
+        "transform": "none",
+        "requires": "denoise",
+        "note": "Noise PCs selected by cross-validation per task",
+    },
     "micare": {
         "pattern": "stage10.micare.*task-{task}*.rejected.1D",
         "transform": "none",
