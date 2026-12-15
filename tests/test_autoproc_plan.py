@@ -4732,6 +4732,7 @@ def test_rest_is_per_task_and_independent_of_glm():
 
 
 def test_selection_reuses_timing_and_never_reads_pending_pcs(tmp_path, monkeypatch):
+    from fastfuncstuff.autoproc import figure, report
     from fastfuncstuff.autoproc.bids import scan_subject
     from fastfuncstuff.autoproc.glm import spec_path, write_design_specs
     from fastfuncstuff.cli.design_spec import resolve_spec_timing
@@ -4745,6 +4746,8 @@ def test_selection_reuses_timing_and_never_reads_pending_pcs(tmp_path, monkeypat
         < script.index("ffs_denoise " + chr(92))
         < script.index("ffs_reml " + chr(92))
     )
+    details = report.describe(plan, str(tmp_path), str(tmp_path))
+    assert "HRF cross-validation → denoise cross-validation" in figure.svg(details)
     assert script.count('-hrfopt_prefix "stage11.hrfopt.task-floc.nii$GLM_FMT"') == 2
     write_design_specs(plan, str(tmp_path), str(tmp_path))
     monkeypatch.chdir(tmp_path)

@@ -50,12 +50,12 @@ def _model(task, runs, opt, root, folder):
         fc_nuisance=fc_names,
         selection=(
             [("HRF full fit" if len(runs) == 1 else "HRF cross-validation")]
-            if opt.hrfopt and events
+            if opt.run_glm and opt.hrfopt and events
             else []
         )
         + (
             [("denoise skipped (one run)" if len(runs) == 1 else "denoise cross-validation")]
-            if opt.denoise and events
+            if opt.run_glm and opt.denoise and events
             else []
         ),
         task=task,

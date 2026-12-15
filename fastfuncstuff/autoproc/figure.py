@@ -58,6 +58,14 @@ def svg(report: dict) -> str:
         if report["space"] == "MNI":
             label(930, y + 33, "T1w → MNI", 15, WARP, 600)
         y += 76
+    if report["micare"] != "off":
+        method = (
+            "Cleaned volumes"
+            if report["micare"] == "clean"
+            else "Optimal combination + rejected time courses"
+        )
+        label(32, y + 16, "MICARE   /   " + method, 15, GOLD, 600)
+        y += 38
     for i, family in enumerate(report["families"], 1):
         label(
             32,
@@ -177,6 +185,10 @@ def svg(report: dict) -> str:
                 y += 29
             if model["state"] == "disabled" or model["state"].startswith("skipped"):
                 continue
+            if model["selection"]:
+                label(35, y + 16, model["task"] + "  ·  Selection", 15, GOLD, 600)
+                label(265, y + 16, " → ".join(model["selection"]), 14, GOLD)
+                y += 29
             label(35, y + 16, model["task"] + "  ·  REML", 15, GOLD, 600)
             label(
                 265,
