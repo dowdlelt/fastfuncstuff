@@ -2191,7 +2191,11 @@ def estimate_residual_flow(
     pe_flow_is_u = pe_axis == a1
 
     perm = [3, slice_axis, a0, a1]
-    vol = torch.from_numpy(np.ascontiguousarray(data)).permute(perm).contiguous()
+    # One transposing copy: ascontiguousarray first made a second full copy of a
+    # Fortran-ordered series (1.0 s -> 67 ms at 76x76x54x268). Only flipped views
+    # (negative strides, which from_numpy rejects) still pay it.
+    src = data if min(data.strides) >= 0 else np.ascontiguousarray(data)
+    vol = torch.from_numpy(src).permute(perm).contiguous()
     nt, ns, hh, ww = vol.shape
     if verbose:
         print(
