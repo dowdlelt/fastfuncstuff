@@ -58,3 +58,16 @@ def test_fused_taper_cut_and_channels(monkeypatch):
     finally:
         monkeypatch.undo()
         interp._wsinc5_params.cache_clear()
+
+
+def test_wsinc5_ten_taps_on_thin_multichannel_source(monkeypatch):
+    """Repeated clamped indices contribute separately even on a one-slice slab."""
+    from fastfuncstuff.processing.numba_kernels import separable_resample_cpu
+
+    monkeypatch.setattr(interp, "_wsinc5_params", lambda: (5, 5.001, 0.0, False))
+    gen = torch.Generator().manual_seed(7)
+    src = torch.randn(2, 1, 6, 14, generator=gen)
+    x, y, z = _points(256, src.shape[1:], gen)
+    got = separable_resample_cpu(src, x, y, z, "wsinc5", interp._wsinc5_params())
+    expected = torch.stack([_torch_gather(vol, x, y, z, "wsinc5") for vol in src])
+    torch.testing.assert_close(got, expected, rtol=1e-5, atol=2e-5)

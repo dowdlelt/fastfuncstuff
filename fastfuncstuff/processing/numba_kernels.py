@@ -3574,7 +3574,7 @@ def _separable_resample_kernel(
 def _separable_point(
     src, xs, ys, zs, p, kid, irad, wrad, wcut, hamming, ck, sk, wx, wy, wz, ix, out
 ):  # pragma: no cover
-    nch, nz, ny, nx = src.shape
+    nx = src.shape[3]
     xb = math.floor(xs[p])
     yb = math.floor(ys[p])
     zb = math.floor(zs[p])
@@ -3582,8 +3582,20 @@ def _separable_point(
     _separable_taps(ys[p] - yb, kid, irad, wrad, wcut, hamming, ck, sk, wy)
     _separable_taps(zs[p] - zb, kid, irad, wrad, wcut, hamming, ck, sk, wz)
     lo = 1 - nt // 2  # first tap offset from the floor: -(H - 1)
-    for j in range(nt):
-        ix[j] = min(max(int(xb) + lo + j, 0), nx - 1)
+    # Only x must be interior. A zero-based view and a literal count let LLVM
+    # unroll the row without changing the order of the float64 additions.
+    x0 = int(xb) + lo
+    if nt == 10 and 0 <= x0 <= nx - 10:
+        _contract_point(src, p, yb, zb, lo, wx, wy, wz, None, x0, 10, out)
+    else:
+        for j in range(nt):
+            ix[j] = min(max(x0 + j, 0), nx - 1)
+        _contract_point(src, p, yb, zb, lo, wx, wy, wz, ix, 0, nt, out)
+
+
+@njit(inline="always")
+def _contract_point(src, p, yb, zb, lo, wx, wy, wz, ix, x0, nt, out):
+    nch, nz, ny, _ = src.shape
     for ch in range(nch):
         acc = 0.0
         for t in range(nt):
@@ -3592,8 +3604,13 @@ def _separable_point(
             for u in range(nt):
                 yy = min(max(int(yb) + lo + u, 0), ny - 1)
                 sx = 0.0
-                for v in range(nt):
-                    sx += src[ch, zz, yy, ix[v]] * wx[v]
+                if ix is None:
+                    row = src[ch, zz, yy, x0 : x0 + 10]
+                    for v in range(10):
+                        sx += row[v] * wx[v]
+                else:
+                    for v in range(nt):
+                        sx += src[ch, zz, yy, ix[v]] * wx[v]
                 sxy += sx * wy[u]
             acc += sxy * wz[t]
         out[ch, p] = acc
