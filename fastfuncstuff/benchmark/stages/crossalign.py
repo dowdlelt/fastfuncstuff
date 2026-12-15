@@ -141,7 +141,7 @@ def run_ffs(ctx: BenchmarkContext) -> float:
             continue
         jobs.append(
             f"-cost lpa -lpa_kernel box -lpa_sigma 0 -onepass "
-            f"-interp cubic -final cubic "
+            f"-interp linear -final cubic "
             f"-source_automask -autoweight -rigid "
             f"-base {ref} -source {_src_mean(ctx, task, run)} "
             f"-prefix {_ffs_aligned(ctx, task, run)} "
