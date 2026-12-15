@@ -313,6 +313,8 @@ def _kept_status(dest: Path, task: str, opt) -> str:
     except (OSError, ValueError):
         return "kept"
     problems = []
+    if kept.nuisance != nuisance_specs(task, opt)[0]:
+        problems.append("its nuisance regressors differ from the requested model")
     requested = opt.event_filters.get(task, [])
     if [f.describe() for f in kept.meta.event_filters] != [f.describe() for f in requested]:
         problems.append("its event_filters differ from the ones requested")

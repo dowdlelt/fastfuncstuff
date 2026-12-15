@@ -433,3 +433,43 @@ def test_default_device_is_cuda_only_where_a_card_exists(monkeypatch):
     assert config.default_device() == "auto"
     monkeypatch.setattr(config, "DEFAULT_DEVICE", "auto")  # the Mac default stands
     assert config.default_device() == "auto"
+
+
+def test_show_plan_is_read_only(tmp_path, capsys):
+    import json
+
+    from fastfuncstuff.cli.autoproc import main
+
+    out = tmp_path / "proc.sh"
+    work = tmp_path / "results"
+    dest = tmp_path / "preview.json"
+    assert (
+        main(
+            [
+                "-bids_dir",
+                str(_minimal_bids(tmp_path)),
+                "-subject",
+                "Y",
+                "-recipe",
+                "bare_bones",
+                "-device",
+                "cpu",
+                "-show_plan",
+                "-save_plan",
+                str(dest),
+                "-work_dir",
+                str(work),
+                "-out",
+                str(out),
+                "-motsim",
+                "-glm_ortvec",
+                "motion",
+            ]
+        )
+        == 0
+    )
+    family = json.loads(dest.read_text())["families"][0]
+    assert family["runs"][0]["transforms"] == ["moco"]
+    assert family["models"][0]["sources"]["motsim"] == "saved for inspection"
+    assert "skipped (no events)" in capsys.readouterr().out
+    assert not work.exists() and not out.exists()

@@ -102,6 +102,18 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("-subject", required=True, help="subject id (e.g. 001 or sub-001)")
     g.add_argument("-session", nargs="+", help="restrict to these sessions (labels or ses-*)")
     g.add_argument("-task", nargs="+", help="restrict to these tasks")
+    g.add_argument(
+        "-show_plan",
+        nargs="?",
+        const="overview",
+        choices=["overview", "registration", "analysis"],
+        help="Preview the resolved plan without writing a script or processing data.",
+    )
+    g.add_argument(
+        "-save_plan",
+        metavar="FILE",
+        help="Export the resolved plan to JSON. Combine with -show_plan for preview only.",
+    )
     g.add_argument("-out", help="output script path (default: proc_sub-<id>.sh)")
     g.add_argument("-work_dir", "-work-dir", help="working dir baked into the script (OUT)")
     g.add_argument(
@@ -2324,14 +2336,13 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
             missing = [r for r, ev in pairs if ev is None]
             if len(missing) == len(pairs):
                 warnings.append(
-                    f"no events found for task '{task}' (BIDS or -events). The GLM stage will "
-                    "fail for it unless you pass -events; preprocessing (stages 0–10) is unaffected."
+                    f"no events found for task '{task}' (BIDS or -events). Skipping the "
+                    "GLM for it. Preprocessing is unaffected."
                 )
             elif missing:
                 names = ", ".join(f"run-{r.run or '?'}" for r in missing)
-                warnings.append(
-                    f"task '{task}': events found for some runs but not {names}. The GLM stage "
-                    "will use what was found — check that this is what you want."
+                errors.append(
+                    f"task '{task}': missing events for {names}. Supply events for every run or use -no_glm."
                 )
     return errors, warnings
 
@@ -3313,6 +3324,22 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     _report_families(plan)
 
+    if args.show_plan or args.save_plan:
+        import json
+
+        from fastfuncstuff.autoproc import report
+
+        if args.show_plan and args.exec:
+            raise SystemExit("-show_plan is read-only and cannot be combined with -exec")
+        details = report.describe(plan, args.bids_dir, work_dir)
+        if args.save_plan:
+            dest = Path(args.save_plan)
+            if dest.suffix != ".json":
+                raise SystemExit("-save_plan needs a .json filename")
+            dest.write_text(json.dumps(details, indent=2) + "\n")
+        if args.show_plan:
+            print(report.summary(details, args.show_plan))
+            return 0
     out_path = Path(args.out or f"proc_sub-{subject.subject}.sh")
     script = write_script(
         plan,
