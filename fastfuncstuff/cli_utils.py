@@ -690,6 +690,7 @@ def load_and_preprocess_runs(
             load_afni_mask,
             load_and_concatenate_runs,
             load_nifti,
+            load_nifti_header_only,
         )
         from fastfuncstuff.utils import gaussian_blur_3d, scale_to_percent_signal
     except ImportError as e:
@@ -701,8 +702,10 @@ def load_and_preprocess_runs(
         print("📂 Loading fMRI Data")
         print("=" * 70)
 
-    # Load metadata from first file (keep header for AFNI space/view info)
-    first_img = load_nifti(input_files[0])
+    # Metadata from the first run (keep header for AFNI space/view info). Header
+    # only: load_and_concatenate_runs decodes this run for real, and a full
+    # load_nifti of a .nii.zst here would decode it twice.
+    first_img = load_nifti_header_only(input_files[0])
     affine = np.array(first_img.affine) if hasattr(first_img, "affine") else np.eye(4)
     nifti_header = first_img.header.copy() if hasattr(first_img, "header") else None
     volume_shape = tuple(first_img.shape[:3]) if hasattr(first_img, "shape") else (0, 0, 0)
@@ -788,10 +791,6 @@ def load_and_preprocess_runs(
             print("=" * 70)
             print("  Reading header only, generating synthetic data...")
 
-        # Read only the header (no data loading)
-        from fastfuncstuff.io.afni import load_nifti
-
-        first_img = load_nifti(input_files[0])
         run_length = first_img.shape[3] if len(first_img.shape) > 3 else first_img.shape[0]
         # Synthesise the trimmed length, so a dry run exercises the same shapes
         # (and the same design alignment) the real run would see.

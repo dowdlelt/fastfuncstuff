@@ -344,6 +344,94 @@ def _read_exactly(stream: Any, n: int) -> bytes:
     return bytes(buf)
 
 
+def _read_nifti_prefix(stream: Any, filepath: str | Path) -> Any:
+    """Read a NIfTI-1/2 header and its extensions off a raw decompressed stream.
+
+    Leaves the stream positioned at the first data byte.
+    """
+    head = _read_exactly(stream, 4)
+    sizeof_hdr = int(np.frombuffer(head, dtype="<i4")[0])
+    if sizeof_hdr in _NIFTI1_MAGIC_SIZES:
+        hdr_cls: Any = nib.Nifti1Header
+        hdr_len = 348
+    elif sizeof_hdr in _NIFTI2_MAGIC_SIZES:
+        hdr_cls = nib.Nifti2Header
+        hdr_len = 540
+    else:
+        raise ValueError(f"{filepath}: not a NIfTI stream (sizeof_hdr={sizeof_hdr})")
+
+    # Header, then everything up to vox_offset -- the AFNI extension lives
+    # in that gap. Parse twice: the first pass only to learn where the data
+    # starts, the second over the whole block so the extensions come with it.
+    prefix = head + _read_exactly(stream, hdr_len - 4)
+    offset = int(hdr_cls.from_fileobj(io.BytesIO(prefix), check=False).get_data_offset())
+    if offset > len(prefix):
+        prefix += _read_exactly(stream, offset - len(prefix))
+    return hdr_cls.from_fileobj(io.BytesIO(prefix), check=False)
+
+
+class _NoData:
+    """Stands in for the voxels of a header-only image; reading them raises."""
+
+    def __init__(self, shape: tuple[int, ...], dtype: Any):
+        self.shape = shape
+        self.ndim = len(shape)
+        self.dtype = np.dtype(dtype)
+
+    def __array__(self, *args: Any, **kwargs: Any) -> np.ndarray:
+        raise RuntimeError("header-only image: load the file with load_nifti for its data")
+
+
+def load_nifti_header_only(filepath: str | Path) -> nib.Nifti1Image:
+    """The image :func:`load_nifti` would return -- header, affine, shape --
+    without its voxels, which raise if read.
+
+    For a .nii.zst this decodes only up to vox_offset (header plus the AFNI
+    extension) and kills zstd: a full load_nifti there decodes the whole run,
+    which callers wanting only metadata threw away before decoding it again.
+    Every other format goes through load_nifti, where .nii/.nii.gz are lazy
+    already. A sub-brick selector is applied to the shape alone.
+    """
+    clean_path, indices = parse_subbrick_selector(str(filepath))
+    if not clean_path.endswith(".nii.zst"):
+        return load_nifti(filepath)
+    if _deferred is not None:
+        _deferred.wait_for(_pending_key(clean_path))
+    path = Path(clean_path)
+    if not path.exists():
+        raise FileNotFoundError(f"File not found: {path}")
+    _require_zstd()
+
+    proc = subprocess.Popen(
+        ["zstd", "-dc", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0
+    )
+    try:
+        assert proc.stdout is not None
+        header = _read_nifti_prefix(proc.stdout, path)
+    finally:
+        proc.kill()
+        proc.wait()
+    drop_degenerate_xforms(header, path)
+
+    shape = tuple(int(d) for d in header.get_data_shape())
+    if indices is not None:
+        # Same axis rule and header edits as _apply_selector_to_image.
+        if len(shape) < 4:
+            raise ValueError(f"Sub-brick selector requires a 4D image, got {len(shape)}D")
+        axis = 4 if len(shape) > 4 and shape[3] == 1 else 3
+        n_sel = len(_resolve_indices(indices, shape[axis]))
+        # List indexing keeps the axis even for one volume; the bucket case
+        # then squeezes away the singleton time axis.
+        shape = shape[:3] + (n_sel,) + shape[axis + 1 :]
+        header["dim"][4] = shape[3] if len(shape) == 4 else 1
+        header["dim"][0] = len(shape)
+        header["dim"][5] = 1
+    # float32, as _decode_zst_to_image returns.
+    img = nib.Nifti1Image(_NoData(shape, np.float32), header.get_best_affine(), header)
+    _record_grid_space(img)
+    return img
+
+
 def _decode_zst_to_image(filepath: Path, threads: int | None) -> nib.Nifti1Image:
     """Decode a .nii.zst straight off the zstd pipe into one array.
 
@@ -369,25 +457,7 @@ def _decode_zst_to_image(filepath: Path, threads: int | None) -> nib.Nifti1Image
         stream: Any = proc.stdout
         assert stream is not None
 
-        head = _read_exactly(stream, 4)
-        sizeof_hdr = int(np.frombuffer(head, dtype="<i4")[0])
-        if sizeof_hdr in _NIFTI1_MAGIC_SIZES:
-            hdr_cls: Any = nib.Nifti1Header
-            hdr_len = 348
-        elif sizeof_hdr in _NIFTI2_MAGIC_SIZES:
-            hdr_cls = nib.Nifti2Header
-            hdr_len = 540
-        else:
-            raise ValueError(f"{filepath}: not a NIfTI stream (sizeof_hdr={sizeof_hdr})")
-
-        # Header, then everything up to vox_offset -- the AFNI extension lives
-        # in that gap. Parse twice: the first pass only to learn where the data
-        # starts, the second over the whole block so the extensions come with it.
-        prefix = head + _read_exactly(stream, hdr_len - 4)
-        offset = int(hdr_cls.from_fileobj(io.BytesIO(prefix), check=False).get_data_offset())
-        if offset > len(prefix):
-            prefix += _read_exactly(stream, offset - len(prefix))
-        header = hdr_cls.from_fileobj(io.BytesIO(prefix), check=False)
+        header = _read_nifti_prefix(stream, filepath)
 
         shape = tuple(int(d) for d in header.get_data_shape())
         dtype = np.dtype(header.get_data_dtype())
@@ -533,7 +603,8 @@ def load_nifti(filepath: str | Path, *, zstd_threads: int | None = None) -> nib.
     Notes
     -----
     For .nii.zst files, requires zstd to be installed and available in PATH.
-    The file is decompressed to a temporary file before loading with nibabel.
+    The stream is decoded straight into memory (a temp file only as fallback);
+    use :func:`load_nifti_header_only` when only the metadata is needed.
     """
     # Parse sub-brick selector before resolving the path
     clean_path, indices = parse_subbrick_selector(str(filepath))

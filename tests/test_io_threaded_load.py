@@ -105,6 +105,40 @@ def test_peek_run_length_matches_the_real_load(tmp_path, ext):
     assert [_peek_run_length(f) for f in files] == RUN_LENS
 
 
+@pytest.mark.parametrize("selector", ["", "[0]", "[1..$]", "[0,2,4]"])
+def test_header_only_load_matches_load_nifti(tmp_path, selector):
+    """Metadata callers swap load_nifti for this; any field that disagrees is a
+    wrong affine, TR or grid downstream with nothing to flag it."""
+    if shutil.which("zstd") is None:
+        pytest.skip("zstd not installed")
+    from fastfuncstuff.io.afni import load_nifti, load_nifti_header_only
+
+    path = _write_runs(tmp_path, ".nii.zst")[0] + selector
+    full, head = load_nifti(path), load_nifti_header_only(path)
+    assert head.shape == full.shape
+    np.testing.assert_array_equal(head.affine, full.affine)
+    assert head.header.get_zooms() == full.header.get_zooms()
+    np.testing.assert_array_equal(head.header["dim"], full.header["dim"])
+    with pytest.raises(RuntimeError, match="header-only"):
+        np.asarray(head.dataobj)
+
+
+def test_run_loader_decodes_each_zst_run_once(tmp_path, monkeypatch):
+    """Run 0 used to be decoded in full just to read its header, then again for
+    the data -- a whole extra decompression of the largest input at startup."""
+    if shutil.which("zstd") is None:
+        pytest.skip("zstd not installed")
+    import fastfuncstuff.io.afni as afni
+    from fastfuncstuff.cli_utils import load_and_preprocess_runs
+
+    files = _write_runs(tmp_path, ".nii.zst")
+    decoded = []
+    real = afni._decode_zst_to_image
+    monkeypatch.setattr(afni, "_decode_zst_to_image", lambda p, t: decoded.append(p) or real(p, t))
+    load_and_preprocess_runs(files, device=torch.device("cpu"), verbose=False, load_threads=1)
+    assert sorted(map(str, decoded)) == sorted(files)
+
+
 def test_peek_returns_none_for_unreadable_file(tmp_path):
     bad = tmp_path / "not_a_nifti.nii.gz"
     bad.write_bytes(b"definitely not a nifti")
