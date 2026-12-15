@@ -34,9 +34,10 @@ except Exception:  # pragma: no cover - Triton is optional and CUDA-only
     separable_resample_3d_triton = None
 
 try:
-    from .compose_triton import compose_and_interpolate_triton
+    from .compose_triton import compose_and_interpolate_triton, sample_scaled_triton
 except Exception:  # pragma: no cover - Triton is optional and CUDA-only
     compose_and_interpolate_triton = None
+    sample_scaled_triton = None
 
 _compose_triton_unavailable = False
 
@@ -1809,6 +1810,58 @@ def batched_trilinear_interpolate_multi(volumes: Tensor, x: Tensor, y: Tensor, z
     grid = torch.stack([gx, gy, gz], dim=-1).reshape(N, 1, P, V, 3)
     result = _grid_sample_3d(volumes[:, None], grid)  # (N, 1, 1, P, V)
     return result.reshape(N, P, V)
+
+
+def batched_sample_scaled(
+    volumes: Tensor,
+    scale: Tensor,
+    disp_x: Tensor,
+    disp_y: Tensor,
+    disp_z: Tensor,
+    base_i: Tensor,
+    base_j: Tensor,
+    base_k: Tensor,
+) -> Tensor:
+    """Sample volume ``n`` at ``base + scale[n] * disp``, trilinear, border-clamped.
+
+    The multi-echo qwarp polish samples each echo (and each echo's gradient) at the
+    one shared displacement scaled by that echo's alpha. On CUDA this is one fused
+    pass in voxel space; the portable path builds ``grid_sample``'s interleaved
+    normalised grid, whose stack was the polish's largest GPU kernel.
+
+    Args:
+        volumes: (N, nz, ny, nx).
+        scale: (N, 3) per-volume factors on the x, y, z displacement.
+        disp_x, disp_y, disp_z, base_i, base_j, base_k: (B, V); bases broadcast.
+
+    Returns:
+        (N, B, V).
+    """
+    nz, ny, nx = volumes.shape[1:]
+    if (
+        sample_scaled_triton is not None
+        and not _compose_triton_unavailable
+        and volumes.device.type == "cuda"
+        and volumes.dtype == torch.float32
+        and not torch.is_grad_enabled()
+        and os.environ.get("FFS_COMPOSE_NO_TRITON") != "1"
+    ):
+        try:
+            return sample_scaled_triton(
+                volumes, scale, disp_x, disp_y, disp_z, base_i, base_j, base_k
+            )
+        except AssertionError:
+            raise
+        except Exception as exc:  # pragma: no cover - needs a Triton-hostile GPU
+            _set_compose_triton_unavailable(
+                f"fused scaled sampling unavailable ({type(exc).__name__}: {exc}); "
+                "falling back to the portable path"
+            )
+    s = scale.to(device=volumes.device, dtype=disp_x.dtype)
+    sx = (base_i[None] + s[:, 0, None, None] * disp_x[None]).clamp(-0.499, nx - 0.501)
+    sy = (base_j[None] + s[:, 1, None, None] * disp_y[None]).clamp(-0.499, ny - 0.501)
+    sz = (base_k[None] + s[:, 2, None, None] * disp_z[None]).clamp(-0.499, nz - 0.501)
+    return batched_trilinear_interpolate_multi(volumes, sx, sy, sz)
 
 
 def batched_compose_and_interpolate_multi(

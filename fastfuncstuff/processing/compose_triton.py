@@ -188,3 +188,84 @@ def compose_and_interpolate_triton(
         BLOCK=block,
     )
     return warped, ah_x, ah_y, ah_z
+
+
+@triton.jit
+def _sample_scaled_kernel(
+    vol_ptr,  # (N, nz, ny, nx)
+    scale_ptr,  # (N, 3) float32
+    dx_ptr,
+    dy_ptr,
+    dz_ptr,
+    bi_ptr,
+    bj_ptr,
+    bk_ptr,
+    out_ptr,  # (N, n_elem)
+    n_elem,
+    n_vol,
+    nx,
+    ny,
+    nz,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elem
+    dx = tl.load(dx_ptr + offs, mask=mask, other=0.0)
+    dy = tl.load(dy_ptr + offs, mask=mask, other=0.0)
+    dz = tl.load(dz_ptr + offs, mask=mask, other=0.0)
+    bi = tl.load(bi_ptr + offs, mask=mask, other=0.0)
+    bj = tl.load(bj_ptr + offs, mask=mask, other=0.0)
+    bk = tl.load(bk_ptr + offs, mask=mask, other=0.0)
+    plane = nx * ny
+    vol = nz * plane
+    # One coordinate load serves every volume: only the scale changes between them.
+    for n in range(n_vol):
+        sx = tl.load(scale_ptr + 3 * n)
+        sy = tl.load(scale_ptr + 3 * n + 1)
+        sz = tl.load(scale_ptr + 3 * n + 2)
+        x0, x1, fx = _axis_setup(bi + sx * dx, nx)
+        y0, y1, fy = _axis_setup(bj + sy * dy, ny)
+        z0, z1, fz = _axis_setup(bk + sz * dz, nz)
+        v = _trilinear(vol_ptr + n * vol, x0, x1, fx, y0, y1, fy, z0, z1, fz, nx, plane, mask)
+        tl.store(out_ptr + n * n_elem + offs, v, mask=mask)
+
+
+def sample_scaled_triton(
+    volumes: Tensor,
+    scale: Tensor,
+    disp_x: Tensor,
+    disp_y: Tensor,
+    disp_z: Tensor,
+    base_i: Tensor,
+    base_j: Tensor,
+    base_k: Tensor,
+) -> Tensor:
+    """Volume ``n`` sampled at ``base + scale[n] * disp``: (N, B, V).
+
+    ``volumes`` is (N, nz, ny, nx), ``scale`` (N, 3) per-volume per-axis factors,
+    and the displacements and base coordinates (B, V). Border-clamped trilinear,
+    the semantics of ``grid_sample(align_corners=True, padding_mode="border")``.
+    """
+    n_vol, nz, ny, nx = volumes.shape
+    shape = disp_x.shape
+    n_elem = disp_x.numel()
+    out = torch.empty((n_vol, *shape), device=volumes.device, dtype=torch.float32)
+    block = 256
+    _sample_scaled_kernel[(triton.cdiv(n_elem, block),)](
+        volumes.contiguous(),
+        scale.to(device=volumes.device, dtype=torch.float32).contiguous(),
+        disp_x.contiguous(),
+        disp_y.contiguous(),
+        disp_z.contiguous(),
+        base_i.expand(shape).contiguous(),
+        base_j.expand(shape).contiguous(),
+        base_k.expand(shape).contiguous(),
+        out,
+        n_elem,
+        n_vol,
+        nx,
+        ny,
+        nz,
+        BLOCK=block,
+    )
+    return out
