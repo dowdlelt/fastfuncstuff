@@ -624,7 +624,7 @@ def _scan_fmaps(
                 _scan_pepolar_fmaps(fmap_dir, bids_root, bold_runs, fmap_pe_dir), bold_runs
             )
         else:
-            groups = _finalize_groups(_scan_b0_fmaps(fmap_dir, bids_root), bold_runs)
+            groups = _finalize_groups(_scan_b0_fmaps(fmap_dir, bids_root, bold_runs), bold_runs)
         if groups:
             for g in groups:
                 g.session = bold_runs[0].session if bold_runs else None
@@ -692,7 +692,18 @@ def _scan_pepolar_fmaps(
     groups: list[FmapGroup] = []
     for tag, by_dir in candidates.items():
         picks = {d: p for d, slot in by_dir.items() if (p := _pick_form(slot)) is not None}
-        pair = _pick_pe_pair(picks, bold_runs, fmap_pe_dir)
+        # Two opposite polarities can belong to distinct grids (ds001600).
+        # Each then needs its own matching BOLD forward image.
+        grids = {grid for nf, _ in picks.values() if (grid := _header_grid(str(nf)))}
+        split = len(grids) > 1
+        claimed = {
+            key
+            for _, js in picks.values()
+            if js.get("IntendedFor")
+            for key in _resolve_intended(js, None, bold_runs)[0]
+        }
+        targets = [r for r in bold_runs if (r.task, r.run) in claimed]
+        pair = None if split else _pick_pe_pair(picks, targets or bold_runs, fmap_pe_dir)
         if pair is not None:
             fwd_dir, rev_dir = pair
             fwd_nf, fwd_js = picks[fwd_dir]
@@ -717,6 +728,16 @@ def _scan_pepolar_fmaps(
             # so it goes back into the id — unless a task already names the group.
             gid = tag if tag and not tag.startswith("-") else f"{d or 'x'}{tag}"
             runs, explicit = _resolve_intended(js, task_of[tag], bold_runs)
+            if split:
+                gid = f"{tag}-{d}" if tag else d
+                matching = {
+                    (r.task, r.run)
+                    for r in bold_runs
+                    if _header_grid(str(r.mag_path)) in (None, _header_grid(str(nf)))
+                }
+                runs = [key for key in runs if key in matching]
+                if not matching or (explicit and not runs):
+                    continue
             groups.append(
                 FmapGroup(
                     session=bold_runs[0].session if bold_runs else None,
@@ -763,6 +784,7 @@ def _finalize_groups(groups: list[FmapGroup], bold_runs: list[BoldRun]) -> list[
     # No explicit assignment (no IntendedFor, not task-tagged). Assign by
     # AcquisitionTime when available (conventional multi-fmap sessions), else the
     # single-geometry fallback.
+    groups = [g for g in groups if not g.intended_explicit]
     if groups and bold_runs and _assign_by_time(groups, bold_runs):
         return [g for g in groups if g.intended_runs]
     if len(groups) == 1 and bold_runs:
@@ -810,7 +832,7 @@ _B0_SUFFIXES = (
 )
 
 
-def _scan_b0_fmaps(fmap_dir: Path, bids_root: Path) -> list[FmapGroup]:
+def _scan_b0_fmaps(fmap_dir: Path, bids_root: Path, bold_runs: list[BoldRun]) -> list[FmapGroup]:
     """Build FmapGroups from the dual-echo GRE fieldmaps in ``fmap/``.
 
     One group per distinct GRE acquisition, keyed on ``task``/``acq``/``run`` —
@@ -860,6 +882,7 @@ def _scan_b0_fmaps(fmap_dir: Path, bids_root: Path) -> list[FmapGroup]:
                 if "IntendedFor" in mjs:
                     js = {**js, "IntendedFor": mjs["IntendedFor"]}
                     break
+        runs, explicit = _resolve_intended(js, None, bold_runs)
         gid = tag or "b0"
         groups.append(
             FmapGroup(
@@ -873,7 +896,8 @@ def _scan_b0_fmaps(fmap_dir: Path, bids_root: Path) -> list[FmapGroup]:
                 fieldmap_path=fieldmap,
                 magnitude_paths=mags,
                 te_ms=_b0_echo_times(slot),
-                intended_runs=[],
+                intended_runs=runs,
+                intended_explicit=explicit,
             )
         )
     return groups
@@ -1086,12 +1110,12 @@ def _resolve_intended(
             rt = re.search(r"task-([A-Za-z0-9]+)", e)
             ra = re.search(r"acq-([A-Za-z0-9]+)", e)
             rr = re.search(r"run-([A-Za-z0-9]+)", e)
-            if rr:
+            if rr or rt:
                 etask = rt.group(1) if rt else ""
                 # A task split by acquisition (see _scan_session) answers to its unit.
                 if ra and etask not in units and task_unit(etask, ra.group(1)) in units:
                     etask = task_unit(etask, ra.group(1))
-                pairs.append((etask, rr.group(1)))
+                pairs.append((etask, rr.group(1) if rr else ""))
         if pairs:
             return pairs, True
     if not task:
