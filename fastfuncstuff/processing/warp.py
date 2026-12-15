@@ -2380,8 +2380,8 @@ def _gn_normal_eqs_3d(
 ) -> tuple[Tensor, Tensor]:
     """Zero-normalised-NCC Gauss-Newton normal equations for a 3-D patch warp.
 
-    The three-direction generalisation of :func:`_mescaled_gn_normal_eqs`, which
-    solves the same problem for a phase-encode-only field. A parameter here is
+    :func:`_mescaled_gn_normal_eqs` sums it over echoes for the multi-echo,
+    phase-encode-only polish. A parameter here is
     (direction, basis function), so the Jacobian gains a column block per active
     direction and the solve is over ``D * nb`` unknowns instead of ``nb``.
 
@@ -4168,27 +4168,18 @@ def _mescaled_gn_normal_eqs(
     wsum: Tensor,
     base_hat: Tensor,
 ) -> tuple[Tensor, Tensor]:
-    """Assemble the batched zero-normalised-NCC Gauss-Newton normal equations.
+    """Joint multi-echo zero-normalised-NCC Gauss-Newton normal equations.
 
-    Pure tensor-in/tensor-out extraction of the per-iteration hot block in
-    :func:`_improve_warp_batched_mescaled`'s ``_gn_solve``: it produces the
-    steepest-descent images and forms ``(hmat, grad) = (JᵀJ, Jᵀres)`` for the
-    ``(E,B,V,nb)`` Jacobian. This is the one part of the default ncc/gn path that is a
-    genuine multi-op, bandwidth-bound elementwise chain -- ``dW``, ``mdW``, ``jn``,
-    ``jnw`` each materialise a full ``(E,B,V,nb)`` tensor in eager -- so it is the
-    piece :func:`_maybe_compile` can actually fuse (the surrounding interpolation is
-    ``grid_sample``, a vendor kernel with nothing to fuse). Pulled to module scope,
-    taking only tensors, so ``torch.compile`` sees a clean graph with stable shapes
-    across frames. ``a4hw = alpha_e * half_width_pe`` folds the two python scalars in
-    so the compiled signature carries no recompiling constant.
+    The echoes share ONE field, displaced along each encode axis by ``alpha_a,e``
+    times it, so the joint system is the sum over echoes of each echo's own system
+    with that axis's half-width scaled by ``alpha_a,e``. Built from the shared
+    :func:`_gn_normal_eqs_3d`, so the multi-echo polish runs the same (fused) normal
+    equations as ffs_qwarp rather than a copy of them.
 
     ``A`` encode axes are solved JOINTLY: the parameter vector is axis-major
-    (``[axis0 basis coeffs, axis1 basis coeffs]``) and the steepest-descent images are
-    the per-axis blocks concatenated along the basis dimension, so ``hmat`` becomes the
-    coupled ``(A·nb)²`` system rather than ``A`` independent ones. Solving them coupled
-    is the same point the per-voxel LK 2×2 makes one level down: two separate
-    single-axis fits each absorb the other axis's displacement wherever the patch
-    gradient is oblique to both.
+    (``[axis0 basis coeffs, axis1 basis coeffs]``), so ``hmat`` is the coupled
+    ``(A·nb)²`` system rather than ``A`` independent ones -- two single-axis fits would
+    each absorb the other axis's displacement wherever the patch gradient is oblique.
 
     Args:
         w: ``(E, B, V)`` warped patch values at the current params.
@@ -4200,20 +4191,20 @@ def _mescaled_gn_normal_eqs(
         base_hat: ``(E, B, V)`` zero-normalised reference patches.
 
     Returns:
-        ``hmat`` ``(B, A·nb, A·nb)`` and ``grad`` ``(B, A·nb)``.
+        ``hmat`` ``(B, A·nb, A·nb)`` and ``grad`` ``(B, A·nb)``, with ``grad`` signed
+        so the step solves ``hmat @ delta = -grad``.
     """
-    mW = (omega * w).sum(-1, keepdim=True) / wsum
-    sW = ((omega * w * w).sum(-1, keepdim=True) / wsum - mW * mW).clamp_min(1e-12).sqrt()
-    res = (w - mW) / sW - base_hat  # (E, B, V)
-    dWa = a4hw * g.unsqueeze(-1) * bt  # (A, E, B, V, nb) per-axis steepest-descent
-    a_n, e_n, b_n, v_n, nb_n = dWa.shape
-    # axis-major flatten so the last dim lines up with the (B, A·nb) parameter vector
-    dW = dWa.permute(1, 2, 3, 0, 4).reshape(e_n, b_n, v_n, a_n * nb_n)
-    mdW = (omega.unsqueeze(-1) * dW).sum(2, keepdim=True) / wsum.unsqueeze(-1)
-    jn = (dW - mdW) / sW.unsqueeze(-1)  # zero-normalised Jacobian
-    jnw = jn * omega.unsqueeze(-1)
-    hmat = torch.einsum("ebvn,ebvm->bnm", jnw, jn)  # (B, A·nb, A·nb)
-    grad = torch.einsum("ebvn,ebv->bn", jnw, res)  # (B, A·nb)
+    n_ax, n_echo = g.shape[0], g.shape[1]
+    hmat: Tensor | None = None
+    grad: Tensor | None = None
+    for e in range(n_echo):
+        h_e, g_e = _gn_normal_eqs_3d(
+            w[e], g[:, e], a4hw[:, e].reshape(n_ax, 1, 1), bt, omega[0], wsum[0], base_hat[e]
+        )
+        # The shared residual is base - warped; this solver's is warped - base.
+        hmat = h_e if hmat is None else hmat + h_e
+        grad = -g_e if grad is None else grad - g_e
+    assert hmat is not None and grad is not None
     return hmat, grad
 
 
@@ -4617,9 +4608,10 @@ def _improve_warp_batched_mescaled(
     # point of compiling the timeseries path. See principles/torch.compile.md.
     _eval_warp = _maybe_compile(evaluate_patch_warp_batched, "eval_warp", device, config.compile)
     _compose_fn = _maybe_compile(batched_compose_and_interpolate, "compose", device, config.compile)
-    _gn_normal_eqs = _maybe_compile(
-        _mescaled_gn_normal_eqs, "mescaled_gn_normal_eqs", device, config.compile
-    )
+
+    # Looked up at call time, not bound here, so a test can spy on it.
+    def _gn_normal_eqs(*args):
+        return _mescaled_gn_normal_eqs(*args)
 
     def _sample_echoes(ah_xd: Tensor, ah_yd: Tensor, ah_zd: Tensor) -> Tensor:
         """(B,) mean -corr over echoes for the shared displacement ``ah``."""
