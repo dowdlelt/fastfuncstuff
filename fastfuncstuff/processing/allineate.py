@@ -3311,30 +3311,6 @@ def _sharp_evidence(
     return positive, inverse, anchored
 
 
-def _choose_auto_finish(
-    signed: Callable[[Tensor], Tensor],
-    evidence: tuple[float, float, float],
-    ctx: CostContext,
-    verb: int,
-) -> Callable[[Tensor], Tensor]:
-    # A shared outline alone can reach 0.11 on a full EPI/T1-like pair.
-    # Require a good positive match before bypassing LPC. A slab loses
-    # most of that outline and can have usable but weaker mixed contrast.
-    positive, inverse, anchored = evidence
-    threshold = 2 * _WEAK_FIT_COST if ctx.small_source else 0.3
-    if positive > max(threshold, inverse) and anchored < _WEAK_FIT_COST:
-        ctx.name = "lpa"
-    if verb >= 1:
-        print(f"  -cost auto: positive {positive:.4f}, inverse {inverse:.4f}, using {ctx.name}")
-
-    # The prepared pure LPC closure already computes -r. Reuse its lattice.
-    @wraps(signed)
-    def absolute(matrices: Tensor) -> Tensor:
-        return signed(matrices).abs()
-
-    return absolute if ctx.name == "lpa" else signed
-
-
 def _refine_progressive(
     base: Tensor,
     source: Tensor,
@@ -3463,7 +3439,6 @@ def _refine_progressive(
 
     cma_state: dict = {}  # CMA-ES covariance carried between resolution stages
     for si, (sigma_vox, n_iters, lr, dedup_after) in enumerate(stages):
-        starts = slice(len(trials), len(trials) + len(late))
         if sigma_vox == 0.0 and reverse is not None and si > 0 and config.twopass:
             # The blurred reverse fit can lose a good forward basin. Let the
             # sharp cost see the leading forward poses as well as both starts.
@@ -3501,9 +3476,6 @@ def _refine_progressive(
         if sample is not None:
             # All trials in one batched Adam — T× the work per launch.
             bcost = _stage_cost(base_s, source_s, blokrad_stage, sample, stage_ctx)
-            if sigma_vox == 0.0 and config.cost.lower() == "auto":
-                evidence = _sharp_evidence(bcost, trials, starts, device)
-                bcost = _choose_auto_finish(bcost, evidence, ctx, verb)
             stage_opt = _pick_optimizer(
                 config.optimizer,
                 sample.idx_flat.numel(),
@@ -4223,30 +4195,17 @@ def allineate(
     # so it is opened here and the whole alignment runs inside it.
     with _recording_movie(movie_recorder, _align_device(base, config)), _pivot_scope():
         info: dict = {}
-        matrix, warped = _align(
-            base,
-            source,
-            config,
-            base_header,
-            source_header,
-            save_automask_path,
-            save_cmass_path,
-            save_weight_path,
-            save_cost_trace_path,
-            info,
-        )
+        saves = (save_automask_path, save_cmass_path, save_weight_path, save_cost_trace_path)
         if config.cost.lower() == "auto":
-            # A weak lpc fit gets the lpa finish too: on 18 review units (12-07) lpa beat
-            # every lpc fit under the weak-fit line and no lpc fit above it. The start
-            # rescue then refits with whichever finish won.
-            config = replace(config, cost=info.get("finish", "auto-lpc"))
-            if config.cost == "auto-lpc" and info.get("own_score", 1.0) < _WEAK_FIT_COST:
-                matrix, warped, info, config = _auto_lpa(
-                    base, source, config, base_header, source_header, matrix, warped, info
-                )
-        matrix, warped, info = _rescue_weak_start(
-            base, source, config, base_header, source_header, matrix, warped, info
-        )
+            matrix, warped, info, config = _auto_choose(
+                base, source, config, base_header, source_header, saves, info
+            )
+        else:
+            matrix, warped = _align(base, source, config, base_header, source_header, *saves, info)
+        if not config.cost.lower().startswith("auto"):
+            matrix, warped, info = _rescue_weak_start(
+                base, source, config, base_header, source_header, matrix, warped, info
+            )
         dev = _align_device(base, config)
         if not _reanchor_wanted(config, info, base_header, source_header):
             info.clear()
@@ -4313,30 +4272,69 @@ def allineate(
         return matrix, warped
 
 
-def _auto_lpa(base, source, config, base_header, source_header, matrix, warped, info):
-    """-cost auto on a weak lpc fit: refit with the same lpc+ZZ search and a pure lpa
-    finish; keep the fit with the larger |local r| on one yardstick. lpc only accepts
-    inverse contrast, which keeps the search out of same-contrast wrong basins (ds002702
-    slab); lpa finishes better on EPI with little GM-WM contrast (ds000210, ds003357)."""
-    if config.verb >= 1:
-        print(f"  -cost auto: weak lpc fit ({info.get('own_score', 0.0):.4f}), refitting on lpa")
-    # Only this retry shares the inputs, grid and search objective. A start
-    # rescue or a re-anchor must search its own footprint.
-    info2: dict = {"reuse_coarse": info.get("coarse")}
+def _auto_choose(base, source, config, base_header, source_header, saves, info):
+    """-cost auto: fit lpc and lpa, keep the header pose as a third candidate, and choose
+    by sign-free edge agreement with the base.
+
+    Neither cost is right everywhere. lpc only accepts inverse contrast and keeps out of
+    same-contrast outline basins (ds000224 unit 3400: lpa landed 16 mm off), but on
+    low-contrast short-TR EPI it walks 20 mm from correct same-session headers, where lpa
+    stays (ds003357, ds006947). The two scores have opposite signs and cannot be compared,
+    and the contrast cannot be read at the start (the EPI/T1 tissue curve at a header
+    5-45 mm off correlates -0.93..0.96 with the true one, 24 units, 12-15). Gradient-
+    magnitude agreement is sign-free and, on finished fits, picked the right one on every
+    unit that needed a choice."""
+    from .affine import apply_affine, apply_affine_wsinc5
+    from .edge_agreement import edge_alignment
+
+    verb = config.verb
+    lpc_cfg = replace(config, cost="auto-lpc")
+    m1, w1 = _align(base, source, lpc_cfg, base_header, source_header, *saves, info)
+    coarse = info.get("coarse")
+    m1, w1, info = _rescue_weak_start(
+        base, source, lpc_cfg, base_header, source_header, m1, w1, info
+    )
+    lpa_cfg = replace(config, cost="auto-lpa")
+    info2: dict = {"reuse_coarse": coarse}
+    if verb >= 1:
+        print("  -cost auto: fitting the lpa finish from the same search")
     m2, w2 = _align(
-        base, source, replace(config, cost="auto-lpa"), base_header, source_header,
-        None, None, None, None, info2,
-    )  # fmt: skip
-    scores = info2["score"]([matrix, m2]) if "score" in info2 else None
-    keep_lpa = scores is not None and scores[1] > scores[0]
-    if config.verb >= 1 and scores is not None:
-        print(f"  -cost auto: |local r| lpc fit {scores[0]:.4f}, lpa fit {scores[1]:.4f} "
-              f"-> keeping {'lpa' if keep_lpa else 'lpc'}")  # fmt: skip
-    if keep_lpa:
-        info.clear()
-        return m2, w2, info2, replace(config, cost="auto-lpa")
-    info2.clear()
-    return matrix, warped, info, config
+        base, source, lpa_cfg, base_header, source_header, None, None, None, None, info2
+    )
+    m2, w2, info2 = _rescue_weak_start(
+        base, source, lpa_cfg, base_header, source_header, m2, w2, info2
+    )
+    cands = [("lpc", m1, w1, info, lpc_cfg), ("lpa", m2, w2, info2, lpa_cfg)]
+    if base_header is not None and source_header is not None:
+        mh = _compute_grid_matrix(source_header["affine"], base_header["affine"], w1.device)
+        src = source.to(w1.device)
+        wh = (
+            apply_affine_wsinc5(src, mh, tuple(base.shape))
+            if config.final_interp == "wsinc5"
+            else apply_affine(src, mh, tuple(base.shape), zero_outside=True)
+        )
+        cands.append(("headers", mh, wh, {}, lpc_cfg))
+    b = base.detach().float().cpu().numpy()
+    vox = _voxdims_from_header(base_header) if base_header is not None else (1.0, 1.0, 1.0)
+    scores = []
+    for _, _, w, _, _ in cands:
+        e = edge_alignment(w.detach().float().cpu().numpy(), b, b != 0, vox)
+        scores.append(e if e == e else -np.inf)
+    k = int(np.argmax(scores))
+    if not np.isfinite(scores[k]):
+        # Too little brain in view for edges (a small slab or test volume): fall back
+        # to the larger |local r| of the two fits on one set of match points.
+        common = info["score"]([m1, m2]) if "score" in info else None
+        k = 1 if common is not None and common[1] > common[0] else 0
+        scores = [abs(c) for c in common] + [float("nan")] * (len(cands) - 2) if common else scores
+    if verb >= 1:
+        table = ", ".join(f"{n} {sc:.3f}" for (n, *_), sc in zip(cands, scores, strict=True))
+        print(f"  -cost auto: edge agreement {table} -> keeping {cands[k][0]}")
+    name, m, w, inf, cfg = cands[k]
+    for j, c in enumerate(cands):
+        if j != k:
+            c[3].clear()
+    return m, w, inf, cfg
 
 
 def _rescue_weak_start(base, source, config, base_header, source_header, matrix, warped, info):
@@ -4779,7 +4777,7 @@ def _align(
             trial_params_list = _deterministic(_coarse_search_joint)(
                 base_opt, source_opt, sample, ctx, config, bounds, device, verb
             )
-            if info is not None and config.cost.lower() == "auto":
+            if info is not None and config.cost.lower() == "auto-lpc":
                 info["coarse"] = (grid, [p.copy() for p in trial_params_list])
             # Release the coarse pass's multi-GiB scratch blocks for other GPU/MPS jobs.
             empty_device_cache(device)

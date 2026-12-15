@@ -2418,27 +2418,12 @@ def test_slab_cost_inverts_rigid_voxel_pull_with_anisotropy():
         assert pose.grad[:, :6].abs().min() > 0
 
 
-def test_auto_slab_absolute_cost_keeps_adam_memory_limit():
-    from fastfuncstuff.processing.allineate import (
-        CostContext,
-        _choose_auto_finish,
-        _source_sampled_cost,
-    )
-
-    def signed(matrices):
-        return matrices[:, 0, 3]
-
-    signed.grad_batch_limit = lambda: 2
-    reverse = _source_sampled_cost(signed, (1.0, 1.0, 1.0), DEV)
-    ctx = CostContext(name="lpc", small_source=True)
-    finish = _choose_auto_finish(reverse, (0.25, 0.02, 0.01), ctx, 0)
-    assert finish.grad_batch_limit() == 2
-
-
 def test_auto_same_contrast_stays_at_identity():
     g = torch.Generator().manual_seed(7)
     tex = torch.nn.functional.avg_pool3d(torch.rand(1, 1, 32, 32, 32, generator=g), 3, 1, 1)[0, 0]
     base = _sphere_volume((32, 32, 32), center=(16, 16, 16), radius=12) * (1 + tex)
+    # A noise floor, as in any real image: the edge chooser needs the field of view.
+    source = base + 0.002 * torch.rand(base.shape, generator=g)
     cfg = AffineAlignConfig(
         device="cpu",
         dof="rigid",
@@ -2450,7 +2435,7 @@ def test_auto_same_contrast_stays_at_identity():
         powell_maxfev=0,
         verb=0,
     )
-    matrix, _ = allineate(base, base.clone(), config=cfg)
+    matrix, _ = allineate(base, source, config=cfg)
     torch.testing.assert_close(matrix, torch.eye(4), atol=0.01, rtol=0)
 
 
@@ -2471,7 +2456,6 @@ def test_auto_weak_retry_shares_only_the_coarse_search(monkeypatch):
     monkeypatch.setattr(al, "_coarse_search_joint", search)
     monkeypatch.setattr(al, "_refine_progressive", track_finish)
     monkeypatch.setattr(al, "_common_scores", lambda st, src, mats: [0.01] * len(mats))
-    monkeypatch.setattr(al, "_sharp_evidence", lambda *args: (0.01, 0.01, 0.01))
     g = torch.Generator().manual_seed(7)
     base = torch.rand(24, 24, 24, generator=g)
     cfg = AffineAlignConfig(
@@ -2486,8 +2470,33 @@ def test_auto_weak_retry_shares_only_the_coarse_search(monkeypatch):
         verb=0,
     )
     allineate(base, base.clone(), config=cfg)
-    assert searches == ["auto"]
-    assert finishes == ["auto", "auto-lpa"]
+    assert searches == ["auto-lpc"]
+    assert finishes == ["auto-lpc", "auto-lpa"]
+
+
+def test_auto_keeps_the_fit_whose_edges_agree_with_the_base(monkeypatch):
+    """lpc and lpa scores have opposite signs; auto chooses between the finished fits,
+    and the header pose, by sign-free edge agreement (ds003357: lpc walked 20 mm from
+    right headers, lpa stayed; ds000224 3400: the reverse)."""
+    import fastfuncstuff.processing.allineate as al
+
+    g = torch.Generator().manual_seed(3)
+    tex = torch.nn.functional.avg_pool3d(torch.rand(1, 1, 40, 40, 40, generator=g), 5, 1, 2)[0, 0]
+    base = _sphere_volume((40, 40, 40), center=(20, 20, 20), radius=14) * (1 + 2 * tex)
+    good = base.max() - base  # inverse contrast, right place
+    bad = torch.roll(good, 6, dims=0)
+    fits = {"auto-lpc": bad, "auto-lpa": good}
+
+    def fake_align(base_, source_, cfg, *args):
+        return torch.eye(4) * (2 if cfg.cost == "auto-lpa" else 1), fits[cfg.cost]
+
+    monkeypatch.setattr(al, "_align", fake_align)
+    cfg = AffineAlignConfig(device="cpu", dof="rigid", cost="auto", verb=0)
+    m, w, _, chosen = al._auto_choose(base, good, cfg, None, None, (None,) * 4, {})
+    assert chosen.cost == "auto-lpa" and torch.equal(w, good)
+    fits["auto-lpc"], fits["auto-lpa"] = good, bad
+    m, w, _, chosen = al._auto_choose(base, good, cfg, None, None, (None,) * 4, {})
+    assert chosen.cost == "auto-lpc" and torch.equal(w, good)
 
 
 def test_coarse_match_points_span_the_sorted_domain():
@@ -2528,35 +2537,6 @@ def test_auto_reranks_before_pruning_and_preserves_pose_indices():
     plain, score = _rank_coarse_poses(outline, poses, 2, None)
     assert plain.tolist() == [99, 98]
     assert score == 99
-
-
-def test_auto_preserves_inverse_finish_on_ambiguous_epi_outlines():
-    from fastfuncstuff.processing.allineate import (
-        CostContext,
-        _choose_auto_finish,
-        _identity_physical,
-        _sharp_evidence,
-    )
-
-    # The perturbed EPI/T1 pair had a stronger positive outline than inverse
-    # tissue at the start. Signed refinement recovered the tissue match.
-    trials = [(0.0, _identity_physical()) for _ in range(3)]
-
-    def signed(matrices):
-        return matrices.new_tensor([-0.0737, 0.0226, 0.01])
-
-    evidence = _sharp_evidence(signed, trials, slice(1, 3), DEV)
-    ctx = CostContext(name="lpc")
-    assert _choose_auto_finish(signed, evidence, ctx, 0) is signed
-    assert _choose_auto_finish(signed, (0.11, 0.01, 0.01), ctx, 0) is signed
-    slab = replace(ctx, small_source=True)
-    _choose_auto_finish(signed, (0.15, 0.09, 0.01), slab, 0)
-    assert slab.name == "lpa"
-    assert _choose_auto_finish(signed, (0.96, 0.17, 0.17), ctx, 0) is signed
-    assert ctx.name == "lpc"
-    absolute = _choose_auto_finish(signed, (0.96, 0.17, 0.01), ctx, 0)
-    assert ctx.name == "lpa"
-    torch.testing.assert_close(absolute(torch.eye(4)), signed(torch.eye(4)).abs())
 
 
 @pytest.mark.parametrize("base_peak, expected", [(0.043, "source"), (0.085, "base")])

@@ -16,7 +16,7 @@ the numbers held; one that did not means a MAJOR bump was missed (wiki: Tool ver
 from __future__ import annotations
 
 TOOL_VERSIONS: dict[str, str] = {
-    "ffs_allineate": "4.0.0",  # 4.0.0: retain correlation leaders on rigid auto inverse header retries
+    "ffs_allineate": "5.0.0",  # 5.0: -cost auto fits lpc and lpa, keeps the header pose, chooses by edge agreement
     "ffs_autoproc": "1.1.0",  # 1.1: -use_daemon
     "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
