@@ -16,7 +16,7 @@ the numbers held; one that did not means a MAJOR bump was missed (wiki: Tool ver
 from __future__ import annotations
 
 TOOL_VERSIONS: dict[str, str] = {
-    "ffs_allineate": "5.0.0",  # 5.0: -cost auto fits lpc and lpa, keeps the header pose, chooses by edge agreement
+    "ffs_allineate": "5.0.1",  # 5.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 5.0: -cost auto fits lpc and lpa, keeps the header pose, chooses by edge agreement
     "ffs_autoproc": "1.1.0",  # 1.1: -use_daemon
     "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
@@ -38,7 +38,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.1",  # 1.1.1: guard nuisance SVD on long censored passbands. 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
     "ffs_fitbasis": "2.0.0",  # 2.0.0: fractional ridge rank fix
-    "ffs_formwarp": "2.0.0",  # 2.0.0: exclude nonpositive local variances from LNCC
+    "ffs_formwarp": "2.0.1",  # 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: exclude nonpositive local variances from LNCC
     "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.1",  # 1.0.1: fused cluster and ETAC nulls
     "ffs_hrfopt": "2.0.2",  # 2.0.2: LORO -metric corr/corr2 scored as COD
@@ -54,11 +54,11 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_locomoco": "1.0.2",  # 1.0.2: fused Lanczos-3 pulls, single-reference LK pyramid
     "ffs_medic": "1.0.0",
     "ffs_megre": "1.0.0",
-    "ffs_moco": "1.0.2",  # 1.0.1: -cost quad rigid in mm (default wls unchanged); 1.0.2: shear plan factored on CPU float64; CPU -tpattern uses the fused shear
+    "ffs_moco": "1.0.3",  # 1.0.3: reused warps in the two-pass fit, batched CPU blur, shear plan search and faster wsinc5; 1.0.1: -cost quad rigid in mm (default wls unchanged); 1.0.2: shear plan factored on CPU float64; CPU -tpattern uses the fused shear
     "ffs_motsim": "1.0.0",
     "ffs_nordic": "1.0.4",  # 1.0.4: real float32 magnitude path, tile-factored g-factor Gram (r=0.9999981); 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
-    "ffs_nwarp": "1.0.1",  # 1.0.1: cached interior-tap slopes in the tissue-following sampler
-    "ffs_optiwarp": "2.0.0",  # 2.0.0: -allineate uses the 3.0 search
+    "ffs_nwarp": "1.0.2",  # 1.0.2: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 1.0.1: cached interior-tap slopes in the tissue-following sampler
+    "ffs_optiwarp": "2.0.1",  # 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: -allineate uses the 3.0 search
     "ffs_otalign": "1.0.0",
     "ffs_pathfinder": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_pcpatch": "1.0.0",
@@ -73,7 +73,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qc_report": "1.0.0",
     "ffs_qc_stack": "1.0.0",
     "ffs_qc_table": "1.0.0",
-    "ffs_qwarp": "3.0.0",  # 3.0.0: -allineate uses the 3.0 search
+    "ffs_qwarp": "3.0.1",  # 3.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 3.0.0: -allineate uses the 3.0 search
     "ffs_rbr": "1.0.0",
     "ffs_reml": "2.1.2",  # 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
     "ffs_ridge": "4.0.0",  # 4.0.0: truncate numerical null directions in fractional ridge
