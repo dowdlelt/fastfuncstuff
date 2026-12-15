@@ -3534,12 +3534,10 @@ def _refine_progressive(
     # Powell spends ~2,000+ evaluations where a quadratic trust-region solver
     # (COBYQA, Powell's NEWUOA successor) converges directly at full resolution
     # in ~70-150 evaluations.
-    use_cobyqa = (
-        sample is not None
-        and (config.optimizer == "cobyqa" or (not config.twopass and config.optimizer == "auto"))
-        and (config.adam_iters_1x > 0 or config.powell_maxfev > 0)
-    )
-    if use_cobyqa:
+    auto_cobyqa = config.optimizer == "auto" and not config.twopass and sample is not None
+    if (config.optimizer == "cobyqa" or auto_cobyqa) and (
+        config.adam_iters_1x > 0 or config.powell_maxfev > 0
+    ):
         candidates = trials + late
         nfree = int(free_mask.sum())
         if config.powell_maxfev > 0:
@@ -3547,10 +3545,8 @@ def _refine_progressive(
         else:
             cobyqa_maxfev = max(2 * nfree + 1, config.adam_iters_1x * 2)
         if verb >= 1:
-            print(
-                f"  Full resolution ({base.shape}, {sample.idx_flat.numel()} pts, "
-                f"{len(candidates)} trials, cobyqa):"
-            )
+            domain = "full grid" if sample is None else f"{sample.idx_flat.numel()} pts"
+            print(f"  Full resolution ({base.shape}, {domain}, {len(candidates)} trials, cobyqa):")
         trace = _cost_trace.get()
         if trace is not None:
             trace.set_stage(0, "COBYQA")
@@ -3558,11 +3554,18 @@ def _refine_progressive(
         if movie is not None:
             movie.stage("Full resolution")
 
-        batch_fn = _stage_cost(base, source, ctx.blokrad_mm, sample, ctx)
+        def cobyqa_objective():
+            # None selects the full-grid objective in _make_powell_cost.
+            if sample is None:
+                return None
+            batch_fn = _stage_cost(base, source, ctx.blokrad_mm, sample, ctx)
 
-        def single_fn(matrix: Tensor) -> Tensor:
-            return batch_fn(matrix[None])[0]
+            def single_fn(matrix: Tensor) -> Tensor:
+                return batch_fn(matrix[None])[0]
 
+            return single_fn
+
+        single_fn = cobyqa_objective()
         refined_c: list[tuple[float, np.ndarray]] = []
         for ti, (_, p_init) in enumerate(candidates):
             p_out, c_out = _refine_cobyqa(
@@ -3596,11 +3599,6 @@ def _refine_progressive(
                 print(f"    +ZZ: finishing on pure {ctx.name} (combination terms dropped)")
             ctx.micho = None
             if config.powell_maxfev > 0:
-                pure_batch = _stage_cost(base, source, ctx.blokrad_mm, sample, ctx)
-
-                def pure_single(matrix: Tensor) -> Tensor:
-                    return pure_batch(matrix[None])[0]
-
                 best_params, best_cost = _refine_cobyqa(
                     base,
                     source,
@@ -3616,7 +3614,7 @@ def _refine_progressive(
                     final_tr_radius=1e-4,
                     maxfev=cobyqa_maxfev,
                     desc="COBYQA +ZZ",
-                    cost_fn=pure_single,
+                    cost_fn=cobyqa_objective(),
                 )
             else:
                 with torch.no_grad():

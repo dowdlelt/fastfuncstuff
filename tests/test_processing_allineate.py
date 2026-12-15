@@ -2758,3 +2758,32 @@ def test_save_cmass_preserves_fit_and_reports_skipped_shift(tmp_path):
     saved, _ = load_image(path, device=DEV)
     torch.testing.assert_close(saved, base, atol=1e-5, rtol=0)
     torch.testing.assert_close(actual[1], source, atol=1e-5, rtol=0)
+
+
+def test_explicit_cobyqa_recovers_full_grid_shift(monkeypatch):
+    import fastfuncstuff.processing.allineate as al
+
+    def unexpected_adam(*args, **kwargs):
+        pytest.fail("explicit COBYQA fell through to Adam")
+
+    monkeypatch.setattr(al, "_refine_adam_normalized", unexpected_adam)
+    base = torch.zeros(20, 20, 20)
+    base[4:16, 4:16, 4:16] = torch.rand(12, 12, 12, generator=torch.Generator().manual_seed(7))
+    source = torch.roll(base, 1, dims=2)
+    cfg = AffineAlignConfig(
+        device="cpu",
+        dof="rigid",
+        cost="ls",
+        optimizer="cobyqa",
+        twopass=False,
+        cmass=False,
+        autocrop=False,
+        autoweight=False,
+        powell_maxfev=0,
+        final_interp="linear",
+        verb=0,
+    )
+    matrix, _ = allineate(base, source, cfg)
+    expected = torch.eye(4)
+    expected[0, 3] = 1
+    torch.testing.assert_close(matrix, expected, atol=0.03, rtol=0)
