@@ -915,6 +915,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g.add_argument("-no_locomoco_events", action="store_true", help=argparse.SUPPRESS)
 
+    g = p.add_argument_group("Multi-echo ICA")
+    g.add_argument(
+        "-micare",
+        action="store_true",
+        help="Classify multi-echo components after resampling. Save rejected time courses per run.",
+    )
+    g.add_argument(
+        "-micare_mode",
+        choices=["regressors", "clean"],
+        default="regressors",
+        help="Fit rejected components in the model or use MICARE's cleaned volume series.",
+    )
+    g.add_argument(
+        "-micare_opts",
+        default="",
+        help="Additional ffs_micare settings, e.g. '-tree minimal -seed 42'.",
+    )
+
     g = p.add_argument_group("cross-run / fmap / session alignment")
     g.add_argument(
         "-no_distortion",
@@ -1629,8 +1647,38 @@ def _multiecho_errors(opt: Options, subject) -> list[str]:
     The stages below were written for one series per run."""
     me = [r for s in subject.sessions for r in s.bold_runs if r.is_multiecho]
     if not me:
-        return []
+        return ["-micare needs multi-echo input"] if opt.micare else []
     errs = []
+    if opt.micare:
+        if any(r.n_echoes < 3 for r in me):
+            errs.append("-micare needs at least three echoes per multi-echo run")
+        if opt.micare_mode == "clean" and (opt.surface_glm or opt.phasereg):
+            errs.append(
+                "MICARE clean mode produces volume inputs only. Use regressors mode for surface or phase regression fits."
+            )
+        if opt.micare_mode == "clean" and "micare" in opt.glm_ortvec:
+            errs.append("Cannot regress MICARE components again after cleaning")
+        if opt.micare_opts:
+            errs += optcheck.check_opts("micare", opt.micare_opts, module="micare")
+            blocked = {
+                "-input",
+                "-d",
+                "-tes",
+                "-e",
+                "-device",
+                "-prefix",
+                "-out_dir",
+                "-out_ext",
+                "-dummy_scans",
+            }
+            if any(
+                x.split("=")[0].replace("-", "_").lstrip("_") in {k[1:] for k in blocked}
+                for x in shlex.split(opt.micare_opts)
+                if x.startswith("-")
+            ):
+                errs.append(
+                    "-micare_opts cannot override pipeline inputs, outputs, device or trimming"
+                )
     no_te = [f"{r.task} run {r.run or '-'}" for r in me if len(r.echo_tes) != r.n_echoes]
     if no_te:
         errs.append(
@@ -2402,6 +2450,8 @@ def _resolve_glm_ortvec(args, recipe: dict) -> list[str]:
                 names.append("locomoco")
             if args.physio and args.physio_mode != "clean":
                 names.append("physio")
+        if args.micare and args.micare_mode == "regressors":
+            names.append("micare")
         if args.motsim is not None:
             names = config.apply_motsim_default(names)
     overlap = set(args.glm_ortvec_add).intersection(args.glm_ortvec_remove)
@@ -3047,7 +3097,7 @@ def _absolutize_inputs(args) -> None:
 
 def _opt_flag_spellings() -> set[str]:
     """Both spellings of every ``-*_opts`` flag (stage overrides plus -glm_opts)."""
-    keys = (*config.STAGE_OPT_KEYS, "glm")
+    keys = (*config.STAGE_OPT_KEYS, "glm", "micare")
     return {f"-{k}_opts" for k in keys} | {f"-{k.replace('_', '-')}-opts" for k in keys}
 
 
@@ -3223,6 +3273,9 @@ def main(argv: list[str] | None = None) -> int:
     opt = Options(
         recipe=args.recipe,
         stage_overrides=overrides,
+        micare=args.micare,
+        micare_mode=args.micare_mode,
+        micare_opts=args.micare_opts,
         want_nordic=eff(args.want_nordic, "want_nordic"),
         physio=eff(args.physio, "physio"),
         physio_mode=eff(args.physio_mode, "physio_mode", "nuisance"),

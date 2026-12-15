@@ -52,6 +52,14 @@ class Options:
             return config.nl_stage_opts(getattr(self, key + "_backend"), key)
         return config.DEFAULT_OPTS[key]
 
+    micare: bool = False
+    micare_mode: str = "regressors"
+    micare_opts: str = ""
+
+    @property
+    def micare_nuisance(self):
+        return self.micare and self.micare_mode == "regressors"
+
     want_nordic: bool = False
     # Data-derived physio (ffs_physio) from the raw slices. Single-echo 2-D.
     physio: bool = False

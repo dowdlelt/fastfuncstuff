@@ -4681,3 +4681,27 @@ def test_recipe_preview_matches_written_design(tmp_path, recipe, flags, expected
     assert ("ffs_optiwarp -force demons -batch" in script) == (recipe in ("thorough", "extreme"))
     if recipe == "thorough":
         assert "-total_sigma 0.5 -update_sigma 0.6" in script
+
+
+def test_micare_per_run_and_zero_selected_components(tmp_path, monkeypatch):
+    import numpy as np
+    from fastfuncstuff.autoproc.emit import model_input
+    from fastfuncstuff.autoproc.glm import nuisance_specs
+    from fastfuncstuff.cli.design_spec import _resolve_nuisance_for_compile
+    from fastfuncstuff.design.spec import write_component_regressors
+
+    monkeypatch.chdir(tmp_path)
+    subject = Subject("X", [Session("01", [_me_run("01", "foo", str(i)) for i in [1, 2]])])
+    opt = Options(micare=True, glm_ortvec=["micare"], device="cpu")
+    plan = build_plan(subject, opt)
+    script = write_script(plan, "wd", bids_root="/bids")
+    assert 'ffs_micare -input "${ins[@]}"' in script
+    assert model_input(plan.runs[0], opt).startswith("stage10.final.")
+    specs, _ = nuisance_specs("foo", opt, plan.runs)
+    for spec, n in zip(specs, [0, 3], strict=True):
+        write_component_regressors(spec.file, np.ones((25, n)))
+    _, blocks = _resolve_nuisance_for_compile(specs, 2, [25, 25])
+    assert blocks == [(Path(specs[1].file), "micare", 2)]
+    opt.micare_mode = "clean"
+    assert "desc-denoised_bold" in model_input(plan.runs[0], opt)
+    assert nuisance_specs("foo", opt, plan.runs) == ([], ["micare"])

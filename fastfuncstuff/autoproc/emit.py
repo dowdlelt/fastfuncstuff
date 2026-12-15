@@ -1701,6 +1701,8 @@ def _preflight(plan: Plan, bids_root: str | None = None) -> str:
         if on
     ]
     tools = [*_TOOLS, *dict.fromkeys(nl_tools)]
+    if opt.micare and _any_me(plan):
+        tools.append("ffs_micare")
     if opt.physio:
         tools = [*tools, "ffs_physio"]
     if _phase_on(plan):
@@ -4778,6 +4780,29 @@ def _phasereg_field_on(plan: Plan) -> bool:
     return bool(opt.phasereg and opt.phasereg_me == "field" and _phase_on(plan))
 
 
+def model_input(pr, opt, fmt="$FINAL_FMT"):
+    if opt.micare and opt.micare_mode == "clean" and pr.bold.is_multiecho:
+        return f"stage10.micare.{_frag(pr)}.desc-denoised_bold.nii{fmt}"
+    return f"stage10.final.{_frag(pr)}.nii{fmt}"
+
+
+def _stage_micare(plan):
+    if not plan.options.micare or not _any_me(plan):
+        return ""
+    extra = shlex.join(shlex.split(plan.options.micare_opts))
+    return f"""
+# Multi-echo ICA on the resampled echoes. Preserve the uncleaned optimal combination.
+for k in "${{RUN_KEYS[@]}}"; do
+  [ "${{NECHO[$k]:-1}}" -gt 1 ] || continue
+  pre="stage10.micare.${{FRAG[$k]}}."
+  if [ "$skip_final" -eq 1 ] && [ -f "${{pre}}desc-denoised_bold.nii$FINAL_FMT" ] && [ -s "${{pre}}rejected.1D" ] && [ -f "${{pre}}desc-tedana_metrics.tsv" ]; then continue; fi
+  ins=()
+  for e in $(seq 1 "${{NECHO[$k]}}"); do ins+=("stage10.final.${{FRAG[$k]}}.echo-$e.nii$FINAL_FMT"); done
+  ffs_micare -input "${{ins[@]}}" -tes ${{TES[$k]}} -prefix "$pre" -out_ext ".nii$FINAL_FMT" -device "$DEVICE" {extra}
+done
+"""
+
+
 def _final_me_combine(plan: Plan) -> str:
     """Optimal combination of each multi-echo run's per-echo finals into the run's own
     stage10.final name, which every later stage reads (ffs_t2smap: monoexponential
@@ -5799,7 +5824,7 @@ def _stage_stats(plan: Plan, bids_root: str | None) -> str:
     out.append(f'if [ "${{FFS_RUN_GLM:-{gate}}}" = "1" ]; then')
     out += _dofloss_sums(plan, tasks)
     for task, prs in tasks.items():
-        finals = " ".join(f'"stage10.final.{_frag(pr)}.nii$FINAL_FMT"' for pr in prs)
+        finals = " ".join(f'"{model_input(pr, opt)}"' for pr in prs)
         resolved = events_for_task(task, prs, bids_root, opt)
         # "stage12." or "stage12.blur6.noloco." — the token rides on the buckets,
         # not on the design, because -glm_blur does not change the xmat and
@@ -6010,7 +6035,7 @@ def _stage_hrftdv(plan: Plan, bids_root: str | None) -> str:
             continue
         spec = spec_path(task, opt)
         specs.append(spec)
-        finals = " ".join(f'"stage10.final.{_frag(pr)}.nii$FINAL_FMT"' for pr in prs)
+        finals = " ".join(f'"{model_input(pr, opt)}"' for pr in prs)
         stem = f"{d}/task-{task}"
         cmd = _ffs(
             "ffs_hrftdv",
@@ -6508,6 +6533,7 @@ def _pipeline_body(plan: Plan, bids_root: str | None, script_stem: str, header: 
         _stage_final(plan, script_stem),
         _stage_surface(plan, script_stem),
         _stage_masks(plan),
+        _stage_micare(plan),
         _stage_phasereg(plan, bids_root),
         _stage_stats(plan, bids_root),
         _stage_hrftdv(plan, bids_root),

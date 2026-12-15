@@ -250,6 +250,8 @@ def nuisance_specs(task: str, opt, runs=None) -> tuple[list, list[str]]:
             from fastfuncstuff.autoproc.emit import _frag
 
             for i, pr in enumerate(runs, 1):
+                if name == "micare" and not pr.bold.is_multiecho:
+                    continue
                 filename = entry["pattern"].replace("*task-{task}*", _frag(pr))
                 out.append(
                     NuisanceSpec(
@@ -409,7 +411,7 @@ def write_design_specs(
     re-generating the script is routine, and silently discarding an edited model
     would be the worst bug this tool could have.
     """
-    from fastfuncstuff.autoproc.emit import _frag
+    from fastfuncstuff.autoproc.emit import model_input
     from fastfuncstuff.design.spec import build_stub_spec, load_spec, write_spec
 
     opt = plan.options
@@ -462,7 +464,7 @@ def write_design_specs(
         round_onset, round_duration = round_modes(task, opt)
         try:
             spec, notes = build_stub_spec(
-                [Path(f"stage10.final.{_frag(pr)}.nii{opt.final_fmt}") for pr in prs],
+                [Path(model_input(pr, opt, opt.final_fmt)) for pr in prs],
                 scan_paths,
                 tr=trs.pop() if len(trs) == 1 else None,
                 n_timepoints_per_run=[_n_timepoints(pr, opt) for pr in prs],

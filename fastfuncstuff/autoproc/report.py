@@ -65,6 +65,7 @@ def describe(plan: Plan, root: str, work_dir: str) -> dict:
                     multiecho=pr.bold.is_multiecho,
                     transforms=list(reversed(pr.warp_chain)),
                     application_files=emit.chain_files(pr, ".nii" + so.fmt, so),
+                    model_input=str(folder / emit.model_input(pr, so, so.final_fmt)),
                     output=str(folder / f"stage10.final.{emit._frag(pr)}.nii{so.final_fmt}"),
                 )
             )
@@ -107,6 +108,7 @@ def describe(plan: Plan, root: str, work_dir: str) -> dict:
         surface_glm=opt.surface_glm,
         surface_blur_mm=opt.surface_glm_blur,
         slice_timing=opt.slicetiming_method,
+        micare=opt.micare_mode if opt.micare else "off",
         nordic=opt.want_nordic,
         physio=opt.physio,
         backends={k: getattr(opt, k + "_backend") for k in config.NL_STAGE_KEYS},
@@ -123,6 +125,8 @@ def summary(report: dict, view: str = "overview") -> str:
         f"Anatomy  {report['anatomy'] or '—'}  ·  {report['anat_method']}",
         f"Slice timing  {report['slice_timing']}  ·  NORDIC {report['nordic']}  ·  Physio {report['physio']}",
     ]
+    if report["micare"] != "off":
+        lines.append("MICARE  " + report["micare"])
     if report["surfaces"]:
         lines.append("Surfaces  " + ", ".join(report["surfaces"]))
     for family in report["families"]:

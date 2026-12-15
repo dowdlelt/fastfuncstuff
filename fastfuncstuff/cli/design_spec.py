@@ -738,6 +738,12 @@ def _resolve_nuisance_for_compile(
             run_idx = int(n.scope.split(":", 1)[1])
             if run_idx < 1 or run_idx > n_runs:
                 raise ValueError(f"nuisance '{n.label}': run {run_idx} out of range [1, {n_runs}]")
+            if n.label in ("micare", "denoise"):
+                from fastfuncstuff.design.spec import EMPTY_COMPONENTS
+
+                with Path(n.file or "").open() as source:
+                    if source.readline().strip() == EMPTY_COMPONENTS:
+                        continue
             out = _materialize_nuisance(
                 _trim_1d_for_compile(
                     Path(n.file or ""), [n_timepoints_per_run[run_idx - 1]], trim, tmpdir

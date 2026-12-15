@@ -262,6 +262,13 @@ DEFAULT_FINAL_INTERP = "wsinc5"
 #              with a warning (asking for locomoco PCs without locomoco).
 # ---------------------------------------------------------------------------
 GLM_ORTVEC: dict[str, dict[str, str]] = {
+    "micare": {
+        "pattern": "stage10.micare.*task-{task}*.rejected.1D",
+        "transform": "none",
+        "requires": "micare_nuisance",
+        "requires_hint": "-micare in regressors mode",
+        "note": "Rejected multi-echo ICA time courses, separately per run",
+    },
     "motion": {
         "pattern": "stage02.moco.*task-{task}*.motion.1D",
         "transform": "none",
