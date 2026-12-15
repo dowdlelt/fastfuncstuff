@@ -146,6 +146,16 @@ def hostset_dir(root: Path, path: str) -> Path:
     return p if p.is_absolute() else Path(root) / p
 
 
+def _excluded_ids(root: Path, check: str) -> set[int]:
+    """Units the main worklist has excluded: they leave the report from every host."""
+    db = sqlite3.connect(f"file:{Path(root) / 'worklist.sqlite'}?mode=ro", uri=True)
+    try:
+        q = "SELECT id FROM units WHERE check_name=? AND status='excluded'"
+        return {r[0] for r in db.execute(q, (check,))}
+    finally:
+        db.close()
+
+
 def worklist_files(root: Path) -> list[tuple[str, Path]]:
     """('local', main worklist) then every ingested host set, by its label."""
     root = Path(root)
@@ -371,8 +381,11 @@ def load_check(
     the check's own arguments, which the tool-code comparison cannot see; ``since_device``
     does the same for one ffs device's runs only."""
     runs, tims = [], []
+    dropped = _excluded_ids(root, check)
     for host, path in worklist_files(root):
         u, t = _read_db(path, check, host)
+        if not u.empty and dropped:  # host sets keep their own copy of a dropped unit
+            u, t = u[~u.unit_id.isin(dropped)], t[~t.unit_id.isin(dropped)]
         if not u.empty:
             runs.append(u)
             tims.append(t)

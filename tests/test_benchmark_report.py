@@ -559,3 +559,32 @@ def test_a_unit_queued_for_rerun_keeps_its_last_result(tmp_path):
     _, df, _ = load_check(root, "toy", include_stale=True)
     assert sorted(df.unit_id) == sorted(ids[:2])
     assert df.set_index("unit_id").rerunning.astype(bool).to_dict() == {ids[0]: True, ids[1]: False}
+
+
+def test_a_unit_excluded_locally_leaves_the_report_from_every_host(tmp_path):
+    """deconvolve 4546 was dropped here but stayed 'done' in two ingested host sets."""
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": s}, ["x"]) for s in ("01", "02")])
+    ids = [wl.claim_next()["id"] for _ in range(2)]
+    hs_dir = tmp_path / "hs"
+    hs = Worklist(hs_dir / "worklist.sqlite")
+    for uid in ids:
+        hs.db.execute(
+            "INSERT INTO units (id, check_name, dataset, unit_key, inputs, added_at)"
+            " VALUES (?, 'toy', 'dsA', ?, '[\"x\"]', ?)",
+            (uid, f'{{"sub": "{uid}"}}', time.time()),
+        )
+    hs.db.commit()
+    for _ in ids:
+        _run(hs, hs.claim_next()["id"], "sha00000", 0.2, "cpu", "AMD EPYC 9555 64-Core Processor")
+    hs.close()
+    wl.db.execute("UPDATE units SET status='excluded' WHERE id=?", (ids[0],))
+    wl.db.execute(
+        "INSERT INTO hostsets VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("abc", "epyc", str(hs_dir), "srv", "AMD EPYC 9555", 1, 0, time.time()),
+    )
+    wl.db.commit()
+    wl.close()
+    _, df, tim = load_check(root, "toy", include_stale=True)
+    assert list(df.unit_id) == [ids[1]] and set(tim.unit_id) == {ids[1]}
