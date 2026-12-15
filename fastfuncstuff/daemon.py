@@ -485,6 +485,15 @@ def _run_in_child(req: dict[str, Any], fds: list[int]) -> None:
         traceback.print_exc()
         rc = 1
     finally:
+        # os._exit skips multiprocessing's exit hook, so semaphores the tool made
+        # (tqdm's write lock) stay registered and the resource tracker warns about
+        # a "leak" on the client's stderr. Its finalizers skip the parent's objects.
+        try:
+            from multiprocessing import util as mp_util
+
+            getattr(mp_util, "_exit_function")()  # private, absent from typeshed
+        except Exception:
+            pass
         for stream in (sys.stdout, sys.stderr):
             try:
                 stream.flush()

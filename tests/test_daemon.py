@@ -127,6 +127,29 @@ def test_help_cold_vs_warm_identical(running_daemon: str, tool: str) -> None:
     assert warm.stderr == cold.stderr
 
 
+def test_warm_run_leaves_no_semaphore_warning(running_daemon: str, tmp_path: Path) -> None:
+    """A forked child exits through os._exit; tqdm's lock must still be released."""
+    dset = tmp_path / "bold.nii.gz"
+    _write_synth_4d(dset)
+    env_warm = dict(os.environ, FFS_DAEMON="1", FFS_DAEMON_SOCK=running_daemon)
+    res = subprocess.run(
+        [
+            _bin("ffs_moco"),
+            "-input",
+            str(dset),
+            "-prefix",
+            str(tmp_path / "mc.nii.gz"),
+            "-device",
+            "cpu,1",
+        ],
+        env=env_warm,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "leaked semaphore" not in res.stderr
+
+
 def test_cold_vs_warm_real_tools_parity(running_daemon: str, tmp_path: Path) -> None:
     """Warm fork-daemon runs match cold runs bit-for-bit across real CLI tools."""
     dset = tmp_path / "bold.nii.gz"
