@@ -21,7 +21,7 @@ dependencies = [
     # both directions. CUDA and CPU hosts are unaffected by this floor.
     "torch>=2.14; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "nibabel>=5.1",
-    "scipy>=1.10",
+    "scipy>=1.14",
     "matplotlib>=3.7",
     "tqdm>=4.65",
     "h5py>=3.8",
