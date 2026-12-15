@@ -4705,3 +4705,26 @@ def test_micare_per_run_and_zero_selected_components(tmp_path, monkeypatch):
     opt.micare_mode = "clean"
     assert "desc-denoised_bold" in model_input(plan.runs[0], opt)
     assert nuisance_specs("foo", opt, plan.runs) == ([], ["micare"])
+
+
+def test_rest_is_per_task_and_independent_of_glm():
+    from fastfuncstuff.autoproc.emit import _stage_rest
+
+    runs = [_run("01", task, "01") for task in ("rest", "resting", "motor")]
+    opt = Options(
+        rest_analysis=["ica", "fc"],
+        ica_blur=5,
+        fc_atlas=["two parcels.nii.gz"],
+        glm_ortvec=["motion", "motion_deriv"],
+        run_glm=False,
+        censor_motion=0.4,
+        device="cpu",
+    )
+    script = _stage_rest(build_plan(Subject("X", [Session("01", runs)]), opt))
+    assert "motor" not in script
+    assert script.count("ffs_ica ") == script.count("ffs_fc ") == 2
+    assert script.count("-do_blur 5") == 2
+    assert "-atlas 'two parcels.nii.gz'" in script
+    assert "-censor stage12.censor.task-rest.1D" in script
+    assert "motion_deriv:deriv 1" in script
+    subprocess.run(["bash", "-n"], input=script, text=True, check=True)

@@ -1701,6 +1701,11 @@ def _preflight(plan: Plan, bids_root: str | None = None) -> str:
         if on
     ]
     tools = [*_TOOLS, *dict.fromkeys(nl_tools)]
+    if opt.rest_analysis:
+        from .glm import rest_target, runs_by_task
+
+        if any(rest_target(opt, prs) for prs in runs_by_task(plan).values()):
+            tools.extend("ffs_" + key for key in opt.rest_analysis)
     if opt.micare and _any_me(plan):
         tools.append("ffs_micare")
     if opt.physio:
@@ -5771,6 +5776,60 @@ def _stage_phasereg(plan: Plan, bids_root: str | None = None) -> str:
     return "\n".join(out) + "\n"
 
 
+def _stage_rest(plan):
+    from .glm import nuisance_specs, rest_target, runs_by_task
+
+    opt = plan.options
+    if not opt.rest_analysis:
+        return ""
+    lines = []
+    for task, prs in runs_by_task(plan).items():
+        if not rest_target(opt, prs):
+            continue
+        inputs = " ".join(f'"{model_input(pr, opt)}"' for pr in prs)
+        shared = [f"-input {inputs}", '-device "$DEVICE"']
+        if opt.tr:
+            shared.append(f"-tr {opt.tr}")
+        if "fc" in opt.rest_analysis:
+            flags = list(shared)
+            if opt.fc_atlas:
+                flags.append("-atlas " + shlex.join(opt.fc_atlas))
+            if opt.fc_seed_1d:
+                flags.append("-seed_1D " + shlex.join(opt.fc_seed_1d))
+                if not opt.fc_atlas and not {"-wb_corr", "-wb_z"}.intersection(
+                    shlex.split(opt.fc_opts)
+                ):
+                    flags.append("-wb_z")
+            if _censoring_on(opt):
+                lines.append(_concat_censor(task, prs))
+                flags.append(f"-censor {_task_censor_path(task)}")
+            lines.append("fc_nuisance=()")
+            for n in nuisance_specs(task, opt, prs)[0]:
+                label = n.label + (":" + n.transform if n.transform != "none" else "")
+                run = n.scope.split(":")[1]
+                add = f"fc_nuisance+=(-ortvec_run {shlex.quote(n.file)} {label} {run})"
+                if n.label == "micare":
+                    from fastfuncstuff.design.spec import EMPTY_COMPONENTS
+
+                    add = f"if ! grep -Fxq {shlex.quote(EMPTY_COMPONENTS)} {shlex.quote(n.file)}; then {add}; fi"
+                lines.append(add)
+            flags.extend(
+                [
+                    '"${fc_nuisance[@]}"',
+                    f"-prefix stage12.fc.task-{task}",
+                    shlex.join(shlex.split(opt.fc_opts)),
+                ]
+            )
+            lines.append(_ffs("ffs_fc", flags, indent=""))
+        if "ica" in opt.rest_analysis:
+            flags = [*shared, f"-prefix stage12.ica.task-{task}"]
+            if opt.ica_blur:
+                flags.append(f"-do_blur {opt.ica_blur:g}")
+            flags.append(shlex.join(shlex.split(opt.ica_opts)))
+            lines.append(_ffs("ffs_ica", flags, indent=""))
+    return "\n".join(lines)
+
+
 def _stage_stats(plan: Plan, bids_root: str | None) -> str:
     """One GLM per task.
 
@@ -6535,6 +6594,7 @@ def _pipeline_body(plan: Plan, bids_root: str | None, script_stem: str, header: 
         _stage_masks(plan),
         _stage_micare(plan),
         _stage_phasereg(plan, bids_root),
+        _stage_rest(plan),
         _stage_stats(plan, bids_root),
         _stage_hrftdv(plan, bids_root),
         _stage_surface_stats(plan, bids_root),

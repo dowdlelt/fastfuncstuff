@@ -915,6 +915,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g.add_argument("-no_locomoco_events", action="store_true", help=argparse.SUPPRESS)
 
+    g = p.add_argument_group("Resting-state analysis")
+    g.add_argument(
+        "-rest_analysis",
+        nargs="+",
+        choices=["fc", "ica"],
+        help="Run FC and/or spatial ICA on resting tasks, independently of event GLMs.",
+    )
+    g.add_argument(
+        "-rest_tasks",
+        nargs="+",
+        default=["rest", "resting"],
+        help="Task labels routed to resting analyses (case insensitive).",
+    )
+    g.add_argument("-fc_atlas", nargs="+", help="Atlas or ROI masks on the final grid for ffs_fc.")
+    g.add_argument(
+        "-fc_seed_1D",
+        dest="fc_seed_1d",
+        nargs="+",
+        help="External seed series for ffs_fc. Seed alone requests whole-brain z maps.",
+    )
+    g.add_argument("-fc_opts", default="", help="Additional ffs_fc options.")
+    g.add_argument(
+        "-ica_blur",
+        type=float,
+        help="Spatial ICA smoothing FWHM in mm. Independent of GLM smoothing.",
+    )
+    g.add_argument(
+        "-ica_opts", default="", help="Additional ffs_ica options. Default ICA is run-wise."
+    )
     g = p.add_argument_group("Multi-echo ICA")
     g.add_argument(
         "-micare",
@@ -1824,6 +1853,20 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
     errors: list[str] = []
     warnings: list[str] = []
 
+    if "fc" in opt.rest_analysis and not (opt.fc_atlas or opt.fc_seed_1d):
+        errors.append("-rest_analysis fc needs -fc_atlas or -fc_seed_1d")
+    for path in opt.fc_atlas + opt.fc_seed_1d:
+        if not Path(path).is_file():
+            errors.append(f"FC input missing: {path}")
+    if opt.ica_blur is not None and opt.ica_blur <= 0:
+        errors.append("-ica_blur must be positive")
+    for key in opt.rest_analysis:
+        extra = getattr(opt, key + "_opts")
+        errors.extend(optcheck.check_opts(key, extra, module=key))
+        if any(
+            s.split("=")[0] in ("-input", "-prefix", "-device", "-cpu") for s in shlex.split(extra)
+        ):
+            errors.append(f"-{key}_opts cannot override inputs, prefix or device")
     # Typo in an override: catch it now, not when the script reaches that stage.
     # A nonlinear stage is checked against the engine that will actually run it.
     nl_module = {
@@ -2207,7 +2250,11 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
         errors.append("-censor_motion: the limit must be >= 0.")
     if opt.censor_outliers is not None and not 0.0 <= opt.censor_outliers <= 1.0:
         errors.append("-censor_outliers: the fraction must be in [0, 1].")
-    if (opt.censor_motion is not None or opt.censor_outliers is not None) and not opt.run_glm:
+    if (
+        (opt.censor_motion is not None or opt.censor_outliers is not None)
+        and not opt.run_glm
+        and "fc" not in opt.rest_analysis
+    ):
         warnings.append(
             "censoring is on but the GLM is not: the per-run censor files are written "
             "in stage02 and nothing in this script uses them."
@@ -3071,7 +3118,7 @@ _PATH_ARGS = (
     "ref_anat_inv2",
     "ref_anat_inv1",
 )
-_PATH_LIST_ARGS = ("anat", "ref_transforms", "events")
+_PATH_LIST_ARGS = ("anat", "ref_transforms", "events", "fc_atlas", "fc_seed_1d")
 
 
 def _absolutize_inputs(args) -> None:
@@ -3097,7 +3144,7 @@ def _absolutize_inputs(args) -> None:
 
 def _opt_flag_spellings() -> set[str]:
     """Both spellings of every ``-*_opts`` flag (stage overrides plus -glm_opts)."""
-    keys = (*config.STAGE_OPT_KEYS, "glm", "micare")
+    keys = (*config.STAGE_OPT_KEYS, "glm", "micare", "fc", "ica")
     return {f"-{k}_opts" for k in keys} | {f"-{k.replace('_', '-')}-opts" for k in keys}
 
 
@@ -3273,6 +3320,13 @@ def main(argv: list[str] | None = None) -> int:
     opt = Options(
         recipe=args.recipe,
         stage_overrides=overrides,
+        rest_analysis=list(dict.fromkeys(args.rest_analysis or [])),
+        rest_tasks=args.rest_tasks,
+        fc_atlas=args.fc_atlas or [],
+        fc_seed_1d=args.fc_seed_1d or [],
+        fc_opts=args.fc_opts,
+        ica_opts=args.ica_opts,
+        ica_blur=args.ica_blur,
         micare=args.micare,
         micare_mode=args.micare_mode,
         micare_opts=args.micare_opts,
@@ -3446,6 +3500,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ffs_autoproc: {exc}\nnothing written.", file=sys.stderr)
         return 1
     _report_families(plan)
+    if opt.rest_analysis:
+        from fastfuncstuff.autoproc.glm import rest_target, runs_by_task
+
+        if not any(rest_target(opt, prs) for prs in runs_by_task(plan).values()):
+            print(
+                "No selected task matches -rest_tasks. No resting analyses will run.",
+                file=sys.stderr,
+            )
 
     if args.show_plan or args.save_plan:
         import json

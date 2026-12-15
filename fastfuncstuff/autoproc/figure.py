@@ -154,6 +154,27 @@ def svg(report: dict) -> str:
             parts.append("</g>")
             y += 83
         for model in family["models"]:
+            if model["rest"]:
+                label(
+                    35,
+                    y + 16,
+                    model["task"] + "  ·  " + " + ".join(model["rest"]).upper(),
+                    15,
+                    GOLD,
+                    600,
+                )
+                if "fc" in model["rest"]:
+                    label(
+                        265,
+                        y + 16,
+                        "FC nuisance  /  "
+                        + shorten(", ".join(model["fc_nuisance"]) or "none", width=45),
+                        14,
+                        GOLD,
+                    )
+                if "ica" in model["rest"]:
+                    label(805, y + 16, f"ICA blur  /  {report['ica_blur_mm'] or 'off'}", 14, GOLD)
+                y += 29
             if model["state"] == "disabled" or model["state"].startswith("skipped"):
                 continue
             label(35, y + 16, model["task"] + "  ·  REML", 15, GOLD, 600)

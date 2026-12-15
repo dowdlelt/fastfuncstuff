@@ -34,6 +34,10 @@ def _model(task, runs, opt, root, folder):
             status = "saved for inspection"
         sources[key] = status
     return dict(
+        rest=opt.rest_analysis if glm.rest_target(opt, runs) else [],
+        fc_nuisance=list(dict.fromkeys(n.label for n in requested))
+        if "fc" in opt.rest_analysis and glm.rest_target(opt, runs)
+        else [],
         task=task,
         runs=len(runs),
         events=events,
@@ -108,6 +112,9 @@ def describe(plan: Plan, root: str, work_dir: str) -> dict:
         surface_glm=opt.surface_glm,
         surface_blur_mm=opt.surface_glm_blur,
         slice_timing=opt.slicetiming_method,
+        ica_blur_mm=opt.ica_blur,
+        fc_atlas=opt.fc_atlas,
+        fc_seed=opt.fc_seed_1d,
         micare=opt.micare_mode if opt.micare else "off",
         nordic=opt.want_nordic,
         physio=opt.physio,
@@ -150,6 +157,10 @@ def summary(report: dict, view: str = "overview") -> str:
                 for source, status in model["sources"].items():
                     if status not in ("off", "in design"):
                         lines.append(f"    {source:<16} {status}")
+                if "fc" in model["rest"]:
+                    lines.append("    FC nuisance  " + (", ".join(model["fc_nuisance"]) or "none"))
+                if "ica" in model["rest"]:
+                    lines.append(f"    ICA blur (mm)  {report['ica_blur_mm'] or 'off'}")
                 if view == "analysis":
                     lines.append("    " + model["design"])
                     lines.extend("    " + s for s in model["events"])

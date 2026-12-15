@@ -52,6 +52,14 @@ class Options:
             return config.nl_stage_opts(getattr(self, key + "_backend"), key)
         return config.DEFAULT_OPTS[key]
 
+    rest_analysis: list[str] = field(default_factory=list)
+    rest_tasks: list[str] = field(default_factory=lambda: ["rest", "resting"])
+    fc_atlas: list[str] = field(default_factory=list)
+    fc_seed_1d: list[str] = field(default_factory=list)
+    fc_opts: str = ""
+    ica_opts: str = ""
+    ica_blur: float | None = None
+
     micare: bool = False
     micare_mode: str = "regressors"
     micare_opts: str = ""

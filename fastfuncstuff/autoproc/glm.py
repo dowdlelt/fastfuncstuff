@@ -39,6 +39,18 @@ def spec_path(task: str, opt=None) -> str:
     return f"stage{STAGE_NUMBERS['design']:02d}.design.{tag}task-{task}.toml"
 
 
+def rest_target(opt, runs):
+    """Match original task entities even when the scanner split a task by acquisition."""
+    from .bids import parse_entities
+
+    names = {name.removeprefix("task-").casefold() for name in opt.rest_tasks}
+    return bool(opt.rest_analysis) and any(
+        p.bold.task.casefold() in names
+        or parse_entities(p.bold.mag_path.name).get("task", "").casefold() in names
+        for p in runs
+    )
+
+
 def runs_by_task(plan: Plan) -> dict[str, list[PlanRun]]:
     tasks: dict[str, list[PlanRun]] = {}
     for pr in plan.runs:
