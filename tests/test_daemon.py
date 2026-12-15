@@ -127,6 +127,22 @@ def test_help_cold_vs_warm_identical(running_daemon: str, tool: str) -> None:
     assert warm.stderr == cold.stderr
 
 
+def test_python_dash_m_launch_goes_through_the_daemon(running_daemon: str) -> None:
+    """The bench runs tools as `python -m fastfuncstuff.cli.X`; those must be served warm
+    (argv[0] is "-m" during the package import, not a script name) and print the same."""
+    from fastfuncstuff.daemon import query_daemon
+
+    cmd = [sys.executable, "-m", "fastfuncstuff.cli.util_tproject", "-help"]
+    env_warm = dict(os.environ, FFS_DAEMON="1", FFS_DAEMON_SOCK=running_daemon)
+    cold = subprocess.run(cmd, env=dict(os.environ, FFS_DAEMON="0"), capture_output=True, text=True)
+    before = (query_daemon("status", sock_path=running_daemon) or {})["requests"]
+    warm = subprocess.run(cmd, env=env_warm, capture_output=True, text=True)
+    after = (query_daemon("status", sock_path=running_daemon) or {})["requests"]
+    assert after == before + 1
+    assert warm.returncode == cold.returncode == 0
+    assert warm.stdout == cold.stdout
+
+
 def test_warm_run_leaves_no_semaphore_warning(running_daemon: str, tmp_path: Path) -> None:
     """A forked child exits through os._exit; tqdm's lock must still be released."""
     dset = tmp_path / "bold.nii.gz"
