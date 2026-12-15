@@ -32,7 +32,7 @@ from torch import Tensor
 
 from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.memory import compute_registration_candidate_batch_size, empty_device_cache
-from fastfuncstuff.utils import widest_float_dtype
+from fastfuncstuff.utils import cpu_if_mps, widest_float_dtype
 
 from . import cost_hist
 from .affine import (
@@ -125,8 +125,10 @@ class AffineAlignConfig:
     # blok cost) to cut per-iteration kernel-launch overhead. Also enabled by the
     # FFS_ALLINEATE_COMPILE=1 environment variable.
     compile: bool = False
-    # "auto" (default) picks per stage, see _pick_optimizer. "cmaes" = batched
-    # CMA-ES, "adam" = autograd + Adam, "pattern" = batched coordinate search.
+    # "auto" (default) picks per stage: COBYQA for single-pass (-onepass)
+    # subsampled alignment (matching AFNI's NEWUOA), CMA-ES / Adam for twopass
+    # (see _pick_optimizer). Explicit "cobyqa", "cmaes", "adam", "pattern" force
+    # that optimizer.
     optimizer: str = "auto"
 
     # Coarse search. Ranges mirror 3dAllineate's defaults: angle ±30°,
@@ -879,15 +881,21 @@ _CPU_MAX_COARSE_ROT_SAMPLES = 7
 _CPU_CMA_LAM = 8
 
 
-def _batch_is_free(device: torch.device) -> bool:
+def _batch_is_free(device: torch.device, interp: str = "linear") -> bool:
     """Whether scoring many candidates in one call costs about what one does.
 
     True on a GPU, where the refinement is launch-bound (B=1 and B=64 take the same
     wall time) -- the premise of the CMA-ES population, the coarse seed counts and
     the match-point floor. False on the CPU, where every candidate is paid for
     point by point: one candidate over 629k points is ~15 ms at any batch size.
+    Also False when a non-linear kernel routes ``separable_resample`` onto the CPU
+    (e.g. MPS), where inflating the batch dimension just multiplies CPU work.
     """
-    return device.type != "cpu"
+    if device.type == "cpu":
+        return False
+    if interp != "linear" and cpu_if_mps(device, "separable_resample").type == "cpu":
+        return False
+    return True
 
 
 def _build_sample_set(
@@ -1758,7 +1766,11 @@ def _coarse_search_joint(
         n_r = config.coarse_n_rot
     else:
         span = float(bounds[3, 1] - bounds[3, 0])
-        cap = _MAX_COARSE_ROT_SAMPLES if _batch_is_free(device) else _CPU_MAX_COARSE_ROT_SAMPLES
+        cap = (
+            _MAX_COARSE_ROT_SAMPLES
+            if _batch_is_free(device, ctx_c.interp)
+            else _CPU_MAX_COARSE_ROT_SAMPLES
+        )
         n_r = int(min(cap, max(3, round(span / max(config.coarse_step, 0.5)) + 1)))
     tax = [_axis(bounds[a, 0], bounds[a, 1], n_t) for a in range(3)]
     rax = [_axis(bounds[3 + a, 0], bounds[3 + a, 1], n_r) for a in range(3)]
@@ -2553,7 +2565,9 @@ def _refine_cmaes_batched(
         if popsize
         else int(_os.environ.get("FFS_CMA_LAM", "0"))
         or (
-            max(8, 4 + int(3 * math.log(max(n, 2))) + 8) if _batch_is_free(device) else _CPU_CMA_LAM
+            max(8, 4 + int(3 * math.log(max(n, 2))) + 8)
+            if _batch_is_free(device, config.interp)
+            else _CPU_CMA_LAM
         )
     )
     sigma_min = float(_os.environ.get("FFS_CMA_SMIN", sigma_min))
@@ -2644,7 +2658,7 @@ def _refine_cmaes_batched(
     # A stopped trial's samples are never read again (best_c/best_x only move while
     # it is alive), so on the CPU, where each candidate is paid for, they are not
     # scored. On a GPU they ride along for free and the batch shape stays fixed.
-    skip_dead = not _batch_is_free(device)
+    skip_dead = not _batch_is_free(device, config.interp)
 
     def _evaluate(cand_free: Tensor) -> Tensor:
         """(T, L, n) free-subspace points -> (T, L) costs, in one batched call."""
@@ -3260,6 +3274,100 @@ def _refine_powell(
     return params_phys, final_cost
 
 
+def _refine_cobyqa(
+    base: Tensor,
+    source: Tensor,
+    weight: Tensor | None,
+    init_params_phys: np.ndarray,
+    config: AffineAlignConfig,
+    ctx: CostContext,
+    voxdims: tuple[float, float, float],
+    bounds: np.ndarray,
+    device: torch.device,
+    verb: int = 1,
+    initial_tr_radius: float = 0.06,
+    final_tr_radius: float = 1e-4,
+    maxfev: int = 400,
+    desc: str = "COBYQA",
+    cost_fn=None,
+) -> tuple[np.ndarray, float]:
+    """Refine parameters with COBYQA (quadratic trust-region, Powell/NEWUOA family).
+
+    Builds a local quadratic surrogate in the normalized [0, 1] free subspace
+    using ``2*n + 1`` initial points and 1 evaluation per step, converging a
+    close-starting alignment in ~70-150 evaluations instead of ~2,000+ for
+    2-stage CMA-ES + Powell.
+    """
+    free_mask = _get_free_mask(config.dof)
+    nfree = int(free_mask.sum())
+
+    identity_norm = _normalize(_identity_physical(), bounds)
+    fixed_norm = identity_norm.copy()
+
+    init_norm = _normalize(init_params_phys, bounds)
+    x0 = np.clip(init_norm[free_mask], 0.0, 1.0)
+
+    counter = [0]
+    pbar = None
+    if tqdm is not None and verb >= 1:
+        pbar = tqdm(total=maxfev, desc=desc, file=sys.stderr, leave=True, ncols=80)
+
+    cobyqa_cost = _make_powell_cost(
+        base,
+        source,
+        weight,
+        ctx,
+        voxdims,
+        bounds,
+        free_mask,
+        fixed_norm,
+        device,
+        counter=counter,
+        pbar=pbar,
+        matrix_cost_fn=cost_fn,
+    )
+
+    param_bounds_01 = [(0.0, 1.0)] * nfree
+    start_cost = -cobyqa_cost(x0)
+
+    result = minimize(
+        cobyqa_cost,
+        x0,
+        method="COBYQA",
+        bounds=param_bounds_01,
+        options={
+            "maxfev": maxfev,
+            "initial_tr_radius": initial_tr_radius,
+            "final_tr_radius": final_tr_radius,
+        },
+    )
+
+    if pbar is not None:
+        pbar.close()
+
+    final_cost = -float(result.fun)
+    if not math.isfinite(final_cost) or final_cost < start_cost:
+        if verb >= 1:
+            print(
+                f"    {desc}: kept start (start={start_cost:.6f} "
+                f">= cobyqa={final_cost:.6f}, {counter[0]} evals)"
+            )
+        return init_params_phys.copy(), start_cost
+
+    full_norm = fixed_norm.copy()
+    full_norm[free_mask] = np.clip(result.x, 0.0, 1.0)
+    params_phys = _denormalize(full_norm, bounds)
+
+    if verb >= 1:
+        gain = final_cost - start_cost
+        print(
+            f"    {desc}: cost={final_cost:.6f} (start={start_cost:.6f}, "
+            f"gain={gain:+.2e}, {counter[0]} evals)"
+        )
+
+    return params_phys, final_cost
+
+
 # ---------------------------------------------------------------------------
 # Stage 3: Progressive refinement
 # ---------------------------------------------------------------------------
@@ -3419,6 +3527,106 @@ def _refine_progressive(
         if verb >= 1:
             side = "source" if reverse is not None else "base"
             print(f"  Slab evidence {source_peak:.4f}, refining on {side} points")
+
+    # Fast single-pass path for -onepass (or explicit -optimizer cobyqa):
+    # When the caller declares small motion (-onepass), there is no coarse
+    # multi-trial batch to amortize GPU launches across, so 2-stage CMA-ES +
+    # Powell spends ~2,000+ evaluations where a quadratic trust-region solver
+    # (COBYQA, Powell's NEWUOA successor) converges directly at full resolution
+    # in ~70-150 evaluations.
+    use_cobyqa = (
+        sample is not None
+        and (config.optimizer == "cobyqa" or (not config.twopass and config.optimizer == "auto"))
+        and (config.adam_iters_1x > 0 or config.powell_maxfev > 0)
+    )
+    if use_cobyqa:
+        candidates = trials + late
+        nfree = int(free_mask.sum())
+        if config.powell_maxfev > 0:
+            cobyqa_maxfev = max(config.powell_maxfev, 50 * nfree)
+        else:
+            cobyqa_maxfev = max(2 * nfree + 1, config.adam_iters_1x * 2)
+        if verb >= 1:
+            print(
+                f"  Full resolution ({base.shape}, {sample.idx_flat.numel()} pts, "
+                f"{len(candidates)} trials, cobyqa):"
+            )
+        trace = _cost_trace.get()
+        if trace is not None:
+            trace.set_stage(0, "COBYQA")
+        movie = _movie.get()
+        if movie is not None:
+            movie.stage("Full resolution")
+
+        batch_fn = _stage_cost(base, source, ctx.blokrad_mm, sample, ctx)
+
+        def single_fn(matrix: Tensor) -> Tensor:
+            return batch_fn(matrix[None])[0]
+
+        refined_c: list[tuple[float, np.ndarray]] = []
+        for ti, (_, p_init) in enumerate(candidates):
+            p_out, c_out = _refine_cobyqa(
+                base,
+                source,
+                weight,
+                p_init,
+                config,
+                ctx,
+                voxdims,
+                bounds,
+                device,
+                verb=verb,
+                initial_tr_radius=0.06,
+                final_tr_radius=1e-4,
+                maxfev=cobyqa_maxfev,
+                desc="COBYQA" if len(candidates) == 1 else f"COBYQA T{ti}",
+                cost_fn=single_fn,
+            )
+            refined_c.append((c_out, p_out))
+        refined_c.sort(key=lambda item: -item[0])
+        best_cost, best_params = refined_c[0]
+        if out_trials is not None:
+            out_trials.extend((c, p.copy()) for c, p in refined_c)
+        if movie is not None:
+            movie.capture(best_params, f"cobyqa  cost {best_cost:.6f}", pinned=True)
+
+        # +ZZ: drop combination terms and finish on pure lpc/lpa.
+        if ctx.micho is not None and ctx.micho_zfinal:
+            if verb >= 1:
+                print(f"    +ZZ: finishing on pure {ctx.name} (combination terms dropped)")
+            ctx.micho = None
+            if config.powell_maxfev > 0:
+                pure_batch = _stage_cost(base, source, ctx.blokrad_mm, sample, ctx)
+
+                def pure_single(matrix: Tensor) -> Tensor:
+                    return pure_batch(matrix[None])[0]
+
+                best_params, best_cost = _refine_cobyqa(
+                    base,
+                    source,
+                    weight,
+                    best_params,
+                    config,
+                    ctx,
+                    voxdims,
+                    bounds,
+                    device,
+                    verb=verb,
+                    initial_tr_radius=0.02,
+                    final_tr_radius=1e-4,
+                    maxfev=cobyqa_maxfev,
+                    desc="COBYQA +ZZ",
+                    cost_fn=pure_single,
+                )
+            else:
+                with torch.no_grad():
+                    _m = _p2m_fns()[0](
+                        torch.tensor(best_params, dtype=torch.float32, device=device)
+                    )
+                    _w = apply_affine_interp(source, _m, ctx.interp, base.shape, zero_outside=True)
+                    best_cost = float(_compute_cost(base, _w, weight, ctx, voxdims, matrix=_m))
+                    del _w
+        return best_params, best_cost
 
     # Stages: (sigma_vox, n_iters, lr, dedup_after). A blurred basin-widening
     # stage first (only when the volume is big enough for blurring to matter),
@@ -3809,6 +4017,7 @@ def _prepare_grid(
     save_automask_path: str | None = None,
     save_weight_path: str | None = None,
     force_cross_grid: bool = False,
+    keep_small_cmass: bool = False,
 ) -> _GridSetup:
     """Resample the source onto ``base``'s grid and build the cost machinery."""
     source_native = source_native.to(device)
@@ -3909,6 +4118,18 @@ def _prepare_grid(
         if verb >= 1:
             t = cmass_shift
             print(f"  Center-of-mass shift: dx={t[0]:.2f}, dy={t[1]:.2f}, dz={t[2]:.2f} voxels")
+        # On a matching grid, a sub-1.5-voxel cmass shift is already inside any
+        # fine optimizer's basin. Baking it into ``source_on_base`` via trilinear
+        # resampling adds double-interpolation blur (degrading EPI-to-EPI parity
+        # from 0.04 deg to ~0.3 deg) and triggers a redundant second _prepare_grid
+        # in _header_or_cmass_start. Leave source_native untouched instead.
+        if (
+            not cross_grid
+            and not keep_small_cmass
+            and config.force_start != "cmass"
+            and float(np.linalg.norm(cmass_shift)) < 1.5
+        ):
+            cmass_shift = np.zeros(3)
 
     g = grid_matrix if grid_matrix is not None else torch.eye(4, device=device)
     cmass_mat = torch.eye(4, device=device)
@@ -4678,6 +4899,7 @@ def _align(
         save_automask_path=None if full_to_work is not None else save_automask_path,
         save_weight_path=None if full_to_work is not None else save_weight_path,
         force_cross_grid=full_to_work is not None,
+        keep_small_cmass=save_cmass_path is not None,
     )
     with _deterministic_scatter():
         setup, config, other_start = _header_or_cmass_start(
