@@ -128,9 +128,27 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument(
         "-recipe",
         choices=sorted(config.RECIPES),
-        help="bare_bones | simple[_linear] | simple_nonlin | complete | extreme",
+        default="standard",
+        help="minimal | standard | thorough | extreme, or a legacy preset",
     )
 
+    for key in ("locomoco", "anat_nonlin", "xrun_nonlin", "xfmap_nonlin", "xses_nonlin"):
+        g.add_argument(
+            "-no_" + key,
+            dest=key,
+            action="store_false",
+            default=None,
+            help=f"Disable {key} even when requested by the recipe.",
+        )
+    for key in ("anat", "distortion", "glm"):
+        flag = "go_to_anat" if key == "anat" else "do_" + key
+        g.add_argument(
+            "-" + flag,
+            dest="no_" + key,
+            action="store_false",
+            default=None,
+            help=f"Enable {key} even for minimal processing.",
+        )
     g = p.add_argument_group("anatomical & reference space")
     g.add_argument(
         "-anat",
@@ -220,7 +238,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-anat_nonlin_method",
         "-anat-nonlin-method",
         choices=["segment", "register"],
-        default="segment",
+        default=None,
         help="segment (default): ffs_segment's PE-axis warp, driven by a tissue "
         "template (needs -tpm or -suma). register: the anat anchor registered to the "
         "anat by the -anat_nl_backend engine (default -nl_backend), in the anchor's "
@@ -1046,10 +1064,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="nuisance regressor sources for the GLM, by name ("
         + " | ".join(config.GLM_ORTVEC)
         + "). Each becomes one [[nuisance]] block in the design TOML. Pass names "
-        "to select exactly those; pass the flag with no names for the default "
+        "to select exactly those, or none to clear the set. Pass the flag with no names for the default "
         "set (" + " ".join(config.DEFAULT_GLM_ORTVEC) + "). A source whose stage "
         "is not in the pipeline is dropped (with a warning if you named it).",
     )
+    for edit in ("add", "remove"):
+        g.add_argument(
+            "-glm_ortvec_" + edit,
+            nargs="+",
+            action="extend",
+            choices=sorted(config.GLM_ORTVEC),
+            default=[],
+            help=f"{edit.capitalize()} nuisance sources after selection.",
+        )
     g.add_argument(
         "-glm_stim_vec",
         "-glm-stim-vec",
@@ -1377,8 +1404,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=_fmt_suffix,
         default=None,
         metavar="EXT",
-        help=f"compression for working intermediates → FMT (default: nii{config.DEFAULT_FMT}). "
-        "These are read many times, so .zst is fast; use nii.gz for portability.",
+        help=f"compression for working, final and GLM images (default: nii{config.DEFAULT_FMT}). "
+        "Override individual outputs with -final_format and -glm_format.",
     )
     g.add_argument(
         "-final_format",
@@ -1403,6 +1430,7 @@ def build_parser() -> argparse.ArgumentParser:
     for key in config.STAGE_OPT_KEYS:
         dashed = key.replace("_", "-")
         g.add_argument(f"-{key}_opts", f"-{dashed}-opts", metavar="STR", help=_opt_help(key))
+    p.set_defaults(no_anat=None, no_distortion=None)
     return p
 
 
@@ -2133,7 +2161,7 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
     # A regressor named explicitly but not produced by this pipeline is a real
     # mismatch worth saying out loud; the same entry coming from the default set
     # is dropped silently (config.GLM_ORTVEC[...]["requires"]).
-    for name in args.glm_ortvec or []:
+    for name in [*(args.glm_ortvec or []), *args.glm_ortvec_add]:
         entry = config.GLM_ORTVEC.get(name, {})
         req = entry.get("requires")
         if req and not getattr(opt, req, False):
@@ -2354,16 +2382,29 @@ def _resolve_glm_ortvec(args, recipe: dict) -> list[str]:
     exactly those. Unset falls back to the recipe. Unknown names are a hard
     error here rather than an empty glob buried in the script.
     """
-    if args.glm_ortvec is None:
-        names = list(recipe.get("glm_ortvec", []))
-    elif args.glm_ortvec == []:
-        names = list(config.DEFAULT_GLM_ORTVEC)
+    if args.glm_ortvec:
+        names = [] if args.glm_ortvec == ["none"] else list(args.glm_ortvec)
     else:
-        names = list(args.glm_ortvec)
-    # A set nobody spelled out is a default, and the default with -motsim on is
-    # MotSim in place of the parameters it was derived from.
-    if args.motsim is not None and not args.glm_ortvec:
-        names = config.apply_motsim_default(names)
+        names = list(
+            recipe.get("glm_ortvec", []) if args.glm_ortvec is None else config.DEFAULT_GLM_ORTVEC
+        )
+        if args.recipe in config.ADAPTIVE_RECIPES:
+            names = [name for name in names if name not in ("locomoco", "physio")]
+            locomoco = args.locomoco if args.locomoco is not None else recipe.get("locomoco")
+            if locomoco:
+                names.append("locomoco")
+            if args.physio and args.physio_mode != "clean":
+                names.append("physio")
+        if args.motsim is not None:
+            names = config.apply_motsim_default(names)
+    overlap = set(args.glm_ortvec_add).intersection(args.glm_ortvec_remove)
+    if overlap:
+        raise SystemExit(
+            "Cannot both add and remove nuisance sources: " + ", ".join(sorted(overlap))
+        )
+    names = [
+        n for n in dict.fromkeys(names + args.glm_ortvec_add) if n not in args.glm_ortvec_remove
+    ]
     unknown = [n for n in names if n not in config.GLM_ORTVEC]
     if unknown:
         raise SystemExit(
@@ -3066,20 +3107,10 @@ def main(argv: list[str] | None = None) -> int:
     def eff(argval, field, default=False):
         return argval if argval is not None else rget(field, default)
 
-    # Backend first, opt strings second: an unset -<stage>_nl_opts means "whatever
-    # this backend's baseline is", which is not knowable until the backend is. An
-    # explicit override still wins, so a user who passes both gets what they typed
-    # even where the two disagree.
     nl_backends = _resolve_nl_backends(args)
-    for key in config.NL_STAGE_KEYS:
-        if getattr(args, f"{key}_opts", None) is None:
-            config.DEFAULT_OPTS[key] = config.nl_stage_opts(nl_backends[f"{key}_backend"], key)
-
-    # per-stage opt overrides mutate the shared defaults for this run.
-    for key in config.STAGE_OPT_KEYS:
-        val = getattr(args, f"{key}_opts", None)
-        if val is not None:
-            config.DEFAULT_OPTS[key] = val
+    overrides = {
+        k: v for k in config.STAGE_OPT_KEYS if (v := getattr(args, k + "_opts")) is not None
+    }
 
     subject = scan_subject(
         args.bids_dir,
@@ -3124,8 +3155,22 @@ def main(argv: list[str] | None = None) -> int:
     if ref_note:
         print(ref_note, file=sys.stderr)
 
-    go_to_anat = False if args.no_anat else rget("go_to_anat", True)
-    anat_nonlin = eff(args.anat_nonlin, "anat_nonlin")
+    adaptive = args.recipe in config.ADAPTIVE_RECIPES
+    borrowed = bool(args.ref_file or args.grand_reference)
+    go_to_anat = rget("go_to_anat", True) if args.no_anat is None else not args.no_anat
+    if adaptive and args.no_anat is None and not (anat_path or borrowed):
+        if go_to_anat:
+            print("No anatomy found. Using EPI space.", file=sys.stderr)
+        go_to_anat = False
+    if args.anat_nonlin and not go_to_anat:
+        raise SystemExit("-anat_nonlin needs an anatomical target")
+    anat_nonlin = (
+        go_to_anat
+        and eff(args.anat_nonlin, "anat_nonlin")
+        and not (adaptive and borrowed and args.anat_nonlin is None)
+    )
+    automatic_method = args.anat_nonlin_method is None
+    args.anat_nonlin_method = args.anat_nonlin_method or "segment"
     mni_backend, mni_template = _resolve_mni(args)
     if args.do_mni:
         # The template and the engine are both resolved rather than typed by the
@@ -3153,8 +3198,16 @@ def main(argv: list[str] | None = None) -> int:
         fs_anat=fs_staged,
     )
 
+    if adaptive and anat_nonlin and automatic_method and not tpm and not borrowed:
+        args.anat_nonlin_method = "register"
+        print(
+            "No tissue priors. Using registration for nonlinear anatomical alignment.",
+            file=sys.stderr,
+        )
+
     opt = Options(
         recipe=args.recipe,
+        stage_overrides=overrides,
         want_nordic=eff(args.want_nordic, "want_nordic"),
         physio=eff(args.physio, "physio"),
         physio_mode=eff(args.physio_mode, "physio_mode", "nuisance"),
@@ -3182,7 +3235,9 @@ def main(argv: list[str] | None = None) -> int:
         tzero=float(args.tzero if args.tzero is not None else rget("tzero", 0.0)),
         slicetiming_file=args.slicetiming,
         tr=args.tr,
-        distortion=(False if args.no_distortion else rget("distortion", True)),
+        distortion=(
+            rget("distortion", True) if args.no_distortion is None else not args.no_distortion
+        ),
         run_glm=(False if args.no_glm else rget("run_glm", True)),
         glm_ortvec=_resolve_glm_ortvec(args, recipe),
         glm_stim_vec=[(lbl, path) for lbl, path in (args.glm_stim_vec or [])],
@@ -3289,7 +3344,7 @@ def main(argv: list[str] | None = None) -> int:
     opt.use_daemon = bool(args.use_daemon)
     # Output formats: keep the Options (config) default unless the user set one.
     if args.fmt is not None:
-        opt.fmt = args.fmt
+        opt.fmt = opt.final_fmt = opt.glm_fmt = args.fmt
     if args.final_fmt is not None:
         opt.final_fmt = args.final_fmt
     if args.glm_fmt is not None:

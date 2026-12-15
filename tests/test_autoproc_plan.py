@@ -755,7 +755,7 @@ def test_output_format_flags_map_to_fmt_vars():
 
     # Defaults unchanged when the flags are absent.
     d = write_script(build_plan(subj, Options(go_to_anat=True)), "wd", bids_root="/bids")
-    assert "\nFMT=.zst " in d and "\nFINAL_FMT=.gz " in d and "\nGLM_FMT=.gz " in d
+    assert "\nFMT=.gz " in d and "\nFINAL_FMT=.gz " in d and "\nGLM_FMT=.gz " in d
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
@@ -4366,7 +4366,7 @@ def test_xrun_method_moco_stacks_each_anchors_runs_into_one_call():
     assert "ffs_allineate -batch" not in stage
     assert 'ffs_moco -stack "$base" "${xsrc[@]}" -stack_matrices "${xmat[@]}"' in stage
     assert 'XSTK_MAT["$base"]+="${xstem}.aff12.1D"' in stage
-    assert "ffs_formwarp -batch" in stage  # the nonlinear refinement still follows
+    assert "ffs_optiwarp -force demons -batch" in stage  # the nonlinear refinement still follows
     default = write_script(build_plan(subj, Options()), "wd", bids_root="/bids")
     assert "-stack_matrices" not in default and "ffs_allineate -batch" in default
     if shutil.which("bash"):
@@ -4620,3 +4620,64 @@ def test_inherited_sidecar_is_written_where_tools_can_read_it(tmp_path):
     assert write_merged_sidecars(plan, tmp_path / "wd") == 1
     written = tmp_path / "wd" / "sidecars" / "sub-X_ses-01_task-foo_run-1_bold.json"
     assert __import__("json").loads(written.read_text()) == merged
+
+
+@pytest.mark.parametrize(
+    ("recipe", "flags", "expected"),
+    [
+        ("standard", [], ["motion"]),
+        ("minimal", ["-locomoco"], ["motion", "locomoco"]),
+        ("thorough", [], ["motion", "motion_deriv"]),
+        ("extreme", ["-no_locomoco", "-glm_ortvec_remove", "motion_deriv"], ["motion"]),
+        ("extreme", ["-glm_ortvec", "none"], []),
+        ("thorough", ["-motsim", "-glm_ortvec", "motion"], ["motion"]),
+        ("standard", ["-motsim", "-glm_ortvec_add", "motion_deriv"], ["motsim", "motion_deriv"]),
+    ],
+)
+def test_recipe_preview_matches_written_design(tmp_path, recipe, flags, expected):
+    import json
+
+    from fastfuncstuff.cli.autoproc import main
+    from fastfuncstuff.design.spec import load_spec
+
+    _bids_with_events(tmp_path)
+    dest = tmp_path / "plan.json"
+    out = tmp_path / "proc.sh"
+    args = [
+        "-bids_dir",
+        str(tmp_path),
+        "-subject",
+        "ME1",
+        "-device",
+        "cpu",
+        "-out",
+        str(out),
+        "-work_dir",
+        str(tmp_path / "work"),
+        "-save_plan",
+        str(dest),
+        "-format",
+        "zst",
+        "-glm_format",
+        "nii",
+        *flags,
+    ]
+    if recipe != "standard":
+        args += ["-recipe", recipe]
+    assert main(args) == 0
+    data = json.loads(dest.read_text())
+    assert data["recipe"] == recipe
+    assert data["formats"] == ["nii.zst", "nii.zst", "nii"]
+    assert data["space"] == "EPI"
+    model = data["families"][0]["models"][0]
+    assert model["nuisance"] == expected
+    spec = load_spec(model["design"])
+    assert [(n.label, n.scope) for n in spec.nuisance] == [
+        (name, f"run:{i}") for name in expected for i in [1, 2]
+    ]
+    for n in spec.nuisance:
+        assert f"task-floc.run-0{n.scope[-1]}" in n.file
+    script = out.read_text()
+    assert ("ffs_optiwarp -force demons -batch" in script) == (recipe in ("thorough", "extreme"))
+    if recipe == "thorough":
+        assert "-total_sigma 0.5 -update_sigma 0.6" in script

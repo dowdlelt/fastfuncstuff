@@ -230,7 +230,7 @@ def cut_event_warnings(task: str, runs_events: list, opt) -> list[str]:
     return out
 
 
-def nuisance_specs(task: str, opt) -> tuple[list, list[str]]:
+def nuisance_specs(task: str, opt, runs=None) -> tuple[list, list[str]]:
     """``([NuisanceSpec], [skipped_name])`` for the named sources in
     ``opt.glm_ortvec``. A source whose ``requires`` option is off is skipped —
     asking for locomoco PCs without locomoco should not produce a glob that
@@ -243,6 +243,22 @@ def nuisance_specs(task: str, opt) -> tuple[list, list[str]]:
         req = entry.get("requires")
         if req and not getattr(opt, req, False):
             skipped.append(name)
+            continue
+        if runs is not None:
+            # Session-local run numbers can repeat, and task-A* also matches
+            # task-AB. Pin each file to the actual concatenation order.
+            from fastfuncstuff.autoproc.emit import _frag
+
+            for i, pr in enumerate(runs, 1):
+                filename = entry["pattern"].replace("*task-{task}*", _frag(pr))
+                out.append(
+                    NuisanceSpec(
+                        label=name,
+                        scope=f"run:{i}",
+                        file=filename,
+                        transform=entry.get("transform", "none"),
+                    )
+                )
             continue
         out.append(
             NuisanceSpec(
@@ -304,7 +320,7 @@ def _n_timepoints(pr: PlanRun, opt) -> int:
     return min(n_tp, cut) if cut is not None else n_tp
 
 
-def _kept_status(dest: Path, task: str, opt) -> str:
+def _kept_status(dest: Path, task: str, opt, runs) -> str:
     """Status for a TOML left in place: a warning when it is not what was asked for."""
     from fastfuncstuff.design.spec import load_spec, parse_contrasts_text
 
@@ -313,7 +329,7 @@ def _kept_status(dest: Path, task: str, opt) -> str:
     except (OSError, ValueError):
         return "kept"
     problems = []
-    if kept.nuisance != nuisance_specs(task, opt)[0]:
+    if kept.nuisance != nuisance_specs(task, opt, runs)[0]:
         problems.append("its nuisance regressors differ from the requested model")
     requested = opt.event_filters.get(task, [])
     if [f.describe() for f in kept.meta.event_filters] != [f.describe() for f in requested]:
@@ -422,7 +438,7 @@ def write_design_specs(
             continue
 
         if dest.exists() and not opt.glm_spec_overwrite:
-            rows.append((task, str(dest), _kept_status(dest, task, opt)))
+            rows.append((task, str(dest), _kept_status(dest, task, opt, prs)))
             continue
 
         # Scan the copies under work_dir, but record the work-dir-relative name:
@@ -440,7 +456,7 @@ def write_design_specs(
         # -TR wins over the sidecar: for a 3D acquisition the header value is the
         # per-partition time, and the design must be sampled at the volume TR.
         trs = {opt.tr} if opt.tr is not None else {pr.bold.tr for pr in prs if pr.bold.tr}
-        nuisance, _skipped = nuisance_specs(task, opt)
+        nuisance, _skipped = nuisance_specs(task, opt, prs)
         stim_vecs = stim_vec_specs(task, opt)
         event_cols, _warn = resolve_event_cols(task, scan_paths, opt)
         round_onset, round_duration = round_modes(task, opt)

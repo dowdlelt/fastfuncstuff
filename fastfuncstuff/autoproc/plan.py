@@ -43,6 +43,15 @@ class Options:
     """
 
     recipe: str | None = None  # named preset (for the header/provenance only)
+    stage_overrides: dict[str, str] = field(default_factory=dict)
+
+    def stage_opts(self, key: str) -> str:
+        if key in self.stage_overrides:
+            return self.stage_overrides[key]
+        if key in config.NL_STAGE_KEYS:
+            return config.nl_stage_opts(getattr(self, key + "_backend"), key)
+        return config.DEFAULT_OPTS[key]
+
     want_nordic: bool = False
     # Data-derived physio (ffs_physio) from the raw slices. Single-echo 2-D.
     physio: bool = False

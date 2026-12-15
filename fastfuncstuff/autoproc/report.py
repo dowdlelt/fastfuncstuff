@@ -15,12 +15,12 @@ def _model(task, runs, opt, root, folder):
     state = "new design" if events else "skipped (no events)"
     if not opt.run_glm:
         state = "disabled"
-    requested, skipped = glm.nuisance_specs(task, opt)
+    requested, skipped = glm.nuisance_specs(task, opt, runs)
     selected = requested if events and opt.run_glm else []
     if selected is requested and path.is_file() and not opt.glm_spec_overwrite:
         selected = load_spec(path).nuisance
-        state = glm._kept_status(path, task, opt)
-    names = [s.label for s in selected]
+        state = glm._kept_status(path, task, opt, runs)
+    names = list(dict.fromkeys(s.label for s in selected))
     sources = {}
     for key, entry in config.GLM_ORTVEC.items():
         required = entry.get("requires")
@@ -100,7 +100,7 @@ def describe(plan: Plan, root: str, work_dir: str) -> dict:
         nordic=opt.want_nordic,
         physio=opt.physio,
         backends={k: getattr(opt, k + "_backend") for k in config.NL_STAGE_KEYS},
-        stage_options=dict(config.DEFAULT_OPTS),
+        stage_options={k: opt.stage_opts(k) for k in config.STAGE_OPT_KEYS},
         families=families,
     )
 

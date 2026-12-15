@@ -159,7 +159,8 @@ NL_STAGE_KEYS: tuple[str, ...] = (
     "ref_anat_nl",
     "xfam_nl",
 )
-DEFAULT_NL_BACKEND = "formwarp"
+DEFAULT_NL_BACKEND = "optiwarp_demons"
+_FORMWARP_OPTS = {key: DEFAULT_OPTS[key] for key in NL_STAGE_KEYS}
 
 
 def nl_backends() -> tuple[str, ...]:
@@ -179,14 +180,6 @@ def nl_command(backend: str) -> str:
     return " ".join([BACKENDS[backend].command, *BACKEND_FIXED_ARGS.get(backend, [])])
 
 
-# Baseline op string per backend for the nonlinear stages. Deliberately NOT the
-# settings any tuning run measured: those belong in `-<stage>_opts` (or, once
-# they have earned it, in the engine's own defaults via tunespec.PRESETS), and
-# baking a measured number in here would make it a default nobody could see they
-# were relying on. What IS here is the pipeline's own opinion, the same one the
-# formwarp string states: judge on lpa (same modality, same brain) and resample
-# the final image sharply, because these means feed the grandmean and a soft
-# kernel compounds down the chain.
 NL_BACKEND_OPTS: dict[str, str] = {
     "optiwarp_demons": "-metric lpa -final_interp wsinc5",
     "optiwarp_lk": "-metric lpa -final_interp wsinc5",
@@ -198,9 +191,18 @@ NL_BACKEND_OPTS: dict[str, str] = {
 
 def nl_stage_opts(backend: str, stage: str) -> str:
     """The default op string for one nonlinear stage under one backend."""
-    if backend == DEFAULT_NL_BACKEND:
-        return DEFAULT_OPTS[stage]
+    if backend == "formwarp":
+        return _FORMWARP_OPTS[stage]
+    if backend == "optiwarp_demons" and stage in ("xrun_nl", "xfmap_nl", "xses_nl"):
+        return (
+            NL_BACKEND_OPTS[backend]
+            + " -total_sigma 0.5 -update_sigma 0.6 -max_step 1.6 -conv_window 2 -conv_thresh 6e-6"
+        )
     return NL_BACKEND_OPTS[backend]
+
+
+for _stage in NL_STAGE_KEYS:
+    DEFAULT_OPTS[_stage] = nl_stage_opts(DEFAULT_NL_BACKEND, _stage)
 
 
 # Stages exposed as ``-<key>_opts`` on the CLI, in pipeline order. Anything in
@@ -210,11 +212,10 @@ def nl_stage_opts(backend: str, stage: str) -> str:
 # the output grid the rest of the chain assumes, so they are not free knobs.
 STAGE_OPT_KEYS: tuple[str, ...] = tuple(DEFAULT_OPTS)
 
-# Working / final / GLM output extensions. Intermediates default to zstd (read
-# many times, big); final timeseries to gzip (portability); GLM to gzip.
+# Working / final / GLM output extensions. Gzip is portable across tools.
 # Compression suffix appended AFTER ".nii" in filenames (templates are "...nii$FMT"):
 # ".zst" → .nii.zst, ".gz" → .nii.gz, "" → .nii.
-DEFAULT_FMT = ".zst"
+DEFAULT_FMT = ".gz"
 DEFAULT_FINAL_FMT = ".gz"
 DEFAULT_GLM_FMT = ".gz"
 
@@ -366,17 +367,38 @@ RECIPES: dict[str, dict] = {
         "run_glm": True,
     },
 }
+RECIPES["legacy_extreme"] = RECIPES["extreme"]
+RECIPES["minimal"] = {**RECIPES["bare_bones"], "glm_ortvec": ["motion"]}
+RECIPES["standard"] = {**RECIPES["simple"], "anat_nonlin": True, "glm_ortvec": ["motion"]}
+RECIPES["thorough"] = {
+    **RECIPES["standard"],
+    "xrun_nonlin": True,
+    "xfmap_nonlin": True,
+    "xses_nonlin": True,
+    "glm_ortvec": ["motion", "motion_deriv"],
+}
+RECIPES["extreme"] = {
+    **RECIPES["thorough"],
+    "locomoco": True,
+    "glm_ortvec": ["motion", "motion_deriv", "locomoco"],
+}
+ADAPTIVE_RECIPES = ("minimal", "standard", "thorough", "extreme")
+
 # simple_linear is a spelling alias of simple.
 RECIPES["simple_linear"] = RECIPES["simple"]
 
 # One-line, stage-wise summary of each recipe (shown in --help). Order matters.
 RECIPE_SUMMARY: dict[str, str] = {
+    "minimal": "EPI space, motion correction and rigid alignment. GLM with motion.",
+    "standard": "Default. Add slice timing, fieldmap correction and nonlinear anatomical alignment when available.",
+    "thorough": "Add nonlinear run, fieldmap group and session alignment, plus motion derivatives.",
+    "extreme": "Add locomoco and its nuisance PCs to thorough.",
     "bare_bones": "moco (→sbref/first vol) + GLM, in EPI space. No slice-timing, distortion, or anat. Fast.",
     "simple": "slice-timing (if present) + distortion (if fmaps) + moco + cross-run align + LINEAR anat + GLM.",
     "simple_linear": "alias of simple.",
     "simple_nonlin": "= simple, plus nonlinear cross-run refinement.",
     "complete": "= simple_nonlin, plus NONLINEAR anat (ffs_segment; needs -anat/-suma and a TPM, or -suma).",
-    "extreme": "= complete, plus locomoco (residual NL motion); GLM nuisance = motion + "
+    "legacy_extreme": "= complete, plus locomoco (residual NL motion); GLM nuisance = motion + "
     "motion deriv + locomoco warp-PCs.",
 }
 
