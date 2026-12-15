@@ -482,7 +482,7 @@ class GlmsingleCheck(Check):
         stem = ffs / "single"
         # One call, as GLMsingle is one call; its stage times come from ffs_single's own
         # timings file, the total is the command's wall time (process start included).
-        t_all = timed([sys.executable, "-m", "fastfuncstuff.cli.single", *common, "-prefix",
+        t_all = timed(["ffs_single", *common, "-prefix",
                        str(stem), "-device", device], work, log, timeout_s=self.timeout_s)  # fmt: skip
         st = json.loads(Path(f"{stem}_timings.json").read_text())
         d0, th = device.split(",")[0], ffs_threads(device)

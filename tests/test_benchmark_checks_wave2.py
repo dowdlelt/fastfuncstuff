@@ -56,7 +56,7 @@ def test_fwhm_parsers_and_ffs_only_run(tmp_path, monkeypatch):
     def fake_timed(cmd, cwd, log, **kw):
         cmds.append(list(cmd))
         prog = cmd[0]
-        if "fastfuncstuff.cli.util_tproject" in cmd:  # the residual prep
+        if "ffs_util_tproject" in cmd:  # the residual prep
             out = cmd[cmd.index("-prefix") + 1]
             nib.save(nib.Nifti1Image(np.ones((6, 6, 6, 24), np.float32), np.eye(4)), out)
             mask = cmd[cmd.index("-save_mask") + 1]

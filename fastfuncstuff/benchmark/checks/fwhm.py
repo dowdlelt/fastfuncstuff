@@ -47,7 +47,6 @@ def prepare_residuals(
     3dAutomask + 3dcalc + 3dDeconvolve + 3dTcat. Both sides of the check read it, so
     the residual route is not part of the comparison.
     """
-    import sys
 
     import nibabel as nib
 
@@ -88,7 +87,7 @@ def prepare_residuals(
         resid_kind = "rest_polort"
     try:
         timed(
-            [sys.executable, "-m", "fastfuncstuff.cli.util_tproject",
+            ["ffs_util_tproject",
              "-input", f"{image}[0..{n_use - 1}]", "-tr", f"{float(tr):g}",
              "-automask", "-save_mask", str(mask), "-scale", "-polort", "auto", *design,
              "-device", "cpu", "-prefix", str(resid), "-quiet"],

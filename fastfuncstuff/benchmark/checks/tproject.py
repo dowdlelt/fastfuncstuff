@@ -17,7 +17,6 @@ differs from 3dTproject on purpose.
 from __future__ import annotations
 
 import math
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -164,9 +163,8 @@ class TprojectCheck(Check):
             res.artifacts += [(ref_out, "regenerable"), (ref_dir / "fit.timing.json", "keep")]
             res.provenance["ref"] = {"tool": "3dTproject", "version": afni_version("3dTproject")}
 
-        # python -m, not the console script: hosts get the tool on `git pull` alone.
         t_ffs = timed(
-            [sys.executable, "-m", "fastfuncstuff.cli.util_tproject", "-input", src,
+            ["ffs_util_tproject", "-input", src,
              "-mask", str(mask), "-tr", f"{tr:g}", "-polort", str(polort),
              "-passband", *band, "-prefix", str(ffs_out), "-device", device, "-quiet"],
             work, log, timeout_s=self.timeout_s,
@@ -176,7 +174,7 @@ class TprojectCheck(Check):
         afni_out = ffs_dir / "clean_afni.nii.gz"
         if self.with_reference:  # the parity arm: 3dTproject's own (damped) arithmetic
             timed(
-                [sys.executable, "-m", "fastfuncstuff.cli.util_tproject", "-input", src,
+                ["ffs_util_tproject", "-input", src,
                  "-mask", str(mask), "-tr", f"{tr:g}", "-polort", str(polort),
                  "-passband", *band, "-recipe", "afni", "-prefix", str(afni_out),
                  "-device", device, "-quiet"],
