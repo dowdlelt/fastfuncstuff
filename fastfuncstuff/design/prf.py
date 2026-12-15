@@ -1041,6 +1041,43 @@ def _occupied_line_groups(
     return plan
 
 
+def _interval_line_plan(run: _ApertureRun):
+    """Each occupied line as ``(frame, row, first, stop, value)`` arrays, or ``None``.
+
+    ``None`` unless every non-empty (frame, row) line is a single run of one
+    value: a bar inside a circle is, a checkerboard or graded contrast is not.
+    Built once per run on the CPU.
+    """
+    key = ("interval",)
+    if key in run.line_plans:
+        return run.line_plans[key]
+    block = run.frames.detach().cpu()
+    occupied = block != 0
+    lines = torch.nonzero(occupied.any(dim=1)).squeeze(1)
+    plan = None
+    if lines.numel():
+        width = block.shape[1]
+        columns = torch.arange(width)
+        sub = occupied[lines]
+        first = torch.where(sub, columns, width).amin(dim=1)
+        stop = torch.where(sub, columns, -1).amax(dim=1) + 1
+        values = block[lines, first]
+        inside = (columns >= first.view(-1, 1)) & (columns < stop.view(-1, 1))
+        if bool((block[lines] == torch.where(inside, values.view(-1, 1), 0)).all()):
+            plan = tuple(
+                t.contiguous().numpy()
+                for t in (
+                    lines // run.rows,
+                    lines % run.rows,
+                    first,
+                    stop,
+                    values.to(torch.float64),
+                )
+            )
+    run.line_plans[key] = plan
+    return plan
+
+
 def _contract_occupied_lines(
     run: _ApertureRun, frames: slice, flat_profiles: torch.Tensor
 ) -> torch.Tensor:
@@ -1230,6 +1267,15 @@ def _separable_drives(
                 assert sum_mat is not None
                 outputs.append(sum_mat @ prod)
         return outputs
+
+    if column_profiles.dtype == torch.float64 and column_profiles.device.type == "cpu":
+        # The CPU polish's hot path: two running-sum lookups per line instead of the
+        # GEMM, 5x faster on ds003787's bars (processing/numba_kernels.py).
+        intervals = _interval_line_plan(run)
+        if intervals is not None:
+            from fastfuncstuff.processing.numba_kernels import interval_drives_cpu
+
+            return interval_drives_cpu(intervals, run.n_frames, column_profiles, list(row_weights))
 
     flat_profiles = column_profiles.reshape(n_profiles * n_voxels, n_columns)
     outputs = [column_profiles.new_empty((run.n_frames, n_voxels)) for _ in row_weights]

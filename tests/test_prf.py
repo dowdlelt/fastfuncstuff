@@ -3901,3 +3901,95 @@ def test_float64_drives_skip_empty_lines_without_changing_them(kind):
         # weights cancel, so the yardstick is each output's own scale: ~1e-15 seen.
         scale = expected.abs().max().item()
         torch.testing.assert_close(drive, expected, rtol=0, atol=1e-13 * scale)
+
+
+def _clipped_bar_run(rows=24, columns=24, n_frames=30):
+    """Bars inside a disk, like ds003787's: one run of 1s per line, but not rank 1."""
+    from fastfuncstuff.design.prf import _compress_aperture_runs
+
+    r = torch.arange(rows, dtype=torch.float64).view(-1, 1) - (rows - 1) / 2
+    c = torch.arange(columns, dtype=torch.float64).view(1, -1) - (columns - 1) / 2
+    disk = r.square() + c.square() <= (min(rows, columns) / 2) ** 2
+    frames = []
+    for t in range(n_frames):
+        angle = torch.tensor(t * 0.7)
+        across = r * torch.cos(angle) + c * torch.sin(angle)
+        bar = (across - (t % 9 - 4) * 2).abs() <= 2
+        frames.append((bar & disk).to(torch.float64).reshape(-1))
+    return _compress_aperture_runs([torch.stack(frames)], (rows, columns))[0]
+
+
+def test_interval_drives_match_the_contraction_on_clipped_bars():
+    from fastfuncstuff.design.prf import (
+        _interval_line_plan,
+        _lowrank_frame_plan,
+        _separable_drives,
+        _separable_gaussian,
+    )
+
+    run = _clipped_bar_run()
+    assert _lowrank_frame_plan(run) is None  # so the interval path, not low rank, runs
+    assert _interval_line_plan(run) is not None
+    generator = torch.Generator().manual_seed(6)
+    parameters = torch.stack(
+        [
+            torch.rand(40, generator=generator, dtype=torch.float64) * 30 - 3,
+            torch.rand(40, generator=generator, dtype=torch.float64) * 30 - 3,
+            torch.rand(40, generator=generator, dtype=torch.float64) * 4 + 0.5,
+            torch.rand(40, generator=generator, dtype=torch.float64),
+        ],
+        dim=1,
+    )
+    row_delta, column_delta, row_profile, column_profile, _, _ = _separable_gaussian(
+        parameters, (24, 24)
+    )
+    column_profiles = torch.stack([column_profile, column_profile * column_delta])
+    row_weights = [(row_profile, 0), (row_profile * row_delta, 0), (row_profile, 1)]
+    got = _separable_drives(run, column_profiles, row_weights)
+    pixels = run.frames.view(run.n_frames, 24, 24)
+    for drive, (row_weight, j) in zip(got, row_weights, strict=True):
+        expected = torch.einsum("frc,vr,vc->fv", pixels, row_weight, column_profiles[j])
+        scale = expected.abs().max().item()
+        torch.testing.assert_close(drive, expected, rtol=0, atol=1e-13 * scale)
+
+
+def test_interval_drives_keep_the_far_tail_relative():
+    """What the float64 polish is for: drive^n ~ 1 at small n for any drive that has
+    not underflowed, so a 1e-150 drive must come out as 1e-150. Taken as a difference
+    of running sums from the end nearer the pRF, the screen-edge values (~1e-70 here)
+    swamp it and it comes out as 0; from the far end it keeps full relative precision."""
+    import math
+
+    from fastfuncstuff.design.prf import _separable_drives, _separable_gaussian
+
+    run = _clipped_bar_run()
+    # on the screen's middle row, far off the right and the left edge
+    parameters = torch.tensor(
+        [[11.5, 50.0, 1.5, 0.01], [11.5, -27.0, 1.5, 0.01]], dtype=torch.float64
+    )
+    _, _, row_profile, column_profile, _, _ = _separable_gaussian(parameters, (24, 24))
+    (drive,) = _separable_drives(run, column_profile.unsqueeze(0), [(row_profile, 0)])
+    pixels = run.frames.view(run.n_frames, 24, 24).numpy()
+    weights, profiles = row_profile.numpy(), column_profile.numpy()
+    checked = 0
+    for v in (0, 1):
+        for f in range(run.n_frames):
+            terms = (pixels[f] * weights[v][:, None] * profiles[v][None, :]).ravel()
+            truth = math.fsum(terms)
+            if truth == 0:
+                continue
+            assert abs(drive[f, v].item() - truth) <= 1e-12 * truth
+            checked += 1
+    assert checked > 20
+
+
+def test_interval_plan_refuses_gapped_or_graded_lines():
+    from fastfuncstuff.design.prf import _compress_aperture_runs, _interval_line_plan
+
+    gapped = torch.zeros(2, 6, 6, dtype=torch.float64)
+    gapped[0, 2, [1, 2, 4]] = 1.0
+    graded = torch.zeros(2, 6, 6, dtype=torch.float64)
+    graded[0, 2, 1:4] = torch.tensor([1.0, 0.5, 1.0])
+    for frames in (gapped, graded):
+        run = _compress_aperture_runs([frames.reshape(2, -1)], (6, 6))[0]
+        assert _interval_line_plan(run) is None

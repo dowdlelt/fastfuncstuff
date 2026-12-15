@@ -6209,3 +6209,93 @@ def flow_hs_cpu(
             d3[2],
         )
     return torch.from_numpy(d3[0]), torch.from_numpy(d3[1]), torch.from_numpy(d3[2])
+
+
+# ---------------------------------------------------------------------------
+# pRF: separable drives of interval apertures, CPU float64
+# ---------------------------------------------------------------------------
+# A binary bar clipped by a circle sets one contiguous run of equal pixels per frame
+# row, so a row meets a voxel's column profile as a difference of two running sums:
+# two lookups instead of the 100-column GEMM. The float64 polish exists for the
+# Gaussian's far tail, so the difference is taken from whichever end has the smaller
+# running |sum|: a tail segment then never subtracts two peak-sized numbers, and the
+# error stays a few ULPs of the segment's own |terms| (as in the GEMM).
+
+
+@njit(parallel=True, cache=True)
+def _interval_drives_kernel(
+    profiles, weights, weight_profile, frame_of, row_of, first, stop, vals, out
+):
+    # profiles (k, V, C); weights (n, V, rows); out (n, V, n_frames), zeroed
+    k, n_voxels, n_columns = profiles.shape
+    n_weights = weights.shape[0]
+    n_lines = frame_of.shape[0]
+    for v in prange(n_voxels):  # ty: ignore[not-iterable]
+        left = np.empty((k, n_columns + 1))
+        right = np.empty((k, n_columns + 1))
+        left_mag = np.empty((k, n_columns + 1))
+        right_mag = np.empty((k, n_columns + 1))
+        for j in range(k):
+            s = 0.0
+            m = 0.0
+            left[j, 0] = 0.0
+            left_mag[j, 0] = 0.0
+            for c in range(n_columns):
+                p = profiles[j, v, c]
+                s += p
+                m += abs(p)
+                left[j, c + 1] = s
+                left_mag[j, c + 1] = m
+            s = 0.0
+            m = 0.0
+            right[j, n_columns] = 0.0
+            right_mag[j, n_columns] = 0.0
+            for c in range(n_columns - 1, -1, -1):
+                p = profiles[j, v, c]
+                s += p
+                m += abs(p)
+                right[j, c] = s
+                right_mag[j, c] = m
+        segment = np.empty(k)
+        for line in range(n_lines):
+            a = first[line]
+            b = stop[line]
+            for j in range(k):
+                if left_mag[j, b] <= right_mag[j, a]:
+                    segment[j] = (left[j, b] - left[j, a]) * vals[line]
+                else:
+                    segment[j] = (right[j, a] - right[j, b]) * vals[line]
+            f = frame_of[line]
+            r = row_of[line]
+            for i in range(n_weights):
+                out[i, v, f] += weights[i, v, r] * segment[weight_profile[i]]
+
+
+def interval_drives_cpu(
+    plan: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    n_frames: int,
+    column_profiles: Tensor,
+    row_weights: list[tuple[Tensor, int]],
+) -> list[Tensor]:
+    """``(n_frames, voxels)`` drives per ``(row_weight, profile)`` pair, float64 CPU.
+
+    ``plan`` is ``(frame, row, first column, stop column, value)`` per occupied line,
+    each line one constant run (``prf._interval_line_plan``)."""
+    frame_of, row_of, first, stop, vals = plan
+    profiles = column_profiles.detach().contiguous().numpy()
+    weights = np.stack([w.detach().contiguous().numpy() for w, _ in row_weights])
+    weight_profile = np.array([j for _, j in row_weights], dtype=np.int64)
+    out = np.zeros((len(row_weights), profiles.shape[1], n_frames))
+    _with_threads(
+        _interval_drives_kernel,
+        profiles,
+        weights,
+        weight_profile,
+        frame_of,
+        row_of,
+        first,
+        stop,
+        vals,
+        out,
+    )
+    return [torch.from_numpy(np.ascontiguousarray(o.T)) for o in out]
