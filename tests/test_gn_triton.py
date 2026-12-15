@@ -26,6 +26,11 @@ gn_normal_eqs_triton = triton_mod.gn_normal_eqs_triton
         (53, 1024, 2, 10, True, False),  # two directions, padded column tile
         (4096, 729, 3, 10, True, False),  # a fine level: many patches, few voxels
         (1, 65536, 3, 10, True, False),  # level 0: one patch, the whole grid
+        (500, 343, 1, 4, True, False),  # locomoco's ME polish: 4 columns, no tl.dot
+        (500, 343, 2, 4, True, False),  # and its two-axis form
+        # one direction of a cubic (64 columns) on a 4096+ voxel patch: the 128-voxel
+        # dot block asked for 165 KiB of shared memory and switched the kernel off.
+        (4, 4913, 1, 64, True, False),
         # full quintic (81 columns, a 128-wide tile): -lev0 afni's last level-0 basis.
         # It overflowed shared memory, and the failure switched the kernel off for
         # every later level of the run.

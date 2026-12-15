@@ -151,9 +151,15 @@ def gn_normal_eqs_triton(
     # A 128-wide tile (more than 64 columns: cubic and the quintics at level 0) has
     # tl.dot operands of block_v x 128 floats; at block_v 128 with the default
     # pipelining that is 320 KiB of shared memory, over every consumer GPU's limit.
-    # Narrow voxel blocks and no pipelining fit it.
+    # Narrow voxel blocks and no pipelining fit it. A 64-wide tile at 128 voxels
+    # still asked for 165 KiB, so it stops at 32.
     wide = ncol_pad > 64
-    block_v = (16 if ncol_pad > 128 else 32) if wide else (64 if v < 4096 else 128)
+    if wide:
+        block_v = 16 if ncol_pad > 128 else 32
+    elif v < 4096:
+        block_v = 64
+    else:
+        block_v = 128 if ncol_pad < 64 else 32
     n_split = max(1, min(triton.cdiv(v, block_v), triton.cdiv(_TARGET_PROGRAMS, b)))
 
     h_part = torch.zeros((b, n_split, ncol_pad, ncol_pad), device=g.device, dtype=torch.float32)
