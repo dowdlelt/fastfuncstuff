@@ -2604,3 +2604,194 @@ def test_inverse_rescue_keeps_distinct_correlation_leaders():
     # wasting a slot on a duplicate or letting the joint score evict both.
     assert selected.tolist() == [5, 0, 4, 3]
     assert score == 7
+
+
+def test_batch_is_free_respects_cpu_routed_non_linear_interp(monkeypatch):
+    import fastfuncstuff.processing.allineate as al
+
+    assert al._batch_is_free(torch.device("cpu"), "linear") is False
+    assert al._batch_is_free(torch.device("cpu"), "cubic") is False
+
+    fake_mps = torch.device("mps")
+    monkeypatch.setattr(
+        al,
+        "cpu_if_mps",
+        lambda dev, op: (
+            torch.device("cpu") if dev.type == "mps" and op == "separable_resample" else dev
+        ),
+    )
+    assert al._batch_is_free(fake_mps, "linear") is True
+    assert al._batch_is_free(fake_mps, "cubic") is False
+    assert al._batch_is_free(fake_mps, "wsinc5") is False
+
+
+def test_onepass_uses_cobyqa_by_default_and_honours_explicit_optimizer(monkeypatch):
+    import fastfuncstuff.processing.allineate as al
+
+    g = torch.Generator().manual_seed(11)
+    base = torch.rand(24, 24, 24, generator=g)
+    source = base.clone()
+    dims = (2.0, 2.0, 2.0)
+    ctx = CostContext(name="lpa", blokrad_mm=8.0)
+    sample = al._build_sample_set(base, None, dims, 1.0, ctx.bloktype, DEV)
+    assert sample is not None
+
+    called: list[str] = []
+    orig_cobyqa = al._refine_cobyqa
+    orig_cmaes = al._refine_cmaes_batched
+
+    def spy_cobyqa(*args, **kwargs):
+        called.append("cobyqa")
+        return orig_cobyqa(*args, **kwargs)
+
+    def spy_cmaes(*args, **kwargs):
+        called.append("cmaes")
+        return orig_cmaes(*args, **kwargs)
+
+    monkeypatch.setattr(al, "_refine_cobyqa", spy_cobyqa)
+    monkeypatch.setattr(al, "_refine_cmaes_batched", spy_cmaes)
+
+    # -onepass with optimizer="auto" -> COBYQA
+    cfg_auto = AffineAlignConfig(
+        device="cpu",
+        dof="rigid",
+        cost="lpa",
+        twopass=False,
+        optimizer="auto",
+        adam_iters_1x=10,
+        powell_maxfev=0,
+        verb=0,
+    )
+    al._refine_progressive(
+        base,
+        source,
+        None,
+        [al._identity_physical()],
+        cfg_auto,
+        ctx,
+        dims,
+        _compute_param_bounds(base.shape),
+        DEV,
+        verb=0,
+        sample=sample,
+        skip_blur=True,
+    )
+    # the solve, then 3dAllineate's restart from its converged point
+    assert called == ["cobyqa", "cobyqa"]
+
+    # Explicit -optimizer cmaes must override the -onepass COBYQA default
+    called.clear()
+    cfg_cmaes = AffineAlignConfig(
+        device="cpu",
+        dof="rigid",
+        cost="lpa",
+        twopass=False,
+        optimizer="cmaes",
+        adam_iters_1x=2,
+        powell_maxfev=0,
+        verb=0,
+    )
+    al._refine_progressive(
+        base,
+        source,
+        None,
+        [al._identity_physical()],
+        cfg_cmaes,
+        ctx,
+        dims,
+        _compute_param_bounds(base.shape),
+        DEV,
+        verb=0,
+        sample=sample,
+        skip_blur=True,
+    )
+    assert called == ["cmaes"]
+
+
+def test_small_same_grid_cmass_skips_pre_resample_blur():
+    from fastfuncstuff.processing.allineate import _prepare_grid
+
+    # Two identical-grid spheres shifted by 0.6 voxels (< 1.5 vox): under -onepass,
+    # _prepare_grid should skip baking the sub-voxel shift into source_opt so
+    # source_native is not blurred by double trilinear interpolation. The default
+    # two-pass search keeps its cmass start.
+    base = _sphere_volume((24, 24, 24), center=(12.0, 12.0, 12.0), radius=6)
+    source = _sphere_volume((24, 24, 24), center=(12.6, 12.0, 12.0), radius=6)
+    cfg = AffineAlignConfig(
+        device="cpu",
+        dof="rigid",
+        cost="lpa",
+        cmass=True,
+        autocrop=False,
+        autoweight=False,
+        twopass=False,
+        verb=0,
+    )
+    setup = _prepare_grid(base, None, source, None, cfg, DEV, 0)
+    assert np.allclose(setup.cmass_shift, 0.0)
+    assert torch.equal(setup.source_opt, source)
+
+    from dataclasses import replace
+
+    setup_two = _prepare_grid(base, None, source, None, replace(cfg, twopass=True), DEV, 0)
+    assert float(np.linalg.norm(setup_two.cmass_shift)) > 0.3
+
+    # Larger shift (>= 1.5 voxels) still applies cmass normally.
+    source_far = _sphere_volume((24, 24, 24), center=(15.0, 12.0, 12.0), radius=6)
+    setup_far = _prepare_grid(base, None, source_far, None, cfg, DEV, 0)
+    assert float(np.linalg.norm(setup_far.cmass_shift)) >= 2.0
+
+
+def test_save_cmass_preserves_fit_and_reports_skipped_shift(tmp_path):
+    from fastfuncstuff.processing.io import load_image
+
+    base = _sphere_volume((24, 24, 24), center=(12, 12, 12), radius=6)
+    source = torch.roll(base, 1, dims=2)
+    cfg = AffineAlignConfig(
+        device="cpu",
+        cost="ls",
+        twopass=False,
+        autocrop=False,
+        autoweight=False,
+        adam_iters_1x=0,
+        adam_iters_2x=0,
+        powell_maxfev=0,
+        final_interp="linear",
+        verb=0,
+    )
+    path = tmp_path / "cmass.nii"
+    expected = allineate(base, source, cfg)
+    actual = allineate(base, source, cfg, save_cmass_path=str(path))
+    torch.testing.assert_close(actual, expected)
+    saved, _ = load_image(path, device=DEV)
+    torch.testing.assert_close(saved, base, atol=1e-5, rtol=0)
+    torch.testing.assert_close(actual[1], source, atol=1e-5, rtol=0)
+
+
+def test_explicit_cobyqa_recovers_full_grid_shift(monkeypatch):
+    import fastfuncstuff.processing.allineate as al
+
+    def unexpected_adam(*args, **kwargs):
+        pytest.fail("explicit COBYQA fell through to Adam")
+
+    monkeypatch.setattr(al, "_refine_adam_normalized", unexpected_adam)
+    base = torch.zeros(20, 20, 20)
+    base[4:16, 4:16, 4:16] = torch.rand(12, 12, 12, generator=torch.Generator().manual_seed(7))
+    source = torch.roll(base, 1, dims=2)
+    cfg = AffineAlignConfig(
+        device="cpu",
+        dof="rigid",
+        cost="ls",
+        optimizer="cobyqa",
+        twopass=False,
+        cmass=False,
+        autocrop=False,
+        autoweight=False,
+        powell_maxfev=0,
+        final_interp="linear",
+        verb=0,
+    )
+    matrix, _ = allineate(base, source, cfg)
+    expected = torch.eye(4)
+    expected[0, 3] = 1
+    torch.testing.assert_close(matrix, expected, atol=0.03, rtol=0)
