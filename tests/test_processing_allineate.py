@@ -2676,7 +2676,8 @@ def test_onepass_uses_cobyqa_by_default_and_honours_explicit_optimizer(monkeypat
         sample=sample,
         skip_blur=True,
     )
-    assert called == ["cobyqa"]
+    # the solve, then 3dAllineate's restart from its converged point
+    assert called == ["cobyqa", "cobyqa"]
 
     # Explicit -optimizer cmaes must override the -onepass COBYQA default
     called.clear()
@@ -2710,9 +2711,10 @@ def test_onepass_uses_cobyqa_by_default_and_honours_explicit_optimizer(monkeypat
 def test_small_same_grid_cmass_skips_pre_resample_blur():
     from fastfuncstuff.processing.allineate import _prepare_grid
 
-    # Two identical-grid spheres shifted by 0.6 voxels (< 1.5 vox): _prepare_grid
-    # should skip baking the sub-voxel shift into source_opt so source_native is
-    # not blurred by double trilinear interpolation.
+    # Two identical-grid spheres shifted by 0.6 voxels (< 1.5 vox): under -onepass,
+    # _prepare_grid should skip baking the sub-voxel shift into source_opt so
+    # source_native is not blurred by double trilinear interpolation. The default
+    # two-pass search keeps its cmass start.
     base = _sphere_volume((24, 24, 24), center=(12.0, 12.0, 12.0), radius=6)
     source = _sphere_volume((24, 24, 24), center=(12.6, 12.0, 12.0), radius=6)
     cfg = AffineAlignConfig(
@@ -2722,11 +2724,17 @@ def test_small_same_grid_cmass_skips_pre_resample_blur():
         cmass=True,
         autocrop=False,
         autoweight=False,
+        twopass=False,
         verb=0,
     )
     setup = _prepare_grid(base, None, source, None, cfg, DEV, 0)
     assert np.allclose(setup.cmass_shift, 0.0)
     assert torch.equal(setup.source_opt, source)
+
+    from dataclasses import replace
+
+    setup_two = _prepare_grid(base, None, source, None, replace(cfg, twopass=True), DEV, 0)
+    assert float(np.linalg.norm(setup_two.cmass_shift)) > 0.3
 
     # Larger shift (>= 1.5 voxels) still applies cmass normally.
     source_far = _sphere_volume((24, 24, 24), center=(15.0, 12.0, 12.0), radius=6)

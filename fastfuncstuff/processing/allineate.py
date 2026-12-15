@@ -3585,6 +3585,28 @@ def _refine_progressive(
                 desc="COBYQA" if len(candidates) == 1 else f"COBYQA T{ti}",
                 cost_fn=single_fn,
             )
+            # 3dAllineate restarts its final NEWUOA from the converged point with a fresh
+            # 0.0666 trust region (3dAllineate.c, the "Finalish" refinal pass, on by
+            # default): a trust-region model that collapsed early gets rebuilt. One solve
+            # alone stopped short on a crossalign pair, 0.54 deg from 3dAllineate.
+            # _refine_cobyqa keeps its start when it cannot improve on it.
+            p_out, c_out = _refine_cobyqa(
+                base,
+                source,
+                weight,
+                p_out,
+                config,
+                ctx,
+                voxdims,
+                bounds,
+                device,
+                verb=verb,
+                initial_tr_radius=0.0666,
+                final_tr_radius=1e-4,
+                maxfev=cobyqa_maxfev,
+                desc="COBYQA restart" if len(candidates) == 1 else f"COBYQA restart T{ti}",
+                cost_fn=single_fn,
+            )
             refined_c.append((c_out, p_out))
         refined_c.sort(key=lambda item: -item[0])
         best_cost, best_params = refined_c[0]
@@ -4126,6 +4148,7 @@ def _prepare_grid(
     # pre-resample to avoid double interpolation on nearly aligned grids.
     if (
         not cross_grid
+        and not config.twopass
         and config.cmass_direct is None
         and config.force_start != "cmass"
         and float(np.linalg.norm(cmass_shift)) < 1.5
