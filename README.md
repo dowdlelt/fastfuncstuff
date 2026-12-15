@@ -75,11 +75,17 @@ It needs the `zstd` / `pzstd` (preferred - gets you parallel  deflate) programs 
 ## What I'm very happy with
 
 ### ffs_autoproc
-Its like afni_proc.py - but a slightly different focus. Here, I wanted a tool that you can point at a BIDS or BIDS-like (BIDS-lite?) dataset, and it will write out the entire processing script. Sure, there are still many many options, but this gets you an entire, editable script very quick. And if you were worried about slow python, I attempt to reduce that by batching - so if 100 runs are going to go through motion correction, we loop, in python (rather than looping over ffs_moco calls). 
 
-Still a WIP, but supports xrun and xses linear and nonlinear alignment, multiple fieldmaps per session, nonlinear motion correction, automatic event file reading, and several other features. 
+Preview a BIDS subject, then generate a readable, resumable processing script.
+Start with `standard` or use `thorough` for nonlinear alignment across runs,
+fieldmap groups and sessions.
 
-Intermeidates can use nii.zst for speed, but the GLM can write out nii.gz for compatability. 
+```bash
+ffs_autoproc -bids_dir DATA -subject 01 -recipe thorough -show_plan -save_plan plan.html
+```
+
+See the [recipe guide](docs/autoproc_plan.md) for the effort levels, project
+TOML, nuisance regressors, output formats and optional analyses.
 
 ### ffs_nwarp
 One of the things I am most happy with is `ffs_nwarp` which is a near drop in replacment for AFNI's `3dNwarpApply` - produces near identical output, with wsinc5 interp (though permits negative values, `-no_neg` to avoid) but about 50x faster. As the world is sometimes kind - it will work with AFNI derived `_WARP` files as well as ANTs warps. (Or calculate your own with `ffs_qwarp` or `ffs_formwarp`).

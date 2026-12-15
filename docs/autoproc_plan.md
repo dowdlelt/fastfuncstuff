@@ -1,133 +1,108 @@
-# ffs_autoproc recipe and planning design
+# Planning a subject with ffs_autoproc
 
-This is a target design. See [the recipe registry](../fastfuncstuff/autoproc/config.py)
-and `ffs_autoproc -help` for current behaviour.
+```bash
+ffs_autoproc -bids_dir DATA -subject 01 -recipe thorough -show_plan -save_plan plan.html
+```
 
-## What users choose
+Open the standalone HTML to trace the scan through registration and modeling.
+Use `-show_plan registration` to check references and `-show_plan analysis` to
+check task eligibility and regressors. Use a `.svg` or `.json` suffix for a
+figure or machine-readable report. Preview writes only the requested export.
+Omit `-show_plan` to generate the script and designs. Add `-exec` to run it.
+The generated QC report links to the plan.
 
-Start with `standard`. Use `thorough` to refine alignment between acquisitions
-and `extreme` to also correct residual motion within runs. Keep the same tuned
-settings for each enabled operation across recipes. Extra iterations need
-evidence of benefit.
+## Choose effort
 
-| Recipe | Spatial processing | Default GLM nuisance |
+| Recipe | Spatial processing | Default GLM nuisance per run |
 |---|---|---|
-| minimal | Two-pass rigid motion correction, rigid run and session alignment in EPI space | Motion |
-| standard | Minimal plus available slice timing, fieldmap correction, rigid fieldmap group alignment and anatomical alignment | Motion |
-| thorough | Standard plus nonlinear cross-run, cross-fieldmap and cross-session refinement | Motion and derivatives |
-| extreme | Thorough plus locomoco | Motion, derivatives and locomoco PCs |
+| minimal | Two-pass rigid motion correction and rigid run/session alignment in EPI space | Six motion parameters |
+| standard (default) | Adds available slice timing, fieldmap correction and anatomical alignment | Motion |
+| thorough | Adds nonlinear refinement across runs, fieldmap groups and sessions | Motion and derivatives |
+| extreme | Adds locomoco within runs | Motion, derivatives and locomoco PCs |
 
-All levels retain QC, automatic multi-echo combination and a per-task GLM
-when the design is available. Leave smoothing off. Allow positive and negative
-overrides for each recipe switch, including locomoco at any level.
+All four keep QC, automatic multi-echo combination and task GLMs where eligible.
+None requests smoothing, MNI, surface fits or extra analyses. Override individual
+settings, for example `-recipe thorough -no_xrun_nonlin` or
+`-recipe standard -locomoco`. Use `-no_anat`, `-no_distortion` or `-no_glm` to
+drop a stage. The corresponding switches are `-go_to_anat`, `-do_distortion`
+and `-do_glm`.
 
-Use the existing planner's reference and acquisition-family rules. A single
-run can still align to a fieldmap anchor. A single session never needs an
-inter-session warp. A second task alone never calls for a second alignment
-pipeline. Resolve analysis eligibility separately for each task within each
-pipeline. Report partial event coverage before emitting a command that expects
-a missing design.
-
-Use EPI space when anatomy is absent. With anatomy, prefer nonlinear EPI
-alignment where supported from standard upwards. Show the method and inputs.
-Prefer segmentation with subject priors. Validate registration as a fallback
-when priors are unavailable. Explain automatic fallbacks and fail early on
-impossible explicit requests. Treat ordinary T1w inputs as heads
-(`-anat_skull yes`), preserve already stripped FreeSurfer/SUMA brains and
-honour `-anat_skull no` for user-supplied brains.
-
-## Shared stage settings
-
-- Keep `-workhard` for blip correction whenever used. Preserve GRE fieldmap
-  conditioning and the separate MEDIC route.
-- Keep rigid LPA, source automask, autoweight and wsinc5 for cross-run
-  alignment. Retain `-smallrange` between fieldmap groups.
-- Default the selectable nonlinear registration backend to `optiwarp_demons`.
-  Keep the MNI preset and segmentation independent. Keep explicit formwarp
-  settings available. Start with the following shared cross-run and
-  cross-fieldmap tuning and benchmark its use across sessions.
-
-```text
--metric lpa -final_interp wsinc5 -total_sigma 0.5 -update_sigma 0.6 -max_step 1.6 -conv_window 2 -conv_thresh 6e-6
-```
-
-Default all pipeline-controlled NIfTI outputs to gzip. A single `-format zst`
-selects zstd throughout, including final series and statistics. Keep explicit
-`-final_format` and `-glm_format` exceptions. Preserve uncompressed `nii`
-as an explicit choice. Audit hard-coded suffixes in producers, consumers,
-restart checks, QC and borrowed references together. Keep external inputs,
-surface formats and tool-mandated filenames distinct.
-
-## What goes into a model
-
-For each task show every candidate nuisance source, whether it is available,
-what produces it, whether the fit uses it and why. Distinguish files saved
-for inspection from columns derived during design compilation.
-
-| Source | Automatic rule |
+| Inputs | What to expect |
 |---|---|
-| Motion | Include the six parameters per run |
-| Motion derivatives | Derive within each run for thorough and extreme |
-| MotSim | When requested, replace motion and derivatives in the automatic set |
-| Locomoco PCs | Include when locomoco runs, even by explicit override |
-| Physio | Include when requested in nuisance mode |
-| MICARE | Include rejected component time courses when requested in regressor mode |
-| GLMdenoise | Include selected noise PCs when requested and eligible |
+| One run | Motion correction still applies. The run can align to a fieldmap anchor. No second session means no session alignment. |
+| Several runs | Runs share references within compatible acquisition families. Nonlinear refinement only applies to alignment steps that exist. |
+| Several tasks | A task change alone does not split registration. Models are per task within each pipeline. Check event coverage before fitting, especially partial coverage. A task without events can still be preprocessed. |
+| Different acquisition grids | Check each family separately in the plan. A reversed phase-encoding direction alone does not guarantee a usable pair. |
+| No anatomy | Automatic recipes fall back to EPI space. Explicit anatomical requirements need a target. |
+| T1w available | Standard and above prefer nonlinear alignment, using segmentation with priors or registration without them. Ordinary heads default to `-anat_skull yes` and need SynthStrip. Use `-anat_skull no` for a stripped input. Recognized stripped reconstructions keep their brain handling. |
 
-An explicit `-glm_ortvec` list wins. Support `none` for an empty list and
-`-glm_ortvec_add` and `-glm_ortvec_remove` for incremental edits. Apply edits
-after resolving the selection. Reject contradictory edits. Report unavailable
-sources and never silently reintroduce a removed source.
+Blip correction uses `-workhard`. Rigid cross-run alignment uses LPA, source
+automasking, autoweighting and wsinc5. Cross-fieldmap alignment also uses
+`-smallrange`. The default selectable nonlinear backend is `optiwarp_demons`.
+MNI and segmentation have their own settings. For custom tuning, inspect
+the [stage defaults](../fastfuncstuff/autoproc/config.py) and use e.g.
+`-xrun_opts` or `-xfmap_nl_opts`.
 
-Example for `-recipe thorough -motsim -glm_ortvec motion`
+NIfTI intermediates, final series and statistics default to gzip.
+`-format zst` sets all three. Override individual groups with `-final_format`
+or `-glm_format`. Tool-specific auxiliary files and surface formats can differ.
+For older scripts, `bare_bones`, `simple`, `simple_linear`, `simple_nonlin`,
+`complete` and `legacy_extreme` retain the older stage selections. To request
+the former compression split and engine, add
+`-format zst -final_format gz -glm_format gz -nl_backend formwarp`.
 
-```text
-Motion              fitted            6 columns per run
-Motion derivatives  available         excluded by explicit list
-MotSim              saved for review  excluded by explicit list
+## Keep project choices in one place
+
+Copy [imagination-stimulation.toml](imagination-stimulation.toml) beside
+`dynaloc_contrasts.toml`. This example uses Bash and keeps the subject-specific
+paths outside the config.
+
+```bash
+bids=/mnt/belegost/Data/nii_data/ImaginationStimulation/subjects
+for sub in IS9484 IS2898; do
+    id="sub-${sub}_ses-01"
+    ffs_autoproc -config imagination-stimulation.toml -bids_dir "$bids" -subject "$sub" \
+      -anat "$bids/sub-$sub/ses-01/anat/${id}_acq-corr_T1w.nii.gz" \
+      -fs_subject "$SUBJECTS_DIR/sub-$sub" \
+      -out "${id}_mni.sh" -work_dir "${id}_mni.results" \
+      -show_plan -save_plan "${id}_mni.html"
+done
 ```
 
-Check the actual design TOML when reusing an existing model. Flag discrepancies
-with requested settings and preserve edits. Show unknown counts as pending.
-After fitting, report retained frames, fitted columns, rank and residual DoF.
-Test unequal and zero rejected-component counts across runs, censoring and
-redundant columns. Fit the uncleaned optimal combination jointly with rejected
-components in regressor mode. Prevent double removal in clean mode.
+In a trusted project TOML, use CLI names without the leading dash. Use arrays
+for lists and nested arrays for repeated task options. File paths in the
+config resolve relative to the config. CLI choices override project settings,
+which override recipe defaults. A CLI `-format` also supersedes project final
+and GLM formats. Keep execution and preview controls on the command line.
 
-Keep NORDIC, physio, MotSim, MICARE, MEDIC, phase regression, temporal
-deveining, HRF optimization, GLMdenoise, censoring, smoothing, MNI, surfaces,
-ICA, FC and cluster simulation opt-in at every level. Recognise rest and
-resting for routing. Allow explicit task overrides. Validate FC atlas or seed
-inputs. Keep ICA, volume and surface smoothing independent.
+Use a fresh work directory when changing preprocessing. Existing design TOMLs
+are preserved unless you request `-glm_spec_overwrite`. Inspect edits first.
+Use a distinct `-glm_label` for a different fit so the restart guard does
+not reuse old statistics.
 
-## Implementation order
+## Decide what the model fits
 
-1. Extend [Plan](../fastfuncstuff/autoproc/plan.py) and expose a read-only
-   `-show_plan` for current behaviour first. Record selected inputs, reference
-   images, target spaces, active and skipped stages, reasons, parameter
-   sources, nuisance choices and output paths. Share resolution with the
-   script and design writers. Preview must work without running processing,
-   overwriting designs or creating result directories.
-2. Introduce the shared defaults, reversible recipe switches and nuisance
-   edits. Preserve historical recipe names and document how to reproduce
-   old defaults. Compare plans with emitted scripts and designs on synthetic
-   datasets and benchmark registration separately before release.
-3. Add project TOML and export the resolved plan as JSON. Apply tool defaults,
-   recipe, project settings and explicit CLI choices in increasing priority,
-   then validate against discovered inputs. A CLI format choice should also
-   override inherited project compression unless the CLI specifies an exception.
-4. Draw the same plan as an overview, registration detail and analysis detail.
-   Export standalone SVG and interactive HTML. Use distinct paths for image
-   data, estimated transforms and model inputs. Show estimation references,
-   warp composition and actual resampling per target. Include the figure in
-   QC with measured timings and fit diagnostics after execution.
-5. Add MICARE, resting-state FC and ICA, then HRF optimization and denoising
-   as independent consumers of the shared inputs. Check run counts and
-   cross-validation eligibility per task and family.
-
-Exercise one run with and without a fieldmap, repeated runs, several tasks,
-mixed event coverage, rest, multiple sessions and fieldmap groups, mixed
-acquisition families, missing anatomy, raw heads and reconstructions. Include
-an ImaginationStimulation-style case with motion-only fitting, MotSim saved,
-per-task event columns and contrasts, MNI and surface fits with independent
-4 mm smoothing. Verify that changing effort alone never adds those outputs.
+- `-motsim` replaces motion and its derivatives with MotSim PCs in the automatic
+  list. For inspection only, use `-motsim -glm_ortvec motion` as in the example.
+- A named `-glm_ortvec` list is exact, even when additional sources are
+  generated. Use `none` for no listed sources. To modify the automatic list,
+  use `-glm_ortvec_add` or `-glm_ortvec_remove`, e.g.
+  `-recipe thorough -glm_ortvec_remove motion_deriv`.
+- `-physio` adds regressors in nuisance mode. `-micare` uses the uncleaned
+  optimal combination and fits rejected components jointly in the GLM.
+  Each run contributes its own regressors. A run with no rejected components
+  contributes no MICARE columns. Check retained frames, columns, rank and
+  residual degrees of freedom in fit QC. `-micare_mode clean` instead cleans
+  volumes up front and excludes MICARE regressors. This mode does not support
+  phase regression or surface GLMs.
+- `-hrfopt -denoise` selects HRFs and then noise PCs before REML. A single
+  run uses a full-data HRF fit and skips cross-validated denoising. Selection
+  needs event designs and does not support continuous stimulus vectors.
+  Denoising does not support GLM trimming. Use `-hrfopt_opts` and
+  `-denoise_opts` for tool settings.
+- `-rest_analysis fc ica -fc_atlas ROIs.nii.gz -ica_blur 5` requests both
+  analyses for `rest` and `resting`. Override labels with `-rest_tasks`.
+  FC needs atlas/ROI inputs on the final grid or `-fc_seed_1D` time series.
+  It can apply nuisance regression and censoring without an event GLM.
+  ICA runs separately on the model input, by default per run. Its smoothing
+  is independent of `-glm_blur` and `-surface_glm_blur`.
