@@ -488,3 +488,42 @@ def test_plan_figures_use_resolved_chain_and_escape_labels():
     page = figure.page(details)
     assert "project &amp; analysis" in page and "subject &lt;example&gt;" in page
     assert "stage02.moco." in page
+
+
+def test_project_cli_wins_and_run_defaults_do_not_leak(tmp_path):
+    import json
+
+    from fastfuncstuff.cli.autoproc import main
+
+    _minimal_bids(tmp_path)
+    project = tmp_path / "study.toml"
+    project.write_text(
+        'bids_dir = "."\nrecipe = "extreme"\nfinal_format = "gz"\nmoco_opts = "-twopass"\nlocomoco = false\nsession = ["02"]\n'
+    )
+    dest = tmp_path / "preview.json"
+    assert (
+        main(
+            [
+                "-config",
+                str(project),
+                "-subject",
+                "Y",
+                "-ses",
+                "01",
+                "-device",
+                "cpu",
+                "-show_plan",
+                "-save_plan",
+                str(dest),
+                "-format",
+                "zst",
+            ]
+        )
+        == 0
+    )
+    data = json.loads(dest.read_text())
+    assert data["formats"] == ["nii.zst"] * 3
+    assert data["recipe"] == "extreme"
+    assert data["families"][0]["runs"][0]["transforms"] == ["moco"]
+    assert data["stage_options"]["moco"] == "-twopass"
+    assert "-cost wls" in config.DEFAULT_OPTS["moco"]

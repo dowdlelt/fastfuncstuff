@@ -98,9 +98,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     g = p.add_argument_group("inputs & scope")
+    g.add_argument(
+        "-config",
+        metavar="PROJECT.toml",
+        help="Project defaults using CLI flag names without the dash. Explicit CLI values win.",
+    )
     g.add_argument("-bids_dir", "-bids-dir", required=True, help="validated BIDS root")
     g.add_argument("-subject", required=True, help="subject id (e.g. 001 or sub-001)")
-    g.add_argument("-session", nargs="+", help="restrict to these sessions (labels or ses-*)")
+    g.add_argument(
+        "-session", "-ses", nargs="+", help="restrict to these sessions (labels or ses-*)"
+    )
     g.add_argument("-task", nargs="+", help="restrict to these tasks")
     g.add_argument(
         "-show_plan",
@@ -3097,7 +3104,15 @@ def _glue_opt_values(argv: list[str]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = sys.argv[1:] if argv is None else argv
-    args = build_parser().parse_args(_glue_opt_values(raw_argv))
+    from fastfuncstuff.autoproc.project import project_args
+
+    parser = build_parser()
+    effective_argv = project_args(
+        parser,
+        _glue_opt_values(raw_argv),
+        _PATH_ARGS + _PATH_LIST_ARGS + ("work_dir", "out", "spm_tpm", "slicetiming", "tissue"),
+    )
+    args = parser.parse_args(effective_argv)
     _absolutize_inputs(args)
     recipe = config.RECIPES.get(args.recipe, {}) if args.recipe else {}
 
@@ -3407,7 +3422,7 @@ def main(argv: list[str] | None = None) -> int:
         work_dir,
         bids_root=args.bids_dir,
         script_stem=out_path.stem,
-        invocation=shlex.join(["ffs_autoproc", *raw_argv]),
+        invocation=shlex.join(["ffs_autoproc", *effective_argv]),
     )
 
     out_path.write_text(script)
