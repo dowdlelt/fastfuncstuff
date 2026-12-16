@@ -33,7 +33,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_decompose": "2.0.0",  # 2.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_deconvolve": "2.0.0",  # 1.0.1: LORO -cv_metric corr/corr2/sse scored as COD; 2.0: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_denoisatorial": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_denoise": "5.0.0",  # 5.0: -save_model_fit betas no longer bent by zero-padded nuisance columns (fit_glm orthogonalization); -selection_spec, per-run -ortvec_run blocks unpadded. 4.0.4: stream single-trial PC scoring in voxel batches
+    "ffs_denoise": "5.0.0",  # 5.0: -save_model_fit betas no longer bent by zero-padded nuisance columns (fit_glm orthogonalization), no duplicate global polynomials, padding not counted in the dof; -selection_spec, per-run -ortvec_run blocks unpadded. 4.0.4: stream single-trial PC scoring in voxel batches
     "ffs_design_spec": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.2",  # 1.1.2: run-scoped nuisance assembled unpadded (identical cleaner). 1.1.1: guard nuisance SVD on long censored passbands. 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
@@ -41,7 +41,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_formwarp": "2.0.1",  # 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: exclude nonpositive local variances from LNCC
     "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.1",  # 1.0.1: fused cluster and ETAC nulls
-    "ffs_hrfopt": "3.0.0",  # 3.0: full-data stats no longer bent by zero-padded -ortvec_run columns; -selection_spec. 2.0.2: LORO -metric corr/corr2 scored as COD
+    "ffs_hrfopt": "3.0.0",  # 3.0: full-data stats no longer bent by zero-padded -ortvec_run columns, nor charged dof for them; -selection_spec. 2.0.2: LORO -metric corr/corr2 scored as COD
     "ffs_hrftdv": "2.0.0",
     "ffs_hrftdv_plot": "1.0.0",
     "ffs_ica": "1.0.3",  # 1.0.3: InfoMax loop off Metal (5x), converged restarts leave the batch

@@ -4184,7 +4184,7 @@ def main():
         print()
         print("Fitting initial model (no denoising)...")
 
-        from fastfuncstuff.glm.core import fit_glm
+        from fastfuncstuff.glm.core import drop_zero_columns, fit_glm
 
         # need_model_fits is forced False above when designs_by_hrf is not None,
         # so task_design (the mutually-exclusive alternative) is set here.
@@ -4201,7 +4201,8 @@ def main():
             padded[current_tp : current_tp + run_length, :] = run_nuisance
             nuisance_padded_list.append(padded)
             current_tp += run_length
-        nuisance_concat = torch.cat(nuisance_padded_list, dim=1)
+        # A short run's padding to the widest run's width is zero in every row.
+        nuisance_concat = drop_zero_columns(torch.cat(nuisance_padded_list, dim=1))
 
         # Full design for initial fit
         full_design_initial = torch.cat([task_design, nuisance_concat], dim=1)
@@ -4212,6 +4213,7 @@ def main():
             data=data,
             design=task_design,
             tr=args.tr,
+            max_poly_degree=-1,  # the per-run nuisance already carries the drift
             extra_regressors=nuisance_concat,
             want_residuals=True,  # Need residuals for SNR
             chunk_size=chunk_size,  # CPU: all voxels, GPU: auto-detect
@@ -4278,6 +4280,7 @@ def main():
                 nuisance_with_pcs = pc_concat
         else:
             nuisance_with_pcs = nuisance_concat
+        nuisance_with_pcs = drop_zero_columns(nuisance_with_pcs)
 
         full_design_final = torch.cat([task_design, nuisance_with_pcs], dim=1)
         n_total_regs_final = full_design_final.shape[1]
@@ -4286,6 +4289,7 @@ def main():
             data=data,
             design=task_design,
             tr=args.tr,
+            max_poly_degree=-1,  # the per-run nuisance already carries the drift
             extra_regressors=nuisance_with_pcs,
             want_residuals=True,  # Need residuals for SNR
             chunk_size=chunk_size,  # CPU: all voxels, GPU: auto-detect
