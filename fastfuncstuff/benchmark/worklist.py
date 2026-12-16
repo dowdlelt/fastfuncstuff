@@ -18,11 +18,15 @@ import json
 import os
 import socket
 import sqlite3
+import stat
 import time
 from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+# A finished unit keeps smaller undeclared files (logs, JSON, .1D, stamps): see sweep.
+SWEEP_MIN_BYTES = 1 << 20
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS units (
@@ -82,7 +86,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
     unit_id INTEGER NOT NULL REFERENCES units(id),
     path TEXT NOT NULL,
     bytes INTEGER,
-    retention TEXT NOT NULL,         -- keep | host | regenerable (see checks/base.py)
+    retention TEXT NOT NULL,         -- keep | host | judged | regenerable (see checks/base.py)
     pruned_at REAL,
     PRIMARY KEY (unit_id, path)
 );
@@ -366,6 +370,47 @@ class Worklist:
                 "UPDATE artifacts SET pruned_at=? WHERE unit_id=? AND path=?",
                 (time.time(), row["unit_id"], row["path"]),
             )
+        return freed
+
+    def sweep(self, unit_id: int, work: Path, judged: set[Path]) -> int:
+        """Delete every file of at least ``SWEEP_MIN_BYTES`` in a finished unit's work dir
+        that no rule keeps: not a keep/host artifact of any run, nor read by this run's
+        judges (``judged``). A check that never declared a big scratch file no longer
+        leaks it (246 GB on 2026-12-16); small files (logs, JSON, .1D, reuse stamps) stay.
+        A judged file of an earlier run that this run did not read is superseded and
+        goes too. Returns bytes freed."""
+        work = Path(work)
+        if not work.is_dir():
+            return 0
+        keep = {
+            Path(r["path"]).resolve()
+            for r in self.db.execute(
+                "SELECT path FROM artifacts WHERE unit_id=? AND retention IN ('keep', 'host')",
+                (unit_id,),
+            )
+        } | {Path(p).resolve() for p in judged}
+        freed, gone = 0, []
+        for dirpath, _, files in os.walk(work):
+            for name in files:
+                p = Path(dirpath) / name
+                try:
+                    st = p.lstat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_size < SWEEP_MIN_BYTES:
+                    continue
+                if p.resolve() in keep:
+                    continue
+                p.unlink()
+                freed += st.st_size if st.st_nlink == 1 else 0  # a refstore link frees nothing
+                gone.append(str(p))
+        with self._tx():
+            now = time.time()
+            for path in gone:
+                self.db.execute(
+                    "UPDATE artifacts SET pruned_at=? WHERE unit_id=? AND path=?",
+                    (now, unit_id, path),
+                )
         return freed
 
     # -- reading -----------------------------------------------------------

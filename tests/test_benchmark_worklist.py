@@ -796,3 +796,59 @@ def test_service_carries_tool_settings_and_drops_its_own_flags():
     assert env == {"PATH": "/x", "FFS_TPM": "/t.nii", "FSLDIR": "/f"}
     argv = ["-run", "-service", "pyrf-a", "-memory-max", "8G", "-check", "pyrf"]
     assert _drop_flag(_drop_flag(argv, "service"), "memory_max") == ["-run", "-check", "pyrf"]
+
+
+def test_finished_unit_keeps_what_its_judges_read_and_drops_undeclared_scratch(
+    tmp_path, monkeypatch
+):
+    """The 12-16 audit found 246 GB no check declared: a finished unit keeps its keep/host
+    files, the outputs its judges read and small files, and loses every other big file.
+    A failed unit keeps everything for debugging."""
+    from fastfuncstuff.benchmark import census, fetch, work
+    from fastfuncstuff.benchmark.checks.base import Check, UnitResult
+    from fastfuncstuff.benchmark.report_spec import ReportSpec
+
+    big = b"x" * (2 << 20)
+    fail = []
+
+    class Toy(Check):
+        name = "toy"
+        report = ReportSpec(summary="toy", tools={}, timing={"ffs": "f"}, references=("ref",))
+
+        def run(self, key, inputs, work_dir, device):
+            (work_dir / "ffs").mkdir(parents=True, exist_ok=True)
+            for n in ("scratch.BRIK", "ffs/out.npz", "kept.nii", "warp.nii"):
+                (work_dir / n).write_bytes(big)
+            (work_dir / "commands.log").write_text("$ tool\n")
+            with open(work_dir / "ffs" / "out.npz", "rb") as f:  # the judge reads it
+                f.read(10)
+            if fail:
+                raise RuntimeError("boom")
+            res = UnitResult()
+            res.metrics["reference"] = {"r_ffs": 1.0}
+            res.artifacts += [(work_dir / "kept.nii", "keep"), (work_dir / "warp.nii", "host")]
+            return res
+
+    monkeypatch.setattr(work, "_load_checks", lambda prev: {"toy": Toy})
+    monkeypatch.setattr(work, "_manifest", lambda m, d: {"source": {"uri": "x"}})
+    monkeypatch.setattr(fetch, "fetch", lambda m, inputs, cache: ({}, None))
+    monkeypatch.setattr(census, "unit_exclusion", lambda *a: None)
+    monkeypatch.setattr(census, "unit_curation", lambda *a: {
+        "sidecar": None, "noise_volumes": None, "events_columns": None})  # fmt: skip
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": "01"}, [])])
+    unit = root / "units" / "toy" / "dsA" / "unit000001"
+
+    fail.append(1)
+    work.run(wl, root, root / "manifests", None, 1, "cpu", False)
+    assert (unit / "scratch.BRIK").exists()  # failed: left for debugging
+
+    fail.clear()
+    wl.db.execute("UPDATE units SET status='pending'")
+    wl.db.commit()
+    work.run(wl, root, root / "manifests", None, 1, "cpu", False)
+    left = {p.relative_to(unit).as_posix() for p in unit.rglob("*") if p.is_file()}
+    assert left == {"ffs/out.npz", "kept.nii", "warp.nii", "commands.log"}
+    judged = wl.db.execute("SELECT path FROM artifacts WHERE retention='judged'").fetchall()
+    assert [r[0].endswith("ffs/out.npz") for r in judged] == [True]

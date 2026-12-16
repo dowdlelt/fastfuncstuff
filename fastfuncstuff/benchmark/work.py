@@ -428,6 +428,7 @@ def _run_units(
             break
         started = time.time()
         n_done += 1
+        sweep: set[Path] | None = None  # judged files to keep when the unit ends, or no sweep
         try:
             key = json.loads(u["unit_key"])
             label = f"[{u['id']}] {u['check_name']} {u['dataset']} {' '.join(f'{k}-{v}' for k, v in key.items())}"
@@ -461,7 +462,10 @@ def _run_units(
             if chk.curation["sidecar"] or chk.curation["noise_volumes"] is not None or chk.curation["events_columns"]:  # fmt: skip
                 wl.record_provenance(u["id"], "curation", chk.curation)
             served0 = daemon.ensure() if daemon is not None else 0
-            res = chk.run(key, paths, work, device)
+            from .readtrace import trace_reads
+
+            with trace_reads(work) as judged:
+                res = chk.run(key, paths, work, device)
             # Warm only if the daemon really served this unit: a client that cannot reach
             # it falls back to a cold start without a word.
             warm = daemon is not None and daemon.served() > served0
@@ -481,6 +485,11 @@ def _run_units(
                 wl.record_timing(u["id"], side, dev, sec, thr)
             for path, retention in res.artifacts:
                 wl.record_artifact(u["id"], path, retention)
+            # What the judges read, kept for a rescore. A check's own word wins: an input
+            # copy it calls regenerable is still pruned.
+            declared = {Path(p).resolve() for p, _ in res.artifacts}
+            for path in sorted(judged - declared):
+                wl.record_artifact(u["id"], path, "judged")
             for path in cached:
                 wl.record_artifact(u["id"], path, "regenerable")
             for side, vals in res.provenance.items():
@@ -506,6 +515,7 @@ def _run_units(
             wl.record_provenance(u["id"], "host", get_hardware_info(device))
             wl.record_provenance(u["id"], "worker", worker_info())
             wl.finish(u["id"], "done")
+            sweep = judged
             summary = timing_summary(res.timings, time.time() - started)
             ref_m = res.metrics.get("reference", {})
             if not ref_m and (th := res.metrics.get("threads")):
@@ -519,6 +529,7 @@ def _run_units(
             if any(c.__name__ == "NotApplicableError" for c in type(e).__mro__):
                 wl.finish(u["id"], "excluded", f"not applicable: {e}")
                 print(f"    excluded: {e}", flush=True)
+                sweep = set()  # a failed unit keeps its files for debugging
             else:
                 wl.finish(
                     u["id"], "failed", f"{type(e).__name__}: {e}\n{traceback.format_exc()[-2000:]}"
@@ -531,6 +542,8 @@ def _run_units(
             # (and the disk reserve) bounds them, evicting unneeded then least recently used.
             keep_out = wl.meta("hostset") and wl.meta("prune_outputs") == "no"
             freed = 0 if keep_out else wl.prune(u["id"], skip_under=cache)
+            if sweep is not None and not keep_out:
+                freed += wl.sweep(u["id"], work, sweep)
             cap = float(os.environ.get("FFS_BENCH_CACHE_GB") or CACHE_CAP_GB) * 1e9
             if cache.is_dir():
                 freed += trim_cache(cache, cap, wl.inputs_of(), disk_reserve_bytes(cache))
