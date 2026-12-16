@@ -198,17 +198,25 @@ def orthogonalize_design(X: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
     X_orth : torch.Tensor
         Orthogonalized design matrix
     """
-    if Z.shape[1] == 0:
+    Q = nuisance_basis(Z)
+    if Q is None:
         return X
+    return X - Q @ plinalg.stable_mm(Q.T, X)
 
-    # Project out Z from X: X_orth = X - Z * (Z'Z)^-1 * Z'X
-    # Using QR for numerical stability
-    qr_device = cpu_if_mps(Z.device, "qr")
-    Q, _ = plinalg.qr(Z.to(qr_device))
-    Q = Q.to(Z.device)
-    X_orth = X - Q @ plinalg.stable_mm(Q.T, X)
 
-    return X_orth
+def nuisance_basis(Z: torch.Tensor) -> torch.Tensor | None:
+    """Orthonormal basis of ``Z``'s columns by QR, or None when ``Z`` spans nothing.
+
+    All-zero columns are dropped first: QR returns them as arbitrary unit vectors,
+    so a run zero-padded to the widest run's nuisance width would have a random
+    direction projected out of its task regressors (wrong betas, not just a lost
+    dof), as ``glm/xval.py:compute_qr_projectors`` already guards against.
+    """
+    Z = Z[:, Z.abs().sum(dim=0) > 1e-10]
+    if Z.shape[1] == 0:
+        return None
+    Q, _ = plinalg.qr(Z.to(cpu_if_mps(Z.device, "qr")))
+    return Q.to(Z.device)
 
 
 @torch.inference_mode()

@@ -1386,3 +1386,33 @@ class TestGLMNumericalStability:
         assert not torch.any(torch.isnan(results.betas))
         assert results.r2.min() >= 0
         assert results.r2.max() <= 1
+
+
+def test_zero_padded_nuisance_column_does_not_move_task_betas():
+    """A run padded to the widest run's nuisance width carries all-zero columns.
+
+    QR turned each into an arbitrary unit vector that orthogonalize_design then
+    projected out of the task regressor: ffs_denoise -save_model_fit betas were off
+    by ~15% of their scale on ordinary unequal-length runs (auto polort 2/1/2).
+    """
+    rng = np.random.default_rng(0)
+    n_t = 120
+    task = rng.normal(size=(n_t, 1))
+    nuis = rng.normal(size=(n_t, 4))
+    y = 2.0 * task[:, 0] + nuis @ rng.normal(size=4) + rng.normal(size=n_t)
+    data = torch.tensor(np.tile(y, (3, 1)), dtype=torch.float64)
+    ref = np.linalg.lstsq(np.hstack([task, nuis]), y, rcond=None)[0][0]
+    padded = np.hstack([nuis, np.zeros((n_t, 3))])
+    with pytest.warns(RuntimeWarning, match="singular"):
+        fit = fit_glm(
+            data=data,
+            design=torch.tensor(task),
+            tr=2.0,
+            max_poly_degree=-1,
+            extra_regressors=torch.tensor(padded),
+            device=torch.device("cpu"),
+            use_double=True,
+            verbose=False,
+        )
+    assert fit.betas is not None
+    np.testing.assert_allclose(fit.betas[:, 0].numpy(), ref, rtol=1e-8)
