@@ -74,8 +74,8 @@ from .interp import (
     batched_compose_and_interpolate,
     batched_compose_and_interpolate_multi,
     batched_interp_3ch_packed,
+    batched_sample_scaled,
     batched_trilinear_interpolate,
-    batched_trilinear_interpolate_multi,
     no_gather_compile,
     trilinear_interpolate,
     warp_image,
@@ -2380,8 +2380,8 @@ def _gn_normal_eqs_3d(
 ) -> tuple[Tensor, Tensor]:
     """Zero-normalised-NCC Gauss-Newton normal equations for a 3-D patch warp.
 
-    The three-direction generalisation of :func:`_mescaled_gn_normal_eqs`, which
-    solves the same problem for a phase-encode-only field. A parameter here is
+    :func:`_mescaled_gn_normal_eqs` sums it over echoes for the multi-echo,
+    phase-encode-only polish. A parameter here is
     (direction, basis function), so the Jacobian gains a column block per active
     direction and the solve is over ``D * nb`` unknowns instead of ``nb``.
 
@@ -4168,27 +4168,18 @@ def _mescaled_gn_normal_eqs(
     wsum: Tensor,
     base_hat: Tensor,
 ) -> tuple[Tensor, Tensor]:
-    """Assemble the batched zero-normalised-NCC Gauss-Newton normal equations.
+    """Joint multi-echo zero-normalised-NCC Gauss-Newton normal equations.
 
-    Pure tensor-in/tensor-out extraction of the per-iteration hot block in
-    :func:`_improve_warp_batched_mescaled`'s ``_gn_solve``: it produces the
-    steepest-descent images and forms ``(hmat, grad) = (JᵀJ, Jᵀres)`` for the
-    ``(E,B,V,nb)`` Jacobian. This is the one part of the default ncc/gn path that is a
-    genuine multi-op, bandwidth-bound elementwise chain -- ``dW``, ``mdW``, ``jn``,
-    ``jnw`` each materialise a full ``(E,B,V,nb)`` tensor in eager -- so it is the
-    piece :func:`_maybe_compile` can actually fuse (the surrounding interpolation is
-    ``grid_sample``, a vendor kernel with nothing to fuse). Pulled to module scope,
-    taking only tensors, so ``torch.compile`` sees a clean graph with stable shapes
-    across frames. ``a4hw = alpha_e * half_width_pe`` folds the two python scalars in
-    so the compiled signature carries no recompiling constant.
+    The echoes share ONE field, displaced along each encode axis by ``alpha_a,e``
+    times it, so the joint system is the sum over echoes of each echo's own system
+    with that axis's half-width scaled by ``alpha_a,e``. Built from the shared
+    :func:`_gn_normal_eqs_3d`, so the multi-echo polish runs the same (fused) normal
+    equations as ffs_qwarp rather than a copy of them.
 
     ``A`` encode axes are solved JOINTLY: the parameter vector is axis-major
-    (``[axis0 basis coeffs, axis1 basis coeffs]``) and the steepest-descent images are
-    the per-axis blocks concatenated along the basis dimension, so ``hmat`` becomes the
-    coupled ``(A·nb)²`` system rather than ``A`` independent ones. Solving them coupled
-    is the same point the per-voxel LK 2×2 makes one level down: two separate
-    single-axis fits each absorb the other axis's displacement wherever the patch
-    gradient is oblique to both.
+    (``[axis0 basis coeffs, axis1 basis coeffs]``), so ``hmat`` is the coupled
+    ``(A·nb)²`` system rather than ``A`` independent ones -- two single-axis fits would
+    each absorb the other axis's displacement wherever the patch gradient is oblique.
 
     Args:
         w: ``(E, B, V)`` warped patch values at the current params.
@@ -4200,20 +4191,20 @@ def _mescaled_gn_normal_eqs(
         base_hat: ``(E, B, V)`` zero-normalised reference patches.
 
     Returns:
-        ``hmat`` ``(B, A·nb, A·nb)`` and ``grad`` ``(B, A·nb)``.
+        ``hmat`` ``(B, A·nb, A·nb)`` and ``grad`` ``(B, A·nb)``, with ``grad`` signed
+        so the step solves ``hmat @ delta = -grad``.
     """
-    mW = (omega * w).sum(-1, keepdim=True) / wsum
-    sW = ((omega * w * w).sum(-1, keepdim=True) / wsum - mW * mW).clamp_min(1e-12).sqrt()
-    res = (w - mW) / sW - base_hat  # (E, B, V)
-    dWa = a4hw * g.unsqueeze(-1) * bt  # (A, E, B, V, nb) per-axis steepest-descent
-    a_n, e_n, b_n, v_n, nb_n = dWa.shape
-    # axis-major flatten so the last dim lines up with the (B, A·nb) parameter vector
-    dW = dWa.permute(1, 2, 3, 0, 4).reshape(e_n, b_n, v_n, a_n * nb_n)
-    mdW = (omega.unsqueeze(-1) * dW).sum(2, keepdim=True) / wsum.unsqueeze(-1)
-    jn = (dW - mdW) / sW.unsqueeze(-1)  # zero-normalised Jacobian
-    jnw = jn * omega.unsqueeze(-1)
-    hmat = torch.einsum("ebvn,ebvm->bnm", jnw, jn)  # (B, A·nb, A·nb)
-    grad = torch.einsum("ebvn,ebv->bn", jnw, res)  # (B, A·nb)
+    n_ax, n_echo = g.shape[0], g.shape[1]
+    hmat: Tensor | None = None
+    grad: Tensor | None = None
+    for e in range(n_echo):
+        h_e, g_e = _gn_normal_eqs_3d(
+            w[e], g[:, e], a4hw[:, e].reshape(n_ax, 1, 1), bt, omega[0], wsum[0], base_hat[e]
+        )
+        # The shared residual is base - warped; this solver's is warped - base.
+        hmat = h_e if hmat is None else hmat + h_e
+        grad = -g_e if grad is None else grad - g_e
+    assert hmat is not None and grad is not None
     return hmat, grad
 
 
@@ -4609,7 +4600,7 @@ def _improve_warp_batched_mescaled(
     # flat across echoes, partition scales with TE), so one shared alpha_e would apply the
     # wrong law to one of the two channels. (3, E) with 1.0 on inactive channels.
     alpha_ch = _alpha_per_channel(alpha, E, device)
-    a_x, a_y, a_z = (alpha_ch[d].view(E, 1, 1) for d in range(3))
+    scale_e = alpha_ch.t().contiguous()  # (E, 3): echo e's factor on each axis
 
     # Optional torch.compile of the stable building blocks. The plan geometry is
     # frame-invariant, so shapes are identical across every frame of the series and
@@ -4617,18 +4608,18 @@ def _improve_warp_batched_mescaled(
     # point of compiling the timeseries path. See principles/torch.compile.md.
     _eval_warp = _maybe_compile(evaluate_patch_warp_batched, "eval_warp", device, config.compile)
     _compose_fn = _maybe_compile(batched_compose_and_interpolate, "compose", device, config.compile)
-    _gn_normal_eqs = _maybe_compile(
-        _mescaled_gn_normal_eqs, "mescaled_gn_normal_eqs", device, config.compile
-    )
+
+    # Looked up at call time, not bound here, so a test can spy on it.
+    def _gn_normal_eqs(*args):
+        return _mescaled_gn_normal_eqs(*args)
 
     def _sample_echoes(ah_xd: Tensor, ah_yd: Tensor, ah_zd: Tensor) -> Tensor:
         """(B,) mean -corr over echoes for the shared displacement ``ah``."""
         if use_ncc:
-            # All echoes sampled at alpha_e*ah in ONE grid_sample (E as the batch dim).
-            sx = (base_i[None] + a_x * ah_xd[None]).clamp(-0.499, nx - 0.501)
-            sy = (base_j[None] + a_y * ah_yd[None]).clamp(-0.499, ny - 0.501)
-            sz = (base_k[None] + a_z * ah_zd[None]).clamp(-0.499, nz - 0.501)
-            warped = batched_trilinear_interpolate_multi(source_echoes, sx, sy, sz)
+            # All echoes sampled at alpha_e*ah in one pass.
+            warped = batched_sample_scaled(
+                source_echoes, scale_e, ah_xd, ah_yd, ah_zd, base_i, base_j, base_k
+            )
             warped = warped * mask_patches[None]
             r = _weighted_pearson_patches(base_echo_patches, warped, weight_patches[None])
             return (-r).mean(0)
@@ -4705,17 +4696,19 @@ def _improve_warp_batched_mescaled(
         nb = bmat.shape[0]
         n_ax = len(active_dims)
         hw_ax = [float(half_widths[d]) for d in active_dims]
-        # ∂S/∂(voxel) along each active axis, one per echo
-        g_ax = torch.stack(
-            [
-                (
-                    torch.roll(source_echoes, -1, (2, 1, 0)[d] + 1)
-                    - torch.roll(source_echoes, 1, (2, 1, 0)[d] + 1)
-                )
-                * 0.5
-                for d in active_dims
-            ]
-        )  # (A, E, nz, ny, nx)
+        # The echoes, then ∂S/∂(voxel) along each active axis per echo, in one stack:
+        # all are sampled at the same scaled positions, so one pass reads them all.
+        vols = torch.empty((1 + n_ax, *source_echoes.shape), device=device)
+        vols[0] = source_echoes
+        for k, d in enumerate(active_dims):
+            ax_d = (2, 1, 0)[d] + 1
+            torch.sub(
+                torch.roll(source_echoes, -1, ax_d),
+                torch.roll(source_echoes, 1, ax_d),
+                out=vols[1 + k],
+            ).mul_(0.5)
+        vols = vols.view(-1, *source_echoes.shape[1:])  # ((1+A)*E, nz, ny, nx)
+        scale_all = scale_e.repeat(1 + n_ax, 1)
         omega = (weight_patches * mask_patches)[None]  # (1, B, V)
         wsum = omega.sum(-1, keepdim=True).clamp_min(1e-6)  # (1, B, 1)
         a4hw = torch.stack(
@@ -4727,18 +4720,20 @@ def _improve_warp_batched_mescaled(
         sB = ((omega * base * base).sum(-1, keepdim=True) / wsum - mB * mB).clamp_min(1e-12).sqrt()
         base_hat = (base - mB) / sB
 
-        def _forward(p: Tensor):
+        def _forward(p: Tensor, with_grad: bool = False):
             chans = [None, None, None]
             for k, d in enumerate(active_dims):
                 chans[d] = hw_ax[k] * (p[:, k * nb : (k + 1) * nb] @ bmat)  # (B, V)
             zero = torch.zeros(p.shape[0], bmat.shape[1], device=p.device, dtype=p.dtype)
             hxd, hyd, hzd = (c if c is not None else zero for c in chans)
             _wv, ax, ay, az = _compose(hxd, hyd, hzd)
-            sx = (base_i[None] + a_x * ax[None]).clamp(-0.499, nx - 0.501)
-            sy = (base_j[None] + a_y * ay[None]).clamp(-0.499, ny - 0.501)
-            sz = (base_k[None] + a_z * az[None]).clamp(-0.499, nz - 0.501)
-            w = batched_trilinear_interpolate_multi(source_echoes, sx, sy, sz)  # (E,B,V)
-            return w, sx, sy, sz
+            if not with_grad:
+                return batched_sample_scaled(
+                    source_echoes, scale_e, ax, ay, az, base_i, base_j, base_k
+                ), None  # (E,B,V)
+            out = batched_sample_scaled(vols, scale_all, ax, ay, az, base_i, base_j, base_k)
+            out = out.view(1 + n_ax, E, *out.shape[1:])
+            return out[0], out[1:]  # (E,B,V), (A,E,B,V)
 
         def _cost(w: Tensor) -> Tensor:
             mW = (omega * w).sum(-1, keepdim=True) / wsum
@@ -4752,10 +4747,7 @@ def _improve_warp_batched_mescaled(
         best_p = p.clone()
         lam = torch.full((B,), 1e-2, device=device)
         for _it in range(gn_iters):
-            w, sx, sy, sz = _forward(best_p)
-            g = torch.stack(
-                [batched_trilinear_interpolate_multi(g_ax[k], sx, sy, sz) for k in range(n_ax)]
-            )  # (A, E, B, V)
+            w, g = _forward(best_p, with_grad=True)
             hmat, grad = _gn_normal_eqs(w, g, a4hw, bt, omega, wsum, base_hat)
             diag = torch.diagonal(hmat, dim1=-2, dim2=-1).clamp_min(1e-9)
             amat = hmat + lam[:, None, None] * torch.diag_embed(diag)

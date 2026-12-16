@@ -33,15 +33,19 @@ def select_units(
     include_pending: bool = False,
     bundle_local: bool = False,
     skip_ids: set[int] = frozenset(),  # type: ignore[assignment]
+    only_ids: set[int] | None = None,
 ) -> tuple[list, list[str]]:
     """Up to ``n`` units per check, distinct datasets first, leaving out ``skip_ids``.
 
     Finished units by default: the point is a comparison with what this host already
-    measured; ``include_pending`` adds units not run here yet. Datasets on a local tree
-    cannot be fetched elsewhere, so they are skipped unless ``bundle_local`` copies their
-    inputs into the host set."""
+    measured; ``include_pending`` adds units not run here yet. ``only_ids`` (a
+    :func:`query_units` answer) takes exactly those units, wherever they ran. Datasets on a
+    local tree cannot be fetched elsewhere, so they are skipped unless ``bundle_local``
+    copies their inputs into the host set."""
     picked, skipped = [], []
     states = ("done", "pending") if include_pending else ("done",)
+    if only_ids is not None:
+        states = ("done", "pending", "failed")  # a host's unit is pending here
     for check in checks:
         rows = wl.db.execute(
             f"SELECT * FROM units WHERE check_name=? AND status IN ({','.join('?' * len(states))})"
@@ -50,7 +54,15 @@ def select_units(
         ).fetchall()
         by_ds: dict[str, list] = {}
         for r in rows:
-            if (datasets and r["dataset"] not in datasets) or r["id"] in skip_ids:
+            if datasets and r["dataset"] not in datasets:
+                continue
+            if only_ids is not None and r["id"] in only_ids:
+                pass  # selected: rerunning it is the point, wherever it ran
+            elif (
+                r["id"] in skip_ids
+                or only_ids is not None
+                and not (include_pending and r["status"] == "pending")
+            ):
                 continue
             m = manifests.get(r["dataset"])
             if m is None or (m["source"]["kind"] != "s3" and not bundle_local):
@@ -81,7 +93,12 @@ def export_hostset(
     bundle_local: bool = False,
     prune_outputs: bool = True,
     repeat_elsewhere: bool = False,
+    only_ids: set[int] | None = None,
+    priority: dict[int, int] | None = None,
+    calibrate: int = 0,
 ) -> Path:
+    """``priority`` ({unit id: 0 no current run, 1 unverified}; others 2, new coverage)
+    orders the claims on the other host."""
     import yaml
 
     from .census import load_manifests
@@ -94,19 +111,35 @@ def export_hostset(
     # A new architecture is the exception: re-timing the same units is what it is for.
     elsewhere = set() if repeat_elsewhere else done_on_hosts(wl)
     units, skipped = select_units(
-        wl, checks, n, manifests, list(datasets), include_pending, bundle_local, elsewhere
+        wl,
+        checks,
+        n,
+        manifests,
+        list(datasets),
+        include_pending,
+        bundle_local,
+        elsewhere,
+        only_ids,
     )
     if not units:
         raise ValueError(f"no exportable units for {checks}")
     (out / "manifests").mkdir(parents=True)
     hs = Worklist(out / "worklist.sqlite")
+    # select_units spreads each check's units over datasets: its first N span the sizes
+    seen: dict[str, int] = {}
+    cal = set()
+    for u in units:
+        if seen.get(u["check_name"], 0) < calibrate:
+            seen[u["check_name"]] = seen.get(u["check_name"], 0) + 1
+            cal.add(u["id"])
     with hs._tx():
         for u in units:
             hs.db.execute(
-                "INSERT INTO units (id, check_name, dataset, unit_key, inputs, added_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (u["id"], u["check_name"], u["dataset"], u["unit_key"], u["inputs"], time.time()),
-            )
+                "INSERT INTO units (id, check_name, dataset, unit_key, inputs, added_at, priority,"
+                " calibrate) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (u["id"], u["check_name"], u["dataset"], u["unit_key"], u["inputs"], time.time(),
+                 (priority or {}).get(u["id"], 2), int(u["id"] in cal)),
+            )  # fmt: skip
     bundled_mb = 0.0
     for ds in sorted({u["dataset"] for u in units}):
         m = manifests[ds]
@@ -148,6 +181,54 @@ def export_hostset(
         print(f"bundled local inputs: {bundled_mb:.0f} MB under {out / 'data'}")
     if skipped:
         print(f"skipped local-only datasets (use -bundle_local): {' '.join(skipped)}")
+    return out
+
+
+def query_units(
+    root: Path,
+    checks: list[str],
+    stale: bool = False,
+    unverified: bool = False,
+    from_hosts: tuple[str, ...] = (),
+) -> dict[str, set[int]]:
+    """Units to run again, per check, read from every worklist this root knows.
+
+    A host set is only a view on the central worklist: any set, lost or deleted, can be
+    rebuilt from its units here. ``from_hosts`` keeps units those hosts (labels as
+    ``-hosts`` lists them) finished; ``stale`` keeps units with no run left on current
+    code (every run aged by a MAJOR bump), ``unverified`` units whose current runs are all
+    unverified. Given both, either qualifies; with neither, every unit of ``from_hosts``."""
+    from . import report as R
+    from .checks import CHECKS
+
+    out: dict[str, set[int]] = {}
+    for check in checks:
+        spec = getattr(CHECKS[check], "report", None)
+        if spec is None:
+            continue
+        runs, _, _ = R.load_check(
+            root, check, spec.code, True, tuple(spec.references), spec.since,
+            since_device=spec.since_device,
+        )  # fmt: skip
+        if runs.empty:
+            continue
+        if from_hosts:
+            mine = set(runs.loc[runs.host.isin(from_hosts), "unit_id"].astype(int))
+            runs = runs[runs.unit_id.isin(mine)]
+        st = runs.stale.astype(bool)
+        uv = runs.get("unverified", st & False).astype(bool)
+        per = (
+            runs.assign(fresh=~st, verified=~st & ~uv)
+            .groupby("unit_id")[["fresh", "verified"]]
+            .any()
+        )
+        keep = ~per.fresh if stale else per.fresh & False
+        if unverified:
+            keep |= per.fresh & ~per.verified
+        if not (stale or unverified):
+            keep = per.fresh | True
+        if ids := {int(u) for u in per.index[keep.to_numpy(bool)]}:
+            out[check] = ids
     return out
 
 

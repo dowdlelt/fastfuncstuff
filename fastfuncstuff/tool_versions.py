@@ -16,11 +16,11 @@ the numbers held; one that did not means a MAJOR bump was missed (wiki: Tool ver
 from __future__ import annotations
 
 TOOL_VERSIONS: dict[str, str] = {
-    "ffs_allineate": "5.0.1",  # 5.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 5.0: -cost auto fits lpc and lpa, keeps the header pose, chooses by edge agreement
+    "ffs_allineate": "5.1.0",  # 5.1.0: -onepass/-superfast refine with COBYQA plus 3dAllineate's restart (-optimizer cobyqa); sub-1.5-voxel same-grid cmass no longer pre-resampled under -onepass; 5.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 5.0: -cost auto fits lpc and lpa, keeps the header pose, chooses by edge agreement
     "ffs_autoproc": "1.1.0",  # 1.1: -use_daemon
     "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
-    "ffs_bigbench": "1.0.1",
+    "ffs_bigbench": "1.1.0",  # 1.1: -warm
     "ffs_blind_denoise": "1.0.1",  # 1.0.1: create -out folder before training
     "ffs_blipflip": "3.0.1",  # 3.0.1: fused CG / Kronecker penalty (field r=0.99999988); 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
     "ffs_bsds": "1.0.0",
@@ -51,7 +51,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_laminar_tdv": "1.0.0",
     "ffs_laminascope": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_librarian": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_locomoco": "1.0.2",  # 1.0.2: fused Lanczos-3 pulls, single-reference LK pyramid
+    "ffs_locomoco": "1.1.3",  # 1.1.3: fused scaled echo sampling in the multi-echo qwarp polish (CUDA); 1.1.2: multi-echo qwarp polish builds its normal equations from the shared qwarp ones; 1.1.1: 3-D and multi-echo flow solves batch frames on the GPU; 1.1.0: -pe_dir A B implies 3-D, -not_slicewise; 1.0.3: one transposing copy of the input series; 1.0.2: fused Lanczos-3 pulls, single-reference LK pyramid
     "ffs_medic": "1.0.0",
     "ffs_megre": "1.0.0",
     "ffs_moco": "1.0.3",  # 1.0.3: reused warps in the two-pass fit, batched CPU blur, shear plan search and faster wsinc5; 1.0.1: -cost quad rigid in mm (default wls unchanged); 1.0.2: shear plan factored on CPU float64; CPU -tpattern uses the fused shear
@@ -73,7 +73,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qc_report": "1.0.0",
     "ffs_qc_stack": "1.0.0",
     "ffs_qc_table": "1.0.0",
-    "ffs_qwarp": "3.0.1",  # 3.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 3.0.0: -allineate uses the 3.0 search
+    "ffs_qwarp": "3.0.2",  # 3.0.2: fused GN no longer overflows shared memory on a 64-column tile over 4096+ voxels; 3.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 3.0.0: -allineate uses the 3.0 search
     "ffs_rbr": "1.0.0",
     "ffs_reml": "2.1.2",  # 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
     "ffs_ridge": "4.0.0",  # 4.0.0: truncate numerical null directions in fractional ridge

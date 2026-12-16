@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .report_spec import Metric, ReportSpec
+from .report_spec import WARM, Metric, ReportSpec
 
 PROV_KEYS = {
     "host": ("cpu_model", "gpu", "n_physical_cores"),
@@ -348,6 +348,34 @@ def version_state(
     return False, not reproduced
 
 
+def _carry_split_units(
+    root: Path, check: str, runs: list[pd.DataFrame], tims: list[pd.DataFrame]
+) -> tuple[list[pd.DataFrame], list[pd.DataFrame]]:
+    """Add the units of the checks ``check`` was split out of (``ReportSpec.carried_from``)
+    that recorded one of its timing sides and have no replacement of its own yet."""
+    from .checks import CHECKS
+
+    spec = getattr(CHECKS.get(check), "report", None)
+    if spec is None or not spec.carried_from:
+        return runs, tims
+    native = {(d, k) for u in runs for d, k in zip(u.dataset, u.unit_key, strict=True)}
+    sides = set(spec.timing)
+    runs, tims = list(runs), list(tims)
+    for old in spec.carried_from:
+        dropped = _excluded_ids(root, old)
+        for host, path in worklist_files(root):
+            u, t = _read_db(path, old, host)
+            if u.empty:
+                continue
+            ids = set(t.unit_id[t.side.isin(sides)]) - set(dropped)
+            fresh = [(d, k) not in native for d, k in zip(u.dataset, u.unit_key, strict=True)]
+            keep = u.unit_id.isin(ids) & pd.Series(fresh, index=u.index)
+            if keep.any():
+                runs.append(u[keep])
+                tims.append(t[t.unit_id.isin(u.unit_id[keep]) & t.side.isin(sides)])
+    return runs, tims
+
+
 def load_check(
     root: Path,
     check: str,
@@ -389,6 +417,7 @@ def load_check(
         if not u.empty:
             runs.append(u)
             tims.append(t)
+    runs, tims = _carry_split_units(root, check, runs, tims)
     if not runs:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     allruns = pd.concat(runs, ignore_index=True).copy()
@@ -537,8 +566,47 @@ def failures(d: pd.DataFrame, m: Metric) -> pd.DataFrame:
     return d[d.value > m.line] if m.better == "lower" else d[d.value < m.line]
 
 
+# Suffix of an ffs timing side recorded through ffs_daemon (``work -run -warm``): the same
+# tool forked from a process that has already imported it, so it skips Python startup.
+
+
+def warm_spec(spec: ReportSpec) -> ReportSpec:
+    """``spec`` with the ffs sides of each speed-up pair swapped for their warm timings."""
+    import dataclasses
+
+    refs = set(spec.references)
+
+    def warm(sides: str) -> str:
+        return "+".join(s if s in refs else s + WARM for s in sides.split("+"))
+
+    return dataclasses.replace(
+        spec,
+        speedup=tuple((warm(fs), rs) for fs, rs in spec.speedup),
+        timing=spec.timing
+        | {s + WARM: f"{name} (warm)" for s, name in spec.timing.items() if s not in refs},
+    )
+
+
 def speedups(tim: pd.DataFrame, spec: ReportSpec) -> pd.DataFrame:
-    """Per unit and host: reference seconds / ffs seconds, for each spec pair and ffs device."""
+    """Per unit and host: reference seconds / ffs seconds, for each spec pair and ffs device.
+
+    ffs_daemon is the intended usage and the bench default (2026-12-16): a unit's warm time
+    stands in for its cold one under the same pair name (``warm`` True), and a cold time
+    counts only where that unit has no warm one yet, until reruns replace them."""
+    cold = _speedups(tim, spec).assign(warm=False)
+    if tim.empty or not tim.side.str.endswith(WARM).any():
+        return cold
+    warm = _speedups(tim, warm_spec(spec)).assign(warm=True)
+    if warm.empty:
+        return cold
+    warm["pair"] = warm.pair.str.replace(" (warm)", "", regex=False)
+    key = ["host", "unit_id", "pair", "ffs_arch", "estimated"]
+    has_warm = cold[key].merge(warm[key].drop_duplicates(), how="left", indicator=True)
+    cold = cold[(has_warm["_merge"] == "left_only").to_numpy()]
+    return pd.concat([cold, warm], ignore_index=True)
+
+
+def _speedups(tim: pd.DataFrame, spec: ReportSpec) -> pd.DataFrame:
     rows = []
     for ffs_sides, ref_sides in spec.speedup:
         fs, rs = ffs_sides.split("+"), ref_sides.split("+")

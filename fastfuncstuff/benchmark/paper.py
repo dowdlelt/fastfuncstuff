@@ -6,8 +6,8 @@ argument from the same current-code runs (:func:`report.load_check`) and the sam
 1. data variety and how much was tested;
 2. agreement: each check's ``headline`` metric against its ``line``, and the spec's
    ``judged`` pairs tallied better / tied / worse;
-3. speed: each check's headline comparison (:func:`report.headline_pairs`) plus every
-   comparison with niimath or ANTs, per hardware class, and how the niimath race moves
+3. speed: every comparison of every check, per hardware class (each check's headline is
+   :func:`report.headline_pairs`, the slowest reference), and how the niimath race moves
    with run size;
 
 plus a table of the units behind every shortfall.
@@ -41,7 +41,7 @@ WHERE = {"warp_mni": "  (to MNI)", "warp_pair": "  (brain to brain)"}  # same pa
 FAMILIES = {  # panel c, by kind of tool
     "Preprocessing and registration": ("moco", "slicetime", "blipflip", "allineate", "nwarp",
                                        "warp_pair", "warp_mni", "locomoco"),
-    "GLM and statistics": ("reml", "deconvolve", "fc", "group", "fwhm", "clustsim", "localacf", "tproject"),
+    "GLM and statistics": ("reml", "deconvolve", "fc", "group", "group_clustsim", "fwhm", "clustsim", "localacf", "tproject"),
     "Models, segmentation and denoising": ("pyrf", "melodic", "nordic", "glmsingle", "segment"),
 }  # fmt: skip
 # Categorical slots in their validated order; at most eight tools a panel (FAMILIES)
@@ -63,6 +63,18 @@ def _bold(ax, letter: str, title: str, **kw) -> None:
 
 def _short(name: str | None) -> str:
     return (name or "").replace(" (parity)", "").replace(" (TENT)", "").replace(" (4D wsinc5)", "")
+
+
+def _pair_labels(sp: pd.DataFrame) -> dict[tuple[str, str], str]:
+    """(check, pair) -> display label: shortened unless that merges two of a check's pairs
+    (reml and nordic time a parity and a default ffs run against the same reference)."""
+    out = {}
+    for check, g in sp.groupby("check"):
+        pairs = list(dict.fromkeys(g.pair))
+        short = [_short(p) for p in pairs]
+        for p, sh in zip(pairs, short, strict=True):
+            out[(check, p)] = sh if short.count(sh) == 1 else p
+    return out
 
 
 def load_all(root: Path) -> dict:
@@ -136,7 +148,8 @@ def speed_table(data: dict) -> pd.DataFrame:
             sp.append(s[~s.estimated.fillna(False).astype(bool)].assign(check=check))
     sp = pd.concat(sp, ignore_index=True)
     fast = sp.pair.str.split(" vs ").str[1].str.contains("|".join(FAST_TOOLS))
-    sp = sp[R.headline_pairs(sp) | fast].assign(fast=fast)
+    # Every comparison is drawn; headline marks the one per check where the time is.
+    sp = sp.assign(fast=fast)
     # fig 3b's headline: computed over the drawn machines, stored so the figure data stands alone
     on = sp[sp.ffs_arch.isin(ARCH)]
     return sp.assign(headline=R.headline_pairs(on).reindex(sp.index, fill_value=False))
@@ -436,7 +449,8 @@ def fig_speed(sp: pd.DataFrame, out: Path, stem: str) -> str:
                 (sp.check == check) & (sp.pair == pair) & (sp.ffs_arch == arch), "speedup"
             ].to_numpy()
             _dist(ax, v, yy, ARCH[arch][1], ARCH[arch][3], step, rng)
-    labels = [_short(p) + WHERE.get(c, "") for c, p in y]
+    names = _pair_labels(rows)
+    labels = [names[(c, p)] + WHERE.get(c, "") for c, p in y]
     ax.set_yticks(list(y.values()), labels, fontsize=9.5)
     for t, fast in zip(ax.get_yticklabels(), rows.fast, strict=True):
         t.set_fontweight("bold" if fast else "normal")
@@ -572,6 +586,7 @@ def fig_per_tool(sp: pd.DataFrame, out: Path, stem: str, ncol: int = 4) -> str:
     panels = (sp.groupby(["check", "pair", "fast"]).size().reset_index()
               .assign(o=lambda d: d.check.map({c: i for i, c in enumerate(fam)}).fillna(99))
               .sort_values(["o", "fast"]))  # fmt: skip
+    names = _pair_labels(panels)
     nrow = -(-len(panels) // ncol)
     fig, axs = plt.subplots(nrow, ncol, figsize=(11.0, 2.95 * nrow + 0.6), squeeze=False)
     rng = np.random.default_rng(0)
@@ -603,7 +618,7 @@ def fig_per_tool(sp: pd.DataFrame, out: Path, stem: str, ncol: int = 4) -> str:
             axis.set_minor_formatter(NullFormatter())
         ax.tick_params(labelsize=8.5)
         R._grid(ax)
-        ax.set_title(R._wrap(_short(p.pair) + WHERE.get(p.check, ""), 31), fontsize=9.5, loc="left",
+        ax.set_title(R._wrap(names[(p.check, p.pair)] + WHERE.get(p.check, ""), 31), fontsize=9.5, loc="left",
                      fontweight="bold" if p.fast else "normal")  # fmt: skip
     for ax in axs.flat[len(panels) :]:
         ax.set_visible(False)

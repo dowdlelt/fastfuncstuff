@@ -114,3 +114,36 @@ def test_autograd_path_keeps_the_portable_compose():
     assert a["patch_xd"].grad is not None
     assert torch.isfinite(a["patch_xd"].grad).all()
     assert float(a["patch_xd"].grad.abs().sum()) > 0.0
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "n,b,v,nz,ny,nx,amp",
+    [
+        (3, 4, 343, 12, 15, 11, 1.0),  # three echoes, displacement inside the volume
+        (9, 4, 343, 12, 15, 11, 8.0),  # echoes + two gradient stacks, far past the border
+        (3, 2, 64, 1, 8, 8, 2.0),  # degenerate z
+        (3, 2, 64, 5, 6, 1, 2.0),  # degenerate x
+    ],
+)
+def test_fused_scaled_sampling_matches_portable(monkeypatch, n, b, v, nz, ny, nx, amp):
+    """Volume n at base + scale[n] * disp: a wrong per-volume scale or stride lands here."""
+    if not torch.cuda.is_available():
+        pytest.skip("the fused sampler is CUDA-only")
+    dev = torch.device("cuda")
+    torch.manual_seed(4)
+    vols = torch.randn(n, nz, ny, nx, device=dev)
+    scale = torch.rand(n, 3, device=dev) * 4.0  # distinct per volume AND per axis
+    disp = [torch.randn(b, v, device=dev) * amp for _ in range(3)]
+    base = [torch.rand(1, v, device=dev) * (m - 1) for m in (nx, ny, nz)]
+
+    with torch.no_grad():
+        monkeypatch.setattr(interp_mod, "sample_scaled_triton", None)
+        expected = interp_mod.batched_sample_scaled(vols, scale, *disp, *base)
+        monkeypatch.undo()
+        actual = triton_mod.sample_scaled_triton(vols, scale, *disp, *base)
+
+    assert actual.shape == (n, b, v)
+    scale_v = expected.abs().max().clamp_min(1e-6)
+    # grid_sample's normalise/unnormalise round trip is the only difference: ~5e-6 measured.
+    assert float((actual - expected).abs().max() / scale_v) < 2e-5

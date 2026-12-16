@@ -18,11 +18,15 @@ import json
 import os
 import socket
 import sqlite3
+import stat
 import time
 from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+# A finished unit keeps smaller undeclared files (logs, JSON, .1D, stamps): see sweep.
+SWEEP_MIN_BYTES = 1 << 20
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS units (
@@ -64,6 +68,27 @@ CREATE TABLE IF NOT EXISTS timings (
     recorded_at REAL NOT NULL,
     PRIMARY KEY (unit_id, side, device)
 );
+-- Every score and time ever recorded, never overwritten (metrics/timings hold the latest):
+-- a warm pass after a cold one, or a rerun on new code, keeps the earlier numbers to compare.
+CREATE TABLE IF NOT EXISTS metrics_history (
+    unit_id INTEGER NOT NULL,
+    judge TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    value REAL,
+    recorded_at REAL NOT NULL,
+    run TEXT                         -- the run that wrote it: "<start epoch> <cold|warm>"
+);
+CREATE TABLE IF NOT EXISTS timings_history (
+    unit_id INTEGER NOT NULL,
+    side TEXT NOT NULL,
+    device TEXT NOT NULL,
+    seconds REAL NOT NULL,
+    threads INTEGER,
+    recorded_at REAL NOT NULL,
+    run TEXT
+);
+CREATE INDEX IF NOT EXISTS metrics_history_unit ON metrics_history (unit_id);
+CREATE INDEX IF NOT EXISTS timings_history_unit ON timings_history (unit_id);
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,            -- a host set's identity: hostset (uuid), label, ...
     value TEXT
@@ -82,7 +107,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
     unit_id INTEGER NOT NULL REFERENCES units(id),
     path TEXT NOT NULL,
     bytes INTEGER,
-    retention TEXT NOT NULL,         -- keep | host | regenerable (see checks/base.py)
+    retention TEXT NOT NULL,         -- keep | host | judged | regenerable (see checks/base.py)
     pruned_at REAL,
     PRIMARY KEY (unit_id, path)
 );
@@ -118,6 +143,43 @@ class Worklist:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._migrate()
+        self.run: str | None = None  # tags history rows; the runner sets it per unit
+
+    def _migrate(self) -> None:
+        """Columns added on 2026-12-16 to worklists made before."""
+
+        def cols(table: str) -> set[str]:
+            return {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+
+        if "priority" not in cols("units"):
+            # 0: no run on current code; 1: current runs all unverified; 2: new coverage
+            self.db.execute("ALTER TABLE units ADD COLUMN priority INTEGER NOT NULL DEFAULT 2")
+        if "calibrate" not in cols("units"):
+            # 1: refit (and time) the references even when stored (export -calibrate)
+            self.db.execute("ALTER TABLE units ADD COLUMN calibrate INTEGER NOT NULL DEFAULT 0")
+        for t in ("timings", "timings_history"):
+            if "protocol" not in cols(t):
+                # how the time was taken; NULL: before gzip left the clock (19bf54ed)
+                self.db.execute(f"ALTER TABLE {t} ADD COLUMN protocol TEXT")
+        # History began 12-16; seed it once with what the tables held, so the first rerun
+        # of a unit (a calibration refit above all) leaves the older numbers to compare.
+        if self.meta("history_seeded") is None:
+            with self._tx():
+                self.db.execute(
+                    "INSERT INTO timings_history (unit_id, side, device, seconds, threads,"
+                    " recorded_at, run, protocol) SELECT unit_id, side, device, seconds,"
+                    " threads, recorded_at, 'seeded', protocol FROM timings WHERE recorded_at <"
+                    " (SELECT COALESCE(MIN(recorded_at), 1e18) FROM timings_history)"
+                )
+                self.db.execute(
+                    "INSERT INTO metrics_history SELECT unit_id, judge, metric, value,"
+                    " recorded_at, 'seeded' FROM metrics WHERE recorded_at <"
+                    " (SELECT COALESCE(MIN(recorded_at), 1e18) FROM metrics_history)"
+                )
+                self.db.execute(
+                    "INSERT OR REPLACE INTO meta VALUES ('history_seeded', ?)", (str(time.time()),)
+                )
 
     def close(self) -> None:
         self.db.close()
@@ -215,7 +277,7 @@ class Worklist:
                 " ROW_NUMBER() OVER (PARTITION BY check_name, dataset ORDER BY id) AS rr,"
                 " ROW_NUMBER() OVER (PARTITION BY check_name ORDER BY id) AS cr FROM units)"
                 f" WHERE {' AND '.join(where)}"
-                " ORDER BY cr > 1, id NOT IN (SELECT id FROM prefer), rr, id LIMIT 1",
+                " ORDER BY priority, cr > 1, id NOT IN (SELECT id FROM prefer), rr, id LIMIT 1",
                 args,
             ).fetchone()
             if row is None or peek:
@@ -261,9 +323,10 @@ class Worklist:
         now = time.time()
         with self._tx():
             for k, v in values.items():
+                row = (unit_id, judge, k, None if v is None else float(v), now)
+                self.db.execute("INSERT OR REPLACE INTO metrics VALUES (?, ?, ?, ?, ?)", row)
                 self.db.execute(
-                    "INSERT OR REPLACE INTO metrics VALUES (?, ?, ?, ?, ?)",
-                    (unit_id, judge, k, None if v is None else float(v), now),
+                    "INSERT INTO metrics_history VALUES (?, ?, ?, ?, ?, ?)", (*row, self.run)
                 )
 
     def drop_metrics_before(
@@ -297,11 +360,24 @@ class Worklist:
         return len(drop)
 
     def record_timing(
-        self, unit_id: int, side: str, device: str, seconds: float, threads: int | None = None
+        self,
+        unit_id: int,
+        side: str,
+        device: str,
+        seconds: float,
+        threads: int | None = None,
+        protocol: str | None = None,
     ) -> None:
+        row = (unit_id, side, device, seconds, threads, time.time())
         self.db.execute(
-            "INSERT OR REPLACE INTO timings VALUES (?, ?, ?, ?, ?, ?)",
-            (unit_id, side, device, seconds, threads, time.time()),
+            "INSERT OR REPLACE INTO timings (unit_id, side, device, seconds, threads,"
+            " recorded_at, protocol) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (*row, protocol),
+        )
+        self.db.execute(
+            "INSERT INTO timings_history (unit_id, side, device, seconds, threads, recorded_at,"
+            " run, protocol) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (*row, self.run, protocol),
         )
 
     def record_artifact(self, unit_id: int, path: Path, retention: str) -> None:
@@ -366,6 +442,47 @@ class Worklist:
                 "UPDATE artifacts SET pruned_at=? WHERE unit_id=? AND path=?",
                 (time.time(), row["unit_id"], row["path"]),
             )
+        return freed
+
+    def sweep(self, unit_id: int, work: Path, judged: set[Path]) -> int:
+        """Delete every file of at least ``SWEEP_MIN_BYTES`` in a finished unit's work dir
+        that no rule keeps: not a keep/host artifact of any run, nor read by this run's
+        judges (``judged``). A check that never declared a big scratch file no longer
+        leaks it (246 GB on 2026-12-16); small files (logs, JSON, .1D, reuse stamps) stay.
+        A judged file of an earlier run that this run did not read is superseded and
+        goes too. Returns bytes freed."""
+        work = Path(work)
+        if not work.is_dir():
+            return 0
+        keep = {
+            Path(r["path"]).resolve()
+            for r in self.db.execute(
+                "SELECT path FROM artifacts WHERE unit_id=? AND retention IN ('keep', 'host')",
+                (unit_id,),
+            )
+        } | {Path(p).resolve() for p in judged}
+        freed, gone = 0, []
+        for dirpath, _, files in os.walk(work):
+            for name in files:
+                p = Path(dirpath) / name
+                try:
+                    st = p.lstat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_size < SWEEP_MIN_BYTES:
+                    continue
+                if p.resolve() in keep:
+                    continue
+                p.unlink()
+                freed += st.st_size if st.st_nlink == 1 else 0  # a refstore link frees nothing
+                gone.append(str(p))
+        with self._tx():
+            now = time.time()
+            for path in gone:
+                self.db.execute(
+                    "UPDATE artifacts SET pruned_at=? WHERE unit_id=? AND path=?",
+                    (now, unit_id, path),
+                )
         return freed
 
     # -- reading -----------------------------------------------------------

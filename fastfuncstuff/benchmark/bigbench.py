@@ -90,7 +90,15 @@ def settings(args):
         str(threads),
         "-sides",
         args.sides,
+        *([] if getattr(args, "warm", True) else ["-cold"]),
     ]
+
+
+def _submit(root: Path, out: Path) -> None:
+    from .hostset import submit
+
+    out.mkdir(exist_ok=True)
+    submit(root, out)
 
 
 def current_unit(root, check):
@@ -335,6 +343,7 @@ def execute(args):
     worker = "worker" if pool == "1" else "workers"
     thread = "thread" if threads == "1" else "threads"
     budget = "all pending" if args.max_units is None else f"limit {args.max_units}"
+    budget += "    ·    cold start" if "-cold" in flags else "    ·    warm start (ffs_daemon)"
     print(
         f"  {device.upper()}    ·    {pool} {worker} × {threads} {thread}    ·    {sides} sides    ·    {budget}",
         flush=True,
@@ -419,6 +428,10 @@ def run_queue(jobs, args, flags, stop, stamp):
                     before_run = rows[check]
                     launch(cmd, root, log, jobs, check)
             ran = True
+            if not args.plan and not args.no_submit:
+                # after every check, into this run's one folder: a four-day run can be
+                # synced (and ingested) at any point, not only when it ends
+                _submit(root, root.with_name(f"{root.name}-submit-{stamp}"))
             if not args.plan:
                 after = rows[check]
                 new_failures = after["failed"] - before_run["failed"]
@@ -438,10 +451,7 @@ def run_queue(jobs, args, flags, stop, stamp):
             if args.plan:
                 print(shlex.join([*base, "-submit", str(out)]))
             else:
-                from .hostset import submit
-
-                out.mkdir()
-                submit(root, out)
+                _submit(root, out)
                 print(f"SYNC {out}", flush=True)
         if low:
             raise RuntimeError(f"{root} disk low ({low}). Remaining work stays pending.")

@@ -127,6 +127,22 @@ def test_help_cold_vs_warm_identical(running_daemon: str, tool: str) -> None:
     assert warm.stderr == cold.stderr
 
 
+def test_python_dash_m_launch_goes_through_the_daemon(running_daemon: str) -> None:
+    """The bench runs tools as `python -m fastfuncstuff.cli.X`; those must be served warm
+    (argv[0] is "-m" during the package import, not a script name) and print the same."""
+    from fastfuncstuff.daemon import query_daemon
+
+    cmd = [sys.executable, "-m", "fastfuncstuff.cli.util_tproject", "-help"]
+    env_warm = dict(os.environ, FFS_DAEMON="1", FFS_DAEMON_SOCK=running_daemon)
+    cold = subprocess.run(cmd, env=dict(os.environ, FFS_DAEMON="0"), capture_output=True, text=True)
+    before = (query_daemon("status", sock_path=running_daemon) or {})["requests"]
+    warm = subprocess.run(cmd, env=env_warm, capture_output=True, text=True)
+    after = (query_daemon("status", sock_path=running_daemon) or {})["requests"]
+    assert after == before + 1
+    assert warm.returncode == cold.returncode == 0
+    assert warm.stdout == cold.stdout
+
+
 def test_warm_run_leaves_no_semaphore_warning(running_daemon: str, tmp_path: Path) -> None:
     """A forked child exits through os._exit; tqdm's lock must still be released."""
     dset = tmp_path / "bold.nii.gz"
@@ -400,3 +416,62 @@ def test_autoproc_use_daemon_option(tmp_path: Path) -> None:
     with_d = write_script(build_plan(subj, Options(use_daemon=True)), str(tmp_path / "out2"))
     assert 'eval "$(ffs_daemon start -scoped)"' in with_d
     assert "ffs_daemon stop" in with_d
+
+
+def test_bench_run_decides_cold_or_warm_whatever_the_shell_says(tmp_path, monkeypatch):
+    """A user with FFS_DAEMON=1 in their shell must still get cold bench timings, and
+    -warm must time through the worker's own daemon, recording <side>_warm while the
+    reference side keeps its name."""
+    import os
+
+    from fastfuncstuff.benchmark import census, fetch, work
+    from fastfuncstuff.benchmark.checks.base import Check, UnitResult, timed
+    from fastfuncstuff.benchmark.report_spec import ReportSpec
+    from fastfuncstuff.benchmark.worklist import Worklist
+
+    seen = []
+
+    class Toy(Check):
+        name = "toy"
+        report = ReportSpec(summary="toy", tools={}, timing={"ref": "r", "ffs": "f"},
+                            references=("ref",), speedup=(("ffs", "ref"),))  # fmt: skip
+
+        def run(self, key, inputs, work_dir, device):
+            seen.append(os.environ.get("FFS_DAEMON"))
+            work_dir.mkdir(parents=True, exist_ok=True)
+            dt = timed(["ffs_util_tproject", "-help"], work_dir, work_dir / "log")
+            res = UnitResult()
+            res.timings += [("ref", "cpu", 1.0, 1), ("ffs", "cpu", dt, 1)]
+            return res
+
+    monkeypatch.setattr(work, "_load_checks", lambda prev: {"toy": Toy})
+    monkeypatch.setattr(work, "_manifest", lambda m, d: {"source": {"uri": "x"}})
+    monkeypatch.setattr(fetch, "fetch", lambda m, inputs, cache: ({}, None))
+    monkeypatch.setattr(census, "unit_exclusion", lambda *a: None)
+    monkeypatch.setattr(census, "unit_curation", lambda *a: {
+        "sidecar": None, "noise_volumes": None, "events_columns": None})  # fmt: skip
+    monkeypatch.setenv("FFS_DAEMON", "1")  # the user's shell
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": "01"}, [])])
+
+    def sides_and_start(warm):
+        work.run(wl, root, root / "manifests", None, 1, "cpu", True, warm=warm)
+        rows = wl.db.execute("SELECT side FROM timings ORDER BY side").fetchall()
+        prov = wl.db.execute(
+            "SELECT value FROM provenance WHERE side='run' AND key='start'"
+        ).fetchone()
+        wl.db.execute("UPDATE units SET status='pending'")
+        wl.db.commit()
+        return [r[0] for r in rows], prov[0] if prov else None
+
+    sides, start = sides_and_start(warm=False)
+    assert seen == ["0"] and sides == ["ffs", "ref"] and start == "cold"
+    sides, start = sides_and_start(warm=True)
+    assert seen[-1] == "1" and start == "warm"
+    assert sides == ["ffs", "ffs_warm", "ref"]  # ref re-recorded under its own name
+    assert os.environ["FFS_DAEMON"] == "1"  # the shell's setting is back
+    assert not list(tmp_path.glob("ffs_daemon/bench-*.sock"))  # the daemon was stopped
+    wl.close()

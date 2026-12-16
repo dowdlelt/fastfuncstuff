@@ -399,11 +399,13 @@ def test_cli_pe_dir2_implies_3d_and_writes_two_signed_flows(tmp_path):
 
 
 def test_cli_two_value_pe_dir_is_sugar_for_both(tmp_path):
+    # No -is_3depi: two encode axes imply it. The old 2-D two-in-plane reading of
+    # this command line crashed on the CLI's per-axis flag pairs for three months.
     inp = _mkseries(tmp_path)
     stem = str(tmp_path / "o")
     rc = _run(
         [
-            "-input", inp, "-prefix", stem, "-pe_dir", "x", "y", "-is_3depi",
+            "-input", inp, "-prefix", stem, "-pe_dir", "x", "y",
             "-ref", "0", "-device", "cpu", "-no_movie", "-no_warp", "-levels", "1",
             "-iters", "1",
         ]
@@ -1363,3 +1365,49 @@ def test_cli_jacobian_reaches_the_3d_two_axis_output(tmp_path):
     expect = apply_pe_jacobian(res, torch.from_numpy(plain.copy())).numpy()
     assert not np.allclose(plain, jac), "-jacobian never reached the 3-D output"
     assert np.allclose(jac, expect, rtol=1e-4, atol=1e-4)
+
+
+def _blobby_batch(shape, gen):
+    """Smooth random volumes with edges in every direction, ``(B, X, Y, Z)``."""
+    import torch.nn.functional as F
+
+    x = torch.randn(shape, generator=gen)
+    k = torch.ones(1, 1, 3, 3, 3) / 27
+    for _ in range(2):
+        x = F.conv3d(x[:, None], k, padding=1)[:, 0]
+    return x
+
+
+@pytest.mark.parametrize(("n_axes", "n_echo"), [(1, 1), (2, 1), (2, 3)])
+def test_lk_3d_axes_batch_equals_frame_by_frame(n_axes, n_echo):
+    # The 3-D paths batch frames through this solver; that is only exact while nothing
+    # in it reduces over the batch (the xcorr search does, which is why it is unbatched).
+    from fastfuncstuff.processing.locomoco import _frame_batches, optical_flow_lk_3d_axes
+
+    gen = torch.Generator().manual_seed(0)
+    fixed = _blobby_batch((1, 20, 18, 12), gen)
+    moving = fixed + 0.3 * _blobby_batch((4, 20, 18, 12), gen)
+    axes = [1, 2][:n_axes]
+    alphas = torch.ones(n_axes, n_echo)
+    if n_axes == 2:
+        alphas[1] = torch.linspace(1.0, 2.0, n_echo)
+    fx = [fixed.expand(4, -1, -1, -1).contiguous() * (0.8**e) for e in range(n_echo)]
+    mv = [moving * (0.8**e) for e in range(n_echo)]
+    kw = dict(n_levels=2, n_iters=3, window_sigma=1.5, max_disp=3.0 if n_axes == 2 else None)
+    conv: list[torch.Tensor] = []
+    batched = optical_flow_lk_3d_axes(fx, mv, axes, alphas, conv_out=conv, **kw)
+    assert len(conv) == 4, "one convergence record per frame"
+    for t0, t1 in _frame_batches(4, 1):
+        one = optical_flow_lk_3d_axes(
+            [f[t0:t1] for f in fx], [m[t0:t1] for m in mv], axes, alphas, **kw
+        )
+        for k in range(n_axes):
+            torch.testing.assert_close(batched[k][t0:t1], one[k], rtol=1e-6, atol=1e-6)
+
+
+def test_frame_batches_isolates_the_solo_frame():
+    from fastfuncstuff.processing.locomoco import _frame_batches
+
+    assert _frame_batches(10, 4, solo=5) == [(0, 4), (4, 5), (5, 6), (6, 10)]
+    assert _frame_batches(3, 16) == [(0, 3)]
+    assert _frame_batches(5, 2, solo=0) == [(0, 1), (1, 3), (3, 5)]

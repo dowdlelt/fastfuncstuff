@@ -1,5 +1,6 @@
 """Run exported benchmark folders in order, with a live view of the entire queue."""
 
+import argparse
 import sqlite3
 import sys
 from pathlib import Path
@@ -34,6 +35,16 @@ def build_parser():
         default="all",
         help="Skip slow references where supported with ffs.",
     )
+    p.add_argument(
+        "-cold",
+        dest="warm",
+        action="store_false",
+        help="Start every ffs tool cold. By default each worker runs them through a private "
+        "ffs_daemon (the intended usage), whatever FFS_DAEMON says.",
+    )
+    # the default since 2026-12-16; still accepted from older scripts
+    p.add_argument("-warm", dest="warm", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(warm=True)
     p.add_argument(
         "-reset_running",
         action="store_true",

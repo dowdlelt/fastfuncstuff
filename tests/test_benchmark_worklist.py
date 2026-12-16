@@ -796,3 +796,162 @@ def test_service_carries_tool_settings_and_drops_its_own_flags():
     assert env == {"PATH": "/x", "FFS_TPM": "/t.nii", "FSLDIR": "/f"}
     argv = ["-run", "-service", "pyrf-a", "-memory-max", "8G", "-check", "pyrf"]
     assert _drop_flag(_drop_flag(argv, "service"), "memory_max") == ["-run", "-check", "pyrf"]
+
+
+def test_finished_unit_keeps_what_its_judges_read_and_drops_undeclared_scratch(
+    tmp_path, monkeypatch
+):
+    """The 12-16 audit found 246 GB no check declared: a finished unit keeps its keep/host
+    files, the outputs its judges read and small files, and loses every other big file.
+    A failed unit keeps everything for debugging."""
+    from fastfuncstuff.benchmark import census, fetch, work
+    from fastfuncstuff.benchmark.checks.base import Check, UnitResult
+    from fastfuncstuff.benchmark.report_spec import ReportSpec
+
+    big = b"x" * (2 << 20)
+    fail = []
+
+    class Toy(Check):
+        name = "toy"
+        report = ReportSpec(summary="toy", tools={}, timing={"ffs": "f"}, references=("ref",))
+
+        def run(self, key, inputs, work_dir, device):
+            (work_dir / "ffs").mkdir(parents=True, exist_ok=True)
+            for n in ("scratch.BRIK", "ffs/out.npz", "kept.nii", "warp.nii"):
+                (work_dir / n).write_bytes(big)
+            (work_dir / "commands.log").write_text("$ tool\n")
+            with open(work_dir / "ffs" / "out.npz", "rb") as f:  # the judge reads it
+                f.read(10)
+            if fail:
+                raise RuntimeError("boom")
+            res = UnitResult()
+            res.metrics["reference"] = {"r_ffs": 1.0}
+            res.artifacts += [(work_dir / "kept.nii", "keep"), (work_dir / "warp.nii", "host")]
+            return res
+
+    monkeypatch.setattr(work, "_load_checks", lambda prev: {"toy": Toy})
+    monkeypatch.setattr(work, "_manifest", lambda m, d: {"source": {"uri": "x"}})
+    monkeypatch.setattr(fetch, "fetch", lambda m, inputs, cache: ({}, None))
+    monkeypatch.setattr(census, "unit_exclusion", lambda *a: None)
+    monkeypatch.setattr(census, "unit_curation", lambda *a: {
+        "sidecar": None, "noise_volumes": None, "events_columns": None})  # fmt: skip
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": "01"}, [])])
+    unit = root / "units" / "toy" / "dsA" / "unit000001"
+
+    fail.append(1)
+    work.run(wl, root, root / "manifests", None, 1, "cpu", False, warm=False)
+    assert (unit / "scratch.BRIK").exists()  # failed: left for debugging
+
+    fail.clear()
+    wl.db.execute("UPDATE units SET status='pending'")
+    wl.db.commit()
+    work.run(wl, root, root / "manifests", None, 1, "cpu", False, warm=False)
+    left = {p.relative_to(unit).as_posix() for p in unit.rglob("*") if p.is_file()}
+    assert left == {"ffs/out.npz", "kept.nii", "warp.nii", "commands.log"}
+    judged = wl.db.execute("SELECT path FROM artifacts WHERE retention='judged'").fetchall()
+    assert [r[0].endswith("ffs/out.npz") for r in judged] == [True]
+
+
+def test_timed_keeps_compression_off_the_clock(tmp_path, monkeypatch):
+    """An output named .nii.gz is written as .nii and gzipped after the clock; an FSL tool
+    told NIFTI_GZ writes NIFTI. Either side's gzip would otherwise time the compressor."""
+    import gzip
+    import os
+
+    from fastfuncstuff.benchmark.checks.base import timed
+
+    fsl = tmp_path / "fsl"
+    (fsl / "bin").mkdir(parents=True)
+    tool = fsl / "bin" / "faketool"
+    # writes whatever its -prefix / -o / ANTs list names, as plain bytes, and the type it saw
+    tool.write_text(
+        "#!/bin/sh\n"
+        'while [ $# -gt 0 ]; do case "$1" in\n'
+        '  -prefix) printf plain > "$2"; shift;;\n'
+        '  -o) for f in $(echo "$2" | tr -d "[]" | tr , " "); do printf plain > "$f"; done; shift;;\n'
+        '  -fsl) printf "$FSLOUTPUTTYPE" > "fsl$( [ "$FSLOUTPUTTYPE" = NIFTI ] && echo .nii || echo .nii.gz)";;\n'
+        "esac; shift; done\n"
+    )
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fsl / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    log = tmp_path / "log"
+
+    timed(["faketool", "-prefix", "a.nii.gz", "-o", "[w_,w_Warped.nii.gz]"], tmp_path, log)
+    for name in ("a.nii.gz", "w_Warped.nii.gz"):
+        assert gzip.open(tmp_path / name).read() == b"plain"
+        assert not (tmp_path / name[:-3]).exists()
+
+    monkeypatch.setenv("FSLDIR", str(fsl))
+    timed(["faketool", "-fsl"], tmp_path, log, env={"FSLOUTPUTTYPE": "NIFTI_GZ"})
+    assert gzip.open(tmp_path / "fsl.nii.gz").read() == b"NIFTI"
+    assert "faketool -prefix a.nii.gz" in log.read_text()  # logged as given: adoption matches
+
+
+def test_history_keeps_every_pass_while_the_tables_hold_the_latest(tmp_path):
+    """A warm pass after a cold one overwrote the cold scores (12-16), so a daemon state
+    leak could not be checked; history keeps both, tagged by run."""
+    wl = Worklist(tmp_path / "w.sqlite")
+    wl.add_units("moco", "dsX", [({"sub": "01"}, [])])
+    uid = wl.claim_next()["id"]
+    for run, r, sec in (("1 cold", 0.9, 5.0), ("2 warm", 0.8, 3.0)):
+        wl.run = run
+        wl.record_metrics(uid, "reference", {"r": r})
+        wl.record_timing(uid, "ffs", "cuda", sec, 6)
+    assert [r[0] for r in wl.db.execute("SELECT value FROM metrics")] == [0.8]
+    hist = wl.db.execute("SELECT run, value FROM metrics_history ORDER BY recorded_at").fetchall()
+    assert [tuple(h) for h in hist] == [("1 cold", 0.9), ("2 warm", 0.8)]
+    assert wl.db.execute("SELECT COUNT(*) FROM timings_history").fetchone()[0] == 2
+
+
+def test_a_full_disk_or_quota_stops_the_run_and_fails_nothing(tmp_path, monkeypatch):
+    """epyc9 (12-03) failed 174 units on 'Disk quota exceeded', one after another: the
+    quota is invisible to statvfs. The first such unit now goes back to pending and the run
+    stops; the units after it are never claimed."""
+    from fastfuncstuff.benchmark import census, fetch, work
+    from fastfuncstuff.benchmark.checks.base import Check
+    from fastfuncstuff.benchmark.report_spec import ReportSpec
+
+    class Toy(Check):
+        name = "toy"
+        report = ReportSpec(summary="toy", tools={}, timing={"ffs": "f"}, references=("ref",))
+
+        def run(self, key, inputs, work_dir, device):
+            raise RuntimeError("3dvolreg exited 1:\n** ERROR: write failed: Disk quota exceeded")
+
+    monkeypatch.setattr(work, "_load_checks", lambda prev: {"toy": Toy})
+    monkeypatch.setattr(work, "_manifest", lambda m, d: {"source": {"uri": "x"}})
+    monkeypatch.setattr(fetch, "fetch", lambda m, inputs, cache: ({}, None))
+    monkeypatch.setattr(census, "unit_exclusion", lambda *a: None)
+    monkeypatch.setattr(census, "unit_curation", lambda *a: {
+        "sidecar": None, "noise_volumes": None, "events_columns": None})  # fmt: skip
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": s}, []) for s in ("01", "02", "03")])
+    work.run(wl, root, root / "manifests", None, 10, "cpu", False, warm=False)
+    rows = wl.db.execute("SELECT status, claimed_at FROM units").fetchall()
+    assert [r["status"] for r in rows] == ["pending"] * 3
+    assert sum(r["claimed_at"] is not None for r in rows) == 1
+    assert work.out_of_space(OSError(28, "No space left on device"))
+    assert not work.out_of_space(RuntimeError("3dvolreg exited 1: bad input"))
+
+
+def test_old_times_are_seeded_into_history_and_new_ones_carry_their_method(tmp_path):
+    """A calibration refit overwrites a unit's old (gzip-inclusive) reference time in
+    timings; the seeded history keeps it to compare against."""
+    wl = Worklist(tmp_path / "w.sqlite")
+    wl.add_units("moco", "dsX", [({"sub": "01"}, [])])
+    uid = wl.claim_next()["id"]
+    # a worklist from before 12-16: an old time, no history yet
+    wl.db.execute("INSERT INTO timings VALUES (?, 'ref', 'cpu', 96.0, 6, 1.0, NULL)", (uid,))
+    wl.db.execute("DELETE FROM meta WHERE key='history_seeded'")
+    wl.close()
+    wl = Worklist(tmp_path / "w.sqlite")
+    wl.record_timing(uid, "ref", "cpu", 80.0, 6, "gz-after-clock")
+    hist = wl.db.execute("SELECT run, seconds, protocol FROM timings_history ORDER BY recorded_at")
+    assert [tuple(r) for r in hist] == [("seeded", 96.0, None), (None, 80.0, "gz-after-clock")]
+    assert wl.db.execute("SELECT seconds, protocol FROM timings").fetchone()[:] == (
+        80.0, "gz-after-clock")  # fmt: skip
+    Worklist(tmp_path / "w.sqlite")  # seeding happens once
+    assert wl.db.execute("SELECT COUNT(*) FROM timings_history").fetchone()[0] == 2

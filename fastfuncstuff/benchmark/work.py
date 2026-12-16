@@ -189,6 +189,26 @@ def disk_low(path: Path) -> str | None:
     return None
 
 
+_NO_SPACE = ("No space left on device", "Disk quota exceeded")
+
+
+def out_of_space(e: BaseException) -> bool:
+    """The unit failed because the disk or the quota filled, not because of the unit: a
+    quota is invisible to statvfs (disk_low), and epyc9 failed 174 units on it (12-03) where
+    it should have stopped. A tool's error arrives as its log tail, so the text counts."""
+    import errno
+
+    seen: set[int] = set()
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
+            return True
+        if any(msg in str(e) for msg in _NO_SPACE):
+            return True
+        e = e.__cause__ or e.__context__  # type: ignore[assignment]
+    return False
+
+
 def cached_inputs(cache: Path) -> set[tuple[str, str]]:
     """``(dataset, input)`` of every complete download under ``cache`` (``<ds>/<rel>``)."""
     out = set()
@@ -303,7 +323,66 @@ def timing_summary(timings, elapsed: float) -> str:
     return " | ".join(parts)
 
 
-def run(
+class _BenchDaemon:
+    """A private ffs_daemon for one bench worker (``-run -warm``).
+
+    Its own socket, never the user's: that one may be serving their processing, and it is
+    not pinned to this worker's cores or thread budget. Started after the worker pins
+    itself, so the daemon and every tool it forks inherit the pin."""
+
+    def __init__(self) -> None:
+        from ..daemon import default_socket_path
+
+        self.sock = os.path.join(
+            os.path.dirname(default_socket_path()), f"bench-{os.getpid()}.sock"
+        )
+
+    def ensure(self) -> int:
+        """Start the daemon if it is not up (it idles out during a long reference run);
+        return how many requests it has served."""
+        from ..daemon import query_daemon, start_background
+
+        st = query_daemon("status", sock_path=self.sock) or start_background(
+            self.sock, idle_timeout=7200.0
+        )
+        return int(st.get("requests", 0))
+
+    def served(self) -> int:
+        from ..daemon import query_daemon
+
+        return int((query_daemon("status", sock_path=self.sock) or {}).get("requests", 0))
+
+    def stop(self) -> None:
+        from ..daemon import stop_daemon
+
+        stop_daemon(self.sock)
+
+
+def run(*args, warm: bool = True, **kwargs) -> int:
+    """Run units with every ffs tool started through a private ffs_daemon (``warm``,
+    timings recorded as ``<side>_warm``: the intended usage), or cold. Either way the bench
+    decides, not the shell: a user's FFS_DAEMON would otherwise pick for it."""
+    saved = {k: os.environ.get(k) for k in ("FFS_DAEMON", "FFS_DAEMON_SOCK", "FFS_BENCH_REFIT")}
+    os.environ.pop("FFS_DAEMON_SOCK", None)
+    os.environ["FFS_DAEMON"] = "0"
+    daemon = _BenchDaemon() if warm else None
+    if daemon is not None:
+        os.environ["FFS_DAEMON"] = "1"
+        os.environ["FFS_DAEMON_SOCK"] = daemon.sock
+        daemon.ensure()
+    try:
+        return _run_units(*args, daemon=daemon, **kwargs)
+    finally:
+        if daemon is not None:
+            daemon.stop()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _run_units(
     wl,
     root: Path,
     manifests: Path,
@@ -317,6 +396,7 @@ def run(
     rerun_only: bool = False,
     datasets: tuple[str, ...] = (),
     ids: tuple[int, ...] = (),
+    daemon: _BenchDaemon | None = None,
 ) -> int:
 
     from .fetch import fetch, sha256
@@ -368,6 +448,8 @@ def run(
             break
         started = time.time()
         n_done += 1
+        sweep: set[Path] | None = None  # judged files to keep when the unit ends, or no sweep
+        full = False
         try:
             key = json.loads(u["unit_key"])
             label = f"[{u['id']}] {u['check_name']} {u['dataset']} {' '.join(f'{k}-{v}' for k, v in key.items())}"
@@ -400,7 +482,19 @@ def run(
             chk.curation = unit_curation(m, key.get("acq"))
             if chk.curation["sidecar"] or chk.curation["noise_volumes"] is not None or chk.curation["events_columns"]:  # fmt: skip
                 wl.record_provenance(u["id"], "curation", chk.curation)
-            res = chk.run(key, paths, work, device)
+            served0 = daemon.ensure() if daemon is not None else 0
+            # a calibration unit times its references even when stored (export -calibrate)
+            os.environ.pop("FFS_BENCH_REFIT", None)
+            if u["calibrate"]:
+                os.environ["FFS_BENCH_REFIT"] = "1"
+            from .readtrace import trace_reads
+
+            with trace_reads(work) as judged:
+                res = chk.run(key, paths, work, device)
+            # Warm only if the daemon really served this unit: a client that cannot reach
+            # it falls back to a cold start without a word.
+            warm = daemon is not None and daemon.served() > served0
+            wl.run = f"{started:.0f} {'warm' if warm else 'cold'}"
             for judge, vals in res.metrics.items():
                 wl.record_metrics(u["id"], judge, vals)
             spec = getattr(chk, "report", None)
@@ -408,15 +502,28 @@ def run(
             n_old = wl.drop_metrics_before(u["id"], started, keep_suffixes=refs)
             if n_old:
                 print(f"    dropped {n_old} scores this run did not re-record", flush=True)
+            all_refs = set(spec.references) if spec is not None else set()
             for side, dev, sec, thr in res.timings:
-                wl.record_timing(u["id"], side, dev, sec, thr)
+                if warm and side not in all_refs:
+                    from .report_spec import WARM  # not .report: that needs pandas
+
+                    side += WARM
+                from .refstore import UNZIPPED
+
+                wl.record_timing(u["id"], side, dev, sec, thr, UNZIPPED)
             for path, retention in res.artifacts:
                 wl.record_artifact(u["id"], path, retention)
+            # What the judges read, kept for a rescore. A check's own word wins: an input
+            # copy it calls regenerable is still pruned.
+            declared = {Path(p).resolve() for p, _ in res.artifacts}
+            for path in sorted(judged - declared):
+                wl.record_artifact(u["id"], path, "judged")
             for path in cached:
                 wl.record_artifact(u["id"], path, "regenerable")
             for side, vals in res.provenance.items():
                 wl.record_provenance(u["id"], side, vals)
             from .checks.base import scorer_version
+            from .refstore import UNZIPPED
 
             wl.record_provenance(u["id"], "scorer", scorer_version(chk))
             if spec is not None:  # the results version of each ffs tool the check runs
@@ -424,12 +531,23 @@ def run(
 
                 if tools := tools_of(spec.code):
                     wl.record_provenance(u["id"], "versions", {t: tool_version(t) for t in tools})
-            wl.record_provenance(u["id"], "run", {"sides": "all" if chk.with_reference else "ffs"})
+            wl.record_provenance(
+                u["id"],
+                "run",
+                {
+                    "sides": "all" if chk.with_reference else "ffs",
+                    "start": "warm" if warm else "cold",
+                    # outputs written plain and gzipped after the clock (base.plain_outputs);
+                    # runs without this key timed some compression
+                    "timing": UNZIPPED,
+                },
+            )
             from ..benchmark.arch import get_hardware_info
 
             wl.record_provenance(u["id"], "host", get_hardware_info(device))
             wl.record_provenance(u["id"], "worker", worker_info())
             wl.finish(u["id"], "done")
+            sweep = judged
             summary = timing_summary(res.timings, time.time() - started)
             ref_m = res.metrics.get("reference", {})
             if not ref_m and (th := res.metrics.get("threads")):
@@ -440,9 +558,15 @@ def run(
         except Exception as e:  # a bad unit is recorded, the loop goes on
             # By name: _load_checks reloads checks.base between units, so the class a check
             # raises is not the one imported when the runner started.
-            if any(c.__name__ == "NotApplicableError" for c in type(e).__mro__):
+            if out_of_space(e):
+                wl.reset("running", ids=[u["id"]])
+                print(f"    OUT OF SPACE: {str(e).rstrip()[-200:]}\n    unit left pending; "
+                      "stopping (free space or raise the quota, then start again)", flush=True)  # fmt: skip
+                sweep, full = set(), True  # its partial outputs only fill the disk further
+            elif any(c.__name__ == "NotApplicableError" for c in type(e).__mro__):
                 wl.finish(u["id"], "excluded", f"not applicable: {e}")
                 print(f"    excluded: {e}", flush=True)
+                sweep = set()  # a failed unit keeps its files for debugging
             else:
                 wl.finish(
                     u["id"], "failed", f"{type(e).__name__}: {e}\n{traceback.format_exc()[-2000:]}"
@@ -455,11 +579,15 @@ def run(
             # (and the disk reserve) bounds them, evicting unneeded then least recently used.
             keep_out = wl.meta("hostset") and wl.meta("prune_outputs") == "no"
             freed = 0 if keep_out else wl.prune(u["id"], skip_under=cache)
+            if sweep is not None and not keep_out:
+                freed += wl.sweep(u["id"], work, sweep)
             cap = float(os.environ.get("FFS_BENCH_CACHE_GB") or CACHE_CAP_GB) * 1e9
             if cache.is_dir():
                 freed += trim_cache(cache, cap, wl.inputs_of(), disk_reserve_bytes(cache))
             if freed:
                 print(f"    pruned {freed / 1e6:.0f} MB", flush=True)
+        if full:
+            break
     if prefetch is not None:  # a daemon thread killed at exit would leave a .part file
         prefetch.join()
     return n_done
@@ -678,7 +806,9 @@ def main(argv: list[str] | None = None) -> int:
         metavar="DIR",
         type=Path,
         help="Write a host set to DIR: -n finished units of each of -checks (default 2), from "
-        "public datasets, plus their manifests. Run it elsewhere with FFS_BENCH_ROOT=DIR.",
+        "public datasets, plus their manifests. Run it elsewhere with FFS_BENCH_ROOT=DIR. "
+        "With -stale, -unverified or -from_host, the units those select instead (every one "
+        "unless -n caps it per check; all checks unless -checks narrows them).",
     )
     act.add_argument(
         "-ingest", metavar="DIR", type=Path, help="Register a synced host set (re-ingest replaces)."
@@ -740,7 +870,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "-include_pending",
         action="store_true",
-        help="-export_hostset: also take units not yet run here (default: finished only).",
+        help="-export_hostset: also take units not yet run here (default: finished only). "
+        "With -stale / -unverified, adds units no host has run, after the selected ones: "
+        "claims go no-current-run first, then unverified, then new coverage.",
     )
     p.add_argument(
         "-bundle_local",
@@ -753,6 +885,33 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="-export_hostset: the other host keeps its regenerable outputs for inspection "
         "(default prunes them once scored, as here).",
+    )
+    p.add_argument(
+        "-calibrate",
+        type=int,
+        default=0,
+        metavar="N",
+        help="-export_hostset: N units per check (spread over datasets, so over sizes) whose "
+        "references are refit and timed even when stored: the units that measure what the "
+        "old timings' gzip cost, per machine, so the rest can be corrected.",
+    )
+    p.add_argument(
+        "-stale",
+        action="store_true",
+        help="-export_hostset: units with no run on current code (aged by a MAJOR bump).",
+    )
+    p.add_argument(
+        "-unverified",
+        action="store_true",
+        help="-export_hostset: units whose current runs are all unverified.",
+    )
+    p.add_argument(
+        "-from_host",
+        nargs="+",
+        default=[],
+        metavar="LABEL",
+        help="-export_hostset: units these ingested hosts ran (labels as -hosts lists them); "
+        "rebuilds a lost set. With -stale / -unverified, only those of these hosts' units.",
     )
     p.add_argument(
         "-repeat_elsewhere",
@@ -789,6 +948,18 @@ def main(argv: list[str] | None = None) -> int:
         "Re-times current code without starting never-run units, such as the ones a root "
         "exported to other hosts.",
     )
+    p.add_argument(
+        "-cold",
+        dest="warm",
+        action="store_false",
+        help="-run: start every ffs tool cold (a fresh Python), recorded as <side>. By default "
+        "each worker runs its ffs tools through a private ffs_daemon, the intended usage, "
+        "recorded as <side>_warm; the report takes a unit's warm time where it has one and "
+        "its cold time otherwise. FFS_DAEMON in the shell changes neither.",
+    )
+    # the default since 2026-12-16; still accepted from older scripts
+    p.add_argument("-warm", dest="warm", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(warm=True)
     p.add_argument(
         "-sides",
         choices=("all", "ffs"),
@@ -855,11 +1026,34 @@ def main(argv: list[str] | None = None) -> int:
     elif args.export_hostset:
         from .hostset import export_hostset
 
-        if not args.checks:
-            p.error("-export_hostset needs -checks")
-        export_hostset(wl, args.manifests, args.export_hostset, args.checks, args.n or 2,
-                       args.label, args.datasets, args.include_pending, args.bundle_local,
-                       not args.keep_outputs, args.repeat_elsewhere)  # fmt: skip
+        only = None
+        checks = list(args.checks)
+        if args.stale or args.unverified or args.from_host:
+            from .checks import CHECKS
+            from .hostset import query_units
+
+            names, hosts = checks or sorted(CHECKS), tuple(args.from_host)
+            prio: dict[int, int] = {}
+            found: dict[str, set[int]] = {}
+            # one query per selector: the priority says which one picked the unit
+            for p_, (st, uv) in ((0, (True, False)), (1, (False, True))):
+                if (args.stale, args.unverified)[p_]:
+                    for c, ids in query_units(args.root, names, st, uv, hosts).items():
+                        found.setdefault(c, set()).update(ids)
+                        prio.update({i: min(prio.get(i, 2), p_) for i in ids})
+            if not (args.stale or args.unverified):
+                found = query_units(args.root, names, False, False, hosts)
+            for c, ids in found.items():
+                print(f"{c}: {len(ids)} units selected")
+            checks = sorted(set(found) | (set(names) if args.include_pending else set()))
+            only = set().union(*found.values()) if found else set()
+        if not checks:
+            p.error("-export_hostset needs -checks (or a selector that finds units)")
+        export_hostset(wl, args.manifests, args.export_hostset, checks,
+                       args.n or (2 if only is None else 10**9), args.label, args.datasets,
+                       args.include_pending, args.bundle_local, not args.keep_outputs,
+                       args.repeat_elsewhere, only, prio if only is not None else None,
+                       args.calibrate)  # fmt: skip
     elif args.submit:
         from .hostset import submit
 
@@ -902,6 +1096,7 @@ def main(argv: list[str] | None = None) -> int:
         child += ["-until", args.until] if args.until else []
         child += ["-keep"] if args.keep else []
         child += ["-sides", args.sides]
+        child += [] if args.warm else ["-cold"]
         child += ["-rerun_only"] if args.rerun_only else []
         child += ["-datasets", *args.datasets] if args.datasets else []
         wl.close()
@@ -939,6 +1134,7 @@ def main(argv: list[str] | None = None) -> int:
             rerun_only=args.rerun_only,
             datasets=tuple(args.datasets),
             ids=tuple(args.unit_ids or ()),
+            warm=args.warm,
         )
         if args.paper_after:
             from .paper import build_paper

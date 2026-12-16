@@ -143,15 +143,42 @@ def pick_units(root: Path, check: str, spec, n: int, devices: tuple[str, ...]) -
              "dataset": r.dataset, "device": dev}
             for r in chosen
         ]  # fmt: skip
+    paths = dict(R.worklist_files(root))
+    for p in picked:
+        p["sides"] = _stored_sides(paths.get(p["host"]), p["unit_id"])
     return picked
 
 
+def _stored_sides(db_path: Path | None, unit_id: int) -> str:
+    """'ffs' when the stored run skipped the reference, else 'all'. A rerun has to match:
+    some judges change with the reference (blipflip's mask is reference AND ffs), so an
+    ffs-only run compared with a full rerun differs without any code change."""
+    if db_path is None:
+        return "all"
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        row = db.execute(
+            "SELECT value FROM provenance WHERE unit_id=? AND side='run' AND key='sides'",
+            (unit_id,),
+        ).fetchone()
+    finally:
+        db.close()
+    return "ffs" if row and row[0] == "ffs" else "all"
+
+
 def export_set(
-    wl, root: Path, manifests: Path, check: str, picked: list[dict], device: str = "cpu"
+    wl,
+    root: Path,
+    manifests: Path,
+    check: str,
+    picked: list[dict],
+    device: str = "cpu",
+    sides: str = "all",
 ) -> Path:
     from .worklist import Worklist
 
-    out = root / "hostsets" / f"reval-{check}-{device}-{time.strftime('%Y%m%d-%H%M')}"
+    tag = device if sides == "all" else f"{device}-ffsonly"
+    out = root / "hostsets" / f"reval-{check}-{tag}-{time.strftime('%Y%m%d-%H%M')}"
     (out / "manifests").mkdir(parents=True)
     hs = Worklist(out / "worklist.sqlite")
     with hs._tx():
@@ -169,6 +196,7 @@ def export_set(
         label=f"reval-{check}",
         revalidates=check,
         device=device,
+        sides=sides,
         picked=json.dumps(picked),
         exported_at=time.strftime("%Y-%m-%d %H:%M"),
     )
@@ -246,18 +274,21 @@ def revalidate(
         if not picked:
             print(f"{check}: no unverified runs on {'/'.join(devices)}; nothing to revalidate")
             return 0
-        for dev in sorted({p["device"] for p in picked}):
-            mine = [p for p in picked if p["device"] == dev]
-            sets.append(export_set(wl, root, manifests, check, mine, dev))
+        for dev, sides in sorted({(p["device"], p.get("sides", "all")) for p in picked}):
+            mine = [p for p in picked if p["device"] == dev and p.get("sides", "all") == sides]
+            sets.append(export_set(wl, root, manifests, check, mine, dev, sides))
             groups = len({p["from_sha"] for p in mine})
-            print(f"{check}: {len(mine)} {dev} units over {groups} code versions -> {sets[-1]}")
+            what = f"{dev}{' ffs-only' if sides == 'ffs' else ''}"
+            print(f"{check}: {len(mine)} {what} units over {groups} code versions -> {sets[-1]}")
     os.environ.setdefault("FFS_BENCH_REFSTORE", str(root / "refstore"))
     n_bad = 0
     for out in sets:
         hs = Worklist(out / "worklist.sqlite")
         dev = hs.meta("device") or "cpu"
+        kw = dict(run_kwargs)
+        kw["ffs_only"] = kw.get("ffs_only", False) or hs.meta("sides") == "ffs"
         hs.reset("running", check)
-        run(hs, out, out / "manifests", check, 10**9, device=dev, **run_kwargs)
+        run(hs, out, out / "manifests", check, 10**9, device=dev, **kw)
         left = hs.db.execute("SELECT COUNT(*) FROM units WHERE status='pending'").fetchone()[0]
         hs.close()
         if left:

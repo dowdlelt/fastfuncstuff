@@ -107,7 +107,7 @@ THE TWO ENCODE AXES
 
   -pe_dir1  PRIMARY phase encode (a.k.a. -pe_dir / -pe). In-plane distortion.
             NOT echo-time dependent — every echo shifts by the same amount.
-            Slicewise unless -is_3depi.
+            Slicewise unless -is_3depi (or -not_slicewise on 2-D data).
   -pe_dir2  PARTITION / 2nd phase encode (a.k.a. -partition_dir). 3-D EPI only,
             so it implies -is_3depi. Echo-time DEPENDENT — echo e shifts by
             TE_e/TE_1 times the shared field. Can be given ALONE (e.g. MEDIC or a
@@ -127,9 +127,9 @@ THE TWO ENCODE AXES
   along a locally straight edge. _locomoco_sep maps exactly that, per voxel
   (1 = cleanly separable, 0 = ambiguous). Read the two flow maps with it open.
 
-  `-pe_dir AP IS` (two values) is shorthand for `-pe_dir1 AP -pe_dir2 IS`. Unlike
-  the explicit -pe_dir2 it does NOT imply 3-D, so an existing 2-D multi-slice
-  dual-PE command line keeps its old meaning.
+  `-pe_dir AP IS` (two values) is shorthand for `-pe_dir1 AP -pe_dir2 IS`, and
+  like it implies 3-D: 2-D multi-slice data has one phase-encode axis, corrected
+  slicewise (default) or as one 3-D field with -not_slicewise.
 
 READING THE OUTPUTS  (3D = one value/voxel, 4D = a time series)
 
@@ -486,13 +486,15 @@ def create_parser() -> argparse.ArgumentParser:
         "-is_3dacq",
         "-is_3depi",
         "-3d",
+        "-not_slicewise",
         action="store_true",
         dest="is_3dacq",
-        help="Data is 3-D-acquired EPI (single-shot / 3-D EPI), not 2-D multi-slice. Then "
-        "there are no per-slice fields, so residual distortion is estimated as ONE 3-D PE "
-        "field (3-D pooling + through-plane regularisation) instead of slice-by-slice — "
-        "strictly better than averaging the two valid perpendicular cuts. Works for the "
-        "flow and xcorr backends (phase has no 3-D path yet), plain and rotation-aware.",
+        help="Estimate ONE 3-D PE field (3-D pooling + through-plane regularisation) "
+        "instead of slice-by-slice. Right for 3-D-acquired EPI, which has no per-slice "
+        "fields. On 2-D multi-slice data (spell it -not_slicewise) it pools more data into "
+        "each solve at the cost of ignoring that slices were acquired separately; slicewise "
+        "stays the default there. Works for the flow and xcorr backends (phase has no 3-D "
+        "path yet), plain and rotation-aware.",
     )
     me = p.add_argument_group("Multi-echo 3-D EPI (-me_3depi)")
     me.add_argument(
@@ -5278,8 +5280,8 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device | None) -> int:
     # ── which encode axes are we solving? ────────────────────────────────────
     # -pe_dir1 is the PRIMARY (in-plane) phase encode; -pe_dir2 the PARTITION. Two values
     # on -pe_dir is shorthand for both. The explicit -pe_dir2 flag implies 3-D acquisition
-    # (a partition direction is a 3-D concept); the two-value shorthand does NOT, so an
-    # existing 2-D multi-slice `-pe_dir AP IS` command line keeps its old meaning.
+    # (a partition direction is a 3-D concept), and so does the two-value shorthand: 2-D
+    # multi-slice data has ONE phase-encode axis, corrected slicewise or with -not_slicewise.
     if not args.pe_dir and args.pe_dir2 is None:
         print(
             "❌ give at least one encode direction: -pe_dir1 (primary phase encode) "
@@ -5301,6 +5303,7 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device | None) -> int:
     partition_only = False
     if len(pe1_list) == 2:
         pe_axis, pe_axis2 = pe1_list
+        args.is_3dacq = True
     elif not pe1_list:
         # -pe_dir2 alone: a single-axis solve along the PARTITION direction (e.g. the
         # primary axis is already corrected, by MEDIC or a fieldmap). Downstream this is
