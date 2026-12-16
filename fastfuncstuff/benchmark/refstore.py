@@ -55,6 +55,11 @@ def store_root(work: Path) -> Path | None:
     return None
 
 
+# Timing-protocol mark on the machine class of a reference whose outputs are now written
+# uncompressed and gzipped after the clock (checks/base.py:plain_outputs).
+UNZIPPED = "gz-after-clock"
+
+
 def machine_class(threads: int | None) -> str:
     from .arch import _get_cpu_model
 
@@ -306,11 +311,15 @@ def timed_ref(
 ) -> float | None:
     """Run a reference command through the store; returns wall seconds, or ``None`` when
     the fit came from the store but was timed on another machine class."""
-    from .checks.base import timed
+    from .checks.base import plain_outputs, timed
 
     work = Path(cwd)
     root = store_root(work)
     cls = machine_class(threads)
+    _, _, gz, fsl = plain_outputs(cmd, env)
+    if gz or fsl:
+        # times stored before compression left the clock include it: never reuse them
+        cls += f" {UNZIPPED}"
     if root is None:
         return timed(cmd, cwd, log, env=env, timeout_s=timeout_s)
     key, norm = ref_key(cmd, outputs, work, version, cwd, env)

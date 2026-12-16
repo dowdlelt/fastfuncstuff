@@ -364,3 +364,17 @@ def test_edge_alignment_is_sign_free_and_prefers_the_right_pose():
     off = edge_alignment(np.roll(epi, 5, axis=1), t1, brain, vox)
     assert right > 0.8
     assert off < right - 0.3
+
+
+def test_a_time_measured_with_gzip_on_the_clock_is_not_reused(unit):
+    """Stored before compression left the clock: the outputs still serve, the time does not."""
+    work, _, src, _ = unit
+    out = work / "ref" / "mean.nii.gz"
+    out.write_bytes(b"x")
+    cmd = ["3dTstat", "-prefix", str(out), str(src)]
+    key, norm = refstore.ref_key(cmd, [out], work, "v1", work, None)
+    old = {"timings": {refstore.machine_class(4): 5.0}, "cmd": norm, "version": "v1"}
+    assert refstore.put(work.parents[3] / "refstore", key, [out], old)
+    out.unlink()
+    t = refstore.timed_ref(cmd, [out], work, work / "commands.log", version="v1", threads=4)
+    assert t is None and out.read_bytes() == b"x"  # served from the store, never run

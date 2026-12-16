@@ -852,3 +852,38 @@ def test_finished_unit_keeps_what_its_judges_read_and_drops_undeclared_scratch(
     assert left == {"ffs/out.npz", "kept.nii", "warp.nii", "commands.log"}
     judged = wl.db.execute("SELECT path FROM artifacts WHERE retention='judged'").fetchall()
     assert [r[0].endswith("ffs/out.npz") for r in judged] == [True]
+
+
+def test_timed_keeps_compression_off_the_clock(tmp_path, monkeypatch):
+    """An output named .nii.gz is written as .nii and gzipped after the clock; an FSL tool
+    told NIFTI_GZ writes NIFTI. Either side's gzip would otherwise time the compressor."""
+    import gzip
+    import os
+
+    from fastfuncstuff.benchmark.checks.base import timed
+
+    fsl = tmp_path / "fsl"
+    (fsl / "bin").mkdir(parents=True)
+    tool = fsl / "bin" / "faketool"
+    # writes whatever its -prefix / -o / ANTs list names, as plain bytes, and the type it saw
+    tool.write_text(
+        "#!/bin/sh\n"
+        'while [ $# -gt 0 ]; do case "$1" in\n'
+        '  -prefix) printf plain > "$2"; shift;;\n'
+        '  -o) for f in $(echo "$2" | tr -d "[]" | tr , " "); do printf plain > "$f"; done; shift;;\n'
+        '  -fsl) printf "$FSLOUTPUTTYPE" > "fsl$( [ "$FSLOUTPUTTYPE" = NIFTI ] && echo .nii || echo .nii.gz)";;\n'
+        "esac; shift; done\n"
+    )
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fsl / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    log = tmp_path / "log"
+
+    timed(["faketool", "-prefix", "a.nii.gz", "-o", "[w_,w_Warped.nii.gz]"], tmp_path, log)
+    for name in ("a.nii.gz", "w_Warped.nii.gz"):
+        assert gzip.open(tmp_path / name).read() == b"plain"
+        assert not (tmp_path / name[:-3]).exists()
+
+    monkeypatch.setenv("FSLDIR", str(fsl))
+    timed(["faketool", "-fsl"], tmp_path, log, env={"FSLOUTPUTTYPE": "NIFTI_GZ"})
+    assert gzip.open(tmp_path / "fsl.nii.gz").read() == b"NIFTI"
+    assert "faketool -prefix a.nii.gz" in log.read_text()  # logged as given: adoption matches

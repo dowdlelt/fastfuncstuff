@@ -495,6 +495,7 @@ def _run_units(
             for side, vals in res.provenance.items():
                 wl.record_provenance(u["id"], side, vals)
             from .checks.base import scorer_version
+            from .refstore import UNZIPPED
 
             wl.record_provenance(u["id"], "scorer", scorer_version(chk))
             if spec is not None:  # the results version of each ffs tool the check runs
@@ -508,6 +509,9 @@ def _run_units(
                 {
                     "sides": "all" if chk.with_reference else "ffs",
                     "start": "warm" if warm else "cold",
+                    # outputs written plain and gzipped after the clock (base.plain_outputs);
+                    # runs without this key timed some compression
+                    "timing": UNZIPPED,
                 },
             )
             from ..benchmark.arch import get_hardware_info

@@ -40,6 +40,54 @@ def _stable_rank(*parts: str) -> str:
     return hashlib.sha1("|".join(parts).encode()).hexdigest()
 
 
+# Flags whose next argument names an output file (AFNI, ffs, FSL, ANTs).
+_OUT_FLAGS = frozenset({"-prefix", "-o", "-out", "-output", "--output", "--out"})
+
+
+def _fsl_tool(exe: str) -> bool:
+    import shutil
+
+    fsldir = os.environ.get("FSLDIR")
+    path = shutil.which(exe)
+    return bool(fsldir and path and Path(path).resolve().is_relative_to(Path(fsldir).resolve()))
+
+
+def plain_outputs(
+    cmd: list[str], env: dict[str, str] | None = None
+) -> tuple[list[str], dict[str, str], list[str], bool]:
+    """The command to time with compression taken out of it: ``(cmd, env, gz, fsl)``.
+
+    Compression is never part of a timing, for either side: AFNI and FSL gzip on one
+    thread, ffs through ISA-L on all of them, so a ``.nii.gz`` output turns a fit's speed-up
+    into a compressor's. Each ``.nii.gz`` named after an output flag (or inside an ANTs
+    ``[a,b]`` list there) is written as ``.nii``; ``gz`` lists those names, gzipped back
+    after the clock. An FSL tool told ``FSLOUTPUTTYPE=NIFTI_GZ`` is told ``NIFTI`` and
+    ``fsl`` is True: its new ``.nii`` files are gzipped after. ffs tools that name their
+    own outputs from a stem still gzip inside the clock (ISA-L: ~0.3 s for 334 MB)."""
+    out, gz = list(cmd), []
+    for i in range(1, len(out)):
+        if out[i - 1] not in _OUT_FLAGS:
+            continue
+        tok = out[i]
+        parts = tok[1:-1].split(",") if tok.startswith("[") and tok.endswith("]") else [tok]
+        new = [p[:-3] if p.endswith(".nii.gz") else p for p in parts]
+        gz += [p for p in parts if p.endswith(".nii.gz")]
+        out[i] = f"[{','.join(new)}]" if len(parts) > 1 or tok.startswith("[") else new[0]
+    env = dict(env or {})
+    fsl = (env.get("FSLOUTPUTTYPE") or os.environ.get("FSLOUTPUTTYPE") or "NIFTI_GZ") == "NIFTI_GZ"
+    fsl = fsl and _fsl_tool(cmd[0])
+    if fsl:
+        env["FSLOUTPUTTYPE"] = "NIFTI"
+    return out, env, gz, fsl
+
+
+def _gzip_after(paths: list[Path]) -> None:
+    from ...io.afni import _compress_gz
+
+    for p in paths:
+        _compress_gz(p, p.with_name(p.name + ".gz"), remove_original=True)
+
+
 def timed(
     cmd: list[str],
     cwd: Path,
@@ -52,18 +100,23 @@ def timed(
     The command gets its own process group and is killed as a group at ``timeout_s``:
     MATLAB (and AFNI scripts) fork helpers, and a hung child holding the parent open is
     exactly how an unattended night stalls on one unit.
+
+    Outputs are written uncompressed and gzipped after the clock (:func:`plain_outputs`);
+    the log keeps the command as given, so reference-store adoption still matches it.
     """
+    run_cmd, env, gz, fsl = plain_outputs(cmd, env)
+    before = _nii_mtimes(Path(cwd)) if fsl else {}
     t = time.monotonic()
     with open(log, "a") as f:
         f.write(f"$ {shlex.join(cmd)}\n")
         f.flush()
         proc = subprocess.Popen(
-            cmd,
+            run_cmd,
             cwd=cwd,
             stdout=f,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
-            env={**os.environ, **(env or {})},
+            env={**os.environ, **env},
             start_new_session=True,
         )
         try:
@@ -83,7 +136,22 @@ def timed(
         raise RuntimeError(f"{cmd[0]} exited {rc}:\n{tail}")
     with open(log, "a") as f:
         f.write(f"# wall {dt:.3f} s\n")
+    plain = [Path(cwd, g[:-3]) for g in gz]
+    if fsl:
+        plain += [p for p, m in _nii_mtimes(Path(cwd)).items() if before.get(p) != m]
+    plain = [p for p in dict.fromkeys(plain) if p.is_file()]
+    if plain:
+        t = time.monotonic()
+        _gzip_after(plain)
+        with open(log, "a") as f:
+            f.write(
+                f"# gzipped {len(plain)} outputs after the clock in {time.monotonic() - t:.1f} s\n"
+            )
     return dt
+
+
+def _nii_mtimes(cwd: Path) -> dict[Path, int]:
+    return {p: p.stat().st_mtime_ns for p in cwd.rglob("*.nii") if p.is_file()}
 
 
 def compress_keep(p: Path) -> Path:
