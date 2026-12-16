@@ -869,7 +869,9 @@ def test_timed_keeps_compression_off_the_clock(tmp_path, monkeypatch):
     tool.write_text(
         "#!/bin/sh\n"
         'while [ $# -gt 0 ]; do case "$1" in\n'
-        '  -prefix) printf plain > "$2"; shift;;\n'
+        # like optiwarp/3dQwarp, a sidecar named from the prefix: nl -> nl_WARP
+        '  -prefix) printf plain > "$2"; b="${2%.gz}"; b="${b%.nii}"; e="${2#"$b"}";'
+        ' printf warp > "${b}_WARP$e"; shift;;\n'
         '  -o) for f in $(echo "$2" | tr -d "[]" | tr , " "); do printf plain > "$f"; done; shift;;\n'
         '  -fsl) printf "$FSLOUTPUTTYPE" > "fsl$( [ "$FSLOUTPUTTYPE" = NIFTI ] && echo .nii || echo .nii.gz)";;\n'
         "esac; shift; done\n"
@@ -878,10 +880,13 @@ def test_timed_keeps_compression_off_the_clock(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{fsl / 'bin'}{os.pathsep}{os.environ['PATH']}")
     log = tmp_path / "log"
 
+    (tmp_path / "a_input.nii").write_bytes(b"untouched")  # same stem, not written by the run
     timed(["faketool", "-prefix", "a.nii.gz", "-o", "[w_,w_Warped.nii.gz]"], tmp_path, log)
     for name in ("a.nii.gz", "w_Warped.nii.gz"):
         assert gzip.open(tmp_path / name).read() == b"plain"
         assert not (tmp_path / name[:-3]).exists()
+    assert gzip.open(tmp_path / "a_WARP.nii.gz").read() == b"warp"  # 12-16 warp_mni failure
+    assert (tmp_path / "a_input.nii").read_bytes() == b"untouched"
 
     monkeypatch.setenv("FSLDIR", str(fsl))
     timed(["faketool", "-fsl"], tmp_path, log, env={"FSLOUTPUTTYPE": "NIFTI_GZ"})
