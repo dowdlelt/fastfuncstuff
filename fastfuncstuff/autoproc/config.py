@@ -180,6 +180,9 @@ def nl_command(backend: str) -> str:
     return " ".join([BACKENDS[backend].command, *BACKEND_FIXED_ARGS.get(backend, [])])
 
 
+# Baseline op string per backend: the pipeline's own opinion, not a tuning result.
+# Judge on lpa (same modality, same brain) and resample sharply, because these
+# means feed the grandmean and a soft kernel compounds down the chain.
 NL_BACKEND_OPTS: dict[str, str] = {
     "optiwarp_demons": "-metric lpa -final_interp wsinc5",
     "optiwarp_lk": "-metric lpa -final_interp wsinc5",
@@ -194,6 +197,10 @@ def nl_stage_opts(backend: str, stage: str) -> str:
     if backend == "formwarp":
         return _FORMWARP_OPTS[stage]
     if backend == "optiwarp_demons" and stage in ("xrun_nl", "xfmap_nl", "xses_nl"):
+        # EPI-to-EPI refinement settings that worked well on real runs (2026-12): an
+        # exception to the baseline-only rule above, kept as the default on purpose.
+        # Not a measured optimum for every acquisition; a hires vs 3T split may want
+        # its own set later. -<stage>_opts replaces this whole string.
         return (
             NL_BACKEND_OPTS[backend]
             + " -total_sigma 0.5 -update_sigma 0.6 -max_step 1.6 -conv_window 2 -conv_thresh 6e-6"
