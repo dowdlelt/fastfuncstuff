@@ -338,10 +338,10 @@ class _BenchDaemon:
         stop_daemon(self.sock)
 
 
-def run(*args, warm: bool = False, **kwargs) -> int:
-    """Run units with every ffs tool started cold, or with ``warm`` through a private
-    ffs_daemon (timings then recorded as ``<side>_warm``). Either way the bench decides,
-    not the shell: a user's FFS_DAEMON=1 would otherwise turn cold timings warm."""
+def run(*args, warm: bool = True, **kwargs) -> int:
+    """Run units with every ffs tool started through a private ffs_daemon (``warm``,
+    timings recorded as ``<side>_warm``: the intended usage), or cold. Either way the bench
+    decides, not the shell: a user's FFS_DAEMON would otherwise pick for it."""
     saved = {k: os.environ.get(k) for k in ("FFS_DAEMON", "FFS_DAEMON_SOCK")}
     os.environ.pop("FFS_DAEMON_SOCK", None)
     os.environ["FFS_DAEMON"] = "0"
@@ -883,14 +883,17 @@ def main(argv: list[str] | None = None) -> int:
         "exported to other hosts.",
     )
     p.add_argument(
-        "-warm",
-        action="store_true",
-        help="-run: start each ffs tool through a private ffs_daemon per worker, skipping "
-        "Python startup, and record its time as <side>_warm next to the cold one (the "
-        "report draws both; cold stays the headline). Scores are recorded as usual, so a "
-        "warm rerun doubles as a check that the daemon leaks no state. Without -warm every "
-        "tool starts cold, whatever FFS_DAEMON says.",
+        "-cold",
+        dest="warm",
+        action="store_false",
+        help="-run: start every ffs tool cold (a fresh Python), recorded as <side>. By default "
+        "each worker runs its ffs tools through a private ffs_daemon, the intended usage, "
+        "recorded as <side>_warm; the report takes a unit's warm time where it has one and "
+        "its cold time otherwise. FFS_DAEMON in the shell changes neither.",
     )
+    # the default since 2026-12-16; still accepted from older scripts
+    p.add_argument("-warm", dest="warm", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(warm=True)
     p.add_argument(
         "-sides",
         choices=("all", "ffs"),
@@ -1004,7 +1007,7 @@ def main(argv: list[str] | None = None) -> int:
         child += ["-until", args.until] if args.until else []
         child += ["-keep"] if args.keep else []
         child += ["-sides", args.sides]
-        child += ["-warm"] if args.warm else []
+        child += [] if args.warm else ["-cold"]
         child += ["-rerun_only"] if args.rerun_only else []
         child += ["-datasets", *args.datasets] if args.datasets else []
         wl.close()

@@ -625,7 +625,9 @@ def test_split_check_carries_old_units_until_replaced(tmp_path):
     assert set(quick.unit_id) == set(old)  # the split leaves the t-test units alone
 
 
-def test_warm_timings_add_rows_and_never_take_the_headline():
+def test_a_warm_time_stands_in_for_the_cold_one_where_a_unit_has_it():
+    """ffs_daemon is the intended usage: unit 1's warm time replaces its cold one under the
+    same pair name; unit 2, not yet rerun warm, keeps its cold time until it is."""
     import pandas as pd
 
     from fastfuncstuff.benchmark import paper
@@ -633,14 +635,15 @@ def test_warm_timings_add_rows_and_never_take_the_headline():
 
     spec = ReportSpec(summary="t", tools={}, timing={"ref": "reftool", "ffs": "ffstool"},
                       references=("ref",), speedup=(("ffs", "ref"),))  # fmt: skip
-    rows = [("ref", "cpu", 30.0), ("ffs", "cuda", 3.0), ("ffs_warm", "cuda", 1.5)]
+    rows = [(1, "ref", "cpu", 30.0), (1, "ffs", "cuda", 3.0), (1, "ffs_warm", "cuda", 1.5),
+            (2, "ref", "cpu", 30.0), (2, "ffs", "cuda", 3.0)]  # fmt: skip
     tim = pd.DataFrame(
-        [{"host": "h", "unit_id": 1, "dataset": "d", "side": s, "device": dev, "seconds": sec,
-          "arch": "x86", "host.cpu_model": "cpu"} for s, dev, sec in rows]
+        [{"host": "h", "unit_id": u, "dataset": "d", "side": s, "device": dev, "seconds": sec,
+          "arch": "x86", "host.cpu_model": "cpu"} for u, s, dev, sec in rows]
     )  # fmt: skip
-    sp = speedups(tim, spec).set_index("warm")
-    assert sp.loc[False, "speedup"] == 10.0 and sp.loc[True, "speedup"] == 20.0
-    assert sp.loc[True, "pair"] == "ffstool (warm) vs reftool"
-    # same reference time: a tie the alphabet would hand to "(warm)"
+    sp = speedups(tim, spec).set_index("unit_id")
+    assert sp.loc[1, "speedup"] == 20.0 and bool(sp.loc[1, "warm"])
+    assert sp.loc[2, "speedup"] == 10.0 and not bool(sp.loc[2, "warm"])
+    assert set(sp.pair) == {"ffstool vs reftool"}
     table = paper.speed_table({"toy": (spec, None, tim.assign(arch=next(iter(paper.ARCH))))})
-    assert table.loc[table.headline, "warm"].tolist() == [False]
+    assert table.headline.all() and len(table) == 2

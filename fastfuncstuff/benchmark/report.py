@@ -589,12 +589,20 @@ def warm_spec(spec: ReportSpec) -> ReportSpec:
 
 def speedups(tim: pd.DataFrame, spec: ReportSpec) -> pd.DataFrame:
     """Per unit and host: reference seconds / ffs seconds, for each spec pair and ffs device.
-    Warm-start timings, where a unit has them, add their own rows (``warm`` True), against
-    the same reference; cold stays the headline."""
+
+    ffs_daemon is the intended usage and the bench default (2026-12-16): a unit's warm time
+    stands in for its cold one under the same pair name (``warm`` True), and a cold time
+    counts only where that unit has no warm one yet, until reruns replace them."""
     cold = _speedups(tim, spec).assign(warm=False)
     if tim.empty or not tim.side.str.endswith(WARM).any():
         return cold
     warm = _speedups(tim, warm_spec(spec)).assign(warm=True)
+    if warm.empty:
+        return cold
+    warm["pair"] = warm.pair.str.replace(" (warm)", "", regex=False)
+    key = ["host", "unit_id", "pair", "ffs_arch", "estimated"]
+    has_warm = cold[key].merge(warm[key].drop_duplicates(), how="left", indicator=True)
+    cold = cold[(has_warm["_merge"] == "left_only").to_numpy()]
     return pd.concat([cold, warm], ignore_index=True)
 
 

@@ -841,13 +841,13 @@ def test_finished_unit_keeps_what_its_judges_read_and_drops_undeclared_scratch(
     unit = root / "units" / "toy" / "dsA" / "unit000001"
 
     fail.append(1)
-    work.run(wl, root, root / "manifests", None, 1, "cpu", False)
+    work.run(wl, root, root / "manifests", None, 1, "cpu", False, warm=False)
     assert (unit / "scratch.BRIK").exists()  # failed: left for debugging
 
     fail.clear()
     wl.db.execute("UPDATE units SET status='pending'")
     wl.db.commit()
-    work.run(wl, root, root / "manifests", None, 1, "cpu", False)
+    work.run(wl, root, root / "manifests", None, 1, "cpu", False, warm=False)
     left = {p.relative_to(unit).as_posix() for p in unit.rglob("*") if p.is_file()}
     assert left == {"ffs/out.npz", "kept.nii", "warp.nii", "commands.log"}
     judged = wl.db.execute("SELECT path FROM artifacts WHERE retention='judged'").fetchall()
