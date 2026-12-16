@@ -179,6 +179,10 @@ def test_hostset_export_run_ingest_round_trip(tmp_path, capsys):
     order = [hs5.claim_next()["id"] for _ in range(3)]
     assert order[:2] == [pending, u["id"]] and hs5.claim_next() is None
     assert hs5.db.execute("SELECT priority FROM units WHERE id=?", (order[2],)).fetchone()[0] == 2
+    out6 = export_hostset(wl, man, tmp_path / "hs6", ["moco"], 10**9, "epyc",
+                          only_ids=want, calibrate=1)  # fmt: skip
+    cal = Worklist(out6 / "worklist.sqlite").db.execute("SELECT SUM(calibrate) FROM units")
+    assert cal.fetchone()[0] == 1  # one per check
 
 
 def test_hostset_bundles_local_inputs_and_pending_units(tmp_path, monkeypatch):

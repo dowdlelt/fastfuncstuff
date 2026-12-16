@@ -935,3 +935,23 @@ def test_a_full_disk_or_quota_stops_the_run_and_fails_nothing(tmp_path, monkeypa
     assert sum(r["claimed_at"] is not None for r in rows) == 1
     assert work.out_of_space(OSError(28, "No space left on device"))
     assert not work.out_of_space(RuntimeError("3dvolreg exited 1: bad input"))
+
+
+def test_old_times_are_seeded_into_history_and_new_ones_carry_their_method(tmp_path):
+    """A calibration refit overwrites a unit's old (gzip-inclusive) reference time in
+    timings; the seeded history keeps it to compare against."""
+    wl = Worklist(tmp_path / "w.sqlite")
+    wl.add_units("moco", "dsX", [({"sub": "01"}, [])])
+    uid = wl.claim_next()["id"]
+    # a worklist from before 12-16: an old time, no history yet
+    wl.db.execute("INSERT INTO timings VALUES (?, 'ref', 'cpu', 96.0, 6, 1.0, NULL)", (uid,))
+    wl.db.execute("DELETE FROM meta WHERE key='history_seeded'")
+    wl.close()
+    wl = Worklist(tmp_path / "w.sqlite")
+    wl.record_timing(uid, "ref", "cpu", 80.0, 6, "gz-after-clock")
+    hist = wl.db.execute("SELECT run, seconds, protocol FROM timings_history ORDER BY recorded_at")
+    assert [tuple(r) for r in hist] == [("seeded", 96.0, None), (None, 80.0, "gz-after-clock")]
+    assert wl.db.execute("SELECT seconds, protocol FROM timings").fetchone()[:] == (
+        80.0, "gz-after-clock")  # fmt: skip
+    Worklist(tmp_path / "w.sqlite")  # seeding happens once
+    assert wl.db.execute("SELECT COUNT(*) FROM timings_history").fetchone()[0] == 2

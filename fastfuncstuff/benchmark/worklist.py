@@ -143,11 +143,43 @@ class Worklist:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
-        cols = {r[1] for r in self.db.execute("PRAGMA table_info(units)")}
-        if "priority" not in cols:  # worklists from before 12-16
+        self._migrate()
+        self.run: str | None = None  # tags history rows; the runner sets it per unit
+
+    def _migrate(self) -> None:
+        """Columns added on 2026-12-16 to worklists made before."""
+
+        def cols(table: str) -> set[str]:
+            return {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+
+        if "priority" not in cols("units"):
             # 0: no run on current code; 1: current runs all unverified; 2: new coverage
             self.db.execute("ALTER TABLE units ADD COLUMN priority INTEGER NOT NULL DEFAULT 2")
-        self.run: str | None = None  # tags history rows; the runner sets it per unit
+        if "calibrate" not in cols("units"):
+            # 1: refit (and time) the references even when stored (export -calibrate)
+            self.db.execute("ALTER TABLE units ADD COLUMN calibrate INTEGER NOT NULL DEFAULT 0")
+        for t in ("timings", "timings_history"):
+            if "protocol" not in cols(t):
+                # how the time was taken; NULL: before gzip left the clock (19bf54ed)
+                self.db.execute(f"ALTER TABLE {t} ADD COLUMN protocol TEXT")
+        # History began 12-16; seed it once with what the tables held, so the first rerun
+        # of a unit (a calibration refit above all) leaves the older numbers to compare.
+        if self.meta("history_seeded") is None:
+            with self._tx():
+                self.db.execute(
+                    "INSERT INTO timings_history (unit_id, side, device, seconds, threads,"
+                    " recorded_at, run, protocol) SELECT unit_id, side, device, seconds,"
+                    " threads, recorded_at, 'seeded', protocol FROM timings WHERE recorded_at <"
+                    " (SELECT COALESCE(MIN(recorded_at), 1e18) FROM timings_history)"
+                )
+                self.db.execute(
+                    "INSERT INTO metrics_history SELECT unit_id, judge, metric, value,"
+                    " recorded_at, 'seeded' FROM metrics WHERE recorded_at <"
+                    " (SELECT COALESCE(MIN(recorded_at), 1e18) FROM metrics_history)"
+                )
+                self.db.execute(
+                    "INSERT OR REPLACE INTO meta VALUES ('history_seeded', ?)", (str(time.time()),)
+                )
 
     def close(self) -> None:
         self.db.close()
@@ -328,12 +360,24 @@ class Worklist:
         return len(drop)
 
     def record_timing(
-        self, unit_id: int, side: str, device: str, seconds: float, threads: int | None = None
+        self,
+        unit_id: int,
+        side: str,
+        device: str,
+        seconds: float,
+        threads: int | None = None,
+        protocol: str | None = None,
     ) -> None:
         row = (unit_id, side, device, seconds, threads, time.time())
-        self.db.execute("INSERT OR REPLACE INTO timings VALUES (?, ?, ?, ?, ?, ?)", row)
         self.db.execute(
-            "INSERT INTO timings_history VALUES (?, ?, ?, ?, ?, ?, ?)", (*row, self.run)
+            "INSERT OR REPLACE INTO timings (unit_id, side, device, seconds, threads,"
+            " recorded_at, protocol) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (*row, protocol),
+        )
+        self.db.execute(
+            "INSERT INTO timings_history (unit_id, side, device, seconds, threads, recorded_at,"
+            " run, protocol) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (*row, self.run, protocol),
         )
 
     def record_artifact(self, unit_id: int, path: Path, retention: str) -> None:

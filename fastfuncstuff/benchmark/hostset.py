@@ -95,6 +95,7 @@ def export_hostset(
     repeat_elsewhere: bool = False,
     only_ids: set[int] | None = None,
     priority: dict[int, int] | None = None,
+    calibrate: int = 0,
 ) -> Path:
     """``priority`` ({unit id: 0 no current run, 1 unverified}; others 2, new coverage)
     orders the claims on the other host."""
@@ -124,13 +125,20 @@ def export_hostset(
         raise ValueError(f"no exportable units for {checks}")
     (out / "manifests").mkdir(parents=True)
     hs = Worklist(out / "worklist.sqlite")
+    # select_units spreads each check's units over datasets: its first N span the sizes
+    seen: dict[str, int] = {}
+    cal = set()
+    for u in units:
+        if seen.get(u["check_name"], 0) < calibrate:
+            seen[u["check_name"]] = seen.get(u["check_name"], 0) + 1
+            cal.add(u["id"])
     with hs._tx():
         for u in units:
             hs.db.execute(
-                "INSERT INTO units (id, check_name, dataset, unit_key, inputs, added_at, priority)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO units (id, check_name, dataset, unit_key, inputs, added_at, priority,"
+                " calibrate) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (u["id"], u["check_name"], u["dataset"], u["unit_key"], u["inputs"], time.time(),
-                 (priority or {}).get(u["id"], 2)),
+                 (priority or {}).get(u["id"], 2), int(u["id"] in cal)),
             )  # fmt: skip
     bundled_mb = 0.0
     for ds in sorted({u["dataset"] for u in units}):

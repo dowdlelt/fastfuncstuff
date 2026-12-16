@@ -413,6 +413,7 @@ def timed_ref(
         return timed(cmd, cwd, log, env=env, timeout_s=timeout_s)
     key, norm = ref_key(cmd, outputs, work, version, cwd, env)
     derived, maker = derive if derive is not None else ([], None)
+    refit = refit or os.environ.get("FFS_BENCH_REFIT") == "1"
 
     def make() -> None:
         # a restored file is a hard link into the read-only store: never write through it

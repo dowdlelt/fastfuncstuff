@@ -382,7 +382,11 @@ def test_a_time_measured_with_gzip_on_the_clock_is_not_reused(unit):
 
 def _by_value_run(work, tool, src, refit=False, keep_all=False):
     """A fake reference writing a big output (the 'series') and a small one (the params)."""
-    series, params, mean = work / "ref" / "moco.txt", work / "ref" / "params.txt", work / "ref" / "mean.txt"
+    series, params, mean = (
+        work / "ref" / "moco.txt",
+        work / "ref" / "params.txt",
+        work / "ref" / "mean.txt",
+    )
     cmd = [sys.executable, str(tool), str(src), str(series)]
 
     def make_params_and_mean():
@@ -436,3 +440,11 @@ def test_an_old_full_entry_is_slimmed_on_its_first_by_value_hit(unit, monkeypatc
     run()
     assert _runs(counter) == 1 and series.exists() and mean.read_text() == "mean of ABC"
     assert not list(root.rglob("*moco.txt")) and list(root.rglob("*mean.txt"))
+
+
+def test_a_calibration_unit_refits_a_stored_reference(unit, monkeypatch):
+    work, tool, src, counter = unit
+    _run(work, tool, src, counter)
+    monkeypatch.setenv("FFS_BENCH_REFIT", "1")
+    t, _ = _run(work, tool, src, counter)
+    assert _runs(counter) == 2 and t is not None

@@ -362,7 +362,7 @@ def run(*args, warm: bool = True, **kwargs) -> int:
     """Run units with every ffs tool started through a private ffs_daemon (``warm``,
     timings recorded as ``<side>_warm``: the intended usage), or cold. Either way the bench
     decides, not the shell: a user's FFS_DAEMON would otherwise pick for it."""
-    saved = {k: os.environ.get(k) for k in ("FFS_DAEMON", "FFS_DAEMON_SOCK")}
+    saved = {k: os.environ.get(k) for k in ("FFS_DAEMON", "FFS_DAEMON_SOCK", "FFS_BENCH_REFIT")}
     os.environ.pop("FFS_DAEMON_SOCK", None)
     os.environ["FFS_DAEMON"] = "0"
     daemon = _BenchDaemon() if warm else None
@@ -483,6 +483,10 @@ def _run_units(
             if chk.curation["sidecar"] or chk.curation["noise_volumes"] is not None or chk.curation["events_columns"]:  # fmt: skip
                 wl.record_provenance(u["id"], "curation", chk.curation)
             served0 = daemon.ensure() if daemon is not None else 0
+            # a calibration unit times its references even when stored (export -calibrate)
+            os.environ.pop("FFS_BENCH_REFIT", None)
+            if u["calibrate"]:
+                os.environ["FFS_BENCH_REFIT"] = "1"
             from .readtrace import trace_reads
 
             with trace_reads(work) as judged:
@@ -504,7 +508,9 @@ def _run_units(
                     from .report_spec import WARM  # not .report: that needs pandas
 
                     side += WARM
-                wl.record_timing(u["id"], side, dev, sec, thr)
+                from .refstore import UNZIPPED
+
+                wl.record_timing(u["id"], side, dev, sec, thr, UNZIPPED)
             for path, retention in res.artifacts:
                 wl.record_artifact(u["id"], path, retention)
             # What the judges read, kept for a rescore. A check's own word wins: an input
@@ -881,6 +887,15 @@ def main(argv: list[str] | None = None) -> int:
         "(default prunes them once scored, as here).",
     )
     p.add_argument(
+        "-calibrate",
+        type=int,
+        default=0,
+        metavar="N",
+        help="-export_hostset: N units per check (spread over datasets, so over sizes) whose "
+        "references are refit and timed even when stored: the units that measure what the "
+        "old timings' gzip cost, per machine, so the rest can be corrected.",
+    )
+    p.add_argument(
         "-stale",
         action="store_true",
         help="-export_hostset: units with no run on current code (aged by a MAJOR bump).",
@@ -1037,7 +1052,8 @@ def main(argv: list[str] | None = None) -> int:
         export_hostset(wl, args.manifests, args.export_hostset, checks,
                        args.n or (2 if only is None else 10**9), args.label, args.datasets,
                        args.include_pending, args.bundle_local, not args.keep_outputs,
-                       args.repeat_elsewhere, only, prio if only is not None else None)  # fmt: skip
+                       args.repeat_elsewhere, only, prio if only is not None else None,
+                       args.calibrate)  # fmt: skip
     elif args.submit:
         from .hostset import submit
 
