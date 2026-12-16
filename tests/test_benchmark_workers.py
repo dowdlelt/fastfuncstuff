@@ -163,6 +163,13 @@ def test_hostset_export_run_ingest_round_trip(tmp_path, capsys):
     out3 = export_hostset(wl, man, tmp_path / "hs3", ["moco"], 4, "mac", repeat_elsewhere=True)
     ids3 = {r[0] for r in Worklist(out3 / "worklist.sqlite").db.execute("SELECT id FROM units")}
     assert u["id"] in ids3
+    # a selected list (work -from_host / -stale) is taken whole, a pending unit included,
+    # and what another host already ran is not left out: rerunning it is the point
+    pending = wl.db.execute("SELECT id FROM units WHERE status='pending'").fetchone()[0]
+    want = {u["id"], pending}
+    out4 = export_hostset(wl, man, tmp_path / "hs4", ["moco"], 10**9, "epyc", only_ids=want)
+    ids4 = {r[0] for r in Worklist(out4 / "worklist.sqlite").db.execute("SELECT id FROM units")}
+    assert ids4 == want
 
 
 def test_hostset_bundles_local_inputs_and_pending_units(tmp_path, monkeypatch):

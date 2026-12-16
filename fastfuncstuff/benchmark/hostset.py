@@ -33,15 +33,19 @@ def select_units(
     include_pending: bool = False,
     bundle_local: bool = False,
     skip_ids: set[int] = frozenset(),  # type: ignore[assignment]
+    only_ids: set[int] | None = None,
 ) -> tuple[list, list[str]]:
     """Up to ``n`` units per check, distinct datasets first, leaving out ``skip_ids``.
 
     Finished units by default: the point is a comparison with what this host already
-    measured; ``include_pending`` adds units not run here yet. Datasets on a local tree
-    cannot be fetched elsewhere, so they are skipped unless ``bundle_local`` copies their
-    inputs into the host set."""
+    measured; ``include_pending`` adds units not run here yet. ``only_ids`` (a
+    :func:`query_units` answer) takes exactly those units, wherever they ran. Datasets on a
+    local tree cannot be fetched elsewhere, so they are skipped unless ``bundle_local``
+    copies their inputs into the host set."""
     picked, skipped = [], []
     states = ("done", "pending") if include_pending else ("done",)
+    if only_ids is not None:
+        states = ("done", "pending", "failed")  # a host's unit is pending here
     for check in checks:
         rows = wl.db.execute(
             f"SELECT * FROM units WHERE check_name=? AND status IN ({','.join('?' * len(states))})"
@@ -51,6 +55,8 @@ def select_units(
         by_ds: dict[str, list] = {}
         for r in rows:
             if (datasets and r["dataset"] not in datasets) or r["id"] in skip_ids:
+                continue
+            if only_ids is not None and r["id"] not in only_ids:
                 continue
             m = manifests.get(r["dataset"])
             if m is None or (m["source"]["kind"] != "s3" and not bundle_local):
@@ -81,6 +87,7 @@ def export_hostset(
     bundle_local: bool = False,
     prune_outputs: bool = True,
     repeat_elsewhere: bool = False,
+    only_ids: set[int] | None = None,
 ) -> Path:
     import yaml
 
@@ -92,9 +99,17 @@ def export_hostset(
     manifests = {m["dataset_id"]: m for m in load_manifests(manifests_dir, curated=False)}
     # A unit another host already finished adds nothing on the next one: sets grow by new units.
     # A new architecture is the exception: re-timing the same units is what it is for.
-    elsewhere = set() if repeat_elsewhere else done_on_hosts(wl)
+    elsewhere = set() if repeat_elsewhere or only_ids is not None else done_on_hosts(wl)
     units, skipped = select_units(
-        wl, checks, n, manifests, list(datasets), include_pending, bundle_local, elsewhere
+        wl,
+        checks,
+        n,
+        manifests,
+        list(datasets),
+        include_pending,
+        bundle_local,
+        elsewhere,
+        only_ids,
     )
     if not units:
         raise ValueError(f"no exportable units for {checks}")
@@ -148,6 +163,54 @@ def export_hostset(
         print(f"bundled local inputs: {bundled_mb:.0f} MB under {out / 'data'}")
     if skipped:
         print(f"skipped local-only datasets (use -bundle_local): {' '.join(skipped)}")
+    return out
+
+
+def query_units(
+    root: Path,
+    checks: list[str],
+    stale: bool = False,
+    unverified: bool = False,
+    from_hosts: tuple[str, ...] = (),
+) -> dict[str, set[int]]:
+    """Units to run again, per check, read from every worklist this root knows.
+
+    A host set is only a view on the central worklist: any set, lost or deleted, can be
+    rebuilt from its units here. ``from_hosts`` keeps units those hosts (labels as
+    ``-hosts`` lists them) finished; ``stale`` keeps units with no run left on current
+    code (every run aged by a MAJOR bump), ``unverified`` units whose current runs are all
+    unverified. Given both, either qualifies; with neither, every unit of ``from_hosts``."""
+    from . import report as R
+    from .checks import CHECKS
+
+    out: dict[str, set[int]] = {}
+    for check in checks:
+        spec = getattr(CHECKS[check], "report", None)
+        if spec is None:
+            continue
+        runs, _, _ = R.load_check(
+            root, check, spec.code, True, tuple(spec.references), spec.since,
+            since_device=spec.since_device,
+        )  # fmt: skip
+        if runs.empty:
+            continue
+        if from_hosts:
+            mine = set(runs.loc[runs.host.isin(from_hosts), "unit_id"].astype(int))
+            runs = runs[runs.unit_id.isin(mine)]
+        st = runs.stale.astype(bool)
+        uv = runs.get("unverified", st & False).astype(bool)
+        per = (
+            runs.assign(fresh=~st, verified=~st & ~uv)
+            .groupby("unit_id")[["fresh", "verified"]]
+            .any()
+        )
+        keep = ~per.fresh if stale else per.fresh & False
+        if unverified:
+            keep |= per.fresh & ~per.verified
+        if not (stale or unverified):
+            keep = per.fresh | True
+        if ids := {int(u) for u in per.index[keep.to_numpy(bool)]}:
+            out[check] = ids
     return out
 
 

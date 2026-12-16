@@ -771,7 +771,9 @@ def main(argv: list[str] | None = None) -> int:
         metavar="DIR",
         type=Path,
         help="Write a host set to DIR: -n finished units of each of -checks (default 2), from "
-        "public datasets, plus their manifests. Run it elsewhere with FFS_BENCH_ROOT=DIR.",
+        "public datasets, plus their manifests. Run it elsewhere with FFS_BENCH_ROOT=DIR. "
+        "With -stale, -unverified or -from_host, the units those select instead (every one "
+        "unless -n caps it per check; all checks unless -checks narrows them).",
     )
     act.add_argument(
         "-ingest", metavar="DIR", type=Path, help="Register a synced host set (re-ingest replaces)."
@@ -846,6 +848,24 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="-export_hostset: the other host keeps its regenerable outputs for inspection "
         "(default prunes them once scored, as here).",
+    )
+    p.add_argument(
+        "-stale",
+        action="store_true",
+        help="-export_hostset: units with no run on current code (aged by a MAJOR bump).",
+    )
+    p.add_argument(
+        "-unverified",
+        action="store_true",
+        help="-export_hostset: units whose current runs are all unverified.",
+    )
+    p.add_argument(
+        "-from_host",
+        nargs="+",
+        default=[],
+        metavar="LABEL",
+        help="-export_hostset: units these ingested hosts ran (labels as -hosts lists them); "
+        "rebuilds a lost set. With -stale / -unverified, only those of these hosts' units.",
     )
     p.add_argument(
         "-repeat_elsewhere",
@@ -960,11 +980,24 @@ def main(argv: list[str] | None = None) -> int:
     elif args.export_hostset:
         from .hostset import export_hostset
 
-        if not args.checks:
-            p.error("-export_hostset needs -checks")
-        export_hostset(wl, args.manifests, args.export_hostset, args.checks, args.n or 2,
-                       args.label, args.datasets, args.include_pending, args.bundle_local,
-                       not args.keep_outputs, args.repeat_elsewhere)  # fmt: skip
+        only = None
+        checks = list(args.checks)
+        if args.stale or args.unverified or args.from_host:
+            from .checks import CHECKS
+            from .hostset import query_units
+
+            found = query_units(args.root, checks or sorted(CHECKS), args.stale,
+                                args.unverified, tuple(args.from_host))  # fmt: skip
+            for c, ids in found.items():
+                print(f"{c}: {len(ids)} units selected")
+            checks = sorted(found)
+            only = set().union(*found.values()) if found else set()
+        if not checks:
+            p.error("-export_hostset needs -checks (or a selector that finds units)")
+        export_hostset(wl, args.manifests, args.export_hostset, checks,
+                       args.n or (2 if only is None else 10**9), args.label, args.datasets,
+                       args.include_pending, args.bundle_local, not args.keep_outputs,
+                       args.repeat_elsewhere, only)  # fmt: skip
     elif args.submit:
         from .hostset import submit
 

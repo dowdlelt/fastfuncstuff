@@ -105,3 +105,28 @@ def test_rerun_matches_the_stored_runs_sides(tmp_path, monkeypatch):
     V.revalidate(wl, root, root / "manifests", "moco", 2, {"ffs_only": False}, ("cpu",))
     assert sorted(calls, key=lambda c: c[1]) == [({ids[1]}, False), ({ids[0]}, True)]
     wl.close()
+
+
+def test_query_units_rebuilds_a_set_from_the_central_worklist(monkeypatch):
+    """A host set is a view on the worklist: -from_host rebuilds a lost one, -stale picks
+    units with no current run, -unverified units whose current runs are all unverified."""
+    import pandas as pd
+
+    from fastfuncstuff.benchmark import hostset
+
+    runs = pd.DataFrame(
+        [  # unit, host, stale, unverified
+            (1, "epyc16", True, False), (1, "local", False, False),  # rerun here: current
+            (2, "epyc16", True, False),  # only an aged run
+            (3, "epyc16", False, True),  # current but unverified
+            (4, "mac", False, True), (4, "local", False, False),  # verified elsewhere
+            (5, "mac", True, False),
+        ],
+        columns=["unit_id", "host", "stale", "unverified"],
+    )  # fmt: skip
+    monkeypatch.setattr(R, "load_check", lambda *a, **k: (runs, None, None))
+    q = lambda **k: hostset.query_units(None, ["moco"], **k).get("moco", set())  # noqa: E731
+    assert q(from_hosts=("epyc16",)) == {1, 2, 3}
+    assert q(stale=True) == {2, 5}
+    assert q(unverified=True) == {3}
+    assert q(stale=True, unverified=True, from_hosts=("epyc16",)) == {2, 3}
