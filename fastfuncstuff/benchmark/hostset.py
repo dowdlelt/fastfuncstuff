@@ -54,9 +54,15 @@ def select_units(
         ).fetchall()
         by_ds: dict[str, list] = {}
         for r in rows:
-            if (datasets and r["dataset"] not in datasets) or r["id"] in skip_ids:
+            if datasets and r["dataset"] not in datasets:
                 continue
-            if only_ids is not None and r["id"] not in only_ids:
+            if only_ids is not None and r["id"] in only_ids:
+                pass  # selected: rerunning it is the point, wherever it ran
+            elif (
+                r["id"] in skip_ids
+                or only_ids is not None
+                and not (include_pending and r["status"] == "pending")
+            ):
                 continue
             m = manifests.get(r["dataset"])
             if m is None or (m["source"]["kind"] != "s3" and not bundle_local):
@@ -88,7 +94,10 @@ def export_hostset(
     prune_outputs: bool = True,
     repeat_elsewhere: bool = False,
     only_ids: set[int] | None = None,
+    priority: dict[int, int] | None = None,
 ) -> Path:
+    """``priority`` ({unit id: 0 no current run, 1 unverified}; others 2, new coverage)
+    orders the claims on the other host."""
     import yaml
 
     from .census import load_manifests
@@ -99,7 +108,7 @@ def export_hostset(
     manifests = {m["dataset_id"]: m for m in load_manifests(manifests_dir, curated=False)}
     # A unit another host already finished adds nothing on the next one: sets grow by new units.
     # A new architecture is the exception: re-timing the same units is what it is for.
-    elsewhere = set() if repeat_elsewhere or only_ids is not None else done_on_hosts(wl)
+    elsewhere = set() if repeat_elsewhere else done_on_hosts(wl)
     units, skipped = select_units(
         wl,
         checks,
@@ -118,10 +127,11 @@ def export_hostset(
     with hs._tx():
         for u in units:
             hs.db.execute(
-                "INSERT INTO units (id, check_name, dataset, unit_key, inputs, added_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (u["id"], u["check_name"], u["dataset"], u["unit_key"], u["inputs"], time.time()),
-            )
+                "INSERT INTO units (id, check_name, dataset, unit_key, inputs, added_at, priority)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (u["id"], u["check_name"], u["dataset"], u["unit_key"], u["inputs"], time.time(),
+                 (priority or {}).get(u["id"], 2)),
+            )  # fmt: skip
     bundled_mb = 0.0
     for ds in sorted({u["dataset"] for u in units}):
         m = manifests[ds]

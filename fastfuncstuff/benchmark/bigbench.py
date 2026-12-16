@@ -94,6 +94,13 @@ def settings(args):
     ]
 
 
+def _submit(root: Path, out: Path) -> None:
+    from .hostset import submit
+
+    out.mkdir(exist_ok=True)
+    submit(root, out)
+
+
 def current_unit(root, check):
     """Show the oldest active unit, including its tool even when the worker is quiet."""
     with closing(_connect(root / WORKLIST)) as db:
@@ -421,6 +428,10 @@ def run_queue(jobs, args, flags, stop, stamp):
                     before_run = rows[check]
                     launch(cmd, root, log, jobs, check)
             ran = True
+            if not args.plan and not args.no_submit:
+                # after every check, into this run's one folder: a four-day run can be
+                # synced (and ingested) at any point, not only when it ends
+                _submit(root, root.with_name(f"{root.name}-submit-{stamp}"))
             if not args.plan:
                 after = rows[check]
                 new_failures = after["failed"] - before_run["failed"]
@@ -440,10 +451,7 @@ def run_queue(jobs, args, flags, stop, stamp):
             if args.plan:
                 print(shlex.join([*base, "-submit", str(out)]))
             else:
-                from .hostset import submit
-
-                out.mkdir()
-                submit(root, out)
+                _submit(root, out)
                 print(f"SYNC {out}", flush=True)
         if low:
             raise RuntimeError(f"{root} disk low ({low}). Remaining work stays pending.")

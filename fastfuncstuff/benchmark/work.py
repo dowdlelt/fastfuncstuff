@@ -864,7 +864,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "-include_pending",
         action="store_true",
-        help="-export_hostset: also take units not yet run here (default: finished only).",
+        help="-export_hostset: also take units not yet run here (default: finished only). "
+        "With -stale / -unverified, adds units no host has run, after the selected ones: "
+        "claims go no-current-run first, then unverified, then new coverage.",
     )
     p.add_argument(
         "-bundle_local",
@@ -1015,18 +1017,27 @@ def main(argv: list[str] | None = None) -> int:
             from .checks import CHECKS
             from .hostset import query_units
 
-            found = query_units(args.root, checks or sorted(CHECKS), args.stale,
-                                args.unverified, tuple(args.from_host))  # fmt: skip
+            names, hosts = checks or sorted(CHECKS), tuple(args.from_host)
+            prio: dict[int, int] = {}
+            found: dict[str, set[int]] = {}
+            # one query per selector: the priority says which one picked the unit
+            for p_, (st, uv) in ((0, (True, False)), (1, (False, True))):
+                if (args.stale, args.unverified)[p_]:
+                    for c, ids in query_units(args.root, names, st, uv, hosts).items():
+                        found.setdefault(c, set()).update(ids)
+                        prio.update({i: min(prio.get(i, 2), p_) for i in ids})
+            if not (args.stale or args.unverified):
+                found = query_units(args.root, names, False, False, hosts)
             for c, ids in found.items():
                 print(f"{c}: {len(ids)} units selected")
-            checks = sorted(found)
+            checks = sorted(set(found) | (set(names) if args.include_pending else set()))
             only = set().union(*found.values()) if found else set()
         if not checks:
             p.error("-export_hostset needs -checks (or a selector that finds units)")
         export_hostset(wl, args.manifests, args.export_hostset, checks,
                        args.n or (2 if only is None else 10**9), args.label, args.datasets,
                        args.include_pending, args.bundle_local, not args.keep_outputs,
-                       args.repeat_elsewhere, only)  # fmt: skip
+                       args.repeat_elsewhere, only, prio if only is not None else None)  # fmt: skip
     elif args.submit:
         from .hostset import submit
 

@@ -143,6 +143,10 @@ class Worklist:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(units)")}
+        if "priority" not in cols:  # worklists from before 12-16
+            # 0: no run on current code; 1: current runs all unverified; 2: new coverage
+            self.db.execute("ALTER TABLE units ADD COLUMN priority INTEGER NOT NULL DEFAULT 2")
         self.run: str | None = None  # tags history rows; the runner sets it per unit
 
     def close(self) -> None:
@@ -241,7 +245,7 @@ class Worklist:
                 " ROW_NUMBER() OVER (PARTITION BY check_name, dataset ORDER BY id) AS rr,"
                 " ROW_NUMBER() OVER (PARTITION BY check_name ORDER BY id) AS cr FROM units)"
                 f" WHERE {' AND '.join(where)}"
-                " ORDER BY cr > 1, id NOT IN (SELECT id FROM prefer), rr, id LIMIT 1",
+                " ORDER BY priority, cr > 1, id NOT IN (SELECT id FROM prefer), rr, id LIMIT 1",
                 args,
             ).fetchone()
             if row is None or peek:

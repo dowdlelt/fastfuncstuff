@@ -170,6 +170,15 @@ def test_hostset_export_run_ingest_round_trip(tmp_path, capsys):
     out4 = export_hostset(wl, man, tmp_path / "hs4", ["moco"], 10**9, "epyc", only_ids=want)
     ids4 = {r[0] for r in Worklist(out4 / "worklist.sqlite").db.execute("SELECT id FROM units")}
     assert ids4 == want
+    # one set for everything: the selected units first by priority, then new coverage
+    wl.add_units("moco", "dsB", [({"sub": "09"}, ["y"])])
+    prio = {pending: 0, u["id"]: 1}
+    out5 = export_hostset(wl, man, tmp_path / "hs5", ["moco"], 10**9, "epyc",
+                          include_pending=True, only_ids=want, priority=prio)  # fmt: skip
+    hs5 = Worklist(out5 / "worklist.sqlite")
+    order = [hs5.claim_next()["id"] for _ in range(3)]
+    assert order[:2] == [pending, u["id"]] and hs5.claim_next() is None
+    assert hs5.db.execute("SELECT priority FROM units WHERE id=?", (order[2],)).fetchone()[0] == 2
 
 
 def test_hostset_bundles_local_inputs_and_pending_units(tmp_path, monkeypatch):
