@@ -79,3 +79,29 @@ def test_pick_one_group_per_code_version_then_compare_records_agreement(tmp_path
         1.5,
     ]
     wl.close()
+
+
+def test_rerun_matches_the_stored_runs_sides(tmp_path, monkeypatch):
+    """An ffs-only stored run is rerun ffs-only: judges such as blipflip's mask change with
+    the reference, so a full rerun 'disagreed' with no code change (2026-12-16)."""
+    from fastfuncstuff.benchmark import hostset, work
+
+    root = tmp_path / "bench"
+    (root / "manifests").mkdir(parents=True)
+    (root / "manifests" / "dsA.yaml").write_text("dataset_id: x\n")
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("moco", "dsA", [({"sub": f"{i:02d}"}, [f"x{i}"]) for i in range(2)])
+    ids = [wl.claim_next()["id"] for _ in range(2)]
+    for uid in ids:
+        _unit(wl, uid, "old", 1.0)
+    wl.record_provenance(ids[0], "run", {"sides": "ffs"})
+    wl.record_provenance(ids[1], "run", {"sides": "all"})
+    monkeypatch.setattr(R, "repo_head", lambda: "head")
+    monkeypatch.setattr(R, "code_changed", lambda x, y, f: x != y)
+    calls = []
+    monkeypatch.setattr(work, "run", lambda hs, out, *a, ffs_only, **k: calls.append(
+        ({u for (u,) in hs.db.execute("SELECT id FROM units")}, ffs_only)))  # fmt: skip
+    monkeypatch.setattr(hostset, "ingest", lambda *a: None)
+    V.revalidate(wl, root, root / "manifests", "moco", 2, {"ffs_only": False}, ("cpu",))
+    assert sorted(calls, key=lambda c: c[1]) == [({ids[1]}, False), ({ids[0]}, True)]
+    wl.close()
