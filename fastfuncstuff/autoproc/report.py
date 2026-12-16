@@ -4,7 +4,7 @@ from pathlib import Path
 
 from . import config, emit, glm
 from .family import family_dir, signature
-from .plan import Plan
+from .plan import Plan, effective_anat_source
 
 
 def _model(task, runs, opt, root, folder):
@@ -76,10 +76,31 @@ def describe(plan: Plan, root: str, work_dir: str) -> dict:
         so = sub.options
         folder = Path(work_dir) / label
         runs = []
+        first = emit._first_by_session(sub)
+        fmt = ".nii" + so.fmt
+        lane = emit._primary_lane(sub)
         for pr in sub.runs:
+            anchor = first[pr.bold.session]
+            surface = emit.surface_chain(pr) if so.surface_target else []
+            echoes = range(1, pr.bold.n_echoes + 1) if pr.bold.is_multiecho else []
+            base = emit._xrun_base(pr, anchor, lane)
             runs.append(
                 dict(
                     id=emit._frag(pr),
+                    session=pr.bold.session,
+                    run=pr.bold.run,
+                    ref_fmap=pr.ref_fmap_id,
+                    xrun_base=base.replace("$FMT", so.fmt) if base else None,
+                    surface_chain=surface,
+                    surface_files=emit.chain_files(pr, fmt, so, tokens=surface),
+                    echo_inputs=[str(path) for path in pr.bold.echo_mags],
+                    echo_chains=[
+                        dict(
+                            volume=emit.chain_files(pr, fmt, so, echo=e),
+                            surface=emit.chain_files(pr, fmt, so, tokens=surface, echo=e),
+                        )
+                        for e in echoes
+                    ],
                     task=pr.bold.task,
                     input=str(pr.bold.mag_path),
                     fieldmap=pr.fmap.fmap_id if pr.fmap else None,
@@ -88,7 +109,7 @@ def describe(plan: Plan, root: str, work_dir: str) -> dict:
                     sbref=pr.use_sbref,
                     multiecho=pr.bold.is_multiecho,
                     transforms=list(reversed(pr.warp_chain)),
-                    application_files=emit.chain_files(pr, ".nii" + so.fmt, so),
+                    application_files=emit.chain_files(pr, fmt, so),
                     model_input=str(folder / emit.model_input(pr, so, so.final_fmt)),
                     output=str(folder / f"stage10.final.{emit._frag(pr)}.nii{so.final_fmt}"),
                 )
@@ -108,6 +129,9 @@ def describe(plan: Plan, root: str, work_dir: str) -> dict:
                 folder=label,
                 geometry=signature(sub.runs[0].bold).describe(),
                 reference=sub.ref_session,
+                lane=lane,
+                borrowed=bool(so.ref_file or so.grand_reference),
+                anat_source=effective_anat_source(sub) if so.go_to_anat else None,
                 runs=runs,
                 models=models,
                 skipped=skipped,
@@ -137,6 +161,7 @@ def describe(plan: Plan, root: str, work_dir: str) -> dict:
         fc_seed=opt.fc_seed_1d,
         micare=opt.micare_mode if opt.micare else "off",
         nordic=opt.want_nordic,
+        motsim=opt.motsim,
         physio=opt.physio,
         backends={k: getattr(opt, k + "_backend") for k in config.NL_STAGE_KEYS},
         stage_options={k: opt.stage_opts(k) for k in config.STAGE_OPT_KEYS},

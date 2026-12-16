@@ -11,6 +11,22 @@ figure or machine-readable report. Preview writes only the requested export.
 Omit `-show_plan` to generate the script and designs. Add `-exec` to run it.
 The generated QC report links to the plan.
 
+## Read the diagram
+
+Follow the green line from the BOLD runs to the final sampling step. Black
+arrows track reference images. Orange operations estimate transforms, and
+dashed blue lines carry those transforms to the sampling chain. Read the
+chain from the output coordinate back to the source frame. Its arrows
+describe coordinate operations, so ten links do not imply ten interpolations.
+Surface samples start at the subject’s cortical ribbon and omit the MNI links.
+
+Runs with the same reference and registration steps can share a row. Each
+still has its own motion estimates. In HTML, click a row to inspect its first
+run, or use the selector below the diagram to see a particular run’s anchor
+and ordered transform files, separately for each echo and target. The small
+event traces and design matrices are schematic. Inspect the task designs
+below the figure for the selected event files and nuisance sources.
+
 ## Choose effort
 
 | Recipe | Spatial processing | Default GLM nuisance per run |

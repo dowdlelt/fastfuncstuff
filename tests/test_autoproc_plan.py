@@ -4758,3 +4758,53 @@ def test_selection_reuses_timing_and_never_reads_pending_pcs(tmp_path, monkeypat
     plan.runs.pop()
     script = write_script(plan, str(tmp_path), bids_root=str(tmp_path))
     assert "skipping denoise" in script and "ffs_denoise " + chr(92) not in script
+
+
+def test_board_reports_the_emitted_echo_and_surface_pullbacks(tmp_path):
+    from xml.etree import ElementTree
+
+    from fastfuncstuff.autoproc import figure, report
+
+    subj = Subject("X", [Session("01", [_me_run("01", "foo", "1")])])
+    opt = Options(
+        go_to_anat=True,
+        anat_path="/data/sub-X_T1w.nii.gz",
+        acq_3d=True,
+        locomoco=True,
+        do_mni=True,
+        mni_template="template.nii.gz",
+        surface_target=["native"],
+        fs_subject="/fs/sub-X",
+        device="cpu",
+    )
+    plan = build_plan(subj, opt)
+    script = write_script(plan, "wd", bids_root=str(tmp_path)).replace("$FMT", opt.fmt)
+    details = report.describe(plan, str(tmp_path), "wd")
+    run = details["families"][0]["runs"][0]
+    assert run["surface_chain"] == list(reversed(run["transforms"]))[2:]
+    for i, chains in enumerate(run["echo_chains"], 1):
+        for name, target in [("ECHAIN", "volume"), ("SURFCHAIN", "surface")]:
+            files = " ".join(chains[target])
+            key = f"01:foo:1|{i}"
+            assert f'{name}[{key!r}]="{files}"' in script
+    board = ElementTree.fromstring(figure.svg(details))
+    assert "mni_nl → mni_lin → anat_lin" in "".join(board.itertext())
+    assert "VSCALE:1,1,4.71053:" in figure.page(details)
+
+
+def test_board_groups_shared_references_but_keeps_each_run_selectable(tmp_path):
+    from fastfuncstuff.autoproc import figure, report
+
+    runs = [_run("01", "foo", i) for i in ("1", "2", "3")]
+    maps = [
+        FmapGroup("01", "A", Path("/a.nii.gz"), {}, [("foo", "1")]),
+        FmapGroup("01", "B", Path("/b.nii.gz"), {}, [("foo", "2"), ("foo", "3")]),
+    ]
+    opt = Options(fmap_ref=["A"], xfmap_nonlin=True, go_to_anat=False, device="cpu")
+    plan = build_plan(Subject("X", [Session("01", runs, maps)]), opt)
+    details = report.describe(plan, str(tmp_path), "wd")
+    page = figure.page(details)
+    assert page.count('class="row"') == 2
+    assert page.count("<option>") == 3
+    assert "xfmap_nl → xfmap_lin → blip_half" in page
+    assert "Cortical ribbon" not in page

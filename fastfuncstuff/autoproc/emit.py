@@ -1601,7 +1601,7 @@ def _data_arrays(plan: Plan, bids_root: str | None = None) -> str:
                 pr,
                 ".nii$FMT",
                 plan.options,
-                tokens=[t for t in pr.warp_chain if t not in _MNI_TOKENS],
+                tokens=surface_chain(pr),
             )
             lines.append(f'SURFCHAIN[{q(k)}]="{" ".join(surf)}"')
             if b.is_multiecho:
@@ -1610,7 +1610,7 @@ def _data_arrays(plan: Plan, bids_root: str | None = None) -> str:
                         pr,
                         ".nii$FMT",
                         plan.options,
-                        tokens=[t for t in pr.warp_chain if t not in _MNI_TOKENS],
+                        tokens=surface_chain(pr),
                         echo=e,
                     )
                     lines.append(f'SURFCHAIN[{q(f"{k}|{e}")}]="{" ".join(surf)}"')
@@ -4854,6 +4854,11 @@ def _final_me_combine(plan: Plan) -> str:
 
 
 _MNI_TOKENS = ("mni_nl", "mni_lin")
+
+
+def surface_chain(pr: PlanRun) -> list[str]:
+    """Cortical samples start in anatomical scanner coordinates."""
+    return [t for t in pr.warp_chain if t not in _MNI_TOKENS]
 
 
 def _surface_args(plan: Plan) -> str:
