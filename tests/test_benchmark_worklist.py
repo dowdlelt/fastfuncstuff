@@ -887,3 +887,19 @@ def test_timed_keeps_compression_off_the_clock(tmp_path, monkeypatch):
     timed(["faketool", "-fsl"], tmp_path, log, env={"FSLOUTPUTTYPE": "NIFTI_GZ"})
     assert gzip.open(tmp_path / "fsl.nii.gz").read() == b"NIFTI"
     assert "faketool -prefix a.nii.gz" in log.read_text()  # logged as given: adoption matches
+
+
+def test_history_keeps_every_pass_while_the_tables_hold_the_latest(tmp_path):
+    """A warm pass after a cold one overwrote the cold scores (12-16), so a daemon state
+    leak could not be checked; history keeps both, tagged by run."""
+    wl = Worklist(tmp_path / "w.sqlite")
+    wl.add_units("moco", "dsX", [({"sub": "01"}, [])])
+    uid = wl.claim_next()["id"]
+    for run, r, sec in (("1 cold", 0.9, 5.0), ("2 warm", 0.8, 3.0)):
+        wl.run = run
+        wl.record_metrics(uid, "reference", {"r": r})
+        wl.record_timing(uid, "ffs", "cuda", sec, 6)
+    assert [r[0] for r in wl.db.execute("SELECT value FROM metrics")] == [0.8]
+    hist = wl.db.execute("SELECT run, value FROM metrics_history ORDER BY recorded_at").fetchall()
+    assert [tuple(h) for h in hist] == [("1 cold", 0.9), ("2 warm", 0.8)]
+    assert wl.db.execute("SELECT COUNT(*) FROM timings_history").fetchone()[0] == 2

@@ -469,6 +469,7 @@ def _run_units(
             # Warm only if the daemon really served this unit: a client that cannot reach
             # it falls back to a cold start without a word.
             warm = daemon is not None and daemon.served() > served0
+            wl.run = f"{started:.0f} {'warm' if warm else 'cold'}"
             for judge, vals in res.metrics.items():
                 wl.record_metrics(u["id"], judge, vals)
             spec = getattr(chk, "report", None)

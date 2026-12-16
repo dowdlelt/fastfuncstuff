@@ -68,6 +68,27 @@ CREATE TABLE IF NOT EXISTS timings (
     recorded_at REAL NOT NULL,
     PRIMARY KEY (unit_id, side, device)
 );
+-- Every score and time ever recorded, never overwritten (metrics/timings hold the latest):
+-- a warm pass after a cold one, or a rerun on new code, keeps the earlier numbers to compare.
+CREATE TABLE IF NOT EXISTS metrics_history (
+    unit_id INTEGER NOT NULL,
+    judge TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    value REAL,
+    recorded_at REAL NOT NULL,
+    run TEXT                         -- the run that wrote it: "<start epoch> <cold|warm>"
+);
+CREATE TABLE IF NOT EXISTS timings_history (
+    unit_id INTEGER NOT NULL,
+    side TEXT NOT NULL,
+    device TEXT NOT NULL,
+    seconds REAL NOT NULL,
+    threads INTEGER,
+    recorded_at REAL NOT NULL,
+    run TEXT
+);
+CREATE INDEX IF NOT EXISTS metrics_history_unit ON metrics_history (unit_id);
+CREATE INDEX IF NOT EXISTS timings_history_unit ON timings_history (unit_id);
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,            -- a host set's identity: hostset (uuid), label, ...
     value TEXT
@@ -122,6 +143,7 @@ class Worklist:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self.run: str | None = None  # tags history rows; the runner sets it per unit
 
     def close(self) -> None:
         self.db.close()
@@ -265,9 +287,10 @@ class Worklist:
         now = time.time()
         with self._tx():
             for k, v in values.items():
+                row = (unit_id, judge, k, None if v is None else float(v), now)
+                self.db.execute("INSERT OR REPLACE INTO metrics VALUES (?, ?, ?, ?, ?)", row)
                 self.db.execute(
-                    "INSERT OR REPLACE INTO metrics VALUES (?, ?, ?, ?, ?)",
-                    (unit_id, judge, k, None if v is None else float(v), now),
+                    "INSERT INTO metrics_history VALUES (?, ?, ?, ?, ?, ?)", (*row, self.run)
                 )
 
     def drop_metrics_before(
@@ -303,9 +326,10 @@ class Worklist:
     def record_timing(
         self, unit_id: int, side: str, device: str, seconds: float, threads: int | None = None
     ) -> None:
+        row = (unit_id, side, device, seconds, threads, time.time())
+        self.db.execute("INSERT OR REPLACE INTO timings VALUES (?, ?, ?, ?, ?, ?)", row)
         self.db.execute(
-            "INSERT OR REPLACE INTO timings VALUES (?, ?, ?, ?, ?, ?)",
-            (unit_id, side, device, seconds, threads, time.time()),
+            "INSERT INTO timings_history VALUES (?, ?, ?, ?, ?, ?, ?)", (*row, self.run)
         )
 
     def record_artifact(self, unit_id: int, path: Path, retention: str) -> None:
