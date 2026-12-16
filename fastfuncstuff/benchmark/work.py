@@ -189,6 +189,26 @@ def disk_low(path: Path) -> str | None:
     return None
 
 
+_NO_SPACE = ("No space left on device", "Disk quota exceeded")
+
+
+def out_of_space(e: BaseException) -> bool:
+    """The unit failed because the disk or the quota filled, not because of the unit: a
+    quota is invisible to statvfs (disk_low), and epyc9 failed 174 units on it (12-03) where
+    it should have stopped. A tool's error arrives as its log tail, so the text counts."""
+    import errno
+
+    seen: set[int] = set()
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
+            return True
+        if any(msg in str(e) for msg in _NO_SPACE):
+            return True
+        e = e.__cause__ or e.__context__  # type: ignore[assignment]
+    return False
+
+
 def cached_inputs(cache: Path) -> set[tuple[str, str]]:
     """``(dataset, input)`` of every complete download under ``cache`` (``<ds>/<rel>``)."""
     out = set()
@@ -429,6 +449,7 @@ def _run_units(
         started = time.time()
         n_done += 1
         sweep: set[Path] | None = None  # judged files to keep when the unit ends, or no sweep
+        full = False
         try:
             key = json.loads(u["unit_key"])
             label = f"[{u['id']}] {u['check_name']} {u['dataset']} {' '.join(f'{k}-{v}' for k, v in key.items())}"
@@ -531,7 +552,12 @@ def _run_units(
         except Exception as e:  # a bad unit is recorded, the loop goes on
             # By name: _load_checks reloads checks.base between units, so the class a check
             # raises is not the one imported when the runner started.
-            if any(c.__name__ == "NotApplicableError" for c in type(e).__mro__):
+            if out_of_space(e):
+                wl.reset("running", ids=[u["id"]])
+                print(f"    OUT OF SPACE: {str(e).rstrip()[-200:]}\n    unit left pending; "
+                      "stopping (free space or raise the quota, then start again)", flush=True)  # fmt: skip
+                sweep, full = set(), True  # its partial outputs only fill the disk further
+            elif any(c.__name__ == "NotApplicableError" for c in type(e).__mro__):
                 wl.finish(u["id"], "excluded", f"not applicable: {e}")
                 print(f"    excluded: {e}", flush=True)
                 sweep = set()  # a failed unit keeps its files for debugging
@@ -554,6 +580,8 @@ def _run_units(
                 freed += trim_cache(cache, cap, wl.inputs_of(), disk_reserve_bytes(cache))
             if freed:
                 print(f"    pruned {freed / 1e6:.0f} MB", flush=True)
+        if full:
+            break
     if prefetch is not None:  # a daemon thread killed at exit would leave a .part file
         prefetch.join()
     return n_done

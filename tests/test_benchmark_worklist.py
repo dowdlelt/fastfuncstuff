@@ -903,3 +903,35 @@ def test_history_keeps_every_pass_while_the_tables_hold_the_latest(tmp_path):
     hist = wl.db.execute("SELECT run, value FROM metrics_history ORDER BY recorded_at").fetchall()
     assert [tuple(h) for h in hist] == [("1 cold", 0.9), ("2 warm", 0.8)]
     assert wl.db.execute("SELECT COUNT(*) FROM timings_history").fetchone()[0] == 2
+
+
+def test_a_full_disk_or_quota_stops_the_run_and_fails_nothing(tmp_path, monkeypatch):
+    """epyc9 (12-03) failed 174 units on 'Disk quota exceeded', one after another: the
+    quota is invisible to statvfs. The first such unit now goes back to pending and the run
+    stops; the units after it are never claimed."""
+    from fastfuncstuff.benchmark import census, fetch, work
+    from fastfuncstuff.benchmark.checks.base import Check
+    from fastfuncstuff.benchmark.report_spec import ReportSpec
+
+    class Toy(Check):
+        name = "toy"
+        report = ReportSpec(summary="toy", tools={}, timing={"ffs": "f"}, references=("ref",))
+
+        def run(self, key, inputs, work_dir, device):
+            raise RuntimeError("3dvolreg exited 1:\n** ERROR: write failed: Disk quota exceeded")
+
+    monkeypatch.setattr(work, "_load_checks", lambda prev: {"toy": Toy})
+    monkeypatch.setattr(work, "_manifest", lambda m, d: {"source": {"uri": "x"}})
+    monkeypatch.setattr(fetch, "fetch", lambda m, inputs, cache: ({}, None))
+    monkeypatch.setattr(census, "unit_exclusion", lambda *a: None)
+    monkeypatch.setattr(census, "unit_curation", lambda *a: {
+        "sidecar": None, "noise_volumes": None, "events_columns": None})  # fmt: skip
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": s}, []) for s in ("01", "02", "03")])
+    work.run(wl, root, root / "manifests", None, 10, "cpu", False, warm=False)
+    rows = wl.db.execute("SELECT status, claimed_at FROM units").fetchall()
+    assert [r["status"] for r in rows] == ["pending"] * 3
+    assert sum(r["claimed_at"] is not None for r in rows) == 1
+    assert work.out_of_space(OSError(28, "No space left on device"))
+    assert not work.out_of_space(RuntimeError("3dvolreg exited 1: bad input"))
