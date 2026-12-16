@@ -38,6 +38,7 @@ import shlex
 import shutil
 import socket
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 ENV = "FFS_BENCH_REFSTORE"
@@ -195,10 +196,81 @@ def lookup(root: Path, key: str) -> dict | None:
     return meta
 
 
-def restore(root: Path, key: str, meta: dict, outputs: list[Path]) -> None:
+def _slots(meta: dict) -> list[str]:
+    """Where each stored file goes: ``o<i>`` (the command's output i) or ``d<j>`` (derived
+    file j). Entries from before by-value storage hold every output, in order."""
+    return meta.get("slots") or [f"o{i}" for i in range(len(meta["files"]))]
+
+
+def restore(
+    root: Path,
+    key: str,
+    meta: dict,
+    outputs: list[Path],
+    derived: list[Path] = (),  # type: ignore[assignment]
+) -> None:
     d = _entry(root, key)
-    for f, o in zip(meta["files"], outputs, strict=True):
-        _place(d / f, Path(o))
+    dest = {f"o{i}": o for i, o in enumerate(outputs)} | {f"d{j}": p for j, p in enumerate(derived)}
+    for f, slot in zip(meta["files"], _slots(meta), strict=True):
+        if slot in dest:
+            _place(d / f, Path(dest[slot]))
+
+
+def _write_entry(root: Path, key: str, meta: dict, files: dict[str, Path], replace: bool) -> None:
+    """Write an entry from ``files`` ({slot: path}) atomically; ``replace`` swaps out an
+    existing one (slimming an entry that still holds a big output)."""
+    d = _entry(root, key)
+    tmp = d.with_name(f"{key}.tmp{os.getpid()}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    names = []
+    for slot, src in files.items():
+        name = f"{'out' if slot[0] == 'o' else 'derived'}{slot[1:]}_{Path(src).name}"
+        _place(Path(src), tmp / name)
+        os.chmod(tmp / name, 0o444)
+        names.append(name)
+    (tmp / "meta.json").write_text(
+        json.dumps({**meta, "files": names, "slots": list(files)}, indent=1)
+    )
+    if replace and d.exists():
+        old = d.with_name(f"{key}.old{os.getpid()}")
+        d.rename(old)
+        tmp.rename(d)
+        shutil.rmtree(old, ignore_errors=True)
+        return
+    try:
+        tmp.rename(d)
+    except OSError:  # another worker stored it first
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def get_values(root: Path | None, key: str | None, name: str) -> dict | None:
+    """Scores stored on an entry by :func:`put_values`, or None."""
+    if root is None or key is None:
+        return None
+    try:
+        meta = json.loads((_entry(root, key) / "meta.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return meta.get("values", {}).get(name)
+
+
+def put_values(root: Path | None, key: str | None, name: str, values: dict) -> None:
+    """Keep scores of a big output that the entry does not hold (a by-value reference: the
+    motion-corrected series' own scores), so a hit can score without the series. ``name``
+    should carry what the scores depend on beyond the entry's key (scorer version,
+    regressors)."""
+    if root is None or key is None:
+        return
+    f = _entry(root, key) / "meta.json"
+    try:
+        meta = json.loads(f.read_text())
+    except (OSError, ValueError):
+        return
+    meta.setdefault("values", {})[name] = values
+    tmp = f.with_name(f"meta.json.{os.getpid()}")
+    tmp.write_text(json.dumps(meta, indent=1))
+    tmp.replace(f)
 
 
 SMALL_BYTES = 64 * 1024**2
@@ -255,6 +327,12 @@ def put(
     return True
 
 
+def _by_value(outputs, keep, derived) -> dict[str, Path]:
+    keep_set = {Path(k) for k in keep}
+    files = {f"o{i}": Path(o) for i, o in enumerate(outputs) if Path(o) in keep_set}
+    return files | {f"d{j}": Path(p) for j, p in enumerate(derived)}
+
+
 def _input_files(cmd: list[str], outputs, cwd: Path) -> list[Path]:
     outs = {Path(o).resolve() for o in outputs}
     found = []
@@ -308,9 +386,20 @@ def timed_ref(
     provenance: dict | None = None,
     timeout_s: float = 3600.0,
     env: dict[str, str] | None = None,
+    keep: list[Path] | None = None,
+    derive: tuple[list[Path], Callable[[], None]] | None = None,
+    refit: bool = False,
 ) -> float | None:
     """Run a reference command through the store; returns wall seconds, or ``None`` when
-    the fit came from the store but was timed on another machine class."""
+    the fit came from the store but was timed on another machine class.
+
+    By value: with ``keep``, only those outputs enter the store (motion parameters, not
+    the ~1 GB corrected series a reference refits in seconds), plus the ``derive`` files
+    (paths, and a maker run untimed once the full outputs exist: the series mean). A hit
+    then restores just those; the rest is absent and the caller scores from values it kept
+    with :func:`put_values`. An entry from before that still holds everything is slimmed
+    on its first hit. ``refit`` fits again even when stored (scores missing for a series
+    the store no longer has)."""
     from .checks.base import plain_outputs, timed
 
     work = Path(cwd)
@@ -323,9 +412,22 @@ def timed_ref(
     if root is None:
         return timed(cmd, cwd, log, env=env, timeout_s=timeout_s)
     key, norm = ref_key(cmd, outputs, work, version, cwd, env)
-    meta = lookup(root, key)
+    derived, maker = derive if derive is not None else ([], None)
+
+    def make() -> None:
+        # a restored file is a hard link into the read-only store: never write through it
+        for p in map(Path, derived):
+            if p.exists() or p.is_symlink():
+                p.unlink()
+        if maker is not None:
+            maker()
+
+    meta = None if refit else lookup(root, key)
     if meta is not None:
-        restore(root, key, meta, outputs)
+        restore(root, key, meta, outputs, derived)
+        if keep is not None and "slots" not in meta and all(Path(o).is_file() for o in outputs):
+            make()
+            _write_entry(root, key, meta, _by_value(outputs, keep, derived), replace=True)
         sec = meta.get("timings", {}).get(cls)
         with open(log, "a") as f:
             when = f"{sec:.1f} s here" if sec is not None else "timed on another machine"
@@ -333,7 +435,11 @@ def timed_ref(
         if provenance is not None:
             provenance.update(store="hit", store_key=key, store_host=meta.get("host"))
         return sec
-    adopted = _adoptable_seconds(Path(log), cmd, norm, outputs, work, version, cwd, env)
+    adopted = (
+        None
+        if refit
+        else _adoptable_seconds(Path(log), cmd, norm, outputs, work, version, cwd, env)
+    )
     if adopted is not None:
         sec = adopted
         with open(log, "a") as f:
@@ -350,10 +456,19 @@ def timed_ref(
             # exited 0 without its outputs (MELODIC's singular-matrix failure): the caller
             # reports it; nothing is stored, so the next run tries again
             return sec
-    kept = put(root, key, outputs, {
+    meta = {
         "cmd": norm, "version": version, "host": socket.gethostname(),
         "created": time.time(), "timings": {cls: sec},
-    })  # fmt: skip
+    }  # fmt: skip
+    if keep is None:
+        kept = put(root, key, outputs, meta)
+    else:
+        make()
+        old = lookup(root, key)
+        if old is not None:  # a refit: keep its values and other machines' times
+            meta = {**old, "timings": {**old.get("timings", {}), cls: sec}}
+        _write_entry(root, key, meta, _by_value(outputs, keep, derived), replace=old is not None)
+        kept = True
     if provenance is not None:
         provenance.update(store=how if kept else f"{how}, not kept (cheap for its size)",
                           store_key=key)  # fmt: skip

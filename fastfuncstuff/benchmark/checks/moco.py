@@ -10,9 +10,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..arms import MCFLIRT, NIIMATH, available
-from ..refstore import timed_ref
+from ..refstore import file_sha256, get_values, put_values, store_root, timed_ref
 from ..report_spec import Metric, ReportSpec
-from ..validation import compare_1d_params, compare_aff12_series, compare_moco_ssd, compare_volumes
+from ..validation import compare_1d_params, compare_aff12_series, compare_volumes
 from .base import (
     Check,
     UnitResult,
@@ -43,6 +43,12 @@ FFS_VASO_ARGS = [
 ]
 
 
+def _tstat_mean(series: Path, mean: Path, work: Path, log: Path):
+    """The maker of a by-value reference's mean (3dTstat, untimed), run while the series
+    exists."""
+    return lambda: timed(["3dTstat", "-overwrite", "-prefix", str(mean), str(series)], work, log)
+
+
 def _is_cbv_path(src) -> bool:
     from ...cli_utils import parse_prefix
 
@@ -67,20 +73,32 @@ def _score_realdata(src, series: dict[str, Path], motion_1d: Path) -> dict[str, 
     return motion_locked_variance(series, regs, tr or 2.0, mask)
 
 
+def _realdata_version() -> str:
+    """What a stored reference series' scores depend on besides its own key: this scorer's
+    code. A change makes the stored scores miss, and the reference is refit once."""
+    import hashlib
+    import inspect
+
+    from ..validation import motion_locked_variance
+
+    src = inspect.getsource(_score_realdata) + inspect.getsource(motion_locked_variance)
+    return hashlib.sha1(src.encode()).hexdigest()[:12]
+
+
 def _score_moco_pair(
-    ref_motion, ref_aff12, ref_mean, ref_moco, ffs_motion, ffs_aff12, ffs_mean, ffs_moco
+    ref_motion, ref_aff12, ref_mean, ffs_motion, ffs_aff12, ffs_mean
 ) -> dict[str, float | None]:
+    """Parameters, matrices and the mean image: what a by-value reference keeps (the
+    corrected series is not stored; its own scores are, see :meth:`MocoCheck._realdata`)."""
     mp = compare_1d_params(str(ref_motion), str(ffs_motion))
     af = compare_aff12_series(str(ref_aff12), str(ffs_aff12))
     mv = compare_volumes(str(ref_mean), str(ffs_mean))
-    sd = compare_moco_ssd(str(ref_moco), str(ffs_moco))
     m: dict[str, float | None] = {
         "motion_min_r": mp.get("min_r"),
         "motion_mean_r": mp.get("mean_r"),
         "aff12_max_trans_mm": af.get("max_trans_diff"),
         "aff12_max_rot": af.get("max_rot_diff"),
         "mean_image_r": mv.get("r"),
-        "series_nrmsd": sd.get("nrmsd"),
     }
     for name, r in zip(MOTION_PARAM_NAMES, mp.get("per_column_r", []), strict=False):
         m[f"motion_r_{name}"] = r
@@ -219,6 +237,7 @@ class MocoCheck(Check):
                     ref / f"{name}_motion.1D",
                     ref / f"{name}_moco.aff12.1D",
                 ]
+                mean = ref / f"{name}_mean.nii"
                 t = timed_ref(
                     [
                         "3dvolreg", "-overwrite", *REF_ARGS, "-base", str(base),
@@ -227,19 +246,9 @@ class MocoCheck(Check):
                     ],
                     outs, work, log, version=afni_version(), threads=threads,
                     provenance=res.provenance.setdefault("ref_store", {}), timeout_s=self.timeout_s,
+                    keep=outs[1:], derive=([mean], _tstat_mean(outs[0], mean, work, log)),
                 )  # fmt: skip
                 t_ref = None if t is None or t_ref is None else t_ref + t
-                timed(
-                    [
-                        "3dTstat",
-                        "-overwrite",
-                        "-prefix",
-                        str(ref / f"{name}_mean.nii"),
-                        str(ref / f"{name}_moco.nii"),
-                    ],
-                    work,
-                    log,
-                )
             if t_ref is not None:
                 res.timings.append(("ref", "cpu", t_ref, threads))
 
@@ -265,21 +274,17 @@ class MocoCheck(Check):
                     ref / "nulled_motion.1D",
                     ref / "nulled_moco.aff12.1D",
                     ref / "nulled_mean.nii",
-                    ref / "nulled_moco.nii",
                     ffs / "moco_null_motion.1D",
                     ffs / "moco_null.aff12.1D",
                     ffs / "mean_moco_null.nii",
-                    ffs / "moco_null.nii",
                 ),
                 "bold": _score_moco_pair(
                     ref / "bold_motion.1D",
                     ref / "bold_moco.aff12.1D",
                     ref / "bold_mean.nii",
-                    ref / "bold_moco.nii",
                     ffs / "moco_bold_motion.1D",
                     ffs / "moco_bold.aff12.1D",
                     ffs / "mean_moco_bold_unshifted.nii",
-                    ffs / "moco_bold_unshifted.nii",
                 ),
             }
 
@@ -293,7 +298,6 @@ class MocoCheck(Check):
                 "aff12_max_trans_mm": _agg("aff12_max_trans_mm", max),
                 "aff12_max_rot": _agg("aff12_max_rot", max),
                 "mean_image_r": _agg("mean_image_r", min),
-                "series_nrmsd": _agg("series_nrmsd", max),
                 "old_gate_pass": float(
                     bool(scores["nulled"]["old_gate_pass"])
                     and bool(scores["bold"]["old_gate_pass"])
@@ -358,7 +362,7 @@ class MocoCheck(Check):
         return res
 
     def _run_arms(
-        self, src, base, work, log, res, threads, arms=(NIIMATH, MCFLIRT)
+        self, src, base, work, log, res, threads, arms=(NIIMATH, MCFLIRT), refit=False
     ) -> dict[str, Path]:
         """The extra references this host has (niimath, mcflirt), each at its defaults,
         writing uncompressed NIfTI like the others so gzip stays out of the timings."""
@@ -388,7 +392,7 @@ class MocoCheck(Check):
             t = timed_ref(
                 cmd, outs, work, log, version=arm.version(), threads=n_thr, env=env,
                 provenance=res.provenance.setdefault(f"ref_store_{arm.name}", {}),
-                timeout_s=self.timeout_s,
+                timeout_s=self.timeout_s, keep=outs[1:], refit=refit,
             )  # fmt: skip
             if t is not None:
                 res.timings.append((f"ref_{arm.name}", "cpu", t, n_thr))
@@ -399,7 +403,7 @@ class MocoCheck(Check):
             series[arm.name] = outs[0]
         return series
 
-    def _run_volreg(self, src, base, ref, work, log, res, threads) -> None:
+    def _run_volreg(self, src, base, ref, work, log, res, threads, refit=False) -> None:
         outs = [ref / "moco.nii", ref / "motion.1D", ref / "moco.aff12.1D"]
         t_ref = timed_ref(
             [
@@ -408,14 +412,48 @@ class MocoCheck(Check):
             ],
             outs, work, log, version=afni_version(), threads=threads,
             provenance=res.provenance.setdefault("ref_store", {}), timeout_s=self.timeout_s,
+            keep=outs[1:], derive=([ref / "mean.nii"], _tstat_mean(outs[0], ref / "mean.nii", work, log)),
+            refit=refit,
         )  # fmt: skip
-        timed(
-            ["3dTstat", "-overwrite", "-prefix", str(ref / "mean.nii"), str(ref / "moco.nii")],
-            work,
-            log,
-        )
         if t_ref is not None:
             res.timings.append(("ref", "cpu", t_ref, threads))
+
+    def _realdata(self, src, base, series, work, log, res, threads) -> dict[str, float | None]:
+        """Motion-locked variance and smoothness of every corrected series. A reference's
+        series is not stored (by value), so its scores are, on its store entry, under the
+        scorer's version and the regressors (3dvolreg's parameters); a hit missing them
+        refits that reference once."""
+        ref = work / "ref"
+        root = store_root(work)
+        stores = {
+            "volreg": "ref_store",
+            "niimath": "ref_store_niimath",
+            "mcflirt": "ref_store_mcflirt",
+        }
+        key = {n: res.provenance.get(p, {}).get("store_key") for n, p in stores.items()}
+        tag = f"realdata|{_realdata_version()}|{file_sha256(ref / 'motion.1D')}"
+
+        def stored(n):
+            return get_values(root, key.get(n), f"{tag}|{n}")
+
+        lost = [
+            n for n, p in series.items() if n in stores and not p.is_file() and stored(n) is None
+        ]
+        if "volreg" in lost:
+            self._run_volreg(src, base, ref, work, log, res, threads, refit=True)
+        if arms := [a for a in (NIIMATH, MCFLIRT) if a.name in lost]:
+            self._run_arms(src, base, work, log, res, threads, tuple(arms), refit=True)
+        present = {n: p for n, p in series.items() if p.is_file()}
+        m = _score_realdata(src, present, ref / "motion.1D")
+        for n in series:
+            if n not in stores:
+                continue
+            if n in present:
+                put_values(root, key.get(n), f"{tag}|{n}",
+                           {k: v for k, v in m.items() if k.endswith(f"_{n}")})  # fmt: skip
+            else:
+                m.update(stored(n) or {})
+        return m
 
     def run(self, key, inputs, work, device):
         (src,) = inputs.values()
@@ -467,16 +505,14 @@ class MocoCheck(Check):
             series = {"volreg": ref / "moco.nii", "ffs": ffs / "moco.nii"}
             series |= self._run_arms(src, base, work, log, res, threads, (NIIMATH,))
             series |= side_series
-            res.metrics["realdata"] = _score_realdata(src, series, ref / "motion.1D")
+            res.metrics["realdata"] = self._realdata(src, base, series, work, log, res, threads)
             res.metrics["reference"] = _score_moco_pair(
                 ref / "motion.1D",
                 ref / "moco.aff12.1D",
                 ref / "mean.nii",
-                ref / "moco.nii",
                 ffs / "motion.1D",
                 ffs / "moco.aff12.1D",
                 ffs / "mean.nii",
-                ffs / "moco.nii",
             )
             res.artifacts.append((ref / "moco.nii", "regenerable"))
             for p in (ref / "motion.1D", ref / "moco.aff12.1D", ref / "mean.nii"):

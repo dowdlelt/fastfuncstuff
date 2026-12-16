@@ -378,3 +378,61 @@ def test_a_time_measured_with_gzip_on_the_clock_is_not_reused(unit):
     out.unlink()
     t = refstore.timed_ref(cmd, [out], work, work / "commands.log", version="v1", threads=4)
     assert t is None and out.read_bytes() == b"x"  # served from the store, never run
+
+
+def _by_value_run(work, tool, src, refit=False, keep_all=False):
+    """A fake reference writing a big output (the 'series') and a small one (the params)."""
+    series, params, mean = work / "ref" / "moco.txt", work / "ref" / "params.txt", work / "ref" / "mean.txt"
+    cmd = [sys.executable, str(tool), str(src), str(series)]
+
+    def make_params_and_mean():
+        mean.write_text("mean of " + series.read_text())
+
+    def run():
+        t = refstore.timed_ref(
+            cmd + [str(params)], [series, params], work, work / "commands.log", version="v1",
+            threads=4, keep=None if keep_all else [params],
+            derive=None if keep_all else ([mean], make_params_and_mean), refit=refit,
+        )  # fmt: skip
+        return t
+
+    return run, series, params, mean
+
+
+TOOL2 = TOOL + "pathlib.Path(sys.argv[3]).write_text('p')\n"
+
+
+def test_by_value_reference_stores_params_and_derived_files_not_the_series(unit):
+    work, tool, src, counter = unit
+    tool.write_text(TOOL2)
+    run, series, params, mean = _by_value_run(work, tool, src)
+    run()
+    assert _runs(counter) == 1 and mean.read_text() == "mean of ABC"
+    root = work.parents[3] / "refstore"
+    assert not list(root.rglob("*moco.txt")) and len(list(root.rglob("*mean.txt"))) == 1
+    key = next(root.rglob("meta.json")).parent.name
+    refstore.put_values(root, key, "realdata|s1", {"motion_r2_volreg": 0.1})
+    for p in (series, params, mean):
+        p.unlink()
+    run()  # a hit: params and mean come back, the series does not
+    assert _runs(counter) == 1 and params.exists() and mean.exists() and not series.exists()
+    assert refstore.get_values(root, key, "realdata|s1") == {"motion_r2_volreg": 0.1}
+    run_refit, *_ = _by_value_run(work, tool, src, refit=True)
+    run_refit()  # scores for a new scorer: fit again, keep what was stored
+    assert _runs(counter) == 2 and series.exists()
+    assert refstore.get_values(root, key, "realdata|s1") == {"motion_r2_volreg": 0.1}
+
+
+def test_an_old_full_entry_is_slimmed_on_its_first_by_value_hit(unit, monkeypatch):
+    work, tool, src, counter = unit
+    tool.write_text(TOOL2)
+    monkeypatch.setattr(refstore, "worth_storing", lambda *a: True)  # stored like pre-12-05
+    run_full, series, params, mean = _by_value_run(work, tool, src, keep_all=True)
+    run_full()
+    root = work.parents[3] / "refstore"
+    assert list(root.rglob("*moco.txt"))
+    series.unlink()
+    run, *_ = _by_value_run(work, tool, src)
+    run()
+    assert _runs(counter) == 1 and series.exists() and mean.read_text() == "mean of ABC"
+    assert not list(root.rglob("*moco.txt")) and list(root.rglob("*mean.txt"))
