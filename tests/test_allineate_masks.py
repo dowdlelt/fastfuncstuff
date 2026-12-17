@@ -84,3 +84,38 @@ def test_base_mask_survives_a_coarser_work_grid(tmp_path):
     assert w.shape == (40, 40, 40)  # the final rung's weight, on the base grid
     assert w[20:].max() == 0
     assert w[:20].max() > 0
+
+
+def test_ov_partial_off_drops_the_overlap_term_for_a_slab_only(tmp_path, monkeypatch):
+    """-ov_partial off: a slab's true pose does not cover 99.5% of the smaller automask,
+    so AFNI's overlap term pulls it off the answer (synthbench: ov 0.92 at the truth on a
+    25% slab). The term must go for the slab and stay for a full-FoV source, and keep
+    must leave both as AFNI has them."""
+    import importlib
+
+    A = importlib.import_module("fastfuncstuff.processing.allineate")
+    seen: list[float] = []
+    real = A.CostContext
+
+    def spy(**kw):
+        seen.append(kw["ov_weight"])
+        return real(**kw)
+
+    monkeypatch.setattr(A, "CostContext", spy)
+    vol = _textured(n=40)
+    _save(tmp_path / "base.nii", vol, np.eye(4))
+    _save(tmp_path / "full.nii", vol, np.eye(4))
+    slab_aff = np.eye(4)
+    slab_aff[2, 3] = 14.0
+    _save(tmp_path / "slab.nii", vol[:, :, 14:24], slab_aff)
+
+    def ov_weights(src, mode):
+        seen.clear()
+        main(["-base", str(tmp_path / "base.nii"), "-source", str(tmp_path / src),
+              "-prefix", str(tmp_path / f"o_{src}_{mode}.nii"), "-cost", "lpc+",
+              "-ov_partial", mode, "-rigid", "-superfast", "-device", "cpu", "-verb", "0"])  # fmt: skip
+        return set(seen)
+
+    assert ov_weights("slab.nii", "off") == {0.0}
+    assert ov_weights("full.nii", "off") == {0.4}
+    assert ov_weights("slab.nii", "keep") == {0.4}

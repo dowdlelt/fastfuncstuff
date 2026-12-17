@@ -587,6 +587,15 @@ Examples:
         "flipdrop (flip while searching, drop for the final rung). Experimental.",
     )
     search_group.add_argument(
+        "-ov_partial",
+        choices=("keep", "off"),
+        default="keep",
+        help="The overlap term (-ov; on by default under lpc+/lpa+/auto) when the source "
+        "covers only part of the base along some axis (a slab): keep (AFNI) or off. The "
+        "term assumes the right pose covers 99.5%% of the smaller brain mask, which a "
+        "slab's does not, so it pulls a slab off the right answer. Experimental.",
+    )
+    search_group.add_argument(
         "-widen_at_bound",
         action="store_true",
         help="When the fit ends with a rotation pinned at the search bound (+-30 degrees by "
@@ -1034,6 +1043,7 @@ def build_align_config(
         start_rescue=not args.no_start_rescue,
         widen_at_bound=args.widen_at_bound,
         lpc_edge=args.lpc_edge,
+        ov_partial=args.ov_partial,
         interp=args.interp,
         final_interp=args.final_interp,
         source_automask=args.source_automask,

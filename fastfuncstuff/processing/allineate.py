@@ -113,6 +113,10 @@ class AffineAlignConfig:
     # (AFNI), "drop" them, "flip" their sign so outline and tissue agree, or
     # "flipdrop" (flip on the work-grid rungs, drop on the final base-grid rung).
     lpc_edge: str = "keep"
+    # The -ov overlap term on a partial-FoV source: "keep" (AFNI) or "off". The term
+    # assumes the true pose covers >= 99.5% of the smaller automask, which a slab
+    # does not (see _prepare_grid).
+    ov_partial: str = "keep"
 
     # Overlap penalty weight (AFNI lpc+/lpa+ "ov"). 0 = off (default). When > 0,
     # a differentiable (max(0, 9.95-10*overlap))**2 term is subtracted from the
@@ -4376,6 +4380,27 @@ def _prepare_grid(
         # acquired slab can move right out of the initial match domain.
         small_source = source_validity is not None and 0 < ns < 0.6 * nb
 
+    # AFNI's (9.95 - 10 ov)^2 is zero only when the true pose covers >= 99.5% of the
+    # smaller automask. Measured at the TRUE pose on synthbench pairs: full FoV 0.996-
+    # 0.999, a 25% slab 0.92-0.97 (0.4 x penalty up to 0.22), a 40% slab against an
+    # unstripped T1 0.69-0.74 (2.6-3.6) -- while the whole lpc signal there is
+    # 0.1-0.4, so the term drags a slab off the right answer. Started at the truth,
+    # an ov fit walked 3.9 mm off a clean 25% slab.
+    ov_weight = config.ov
+    if (
+        ov_weight > 0.0
+        and config.ov_partial == "off"
+        and grid_matrix is not None
+        and base_header is not None
+        and source_header is not None
+        and _cmass_partial_normals(
+            base, source_native.shape, base_header["affine"], source_header["affine"], 0.5
+        )
+    ):
+        ov_weight = 0.0
+        if verb >= 1:
+            print("  Partial-FoV source: overlap term off (-ov_partial off)")
+
     ctx = CostContext(
         name=cost_name,
         micho=micho,
@@ -4388,7 +4413,7 @@ def _prepare_grid(
         ppow=config.ppow,
         base_clip=base_clip,
         source_clip=source_clip,
-        ov_weight=config.ov,
+        ov_weight=ov_weight,
         src_cov=src_cov,
         base_dom=base_dom,
         ov_denom=ov_denom,
