@@ -85,6 +85,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("-save_cases", default=None, metavar="DIR",
                    help="Write each pair (base, source, truth, recipe) to DIR.")  # fmt: skip
+    p.add_argument("-replay", default=None, metavar="TSV",
+                   help="Instead of a sweep: rebuild the worst cases of a results TSV from their "
+                   "recipes (give the same -parent/-pair), refit them and draw panels.")  # fmt: skip
+    p.add_argument("-worst", type=int, default=3, help="-replay: cases per arm to draw.")
+    p.add_argument("-figures", default=None, metavar="DIR",
+                   help="-replay: where the panels go [default: beside the TSV].")  # fmt: skip
     p.add_argument("-ok_mm", type=float, default=0.5,
                    help="allineate: a fit is right when its 95th-percentile error is below this.")  # fmt: skip
     add_device_arg(p)
@@ -170,6 +176,54 @@ def _summary(rows: list[dict], axes: dict[str, list], suite: str, ok_mm: float) 
     return "\n".join(lines)
 
 
+def _replay(args, parents, device) -> int:
+    """Draw the worst ``-worst`` rows per arm of a results TSV: every case is rebuilt from
+    its recipe (parent checksum, axis values, seed), so nothing big had to be kept."""
+    from fastfuncstuff.synth import figures
+    from fastfuncstuff.synth.suites import BUILDERS, PAIRED, SUITES, baseline, run_arm
+
+    with open(args.replay, newline="") as f:
+        rows = [r for r in csv.DictReader(f, delimiter="\t") if not r.get("error")]
+    rows = [r for r in rows if r["suite"] == args.suite]
+    by_sha = {par.sha: par for par in parents}
+    key = "epe_mean_mm" if args.suite == "warp" else "err_p95_mm"
+    out = Path(args.figures) if args.figures else Path(args.replay).with_suffix("")
+    out.mkdir(parents=True, exist_ok=True)
+    for arm in dict.fromkeys(r["arm"] for r in rows):
+        mine = sorted((r for r in rows if r["arm"] == arm), key=lambda r: -float(r[key]))
+        for r in mine[: args.worst]:
+            par = by_sha.get(r["parent_sha"])
+            if par is None:
+                print(f"skip {r['parent']}: not among -parent/-pair", file=sys.stderr)
+                continue
+            params = {k: ax.kind(r[k]) for k, ax in SUITES[args.suite].items()}
+            seed = int(r["seed"])
+            tool = r["tool"].removeprefix("ffs_")
+            pair = BUILDERS[args.suite](par, params, seed, device)
+            truth = baseline(par, tool, r["args"], device)[0] if args.suite in PAIRED else None
+            keep: dict = {}
+            metrics, _ = run_arm(args.suite, tool, r["args"], pair, device, truth=truth, keep=keep)
+            items = [f"{k}={params[k]}" for k in params]
+            axes_txt = "\n".join("  ".join(items[i : i + 6]) for i in range(0, len(items), 6))
+            tag = f"{arm}_{par.name}_{seed:08x}"
+            if args.suite == "warp":
+                title = (f"{arm}: {r['args'] or tool}   {par.name}\n{axes_txt}\n"
+                         f"EPE {metrics['epe_mean_mm']:.2f} mm, recovered {metrics['recovered']:.2f}")  # fmt: skip
+                figures.render_warp(out / f"{tag}.png", title, pair.base.cpu(), pair.source.cpu(),
+                                    keep["estimate"], pair.truth, pair.mask, pair.base_grid)  # fmt: skip
+            else:
+                est, true, start = (
+                    figures.pull_matrix(pair.source, pair.source_grid, pair.base_grid, m)
+                    for m in (keep["estimate"], pair.truth, pair.start)
+                )
+                title = (f"{arm}: {r['args']}   {par.name}\n{axes_txt}\n"
+                         f"error p95 {metrics['err_p95_mm']:.2f} mm (start {metrics['start_p95_mm']:.1f} mm)")  # fmt: skip
+                figures.render_linear(out / f"{tag}.png", title, pair.base.cpu(), est, true, start,
+                                      pair.mask)  # fmt: skip
+            print(out / f"{tag}.png", file=sys.stderr)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     from tqdm import tqdm
 
@@ -202,6 +256,8 @@ def main(argv: list[str] | None = None) -> int:
         if not args.parent:
             raise SystemExit(f"-suite {args.suite} needs -parent")
         parents = [load_parent(p) for p in args.parent]
+    if args.replay:
+        return _replay(args, parents, device)
     baselines: dict = {}  # (pair, arm) -> (matrix, how far it moved from the headers, mm)
     plan = []
     for par in parents:

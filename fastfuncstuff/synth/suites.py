@@ -248,9 +248,11 @@ METRICS = {
 }  # fmt: skip
 
 
-def run_arm(suite: str, tool: str, args: str, pair: Pair, device, truth=None) -> tuple[dict, float]:
+def run_arm(
+    suite: str, tool: str, args: str, pair: Pair, device, truth=None, keep: dict | None = None
+) -> tuple[dict, float]:
     """Fit one arm on one pair and score it; ``truth`` overrides the pair's (the baseline
-    fit for an equivariance case)."""
+    fit for an equivariance case). ``keep``, if given, receives the raw estimate."""
     from . import adapters
 
     if truth is not None:
@@ -261,7 +263,11 @@ def run_arm(suite: str, tool: str, args: str, pair: Pair, device, truth=None) ->
             pair.base, pair.base_header, pair.source, pair.source_header, args, device
         )
         dt = time.monotonic() - t0
+        if keep is not None:
+            keep["estimate"] = m
         return score_linear(m, pair.truth, pair.start, pair.source_grid, mask_points(pair.mask)), dt
     field_est = adapters.fit_warp(tool, pair.base, pair.source, args, device)
     dt = time.monotonic() - t0
+    if keep is not None:
+        keep["estimate"] = field_est
     return score_field(field_est, pair.truth, pair.mask, pair.base_grid), dt
