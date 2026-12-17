@@ -148,8 +148,13 @@ TOO MUCH WARP (anatomy distorted, ripples, folding)
 WRONG-LOOKING WARP / CROSS-MODAL PAIRS
 --------------------------------------
 The default cost (-cost pearclp, clipped Pearson) assumes the two images brighten
-together. For contrast-inverted pairs (EPI to anat) use -cost lpc; for same-contrast
-but locally varying gain use -cost lpa. Both are the AFNI blok local Pearson;
+together. For contrast-inverted pairs (EPI to anat) use -cost lpc or -cost mind (on
+synthetic EPI-to-T1 warps of known truth both recovered ~60% of the field); for
+same-contrast but locally varying gain use -cost lpa. lpa is not for inverted pairs:
+its Gauss-Newton step targets positive correlation, so there it does not move, and
+made to optimise lpa faithfully it lands further off than not moving at all (its
+optimum mixes the brain outline, which correlates positively, with inverted tissue).
+lpc and lpa are both the AFNI blok local Pearson;
 -cost lpa_alt is the older Gaussian/box-neighborhood version, tuned by -lpa_sigma /
 -lpa_kernel. Beyond the AFNI set the engine also optimizes -cost lncc (windowed
 local NCC, -cc_radius), mse, and the two cross-modal descriptors -cost ngf (gradient
