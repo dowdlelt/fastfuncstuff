@@ -40,9 +40,12 @@ ALLINEATE_AXES: dict[str, Axis] = {
     "shift": Axis([10.0], float, "translation, mm, in a random direction"),
     "base_dxyz": Axis(["1"], str, "base voxel size, mm (x or x:y:z)"),
     "src_dxyz": Axis(["2"], str, "source voxel size, mm (x or x:y:z)"),
-    "slab": Axis([1.0], float, "fraction of the source's k axis acquired (partial coverage)"),
-    "slab_offset": Axis([0.0], float, "slab centre offset, fraction of the full k extent"),
-    "contrast": Axis(["none"], str, "source contrast: none, invert, gamma, flat"),
+    "slab": Axis([1.0], float, "fraction of the source's field of view kept across -slab_plane"),
+    "slab_plane": Axis(["axial"], str, "axial, coronal, sagittal, or several joined by + (a block)"),
+    "slab_offset": Axis([0.0], float, "slab centre offset, fraction of the full extent across the plane"),
+    "contrast": Axis(["none"], str, "source histogram, kind[:param] joined by +. Tissue: invert, "
+                     "gamma, flat, equalize; measured: shift, gain, clip, floor, window, quant "
+                     "(e.g. clip:0.6+shift:0.2)"),
     "bias": Axis([0.0], float, "source multiplicative bias swing (0.3 = 30 percent each way)"),
     "noise": Axis([0.02], float, "noise SD on each image, fraction of the brain p99"),
     "noise_kind": Axis(["gaussian"], str, "gaussian or rician"),
@@ -53,7 +56,9 @@ WARP_AXES: dict[str, Axis] = {
     "amp": Axis([3.0], float, "sinusoid: peak of each shear, mm; svf: RMS displacement, mm"),
     "scale": Axis([48.0], float, "sinusoid: wavelength, mm; svf: correlation length, mm"),
     "dxyz": Axis(["2"], str, "voxel size of both images, mm (x or x:y:z)"),
-    "contrast": Axis(["none"], str, "source contrast: none, invert, gamma, flat"),
+    "contrast": Axis(["none"], str, "source histogram, kind[:param] joined by +. Tissue: invert, "
+                     "gamma, flat, equalize; measured: shift, gain, clip, floor, window, quant "
+                     "(e.g. clip:0.6+shift:0.2)"),
     "bias": Axis([0.0], float, "source multiplicative bias swing (0.3 = 30 percent each way)"),
     "noise": Axis([0.02], float, "noise SD on each image, fraction of the brain p99"),
     "noise_kind": Axis(["gaussian"], str, "gaussian or rician"),
@@ -106,24 +111,20 @@ class Pair:
 
 
 def _degrade(img, mask, p: dict, scale: float, seed: int, grid: Grid, device, source: bool):
-    if source:
-        img = recontrast(img, mask, p.get("contrast", "none"), scale)
-        if p.get("bias", 0) > 0:
-            img = img * bias_field(grid, p["bias"], seed + 1, device)
-    return add_noise(
-        img,
-        p.get("noise", 0.0),
-        scale,
-        seed + (2 if source else 3),
-        p.get("noise_kind", "gaussian"),
-    )
+    spec = p.get("contrast", "none") if source else "none"
+    img = recontrast(img, mask, spec, scale, "tissue")
+    if source and p.get("bias", 0) > 0:
+        img = img * bias_field(grid, p["bias"], seed + 1, device)
+    noise_seed = seed + (2 if source else 3)
+    img = add_noise(img, p.get("noise", 0.0), scale, noise_seed, p.get("noise_kind", "gaussian"))
+    return recontrast(img, mask, spec, scale, "measured")
 
 
 def build_allineate(parent: Parent, p: dict, seed: int, device) -> Pair:
     bg = parent.grid.resized(parse_dxyz(p["base_dxyz"]))
     sg = parent.grid.resized(parse_dxyz(p["src_dxyz"]))
     if p["slab"] < 1:
-        sg = sg.slab(2, p["slab"], p["slab_offset"])
+        sg = sg.section(p.get("slab_plane", "axial"), p["slab"], p["slab_offset"])
     rng = np.random.default_rng(seed)
     t = random_rigid(rng, p["rot"], p["shift"], parent.centre)
     base = acquire(parent.image, parent.grid, bg, device=device)

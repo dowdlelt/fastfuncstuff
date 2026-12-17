@@ -117,22 +117,68 @@ def bias_field(grid: Grid, strength: float, seed: int, device) -> Tensor:
     return torch.exp(b)
 
 
-def recontrast(img: Tensor, mask: Tensor, kind: str, scale: float) -> Tensor:
-    """Change the contrast inside the mask, keeping the anatomy where it is.
+# Defaults for the parameterised kinds: ``clip`` alone means ``clip:0.7``.
+CONTRAST_DEFAULTS = {"gamma": 0.5, "flat": 0.5, "clip": 0.7, "floor": 0.3, "window": 0.2,
+                     "shift": 0.3, "gain": 2.0, "quant": 8.0}  # fmt: skip
+# Tissue contrast is a property of the object (applied before bias and noise); the rest
+# happen to the measured signal (after noise), as scanner saturation and quantisation do.
+TISSUE_KINDS = {"invert", "gamma", "flat", "equalize"}
+MEASURED_KINDS = {"clip", "floor", "window", "shift", "gain", "quant"}
 
-    ``invert``: bright becomes dark (a T1 turned T2-like; lpc's territory, not lpa's).
-    ``gamma``: a monotone but nonlinear intensity map (x ** 0.5).
-    ``flat``: compress the upper half of the range, so GM and WM nearly merge."""
-    if kind in ("", "none"):
+
+def parse_contrast(spec: str) -> list[tuple[str, float]]:
+    """``kind[:param]`` terms joined by ``+``: ``clip:0.6+shift:0.2``."""
+    out = []
+    for term in str(spec).split("+"):
+        kind, _, val = term.strip().partition(":")
+        if kind in ("", "none"):
+            continue
+        if kind not in TISSUE_KINDS | MEASURED_KINDS:
+            raise ValueError(f"unknown contrast {kind!r}")
+        out.append((kind, float(val) if val else CONTRAST_DEFAULTS.get(kind, 0.0)))
+    return out
+
+
+def recontrast(img: Tensor, mask: Tensor, spec: str, scale: float, stage: str = "tissue") -> Tensor:
+    """Change the intensity histogram, keeping the anatomy where it is. Intensities are in
+    units of ``scale`` (the base brain's 99th percentile); ``stage`` picks which terms of
+    ``spec`` apply now (``tissue`` before noise, ``measured`` after).
+
+    Tissue: ``invert`` (inside the brain: a T1 turned T2-like, lpc's territory);
+    ``gamma:g`` (u ** g); ``flat:k`` (above 0.5, slope k: GM and WM nearly merge);
+    ``equalize`` (histogram equalisation inside the brain: monotone, every level used).
+    Measured: ``shift:c`` (add c everywhere, background included: zero is no longer
+    "outside"); ``gain:a``; ``clip:t`` (saturate above t); ``floor:t`` (zero below t);
+    ``window:w`` (clip to [w, 1 - w], then stretch); ``quant:n`` (n levels across [0, 1])."""
+    terms = [(k, v) for k, v in parse_contrast(spec) if (k in TISSUE_KINDS) == (stage == "tissue")]
+    if not terms:
         return img
     m = mask.to(img.device).float()
-    u = (img / scale).clamp(0, 1.5)
-    if kind == "invert":
-        new = (1.2 - u).clamp_min(0) * m + u * (1 - m)
-    elif kind == "gamma":
-        new = u.sqrt()
-    elif kind == "flat":
-        new = torch.where(u > 0.5, 0.5 + 0.25 * (u - 0.5), u)
-    else:
-        raise ValueError(f"unknown contrast {kind!r}")
-    return new * scale
+    u = img / scale
+    for kind, v in terms:
+        if kind == "invert":
+            u = (1.2 - u).clamp_min(0) * m + u * (1 - m)
+        elif kind == "gamma":
+            u = u.clamp_min(0) ** v
+        elif kind == "flat":
+            u = torch.where(u > 0.5, 0.5 + v * (u - 0.5), u)
+        elif kind == "equalize":
+            inside = u[m > 0]
+            ranks = torch.searchsorted(inside.sort().values, u.contiguous()).float() / max(
+                1, inside.numel()
+            )
+            u = ranks * m + u * (1 - m)
+        elif kind == "shift":
+            u = u + v
+        elif kind == "gain":
+            u = u * v
+        elif kind == "clip":
+            u = u.clamp(max=v)
+        elif kind == "floor":
+            u = torch.where(u < v, torch.zeros_like(u), u)
+        elif kind == "window":
+            u = (u.clamp(v, 1 - v) - v) / max(1e-6, 1 - 2 * v)
+        elif kind == "quant":
+            n = max(2.0, v)
+            u = torch.round(u.clamp(0, 1) * (n - 1)) / (n - 1)
+    return u * scale

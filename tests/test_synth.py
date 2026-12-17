@@ -226,3 +226,49 @@ def test_a_label_map_beside_a_stripped_parent_is_not_its_brain_mask(tmp_path):
     nib.save(nib.Nifti1Image(labels, np.eye(4)), tmp_path / "t1_seg.nii.gz")
     par = load_parent(tmp_path / "t1.nii.gz")
     assert int(par.mask.sum()) == 12**3
+
+
+def _spearman(a: torch.Tensor, b: torch.Tensor) -> float:
+    ra = a.argsort().argsort().double()
+    rb = b.argsort().argsort().double()
+    return float(torch.corrcoef(torch.stack((ra, rb)))[0, 1])
+
+
+def test_histogram_maps_keep_or_reverse_order_as_stated():
+    from fastfuncstuff.synth.acquire import recontrast
+
+    par = _parent()
+    m = par.mask
+    u = par.image
+    for spec in ("gamma:0.5", "equalize", "flat:0.3"):
+        assert _spearman(recontrast(u, m, spec, 1.0)[m], u[m]) > 0.99, spec
+    assert _spearman(recontrast(u, m, "invert", 1.0)[m], u[m]) < -0.99
+    q = recontrast(u, m, "quant:5", 1.0, "measured")
+    assert torch.unique(q).numel() <= 5
+    shifted = recontrast(u, m, "shift:0.3", 1.0, "measured")
+    assert float(shifted[~m].min()) == pytest.approx(0.3)  # zero is no longer "outside"
+
+
+def test_measured_terms_act_after_the_noise():
+    """clip saturates the measured signal: nothing the noise added gets above it."""
+    par = _parent()
+    p = dict(move="data", rot=0.0, shift=0.0, base_dxyz="1.5", src_dxyz="2", slab=1.0,
+             slab_plane="axial", slab_offset=0.0, contrast="clip:0.5", bias=0.0, noise=0.2,
+             noise_kind="gaussian")  # fmt: skip
+    pair = build_allineate(par, p, seed=2, device=CPU)
+    from fastfuncstuff.synth.acquire import robust_scale
+
+    clean_base = acquire(par.image, par.grid, pair.base_grid, device=CPU)
+    scale = robust_scale(clean_base, pair.mask)
+    assert float(pair.source.max()) <= 0.5 * scale + 1e-6
+
+
+def test_sections_crop_the_anatomical_plane_whatever_the_orientation():
+    """A sagittally acquired grid (k along world x): the sagittal crop thins k, the axial
+    crop thins whichever axis runs along world z."""
+    a = np.zeros((4, 4))
+    a[0, 2], a[1, 0], a[2, 1], a[3, 3] = 1.0, 1.0, 1.0, 1.0  # i->y, j->z, k->x
+    g = Grid(a, (40, 50, 60))  # nz (k), ny (j), nx (i)
+    assert g.section("sagittal", 0.25).shape == (10, 50, 60)
+    assert g.section("axial", 0.5).shape == (40, 25, 60)
+    assert g.section("coronal+axial", 0.5).shape == (40, 25, 30)

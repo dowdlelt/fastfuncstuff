@@ -62,6 +62,21 @@ class Grid:
         n[axis] = m
         return Grid(a, (int(n[2]), int(n[1]), int(n[0])))
 
+    def plane_axis(self, plane: str) -> int:
+        """The voxel axis (0=i, 1=j, 2=k) a slab of ``plane`` is thin along: the one most
+        nearly along world z (axial), y (coronal) or x (sagittal), whatever the orientation."""
+        world = {"sagittal": 0, "coronal": 1, "axial": 2}[plane]
+        a = np.asarray(self.affine, dtype=np.float64)[:3, :3] / self.spacing
+        return int(np.argmax(np.abs(a[world])))
+
+    def section(self, planes: str, keep: float, offset: float = 0.0) -> Grid:
+        """Slabs of ``keep`` in each of ``planes`` (``axial``, ``coronal``, ``sagittal``,
+        joined by ``+``): a partial-coverage acquisition, or a corner block of several."""
+        g = self
+        for plane in planes.split("+"):
+            g = g.slab(self.plane_axis(plane.strip()), keep, offset)
+        return g
+
     def ijk(self, z0: int, z1: int, device: torch.device, dtype=torch.float32) -> Tensor:
         """(z1 - z0, ny, nx, 3) voxel coordinates (i, j, k) of slices z0:z1."""
         nz, ny, nx = self.shape
