@@ -457,3 +457,40 @@ def test_epi_flattening_shrinks_tissue_contrast_and_keeps_its_mean():
     assert abs(gap(flat) - 0.2 * gap(plain)) < 1e-6
     assert abs(float(flat[inside].mean() - plain[inside].mean())) < 1e-6
     assert float(flat[~inside]) == float(plain[~inside])  # outside the brain untouched
+
+
+def test_epi_distortion_peaks_at_the_stated_shift_below_and_spares_the_top():
+    """-distort is the largest displacement any brain voxel sees, the field sits at the
+    inferior frontal and temporal regions (superior tissue is untouched), and the rigid
+    truth is the undistorted pose. Old recipes (distort 0) draw nothing extra."""
+    import fastfuncstuff.synth.suites as S
+
+    g = _oblique_grid(vox=3.5)  # brain-sized (~150 mm): the bumps are 12-16 mm wide
+    img = _phantom(g)
+    par = Parent("phantom", img / img.max(), g, img > 0, "0" * 16)
+    p = dict(move="data", rot=6.0, shift=5.0, base_dxyz="3.5", src_dxyz="3", slab=1.0,
+             slab_offset=0.0, contrast="none", bias=0.0, noise=0.0, noise_kind="gaussian")  # fmt: skip
+    plain = build_allineate(par, p, seed=11, device=CPU)
+    bent = build_allineate(par, {**p, "distort": 4.0}, seed=11, device=CPU)
+    np.testing.assert_array_equal(np.asarray(plain.truth), np.asarray(bent.truth))
+
+    sg = bent.source_grid
+    # A hollow shell: the frontal bump's centre falls in the cavity, as a sinus sits
+    # outside the brain, so the bump's own peak (4 here) is not what the tissue sees.
+    nz_, ny_, nx_ = g.shape
+    z, y, x = np.meshgrid(*(np.arange(n) - n / 2 for n in (nz_, ny_, nx_)), indexing="ij")
+    r = np.sqrt((x / (0.38 * nx_)) ** 2 + (y / (0.38 * ny_)) ** 2 + (z / (0.38 * nz_)) ** 2)
+    shell = Parent("shell", par.image, g, torch.from_numpy((r > 0.9) & (r < 1)), "1" * 16)
+    for parent in (par, shell):
+        xf = S._epi_distortion(parent, sg, np.eye(4), {"distort": 4.0}, np.random.default_rng(0))
+        kji = torch.nonzero(parent.mask).double().numpy()
+        d = xf.field(torch.as_tensor(parent.grid.world(kji[:, ::-1]))).abs()
+        assert abs(float(d.max()) - 4.0) < 0.02, parent.name
+
+    nz, ny, nx = sg.shape
+    k, j, i = np.meshgrid(*(np.arange(n) for n in (nz, ny, nx)), indexing="ij")
+    wz = (np.stack((i, j, k, np.ones_like(i)), -1) @ sg.affine.T)[..., 2]
+    lo, hi = np.percentile(wz[plain.source.numpy() > 0], [0, 100])
+    diff = (bent.source - plain.source).abs().numpy()
+    assert diff[wz > lo + 0.6 * (hi - lo)].max() < 0.01
+    assert diff[wz < lo + 0.4 * (hi - lo)].max() > 0.05

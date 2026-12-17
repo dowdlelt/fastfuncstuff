@@ -169,3 +169,46 @@ class VelocityField:
         for _ in range(iters):
             q = p - self._sample(fwd, q)
         return q
+
+
+class EpiDistortion:
+    """An EPI's susceptibility distortion on top of a rigid head move.
+
+    The off-resonance field is a property of the head: a sum of Gaussian bumps placed in the
+    parent's world (the sinuses and ear canals), so it moves with the head. The EPI reads,
+    at scanner point w, the tissue displaced along the phase-encode direction ``pe`` (a
+    scanner-fixed unit vector, the source grid's j axis) by the field there:
+    T(w) = M (w + d(M w) pe). The rigid truth stays M: what a rigid fit should recover
+    is the undistorted pose, and the distortion is what it has to survive."""
+
+    def __init__(self, rigid: np.ndarray, centres_mm, sigmas_mm, amps_mm, pe):
+        self.rigid = Affine(rigid)
+        self.c = np.asarray(centres_mm, dtype=np.float64).reshape(-1, 3)
+        self.s = np.asarray(sigmas_mm, dtype=np.float64).reshape(-1)
+        self.a = np.asarray(amps_mm, dtype=np.float64).reshape(-1)
+        self.pe = np.asarray(pe, dtype=np.float64) / np.linalg.norm(pe)
+
+    def field(self, p: Tensor) -> Tensor:
+        """Displacement along pe, mm, at parent-world points p."""
+        out = torch.zeros(p.shape[:-1], dtype=p.dtype, device=p.device)
+        for c, s, a in zip(self.c, self.s, self.a, strict=True):
+            ct = torch.as_tensor(c, dtype=p.dtype, device=p.device)
+            out = out + float(a) * torch.exp(-((p - ct) ** 2).sum(-1) / (2 * float(s) ** 2))
+        return out
+
+    def _pe(self, p: Tensor) -> Tensor:
+        return torch.as_tensor(self.pe, dtype=p.dtype, device=p.device)
+
+    def forward(self, w: Tensor) -> Tensor:
+        d = self.field(self.rigid.forward(w))
+        return self.rigid.forward(w + d[..., None] * self._pe(w))
+
+    def derivative(self, w: Tensor, direction, h: float = 0.5) -> Tensor:
+        """d(displacement)/ds along a scanner direction, at scanner points w (unitless)."""
+        u = torch.as_tensor(
+            np.asarray(direction, np.float64) / np.linalg.norm(direction),
+            dtype=w.dtype,
+            device=w.device,
+        )
+        f = lambda x: self.field(self.rigid.forward(x))  # noqa: E731
+        return (f(w + h * u) - f(w - h * u)) / (2 * h)

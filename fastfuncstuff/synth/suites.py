@@ -20,7 +20,7 @@ from .acquire import acquire, add_noise, bias_field, recontrast, robust_scale
 from .geometry import Grid, random_direction, random_rigid, rotation_matrix
 from .parents import Parent
 from .score import mask_points, score_field, score_linear, truth_field, truth_matrix
-from .transforms import Affine, Sinusoid, VelocityField
+from .transforms import Affine, EpiDistortion, Sinusoid, VelocityField
 
 # Bump when the same recipe would build a different pair: results across versions do not compare.
 # 4: head parents (tissue classes), base_noise, base_strip; 3: tissue contrast on the
@@ -63,6 +63,12 @@ ALLINEATE_AXES: dict[str, Axis] = {
     "base_strip": Axis(["no"], str, "yes: zero the base outside the brain (a head parent's "
                        "T1 as a skull-stripped base)"),
     "noise_kind": Axis(["gaussian"], str, "gaussian or rician"),
+    "distort": Axis([0.0], float, "EPI susceptibility distortion: the largest displacement in the brain, mm, along "
+                    "the source's phase-encode (j) axis, from field bumps at the orbits and ear "
+                    "canals that move with the head; pile-up scales the intensity. The truth "
+                    "stays the undistorted rigid pose"),
+    "dropout": Axis([0.0], float, "EPI signal loss where the distortion field varies "
+                    "through-slice: exp(-(f * slice mm * gradient)^2); 1-2 is typical"),
 }  # fmt: skip
 
 WARP_AXES: dict[str, Axis] = {
@@ -168,8 +174,12 @@ def build_allineate(parent: Parent, p: dict, seed: int, device) -> Pair:
     else:
         raise ValueError(f"move must be data or header, not {p['move']!r}")
     xf = None if moved is None else Affine(moved)
+    if p.get("distort", 0) > 0:
+        xf = _epi_distortion(parent, sg, np.eye(4) if moved is None else moved, p, rng)
     src = acquire(_source_tissue(parent, p), parent.grid, sg, xf, device=device)
     smask = acquire(parent.mask.float(), parent.grid, sg, xf, device=device) > 0.5
+    if isinstance(xf, EpiDistortion):
+        src = src * _epi_intensity(xf, sg, p, device)
     scale = robust_scale(base, bmask)
     if str(p.get("base_strip", "no")) == "yes":
         base = base * acquire(parent.mask.float(), parent.grid, bg, device=device)
@@ -180,6 +190,45 @@ def build_allineate(parent: Parent, p: dict, seed: int, device) -> Pair:
         base_grid=bg, source_grid=sg, mask=bmask.cpu(), truth=m_true,
         start=np.linalg.inv(sh["affine"]) @ bg.affine,
     )  # fmt: skip
+
+
+def _epi_distortion(parent: Parent, sg: Grid, moved: np.ndarray, p: dict, rng) -> EpiDistortion:
+    """Field bumps where real ones sit, placed from the brain's box: under the orbitofrontal
+    cortex (the sinuses) and under each inferior temporal lobe (the ear canals), centred
+    just outside the brain so it sees their flanks. The polarity is the phase-encode
+    blip's, drawn per case."""
+    lo, hi = _brain_box(parent)
+    ext, mid = hi - lo, (hi + lo) / 2
+    # Fractions of the brain box from MNI landmarks (box x +-70, y -105..70, z -72..78):
+    # the frontal sinus under the orbitofrontal cortex near (0, 40, -35), the ear canals
+    # near (+-65, -20, -40).
+    frontal = [mid[0], hi[1] - 0.17 * ext[1], lo[2] + 0.25 * ext[2]]
+    temporal = [[mid[0] + sx * 0.46 * ext[0], mid[1], lo[2] + 0.21 * ext[2]] for sx in (-1, 1)]
+    centres, sigmas, rel = [frontal, *temporal], [16.0, 12.0, 12.0], np.array([1.0, 0.6, 0.6])
+    # Scale so -distort is the largest displacement any brain voxel sees: the bumps sit
+    # outside the brain, and their peak value says nothing about the tissue's shift.
+    kji = torch.nonzero(parent.mask).double().numpy()
+    w = torch.as_tensor(parent.grid.world(kji[:, ::-1]))
+    unit = EpiDistortion(np.eye(4), centres, sigmas, rel, sg.affine[:3, 1])
+    peak = float(unit.field(w).abs().max())
+    sign = float(rng.choice([-1.0, 1.0]))
+    amps = rel * float(p["distort"]) * sign / max(peak, 1e-6)
+    return EpiDistortion(moved, centres, sigmas, amps, sg.affine[:3, 1])
+
+
+def _epi_intensity(xf: EpiDistortion, sg: Grid, p: dict, device) -> torch.Tensor:
+    """Pile-up and stretch (the PE Jacobian), and through-slice dephasing, at voxel centres."""
+    nz = int(sg.shape[0])
+    ijk = sg.ijk(0, nz, device, torch.float64)
+    a = torch.as_tensor(sg.affine, dtype=torch.float64, device=device)
+    w = ijk @ a[:3, :3].T + a[:3, 3]
+    jac = (1 + xf.derivative(w, sg.affine[:3, 1])).clamp(0.1, 4.0)
+    f = float(p.get("dropout", 0))
+    if f > 0:
+        thick = float(np.linalg.norm(sg.affine[:3, 2]))
+        g = xf.derivative(w, sg.affine[:3, 2])
+        jac = jac * torch.exp(-((f * thick * g) ** 2))
+    return jac.float()
 
 
 def _brain_box(parent: Parent) -> tuple[np.ndarray, np.ndarray]:
