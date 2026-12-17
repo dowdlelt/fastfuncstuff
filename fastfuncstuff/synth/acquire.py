@@ -45,11 +45,18 @@ def acquire(
     *,
     sub: int | None = None,
     device: torch.device | None = None,
+    pe_shift: Tensor | None = None,
+    pe_axis: int = 1,
 ) -> Tensor:
     """The parent seen on ``target`` through ``transform`` (source world -> parent world).
 
     Returns a float32 (nz, ny, nx) tensor on ``device``. Outside the parent's field of
-    view the image is zero, as an acquisition past the object would be."""
+    view the image is zero, as an acquisition past the object would be.
+
+    ``pe_shift``: a (nz, ny, nx) displacement in voxels along voxel axis ``pe_axis``
+    (0=i, 1=j, 2=k), as off-resonance shifts an EPI along its phase-encode direction:
+    voxel u shows the tissue at u + d(u). The image is then multiplied by the Jacobian
+    1 + dd/du_pe (signal piles up where the shift compresses, thins where it stretches)."""
     device = device or parent.device
     vol = parent.to(device=device, dtype=torch.float32)[None, None]
     offs = _lattice(target, parent_grid, sub, device)
@@ -64,6 +71,10 @@ def acquire(
     for z0 in range(0, nz, slices):
         z1 = min(nz, z0 + slices)
         ijk = target.ijk(z0, z1, device)[None] + offs[:, None, None, None, :]  # (S, z, y, x, 3)
+        if pe_shift is not None:
+            d = pe_shift[z0:z1].to(device=device, dtype=torch.float32)[None]
+            ijk = ijk.clone()
+            ijk[..., pe_axis] = ijk[..., pe_axis] + d
         world = ijk @ a_t[:3, :3].T + a_t[:3, 3]
         if transform is not None:
             world = transform.forward(world)
@@ -73,6 +84,10 @@ def acquire(
             vol, g, mode="bilinear", padding_mode="zeros", align_corners=True
         )
         out[z0:z1] = s.reshape(n_sub, z1 - z0, ny, nx).mean(0)
+    if pe_shift is not None:
+        dim = 2 - pe_axis  # voxel axis i is the tensor's last
+        jac = 1 + torch.gradient(pe_shift.to(device=device, dtype=torch.float32), dim=dim)[0]
+        out = out * jac.clamp_min(0)
     return out
 
 
@@ -119,10 +134,10 @@ def bias_field(grid: Grid, strength: float, seed: int, device) -> Tensor:
 
 # Defaults for the parameterised kinds: ``clip`` alone means ``clip:0.7``.
 CONTRAST_DEFAULTS = {"gamma": 0.5, "flat": 0.5, "clip": 0.7, "floor": 0.3, "window": 0.2,
-                     "shift": 0.3, "gain": 2.0, "quant": 8.0}  # fmt: skip
+                     "shift": 0.3, "gain": 2.0, "quant": 8.0, "epi": 0.0}  # fmt: skip
 # Tissue contrast is a property of the object (applied before bias and noise); the rest
 # happen to the measured signal (after noise), as scanner saturation and quantisation do.
-TISSUE_KINDS = {"invert", "gamma", "flat", "equalize"}
+TISSUE_KINDS = {"invert", "gamma", "flat", "equalize", "epi"}
 MEASURED_KINDS = {"clip", "floor", "window", "shift", "gain", "quant"}
 
 
@@ -145,6 +160,7 @@ def recontrast(img: Tensor, mask: Tensor, spec: str, scale: float, stage: str = 
     ``spec`` apply now (``tissue`` before noise, ``measured`` after).
 
     Tissue: ``invert`` (inside the brain: a T1 turned T2-like, lpc's territory);
+    ``epi`` (T2*-like: CSF > GM > WM, as an EPI mean against its T1);
     ``gamma:g`` (u ** g); ``flat:k`` (above 0.5, slope k: GM and WM nearly merge);
     ``equalize`` (histogram equalisation inside the brain: monotone, every level used).
     Measured: ``shift:c`` (add c everywhere, background included: zero is no longer
@@ -158,6 +174,10 @@ def recontrast(img: Tensor, mask: Tensor, spec: str, scale: float, stage: str = 
     for kind, v in terms:
         if kind == "invert":
             u = (1.2 - u).clamp_min(0) * m + u * (1 - m)
+        elif kind == "epi":
+            # T2*-like from T1: WM ~1 -> 0.6, GM ~0.6 -> 0.8, CSF ~0.2 -> 1.0. Not a
+            # mirror image: the order of the three tissues changes, not just its sign.
+            u = (1.1 - 0.5 * u).clamp_min(0) * m + u * (1 - m)
         elif kind == "gamma":
             u = u.clamp_min(0) ** v
         elif kind == "flat":
@@ -182,3 +202,24 @@ def recontrast(img: Tensor, mask: Tensor, spec: str, scale: float, stage: str = 
             n = max(2.0, v)
             u = torch.round(u.clamp(0, 1) * (n - 1)) / (n - 1)
     return u * scale
+
+
+def susceptibility(points: Tensor, box_lo, box_hi) -> Tensor:
+    """Where off-resonance lives, in [0, 1] at world points (RAS, as NIfTI's world is):
+    an orbitofrontal blob above the sinuses and two inferior temporal ones by the ear
+    canals, placed by fractions of the brain's bounding box. Attached to the anatomy, so
+    a moved head carries its dropout and distortion with it."""
+    lo = torch.as_tensor(np.asarray(box_lo), dtype=points.dtype, device=points.device)
+    ext = torch.as_tensor(
+        np.asarray(box_hi) - np.asarray(box_lo), dtype=points.dtype, device=points.device
+    )
+    f = (points - lo) / ext  # 0..1 across the brain: x left->right, y post->ant, z inf->sup
+    blobs = [((0.5, 0.88, 0.22), (0.16, 0.10, 0.09), 1.0),
+             ((0.12, 0.55, 0.18), (0.07, 0.12, 0.08), 0.8),
+             ((0.88, 0.55, 0.18), (0.07, 0.12, 0.08), 0.8)]  # fmt: skip
+    out = torch.zeros(points.shape[:-1], dtype=points.dtype, device=points.device)
+    for c, sd, w in blobs:
+        cc = torch.as_tensor(c, dtype=points.dtype, device=points.device)
+        ss = torch.as_tensor(sd, dtype=points.dtype, device=points.device)
+        out = out + w * torch.exp(-0.5 * (((f - cc) / ss) ** 2).sum(-1))
+    return out.clamp(0, 1)

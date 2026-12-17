@@ -62,6 +62,17 @@ class Grid:
         n[axis] = m
         return Grid(a, (int(n[2]), int(n[1]), int(n[0])))
 
+    def tilted(self, pitch_deg: float, roll_deg: float, centre_mm) -> Grid:
+        """The grid turned about world x (pitch) then world y (roll) through ``centre_mm``:
+        a double-oblique acquisition, whose header says so."""
+        r = rotation_matrix([0.0, roll_deg, 0.0]) @ rotation_matrix([pitch_deg, 0.0, 0.0])
+        a = np.asarray(self.affine, dtype=np.float64).copy()
+        c = np.asarray(centre_mm, dtype=np.float64)
+        out = np.eye(4)
+        out[:3, :3] = r @ a[:3, :3]
+        out[:3, 3] = r @ (a[:3, 3] - c) + c
+        return Grid(out, self.shape)
+
     def plane_axis(self, plane: str) -> int:
         """The voxel axis (0=i, 1=j, 2=k) a slab of ``plane`` is thin along: the one most
         nearly along world z (axial), y (coronal) or x (sagittal), whatever the orientation."""

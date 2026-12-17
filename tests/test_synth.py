@@ -272,3 +272,32 @@ def test_sections_crop_the_anatomical_plane_whatever_the_orientation():
     assert g.section("sagittal", 0.25).shape == (10, 50, 60)
     assert g.section("axial", 0.5).shape == (40, 25, 60)
     assert g.section("coronal+axial", 0.5).shape == (40, 25, 30)
+
+
+def test_truth_is_sharpest_for_a_double_oblique_slab():
+    par = _parent()
+    p = dict(move="data", rot=5.0, shift=3.0, base_dxyz="1.5", src_dxyz="2", oblique="20:15",
+             slab=0.6, slab_plane="axial", slab_offset=0.1, contrast="none", dropout=0.0,
+             distort=0.0, pe_axis="j", bias=0.0, noise=0.0, noise_kind="gaussian")  # fmt: skip
+    pair = build_allineate(par, p, seed=4, device=CPU)
+    a = np.asarray(pair.source_header["affine"])[:3, :3]
+    assert abs(a[0, 1]) + abs(a[1, 2]) + abs(a[2, 0]) > 0.1  # the header is oblique
+    covered = _pull(pair.source, pair.source_grid, pair.base_grid, pair.truth) != 0
+    m = pair.mask & covered
+    best = _r(pair.base, _pull(pair.source, pair.source_grid, pair.base_grid, pair.truth), m)
+    for axis in range(3):
+        nudged = pair.truth.copy()
+        nudged[axis, 3] += 0.5
+        assert _r(pair.base, _pull(pair.source, pair.source_grid, pair.base_grid, nudged), m) < best
+
+
+def test_a_constant_phase_encode_shift_is_a_translation():
+    """d = +1 voxel along j everywhere: voxel u shows the tissue at u + 1, exactly as the
+    grid moved one voxel along j would, and the Jacobian is 1."""
+    par = _parent()
+    g = par.grid.resized(2.0)
+    shifted = acquire(par.image, par.grid, g, device=CPU, pe_shift=torch.ones(g.shape), pe_axis=1)
+    a = np.asarray(g.affine).copy()
+    a[:3, 3] += a[:3, 1]
+    moved = acquire(par.image, par.grid, Grid(a, g.shape), device=CPU)
+    torch.testing.assert_close(shifted, moved, rtol=1e-4, atol=1e-5)
