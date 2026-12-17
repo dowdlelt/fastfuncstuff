@@ -59,7 +59,15 @@ WARP_AXES: dict[str, Axis] = {
     "noise_kind": Axis(["gaussian"], str, "gaussian or rician"),
 }  # fmt: skip
 
-SUITES = {"allineate": ALLINEATE_AXES, "warp": WARP_AXES}
+EQUIVARIANCE_AXES: dict[str, Axis] = {
+    "rot": Axis([10.0], float, "rotation, degrees, about a random axis through the brain centre"),
+    "shift": Axis([10.0], float, "translation, mm, in a random direction"),
+    "noise": Axis([0.0], float, "noise SD on each image, fraction of the brain p99"),
+}
+
+SUITES = {"allineate": ALLINEATE_AXES, "warp": WARP_AXES, "equivariance": EQUIVARIANCE_AXES}
+# Suites whose parents are real (base, source) pairs rather than one image.
+PAIRED = {"equivariance"}
 
 
 def parse_dxyz(spec: str) -> np.ndarray:
@@ -183,19 +191,72 @@ def build_warp(parent: Parent, p: dict, seed: int, device) -> Pair:
     return Pair(base, g.header(), src, g.header(), g, g, mask.cpu(), truth)
 
 
-BUILDERS = {"allineate": build_allineate, "warp": build_warp}
+@dataclass
+class RealPair:
+    """Two real images already in one session's world (an EPI mean and its T1): there is
+    no synthetic truth, so the reference is the tool's own fit with the true headers."""
+
+    base: Parent
+    source: Parent
+
+    @property
+    def name(self) -> str:
+        return f"{self.base.name}__{self.source.name}"
+
+    @property
+    def sha(self) -> str:
+        return f"{self.base.sha}{self.source.sha}"
+
+
+def build_equivariance(rp: RealPair, p: dict, seed: int, device) -> Pair:
+    """The real pair with the source header moved by a known rigid map: lossless (the
+    voxels are untouched), so the right answer in voxels is exactly the unmoved fit's.
+    ``truth`` is left None: it is that baseline, fitted once per arm."""
+    t = random_rigid(np.random.default_rng(seed), p["rot"], p["shift"], rp.base.centre)
+    bg, sg = rp.base.grid, rp.source.grid
+    base, src = rp.base.image.to(device), rp.source.image.to(device)
+    base = add_noise(base, p.get("noise", 0.0), 1.0, seed + 3)
+    src = add_noise(src, p.get("noise", 0.0), 1.0, seed + 2)
+    sh = sg.header(t @ sg.affine)
+    return Pair(
+        base=base, base_header=bg.header(), source=src, source_header=sh,
+        base_grid=bg, source_grid=sg, mask=rp.base.mask, truth=None,
+        start=np.linalg.inv(sh["affine"]) @ bg.affine,
+    )  # fmt: skip
+
+
+def baseline(rp: RealPair, tool: str, args: str, device) -> tuple[np.ndarray, Pair]:
+    """The arm's fit of the real pair with its true headers: what every moved case must
+    return to. Returns the matrix and the unmoved pair (scored against its header pose)."""
+    from . import adapters
+
+    p = {"rot": 0.0, "shift": 0.0, "noise": 0.0}
+    pair = build_equivariance(rp, p, 0, device)
+    m = adapters.fit_allineate(
+        pair.base, pair.base_header, pair.source, pair.source_header, args, device
+    )
+    return m, pair
+
+
+BUILDERS = {"allineate": build_allineate, "warp": build_warp, "equivariance": build_equivariance}
 METRICS = {
     "allineate": ["err_mean_mm", "err_p95_mm", "err_max_mm", "start_mean_mm", "start_p95_mm", "start_max_mm"],
+    "equivariance": ["err_mean_mm", "err_p95_mm", "err_max_mm", "start_mean_mm", "start_p95_mm",
+                     "start_max_mm", "baseline_from_header_mm"],
     "warp": ["epe_mean_mm", "epe_median_mm", "epe_p95_mm", "epe_rms_mm", "true_mean_mm", "est_mean_mm",
              "recovered", "slope", "folds", "logjac_r", "logjac_err"],
 }  # fmt: skip
 
 
-def run_arm(suite: str, tool: str, args: str, pair: Pair, device) -> tuple[dict, float]:
+def run_arm(suite: str, tool: str, args: str, pair: Pair, device, truth=None) -> tuple[dict, float]:
+    """Fit one arm on one pair and score it; ``truth`` overrides the pair's (the baseline
+    fit for an equivariance case)."""
     from . import adapters
 
+    if truth is not None:
+        pair.truth = truth
     t0 = time.monotonic()
-    if suite == "allineate":
+    if suite in ("allineate", "equivariance"):
         m = adapters.fit_allineate(
             pair.base, pair.base_header, pair.source, pair.source_header, args, device
         )

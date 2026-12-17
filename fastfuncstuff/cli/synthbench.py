@@ -37,6 +37,7 @@ from fastfuncstuff.cli_help import FfsArgumentParser, add_device_arg
 DEFAULT_ARMS = {
     "allineate": [("rigid", "allineate -rigid")],
     "warp": [("hs", "optiwarp -force hs"), ("demons", "optiwarp"), ("syn", "formwarp")],
+    "equivariance": [("rigid", "allineate -rigid")],
 }
 
 
@@ -50,9 +51,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         epilog="Usage:" + __doc__.split("\n\nUsage:")[1],
     )
     p.add_argument("-suite", required=True, choices=sorted(SUITES))
-    p.add_argument("-parent", nargs="+", required=True, metavar="NII",
+    p.add_argument("-parent", nargs="+", default=[], metavar="NII",
                    help="Parent images (a sibling <stem>_seg/_mask/_brainmask is its brain "
                    "mask; else nonzero voxels of a stripped image; else automask).")  # fmt: skip
+    p.add_argument("-pair", nargs=2, action="append", default=[], metavar=("BASE", "SOURCE"),
+                   help="equivariance: a real pair from one session (a T1 and an EPI mean; a "
+                   "4-D source is averaged). Repeatable.")  # fmt: skip
     p.add_argument("-arm", nargs=2, action="append", metavar=("NAME", "CMD"),
                    help="A configuration to run on every case: NAME and the tool's command "
                    "line without inputs and outputs, e.g. -arm lpc 'allineate -rigid -cost "
@@ -108,7 +112,7 @@ def _arms(args) -> list[tuple[str, str, str]]:
     for name, cmd in arms:
         tool, _, rest = cmd.strip().partition(" ")
         tool = tool.removeprefix("ffs_")
-        ok = (tool == "allineate") if args.suite == "allineate" else tool in WARP_TOOLS
+        ok = tool in WARP_TOOLS if args.suite == "warp" else tool == "allineate"
         if not ok:
             raise SystemExit(f"-arm {name}: {tool!r} is not a tool of the {args.suite} suite")
         out.append((name, tool, rest))
@@ -125,7 +129,7 @@ def _save_case(root: Path, tag: str, pair, recipe: dict) -> None:
     save_image(pair.mask.float(), d / "mask.nii.gz", header_info=pair.base_header)
     if isinstance(pair.truth, np.ndarray):
         np.savetxt(d / "truth_ijk.txt", pair.truth, fmt="%.10f")
-    else:
+    elif pair.truth is not None:  # equivariance: the truth is the arm's baseline fit
         np.save(d / "truth_field.npy", pair.truth.numpy())
     (d / "recipe.json").write_text(json.dumps(recipe, indent=1, default=str))
 
@@ -141,7 +145,7 @@ def _summary(rows: list[dict], axes: dict[str, list], suite: str, ok_mm: float) 
         tail = f"  crashed {nerr}" if nerr else ""
         if not good:
             return f"n={len(sub):3d}{tail}"
-        if suite == "allineate":
+        if suite != "warp":
             e = np.array([r["err_p95_mm"] for r in good])
             ok = np.mean(e <= ok_mm)
             return (f"n={len(sub):3d}  right {100 * ok:5.1f}%  median p95 {np.median(e):7.3f} mm"
@@ -171,10 +175,14 @@ def main(argv: list[str] | None = None) -> int:
 
     from fastfuncstuff.cli_utils import setup_device
     from fastfuncstuff.synth.parents import load_parent
+    from fastfuncstuff.synth.score import linear_error_mm, mask_points
     from fastfuncstuff.synth.suites import (
         BUILDERS,
         GENERATOR_VERSION,
         METRICS,
+        PAIRED,
+        RealPair,
+        baseline,
         case_seed,
         draw_cases,
         run_arm,
@@ -186,7 +194,15 @@ def main(argv: list[str] | None = None) -> int:
     device = setup_device(args.device, tf32=REGISTRATION_TF32)
     axes = _axis_values(args, args.suite)
     arms = _arms(args)
-    parents = [load_parent(p) for p in args.parent]
+    if args.suite in PAIRED:
+        if not args.pair:
+            raise SystemExit(f"-suite {args.suite} takes real pairs: -pair BASE SOURCE")
+        parents = [RealPair(load_parent(b), load_parent(s)) for b, s in args.pair]
+    else:
+        if not args.parent:
+            raise SystemExit(f"-suite {args.suite} needs -parent")
+        parents = [load_parent(p) for p in args.parent]
+    baselines: dict = {}  # (pair, arm) -> (matrix, how far it moved from the headers, mm)
     plan = []
     for par in parents:
         for params in draw_cases(axes, args.n, args.seed):
@@ -211,7 +227,18 @@ def main(argv: list[str] | None = None) -> int:
                 row = {**recipe, "arm": name, "tool": f"ffs_{tool}",
                        "tool_version": TOOL_VERSIONS.get(f"ffs_{tool}", ""), "args": targs}  # fmt: skip
                 try:
-                    metrics, dt = run_arm(args.suite, tool, targs, pair, device)
+                    truth = None
+                    if args.suite in PAIRED:
+                        key = (par.name, name)
+                        if key not in baselines:
+                            m0, p0 = baseline(par, tool, targs, device)
+                            moved = linear_error_mm(
+                                m0, p0.start, p0.source_grid, mask_points(p0.mask)
+                            )
+                            baselines[key] = (m0, float(moved.mean()))
+                        truth = baselines[key][0]
+                        row["baseline_from_header_mm"] = round(baselines[key][1], 4)
+                    metrics, dt = run_arm(args.suite, tool, targs, pair, device, truth=truth)
                     row.update(seconds=round(dt, 3), error="", **metrics)
                 except Exception as exc:  # a crash is a blind spot too: record it, go on
                     row.update(seconds=float("nan"), error=f"{type(exc).__name__}: {exc}"[:300])

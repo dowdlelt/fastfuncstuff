@@ -192,3 +192,20 @@ def test_allineate_recovers_a_known_rigid_move():
     m, _ = run_arm("allineate", "allineate", "-rigid", pair, CPU)
     assert m["start_mean_mm"] > 4
     assert m["err_p95_mm"] < 0.3
+
+
+def test_equivariance_moves_only_the_header_by_the_stated_amount():
+    """A moved real pair keeps its voxels, and the pose it hands the tool differs from the
+    unmoved pair's by exactly the move: the baseline stays the right answer."""
+    from fastfuncstuff.synth.suites import RealPair, build_equivariance
+
+    base = _parent()
+    g = base.grid.resized(2.0)
+    src = acquire(base.image, base.grid, g, device=CPU)
+    smask = acquire(base.mask.float(), base.grid, g, device=CPU) > 0.5
+    rp = RealPair(base, Parent("src", src, g, smask, "1" * 16))
+    still = build_equivariance(rp, {"rot": 0.0, "shift": 0.0, "noise": 0.0}, 1, CPU)
+    moved = build_equivariance(rp, {"rot": 0.0, "shift": 7.0, "noise": 0.0}, 1, CPU)
+    torch.testing.assert_close(still.source, moved.source)
+    err = linear_error_mm(moved.start, still.start, g, mask_points(still.mask))
+    np.testing.assert_allclose(err, 7.0, rtol=1e-9)
