@@ -209,3 +209,20 @@ def test_equivariance_moves_only_the_header_by_the_stated_amount():
     torch.testing.assert_close(still.source, moved.source)
     err = linear_error_mm(moved.start, still.start, g, mask_points(still.mask))
     np.testing.assert_allclose(err, 7.0, rtol=1e-9)
+
+
+def test_a_label_map_beside_a_stripped_parent_is_not_its_brain_mask(tmp_path):
+    """NIREP16 ships <stem>_seg as cortical labels (half the brain). Taken as the brain
+    mask it confined contrast changes and warp scoring to the cortex."""
+    import nibabel as nib
+
+    from fastfuncstuff.synth.parents import load_parent
+
+    img = np.zeros((20, 20, 20), dtype=np.float32)
+    img[4:16, 4:16, 4:16] = 1.0
+    labels = np.zeros_like(img)
+    labels[4:16, 4:16, 4:7] = 3  # a "cortical" label on one face only
+    nib.save(nib.Nifti1Image(img, np.eye(4)), tmp_path / "t1.nii.gz")
+    nib.save(nib.Nifti1Image(labels, np.eye(4)), tmp_path / "t1_seg.nii.gz")
+    par = load_parent(tmp_path / "t1.nii.gz")
+    assert int(par.mask.sum()) == 12**3

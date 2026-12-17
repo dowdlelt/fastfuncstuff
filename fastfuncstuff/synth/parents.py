@@ -38,7 +38,10 @@ def _sha(path: Path) -> str:
 
 def _sibling_mask(path: Path) -> Path | None:
     stem = path.name.removesuffix(".gz").removesuffix(".nii")
-    for suffix in ("_seg", "_mask", "_brainmask"):
+    # Not _seg: a segmentation can be a label map of part of the brain (NIREP16's _seg is
+    # its cortical labels, ~half the brain), and as a "brain mask" it inverted contrast in
+    # the cortex alone and scored warps over grey matter only.
+    for suffix in ("_brainmask", "_mask"):
         cand = path.with_name(f"{stem}{suffix}.nii.gz")
         if cand.exists():
             return cand
@@ -50,8 +53,8 @@ def load_parent(
 ) -> Parent:
     """Load a 3-D image (a 4-D one is averaged) and its brain mask.
 
-    The mask is, in order: ``mask``; a sibling ``<stem>_seg``/``_mask``/``_brainmask``
-    (> 0); the nonzero voxels of an already stripped image; else ffs's automask."""
+    The mask is, in order: ``mask``; a sibling ``<stem>_brainmask``/``_mask`` (> 0); the
+    nonzero voxels of an already stripped image; else ffs's automask."""
     from ..processing.io import load_image
 
     path = Path(path)

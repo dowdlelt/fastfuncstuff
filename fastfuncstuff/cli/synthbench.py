@@ -52,7 +52,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("-suite", required=True, choices=sorted(SUITES))
     p.add_argument("-parent", nargs="+", default=[], metavar="NII",
-                   help="Parent images (a sibling <stem>_seg/_mask/_brainmask is its brain "
+                   help="Parent images (a sibling <stem>_brainmask/_mask is its brain "
                    "mask; else nonzero voxels of a stripped image; else automask).")  # fmt: skip
     p.add_argument("-pair", nargs=2, action="append", default=[], metavar=("BASE", "SOURCE"),
                    help="equivariance: a real pair from one session (a T1 and an EPI mean; a "

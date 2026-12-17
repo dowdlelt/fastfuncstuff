@@ -23,7 +23,7 @@ from .score import mask_points, score_field, score_linear, truth_field, truth_ma
 from .transforms import Affine, Sinusoid, VelocityField
 
 # Bump when the same recipe would build a different pair: results across versions do not compare.
-GENERATOR_VERSION = "1"
+GENERATOR_VERSION = "2"  # 2: a sibling _seg is labels, not the brain mask
 
 
 @dataclass
