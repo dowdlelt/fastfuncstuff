@@ -85,7 +85,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_spatial_xcorr": "1.0.0",
     "ffs_spherewarp": "1.1.1",  # 1.1.1: triangle inv/det via policy_linalg (CPU/CUDA unchanged)
     "ffs_micare": "0.2.0",  # 0.2: robustica/melodic/infomax; FastICA in float64 where the device has it
-    "ffs_synthbench": "1.0.0",  # 1.0: brain mask never from a _seg label map (generator 2); 0.1: allineate and warp suites
+    "ffs_synthbench": "1.1.0",  # 1.1: head parents (_c1.._c6), -base_noise, -base_strip (generator 4); 1.0: brain mask never from a _seg label map (generator 2); 0.1: allineate and warp suites
     "ffs_t2smap": "1.0.1",  # 1.0.1: all-timepoint loglin fit from the mean of logs (same math, E not E*T obs)
     "ffs_tps": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_tunewarp": "2.0.0",  # 2.0.0: allineate 3.0 search

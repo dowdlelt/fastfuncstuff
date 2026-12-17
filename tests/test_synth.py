@@ -347,3 +347,65 @@ def test_widen_at_bound_reaches_a_rotation_past_the_default_range():
     assert p95(far, "-rigid -cost lpa -widen_at_bound") < 0.3
     near = build_allineate(par, {**base, "rot": 10.0}, seed=1, device=CPU)
     assert p95(near, "-rigid -cost lpa") == p95(near, "-rigid -cost lpa -widen_at_bound")
+
+
+def _head_parent() -> Parent:
+    """The phantom brain inside a bone shell and a scalp shell, with SPM-ordered classes,
+    and a T1 whose scalp is bright (fat) the way a real unstripped T1's is."""
+    g = _oblique_grid()
+    brain_img = _phantom(g)
+    nz, ny, nx = g.shape
+    z, y, x = np.meshgrid(*(np.arange(n, dtype=np.float64) for n in (nz, ny, nx)), indexing="ij")
+    c = np.array([nx, ny, nz]) / 2
+    r = np.sqrt(
+        sum(
+            ((v - cc) / (0.38 * n)) ** 2
+            for v, cc, n in zip((x, y, z), c, (nx, ny, nz), strict=True)
+        )
+    )
+    brain, bone, scalp = r < 1, (r >= 1) & (r < 1.15), (r >= 1.15) & (r < 1.3)
+    cls = np.zeros((6, nz, ny, nx), np.float32)
+    cls[0][brain] = 1.0  # all brain as GM: the test is about what lies outside it
+    cls[3][bone], cls[4][scalp] = 1.0, 1.0
+    cls[5][~(brain | bone | scalp)] = 1.0
+    img = brain_img / brain_img.max() + torch.from_numpy(
+        np.where(scalp, 0.9, 0.0).astype(np.float32)
+    )
+    return Parent("head", img, g, torch.from_numpy(brain), "1" * 16, classes=torch.from_numpy(cls))
+
+
+def _shells(pair):
+    """The base grid's bone and scalp shells, by pulling the head parent's classes."""
+    par = _head_parent()
+    pull = lambda k: acquire(par.classes[k], par.grid, pair.base_grid, device=CPU) > 0.99  # noqa: E731
+    return pull(3), pull(4)
+
+
+def test_an_epi_from_a_head_shows_scalp_and_hides_bone_and_fat():
+    """With tissue classes the EPI-like source has the head an EPI shows outside the brain:
+    scalp moderate (not the T1's bright fat), bone near dark. Without classes it would be
+    the T1's own scalp, a positive edge no EPI has."""
+    par = _head_parent()
+    p = dict(move="data", rot=0.0, shift=0.0, base_dxyz="1.5", src_dxyz="1.5", slab=1.0,
+             slab_plane="axial", slab_offset=0.0, contrast="epi", bias=0.0, noise=0.0,
+             noise_kind="gaussian")  # fmt: skip
+    pair = build_allineate(par, p, seed=1, device=CPU)
+    bone, scalp = _shells(pair)
+    # No measured terms or noise: the source is in the parent's units.
+    assert float(pair.source[scalp].mean()) == pytest.approx(0.35, abs=0.02)
+    assert float(pair.source[bone].mean()) == pytest.approx(0.08, abs=0.02)
+    assert float(pair.base[scalp].mean()) > 0.85
+
+
+def test_base_noise_and_strip_act_on_the_base_alone():
+    par = _head_parent()
+    p = dict(move="data", rot=0.0, shift=0.0, base_dxyz="1.5", src_dxyz="1.5", slab=1.0,
+             slab_plane="axial", slab_offset=0.0, contrast="epi", bias=0.0, noise=0.2,
+             noise_kind="gaussian", base_noise="0", base_strip="yes")  # fmt: skip
+    pair = build_allineate(par, p, seed=1, device=CPU)
+    clean = acquire(par.image, par.grid, pair.base_grid, device=CPU)
+    inside = acquire(par.mask.float(), par.grid, pair.base_grid, device=CPU)
+    torch.testing.assert_close(pair.base, clean * inside)
+    _, scalp = _shells(pair)
+    assert float(pair.base[scalp].abs().max()) == 0.0
+    assert float(pair.source[scalp].std()) > 0.1  # the source kept its noise

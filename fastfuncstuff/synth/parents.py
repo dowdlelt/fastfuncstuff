@@ -20,6 +20,9 @@ class Parent:
     grid: Grid
     mask: Tensor  # (nz, ny, nx) bool brain
     sha: str  # first 16 hex of the image file's sha256: a recipe names its exact parent
+    classes: Tensor | None = None
+    """(6, nz, ny, nx) tissue posteriors in SPM's order (GM, WM, CSF, bone, soft tissue,
+    air) for an unstripped head; None for a stripped brain."""
 
     @property
     def centre(self) -> np.ndarray:
@@ -48,13 +51,33 @@ def _sibling_mask(path: Path) -> Path | None:
     return None
 
 
+def _sibling_classes(path: Path) -> list[Path] | None:
+    """``<stem>_c1`` .. ``_c6``: ffs_segment's (and SPM's) tissue maps of an unstripped head."""
+    stem = path.name.removesuffix(".gz").removesuffix(".nii")
+    paths = [path.with_name(f"{stem}_c{k}.nii.gz") for k in range(1, 7)]
+    return paths if all(c.exists() for c in paths) else None
+
+
+def _brain_from_classes(classes: Tensor) -> Tensor:
+    """GM + WM + CSF > 0.5, its largest component, holes filled."""
+    from scipy import ndimage as ndi
+
+    b = (classes[:3].sum(0) > 0.5).numpy()
+    lab, n = ndi.label(b)
+    if n > 1:
+        b = lab == (np.bincount(lab.ravel())[1:].argmax() + 1)
+    return torch.from_numpy(ndi.binary_fill_holes(b))
+
+
 def load_parent(
     path: str | Path, mask: str | Path | None = None, name: str | None = None
 ) -> Parent:
     """Load a 3-D image (a 4-D one is averaged) and its brain mask.
 
     The mask is, in order: ``mask``; a sibling ``<stem>_brainmask``/``_mask`` (> 0); the
-    nonzero voxels of an already stripped image; else ffs's automask."""
+    brain of sibling tissue maps ``<stem>_c1..c6`` (which also make the parent a head:
+    see :class:`Parent`); the nonzero voxels of an already stripped image; else ffs's
+    automask."""
     from ..processing.io import load_image
 
     path = Path(path)
@@ -63,10 +86,20 @@ def load_parent(
         img = img.mean(0)
     img = img.float().nan_to_num_().clamp_min_(0)
     grid = Grid(np.asarray(hdr["affine"], dtype=np.float64), tuple(img.shape))
+    cpaths = _sibling_classes(path)
+    classes = None
+    if cpaths is not None:
+        classes = torch.stack(
+            [load_image(c, device=torch.device("cpu"))[0].float() for c in cpaths]
+        )
+        if tuple(classes.shape[1:]) != tuple(img.shape):
+            raise ValueError(f"{cpaths[0].name} is not on the grid of {path.name}")
     mpath = Path(mask) if mask is not None else _sibling_mask(path)
     if mpath is not None:
         m, _ = load_image(mpath, device=torch.device("cpu"))
         brain = m > 0
+    elif classes is not None:
+        brain = _brain_from_classes(classes)
     elif (img == 0).float().mean() > 0.3:
         brain = img > 0
     else:
@@ -81,4 +114,5 @@ def load_parent(
         grid=grid,
         mask=brain.cpu(),
         sha=_sha(path),
+        classes=classes,
     )

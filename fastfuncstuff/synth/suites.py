@@ -23,7 +23,14 @@ from .score import mask_points, score_field, score_linear, truth_field, truth_ma
 from .transforms import Affine, Sinusoid, VelocityField
 
 # Bump when the same recipe would build a different pair: results across versions do not compare.
-GENERATOR_VERSION = "3"  # 3: tissue contrast on the parent; 2: _seg is labels, not a mask
+# 4: head parents (tissue classes), base_noise, base_strip; 3: tissue contrast on the
+# parent; 2: _seg is labels, not a mask. A stripped parent builds the same pair under 4 as 3.
+GENERATOR_VERSION = "4"
+
+# EPI-like intensity of each SPM tissue class outside the brain (GM, WM, CSF, bone, soft
+# tissue, air), in the parent's units (brain p99 = 1): CSF bright as in the brain map,
+# bone nearly dark, scalp muscle moderate under fat suppression.
+_EPI_CLASS_LEVELS = (0.8, 0.6, 1.0, 0.08, 0.35, 0.0)
 
 
 @dataclass
@@ -49,7 +56,12 @@ ALLINEATE_AXES: dict[str, Axis] = {
                      "gamma, flat, equalize, epi; measured: shift, gain, clip, floor, window, quant "
                      "(e.g. epi+clip:0.6)"),
     "bias": Axis([0.0], float, "source multiplicative bias swing (0.3 = 30 percent each way)"),
-    "noise": Axis([0.02], float, "noise SD on each image, fraction of the brain p99"),
+    "noise": Axis([0.02], float, "noise SD on the source (and on the base unless "
+                  "-base_noise), fraction of the brain p99"),
+    "base_noise": Axis(["same"], str, "noise SD on the base; same: -noise. A T1 is far "
+                       "cleaner than an EPI, and a noisy base also grows the autoweight"),
+    "base_strip": Axis(["no"], str, "yes: zero the base outside the brain (a head parent's "
+                       "T1 as a skull-stripped base)"),
     "noise_kind": Axis(["gaussian"], str, "gaussian or rician"),
 }  # fmt: skip
 
@@ -115,7 +127,13 @@ class Pair:
 def _source_tissue(parent: Parent, p: dict) -> torch.Tensor:
     """The parent with the source's tissue contrast: a property of the object, so it is
     applied before acquisition, and partial volume then acts on the EPI-like intensities."""
-    return recontrast(parent.image, parent.mask, p.get("contrast", "none"), 1.0, "tissue")
+    outside = None
+    if parent.classes is not None:
+        levels = torch.tensor(_EPI_CLASS_LEVELS, dtype=parent.classes.dtype)
+        outside = (parent.classes * levels[:, None, None, None]).sum(0)
+    return recontrast(
+        parent.image, parent.mask, p.get("contrast", "none"), 1.0, "tissue", outside=outside
+    )
 
 
 def _degrade(img, mask, p: dict, scale: float, seed: int, grid: Grid, device, source: bool):
@@ -124,7 +142,10 @@ def _degrade(img, mask, p: dict, scale: float, seed: int, grid: Grid, device, so
     if source and p.get("bias", 0) > 0:
         img = img * bias_field(grid, p["bias"], seed + 1, device)
     noise_seed = seed + (2 if source else 3)
-    img = add_noise(img, p.get("noise", 0.0), scale, noise_seed, p.get("noise_kind", "gaussian"))
+    sd = p.get("noise", 0.0)
+    if not source and str(p.get("base_noise", "same")) != "same":
+        sd = float(p["base_noise"])
+    img = add_noise(img, sd, scale, noise_seed, p.get("noise_kind", "gaussian"))
     return recontrast(img, mask, spec, scale, "measured")
 
 
@@ -150,6 +171,8 @@ def build_allineate(parent: Parent, p: dict, seed: int, device) -> Pair:
     src = acquire(_source_tissue(parent, p), parent.grid, sg, xf, device=device)
     smask = acquire(parent.mask.float(), parent.grid, sg, xf, device=device) > 0.5
     scale = robust_scale(base, bmask)
+    if str(p.get("base_strip", "no")) == "yes":
+        base = base * acquire(parent.mask.float(), parent.grid, bg, device=device)
     base = _degrade(base, bmask, p, scale, seed, bg, device, source=False)
     src = _degrade(src, smask, p, scale, seed, sg, device, source=True)
     return Pair(

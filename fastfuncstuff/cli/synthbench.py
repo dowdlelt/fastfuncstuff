@@ -223,7 +223,8 @@ def _replay(args, parents, device) -> int:
             if par is None:
                 print(f"skip {r['parent']}: not among -parent/-pair", file=sys.stderr)
                 continue
-            params = {k: ax.kind(r[k]) for k, ax in SUITES[args.suite].items()}
+            params = {k: ax.kind(r[k]) if r.get(k, "") != "" else ax.default[0]
+                      for k, ax in SUITES[args.suite].items()}  # fmt: skip
             seed = int(r["seed"])
             tool = r["tool"].removeprefix("ffs_")
             pair = BUILDERS[args.suite](par, params, seed, device)

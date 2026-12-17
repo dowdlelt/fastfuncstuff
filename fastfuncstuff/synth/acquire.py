@@ -139,7 +139,14 @@ def parse_contrast(spec: str) -> list[tuple[str, float]]:
     return out
 
 
-def recontrast(img: Tensor, mask: Tensor, spec: str, scale: float, stage: str = "tissue") -> Tensor:
+def recontrast(
+    img: Tensor,
+    mask: Tensor,
+    spec: str,
+    scale: float,
+    stage: str = "tissue",
+    outside: Tensor | None = None,
+) -> Tensor:
     """Change the intensity histogram, keeping the anatomy where it is. Intensities are in
     units of ``scale`` (the base brain's 99th percentile); ``stage`` picks which terms of
     ``spec`` apply now (``tissue`` before noise, ``measured`` after).
@@ -150,7 +157,10 @@ def recontrast(img: Tensor, mask: Tensor, spec: str, scale: float, stage: str = 
     ``equalize`` (histogram equalisation inside the brain: monotone, every level used).
     Measured: ``shift:c`` (add c everywhere, background included: zero is no longer
     "outside"); ``gain:a``; ``clip:t`` (saturate above t); ``floor:t`` (zero below t);
-    ``window:w`` (clip to [w, 1 - w], then stretch); ``quant:n`` (n levels across [0, 1])."""
+    ``window:w`` (clip to [w, 1 - w], then stretch); ``quant:n`` (n levels across [0, 1]).
+
+    ``outside``: what ``epi`` puts outside the brain (a head's skull and scalp as an EPI
+    shows them); by default the image there is kept, which is zero for a stripped parent."""
     terms = [(k, v) for k, v in parse_contrast(spec) if (k in TISSUE_KINDS) == (stage == "tissue")]
     if not terms:
         return img
@@ -162,7 +172,8 @@ def recontrast(img: Tensor, mask: Tensor, spec: str, scale: float, stage: str = 
         elif kind == "epi":
             # T2*-like from T1: WM ~1 -> 0.6, GM ~0.6 -> 0.8, CSF ~0.2 -> 1.0. Not a
             # mirror image: the order of the three tissues changes, not just its sign.
-            u = (1.1 - 0.5 * u).clamp_min(0) * m + u * (1 - m)
+            rest = u if outside is None else outside.to(u.device) / scale
+            u = (1.1 - 0.5 * u).clamp_min(0) * m + rest * (1 - m)
         elif kind == "gamma":
             u = u.clamp_min(0) ** v
         elif kind == "flat":
