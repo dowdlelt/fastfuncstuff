@@ -578,6 +578,14 @@ Examples:
         "By default both poses are compared on the same points.",
     )
     search_group.add_argument(
+        "-widen_at_bound",
+        action="store_true",
+        help="When the fit ends with a rotation pinned at the search bound (+-30 degrees by "
+        "default), refit once with every range widened 1.5x, as -hugerange. A pinned "
+        "rotation means the answer lies outside the range searched; fits that end inside "
+        "it cost nothing extra. Experimental, from synthetic 45-degree starts.",
+    )
+    search_group.add_argument(
         "-auto_pick",
         choices=["edge", "nmi"],
         default="edge",
@@ -1025,6 +1033,7 @@ def build_align_config(
         cmass_partial_frac=args.cmass_partial,
         start_rescue=not args.no_start_rescue,
         auto_pick=args.auto_pick,
+        widen_at_bound=args.widen_at_bound,
         interp=args.interp,
         final_interp=args.final_interp,
         source_automask=args.source_automask,

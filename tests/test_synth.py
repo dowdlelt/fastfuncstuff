@@ -325,3 +325,25 @@ def test_cases_rerun_reproduces_a_saved_failure(tmp_path):
             k: rb[k] for k in ("seed", "oblique", "slab", "contrast", "arm")
         }
         assert abs(float(ra["err_mean_mm"]) - float(rb["err_mean_mm"])) < 1e-3
+
+
+def test_widen_at_bound_reaches_a_rotation_past_the_default_range():
+    """A 45 degree start pins the fit at the +-30 bound; -widen_at_bound refits at +-45 and
+    lands it. Inside the range the flag must change nothing (it never fires)."""
+    from fastfuncstuff.synth.adapters import fit_allineate
+
+    par = _parent()
+    base = dict(move="data", shift=5.0, base_dxyz="1.5", src_dxyz="2", oblique="0:0", slab=1.0,
+                slab_plane="axial", slab_offset=0.0, contrast="none", bias=0.0, noise=0.01,
+                noise_kind="gaussian")  # fmt: skip
+
+    def p95(pair, args):
+        m = fit_allineate(pair.base, pair.base_header, pair.source, pair.source_header, args, CPU)
+        pts = mask_points(pair.mask)
+        return float(np.percentile(linear_error_mm(m, pair.truth, pair.source_grid, pts), 95))
+
+    far = build_allineate(par, {**base, "rot": 45.0}, seed=1, device=CPU)
+    assert p95(far, "-rigid -cost lpa") > 2.0
+    assert p95(far, "-rigid -cost lpa -widen_at_bound") < 0.3
+    near = build_allineate(par, {**base, "rot": 10.0}, seed=1, device=CPU)
+    assert p95(near, "-rigid -cost lpa") == p95(near, "-rigid -cost lpa -widen_at_bound")

@@ -203,6 +203,9 @@ class AffineAlignConfig:
     # scores each by gradient-magnitude agreement over its own field of view; "nmi" by
     # normalised mutual information over the field of view all candidates share.
     auto_pick: str = "edge"
+    # Refit once with the coarse range and bounds widened 1.5x (-hugerange) when the
+    # kept fit has a rotation pinned at the bound.
+    widen_at_bound: bool = False
     # Starting transform, as an .aff12.1D would hold it: 4x4, base->source, AFNI
     # DICOM mm. Baked into the pre-resample exactly where the header grid map
     # goes, so the optimiser starts from it and searches only a residual -- the
@@ -4440,18 +4443,37 @@ def allineate(
     # The recorder is reached through a ContextVar rather than five more parameters,
     # so it is opened here and the whole alignment runs inside it.
     with _recording_movie(movie_recorder, _align_device(base, config)), _pivot_scope():
-        info: dict = {}
         saves = (save_automask_path, save_cmass_path, save_weight_path, save_cost_trace_path)
-        if config.cost.lower() == "auto":
-            matrix, warped, info, config = _auto_choose(
-                base, source, config, base_header, source_header, saves, info
-            )
-        else:
-            matrix, warped = _align(base, source, config, base_header, source_header, *saves, info)
-        if not config.cost.lower().startswith("auto"):
-            matrix, warped, info = _rescue_weak_start(
-                base, source, config, base_header, source_header, matrix, warped, info
-            )
+
+        def fit(cfg):
+            got: dict = {}
+            if cfg.cost.lower() == "auto":
+                m, w, got, cfg = _auto_choose(
+                    base, source, cfg, base_header, source_header, saves, got
+                )
+            else:
+                m, w = _align(base, source, cfg, base_header, source_header, *saves, got)
+            if not cfg.cost.lower().startswith("auto"):
+                m, w, got = _rescue_weak_start(
+                    base, source, cfg, base_header, source_header, m, w, got
+                )
+            return m, w, got, cfg
+
+        matrix, warped, info, used = fit(config)
+        if (
+            config.widen_at_bound
+            and info.get("rot_at_bound")
+            and config.twopass
+            and config.range_scale <= 1.0
+        ):
+            # A rotation pinned to the search bound is the bound, not an answer: the
+            # optimum lies outside the range searched (a 45 degree start fails every
+            # time at +-30 and is found every time at +-45, ffs_synthbench anat_rigid).
+            if config.verb >= 1:
+                print("  Rotation at the search bound: refitting with the range widened 1.5x")
+            info.clear()
+            matrix, warped, info, used = fit(replace(config, range_scale=config.range_scale * 1.5))
+        config = used
         dev = _align_device(base, config)
         if not _reanchor_wanted(config, info, base_header, source_header):
             info.clear()
@@ -5221,6 +5243,8 @@ def _align(
         source_native = source_native.to(device)
 
     if info is not None:
+        lim = config.coarse_range * config.range_scale
+        info["rot_at_bound"] = bool(np.max(np.abs(np.asarray(best_params_phys)[3:6])) >= lim - 0.5)
         info["footprint_overlap"] = _footprint_overlap(
             setup, tuple(source_native.shape), final_matrix
         )
