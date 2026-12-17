@@ -586,15 +586,6 @@ Examples:
         "it cost nothing extra. Experimental, from synthetic 45-degree starts.",
     )
     search_group.add_argument(
-        "-auto_pick",
-        choices=["edge", "nmi"],
-        default="edge",
-        help="How -cost auto chooses among its lpc fit, its lpa fit and the header pose. "
-        "edge: gradient-magnitude agreement with the base over each candidate's own field "
-        "of view; nmi: normalised mutual information over the field of view they share "
-        "(blind to histogram changes; experimental, from synthetic EPI-to-T1 cases).",
-    )
-    search_group.add_argument(
         "-cmass_partial",
         type=float,
         default=0.5,
@@ -1032,7 +1023,6 @@ def build_align_config(
         cmass_direct=(tuple(args.cmass_direct) if args.cmass_direct is not None else None),
         cmass_partial_frac=args.cmass_partial,
         start_rescue=not args.no_start_rescue,
-        auto_pick=args.auto_pick,
         widen_at_bound=args.widen_at_bound,
         interp=args.interp,
         final_interp=args.final_interp,

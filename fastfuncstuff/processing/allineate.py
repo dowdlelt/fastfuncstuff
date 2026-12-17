@@ -199,10 +199,6 @@ class AffineAlignConfig:
     # start the start costs passed over, each with its own footprint, and the better on
     # one yardstick kept. Costs a second fit only when the first failed.
     start_rescue: bool = True
-    # How -cost auto chooses among its finished fits (lpc, lpa, the headers): "edge"
-    # scores each by gradient-magnitude agreement over its own field of view; "nmi" by
-    # normalised mutual information over the field of view all candidates share.
-    auto_pick: str = "edge"
     # Refit once with the coarse range and bounds widened 1.5x (-hugerange) when the
     # kept fit has a rotation pinned at the bound.
     widen_at_bound: bool = False
@@ -4553,7 +4549,7 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
     magnitude agreement is sign-free and, on finished fits, picked the right one on every
     unit that needed a choice."""
     from .affine import apply_affine, apply_affine_wsinc5
-    from .edge_agreement import edge_alignment, nmi_agreement
+    from .edge_agreement import edge_alignment
 
     verb = config.verb
     lpc_cfg = replace(config, cost="auto-lpc")
@@ -4584,12 +4580,10 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
         cands.append(("headers", mh, wh, {}, lpc_cfg))
     b = base.detach().float().cpu().numpy()
     vox = _voxdims_from_header(base_header) if base_header is not None else (1.0, 1.0, 1.0)
-    warps = [w.detach().float().cpu().numpy() for _, _, w, _, _ in cands]
-    if config.auto_pick == "nmi":
-        raw = nmi_agreement(warps, b, b != 0)
-    else:
-        raw = [edge_alignment(w, b, b != 0, vox) for w in warps]
-    scores = [e if e == e else -np.inf for e in raw]
+    scores = []
+    for _, _, w, _, _ in cands:
+        e = edge_alignment(w.detach().float().cpu().numpy(), b, b != 0, vox)
+        scores.append(e if e == e else -np.inf)
     k = int(np.argmax(scores))
     if not np.isfinite(scores[k]):
         # Too little brain in view for edges (a small slab or test volume): fall back
@@ -4599,7 +4593,7 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
         scores = [abs(c) for c in common] + [float("nan")] * (len(cands) - 2) if common else scores
     if verb >= 1:
         table = ", ".join(f"{n} {sc:.3f}" for (n, *_), sc in zip(cands, scores, strict=True))
-        print(f"  -cost auto: {config.auto_pick} agreement {table} -> keeping {cands[k][0]}")
+        print(f"  -cost auto: edge agreement {table} -> keeping {cands[k][0]}")
     name, m, w, inf, cfg = cands[k]
     for j, c in enumerate(cands):
         if j != k:
