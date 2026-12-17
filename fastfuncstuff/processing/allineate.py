@@ -108,6 +108,10 @@ class AffineAlignConfig:
     bloktype: str = "tohd"  # "tohd" (AFNI default), "rhdd", or "cube"
     blokrad: float | None = None
     ppow: float = 1.0  # |z| emphasis exponent (AFNI AFNI_LPC_POWER)
+    # What signed lpc does with bloks on the brain outline, which correlate POSITIVELY
+    # at the right pose whatever the tissue contrast (see _lpc_edge_adjust): "keep"
+    # (AFNI), "drop" them, or "flip" their sign so outline and tissue agree.
+    lpc_edge: str = "keep"
 
     # Overlap penalty weight (AFNI lpc+/lpa+ "ov"). 0 = off (default). When > 0,
     # a differentiable (max(0, 9.95-10*overlap))**2 term is subtracted from the
@@ -747,6 +751,10 @@ class CostContext:
     # over every match point is what makes the combined costs slow (measured
     # fwd+bwd at 11 trials: 95 ms/iteration on 896k points, 12 ms on 100k).
     micho_npts: int = 100_000
+    # -lpc_edge: the mode, and each optimisation-grid voxel's distance (mm) to the edge
+    # of the base's brain weight; None when the mode is keep.
+    lpc_edge: str = "keep"
+    edge_mm: Tensor | None = None
     _micho_idx: dict = None  # type: ignore[assignment]
     _blok_cache: dict = None  # type: ignore[assignment]
     _ov_points: tuple[Tensor, Tensor] | None = None
@@ -1746,6 +1754,7 @@ def _coarse_search_joint(
     source_blur = _separable_smooth_3d(source_opt, sigma)
     base_pts = base_blur.reshape(-1)[idx_c]
     blokset_c = assign_bloks_points(coords_mm, ctx.bloktype, blokrad_c, device=device)
+    base_pts, blokset_c = _lpc_edge_adjust(ctx, pts_xyz, base_pts, blokset_c)
 
     # The coarse pass always interpolates linearly, whatever -interp asks for.
     # It ranks seeds on a 2-voxel-blurred volume at 40k subsampled points, where
@@ -2279,6 +2288,47 @@ def _refine_adam_normalized(
 
     best_phys = _denormalize_t(best_norm.clamp(0.0, 1.0), bmin, span).detach().cpu().numpy()
     return best_phys, best_cost_t.item()
+
+
+_EDGE_BLOK_FRAC = 0.3
+
+
+def _lpc_edge_adjust(
+    ctx: CostContext, points_xyz: Tensor, base_pts: Tensor, blokset: BlokSet
+) -> tuple[Tensor, BlokSet]:
+    """Apply -lpc_edge to the bloks that sit on the brain outline.
+
+    At the right pose an EPI and its T1 correlate negatively inside the brain and
+    POSITIVELY across its outline (both bright inside, dark outside): measured on three
+    real pairs with a stripped T1, edge bloks +0.39..+0.43 against interior
+    -0.27..-0.42. Signed lpc sums the two, so the outline cancels part of the tissue
+    signal, and with noise all of it (synthetic EPI at noise 0.08: net +0.02 at the
+    truth). A blok is an edge blok when over ``_EDGE_BLOK_FRAC`` of its points lie within
+    a blok radius of the weight's edge. Negating the base within a blok flips its r
+    exactly, so "flip" needs no kernel of its own; "drop" excludes the blok."""
+    if ctx.name != "lpc" or ctx.lpc_edge == "keep" or ctx.edge_mm is None:
+        return base_pts, blokset
+    d = ctx.edge_mm.to(points_xyz.device)
+    nz, ny, nx = d.shape
+    ijk = points_xyz.round().long()
+    x, y, z = ijk[:, 0].clamp(0, nx - 1), ijk[:, 1].clamp(0, ny - 1), ijk[:, 2].clamp(0, nz - 1)
+    near = (d[z, y, x] < blokset.blokrad).to(torch.float32)
+    idx = blokset.index.to(points_xyz.device)
+    valid = idx >= 0
+    safe = idx.clamp(min=0)
+    n = torch.zeros(blokset.nblok, device=idx.device).index_add_(
+        0, safe[valid], torch.ones_like(near[valid])
+    )
+    e = torch.zeros(blokset.nblok, device=idx.device).index_add_(0, safe[valid], near[valid])
+    edge_pt = valid & ((e / n.clamp(min=1.0))[safe] > _EDGE_BLOK_FRAC)
+    if ctx.lpc_edge == "flip":
+        return torch.where(edge_pt.to(base_pts.device), -base_pts, base_pts), blokset
+    n_dropped = int(torch.unique(idx[edge_pt]).numel())
+    return base_pts, replace(
+        blokset,
+        index=torch.where(edge_pt, -1, idx).to(blokset.index.device),
+        n_populated=max(0, blokset.n_populated - n_dropped),
+    )
 
 
 def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset, ctx: CostContext):
@@ -3504,14 +3554,10 @@ def _refine_progressive(
     def _stage_cost(fixed, moving, radius, samp, stage_ctx):
         if samp is reverse:
             fixed, moving = moving, fixed
-        cost = _batched_sampled_cost(
-            moving,
-            samp.points_xyz,
-            fixed.reshape(-1)[samp.idx_flat],
-            samp.weight_s,
-            samp.blokset(radius, device),
-            stage_ctx,
-        )
+        pts, bs = fixed.reshape(-1)[samp.idx_flat], samp.blokset(radius, device)
+        if samp is not reverse:
+            pts, bs = _lpc_edge_adjust(stage_ctx, samp.points_xyz, pts, bs)
+        cost = _batched_sampled_cost(moving, samp.points_xyz, pts, samp.weight_s, bs, stage_ctx)
         return _source_sampled_cost(cost, voxdims, device) if samp is reverse else cost
 
     if reverse is not None:
@@ -4290,6 +4336,19 @@ def _prepare_grid(
         from .cost_blok import auto_blok_radius
 
         blokrad_mm = auto_blok_radius(voxdims, config.bloktype)
+    edge_mm = None
+    if config.lpc_edge != "keep" and cost_name in _BLOK_COSTS:
+        from scipy import ndimage as ndi
+
+        dom = brain_weight > 0
+        if crop_offset is not None:
+            x0, y0, z0 = (int(v) for v in crop_offset)
+            nz, ny, nx = base_opt.shape
+            dom = dom[z0 : z0 + nz, y0 : y0 + ny, x0 : x0 + nx]
+        dist = ndi.distance_transform_edt(
+            dom.cpu().numpy(), sampling=(voxdims[2], voxdims[1], voxdims[0])
+        )
+        edge_mm = torch.from_numpy(dist.astype(np.float32)).to(device)
     base_clip = source_clip = None
     # The lpc+/lpa+ combinations lean on the histogram functionals too, so they
     # need the same clip ranges the pure histogram costs get.
@@ -4334,6 +4393,8 @@ def _prepare_grid(
         ov_denom=ov_denom,
         small_source=small_source,
         interp=config.interp,
+        lpc_edge=config.lpc_edge,
+        edge_mm=edge_mm,
     )
 
     # Stage 1: the optimiser starts from identity — the cmass/manual shift is

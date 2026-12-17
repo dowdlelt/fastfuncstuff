@@ -1,0 +1,59 @@
+"""-lpc_edge: what signed lpc does with the bloks on the brain outline."""
+
+import numpy as np
+import torch
+from scipy import ndimage as ndi
+
+from fastfuncstuff.processing.allineate import CostContext, _lpc_edge_adjust
+from fastfuncstuff.processing.cost_blok import assign_bloks_points
+
+CPU = torch.device("cpu")
+
+
+def _blok_r(base, src, index):
+    out = {}
+    for k in np.unique(index[index >= 0]):
+        m = index == k
+        if m.sum() > 5 and base[m].std() > 0 and src[m].std() > 0:
+            out[int(k)] = float(np.corrcoef(base[m], src[m])[0, 1])
+    return out
+
+
+def test_flip_negates_exactly_the_outline_bloks_and_drop_removes_them():
+    """An elongated brain (so a swapped axis in the edge lookup flags other bloks): the
+    bloks the helper treats must be the ones mostly within a blok radius of the edge,
+    computed here independently, point by point."""
+    nz, ny, nx = 24, 30, 60
+    vd = (1.0, 1.5, 2.0)  # (x, y, z) mm: anisotropic, so mm/voxel mixups show too
+    z, y, x = np.meshgrid(np.arange(nz), np.arange(ny), np.arange(nx), indexing="ij")
+    dom = ((x - nx / 2) / 26) ** 2 + ((y - ny / 2) / 12) ** 2 + ((z - nz / 2) / 9) ** 2 < 1
+    dist = ndi.distance_transform_edt(dom, sampling=(vd[2], vd[1], vd[0]))
+    idx = np.argwhere(dom)  # (z, y, x)
+    pts_xyz = torch.tensor(idx[:, ::-1].copy(), dtype=torch.float32)
+    coords = pts_xyz * torch.tensor(vd)
+    bs = assign_bloks_points(coords, "tohd", 4.0, device=CPU)
+    rng = np.random.default_rng(0)
+    base = torch.tensor(rng.normal(size=len(idx)), dtype=torch.float32)
+    src = (0.5 * base + torch.tensor(rng.normal(size=len(idx)), dtype=torch.float32)).numpy()
+
+    index = bs.index.numpy()
+    near = dist[idx[:, 0], idx[:, 1], idx[:, 2]] < bs.blokrad
+    frac = {k: near[index == k].mean() for k in np.unique(index[index >= 0])}
+    edge = {k for k, f in frac.items() if f > 0.3}
+    assert 0 < len(edge) < len(frac)  # both kinds present, or the test proves nothing
+
+    ctx = CostContext(name="lpc", lpc_edge="flip", edge_mm=torch.tensor(dist, dtype=torch.float32))
+    flipped, same_bs = _lpc_edge_adjust(ctx, pts_xyz, base, bs)
+    r0, r1 = _blok_r(base.numpy(), src, index), _blok_r(flipped.numpy(), src, index)
+    for k, r in r0.items():
+        assert abs(r1[k] - (-r if k in edge else r)) < 1e-5
+
+    ctx = CostContext(name="lpc", lpc_edge="drop", edge_mm=ctx.edge_mm)
+    _, dropped = _lpc_edge_adjust(ctx, pts_xyz, base, bs)
+    kept = set(np.unique(dropped.index.numpy()[dropped.index.numpy() >= 0]).tolist())
+    assert kept == set(frac) - edge
+    assert dropped.n_populated == bs.n_populated - len(edge)
+
+    # lpa (|r| per blok) has nothing to fix: the helper leaves it alone.
+    ctx = CostContext(name="lpa", lpc_edge="flip", edge_mm=ctx.edge_mm)
+    assert _lpc_edge_adjust(ctx, pts_xyz, base, bs)[0] is base

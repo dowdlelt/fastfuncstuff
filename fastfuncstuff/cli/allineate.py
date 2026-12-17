@@ -578,6 +578,15 @@ Examples:
         "By default both poses are compared on the same points.",
     )
     search_group.add_argument(
+        "-lpc_edge",
+        choices=("keep", "drop", "flip"),
+        default="keep",
+        help="What signed lpc does with bloks on the brain outline, which correlate "
+        "positively at the right pose whatever the tissue contrast and so cancel part of "
+        "the (negative) tissue signal: keep (AFNI), drop them, or flip their sign. "
+        "Experimental.",
+    )
+    search_group.add_argument(
         "-widen_at_bound",
         action="store_true",
         help="When the fit ends with a rotation pinned at the search bound (+-30 degrees by "
@@ -1024,6 +1033,7 @@ def build_align_config(
         cmass_partial_frac=args.cmass_partial,
         start_rescue=not args.no_start_rescue,
         widen_at_bound=args.widen_at_bound,
+        lpc_edge=args.lpc_edge,
         interp=args.interp,
         final_interp=args.final_interp,
         source_automask=args.source_automask,
