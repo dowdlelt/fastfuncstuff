@@ -4462,13 +4462,30 @@ def allineate(
             and config.twopass
             and config.range_scale <= 1.0
         ):
-            # A rotation pinned to the search bound is the bound, not an answer: the
-            # optimum lies outside the range searched (a 45 degree start fails every
-            # time at +-30 and is found every time at +-45, ffs_synthbench anat_rigid).
+            # A rotation pinned to the search bound is usually the bound, not an answer:
+            # a 45 degree start fails every time at +-30 and is found every time at
+            # +-45 (ffs_synthbench anat_rigid).
             if config.verb >= 1:
                 print("  Rotation at the search bound: refitting with the range widened 1.5x")
-            info.clear()
-            matrix, warped, info, used = fit(replace(config, range_scale=config.range_scale * 1.5))
+            wide = fit(replace(config, range_scale=config.range_scale * 1.5))
+            # Keep the refit only if it agrees better with the base. A pinned fit is not
+            # always wrong: on a noisy inverse-contrast EPI one candidate can pin while
+            # the kept fit is right (0.37 mm), and the wider search lost it (45 mm).
+            from .edge_agreement import edge_alignment
+
+            b = base.detach().float().cpu().numpy()
+            vox = _voxdims_from_header(base_header) if base_header is not None else (1.0, 1.0, 1.0)
+            old_e, new_e = (
+                edge_alignment(w.detach().float().cpu().numpy(), b, b != 0, vox)
+                for w in (warped, wide[1])
+            )
+            if config.verb >= 1:
+                print(f"  Edge agreement: in range {old_e:.3f}, widened {new_e:.3f}")
+            if new_e == new_e and not (old_e >= new_e):
+                info.clear()
+                matrix, warped, info, used = wide
+            else:
+                wide[2].clear()
         config = used
         dev = _align_device(base, config)
         if not _reanchor_wanted(config, info, base_header, source_header):
