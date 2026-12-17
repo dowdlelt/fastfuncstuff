@@ -124,7 +124,9 @@ class SynConfig:
 
     metric: str = "cc"
     """Image metric: 'cc' (neighborhood cross-correlation, the ANTs SyN default),
-    'lpa'/'lpc' (the project's local Pearson costs, for similar / cross contrast),
+    'lpa'/'lpc' (the project's local Pearson costs; lpc is NOT the cross-contrast choice
+    for a free warp -- it bends the brain outline, 22-30 mm on synthetic identity pairs;
+    use 'ngf' or 'mind'),
     'pearson' (global), or 'mse' (squared difference, same-modality sanity)."""
 
     cc_radius: int = 4

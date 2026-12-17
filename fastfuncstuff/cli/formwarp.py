@@ -11,7 +11,7 @@ Usage:
 
     # ANTs-style multiresolution, EPI->anat (cross contrast), with inverse + halfway warps
     ffs_formwarp -base anat.nii.gz -source epi.nii.gz -prefix out.nii.gz \\
-        -metric lpc -shrink 8x4x2x1 -smooth 3x2x1x0 -iters 100x70x50x20 \\
+        -metric ngf -shrink 8x4x2x1 -smooth 3x2x1x0 -iters 100x70x50x20 \\
         -save_warp -save_inverse -save_halfway
 
     # Distortion-style: restrict deformation to the Y (phase-encode) axis
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import shlex
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -203,10 +204,16 @@ TOO MUCH WARP (anatomy distorted, ripples, folding)
 WRONG-LOOKING WARP / CROSS-MODAL PAIRS
 --------------------------------------
 -metric cc (neighborhood cross-correlation, radius -cc_radius) is the SyN default
-and assumes the two images covary locally. For contrast-inverted pairs (EPI to
-anat) use -metric lpc; -metric lpa is the unsigned version for same-contrast pairs
-with varying local gain (tune -lpa_sigma / -lpa_kernel). -metric mse only for
-identical-contrast sanity checks. A big -cc_radius smooths the metric and behaves
+and assumes the two images covary locally; -metric lpa is the unsigned local
+Pearson for same-contrast pairs with varying local gain (tune -lpa_sigma /
+-lpa_kernel). For contrast-inverted pairs (EPI to anat) use -metric ngf (or mind),
+NOT lpc: an EPI against its T1 is not locally linear -- across the brain outline
+both are bright inside and dark outside, while the tissue inside is inverted -- and
+a free warp distorts the outline to exploit that. On synthetic pairs whose true warp
+is zero (ffs_synthbench, an EPI-like source from the T1) lpc moved a perfectly
+aligned EPI 22-30 mm, cc and lpa 7-11 mm, ngf and mind 0.5-1.7 mm. A rigid fit
+cannot bend the outline, which is why lpc is right for ffs_allineate and wrong
+here. -metric mse only for identical-contrast sanity checks. A big -cc_radius smooths the metric and behaves
 like extra regularization; a small one is sharper and noisier.
 
 TOO SLOW
@@ -673,6 +680,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    if args.metric == "lpc":
+        print(
+            "WARNING: -metric lpc lets a free warp bend the brain outline to fit it; for "
+            "EPI to anat use -metric ngf or mind (see -help, CROSS-MODAL PAIRS).",
+            file=sys.stderr,
+        )
     return _dispatch_run(args, _select_device(args))
 
 
