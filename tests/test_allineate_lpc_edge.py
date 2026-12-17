@@ -88,3 +88,34 @@ def test_flipdrop_flips_on_the_work_grid_and_drops_on_the_final_rung(tmp_path, m
     assert modes == {"flipdrop", "drop"}
     assert seen[-1][0] == "drop" and seen[-1][1] == (40, 40, 40)  # final rung, base grid
     assert all(shape != (40, 40, 40) for m, shape in seen if m == "flipdrop")
+
+
+def test_source_sampled_stages_get_the_sources_edge_map(tmp_path, monkeypatch):
+    """Under -cost auto a slab can be refined on its own points (the source fixed, the
+    base moving). -lpc_edge must act there too, on the source's outline: it used to be
+    skipped on that path, so the outline bloks came back on exactly the rung a slab is
+    finished on."""
+    import importlib
+
+    from fastfuncstuff.cli.allineate import main
+
+    from .test_allineate_masks import _save, _textured
+
+    A = importlib.import_module("fastfuncstuff.processing.allineate")
+    seen = []
+    real = A._lpc_edge_adjust
+
+    def spy(ctx, pts, base_pts, bs):
+        seen.append(ctx.edge_mm is not None and ctx.edge_mm is ctx.src_edge_mm)
+        return real(ctx, pts, base_pts, bs)
+
+    monkeypatch.setattr(A, "_lpc_edge_adjust", spy)
+    vol = _textured(n=40)
+    _save(tmp_path / "base.nii", vol, np.eye(4))
+    slab_aff = np.eye(4)
+    slab_aff[2, 3] = 14.0
+    _save(tmp_path / "slab.nii", vol[:, :, 14:24].max() - vol[:, :, 14:24], slab_aff)
+    main(["-base", str(tmp_path / "base.nii"), "-source", str(tmp_path / "slab.nii"),
+          "-prefix", str(tmp_path / "out.nii"), "-cost", "auto", "-lpc_edge", "drop",
+          "-rigid", "-superfast", "-device", "cpu", "-verb", "1"])  # fmt: skip
+    assert any(seen), "no source-sampled stage saw the source's edge map"

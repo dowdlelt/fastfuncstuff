@@ -760,6 +760,9 @@ class CostContext:
     # of the base's brain weight; None when the mode is keep.
     lpc_edge: str = "keep"
     edge_mm: Tensor | None = None
+    # The same for the source's own mask (src_cov), for stages that hold the source's
+    # points fixed (a slab under -cost auto): there the outline is the source's.
+    src_edge_mm: Tensor | None = None
     _micho_idx: dict = None  # type: ignore[assignment]
     _blok_cache: dict = None  # type: ignore[assignment]
     _ov_points: tuple[Tensor, Tensor] | None = None
@@ -3560,7 +3563,13 @@ def _refine_progressive(
         if samp is reverse:
             fixed, moving = moving, fixed
         pts, bs = fixed.reshape(-1)[samp.idx_flat], samp.blokset(radius, device)
-        if samp is not reverse:
+        if samp is reverse:
+            # The slab's own points are fixed here, so its outline is the one that
+            # correlates positively. Skipping this left -lpc_edge off on exactly the
+            # final rung a slab is refined on (synthbench MSC06: 1.05 mm vs 0.19 mm).
+            src_ctx = replace(stage_ctx, edge_mm=stage_ctx.src_edge_mm)
+            pts, bs = _lpc_edge_adjust(src_ctx, samp.points_xyz, pts, bs)
+        else:
             pts, bs = _lpc_edge_adjust(stage_ctx, samp.points_xyz, pts, bs)
         cost = _batched_sampled_cost(moving, samp.points_xyz, pts, samp.weight_s, bs, stage_ctx)
         return _source_sampled_cost(cost, voxdims, device) if samp is reverse else cost
@@ -4368,7 +4377,7 @@ def _prepare_grid(
     # true alignment, breaking AFNI's 9.95/10 calibration). ``base_dom`` is the
     # base brain domain; ``ov_denom`` mirrors AFNI's MIN(nbsmask, najmask) so a
     # source brain smaller than the base can still reach overlap ~1.
-    src_cov = base_dom = None
+    src_cov = base_dom = src_edge_mm = None
     ov_denom = 1.0
     small_source = False
     if config.ov > 0.0:
@@ -4379,6 +4388,14 @@ def _prepare_grid(
         # Prefer the usual base weights for comparable supports. A much smaller
         # acquired slab can move right out of the initial match domain.
         small_source = source_validity is not None and 0 < ns < 0.6 * nb
+        if edge_mm is not None:
+            from scipy import ndimage as ndi
+
+            src_edge_mm = torch.from_numpy(
+                ndi.distance_transform_edt(
+                    (src_cov > 0).cpu().numpy(), sampling=(voxdims[2], voxdims[1], voxdims[0])
+                ).astype(np.float32)
+            ).to(device)
 
     # AFNI's (9.95 - 10 ov)^2 is zero only when the true pose covers >= 99.5% of the
     # smaller automask. Measured at the TRUE pose on synthbench pairs: full FoV 0.996-
@@ -4421,6 +4438,7 @@ def _prepare_grid(
         interp=config.interp,
         lpc_edge=config.lpc_edge,
         edge_mm=edge_mm,
+        src_edge_mm=src_edge_mm,
     )
 
     # Stage 1: the optimiser starts from identity — the cmass/manual shift is
