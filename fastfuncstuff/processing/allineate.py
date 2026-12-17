@@ -4716,6 +4716,26 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
     for _, _, w, _, _ in cands:
         e = edge_alignment(w.detach().float().cpu().numpy(), b, b != 0, vox)
         scores.append(e if e == e else -np.inf)
+    if config.lpc_edge == "flipdrop" and np.isfinite(scores[0]) and scores[1] > scores[0]:
+        # flipdrop's drop polish can walk off on an EPI as flat as real ones, and the
+        # sign is that lpa outscores it on edges. Only then is lpc fitted with the outline
+        # flipped throughout (robust, less precise) as a further candidate. Fitting it
+        # always and taking the argmax broke 12/60 strong-contrast cases, because edge
+        # agreement prefers flip's 0.5 mm to flipdrop's 0.1; this way none broke, and on
+        # calibrated heads the 40 mm worst became 2.5 (synthbench, 2026-12-17).
+        flip_cfg = replace(lpc_cfg, lpc_edge="flip")
+        info3: dict = {"reuse_coarse": coarse}
+        if verb >= 1:
+            print("  -cost auto: lpa beat the flipdrop lpc on edges; fitting lpc flipped")
+        m3, w3 = _align(
+            base, source, flip_cfg, base_header, source_header, None, None, None, None, info3
+        )
+        m3, w3, info3 = _rescue_weak_start(
+            base, source, flip_cfg, base_header, source_header, m3, w3, info3
+        )
+        cands.append(("lpc-flip", m3, w3, info3, flip_cfg))
+        e = edge_alignment(w3.detach().float().cpu().numpy(), b, b != 0, vox)
+        scores.append(e if e == e else -np.inf)
     k = int(np.argmax(scores))
     if not np.isfinite(scores[k]):
         # Too little brain in view for edges (a small slab or test volume): fall back

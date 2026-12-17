@@ -1,6 +1,7 @@
 """-lpc_edge: what signed lpc does with the bloks on the brain outline."""
 
 import numpy as np
+import pytest
 import torch
 from scipy import ndimage as ndi
 
@@ -157,3 +158,37 @@ def test_a_slabs_cut_faces_are_not_its_outline(tmp_path, monkeypatch):
           "-prefix", str(tmp_path / "out.nii"), "-cost", "auto", "-lpc_edge", "drop",
           "-rigid", "-superfast", "-device", "cpu", "-verb", "0"])  # fmt: skip
     assert near and max(near) < 0.15
+
+
+@pytest.mark.parametrize(
+    ("edges", "fitted", "kept"),
+    [
+        ([0.40, 0.20, 0.10], False, "lpc"),  # lpc wins: no extra fit
+        ([0.20, 0.40, 0.10, 0.50], True, "lpc-flip"),  # lpa beats it: flip fitted, best
+        ([0.20, 0.40, 0.10, 0.30], True, "lpa"),  # flip fitted but still loses
+    ],
+)
+def test_auto_fits_lpc_flipped_only_when_lpa_beats_flipdrop(
+    tmp_path, monkeypatch, capsys, edges, fitted, kept
+):
+    """Under -lpc_edge flipdrop a lpa win on edges is the sign of a drop-polish runaway;
+    only then does auto also fit lpc with the outline flipped throughout."""
+    import importlib
+
+    from fastfuncstuff.cli.allineate import main
+
+    from .test_allineate_masks import _save, _textured
+
+    E = importlib.import_module("fastfuncstuff.processing.edge_agreement")
+    it = iter(edges)
+    monkeypatch.setattr(E, "edge_alignment", lambda *a, **k: next(it))
+    vol = _textured(n=40)
+    _save(tmp_path / "base.nii", vol, np.eye(4))
+    _save(tmp_path / "src.nii", vol.max() - vol, np.eye(4))
+    main(["-base", str(tmp_path / "base.nii"), "-source", str(tmp_path / "src.nii"),
+          "-prefix", str(tmp_path / "o.nii"), "-cost", "auto", "-lpc_edge", "flipdrop",
+          "-rigid", "-superfast", "-device", "cpu", "-verb", "1"])  # fmt: skip
+    out = capsys.readouterr().out
+    assert ("fitting lpc flipped" in out) == fitted
+    assert f"-> keeping {kept}" in out
+    assert next(it, None) is None
