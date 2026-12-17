@@ -61,3 +61,26 @@ def test_source_mask_masks_the_fit_but_not_the_output(tmp_path):
     # DICOM x/y are negated from NIfTI: the 1.5 / -1.0 voxel shift reads -1.5 / +1.0
     np.testing.assert_allclose(m[:, 3], [-1.5, 1.0, 0.0], atol=0.1)
     assert nib.load(tmp_path / "out.nii").get_fdata().max() > 250  # output unmasked
+
+
+def test_base_mask_survives_a_coarser_work_grid(tmp_path):
+    """A source coarser than the base moves the search onto a work grid (-work_dxyz auto,
+    the EPI -> T1 case). The mask, given on the base grid, must follow it there: it
+    used to raise 'base_mask is not on the base grid', so -base_mask could not be used
+    for EPI to T1 at all. The fit must also still respect it on the final base grid."""
+    fine = np.diag([1.0, 1.0, 1.0, 1.0])
+    vol = _textured(n=40)
+    _save(tmp_path / "base.nii", vol, fine)
+    coarse = vol[::2, ::2, ::2]
+    _save(tmp_path / "src.nii", coarse, np.diag([2.0, 2.0, 2.0, 1.0]))
+    half = np.zeros((40, 40, 40), np.float32)
+    half[:20] = 1
+    _save(tmp_path / "mask.nii", half, fine)
+    main(["-base", str(tmp_path / "base.nii"), "-source", str(tmp_path / "src.nii"),
+          "-prefix", str(tmp_path / "out.nii"), "-base_mask", str(tmp_path / "mask.nii"),
+          "-save_weight", str(tmp_path / "w.nii"), "-rigid", "-superfast", "-device", "cpu",
+          "-verb", "0"])  # fmt: skip
+    w = nib.load(tmp_path / "w.nii").get_fdata()
+    assert w.shape == (40, 40, 40)  # the final rung's weight, on the base grid
+    assert w[20:].max() == 0
+    assert w[:20].max() > 0

@@ -5006,6 +5006,16 @@ def _align(
     base, base_header, full_to_work = _plan_work_grid(
         base, base_header, source_header, config.work_dxyz, device, verb
     )
+    # -base_mask is given on the caller's base grid; the work-grid rungs need it on
+    # theirs (without this an EPI -> T1 -base_mask raised on the shape check), and
+    # the final rung, back on the base grid, gets the original.
+    full_mask = config.base_mask
+    if full_to_work is not None and full_mask is not None:
+        work_mask = apply_affine(
+            full_mask.to(device).float(), plinalg.inv(full_to_work), tuple(base.shape),
+            zero_outside=True,
+        )  # fmt: skip
+        config = replace(config, base_mask=(work_mask > 0.5).float())
 
     setup = _prepare_grid(
         base,
@@ -5268,7 +5278,7 @@ def _align(
             base_header_out,
             source_native,
             source_header,
-            config,
+            replace(config, base_mask=full_mask),
             device,
             verb,
             save_automask_path=save_automask_path,
