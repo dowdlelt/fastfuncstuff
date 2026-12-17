@@ -48,11 +48,6 @@ ALLINEATE_AXES: dict[str, Axis] = {
     "contrast": Axis(["none"], str, "source histogram, kind[:param] joined by +. Tissue: invert, "
                      "gamma, flat, equalize, epi; measured: shift, gain, clip, floor, window, quant "
                      "(e.g. epi+clip:0.6)"),
-    "dropout": Axis([0.0], float, "EPI signal loss at the orbitofrontal and inferior temporal "
-                    "regions, 0..1 (attached to the anatomy)"),
-    "distort": Axis([0.0], float, "EPI susceptibility shift along -pe_axis, peak mm, same regions, "
-                    "with Jacobian pile-up (scored against the rigid truth)"),
-    "pe_axis": Axis(["j"], str, "phase-encode voxel axis of the source: i, j or k"),
     "bias": Axis([0.0], float, "source multiplicative bias swing (0.3 = 30 percent each way)"),
     "noise": Axis([0.02], float, "noise SD on each image, fraction of the brain p99"),
     "noise_kind": Axis(["gaussian"], str, "gaussian or rician"),
@@ -119,8 +114,7 @@ class Pair:
 
 def _source_tissue(parent: Parent, p: dict) -> torch.Tensor:
     """The parent with the source's tissue contrast: a property of the object, so it is
-    applied before acquisition, and partial volume, distortion pile-up and dropout then
-    act on the EPI-like intensities rather than being inverted by a later map."""
+    applied before acquisition, and partial volume then acts on the EPI-like intensities."""
     return recontrast(parent.image, parent.mask, p.get("contrast", "none"), 1.0, "tissue")
 
 
@@ -132,22 +126,6 @@ def _degrade(img, mask, p: dict, scale: float, seed: int, grid: Grid, device, so
     noise_seed = seed + (2 if source else 3)
     img = add_noise(img, p.get("noise", 0.0), scale, noise_seed, p.get("noise_kind", "gaussian"))
     return recontrast(img, mask, spec, scale, "measured")
-
-
-_PE = {"i": 0, "j": 1, "k": 2}
-
-
-def _susceptibility_on(parent: Parent, grid: Grid, t: np.ndarray | None, device) -> torch.Tensor:
-    """The susceptibility map at each target voxel's tissue (through the move ``t``)."""
-    from .acquire import susceptibility
-
-    lo, hi = _brain_box(parent)
-    ijk = grid.ijk(0, grid.shape[0], torch.device("cpu"), torch.float64)
-    a = torch.as_tensor(grid.affine)
-    w = ijk @ a[:3, :3].T + a[:3, 3]
-    if t is not None:
-        w = Affine(t).forward(w)
-    return susceptibility(w, lo, hi).float().to(device)
 
 
 def build_allineate(parent: Parent, p: dict, seed: int, device) -> Pair:
@@ -168,18 +146,9 @@ def build_allineate(parent: Parent, p: dict, seed: int, device) -> Pair:
         moved, sh, m_true = None, sg.header(t @ sg.affine), truth_matrix(bg, sg, None)
     else:
         raise ValueError(f"move must be data or header, not {p['move']!r}")
-    dropout, distort = float(p.get("dropout", 0.0)), float(p.get("distort", 0.0))
-    pe_axis = _PE[str(p.get("pe_axis", "j"))]
-    sus = _susceptibility_on(parent, sg, moved, device) if (dropout or distort) else None
-    pe = None
-    if distort and sus is not None:
-        pe = sus * (distort / float(sg.spacing[pe_axis]))  # mm -> voxels along the PE axis
     xf = None if moved is None else Affine(moved)
-    kw = dict(device=device, pe_shift=pe, pe_axis=pe_axis)
-    src = acquire(_source_tissue(parent, p), parent.grid, sg, xf, **kw)
-    smask = acquire(parent.mask.float(), parent.grid, sg, xf, **kw) > 0.5
-    if dropout and sus is not None:
-        src = src * (1 - dropout * sus).clamp_min(0)
+    src = acquire(_source_tissue(parent, p), parent.grid, sg, xf, device=device)
+    smask = acquire(parent.mask.float(), parent.grid, sg, xf, device=device) > 0.5
     scale = robust_scale(base, bmask)
     base = _degrade(base, bmask, p, scale, seed, bg, device, source=False)
     src = _degrade(src, smask, p, scale, seed, sg, device, source=True)
