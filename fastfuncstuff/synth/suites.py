@@ -321,8 +321,9 @@ def run_arm(
     t0 = time.monotonic()
     if suite in ("allineate", "equivariance"):
         m = adapters.fit_allineate(
-            pair.base, pair.base_header, pair.source, pair.source_header, args, device
-        )
+            pair.base, pair.base_header, pair.source, pair.source_header, args, device,
+            brain=pair.mask,
+        )  # fmt: skip
         dt = time.monotonic() - t0
         if keep is not None:
             keep["estimate"] = m

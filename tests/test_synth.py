@@ -409,3 +409,33 @@ def test_base_noise_and_strip_act_on_the_base_alone():
     _, scalp = _shells(pair)
     assert float(pair.base[scalp].abs().max()) == 0.0
     assert float(pair.source[scalp].std()) > 0.1  # the source kept its noise
+
+
+def test_base_mask_at_brain_hands_the_tool_the_pairs_brain(monkeypatch):
+    """An arm's '-base_mask @brain' reaches allineate as the pair's own mask; without a
+    mask to give it is an error, not a silent unmasked fit."""
+    import importlib
+
+    from fastfuncstuff.synth import adapters
+
+    alli = importlib.import_module("fastfuncstuff.processing.allineate")
+
+    par = _parent()
+    p = dict(move="data", rot=0.0, shift=0.0, base_dxyz="1.5", src_dxyz="2", slab=1.0,
+             slab_plane="axial", slab_offset=0.0, contrast="none", bias=0.0, noise=0.0,
+             noise_kind="gaussian")  # fmt: skip
+    pair = build_allineate(par, p, seed=2, device=CPU)
+    seen = {}
+
+    def fake(base, source, config, **kw):
+        seen["mask"] = config.base_mask
+        return torch.eye(4), base
+
+    monkeypatch.setattr(alli, "allineate", fake)
+    args = "-rigid -cost lpa -base_mask @brain"
+    adapters.fit_allineate(pair.base, pair.base_header, pair.source, pair.source_header, args,
+                           CPU, brain=pair.mask)  # fmt: skip
+    torch.testing.assert_close(seen["mask"], pair.mask.float())
+    with pytest.raises(ValueError, match="@brain"):
+        adapters.fit_allineate(pair.base, pair.base_header, pair.source, pair.source_header,
+                               args, CPU)  # fmt: skip

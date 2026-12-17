@@ -21,17 +21,39 @@ def _argv(args: str | list[str]) -> list[str]:
     return shlex.split(args) if isinstance(args, str) else list(args)
 
 
+BRAIN = "@brain"
+"""An arm's ``-base_mask @brain``: the pair's true brain on the base grid, the mask a
+perfect brain extraction would hand the tool."""
+
+
 @torch.no_grad()
 def fit_allineate(
-    base: Tensor, base_header: dict, source: Tensor, source_header: dict, args, device: torch.device
+    base: Tensor,
+    base_header: dict,
+    source: Tensor,
+    source_header: dict,
+    args,
+    device: torch.device,
+    brain: Tensor | None = None,
 ) -> np.ndarray:
     """ffs_allineate's base-voxel -> source-voxel matrix (float64), as the CLI would fit it."""
+    from dataclasses import replace
+
     from ..cli.allineate import build_align_config, parse_args
     from ..processing.allineate import allineate
 
-    ns = parse_args([*_IO, "-verb", "0", *_argv(args)])
+    argv = _argv(args)
+    want_brain = "-base_mask" in argv and argv[argv.index("-base_mask") + 1] == BRAIN
+    if want_brain:
+        i = argv.index("-base_mask")
+        argv = argv[:i] + argv[i + 2 :]
+        if brain is None:
+            raise ValueError("-base_mask @brain needs the pair's brain mask")
+    ns = parse_args([*_IO, "-verb", "0", *argv])
     base, source = base.to(device), source.to(device)
     config, _, _ = build_align_config(ns, base, base_header, device)
+    if want_brain:
+        config = replace(config, base_mask=brain.to(device).float())
     with torch.enable_grad():  # the refiners differentiate the cost
         matrix, _ = allineate(
             base, source, config, base_header=base_header, source_header=source_header
