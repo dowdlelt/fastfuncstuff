@@ -439,3 +439,21 @@ def test_base_mask_at_brain_hands_the_tool_the_pairs_brain(monkeypatch):
     with pytest.raises(ValueError, match="@brain"):
         adapters.fit_allineate(pair.base, pair.base_header, pair.source, pair.source_header,
                                args, CPU)  # fmt: skip
+
+
+def test_epi_flattening_shrinks_tissue_contrast_and_keeps_its_mean():
+    """epi:f pulls the EPI tissue levels toward their brain mean (real EPI means are far
+    flatter than the CSF > GM > WM levels); epi:0 must be the old contrast exactly, so
+    existing recipes replay unchanged."""
+    from fastfuncstuff.synth.acquire import recontrast
+
+    u = torch.tensor([0.0, 1.0, 0.6, 0.2, 1.0, 0.6]).view(1, 1, 6)  # WM, GM, CSF-like
+    m = torch.tensor([0, 1, 1, 1, 1, 1], dtype=torch.float32).view(1, 1, 6)
+    plain = recontrast(u, m, "epi", 1.0)
+    assert torch.equal(recontrast(u, m, "epi:0", 1.0), plain)
+    flat = recontrast(u, m, "epi:0.8", 1.0)
+    inside = m.bool()
+    gap = lambda x: float(x[inside].max() - x[inside].min())  # noqa: E731
+    assert abs(gap(flat) - 0.2 * gap(plain)) < 1e-6
+    assert abs(float(flat[inside].mean() - plain[inside].mean())) < 1e-6
+    assert float(flat[~inside]) == float(plain[~inside])  # outside the brain untouched

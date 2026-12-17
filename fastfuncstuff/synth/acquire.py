@@ -152,7 +152,8 @@ def recontrast(
     ``spec`` apply now (``tissue`` before noise, ``measured`` after).
 
     Tissue: ``invert`` (inside the brain: a T1 turned T2-like, lpc's territory);
-    ``epi`` (T2*-like: CSF > GM > WM, as an EPI mean against its T1);
+    ``epi[:f]`` (T2*-like: CSF > GM > WM, as an EPI mean against its T1; f in [0, 1)
+    flattens the tissue levels toward their mean, as real EPI means are flatter);
     ``gamma:g`` (u ** g); ``flat:k`` (above 0.5, slope k: GM and WM nearly merge);
     ``equalize`` (histogram equalisation inside the brain: monotone, every level used).
     Measured: ``shift:c`` (add c everywhere, background included: zero is no longer
@@ -173,7 +174,15 @@ def recontrast(
             # T2*-like from T1: WM ~1 -> 0.6, GM ~0.6 -> 0.8, CSF ~0.2 -> 1.0. Not a
             # mirror image: the order of the three tissues changes, not just its sign.
             rest = u if outside is None else outside.to(u.device) / scale
-            u = (1.1 - 0.5 * u).clamp_min(0) * m + rest * (1 - m)
+            t = (1.1 - 0.5 * u).clamp_min(0)
+            if v > 0:
+                # epi:f pulls the tissue levels toward their brain mean by f. Real EPI
+                # means at 4 mm have far less contrast than the levels above: GM-WM
+                # 0.01 (synthetic 0.09) on ds000030, CSF below GM, measured at the
+                # stripped-T1 fit with SPM classes; f ~ 0.85 matches.
+                mu = (t * m).sum() / m.sum().clamp_min(1)
+                t = mu + (1 - v) * (t - mu)
+            u = t * m + rest * (1 - m)
         elif kind == "gamma":
             u = u.clamp_min(0) ** v
         elif kind == "flat":
