@@ -119,3 +119,41 @@ def test_source_sampled_stages_get_the_sources_edge_map(tmp_path, monkeypatch):
           "-prefix", str(tmp_path / "out.nii"), "-cost", "auto", "-lpc_edge", "drop",
           "-rigid", "-superfast", "-device", "cpu", "-verb", "1"])  # fmt: skip
     assert any(seen), "no source-sampled stage saw the source's edge map"
+
+
+def test_a_slabs_cut_faces_are_not_its_outline(tmp_path, monkeypatch):
+    """The source edge map must not count the slab's cut faces as outline: the brain goes
+    on past them in the base, so the bloks there carry tissue signal, not an edge. Counted
+    as outline, the two cut faces of a 10-slice slab put ~25% of its points within 1.5 mm
+    of an "edge" (measured 0.247); with only the true outline it is ~5% (0.055)."""
+    import importlib
+
+    from fastfuncstuff.cli.allineate import main
+
+    from .test_allineate_masks import _save, _textured
+
+    A = importlib.import_module("fastfuncstuff.processing.allineate")
+    near = []
+    real = A._lpc_edge_adjust
+
+    def spy(ctx, pts, base_pts, bs):
+        if ctx.edge_mm is not None and ctx.edge_mm is ctx.src_edge_mm:
+            d, ijk = ctx.edge_mm, pts.round().long()
+            v = d[
+                ijk[:, 2].clamp(0, d.shape[0] - 1),
+                ijk[:, 1].clamp(0, d.shape[1] - 1),
+                ijk[:, 0].clamp(0, d.shape[2] - 1),
+            ]
+            near.append(float((v < 1.5).float().mean()))
+        return real(ctx, pts, base_pts, bs)
+
+    monkeypatch.setattr(A, "_lpc_edge_adjust", spy)
+    vol = _textured(n=40)
+    _save(tmp_path / "base.nii", vol, np.eye(4))
+    slab_aff = np.eye(4)
+    slab_aff[2, 3] = 14.0
+    _save(tmp_path / "slab.nii", vol[:, :, 14:24].max() - vol[:, :, 14:24], slab_aff)
+    main(["-base", str(tmp_path / "base.nii"), "-source", str(tmp_path / "slab.nii"),
+          "-prefix", str(tmp_path / "out.nii"), "-cost", "auto", "-lpc_edge", "drop",
+          "-rigid", "-superfast", "-device", "cpu", "-verb", "0"])  # fmt: skip
+    assert near and max(near) < 0.15

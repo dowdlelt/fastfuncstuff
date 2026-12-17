@@ -4391,9 +4391,19 @@ def _prepare_grid(
         if edge_mm is not None:
             from scipy import ndimage as ndi
 
+            # A slab's cut faces are not an outline: the brain goes on past them in
+            # the base, so voxels outside the source's field of view count as inside.
+            dom_s = src_cov > 0
+            if source_validity is not None:
+                sv = source_validity
+                if crop_offset is not None:
+                    x0, y0, z0 = (int(v) for v in crop_offset)
+                    nz_, ny_, nx_ = base_opt.shape
+                    sv = sv[z0 : z0 + nz_, y0 : y0 + ny_, x0 : x0 + nx_]
+                dom_s = dom_s | ~sv.to(dom_s.device).bool()
             src_edge_mm = torch.from_numpy(
                 ndi.distance_transform_edt(
-                    (src_cov > 0).cpu().numpy(), sampling=(voxdims[2], voxdims[1], voxdims[0])
+                    dom_s.cpu().numpy(), sampling=(voxdims[2], voxdims[1], voxdims[0])
                 ).astype(np.float32)
             ).to(device)
 
