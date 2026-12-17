@@ -249,6 +249,32 @@ def baseline(rp: RealPair, tool: str, args: str, device) -> tuple[np.ndarray, Pa
     return m, pair
 
 
+# The four tiers, every one from a single parent so the truth is exact. Values are the
+# axis grid a sweep draws from (-n draws mix them); arms are what each tier is judged by.
+PRESETS: dict[str, tuple[str, dict[str, list[str]], list[tuple[str, str]]]] = {
+    "anat_rigid": ("allineate", {
+        "rot": ["0", "10", "20", "30", "45"], "shift": ["0", "10", "20", "40"],
+        "src_dxyz": ["1", "1.5", "2"], "contrast": ["none", "gamma:0.5", "shift:0.2", "clip:0.7"],
+        "bias": ["0", "0.3"], "noise": ["0.02", "0.05"]},
+        [("auto", "allineate -rigid -cost auto"), ("lpa", "allineate -rigid -cost lpa")]),
+    "anat_warp": ("warp", {
+        "family": ["svf", "sinusoid"], "amp": ["1", "3", "6"], "scale": ["10", "20", "40"]},
+        [("hs", "optiwarp -force hs"), ("demons", "optiwarp"), ("syn", "formwarp")]),
+    "epi_t1": ("allineate", {
+        "contrast": ["epi"], "src_dxyz": ["2", "2.5:2.5:3", "3:3:4"],
+        "rot": ["0", "10", "20", "30"], "shift": ["0", "10", "20"],
+        "noise": ["0.03", "0.06"], "noise_kind": ["rician"], "bias": ["0", "0.3"]},
+        [("auto", "allineate -rigid -cost auto"), ("lpc", "allineate -rigid -cost lpc")]),
+    "epi_t1_hard": ("allineate", {
+        "contrast": ["epi", "epi+clip:0.7", "epi+shift:0.2", "epi+gamma:0.6", "epi+quant:12"],
+        "src_dxyz": ["2.5:2.5:3", "3:3:4"], "oblique": ["0:0", "15:0", "20:15", "30:20"],
+        "slab": ["1", "0.6", "0.4", "0.25"], "slab_plane": ["axial", "coronal", "sagittal"],
+        "slab_offset": ["-0.2", "0", "0.2"], "rot": ["0", "10", "20", "30"],
+        "shift": ["0", "10", "20"], "noise": ["0.03", "0.08"], "noise_kind": ["rician"],
+        "bias": ["0", "0.3", "0.5"]},
+        [("auto", "allineate -rigid -cost auto"), ("lpc", "allineate -rigid -cost lpc")]),
+}  # fmt: skip
+
 BUILDERS = {"allineate": build_allineate, "warp": build_warp, "equivariance": build_equivariance}
 METRICS = {
     "allineate": ["err_mean_mm", "err_p95_mm", "err_max_mm", "start_mean_mm", "start_p95_mm", "start_max_mm"],

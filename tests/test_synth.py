@@ -288,3 +288,40 @@ def test_truth_is_sharpest_for_a_double_oblique_slab():
         nudged = pair.truth.copy()
         nudged[axis, 3] += 0.5
         assert _r(pair.base, _pull(pair.source, pair.source_grid, pair.base_grid, nudged), m) < best
+
+
+def test_cases_rerun_reproduces_a_saved_failure(tmp_path):
+    """The regression set is only worth keeping if a saved row rebuilds to the same pair
+    and the same answer: run a preset, rerun its rows through -cases, compare."""
+    import csv
+
+    import nibabel as nib
+
+    from fastfuncstuff.cli.synthbench import main
+
+    par = _parent()
+    img = nib.Nifti1Image(par.image.numpy().transpose(2, 1, 0).astype(np.float32), par.grid.affine)
+    nib.save(img, tmp_path / "ph.nii.gz")
+    nib.save(nib.Nifti1Image(par.mask.numpy().transpose(2, 1, 0).astype(np.uint8),
+                             par.grid.affine), tmp_path / "ph_brainmask.nii.gz")  # fmt: skip
+    first, again = tmp_path / "first.tsv", tmp_path / "again.tsv"
+    common = ["-parent", str(tmp_path / "ph.nii.gz"), "-device", "cpu", "-verb", "0"]
+    arm = ["-arm", "lpc", "allineate -rigid -cost lpc -onepass"]
+    assert (
+        main(["-preset", "epi_t1_hard", "-n", "2", "-seed", "5", *arm, *common, "-out", str(first)])
+        == 0
+    )
+    assert main(["-cases", str(first), *common, "-out", str(again)]) == 0
+
+    def rows(p):
+        with open(p, newline="") as f:
+            return list(csv.DictReader(f, delimiter="\t"))
+
+    a, b = rows(first), rows(again)
+    assert len(a) == 2 and len(b) == 2
+    assert all(r["contrast"].startswith("epi") for r in a)  # the preset reached the axes
+    for ra, rb in zip(a, b, strict=True):
+        assert {k: ra[k] for k in ("seed", "oblique", "slab", "contrast", "arm")} == {
+            k: rb[k] for k in ("seed", "oblique", "slab", "contrast", "arm")
+        }
+        assert abs(float(ra["err_mean_mm"]) - float(rb["err_mean_mm"])) < 1e-3

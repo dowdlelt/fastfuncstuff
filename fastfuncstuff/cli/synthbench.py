@@ -50,7 +50,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description=__doc__.split("\n\nUsage:")[0],
         epilog="Usage:" + __doc__.split("\n\nUsage:")[1],
     )
-    p.add_argument("-suite", required=True, choices=sorted(SUITES))
+    from fastfuncstuff.synth.suites import PRESETS
+
+    p.add_argument(
+        "-suite",
+        default=None,
+        choices=sorted(SUITES),
+        help="The suite (implied by -preset or -cases).",
+    )
+    p.add_argument(
+        "-preset",
+        default=None,
+        choices=sorted(PRESETS),
+        help="A tier's axis grid and arms: anat_rigid, anat_warp, epi_t1 (EPI-like "
+        "source made from the T1), epi_t1_hard (plus oblique, partial FoV, "
+        "histogram). Axis flags and -arm override it.",
+    )
+    p.add_argument(
+        "-cases",
+        default=None,
+        metavar="TSV",
+        help="Instead of drawing: rerun exactly the recipes (parent, axes, seed) of a "
+        "results TSV, e.g. a regression set of past failures, with the -arm(s) given "
+        "or each row's own arm.",
+    )
     p.add_argument("-parent", nargs="+", default=[], metavar="NII",
                    help="Parent images (a sibling <stem>_brainmask/_mask is its brain "
                    "mask; else nonzero voxels of a stripped image; else automask).")  # fmt: skip
@@ -99,11 +122,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _axis_values(args, suite: str) -> dict[str, list]:
-    from fastfuncstuff.synth.suites import SUITES
+    from fastfuncstuff.synth.suites import PRESETS, SUITES
 
+    preset = PRESETS[args.preset][1] if args.preset else {}
     out = {}
     for name, ax in SUITES[suite].items():
         raw = getattr(args, name)
+        if raw is None and name in preset:
+            raw = ",".join(preset[name])
         vals = ax.default if raw is None else [v.strip() for v in str(raw).split(",") if v.strip()]
         out[name] = [ax.kind(v) for v in vals]
     return out
@@ -112,8 +138,9 @@ def _axis_values(args, suite: str) -> dict[str, list]:
 def _arms(args) -> list[tuple[str, str, str]]:
     """(name, tool, tool args)."""
     from fastfuncstuff.synth.adapters import WARP_TOOLS
+    from fastfuncstuff.synth.suites import PRESETS
 
-    arms = args.arm or DEFAULT_ARMS[args.suite]
+    arms = args.arm or (PRESETS[args.preset][2] if args.preset else DEFAULT_ARMS[args.suite])
     out = []
     for name, cmd in arms:
         tool, _, rest = cmd.strip().partition(" ")
@@ -235,6 +262,7 @@ def main(argv: list[str] | None = None) -> int:
         GENERATOR_VERSION,
         METRICS,
         PAIRED,
+        SUITES,
         RealPair,
         baseline,
         case_seed,
@@ -245,6 +273,22 @@ def main(argv: list[str] | None = None) -> int:
     from fastfuncstuff.utils import REGISTRATION_TF32
 
     args = parse_args(argv)
+    from fastfuncstuff.synth.suites import PRESETS
+
+    case_rows: list[dict] = []
+    if args.cases:
+        with open(args.cases, newline="") as f:
+            case_rows = [r for r in csv.DictReader(f, delimiter="\t")]
+        if not case_rows:
+            raise SystemExit(f"-cases {args.cases}: no rows")
+        args.suite = args.suite or case_rows[0]["suite"]
+    if args.preset:
+        suite = PRESETS[args.preset][0]
+        if args.suite and args.suite != suite:
+            raise SystemExit(f"-preset {args.preset} is a {suite} preset, not {args.suite}")
+        args.suite = suite
+    if not args.suite:
+        raise SystemExit("give -suite, -preset or -cases")
     device = setup_device(args.device, tf32=REGISTRATION_TF32)
     axes = _axis_values(args, args.suite)
     arms = _arms(args)
@@ -260,10 +304,24 @@ def main(argv: list[str] | None = None) -> int:
         return _replay(args, parents, device)
     baselines: dict = {}  # (pair, arm) -> (matrix, how far it moved from the headers, mm)
     plan = []
-    for par in parents:
-        for params in draw_cases(axes, args.n, args.seed):
-            for rep in range(args.repeats):
-                plan.append((par, params, case_seed(par.sha, params, args.seed + rep)))
+    row_arm: dict[int, tuple[str, str, str]] = {}
+    if case_rows:
+        by_sha = {par.sha: par for par in parents}
+        for r in case_rows:
+            par = by_sha.get(r["parent_sha"])
+            if par is None:
+                print(f"-cases: skip {r['parent']}: not among -parent", file=sys.stderr)
+                continue
+            params = {k: ax.kind(r[k]) if k in r and r[k] != "" else ax.default[0]
+                      for k, ax in SUITES[args.suite].items()}  # fmt: skip
+            if not args.arm:
+                row_arm[len(plan)] = (r["arm"], r["tool"].removeprefix("ffs_"), r["args"])
+            plan.append((par, params, int(r["seed"])))
+    else:
+        for par in parents:
+            for params in draw_cases(axes, args.n, args.seed):
+                for rep in range(args.repeats):
+                    plan.append((par, params, case_seed(par.sha, params, args.seed + rep)))
 
     out = open(args.out, "w", newline="") if args.out else sys.stdout  # noqa: SIM115
     writer = None
@@ -273,13 +331,13 @@ def main(argv: list[str] | None = None) -> int:
                disable=len(plan) * len(arms) < 2 or args.verb < 1, file=sys.stderr)  # fmt: skip
     t_all = time.monotonic()
     try:
-        for par, params, seed in plan:
+        for i, (par, params, seed) in enumerate(plan):
             recipe = {"suite": args.suite, "parent": par.name, "parent_sha": par.sha,
                       "generator": GENERATOR_VERSION, "seed": seed, **params}  # fmt: skip
             pair = BUILDERS[args.suite](par, params, seed, device)
             if save_root is not None:
                 _save_case(save_root, f"{par.name}_{seed:08x}", pair, recipe)
-            for name, tool, targs in arms:
+            for name, tool, targs in [row_arm[i]] if i in row_arm else arms:
                 row = {**recipe, "arm": name, "tool": f"ffs_{tool}",
                        "tool_version": TOOL_VERSIONS.get(f"ffs_{tool}", ""), "args": targs}  # fmt: skip
                 try:
