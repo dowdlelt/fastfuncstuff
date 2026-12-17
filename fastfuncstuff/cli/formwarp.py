@@ -41,10 +41,8 @@ from fastfuncstuff.cli_utils import (
     apply_recipe_preset,
     build_warp_movie_recorder,
     collect_batch_jobs,
-    combine_brain_masks,
     enable_determinism,
     frame_coverage,
-    image_support,
     parse_prefix,
     preallineate_outputs,
     render_warp_movie,
@@ -54,6 +52,7 @@ from fastfuncstuff.cli_utils import (
     sanitize_volume,
     setup_device,
     spinner,
+    warp_support,
 )
 from fastfuncstuff.processing.affine import base_into_source_frame
 from fastfuncstuff.processing.formwarp import (
@@ -677,6 +676,34 @@ def main(argv: list[str] | None = None) -> int:
     return _dispatch_run(args, _select_device(args))
 
 
+def _build_config(args: argparse.Namespace) -> SynConfig:
+    """The SynConfig a command line asks for (shared with ``synth.adapters``)."""
+    warp_flags = 0
+    if args.noXdis:
+        warp_flags |= NO_X_DISP
+    if args.noYdis:
+        warp_flags |= NO_Y_DISP
+    if args.noZdis:
+        warp_flags |= NO_Z_DISP
+
+    return SynConfig(
+        metric=args.metric,
+        cc_radius=args.cc_radius,
+        lpa_sigma=args.lpa_sigma,
+        lpa_kernel=args.lpa_kernel,
+        invert_iters=args.invert_iters,
+        best_patience=args.best_patience,
+        void_guard=args.void_guard,
+        fold_guard=args.fold_guard,
+        guard_floor=args.guard_floor,
+        guard_refuses=args.guard_refuses,
+        warp_flags=warp_flags,
+        final_interp=args.final_interp,
+        verb=args.verb,
+        **_style_knobs(args),
+    )
+
+
 def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
     """Register one self-contained base/source pair (the entire per-pair body).
 
@@ -760,51 +787,9 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
             weight, _ = load_image(args.weight, device=torch.device("cpu"))
         weight = weight.float().to(device)
 
-    base_brain, base_cover = image_support(
-        base, args, device, args.automask or args.automask_base, "base", args.verb
-    )
-    # A source automask on the temporal mean, not per frame: the brain doesn't move
-    # between frames anywhere near enough to matter, and automask is far and away the
-    # most expensive thing here. Data coverage IS per frame -- see _run_timeseries.
-    src_ref = source.mean(dim=0) if source.ndim == 4 else source
-    src_brain, src_cover = image_support(
-        src_ref, args, device, args.automask or args.automask_source, "source", args.verb
-    )
+    weight, mask, base_cover, src_cover = warp_support(args, base, source, weight, device)
 
-    # The brain masks damp the metric; the coverage masks are passed through so the
-    # engine can cross-fill as well as exclude.
-    brain = combine_brain_masks(base_brain, src_brain, args.automask_intersect)
-    mask = None
-    if brain is not None:
-        if weight is not None:
-            weight = weight * brain.float()
-        else:
-            mask = brain.float()
-
-    warp_flags = 0
-    if args.noXdis:
-        warp_flags |= NO_X_DISP
-    if args.noYdis:
-        warp_flags |= NO_Y_DISP
-    if args.noZdis:
-        warp_flags |= NO_Z_DISP
-
-    config = SynConfig(
-        metric=args.metric,
-        cc_radius=args.cc_radius,
-        lpa_sigma=args.lpa_sigma,
-        lpa_kernel=args.lpa_kernel,
-        invert_iters=args.invert_iters,
-        best_patience=args.best_patience,
-        void_guard=args.void_guard,
-        fold_guard=args.fold_guard,
-        guard_floor=args.guard_floor,
-        guard_refuses=args.guard_refuses,
-        warp_flags=warp_flags,
-        final_interp=args.final_interp,
-        verb=args.verb,
-        **_style_knobs(args),
-    )
+    config = _build_config(args)
 
     pfx = parse_prefix(args.prefix)
     prefix, nii_ext = pfx.stem, pfx.nifti_ext

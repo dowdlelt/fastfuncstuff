@@ -53,10 +53,8 @@ from fastfuncstuff.cli_utils import (
     apply_recipe_preset,
     build_warp_movie_recorder,
     collect_batch_jobs,
-    combine_brain_masks,
     enable_determinism,
     frame_coverage,
-    image_support,
     parse_prefix,
     preallineate_outputs,
     render_warp_movie,
@@ -66,6 +64,7 @@ from fastfuncstuff.cli_utils import (
     sanitize_volume,
     setup_device,
     spinner,
+    warp_support,
 )
 from fastfuncstuff.processing.affine import base_into_source_frame
 from fastfuncstuff.processing.formwarp import METRICS
@@ -873,23 +872,7 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
             weight, _ = load_image(args.weight, device=torch.device("cpu"))
         weight = weight.float().to(device)
 
-    base_brain, base_cover = image_support(
-        base, args, device, args.automask or args.automask_base, "base", args.verb
-    )
-    # Source automask on the temporal mean, not per frame: the brain does not move
-    # nearly enough between frames to matter and automask is the expensive part.
-    # Data coverage IS per frame -- see _run_timeseries.
-    src_ref = source.mean(dim=0) if source.ndim == 4 else source
-    src_brain, src_cover = image_support(
-        src_ref, args, device, args.automask or args.automask_source, "source", args.verb
-    )
-    brain = combine_brain_masks(base_brain, src_brain, args.automask_intersect)
-    mask = None
-    if brain is not None:
-        if weight is not None:
-            weight = weight * brain.float()
-        else:
-            mask = brain.float()
+    weight, mask, base_cover, src_cover = warp_support(args, base, source, weight, device)
 
     config = _build_config(args)
     pfx = parse_prefix(args.prefix)

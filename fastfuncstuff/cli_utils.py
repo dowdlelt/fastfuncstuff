@@ -5681,6 +5681,38 @@ def combine_brain_masks(
     return base_brain & src_brain if intersect else base_brain | src_brain
 
 
+def warp_support(
+    args: argparse.Namespace,
+    base: torch.Tensor,
+    source: torch.Tensor,
+    weight: torch.Tensor | None,
+    device: torch.device,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """``(weight, mask, base_cover, source_cover)`` as ffs_optiwarp and ffs_formwarp
+    hand them to their engines, from their shared automask/coverage flags.
+
+    The brain masks damp the metric; the coverage masks pass through so the engine can
+    cross-fill as well as exclude. The source's automask is taken on the temporal mean of
+    a 4-D source, not per frame: the brain moves far too little between frames to matter
+    and automask is the expensive part. Data coverage IS per frame (each tool's
+    ``_run_timeseries``). Shared so an in-process fit (``synth.adapters``) is the CLI's."""
+    base_brain, base_cover = image_support(
+        base, args, device, args.automask or args.automask_base, "base", args.verb
+    )
+    src_ref = source.mean(dim=0) if source.ndim == 4 else source
+    src_brain, src_cover = image_support(
+        src_ref, args, device, args.automask or args.automask_source, "source", args.verb
+    )
+    brain = combine_brain_masks(base_brain, src_brain, args.automask_intersect)
+    mask = None
+    if brain is not None:
+        if weight is not None:
+            weight = weight * brain.float()
+        else:
+            mask = brain.float()
+    return weight, mask, base_cover, src_cover
+
+
 # ---------------------------------------------------------------------------
 # Tuned presets (-type)
 # ---------------------------------------------------------------------------
