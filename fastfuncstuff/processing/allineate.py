@@ -110,7 +110,8 @@ class AffineAlignConfig:
     ppow: float = 1.0  # |z| emphasis exponent (AFNI AFNI_LPC_POWER)
     # What signed lpc does with bloks on the brain outline, which correlate POSITIVELY
     # at the right pose whatever the tissue contrast (see _lpc_edge_adjust): "keep"
-    # (AFNI), "drop" them, or "flip" their sign so outline and tissue agree.
+    # (AFNI), "drop" them, "flip" their sign so outline and tissue agree, or
+    # "flipdrop" (flip on the work-grid rungs, drop on the final base-grid rung).
     lpc_edge: str = "keep"
 
     # Overlap penalty weight (AFNI lpc+/lpa+ "ov"). 0 = off (default). When > 0,
@@ -2321,7 +2322,7 @@ def _lpc_edge_adjust(
     )
     e = torch.zeros(blokset.nblok, device=idx.device).index_add_(0, safe[valid], near[valid])
     edge_pt = valid & ((e / n.clamp(min=1.0))[safe] > _EDGE_BLOK_FRAC)
-    if ctx.lpc_edge == "flip":
+    if ctx.lpc_edge in ("flip", "flipdrop"):
         return torch.where(edge_pt.to(base_pts.device), -base_pts, base_pts), blokset
     n_dropped = int(torch.unique(idx[edge_pt]).numel())
     return base_pts, replace(
@@ -5278,7 +5279,13 @@ def _align(
             base_header_out,
             source_native,
             source_header,
-            replace(config, base_mask=full_mask),
+            # flipdrop: the outline steers the search (flip, robust) and is left out of
+            # the final rung (drop, precise), as +ZZ drops its helper terms at the end.
+            replace(
+                config,
+                base_mask=full_mask,
+                lpc_edge="drop" if config.lpc_edge == "flipdrop" else config.lpc_edge,
+            ),
             device,
             verb,
             save_automask_path=save_automask_path,

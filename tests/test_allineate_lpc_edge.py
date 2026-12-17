@@ -57,3 +57,34 @@ def test_flip_negates_exactly_the_outline_bloks_and_drop_removes_them():
     # lpa (|r| per blok) has nothing to fix: the helper leaves it alone.
     ctx = CostContext(name="lpa", lpc_edge="flip", edge_mm=ctx.edge_mm)
     assert _lpc_edge_adjust(ctx, pts_xyz, base, bs)[0] is base
+
+
+def test_flipdrop_flips_on_the_work_grid_and_drops_on_the_final_rung(tmp_path, monkeypatch):
+    """flipdrop must hand over: flip while searching on the coarse work grid, drop on the
+    final base-grid rung. A run that never switched (or switched everywhere) is plain
+    flip (or drop), which the hard tier showed lose different cases."""
+    import importlib
+
+    from fastfuncstuff.cli.allineate import main
+
+    from .test_allineate_masks import _save, _textured
+
+    A = importlib.import_module("fastfuncstuff.processing.allineate")
+    seen = []
+    real = A._lpc_edge_adjust
+
+    def spy(ctx, pts, base_pts, bs):
+        seen.append((ctx.lpc_edge, tuple(ctx.edge_mm.shape) if ctx.edge_mm is not None else None))
+        return real(ctx, pts, base_pts, bs)
+
+    monkeypatch.setattr(A, "_lpc_edge_adjust", spy)
+    vol = _textured(n=40)
+    _save(tmp_path / "base.nii", vol, np.eye(4))
+    _save(tmp_path / "src.nii", vol[::2, ::2, ::2], np.diag([2.0, 2.0, 2.0, 1.0]))
+    main(["-base", str(tmp_path / "base.nii"), "-source", str(tmp_path / "src.nii"),
+          "-prefix", str(tmp_path / "out.nii"), "-cost", "lpc", "-lpc_edge", "flipdrop",
+          "-rigid", "-superfast", "-device", "cpu", "-verb", "0"])  # fmt: skip
+    modes = {m for m, _ in seen}
+    assert modes == {"flipdrop", "drop"}
+    assert seen[-1][0] == "drop" and seen[-1][1] == (40, 40, 40)  # final rung, base grid
+    assert all(shape != (40, 40, 40) for m, shape in seen if m == "flipdrop")

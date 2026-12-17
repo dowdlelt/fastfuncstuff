@@ -579,12 +579,12 @@ Examples:
     )
     search_group.add_argument(
         "-lpc_edge",
-        choices=("keep", "drop", "flip"),
+        choices=("keep", "drop", "flip", "flipdrop"),
         default="keep",
         help="What signed lpc does with bloks on the brain outline, which correlate "
         "positively at the right pose whatever the tissue contrast and so cancel part of "
-        "the (negative) tissue signal: keep (AFNI), drop them, or flip their sign. "
-        "Experimental.",
+        "the (negative) tissue signal: keep (AFNI), drop them, flip their sign, or "
+        "flipdrop (flip while searching, drop for the final rung). Experimental.",
     )
     search_group.add_argument(
         "-widen_at_bound",
