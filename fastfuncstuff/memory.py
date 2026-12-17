@@ -826,6 +826,22 @@ def dataviz_pixel_chunk(n_pixels: int, device: torch.device) -> int:
     return max(1, min(n_pixels, int(available // 128)))
 
 
+def bytes_per_voxel_synth_acquire(n_sub: int) -> int:
+    """Peak of ``synth.acquire`` per target voxel: per sub-voxel sample, float32 voxel,
+    world and parent coordinates plus the normalised grid (3 each), up to 6 more for a
+    transform's temporaries, and the sample; 1.5x for grid_sample's workspace."""
+    return int(n_sub * 4 * (3 * 4 + 6 + 1) * 1.5)
+
+
+def synth_acquire_slice_chunk(
+    voxels_per_slice: int, n_sub: int, n_slices: int, device: torch.device
+) -> int:
+    """Target slices per ``synth.acquire`` pass."""
+    avail = get_available_memory(device, empty_cache=False)
+    per = max(1, voxels_per_slice * bytes_per_voxel_synth_acquire(n_sub))
+    return int(max(1, min(n_slices, avail // per)))
+
+
 def bytes_per_volume_cluster_fom(n_voxels: int, n_fom: int = 1) -> int:
     """Per-volume peak of batched null clustering (``cluster_gpu``).
 

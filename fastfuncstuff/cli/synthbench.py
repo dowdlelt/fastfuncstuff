@@ -1,0 +1,240 @@
+"""ffs_synthbench: put ffs registration through known synthetic transforms of real images.
+
+Real anatomy, synthetic geometry: a parent image is acquired twice onto voxel grids, one
+copy moved by a transform the bench chose, both degraded (noise, bias, contrast, partial
+coverage), and the tool's answer is scored against the transform itself. No reference
+tool is needed to say what is right, because the truth is built in. Everything runs in
+memory; ``-save_cases`` writes the pairs for viewing or for tools outside ffs.
+
+Usage:
+    # Capture range of rigid allineate: rotation x translation, two configurations
+    ffs_synthbench -suite allineate -parent na01.nii.gz -rot 0,15,30,45 -shift 0,20,40 \\
+        -arm rigid "allineate -rigid" -arm lpc "allineate -rigid -cost lpc" -out cap.tsv
+
+    # Partial coverage and inverted contrast, 40 random draws from the factorial
+    ffs_synthbench -suite allineate -parent na01.nii.gz na02.nii.gz -slab 1,0.5,0.25 \\
+        -contrast none,invert -slab_offset -0.2,0,0.2 -n 40 -out slab.tsv
+
+    # Nonlinear recovery: amplitude x spatial scale, random velocity fields, noise control
+    ffs_synthbench -suite warp -parent na01.nii.gz -family svf,identity -amp 1,3,6 \\
+        -scale 10,20,40 -arm hs "optiwarp -force hs" -arm syn "formwarp" -out warp.tsv
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+from fastfuncstuff.cli_help import FfsArgumentParser, add_device_arg
+
+DEFAULT_ARMS = {
+    "allineate": [("rigid", "allineate -rigid")],
+    "warp": [("hs", "optiwarp -force hs"), ("demons", "optiwarp"), ("syn", "formwarp")],
+}
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    from fastfuncstuff.cli_utils import add_verbose_arg
+    from fastfuncstuff.synth.suites import SUITES
+
+    p = FfsArgumentParser(
+        prog="ffs_synthbench",
+        description=__doc__.split("\n\nUsage:")[0],
+        epilog="Usage:" + __doc__.split("\n\nUsage:")[1],
+    )
+    p.add_argument("-suite", required=True, choices=sorted(SUITES))
+    p.add_argument("-parent", nargs="+", required=True, metavar="NII",
+                   help="Parent images (a sibling <stem>_seg/_mask/_brainmask is its brain "
+                   "mask; else nonzero voxels of a stripped image; else automask).")  # fmt: skip
+    p.add_argument("-arm", nargs=2, action="append", metavar=("NAME", "CMD"),
+                   help="A configuration to run on every case: NAME and the tool's command "
+                   "line without inputs and outputs, e.g. -arm lpc 'allineate -rigid -cost "
+                   "lpc'. Repeatable; all arms see identical pairs. Default: allineate: "
+                   "'allineate -rigid'; warp: optiwarp -force hs, optiwarp, formwarp.")  # fmt: skip
+    g = p.add_argument_group("Perturbation axes (comma-separated values; runs are their factorial)")
+    seen: set[str] = set()
+    for axes in SUITES.values():
+        for name, ax in axes.items():
+            if name in seen:
+                continue
+            seen.add(name)
+            others = [s for s, a in SUITES.items() if name in a]
+            g.add_argument(f"-{name}", default=None, metavar="V,...",
+                           help=f"{ax.help} [{'/'.join(others)}; default "
+                           f"{','.join(str(v) for v in ax.default)}]")  # fmt: skip
+    p.add_argument("-n", type=int, default=None,
+                   help="Draw N cases per parent from the factorial instead of running all of it.")  # fmt: skip
+    p.add_argument("-repeats", type=int, default=1,
+                   help="Independent draws (transform direction, noise) per case.")  # fmt: skip
+    p.add_argument(
+        "-seed", type=int, default=0, help="Base seed; a case's own seed derives from its recipe."
+    )
+    p.add_argument(
+        "-out", default=None, help="Results TSV (one row per case and arm). Default: stdout."
+    )
+    p.add_argument("-save_cases", default=None, metavar="DIR",
+                   help="Write each pair (base, source, truth, recipe) to DIR.")  # fmt: skip
+    p.add_argument("-ok_mm", type=float, default=0.5,
+                   help="allineate: a fit is right when its 95th-percentile error is below this.")  # fmt: skip
+    add_device_arg(p)
+    add_verbose_arg(p)
+    return p.parse_args(argv)
+
+
+def _axis_values(args, suite: str) -> dict[str, list]:
+    from fastfuncstuff.synth.suites import SUITES
+
+    out = {}
+    for name, ax in SUITES[suite].items():
+        raw = getattr(args, name)
+        vals = ax.default if raw is None else [v.strip() for v in str(raw).split(",") if v.strip()]
+        out[name] = [ax.kind(v) for v in vals]
+    return out
+
+
+def _arms(args) -> list[tuple[str, str, str]]:
+    """(name, tool, tool args)."""
+    from fastfuncstuff.synth.adapters import WARP_TOOLS
+
+    arms = args.arm or DEFAULT_ARMS[args.suite]
+    out = []
+    for name, cmd in arms:
+        tool, _, rest = cmd.strip().partition(" ")
+        tool = tool.removeprefix("ffs_")
+        ok = (tool == "allineate") if args.suite == "allineate" else tool in WARP_TOOLS
+        if not ok:
+            raise SystemExit(f"-arm {name}: {tool!r} is not a tool of the {args.suite} suite")
+        out.append((name, tool, rest))
+    return out
+
+
+def _save_case(root: Path, tag: str, pair, recipe: dict) -> None:
+    from fastfuncstuff.processing.io import save_image
+
+    d = root / tag
+    d.mkdir(parents=True, exist_ok=True)
+    save_image(pair.base.cpu(), d / "base.nii.gz", header_info=pair.base_header)
+    save_image(pair.source.cpu(), d / "source.nii.gz", header_info=pair.source_header)
+    save_image(pair.mask.float(), d / "mask.nii.gz", header_info=pair.base_header)
+    if isinstance(pair.truth, np.ndarray):
+        np.savetxt(d / "truth_ijk.txt", pair.truth, fmt="%.10f")
+    else:
+        np.save(d / "truth_field.npy", pair.truth.numpy())
+    (d / "recipe.json").write_text(json.dumps(recipe, indent=1, default=str))
+
+
+def _summary(rows: list[dict], axes: dict[str, list], suite: str, ok_mm: float) -> str:
+    varying = [k for k, v in axes.items() if len(v) > 1]
+    arms = list(dict.fromkeys(r["arm"] for r in rows))
+    lines = []
+
+    def stats(sub: list[dict]) -> str:
+        good = [r for r in sub if not r.get("error")]
+        nerr = len(sub) - len(good)
+        tail = f"  crashed {nerr}" if nerr else ""
+        if not good:
+            return f"n={len(sub):3d}{tail}"
+        if suite == "allineate":
+            e = np.array([r["err_p95_mm"] for r in good])
+            ok = np.mean(e <= ok_mm)
+            return (f"n={len(sub):3d}  right {100 * ok:5.1f}%  median p95 {np.median(e):7.3f} mm"
+                    f"  worst {e.max():8.2f} mm  {np.median([r['seconds'] for r in good]):5.1f} s{tail}")  # fmt: skip
+        epe = np.array([r["epe_mean_mm"] for r in good])
+        rec = np.array([r["recovered"] for r in good], dtype=float)
+        slope = np.array([r["slope"] for r in good], dtype=float)
+        folds = sum(1 for r in good if r["folds"] > 0)
+        rec_s = f"{np.nanmedian(rec):6.2f}" if np.isfinite(rec).any() else "     -"
+        sl_s = f"{np.nanmedian(slope):5.2f}" if np.isfinite(slope).any() else "    -"
+        return (f"n={len(sub):3d}  EPE {np.median(epe):6.3f} mm  recovered {rec_s}  slope {sl_s}"
+                f"  folding cases {folds}  {np.median([r['seconds'] for r in good]):5.1f} s{tail}")  # fmt: skip
+
+    for arm in arms:
+        sub = [r for r in rows if r["arm"] == arm]
+        lines.append(f"{arm:>10s}  {stats(sub)}")
+        for k in varying:
+            for v in axes[k]:
+                part = [r for r in sub if r[k] == v]
+                if part:
+                    lines.append(f"{'':>10s}    {k}={v!s:<8} {stats(part)}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    from tqdm import tqdm
+
+    from fastfuncstuff.cli_utils import setup_device
+    from fastfuncstuff.synth.parents import load_parent
+    from fastfuncstuff.synth.suites import (
+        BUILDERS,
+        GENERATOR_VERSION,
+        METRICS,
+        case_seed,
+        draw_cases,
+        run_arm,
+    )
+    from fastfuncstuff.tool_versions import TOOL_VERSIONS
+    from fastfuncstuff.utils import REGISTRATION_TF32
+
+    args = parse_args(argv)
+    device = setup_device(args.device, tf32=REGISTRATION_TF32)
+    axes = _axis_values(args, args.suite)
+    arms = _arms(args)
+    parents = [load_parent(p) for p in args.parent]
+    plan = []
+    for par in parents:
+        for params in draw_cases(axes, args.n, args.seed):
+            for rep in range(args.repeats):
+                plan.append((par, params, case_seed(par.sha, params, args.seed + rep)))
+
+    out = open(args.out, "w", newline="") if args.out else sys.stdout  # noqa: SIM115
+    writer = None
+    rows: list[dict] = []
+    save_root = Path(args.save_cases) if args.save_cases else None
+    bar = tqdm(total=len(plan) * len(arms), desc="ffs_synthbench", leave=True,
+               disable=len(plan) * len(arms) < 2 or args.verb < 1, file=sys.stderr)  # fmt: skip
+    t_all = time.monotonic()
+    try:
+        for par, params, seed in plan:
+            recipe = {"suite": args.suite, "parent": par.name, "parent_sha": par.sha,
+                      "generator": GENERATOR_VERSION, "seed": seed, **params}  # fmt: skip
+            pair = BUILDERS[args.suite](par, params, seed, device)
+            if save_root is not None:
+                _save_case(save_root, f"{par.name}_{seed:08x}", pair, recipe)
+            for name, tool, targs in arms:
+                row = {**recipe, "arm": name, "tool": f"ffs_{tool}",
+                       "tool_version": TOOL_VERSIONS.get(f"ffs_{tool}", ""), "args": targs}  # fmt: skip
+                try:
+                    metrics, dt = run_arm(args.suite, tool, targs, pair, device)
+                    row.update(seconds=round(dt, 3), error="", **metrics)
+                except Exception as exc:  # a crash is a blind spot too: record it, go on
+                    row.update(seconds=float("nan"), error=f"{type(exc).__name__}: {exc}"[:300])
+                rows.append(row)
+                if writer is None:  # fixed columns: a crash row has no metrics to name them
+                    cols = [*recipe, "arm", "tool", "tool_version", "args", "seconds", "error",
+                            *METRICS[args.suite]]  # fmt: skip
+                    writer = csv.DictWriter(out, fieldnames=cols, delimiter="\t", restval="")
+                    writer.writeheader()
+                writer.writerow({k: (f"{v:.6g}" if isinstance(v, float) and math.isfinite(v) else v)
+                                 for k, v in row.items()})  # fmt: skip
+                out.flush()
+                bar.update(1)
+    finally:
+        bar.close()
+        if out is not sys.stdout:
+            out.close()
+    if args.verb >= 1 and rows:
+        print(f"\n{len(plan)} cases x {len(arms)} arms in {time.monotonic() - t_all:.0f} s on {device}",
+              file=sys.stderr)  # fmt: skip
+        print(_summary(rows, axes, args.suite, args.ok_mm), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

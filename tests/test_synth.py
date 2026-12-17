@@ -1,0 +1,194 @@
+"""synth: the truth a registration is scored against must itself be right.
+
+Every test here pins a convention whose silent failure would score a correct tool as
+wrong (or a wrong one as right): voxel order, transform direction, header-only moves,
+inverse exactness, the scorer's units."""
+
+import numpy as np
+import pytest
+import torch
+
+from fastfuncstuff.synth.acquire import acquire, add_noise
+from fastfuncstuff.synth.geometry import Grid, rigid, rotation_matrix
+from fastfuncstuff.synth.parents import Parent
+from fastfuncstuff.synth.score import (
+    jacobian_det,
+    linear_error_mm,
+    mask_points,
+    score_field,
+    truth_field,
+    truth_matrix,
+)
+from fastfuncstuff.synth.suites import build_allineate, case_seed, draw_cases
+from fastfuncstuff.synth.transforms import Affine, Sinusoid, VelocityField
+
+CPU = torch.device("cpu")
+
+
+def _oblique_grid(shape=(40, 44, 48), vox=1.5) -> Grid:
+    """An oblique, anisotropic-free parent grid: a convention bug that cancels on an
+    identity affine does not cancel here."""
+    a = np.eye(4)
+    a[:3, :3] = rotation_matrix([8.0, -5.0, 12.0]) * vox
+    a[:3, 3] = [-30.0, -40.0, -25.0]
+    return Grid(a, shape)
+
+
+def _phantom(grid: Grid, seed: int = 0) -> torch.Tensor:
+    """Smooth blobs of varied brightness inside an ellipsoid: structure at several scales."""
+    rng = np.random.default_rng(seed)
+    nz, ny, nx = grid.shape
+    z, y, x = np.meshgrid(*(np.arange(n, dtype=np.float64) for n in (nz, ny, nx)), indexing="ij")
+    c = np.array([nx, ny, nz]) / 2
+    r = (
+        ((x - c[0]) / (0.38 * nx)) ** 2
+        + ((y - c[1]) / (0.38 * ny)) ** 2
+        + ((z - c[2]) / (0.38 * nz)) ** 2
+    )
+    img = np.where(r < 1, 0.4, 0.0)
+    for _ in range(40):
+        p = c + rng.uniform(-0.3, 0.3, 3) * np.array([nx, ny, nz])
+        s = rng.uniform(1.5, 4.0)
+        img += rng.uniform(0.2, 0.8) * np.exp(
+            -((x - p[0]) ** 2 + (y - p[1]) ** 2 + (z - p[2]) ** 2) / (2 * s * s)
+        )
+    img *= r < 1
+    return torch.from_numpy(img.astype(np.float32))
+
+
+def _parent() -> Parent:
+    g = _oblique_grid()
+    img = _phantom(g)
+    return Parent("phantom", img / img.max(), g, img > 0, "0" * 16)
+
+
+def _pull(src: torch.Tensor, sg: Grid, bg: Grid, m: np.ndarray) -> torch.Tensor:
+    ijk = bg.ijk(0, bg.shape[0], CPU, torch.float64)
+    s = ijk @ torch.tensor(m[:3, :3]).T + torch.tensor(m[:3, 3])
+    g = (s / torch.tensor(sg.nxyz - 1) * 2 - 1).float()[None]
+    return torch.nn.functional.grid_sample(src[None, None], g, align_corners=True)[0, 0]
+
+
+def _r(a, b, m):
+    return float(np.corrcoef(a[m].numpy(), b[m].numpy())[0, 1])
+
+
+def test_truth_matrix_is_the_sharpest_pull_back():
+    """A moved, coarser source pulled back through the truth matches the base better than
+    through the truth nudged half a voxel along any axis: direction and order are right."""
+    par = _parent()
+    bg, sg = par.grid.resized(1.5), par.grid.resized(2.0)
+    t = rigid([4.0, -6.0, 3.0], [3.0, -2.0, 4.0], par.grid.centre)
+    base = acquire(par.image, par.grid, bg, device=CPU)
+    src = acquire(par.image, par.grid, sg, Affine(t), device=CPU)
+    m = acquire(par.mask.float(), par.grid, bg, device=CPU) > 0.5
+    mt = truth_matrix(bg, sg, t)
+    best = _r(base, _pull(src, sg, bg, mt), m)
+    assert best > 0.97
+    for axis in range(3):
+        for d in (-0.5, 0.5):
+            nudged = mt.copy()
+            nudged[axis, 3] += d
+            assert _r(base, _pull(src, sg, bg, nudged), m) < best - 0.005
+
+
+def test_header_move_keeps_the_voxel_truth_and_starts_off_by_the_move():
+    """move=header: the data are aligned, so the truth is the grids' own map, and the
+    header pose the tool starts from is wrong by exactly the move (a pure 6 mm shift)."""
+    par = _parent()
+    p = dict(move="header", rot=0.0, shift=6.0, base_dxyz="1.5", src_dxyz="2", slab=1.0,
+             slab_offset=0.0, contrast="none", bias=0.0, noise=0.0, noise_kind="gaussian")  # fmt: skip
+    pair = build_allineate(par, p, seed=3, device=CPU)
+    np.testing.assert_allclose(pair.truth, truth_matrix(pair.base_grid, pair.source_grid, None))
+    err = linear_error_mm(pair.start, pair.truth, pair.source_grid, mask_points(pair.mask))
+    np.testing.assert_allclose(err, 6.0, rtol=1e-9)
+
+
+def test_linear_error_is_in_source_millimetres():
+    g = Grid(np.diag([2.0, 2.0, 3.0, 1.0]), (10, 10, 10))
+    m = np.eye(4)
+    shifted = m.copy()
+    shifted[2, 3] = 1.0  # one voxel along k
+    pts = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    np.testing.assert_allclose(linear_error_mm(shifted, m, g, pts), [3.0, 3.0])
+
+
+def test_inverses_are_exact():
+    par = _parent()
+    rng = np.random.default_rng(0)
+    p = torch.tensor(par.grid.world(rng.uniform(0, 1, (5000, 3)) * (par.grid.nxyz - 1)))
+    s = Sinusoid(4.0, 30.0, par.grid.centre, (0.1, 0.2, 0.3), rotation_matrix([20.0, 10.0, 0.0]))
+    assert (s.forward(s.inverse(p)) - p).norm(dim=1).max() < 1e-9
+    lo = par.grid.world(np.zeros(3))
+    hi = par.grid.world(par.grid.nxyz - 1)
+    v = VelocityField(2.0, 12.0, np.minimum(lo, hi), np.maximum(lo, hi), seed=5)
+    assert (v.forward(v.inverse(p)) - p).norm(dim=1).max() < 1e-9
+    rms = float((v.forward(p) - p).norm(dim=1).pow(2).mean().sqrt())
+    assert 1.0 < rms < 3.0  # stated over the box core; sampled here over the whole grid
+
+
+def test_truth_field_of_a_shift_is_minus_the_shift_in_voxels():
+    """Source acquired through T = +t: each base voxel's tissue is found at -t, so the
+    pull field is -t in voxels (x first, on the (z, y, x) grid)."""
+    g = Grid(np.diag([2.0, 2.0, 4.0, 1.0]), (6, 7, 8))
+    t = np.eye(4)
+    t[:3, 3] = [2.0, -4.0, 8.0]
+    f = truth_field(Affine(t), g)
+    for c, want in enumerate([-1.0, 2.0, -2.0]):
+        torch.testing.assert_close(f[c], torch.full(g.shape, want))
+
+
+def test_score_field_known_answers():
+    g = Grid(np.diag([2.0, 2.0, 2.0, 1.0]), (12, 12, 12))
+    rng = np.random.default_rng(1)
+    truth = torch.from_numpy(rng.normal(0, 1, (3, 12, 12, 12)).astype(np.float32))
+    mask = torch.zeros(g.shape, dtype=torch.bool)
+    mask[3:9, 3:9, 3:9] = True
+    exact = score_field(truth, truth, mask, g)
+    assert (
+        exact["epe_mean_mm"] == 0 and exact["recovered"] == 1 and exact["slope"] == pytest.approx(1)
+    )
+    assert score_field(torch.zeros_like(truth), truth, mask, g)["recovered"] == pytest.approx(0)
+    assert score_field(0.5 * truth, truth, mask, g)["slope"] == pytest.approx(0.5)
+
+
+def test_jacobian_of_a_uniform_expansion():
+    n = 10
+    z, y, x = torch.meshgrid(*(torch.arange(n, dtype=torch.float64),) * 3, indexing="ij")
+    field = 0.1 * torch.stack((x - 4.5, y - 4.5, z - 4.5)).float()
+    torch.testing.assert_close(
+        jacobian_det(field), torch.full((n, n, n), 1.1**3, dtype=torch.float64)
+    )
+
+
+def test_acquire_box_average_is_symmetric_and_zero_outside():
+    """Same grid, no move: every voxel is averaged over its box like any moved image is,
+    so a constant stays constant; past the parent's field of view it is zero."""
+    g = Grid(np.eye(4), (8, 8, 8))
+    out = acquire(torch.ones(g.shape), g, g, device=CPU)
+    torch.testing.assert_close(out[2:6, 2:6, 2:6], torch.ones(4, 4, 4))
+    far = Affine(rigid([0, 0, 0], [100.0, 0, 0], [0, 0, 0]))
+    assert acquire(torch.ones(g.shape), g, g, far, device=CPU).abs().max() == 0
+
+
+def test_cases_and_noise_replay_from_the_recipe():
+    axes = {"a": [1, 2, 3], "b": ["x", "y"]}
+    assert draw_cases(axes, 3, seed=4) == draw_cases(axes, 3, seed=4)
+    assert len(draw_cases(axes, None, seed=0)) == 6
+    assert case_seed("s", {"a": 1, "b": "x"}, 0) == case_seed("s", {"b": "x", "a": 1}, 0)
+    img = torch.zeros(4, 4, 4)
+    torch.testing.assert_close(add_noise(img, 0.1, 1.0, 9), add_noise(img, 0.1, 1.0, 9))
+
+
+def test_allineate_recovers_a_known_rigid_move():
+    """End to end through the CLI's own config: a 6-degree, 5 mm move of an oblique
+    phantom onto a coarser grid comes back to well under a voxel."""
+    from fastfuncstuff.synth.suites import run_arm
+
+    par = _parent()
+    p = dict(move="data", rot=6.0, shift=5.0, base_dxyz="1.5", src_dxyz="2", slab=1.0,
+             slab_offset=0.0, contrast="none", bias=0.0, noise=0.01, noise_kind="gaussian")  # fmt: skip
+    pair = build_allineate(par, p, seed=11, device=CPU)
+    m, _ = run_arm("allineate", "allineate", "-rigid", pair, CPU)
+    assert m["start_mean_mm"] > 4
+    assert m["err_p95_mm"] < 0.3

@@ -216,6 +216,7 @@ ffs_varpart = "fastfuncstuff.cli.varpart:main"
 ffs_benchmark = "fastfuncstuff.cli.benchmark:main"
 ffs_bigbench = "fastfuncstuff.cli.bigbench:main"
 ffs_profile = "fastfuncstuff.cli.profile:main"
+ffs_synthbench = "fastfuncstuff.cli.synthbench:main"
 # Shell completions & fork daemon
 ffs_completion = "fastfuncstuff.cli.completion:main"
 ffs_daemon = "fastfuncstuff.cli.daemon:main"
