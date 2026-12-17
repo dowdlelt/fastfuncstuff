@@ -1858,6 +1858,15 @@ def _syn_level(
             ufx, ufy, ufz = _apply_void_guard(ufx, ufy, ufz, guard, config.void_guard)
             umx, umy, umz = _apply_void_guard(umx, umy, umz, guard, config.void_guard)
 
+        # A locked axis is locked in the update itself. Zeroing only the forward halves
+        # afterwards leaves the compose rule's inverses -- which the update is composed
+        # onto, and which the saved warp and the warped image are made of -- free to move
+        # along it (a y-only EPI fit leaked 3 mm along x and z). A restricted update stays
+        # restricted through composing, smoothing and inverting.
+        if flags:
+            ufx, ufy, ufz = _apply_axis_flags(ufx, ufy, ufz, flags)
+            umx, umy, umz = _apply_axis_flags(umx, umy, umz, flags)
+
         # Normalize the update so the largest displacement step is grad_step.
         # sqrt after max: one scalar instead of a volume, and bit-identical
         # because IEEE sqrt is monotone and correctly rounded.

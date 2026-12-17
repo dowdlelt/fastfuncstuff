@@ -38,7 +38,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.1",  # 1.1.1: guard nuisance SVD on long censored passbands. 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
     "ffs_fitbasis": "2.0.0",  # 2.0.0: fractional ridge rank fix
-    "ffs_formwarp": "2.0.3",  # 2.0.3: help steers EPI-to-anat to ngf/mind, warns on -metric lpc (measured runaway); 2.0.2: support masks and SynConfig built by shared helpers (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: exclude nonpositive local variances from LNCC
+    "ffs_formwarp": "2.0.4",  # 2.0.4: -noXdis/-noYdis/-noZdis hold for the inverse halves and the saved warp (they leaked under the compose rule); 2.0.3: help steers EPI-to-anat to ngf/mind, warns on -metric lpc (measured runaway); 2.0.2: support masks and SynConfig built by shared helpers (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: exclude nonpositive local variances from LNCC
     "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.1",  # 1.0.1: fused cluster and ETAC nulls
     "ffs_hrfopt": "2.0.2",  # 2.0.2: LORO -metric corr/corr2 scored as COD
@@ -58,7 +58,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_motsim": "1.0.0",
     "ffs_nordic": "1.0.4",  # 1.0.4: real float32 magnitude path, tile-factored g-factor Gram (r=0.9999981); 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
     "ffs_nwarp": "1.0.2",  # 1.0.2: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 1.0.1: cached interior-tap slopes in the tissue-following sampler
-    "ffs_optiwarp": "2.0.2",  # 2.0.2: support masks built by the shared warp_support (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: -allineate uses the 3.0 search
+    "ffs_optiwarp": "2.0.3",  # 2.0.3: its formwarp pass honours -noXdis etc. in every field; 2.0.2: support masks built by the shared warp_support (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: -allineate uses the 3.0 search
     "ffs_otalign": "1.0.0",
     "ffs_pathfinder": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_pcpatch": "1.0.0",
