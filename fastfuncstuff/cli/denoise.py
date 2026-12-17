@@ -293,6 +293,10 @@ Notes:
     # quiet vertices together, and every location is cleaned by them.
     add_paired_surface_args(required)
     required.add_argument(
+        "-selection_spec",
+        help="Read task onsets, drift and nuisance from a design TOML before component selection. Excludes the denoise output columns.",
+    )
+    required.add_argument(
         "-onsets",
         nargs="+",
         required=False,
@@ -2095,6 +2099,10 @@ def main():
         sys.exit(0)
 
     args = parser.parse_args()
+    if args.selection_spec:
+        from fastfuncstuff.cli.design_spec import apply_selection_spec
+
+        apply_selection_spec(args)
     _resolve_component_count(args)
 
     requested_prefix = args.prefix
@@ -2678,7 +2686,7 @@ def main():
             run_duration = run_length * args.tr
             polort = auto_polort(run_duration, formula="afni")
         else:
-            polort = args.polort
+            polort = args.polort[run_idx] if isinstance(args.polort, list) else args.polort
 
         if polort >= 0:
             poly = construct_polynomial_matrix(run_length, polort, device=device)
@@ -2700,26 +2708,16 @@ def main():
         trim=trim,
     )
     if nuisance_blocks_user:
-        for run_idx in range(n_runs):
-            start_tp = run_starts[run_idx]
-            end_tp = run_starts[run_idx + 1] if run_idx < n_runs - 1 else n_timepoints
-            run_length = end_tp - start_tp
-            for block in nuisance_blocks_user:
-                if block.n_columns == 0:
-                    continue
-                m = block.get_run(run_idx, run_length).copy()
-                col_mean = m.mean(axis=0, keepdims=True)
-                if np.max(np.abs(col_mean)) > 1e-4:
-                    m = m - col_mean
-                m_t = torch.from_numpy(m).to(
-                    device=device,
-                    dtype=nuisance_per_run[run_idx].dtype,
-                )
-                nuisance_per_run[run_idx] = torch.cat(
-                    [nuisance_per_run[run_idx], m_t],
-                    dim=1,
-                )
-            max_nuisance_cols = max(max_nuisance_cols, nuisance_per_run[run_idx].shape[1])
+        from fastfuncstuff.cli_utils import assemble_per_run_nuisance
+
+        nuisance_per_run = assemble_per_run_nuisance(
+            nuisance_blocks_user,
+            run_starts,
+            n_timepoints,
+            [poly.shape[1] - 1 for poly in poly_per_run],
+            device,
+        ).per_run
+        max_nuisance_cols = max(x.shape[1] for x in nuisance_per_run)
 
     # Counted off the matrix, not off the blocks: a -ortvec_run block contributes
     # its columns to one run, so summing the blocks would report them per run.
@@ -4128,6 +4126,14 @@ def main():
             nifti_header=nifti_header,
         )
 
+    if args.selection_spec:
+        from fastfuncstuff.design.spec import write_component_regressors
+
+        for i, pcs in enumerate(results.noise_pcs_per_run, 1):
+            values = pcs[:, : results.optimal_n_components]
+            if torch.is_tensor(values):
+                values = values.cpu().numpy()
+            write_component_regressors(f"{args.prefix}_run{i:02d}_selected.1D", values)
     if design_plot_path is not None:
         output_files["final_design_matrix_plot"] = design_plot_path
 
@@ -4178,7 +4184,7 @@ def main():
         print()
         print("Fitting initial model (no denoising)...")
 
-        from fastfuncstuff.glm.core import fit_glm
+        from fastfuncstuff.glm.core import drop_zero_columns, fit_glm
 
         # need_model_fits is forced False above when designs_by_hrf is not None,
         # so task_design (the mutually-exclusive alternative) is set here.
@@ -4195,7 +4201,8 @@ def main():
             padded[current_tp : current_tp + run_length, :] = run_nuisance
             nuisance_padded_list.append(padded)
             current_tp += run_length
-        nuisance_concat = torch.cat(nuisance_padded_list, dim=1)
+        # A short run's padding to the widest run's width is zero in every row.
+        nuisance_concat = drop_zero_columns(torch.cat(nuisance_padded_list, dim=1))
 
         # Full design for initial fit
         full_design_initial = torch.cat([task_design, nuisance_concat], dim=1)
@@ -4206,6 +4213,7 @@ def main():
             data=data,
             design=task_design,
             tr=args.tr,
+            max_poly_degree=-1,  # the per-run nuisance already carries the drift
             extra_regressors=nuisance_concat,
             want_residuals=True,  # Need residuals for SNR
             chunk_size=chunk_size,  # CPU: all voxels, GPU: auto-detect
@@ -4272,6 +4280,7 @@ def main():
                 nuisance_with_pcs = pc_concat
         else:
             nuisance_with_pcs = nuisance_concat
+        nuisance_with_pcs = drop_zero_columns(nuisance_with_pcs)
 
         full_design_final = torch.cat([task_design, nuisance_with_pcs], dim=1)
         n_total_regs_final = full_design_final.shape[1]
@@ -4280,6 +4289,7 @@ def main():
             data=data,
             design=task_design,
             tr=args.tr,
+            max_poly_degree=-1,  # the per-run nuisance already carries the drift
             extra_regressors=nuisance_with_pcs,
             want_residuals=True,  # Need residuals for SNR
             chunk_size=chunk_size,  # CPU: all voxels, GPU: auto-detect

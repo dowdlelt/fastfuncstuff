@@ -2707,14 +2707,26 @@ def assemble_per_run_nuisance(
         for run_idx in range(n_runs):
             end = run_starts[run_idx + 1] if run_idx < n_runs - 1 else n_timepoints
             run_length = end - run_starts[run_idx]
-            m = block.get_run(run_idx, run_length).copy()
+            # The downstream block diagonal already pads each run. Adding
+            # other runs' columns here creates all-zero regressors in every fold.
+            m = (
+                block.transformed_run(run_idx)
+                if block.block_diagonal
+                else block.get_run(run_idx, run_length)
+            )
+            if m is None or m.shape[1] == 0:
+                continue
+            if len(m) != run_length:
+                raise ValueError(
+                    f"{block.label} run {run_idx + 1}: expected {run_length} rows, got {len(m)}"
+                )
             col_mean = m.mean(axis=0, keepdims=True)
             if np.max(np.abs(col_mean)) > 1e-4:
                 block_demeaned_any_run = True
                 m = m - col_mean
             m_t = torch.from_numpy(m).to(device=device, dtype=per_run_t[run_idx].dtype)
             per_run_t[run_idx] = torch.cat([per_run_t[run_idx], m_t], dim=1)
-            per_run_names[run_idx].extend(block_col_names)
+            per_run_names[run_idx].extend(block_col_names[: m.shape[1]])
         if block_demeaned_any_run and verbose:
             print(
                 f"  Demeaned nuisance block {block.label!r} per-run (was not zero-mean as supplied)"

@@ -98,10 +98,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     g = p.add_argument_group("inputs & scope")
+    g.add_argument(
+        "-config",
+        metavar="PROJECT.toml",
+        help="Project defaults using CLI flag names without the dash. Explicit CLI values win.",
+    )
     g.add_argument("-bids_dir", "-bids-dir", required=True, help="validated BIDS root")
     g.add_argument("-subject", required=True, help="subject id (e.g. 001 or sub-001)")
-    g.add_argument("-session", nargs="+", help="restrict to these sessions (labels or ses-*)")
+    g.add_argument(
+        "-session", "-ses", nargs="+", help="restrict to these sessions (labels or ses-*)"
+    )
     g.add_argument("-task", nargs="+", help="restrict to these tasks")
+    g.add_argument(
+        "-show_plan",
+        nargs="?",
+        const="overview",
+        choices=["overview", "registration", "analysis"],
+        help="Preview the resolved plan without writing a script or processing data.",
+    )
+    g.add_argument(
+        "-save_plan",
+        metavar="FILE",
+        help="Export the resolved plan to JSON, SVG or standalone HTML. Combine with -show_plan for preview only.",
+    )
     g.add_argument("-out", help="output script path (default: proc_sub-<id>.sh)")
     g.add_argument("-work_dir", "-work-dir", help="working dir baked into the script (OUT)")
     g.add_argument(
@@ -116,9 +135,27 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument(
         "-recipe",
         choices=sorted(config.RECIPES),
-        help="bare_bones | simple[_linear] | simple_nonlin | complete | extreme",
+        default="standard",
+        help="minimal | standard | thorough | extreme, or a legacy preset",
     )
 
+    for key in ("locomoco", "anat_nonlin", "xrun_nonlin", "xfmap_nonlin", "xses_nonlin"):
+        g.add_argument(
+            "-no_" + key,
+            dest=key,
+            action="store_false",
+            default=None,
+            help=f"Disable {key} even when requested by the recipe.",
+        )
+    for key in ("anat", "distortion", "glm"):
+        flag = "go_to_anat" if key == "anat" else "do_" + key
+        g.add_argument(
+            "-" + flag,
+            dest="no_" + key,
+            action="store_false",
+            default=None,
+            help=f"Enable {key} even for minimal processing.",
+        )
     g = p.add_argument_group("anatomical & reference space")
     g.add_argument(
         "-anat",
@@ -208,7 +245,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-anat_nonlin_method",
         "-anat-nonlin-method",
         choices=["segment", "register"],
-        default="segment",
+        default=None,
         help="segment (default): ffs_segment's PE-axis warp, driven by a tissue "
         "template (needs -tpm or -suma). register: the anat anchor registered to the "
         "anat by the -anat_nl_backend engine (default -nl_backend), in the anchor's "
@@ -878,6 +915,66 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g.add_argument("-no_locomoco_events", action="store_true", help=argparse.SUPPRESS)
 
+    g = p.add_argument_group("Task model selection")
+    g.add_argument(
+        "-hrfopt",
+        action="store_true",
+        help="Estimate per-voxel HRFs before the volume GLM. One run uses full-data selection.",
+    )
+    g.add_argument("-hrfopt_opts", default="", help="Additional ffs_hrfopt settings.")
+    g.add_argument(
+        "-denoise",
+        action="store_true",
+        help="Select noise PCs by cross-validation for tasks with at least two runs per family.",
+    )
+    g.add_argument("-denoise_opts", default="", help="Additional ffs_denoise settings.")
+    g = p.add_argument_group("Resting-state analysis")
+    g.add_argument(
+        "-rest_analysis",
+        nargs="+",
+        choices=["fc", "ica"],
+        help="Run FC and/or spatial ICA on resting tasks, independently of event GLMs.",
+    )
+    g.add_argument(
+        "-rest_tasks",
+        nargs="+",
+        default=["rest", "resting"],
+        help="Task labels routed to resting analyses (case insensitive).",
+    )
+    g.add_argument("-fc_atlas", nargs="+", help="Atlas or ROI masks on the final grid for ffs_fc.")
+    g.add_argument(
+        "-fc_seed_1D",
+        dest="fc_seed_1d",
+        nargs="+",
+        help="External seed series for ffs_fc. Seed alone requests whole-brain z maps.",
+    )
+    g.add_argument("-fc_opts", default="", help="Additional ffs_fc options.")
+    g.add_argument(
+        "-ica_blur",
+        type=float,
+        help="Spatial ICA smoothing FWHM in mm. Independent of GLM smoothing.",
+    )
+    g.add_argument(
+        "-ica_opts", default="", help="Additional ffs_ica options. Default ICA is run-wise."
+    )
+    g = p.add_argument_group("Multi-echo ICA")
+    g.add_argument(
+        "-micare",
+        action="store_true",
+        help="Classify multi-echo components after resampling. Save rejected time courses per run.",
+    )
+    g.add_argument(
+        "-micare_mode",
+        choices=["regressors", "clean"],
+        default="regressors",
+        help="Fit rejected components in the model or use MICARE's cleaned volume series.",
+    )
+    g.add_argument(
+        "-micare_opts",
+        default="",
+        help="Additional ffs_micare settings, e.g. '-tree minimal -seed 42'.",
+    )
+
     g = p.add_argument_group("cross-run / fmap / session alignment")
     g.add_argument(
         "-no_distortion",
@@ -1034,10 +1131,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="nuisance regressor sources for the GLM, by name ("
         + " | ".join(config.GLM_ORTVEC)
         + "). Each becomes one [[nuisance]] block in the design TOML. Pass names "
-        "to select exactly those; pass the flag with no names for the default "
+        "to select exactly those, or none to clear the set. Pass the flag with no names for the default "
         "set (" + " ".join(config.DEFAULT_GLM_ORTVEC) + "). A source whose stage "
         "is not in the pipeline is dropped (with a warning if you named it).",
     )
+    for edit in ("add", "remove"):
+        g.add_argument(
+            "-glm_ortvec_" + edit,
+            nargs="+",
+            action="extend",
+            choices=sorted(config.GLM_ORTVEC),
+            default=[],
+            help=f"{edit.capitalize()} nuisance sources after selection.",
+        )
     g.add_argument(
         "-glm_stim_vec",
         "-glm-stim-vec",
@@ -1365,8 +1471,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=_fmt_suffix,
         default=None,
         metavar="EXT",
-        help=f"compression for working intermediates → FMT (default: nii{config.DEFAULT_FMT}). "
-        "These are read many times, so .zst is fast; use nii.gz for portability.",
+        help=f"compression for working, final and GLM images (default: nii{config.DEFAULT_FMT}). "
+        "Override individual outputs with -final_format and -glm_format.",
     )
     g.add_argument(
         "-final_format",
@@ -1391,6 +1497,7 @@ def build_parser() -> argparse.ArgumentParser:
     for key in config.STAGE_OPT_KEYS:
         dashed = key.replace("_", "-")
         g.add_argument(f"-{key}_opts", f"-{dashed}-opts", metavar="STR", help=_opt_help(key))
+    p.set_defaults(no_anat=None, no_distortion=None)
     return p
 
 
@@ -1582,8 +1689,38 @@ def _multiecho_errors(opt: Options, subject) -> list[str]:
     The stages below were written for one series per run."""
     me = [r for s in subject.sessions for r in s.bold_runs if r.is_multiecho]
     if not me:
-        return []
+        return ["-micare needs multi-echo input"] if opt.micare else []
     errs = []
+    if opt.micare:
+        if any(r.n_echoes < 3 for r in me):
+            errs.append("-micare needs at least three echoes per multi-echo run")
+        if opt.micare_mode == "clean" and (opt.surface_glm or opt.phasereg):
+            errs.append(
+                "MICARE clean mode produces volume inputs only. Use regressors mode for surface or phase regression fits."
+            )
+        if opt.micare_mode == "clean" and "micare" in opt.glm_ortvec:
+            errs.append("Cannot regress MICARE components again after cleaning")
+        if opt.micare_opts:
+            errs += optcheck.check_opts("micare", opt.micare_opts, module="micare")
+            blocked = {
+                "-input",
+                "-d",
+                "-tes",
+                "-e",
+                "-device",
+                "-prefix",
+                "-out_dir",
+                "-out_ext",
+                "-dummy_scans",
+            }
+            if any(
+                x.split("=")[0].replace("-", "_").lstrip("_") in {k[1:] for k in blocked}
+                for x in shlex.split(opt.micare_opts)
+                if x.startswith("-")
+            ):
+                errs.append(
+                    "-micare_opts cannot override pipeline inputs, outputs, device or trimming"
+                )
     no_te = [f"{r.task} run {r.run or '-'}" for r in me if len(r.echo_tes) != r.n_echoes]
     if no_te:
         errs.append(
@@ -1729,6 +1866,30 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
     errors: list[str] = []
     warnings: list[str] = []
 
+    if "fc" in opt.rest_analysis and not (opt.fc_atlas or opt.fc_seed_1d):
+        errors.append("-rest_analysis fc needs -fc_atlas or -fc_seed_1d")
+    for path in opt.fc_atlas + opt.fc_seed_1d:
+        if not Path(path).is_file():
+            errors.append(f"FC input missing: {path}")
+    if opt.ica_blur is not None and opt.ica_blur <= 0:
+        errors.append("-ica_blur must be positive")
+    if (opt.hrfopt or opt.denoise) and (not opt.run_glm or opt.glm_stim_vec):
+        errors.append("Task model selection needs an event GLM without continuous stimulus vectors")
+    if opt.denoise and (opt.glm_drop_first or opt.glm_drop_last):
+        errors.append(
+            "Denoise PCs need the full run grid. Specify trimming before preprocessing or disable GLM trimming."
+        )
+    for key in [
+        *opt.rest_analysis,
+        *(["hrfopt"] if opt.hrfopt else []),
+        *(["denoise"] if opt.denoise else []),
+    ]:
+        extra = getattr(opt, key + "_opts")
+        errors.extend(optcheck.check_opts(key, extra, module=key))
+        if any(
+            s.split("=")[0] in ("-input", "-prefix", "-device", "-cpu") for s in shlex.split(extra)
+        ):
+            errors.append(f"-{key}_opts cannot override inputs, prefix or device")
     # Typo in an override: catch it now, not when the script reaches that stage.
     # A nonlinear stage is checked against the engine that will actually run it.
     nl_module = {
@@ -2055,7 +2216,7 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
             "-ref_file given without -ref_transforms/-ref_file_anat: the reference is assumed to "
             "already be in anat space."
         )
-    if opt.anat_source != "grandmean":
+    if opt.anat_source != "grandmean" and opt.anat_source != "auto":
         if not opt.go_to_anat:
             warnings.append("-anat_source is ignored with -no_anat (there is no anat step).")
         elif opt.has_grand_ref:
@@ -2086,7 +2247,7 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
         elif not any(s.fmaps for s in subject.sessions) or not opt.distortion or opt.medic:
             warnings.append(
                 f"-anat_source {opt.anat_source} needs fieldmaps; falling back to grandmean "
-                "(ffs_segment is what recovers the distortion in that case)."
+                "for the anatomical reference."
             )
     # A bad -motsim spec is a typo, and the script it would write runs for hours
     # before ffs_moco rejects it.
@@ -2112,7 +2273,11 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
         errors.append("-censor_motion: the limit must be >= 0.")
     if opt.censor_outliers is not None and not 0.0 <= opt.censor_outliers <= 1.0:
         errors.append("-censor_outliers: the fraction must be in [0, 1].")
-    if (opt.censor_motion is not None or opt.censor_outliers is not None) and not opt.run_glm:
+    if (
+        (opt.censor_motion is not None or opt.censor_outliers is not None)
+        and not opt.run_glm
+        and "fc" not in opt.rest_analysis
+    ):
         warnings.append(
             "censoring is on but the GLM is not: the per-run censor files are written "
             "in stage02 and nothing in this script uses them."
@@ -2121,7 +2286,7 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
     # A regressor named explicitly but not produced by this pipeline is a real
     # mismatch worth saying out loud; the same entry coming from the default set
     # is dropped silently (config.GLM_ORTVEC[...]["requires"]).
-    for name in args.glm_ortvec or []:
+    for name in [*(args.glm_ortvec or []), *args.glm_ortvec_add]:
         entry = config.GLM_ORTVEC.get(name, {})
         req = entry.get("requires")
         if req and not getattr(opt, req, False):
@@ -2324,14 +2489,13 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
             missing = [r for r, ev in pairs if ev is None]
             if len(missing) == len(pairs):
                 warnings.append(
-                    f"no events found for task '{task}' (BIDS or -events). The GLM stage will "
-                    "fail for it unless you pass -events; preprocessing (stages 0–10) is unaffected."
+                    f"no events found for task '{task}' (BIDS or -events). Skipping the "
+                    "GLM for it. Preprocessing is unaffected."
                 )
             elif missing:
                 names = ", ".join(f"run-{r.run or '?'}" for r in missing)
-                warnings.append(
-                    f"task '{task}': events found for some runs but not {names}. The GLM stage "
-                    "will use what was found — check that this is what you want."
+                errors.append(
+                    f"task '{task}': missing events for {names}. Supply events for every run or use -no_glm."
                 )
     return errors, warnings
 
@@ -2343,16 +2507,33 @@ def _resolve_glm_ortvec(args, recipe: dict) -> list[str]:
     exactly those. Unset falls back to the recipe. Unknown names are a hard
     error here rather than an empty glob buried in the script.
     """
-    if args.glm_ortvec is None:
-        names = list(recipe.get("glm_ortvec", []))
-    elif args.glm_ortvec == []:
-        names = list(config.DEFAULT_GLM_ORTVEC)
+    if args.glm_ortvec:
+        names = [] if args.glm_ortvec == ["none"] else list(args.glm_ortvec)
     else:
-        names = list(args.glm_ortvec)
-    # A set nobody spelled out is a default, and the default with -motsim on is
-    # MotSim in place of the parameters it was derived from.
-    if args.motsim is not None and not args.glm_ortvec:
-        names = config.apply_motsim_default(names)
+        names = list(
+            recipe.get("glm_ortvec", []) if args.glm_ortvec is None else config.DEFAULT_GLM_ORTVEC
+        )
+        if args.recipe in config.ADAPTIVE_RECIPES:
+            names = [name for name in names if name not in ("locomoco", "physio")]
+            locomoco = args.locomoco if args.locomoco is not None else recipe.get("locomoco")
+            if locomoco:
+                names.append("locomoco")
+            if args.physio and args.physio_mode != "clean":
+                names.append("physio")
+        if args.denoise:
+            names.append("denoise")
+        if args.micare and args.micare_mode == "regressors":
+            names.append("micare")
+        if args.motsim is not None:
+            names = config.apply_motsim_default(names)
+    overlap = set(args.glm_ortvec_add).intersection(args.glm_ortvec_remove)
+    if overlap:
+        raise SystemExit(
+            "Cannot both add and remove nuisance sources: " + ", ".join(sorted(overlap))
+        )
+    names = [
+        n for n in dict.fromkeys(names + args.glm_ortvec_add) if n not in args.glm_ortvec_remove
+    ]
     unknown = [n for n in names if n not in config.GLM_ORTVEC]
     if unknown:
         raise SystemExit(
@@ -2962,7 +3143,7 @@ _PATH_ARGS = (
     "ref_anat_inv2",
     "ref_anat_inv1",
 )
-_PATH_LIST_ARGS = ("anat", "ref_transforms", "events")
+_PATH_LIST_ARGS = ("anat", "ref_transforms", "events", "fc_atlas", "fc_seed_1d")
 
 
 def _absolutize_inputs(args) -> None:
@@ -2988,7 +3169,7 @@ def _absolutize_inputs(args) -> None:
 
 def _opt_flag_spellings() -> set[str]:
     """Both spellings of every ``-*_opts`` flag (stage overrides plus -glm_opts)."""
-    keys = (*config.STAGE_OPT_KEYS, "glm")
+    keys = (*config.STAGE_OPT_KEYS, "glm", "micare", "fc", "ica", "hrfopt", "denoise")
     return {f"-{k}_opts" for k in keys} | {f"-{k.replace('_', '-')}-opts" for k in keys}
 
 
@@ -3045,7 +3226,15 @@ def _glue_opt_values(argv: list[str]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = sys.argv[1:] if argv is None else argv
-    args = build_parser().parse_args(_glue_opt_values(raw_argv))
+    from fastfuncstuff.autoproc.project import project_args
+
+    parser = build_parser()
+    effective_argv = project_args(
+        parser,
+        _glue_opt_values(raw_argv),
+        _PATH_ARGS + _PATH_LIST_ARGS + ("work_dir", "out", "spm_tpm", "slicetiming", "tissue"),
+    )
+    args = parser.parse_args(effective_argv)
     _absolutize_inputs(args)
     recipe = config.RECIPES.get(args.recipe, {}) if args.recipe else {}
 
@@ -3055,20 +3244,10 @@ def main(argv: list[str] | None = None) -> int:
     def eff(argval, field, default=False):
         return argval if argval is not None else rget(field, default)
 
-    # Backend first, opt strings second: an unset -<stage>_nl_opts means "whatever
-    # this backend's baseline is", which is not knowable until the backend is. An
-    # explicit override still wins, so a user who passes both gets what they typed
-    # even where the two disagree.
     nl_backends = _resolve_nl_backends(args)
-    for key in config.NL_STAGE_KEYS:
-        if getattr(args, f"{key}_opts", None) is None:
-            config.DEFAULT_OPTS[key] = config.nl_stage_opts(nl_backends[f"{key}_backend"], key)
-
-    # per-stage opt overrides mutate the shared defaults for this run.
-    for key in config.STAGE_OPT_KEYS:
-        val = getattr(args, f"{key}_opts", None)
-        if val is not None:
-            config.DEFAULT_OPTS[key] = val
+    overrides = {
+        k: v for k in config.STAGE_OPT_KEYS if (v := getattr(args, k + "_opts")) is not None
+    }
 
     subject = scan_subject(
         args.bids_dir,
@@ -3113,8 +3292,22 @@ def main(argv: list[str] | None = None) -> int:
     if ref_note:
         print(ref_note, file=sys.stderr)
 
-    go_to_anat = False if args.no_anat else rget("go_to_anat", True)
-    anat_nonlin = eff(args.anat_nonlin, "anat_nonlin")
+    adaptive = args.recipe in config.ADAPTIVE_RECIPES
+    borrowed = bool(args.ref_file or args.grand_reference)
+    go_to_anat = rget("go_to_anat", True) if args.no_anat is None else not args.no_anat
+    if adaptive and args.no_anat is None and not (anat_path or borrowed):
+        if go_to_anat:
+            print("No anatomy found. Using EPI space.", file=sys.stderr)
+        go_to_anat = False
+    if args.anat_nonlin and not go_to_anat:
+        raise SystemExit("-anat_nonlin needs an anatomical target")
+    anat_nonlin = (
+        go_to_anat
+        and eff(args.anat_nonlin, "anat_nonlin")
+        and not (adaptive and borrowed and args.anat_nonlin is None)
+    )
+    automatic_method = args.anat_nonlin_method is None
+    args.anat_nonlin_method = args.anat_nonlin_method or "segment"
     mni_backend, mni_template = _resolve_mni(args)
     if args.do_mni:
         # The template and the engine are both resolved rather than typed by the
@@ -3142,8 +3335,30 @@ def main(argv: list[str] | None = None) -> int:
         fs_anat=fs_staged,
     )
 
+    if adaptive and anat_nonlin and automatic_method and not tpm and not borrowed:
+        args.anat_nonlin_method = "register"
+        print(
+            "No tissue priors. Using registration for nonlinear anatomical alignment.",
+            file=sys.stderr,
+        )
+
     opt = Options(
         recipe=args.recipe,
+        stage_overrides=overrides,
+        rest_analysis=list(dict.fromkeys(args.rest_analysis or [])),
+        rest_tasks=args.rest_tasks,
+        fc_atlas=args.fc_atlas or [],
+        fc_seed_1d=args.fc_seed_1d or [],
+        fc_opts=args.fc_opts,
+        ica_opts=args.ica_opts,
+        ica_blur=args.ica_blur,
+        hrfopt=args.hrfopt,
+        hrfopt_opts=args.hrfopt_opts,
+        denoise=args.denoise,
+        denoise_opts=args.denoise_opts,
+        micare=args.micare,
+        micare_mode=args.micare_mode,
+        micare_opts=args.micare_opts,
         want_nordic=eff(args.want_nordic, "want_nordic"),
         physio=eff(args.physio, "physio"),
         physio_mode=eff(args.physio_mode, "physio_mode", "nuisance"),
@@ -3171,7 +3386,9 @@ def main(argv: list[str] | None = None) -> int:
         tzero=float(args.tzero if args.tzero is not None else rget("tzero", 0.0)),
         slicetiming_file=args.slicetiming,
         tr=args.tr,
-        distortion=(False if args.no_distortion else rget("distortion", True)),
+        distortion=(
+            rget("distortion", True) if args.no_distortion is None else not args.no_distortion
+        ),
         run_glm=(False if args.no_glm else rget("run_glm", True)),
         glm_ortvec=_resolve_glm_ortvec(args, recipe),
         glm_stim_vec=[(lbl, path) for lbl, path in (args.glm_stim_vec or [])],
@@ -3278,7 +3495,7 @@ def main(argv: list[str] | None = None) -> int:
     opt.use_daemon = bool(args.use_daemon)
     # Output formats: keep the Options (config) default unless the user set one.
     if args.fmt is not None:
-        opt.fmt = args.fmt
+        opt.fmt = opt.final_fmt = opt.glm_fmt = args.fmt
     if args.final_fmt is not None:
         opt.final_fmt = args.final_fmt
     if args.glm_fmt is not None:
@@ -3312,14 +3529,47 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ffs_autoproc: {exc}\nnothing written.", file=sys.stderr)
         return 1
     _report_families(plan)
+    if opt.rest_analysis:
+        from fastfuncstuff.autoproc.glm import rest_target, runs_by_task
 
+        if not any(rest_target(opt, prs) for prs in runs_by_task(plan).values()):
+            print(
+                "No selected task matches -rest_tasks. No resting analyses will run.",
+                file=sys.stderr,
+            )
+
+    if args.show_plan or args.save_plan or opt.qc:
+        import json
+
+        from fastfuncstuff.autoproc import figure, report
+
+        if args.show_plan and args.exec:
+            raise SystemExit("-show_plan is read-only and cannot be combined with -exec")
+        try:
+            details = report.describe(plan, args.bids_dir, work_dir)
+        except (ValueError, OSError) as exc:
+            raise SystemExit(f"Cannot resolve processing plan: {exc}") from exc
+        if args.save_plan:
+            dest = Path(args.save_plan)
+            if dest.suffix == ".json":
+                content = json.dumps(details, indent=2)
+            elif dest.suffix == ".svg":
+                content = figure.svg(details)
+            elif dest.suffix == ".html":
+                content = figure.page(details)
+            else:
+                raise SystemExit("-save_plan needs a .json, .svg or .html filename")
+            dest.write_text(content + "\n")
+        if args.show_plan:
+            print(report.summary(details, args.show_plan))
+            return 0
     out_path = Path(args.out or f"proc_sub-{subject.subject}.sh")
     script = write_script(
         plan,
         work_dir,
         bids_root=args.bids_dir,
         script_stem=out_path.stem,
-        invocation=shlex.join(["ffs_autoproc", *raw_argv]),
+        invocation=shlex.join(["ffs_autoproc", *effective_argv]),
     )
 
     out_path.write_text(script)
@@ -3360,6 +3610,13 @@ def main(argv: list[str] | None = None) -> int:
     n_stim = len(list((Path(work_dir) / STIMULI_DIR).glob("*.tsv")))
     if n_stim:
         print(f"  {n_stim} events TSV(s) copied to {STIMULI_DIR}/ (what the specs name)")
+    if opt.qc:
+        for family in details["families"]:
+            qc_dir = Path(work_dir) / family["folder"] / "qc"
+            qc_dir.mkdir(parents=True, exist_ok=True)
+            (qc_dir / "autoproc_plan.html").write_text(
+                figure.page({**details, "families": [family]})
+            )
     log_path = out_path.with_suffix(".log")
     run_cmd = f"bash {shlex.quote(str(out_path))} 2>&1 | tee {shlex.quote(str(log_path))}"
     if not args.exec:

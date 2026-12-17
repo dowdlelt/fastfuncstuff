@@ -32,15 +32,15 @@ STAGE_TOOL: dict[str, str] = {
     "xrun": "allineate",
     "xrun_moco": "moco",
     "xfam": "allineate",
-    "xfam_nl": "formwarp",
+    "xfam_nl": "optiwarp",
     # The nonlinear stages' engine is a runtime choice; this is only the default
     # (see cli/autoproc.py, which passes the resolved one).
-    "xrun_nl": "formwarp",
+    "xrun_nl": "optiwarp",
     "xfmap": "allineate",
-    "xfmap_nl": "formwarp",
+    "xfmap_nl": "optiwarp",
     "xses": "allineate",
-    "xses_nl": "formwarp",
-    "anat_nl": "formwarp",
+    "xses_nl": "optiwarp",
+    "anat_nl": "optiwarp",
     "anat": "allineate",
     "anat_avg": "allineate",
     "presurf": "util_presurf",
@@ -54,7 +54,7 @@ STAGE_TOOL: dict[str, str] = {
     "ref_anat": "allineate",
     "ref_anat_seg": "segment",
     # The engine is a runtime choice (-ref_anat_nl_backend); this is only the default.
-    "ref_anat_nl": "formwarp",
+    "ref_anat_nl": "optiwarp",
     "nwarp": "nwarp",
     "glm": "reml",
 }

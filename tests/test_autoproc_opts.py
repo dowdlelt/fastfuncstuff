@@ -433,3 +433,97 @@ def test_default_device_is_cuda_only_where_a_card_exists(monkeypatch):
     assert config.default_device() == "auto"
     monkeypatch.setattr(config, "DEFAULT_DEVICE", "auto")  # the Mac default stands
     assert config.default_device() == "auto"
+
+
+def test_show_plan_is_read_only(tmp_path, capsys):
+    import json
+
+    from fastfuncstuff.cli.autoproc import main
+
+    out = tmp_path / "proc.sh"
+    work = tmp_path / "results"
+    dest = tmp_path / "preview.json"
+    assert (
+        main(
+            [
+                "-bids_dir",
+                str(_minimal_bids(tmp_path)),
+                "-subject",
+                "Y",
+                "-recipe",
+                "bare_bones",
+                "-device",
+                "cpu",
+                "-show_plan",
+                "-save_plan",
+                str(dest),
+                "-work_dir",
+                str(work),
+                "-out",
+                str(out),
+                "-motsim",
+                "-glm_ortvec",
+                "motion",
+            ]
+        )
+        == 0
+    )
+    family = json.loads(dest.read_text())["families"][0]
+    assert family["runs"][0]["transforms"] == ["moco"]
+    assert family["models"][0]["sources"]["motsim"] == "saved for inspection"
+    assert "skipped (no events)" in capsys.readouterr().out
+    assert not work.exists() and not out.exists()
+
+
+def test_plan_figures_use_resolved_chain_and_escape_labels():
+    from xml.etree import ElementTree
+
+    from fastfuncstuff.autoproc import figure, report
+
+    plan = build_plan(_subject(), Options(go_to_anat=False, locomoco=True, device="cpu"))
+    details = report.describe(plan, "/bids", "project & analysis")
+    details["subject"] = "subject <example>"
+    root = ElementTree.fromstring(figure.svg(details))
+    assert "Rigid + locomoco" in "".join(root.itertext())
+    page = figure.page(details)
+    assert "project &amp; analysis" in page and "subject &lt;example&gt;" in page
+    assert "stage02.moco." in page
+
+
+def test_project_cli_wins_and_run_defaults_do_not_leak(tmp_path):
+    import json
+
+    from fastfuncstuff.cli.autoproc import main
+
+    _minimal_bids(tmp_path)
+    project = tmp_path / "study.toml"
+    project.write_text(
+        'bids_dir = "."\nrecipe = "extreme"\nfinal_format = "gz"\nmoco_opts = "-twopass"\nlocomoco = false\nsession = ["02"]\n'
+    )
+    dest = tmp_path / "preview.json"
+    assert (
+        main(
+            [
+                "-config",
+                str(project),
+                "-subject",
+                "Y",
+                "-ses",
+                "01",
+                "-device",
+                "cpu",
+                "-show_plan",
+                "-save_plan",
+                str(dest),
+                "-format",
+                "zst",
+            ]
+        )
+        == 0
+    )
+    data = json.loads(dest.read_text())
+    assert data["formats"] == ["nii.zst"] * 3
+    assert data["recipe"] == "extreme"
+    assert data["families"][0]["runs"][0]["transforms"] == ["moco"]
+    assert data["stage_options"]["moco"] == "-twopass"
+    assert "-cost wls" in config.DEFAULT_OPTS["moco"]

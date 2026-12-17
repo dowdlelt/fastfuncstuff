@@ -1386,3 +1386,82 @@ class TestGLMNumericalStability:
         assert not torch.any(torch.isnan(results.betas))
         assert results.r2.min() >= 0
         assert results.r2.max() <= 1
+
+
+def _ols_task_stats(X, y):
+    """Reference beta and t of column 0 for a full-rank design.
+
+    Callers compare at rtol 1e-6: fit_glm agrees to ~1e-8 in float64, and the bugs
+    these tests guard against were off by 1e-2 or more.
+    """
+    b = np.linalg.lstsq(X, y, rcond=None)[0]
+    r = y - X @ b
+    s2 = r @ r / (len(y) - X.shape[1])
+    return b[0], b[0] / np.sqrt(s2 * np.linalg.inv(X.T @ X)[0, 0])
+
+
+def test_zero_padded_nuisance_column_is_fitted_as_absent():
+    """A run padded to the widest run's nuisance width carries all-zero columns.
+
+    QR turned each into an arbitrary unit vector that orthogonalize_design then
+    projected out of the task regressor: ffs_denoise -save_model_fit betas were off
+    by ~15% of their scale on ordinary unequal-length runs (auto polort 2/1/2). The
+    padding is not a regressor either, so it must not cost a degree of freedom
+    (t is checked against the unpadded design) or force the pseudo-inverse path.
+    """
+    import warnings
+
+    rng = np.random.default_rng(0)
+    n_t = 120
+    task = rng.normal(size=(n_t, 1))
+    nuis = rng.normal(size=(n_t, 4))
+    y = 2.0 * task[:, 0] + nuis @ rng.normal(size=4) + rng.normal(size=n_t)
+    beta, t = _ols_task_stats(np.hstack([task, nuis]), y)
+    padded = np.hstack([nuis[:, :2], np.zeros((n_t, 3)), nuis[:, 2:]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fit = fit_glm(
+            data=torch.tensor(y[None]),
+            design=torch.tensor(task),
+            tr=2.0,
+            max_poly_degree=-1,
+            extra_regressors=torch.tensor(padded),
+            device=torch.device("cpu"),
+            use_double=True,
+            verbose=False,
+        )
+    assert fit.betas is not None and fit.tstats is not None
+    np.testing.assert_allclose(fit.betas[0, 0].item(), beta, rtol=1e-6)
+    np.testing.assert_allclose(fit.tstats[0, 0].item(), t, rtol=1e-6)
+
+
+def test_regressor_of_one_run_matches_the_block_diagonal_design():
+    """Per-run nuisance where one run lacks a regressor (its slice is all zero)."""
+    rng = np.random.default_rng(1)
+    lens = [70, 60]
+    task = [rng.normal(size=(n, 1)) for n in lens]
+    motion = rng.normal(size=(lens[0], 2))
+    ys = [2 * task[0][:, 0] + motion @ [1.0, -1.0], 2 * task[1][:, 0]]
+    ys = [y + rng.normal(size=len(y)) for y in ys]
+    extra = [motion, np.zeros((lens[1], 2))]
+    # fit_glm block-diagonalizes every run, task included: [task 1 motion | task 1].
+    blocks = [
+        np.hstack([task[0], np.ones((lens[0], 1)), motion]),
+        np.hstack([task[1], np.ones((lens[1], 1))]),
+    ]
+    X = np.zeros((sum(lens), 6))
+    X[: lens[0], :4], X[lens[0] :, 4:] = blocks
+    beta, t = _ols_task_stats(X, np.concatenate(ys))
+    fit = fit_glm(
+        data=[torch.tensor(y[None]) for y in ys],
+        design=[torch.tensor(x) for x in task],
+        tr=2.0,
+        max_poly_degree=0,
+        extra_regressors=[torch.tensor(e) for e in extra],
+        device=torch.device("cpu"),
+        use_double=True,
+        verbose=False,
+    )
+    assert fit.betas is not None and fit.tstats is not None
+    np.testing.assert_allclose(fit.betas[0, 0].item(), beta, rtol=1e-6)
+    np.testing.assert_allclose(fit.tstats[0, 0].item(), t, rtol=1e-6)

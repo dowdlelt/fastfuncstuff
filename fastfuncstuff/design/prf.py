@@ -30,8 +30,8 @@ import torch.nn.functional as F
 from tqdm.auto import tqdm
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.glm.core import orthogonalize_design
-from fastfuncstuff.utils import cpu_if_mps, linalg_device, shape_bucket, widest_float_dtype
+from fastfuncstuff.glm.core import nuisance_basis, orthogonalize_design
+from fastfuncstuff.utils import linalg_device, shape_bucket, widest_float_dtype
 
 
 @dataclass(frozen=True)
@@ -710,12 +710,7 @@ def _nuisance_bases(
         return nuisance_per_run
     bases: list[torch.Tensor | None] = []
     for nuisance in nuisance_per_run:
-        nuisance = nuisance.to(device=device, dtype=dtype)
-        if nuisance.shape[1] == 0:
-            bases.append(None)
-            continue
-        q, _ = plinalg.qr(nuisance.to(cpu_if_mps(device, "qr")))
-        bases.append(q.to(device))
+        bases.append(nuisance_basis(nuisance.to(device=device, dtype=dtype)))
     return _NuisanceBases(tuple(bases))
 
 

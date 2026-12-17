@@ -1,0 +1,19 @@
+# Keep dynaloc_contrasts.toml beside this file, or set its absolute path below.
+recipe = "thorough"
+ses = "01"
+format = "zst"
+noise_vols = 3
+round_durations = 0
+
+# Save MotSim for inspection. Fit just the six rigid motion parameters per run.
+motsim = true
+glm_ortvec = ["motion"]
+sep_spec_event_cols = [["ImgStim", "onset", "exact_duration", "complete_trial_type"]]
+prebuilt_contrasts = [["dynaloc", "dynaloc_contrasts.toml"]]
+
+do_mni = true
+glm_blur = 4
+glm_label = "blur4"
+surface_target = "onavg-ico64"
+surface_glm = true
+surface_glm_blur = 4

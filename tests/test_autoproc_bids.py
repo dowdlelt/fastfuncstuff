@@ -931,3 +931,33 @@ def test_inherited_sidecar_reaches_dataset_root_task_json(tmp_path, described):
     side = inherited_sidecar(bold)
     assert side["SliceTiming"] == [0.0, 0.5]
     assert side["RepetitionTime"] == 1.0
+
+
+def test_runless_fieldmaps_with_different_grids(tmp_path, monkeypatch):
+    from fastfuncstuff.autoproc import bids
+
+    sub = tmp_path / "sub-1"
+    monkeypatch.setattr(
+        bids, "_header_grid", lambda p: 80 if "acq-PA" in p or "dir-AP" in p else 64
+    )
+    for acq, pe in [("PA", "j"), ("AP", "j-"), ("v1", "j-")]:
+        _touch(
+            sub / "func" / f"sub-1_task-rest_acq-{acq}_bold.nii.gz", {"PhaseEncodingDirection": pe}
+        )
+    for d, pe in [("AP", "j-"), ("PA", "j")]:
+        _touch(
+            sub / "fmap" / f"sub-1_dir-{d}_epi.nii.gz",
+            {
+                "PhaseEncodingDirection": pe,
+                "IntendedFor": ["func/sub-1_task-rest_acq-PA_bold.nii.gz"],
+            },
+        )
+    _touch(
+        sub / "fmap" / "sub-1_acq-v1_fieldmap.nii.gz",
+        {"IntendedFor": ["func/sub-1_task-rest_acq-v1_bold.nii.gz"]},
+    )
+    (fg,) = scan_subject(tmp_path, "1").sessions[0].fmaps
+    assert fg.forward_path is None and "dir-AP" in fg.reverse_path.name
+    assert fg.intended_runs == [("restPA", "")]
+    (gre,) = scan_subject(tmp_path, "1", fmap_kind="b0").sessions[0].fmaps
+    assert gre.intended_explicit and gre.intended_runs == [("restV1", "")]

@@ -136,6 +136,10 @@ def write_html(qc_dir: Path, records: list[dict], title: str = "") -> Path:
     body.append(
         f"<h1>{e(title)}</h1><div class='sub'>{len(records)} records · {len(pngs)} figures · {e(str(qc_dir))}</div>"
     )
+    if (qc_dir / "autoproc_plan.html").is_file():
+        link = "<a class='tool' href='autoproc_plan.html'>Processing plan</a>"
+        nav.append(link)
+        body.append(link)
     if flagged:
         body.append(
             "<div class='flags'><b>Check:</b><br>" + "<br>".join(e(f) for f in flagged) + "</div>"

@@ -589,7 +589,7 @@ def _lane_reduce(lane: str) -> str:
     return _LANE_REDUCE[lane]
 
 
-def _lane_nwarp_flags(lane: str) -> list[str]:
+def _lane_nwarp_flags(lane: str, opt) -> list[str]:
     """The shared nwarp defaults with this lane's interpolation override applied.
 
     The min lane's information is its zero boundary; wsinc5 rings across it and
@@ -597,7 +597,7 @@ def _lane_nwarp_flags(lane: str) -> list[str]:
     override REPLACES the default ``-interp`` rather than trailing it — a line
     carrying two ``-interp`` flags parses fine and reads like a bug.
     """
-    flags = _split_flags(config.DEFAULT_OPTS["nwarp"])
+    flags = _split_flags(opt.stage_opts("nwarp"))
     if lane != LANE_MIN:
         return flags
     return ["-interp linear" if f.startswith("-interp ") else f for f in flags]
@@ -1601,7 +1601,7 @@ def _data_arrays(plan: Plan, bids_root: str | None = None) -> str:
                 pr,
                 ".nii$FMT",
                 plan.options,
-                tokens=[t for t in pr.warp_chain if t not in _MNI_TOKENS],
+                tokens=surface_chain(pr),
             )
             lines.append(f'SURFCHAIN[{q(k)}]="{" ".join(surf)}"')
             if b.is_multiecho:
@@ -1610,7 +1610,7 @@ def _data_arrays(plan: Plan, bids_root: str | None = None) -> str:
                         pr,
                         ".nii$FMT",
                         plan.options,
-                        tokens=[t for t in pr.warp_chain if t not in _MNI_TOKENS],
+                        tokens=surface_chain(pr),
                         echo=e,
                     )
                     lines.append(f'SURFCHAIN[{q(f"{k}|{e}")}]="{" ".join(surf)}"')
@@ -1701,6 +1701,17 @@ def _preflight(plan: Plan, bids_root: str | None = None) -> str:
         if on
     ]
     tools = [*_TOOLS, *dict.fromkeys(nl_tools)]
+    if opt.rest_analysis:
+        from .glm import rest_target, runs_by_task
+
+        if any(rest_target(opt, prs) for prs in runs_by_task(plan).values()):
+            tools.extend("ffs_" + key for key in opt.rest_analysis)
+    if opt.hrfopt:
+        tools.append("ffs_hrfopt")
+    if opt.denoise:
+        tools.append("ffs_denoise")
+    if opt.micare and _any_me(plan):
+        tools.append("ffs_micare")
     if opt.physio:
         tools = [*tools, "ffs_physio"]
     if _phase_on(plan):
@@ -1778,7 +1789,7 @@ def _raw_source(plan: Plan, indent: str = "  ") -> str:
 
 def _tshift_flags(plan: Plan) -> list[str]:
     """-tshift_opts with the plan's tzero in force (-tzero wins over the opts)."""
-    rest = [f for f in _split_flags(config.DEFAULT_OPTS["tshift"]) if f.split()[0] != "-tzero"]
+    rest = [f for f in _split_flags(plan.options.stage_opts("tshift")) if f.split()[0] != "-tzero"]
     return [f"-tzero {plan.options.tzero:g}", *rest]
 
 
@@ -1878,7 +1889,7 @@ def _locomoco_events_on(opt) -> bool:
     return bool(
         opt.locomoco_task_qc
         or opt.locomoco_detask
-        or _LOCOMOCO_EVENT_FLAGS.search(config.DEFAULT_OPTS["locomoco"])
+        or _LOCOMOCO_EVENT_FLAGS.search(opt.stage_opts("locomoco"))
     )
 
 
@@ -2027,7 +2038,7 @@ def _stage_nordic(plan: Plan) -> str:
             '"${phase_arg[@]}"',
             '-prefix "$outf"',
             '-noise-volume-last "${NOISE[$k]}"',
-            *_split_flags(config.DEFAULT_OPTS["nordic"]),
+            *_split_flags(plan.options.stage_opts("nordic")),
             *(
                 [f'-qc {QC_DIR} -qc_label "stage00.nordic.${{FRAG[$k]}}${{esfx}}"']
                 if _qc_on(plan)
@@ -2145,7 +2156,7 @@ fi"""
 
 
 def _stage_moco(plan: Plan, script_stem: str) -> str:
-    moco_flags = " ".join(_split_flags(config.DEFAULT_OPTS["moco"]))
+    moco_flags = " ".join(_split_flags(plan.options.stage_opts("moco")))
     batchfile = f"{script_stem}_mocobatch.txt"
     # locomoco estimates residual motion per volume: it needs the rigid-corrected
     # 4D, not the mean. Only then is it worth writing this intermediate.
@@ -2345,7 +2356,7 @@ def _stage_locomoco(plan: Plan, script_stem: str) -> str:
         '-prefix "${nlstem}.nii$FMT"',
         "$lm_pe",
         "$lm_me",
-        *_split_flags(config.DEFAULT_OPTS["locomoco"]),
+        *_split_flags(plan.options.stage_opts("locomoco")),
         # The design, for whichever step reads it. -tr rides along because a 3D
         # acquisition's header pixdim[4] is the per-partition time, not the volume TR
         # the design is sampled at.
@@ -2476,7 +2487,7 @@ def _stage_blip(plan: Plan, script_stem: str) -> str:
         assert pr.fmap is not None
         st = _fmap_stem(pr, "blip")
         if pr.fmap.is_b0:
-            out.append(_blip_b0(pr, st))
+            out.append(_blip_b0(pr, st, plan.options))
             continue
         pe = "".join(c for c in _fmap_pe(pr) if c.isalpha()) or "j"
         ro = f"-readout {pr.fmap.readout}" if pr.fmap.readout else ""
@@ -2491,7 +2502,7 @@ def _stage_blip(plan: Plan, script_stem: str) -> str:
                 f"-blip_down {shlex.quote(str(pr.fmap.reverse_path))}",
                 f"-pe_dir {pe}",
                 ro,
-                *_split_flags(config.DEFAULT_OPTS["blip"]),
+                *_split_flags(plan.options.stage_opts("blip")),
                 # The pair as the estimator saw it (collapsed, on blip_up's grid): the
                 # QC answer to "what went into the fit", see _qc_distortion.
                 "-save_pad_phase",
@@ -2537,7 +2548,7 @@ def _qc_distortion(prs: list[PlanRun]) -> str:
     return _qc_block("distortion", calls)
 
 
-def _blip_b0(pr: PlanRun, st: str) -> str:
+def _blip_b0(pr: PlanRun, st: str, opt) -> str:
     """One GRE fieldmap group: ffs_util_b0fmap, then the ``_mean`` the rest of the
     pipeline expects from this stage.
 
@@ -2587,7 +2598,7 @@ def _blip_b0(pr: PlanRun, st: str) -> str:
             f"-pe_dir {pe}",
             f"-readout {readout}",
             "-te " + " ".join(f"{t:g}" for t in fmap.te_ms) if fmap.te_ms else "",
-            *_split_flags(config.DEFAULT_OPTS["b0fmap"]),
+            *_split_flags(opt.stage_opts("b0fmap")),
             f'-prefix "{st}.nii$FMT"',
             '-device "$DEVICE"',
         ],
@@ -2653,7 +2664,7 @@ def _stage_xfmap(plan: Plan, script_stem: str) -> str:
                     f'-source "{src}"',
                     f'-prefix "{xstem}_lin.nii$FMT"',
                     f'-1Dmatrix_save "{xstem}.aff12.1D"',
-                    *_split_flags(config.DEFAULT_OPTS["xfmap"]),
+                    *_split_flags(plan.options.stage_opts("xfmap")),
                 ],
                 indent="",
             )
@@ -2672,7 +2683,7 @@ def _stage_xfmap(plan: Plan, script_stem: str) -> str:
                         ),
                         f'-prefix "{xstem}_nl.nii$FMT"',
                         "-save_warp",
-                        *_split_flags(config.DEFAULT_OPTS["xfmap_nl"]),
+                        *_split_flags(plan.options.stage_opts("xfmap_nl")),
                     ],
                     indent="",
                 )
@@ -2700,7 +2711,7 @@ def _stage_xfmap(plan: Plan, script_stem: str) -> str:
     return "\n".join(p for p in out if p) + "\n"
 
 
-def _xrun_moco_stack(src_var: str) -> tuple[str, str, str]:
+def _xrun_moco_stack(src_var: str, opt) -> tuple[str, str, str]:
     """-xrun_method moco: the loop body, declarations and launch for stage06.
 
     The loop only collects each anchor's runs (source, matrix, QC image, one per
@@ -2715,7 +2726,7 @@ def _xrun_moco_stack(src_var: str) -> tuple[str, str, str]:
         '  XSTK_IMG["$base"]+="${xstem}${LANE}_lin.nii$FMT"$\'\\n\''
     )
     decl = "declare -A XSTK_SRC=() XSTK_MAT=() XSTK_IMG=()\n"
-    opts = " ".join(_split_flags(config.DEFAULT_OPTS["xrun_moco"]))
+    opts = " ".join(_split_flags(opt.stage_opts("xrun_moco")))
     launch = f"""for base in "${{!XSTK_SRC[@]}}"; do
   mapfile -t xsrc < <(printf '%s' "${{XSTK_SRC[$base]}}")
   mapfile -t xmat < <(printf '%s' "${{XSTK_MAT[$base]}}")
@@ -2758,7 +2769,7 @@ def _stage_xrun(plan: Plan, script_stem: str) -> str:
                     # The warp is shared by every lane; only the image it wrote
                     # belongs to the lane that produced it.
                     '-warp_prefix "${xstem}_nl"',
-                    *_split_flags(config.DEFAULT_OPTS["xrun_nl"]),
+                    *_split_flags(plan.options.stage_opts("xrun_nl")),
                 ],
             )
             + "\n"
@@ -2768,7 +2779,7 @@ def _stage_xrun(plan: Plan, script_stem: str) -> str:
     # (both lanes, one shared matrix); these -prefix outputs are alignment QC, so
     # they carry the lane that produced them. The matrix never does.
     if opt.xrun_method == "moco":
-        lin_append, group_decl, lin_launch = _xrun_moco_stack(src_var)
+        lin_append, group_decl, lin_launch = _xrun_moco_stack(src_var, opt)
     else:
         group_decl = ""
         lin_launch = _batch_launch("ffs_allineate", "albatch", "skip_xrun")
@@ -2779,7 +2790,7 @@ def _stage_xrun(plan: Plan, script_stem: str) -> str:
                 f'-source "{src_var}"',
                 '-prefix "${xstem}${LANE}_lin.nii$FMT"',
                 '-1Dmatrix_save "${xstem}.aff12.1D"',
-                *_split_flags(config.DEFAULT_OPTS["xrun"]),
+                *_split_flags(plan.options.stage_opts("xrun")),
             ],
         )
     # No-fmap mode: the session's first run IS the anchor, so it gets no xrun output.
@@ -2871,7 +2882,7 @@ def _stage_grandmean(plan: Plan, script_stem: str) -> str:
                     '-nwarp "${PRECHAIN[$k]}"',
                     '${JAC[$k]:+-jac "${JAC[$k]}"}',
                     '-master "${REFGRID[$k]}"',
-                    *_lane_nwarp_flags(lane),
+                    *_lane_nwarp_flags(lane, plan.options),
                     f'-prefix "stage07.runmean.${{FRAG[$k]}}{suffix}.nii$FMT"',
                 ],
             )
@@ -2998,7 +3009,7 @@ def _stage_xses(plan: Plan, script_stem: str) -> str:
                     f'-source "{_ref_image_file(plan, s, primary)}"',
                     f'-prefix "{xstem}{lane_tag}_lin.nii$FMT"',
                     f'-1Dmatrix_save "{xstem}.aff12.1D"',
-                    *_split_flags(config.DEFAULT_OPTS["xses"]),
+                    *_split_flags(plan.options.stage_opts("xses")),
                 ],
                 indent="",
             )
@@ -3020,7 +3031,7 @@ def _stage_xses(plan: Plan, script_stem: str) -> str:
                         "-save_warp",
                         # Lane-free warp: it is applied to every lane (see xrun).
                         f'-warp_prefix "{xstem}_nl"',
-                        *_split_flags(config.DEFAULT_OPTS["xses_nl"]),
+                        *_split_flags(plan.options.stage_opts("xses_nl")),
                     ],
                     indent="",
                 )
@@ -3097,7 +3108,7 @@ def _stage_gmrun(plan: Plan, script_stem: str) -> str:
                         f'-nwarp "{chain}"',
                         *([f'-jac "{jac}"'] if jac else []),
                         '-master "$GMGRID"',
-                        *_lane_nwarp_flags(lane),
+                        *_lane_nwarp_flags(lane, plan.options),
                         f'-prefix "{_gmrun(pr, lane)}"',
                     ],
                     indent="",
@@ -3142,7 +3153,7 @@ def _stage_xref(plan: Plan) -> str:
                     '-source "stage09.xref_lin.nii$FMT"',
                     '-prefix "stage09.xref_nl.nii$FMT"',
                     "-save_warp",
-                    *_split_flags(config.DEFAULT_OPTS["xses_nl"]),
+                    *_split_flags(plan.options.stage_opts("xses_nl")),
                     '-device "$DEVICE"',
                 ],
             )
@@ -3155,7 +3166,7 @@ def _stage_xref(plan: Plan) -> str:
             f'-source "{_grandmean()}"',
             '-prefix "stage09.xref_lin.nii$FMT"',
             '-1Dmatrix_save "stage09.xref.aff12.1D"',
-            *_split_flags(config.DEFAULT_OPTS["xses"]),
+            *_split_flags(plan.options.stage_opts("xses")),
             '-device "$DEVICE"',
         ],
     )
@@ -3196,7 +3207,7 @@ def _anat_prep_blocks(opt) -> tuple[list[str], str]:
     inputs = _anat_inputs(opt, anat_ph)
     anat_ph = inputs[0]
     if opt.anat_extra:
-        blocks.append(_anat_average_block(anat_ph, inputs[1:]))
+        blocks.append(_anat_average_block(anat_ph, inputs[1:], opt))
         anat_ph = _anat_avg()
     if opt.anat_skull:
         blocks.append(_skullstrip_block(opt, anat_ph))
@@ -3315,7 +3326,7 @@ def _stage_anat(plan: Plan) -> str:
                 f'-source "{src}"',
                 f'-prefix "{_al_anat(plan)}"',
                 '-1Dmatrix_save "stage09.anat.aff12.1D"',
-                *_split_flags(config.DEFAULT_OPTS["anat"]),
+                *_split_flags(plan.options.stage_opts("anat")),
                 "-tbest 16",
                 *([f"-qc {QC_DIR} -qc_label anat"] if _qc_on(plan) else []),
                 '-device "$DEVICE"',
@@ -3374,7 +3385,9 @@ def _stage_anat(plan: Plan) -> str:
             else '"${FFS_TPM:?set FFS_TPM to the subject tissue-probability template}"'
         )
         # The FS-derived TPM has 8 hard-edge classes → its own ngaus/cleanup params.
-        seg_tune = _split_flags(config.DEFAULT_OPTS["segment_fstpm" if opt.fs_tpm else "segment"])
+        seg_tune = _split_flags(
+            plan.options.stage_opts("segment_fstpm" if opt.fs_tpm else "segment")
+        )
         # The matrix's base is the anat autobox; the TPM is on the uncropped anat. On an
         # oblique anat those are different cardinal frames, so say which one it was.
         seg_base = _refanat_brain(opt) if opt.ref_anat else _anat_matrix_base(opt)
@@ -3428,7 +3441,7 @@ def _anat_nl_register(plan: Plan, matrix: str) -> str:
             "-save_warp",
             '-warp_prefix "stage09.nlanat"',
             *frozen,
-            *_split_flags(config.DEFAULT_OPTS["anat_nl"]),
+            *_split_flags(plan.options.stage_opts("anat_nl")),
             '-device "$DEVICE"',
         ],
     )
@@ -3542,7 +3555,7 @@ def _stage_ref_anat(plan: Plan) -> str:
         )
     )
     if opt.anat_skull:
-        strip_opts = " ".join(_split_flags(config.DEFAULT_OPTS["synthstrip"]))
+        strip_opts = " ".join(_split_flags(plan.options.stage_opts("synthstrip")))
         out.append(f'[ -f "{brain}" ] || mri_synthstrip -i "{box}" -o "{brain}" {strip_opts}')
     # base = the anat, as for ffs_segment's -1Dmatrix: the matrix maps anat → ref,
     # which is also the direction the chain reads it in.
@@ -3553,7 +3566,7 @@ def _stage_ref_anat(plan: Plan) -> str:
             f'-source "{brain}"',
             f'-prefix "{stem(NameKey("refanat"))}_lin.nii.gz"',
             f'-1Dmatrix_save "{mat}"',
-            *_split_flags(config.DEFAULT_OPTS["ref_anat"]),
+            *_split_flags(plan.options.stage_opts("ref_anat")),
             '-device "$DEVICE"',
         ],
     )
@@ -3561,8 +3574,8 @@ def _stage_ref_anat(plan: Plan) -> str:
     if _refanat_needs_seg(opt):
         tpm = shlex.quote(opt.tpm) if opt.tpm else '"${FFS_TPM:?set FFS_TPM}"'
         tune = [
-            *(_split_flags(config.DEFAULT_OPTS["segment_fstpm"]) if opt.fs_tpm else []),
-            *_split_flags(config.DEFAULT_OPTS["ref_anat_seg"]),
+            *(_split_flags(plan.options.stage_opts("segment_fstpm")) if opt.fs_tpm else []),
+            *_split_flags(plan.options.stage_opts("ref_anat_seg")),
         ]
         # The head, skull on: the TPM's non-brain classes need the tissue they describe.
         seg = _ffs(
@@ -3614,7 +3627,7 @@ def _stage_ref_anat(plan: Plan) -> str:
                 f'-prefix "{stem(NameKey("refanat"))}_nl.nii.gz"',
                 "-save_warp",
                 f'-warp_prefix "{stem(NameKey("refanat"))}_nl"',
-                *_split_flags(config.DEFAULT_OPTS["ref_anat_nl"]),
+                *_split_flags(plan.options.stage_opts("ref_anat_nl")),
                 '-device "$DEVICE"',
             ],
         )
@@ -3628,7 +3641,7 @@ def _stage_ref_anat(plan: Plan) -> str:
                 f'-source "{brain}"',
                 f'-nwarp "{links}"',
                 f'-master "{_anat_box()}"',
-                *_split_flags(config.DEFAULT_OPTS["nwarp"]),
+                *_split_flags(plan.options.stage_opts("nwarp")),
                 f'-prefix "{_refanat_in_anat()}"',
                 '-device "$DEVICE"',
             ],
@@ -3739,7 +3752,7 @@ def _mni_estimate(plan: Plan) -> str:
             f'-source "{_anat_box()}"',
             f'-prefix "{_mni_lin_anat()}"',
             f'-1Dmatrix_save "{stem(NameKey("mni"))}.aff12.1D"',
-            *_split_flags(config.DEFAULT_OPTS["mni"]),
+            *_split_flags(plan.options.stage_opts("mni")),
             '-device "$DEVICE"',
         ],
     )
@@ -3751,7 +3764,7 @@ def _mni_estimate(plan: Plan) -> str:
             f'-prefix "{_anat_mni()}"',
             "-save_warp",
             f'-warp_prefix "{stem(NameKey("mni"))}_nl"',
-            *_split_flags(config.DEFAULT_OPTS["mni_nonlin"]),
+            *_split_flags(plan.options.stage_opts("mni_nonlin")),
             '-device "$DEVICE"',
         ],
     )
@@ -3785,7 +3798,7 @@ def _mni_anchor_call(plan: Plan) -> str:
             f'-source "{_anat_source_image(plan)}"',
             f'-nwarp "{" ".join(head)}"',
             f'-master "{_anat_mni()}"',
-            *_split_flags(config.DEFAULT_OPTS["nwarp"]),
+            *_split_flags(plan.options.stage_opts("nwarp")),
             f'-prefix "{out}"',
             '-device "$DEVICE"',
         ],
@@ -3824,12 +3837,12 @@ def _anat_in_al(k: int) -> str:
     return f"stage09.anat_in{k}_al.nii.gz"
 
 
-def _anat_average_block(base: str, extras: list[str]) -> str:
+def _anat_average_block(base: str, extras: list[str], opt) -> str:
     """Align every extra T1w to the first and average them.
 
     Plain .gz throughout: these are images to look at when the mean comes out
     blurred, and stock AFNI cannot open .nii.zst."""
-    al_opts = _split_flags(config.DEFAULT_OPTS["anat_avg"])
+    al_opts = _split_flags(opt.stage_opts("anat_avg"))
     avg = _anat_avg()
     steps = []
     for k, extra in enumerate(extras, start=2):
@@ -3903,7 +3916,7 @@ def _presurf_block(opt) -> str:
     UNI is a ratio image: its background is noise amplified to full brightness,
     which synthstrip and every cross-modal cost then have to work around.
     MPRAGEising multiplies it by the bias-corrected INV2, which is dark there."""
-    base_flags = _split_flags(config.DEFAULT_OPTS["presurf"])
+    base_flags = _split_flags(opt.stage_opts("presurf"))
     steps = []
     for k, (uni, inv2, inv1) in enumerate(opt.presurf, start=1):
         # The first anat's tissue classes are -phasereg's vein-mask tissue maps
@@ -3947,7 +3960,7 @@ def _skullstrip_block(opt, src: str) -> str:
     .nii.gz (keeping its integer dtype), else through ffs_util_3dmath, because
     the copy has to really be the .nii.gz its name claims for stock AFNI to open
     it. An averaged anat is already that record and is stripped where it lies."""
-    strip_opts = " ".join(_split_flags(config.DEFAULT_OPTS["synthstrip"]))
+    strip_opts = " ".join(_split_flags(opt.stage_opts("synthstrip")))
     head, brain = _anat_prestrip(opt), _anat_brain()
     if opt.anat_extra:
         copy = ""
@@ -4098,7 +4111,7 @@ def _anat_tpm_block(opt) -> str:
                     f'-base "{head}"',
                     f"-source {shlex.quote(opt.anat_t2)}",
                     f'-prefix "{_anat_t2_al()}"',
-                    *_split_flags(config.DEFAULT_OPTS["anat_t2"]),
+                    *_split_flags(opt.stage_opts("anat_t2")),
                     '-device "$DEVICE"',
                 ],
             )
@@ -4110,7 +4123,7 @@ def _anat_tpm_block(opt) -> str:
                 "-input " + " ".join(f'"{p}"' for p in inputs),
                 f"-tpm {tpm}",
                 '-prefix "tpm_work/anatseg"',
-                *_split_flags(config.DEFAULT_OPTS["anat_tpm"]),
+                *_split_flags(opt.stage_opts("anat_tpm")),
                 '-device "$DEVICE"',
             ],
         )
@@ -4254,7 +4267,7 @@ def _anat_nl_anchor_call(plan: Plan) -> str:
             f'-source "{_anat_source_image(plan)}"',
             f'-nwarp "{" ".join(head)}"',
             f'-master "{_anat_box()}"',
-            *_split_flags(config.DEFAULT_OPTS["nwarp"]),
+            *_split_flags(plan.options.stage_opts("nwarp")),
             f'-prefix "{out}"',
             '-device "$DEVICE"',
         ],
@@ -4352,7 +4365,7 @@ def _stage_xfam(plan: Plan) -> str:
             f'-source "{_anat_anchor(plan)}"',
             f'-prefix "{_xfam_image()}"',
             f'-1Dmatrix_save "{_xfam_matrix()}"',
-            *_split_flags(config.DEFAULT_OPTS["xfam"]),
+            *_split_flags(plan.options.stage_opts("xfam")),
             '-device "$DEVICE"',
         ],
     )
@@ -4419,7 +4432,7 @@ def _stage_xfam_nl(plan: Plan, root_anchor: str) -> str:
                 f'-source "{root_anchor}"',
                 f'-nwarp "{pull}"',
                 f'-master "{own}"',
-                *_split_flags(config.DEFAULT_OPTS["nwarp"]),
+                *_split_flags(plan.options.stage_opts("nwarp")),
                 f'-prefix "{root_in_epi}"',
                 '-device "$DEVICE"',
             ],
@@ -4438,7 +4451,7 @@ def _stage_xfam_nl(plan: Plan, root_anchor: str) -> str:
                     f'-source "{own}"',
                     f'-nwarp "{" ".join(chain_files(pr, ".nii$FMT", opt, tokens=["anat_nl"]))}"',
                     f'-master "{own}"',
-                    *_split_flags(config.DEFAULT_OPTS["nwarp"]),
+                    *_split_flags(plan.options.stage_opts("nwarp")),
                     f'-prefix "{corrected}"',
                     '-device "$DEVICE"',
                 ],
@@ -4460,7 +4473,7 @@ def _stage_xfam_nl(plan: Plan, root_anchor: str) -> str:
                 "-save_warp",
                 f'-warp_prefix "{stem(NameKey("xfam"))}_nl"',
                 *frozen,
-                *_split_flags(config.DEFAULT_OPTS["xfam_nl"]),
+                *_split_flags(plan.options.stage_opts("xfam_nl")),
                 '-device "$DEVICE"',
             ],
         ),
@@ -4482,7 +4495,7 @@ def _stage_xfam_nl(plan: Plan, root_anchor: str) -> str:
                 f'-source "{own}"',
                 f'-nwarp "{" ".join(chain_files(pr, ".nii$FMT", opt, tokens=head))}"',
                 f'-master "{_anat_box()}"',
-                *_split_flags(config.DEFAULT_OPTS["nwarp"]),
+                *_split_flags(plan.options.stage_opts("nwarp")),
                 f'-prefix "{anchor}"',
                 '-device "$DEVICE"',
             ],
@@ -4631,7 +4644,7 @@ def _final_st_line(plan: Plan) -> str:
 
 def _stage_final(plan: Plan, script_stem: str) -> str:
     st = _final_st_line(plan)
-    nwarp_flags = " ".join(_split_flags(config.DEFAULT_OPTS["nwarp"]))
+    nwarp_flags = " ".join(_split_flags(plan.options.stage_opts("nwarp")))
     batchfile = f"{script_stem}_nwarpbatch.txt"
     # Phase rides the magnitude's chain in the same single interpolation.
     # -phase_warp direct warps magnitude and phase independently: the magnitude
@@ -4776,6 +4789,29 @@ def _phasereg_field_on(plan: Plan) -> bool:
     return bool(opt.phasereg and opt.phasereg_me == "field" and _phase_on(plan))
 
 
+def model_input(pr, opt, fmt="$FINAL_FMT"):
+    if opt.micare and opt.micare_mode == "clean" and pr.bold.is_multiecho:
+        return f"stage10.micare.{_frag(pr)}.desc-denoised_bold.nii{fmt}"
+    return f"stage10.final.{_frag(pr)}.nii{fmt}"
+
+
+def _stage_micare(plan):
+    if not plan.options.micare or not _any_me(plan):
+        return ""
+    extra = shlex.join(shlex.split(plan.options.micare_opts))
+    return f"""
+# Multi-echo ICA on the resampled echoes. Preserve the uncleaned optimal combination.
+for k in "${{RUN_KEYS[@]}}"; do
+  [ "${{NECHO[$k]:-1}}" -gt 1 ] || continue
+  pre="stage10.micare.${{FRAG[$k]}}."
+  if [ "$skip_final" -eq 1 ] && [ -f "${{pre}}desc-denoised_bold.nii$FINAL_FMT" ] && [ -s "${{pre}}rejected.1D" ] && [ -f "${{pre}}desc-tedana_metrics.tsv" ]; then continue; fi
+  ins=()
+  for e in $(seq 1 "${{NECHO[$k]}}"); do ins+=("stage10.final.${{FRAG[$k]}}.echo-$e.nii$FINAL_FMT"); done
+  ffs_micare -input "${{ins[@]}}" -tes ${{TES[$k]}} -prefix "$pre" -out_ext ".nii$FINAL_FMT" -device "$DEVICE" {extra}
+done
+"""
+
+
 def _final_me_combine(plan: Plan) -> str:
     """Optimal combination of each multi-echo run's per-echo finals into the run's own
     stage10.final name, which every later stage reads (ffs_t2smap: monoexponential
@@ -4818,6 +4854,11 @@ def _final_me_combine(plan: Plan) -> str:
 
 
 _MNI_TOKENS = ("mni_nl", "mni_lin")
+
+
+def surface_chain(pr: PlanRun) -> list[str]:
+    """Cortical samples start in anatomical scanner coordinates."""
+    return [t for t in pr.warp_chain if t not in _MNI_TOKENS]
 
 
 def _surface_args(plan: Plan) -> str:
@@ -5040,7 +5081,7 @@ def _sbref_final_jobs(plan: Plan) -> str:
     """
     if not plan.use_sbref:
         return ""
-    nwarp_flags = " ".join(_split_flags(config.DEFAULT_OPTS["nwarp"]))
+    nwarp_flags = " ".join(_split_flags(plan.options.stage_opts("nwarp")))
     # An empty AVGCHAIN means this SBRef needs no transform at all — the anchor run
     # of a no-anat, no-fieldmap, single-session plan, whose own space IS the final
     # space. ffs_nwarp has no identity warp, so that one is a plain regrid.
@@ -5098,7 +5139,7 @@ def _stage_unwrap(plan: Plan) -> str:
         me_3d_args += f' -save_mask "{_me_unwrap_stem()}_mask.nii$FMT"'
         me_done = ' && [ -f "${uwe}_mask.nii$FMT" ]'
 
-    unwrap_opts = " ".join(_split_flags(config.DEFAULT_OPTS["unwrap"]))
+    unwrap_opts = " ".join(_split_flags(plan.options.stage_opts("unwrap")))
     unwrap_opts = f" {unwrap_opts}" if unwrap_opts else ""
     uw = _unwrapped()
     drift_note = drift_vars = drift_done = drift_cmd = ""
@@ -5744,6 +5785,111 @@ def _stage_phasereg(plan: Plan, bids_root: str | None = None) -> str:
     return "\n".join(out) + "\n"
 
 
+def _stage_rest(plan):
+    from .glm import nuisance_specs, rest_target, runs_by_task
+
+    opt = plan.options
+    if not opt.rest_analysis:
+        return ""
+    lines = []
+    for task, prs in runs_by_task(plan).items():
+        if not rest_target(opt, prs):
+            continue
+        inputs = " ".join(f'"{model_input(pr, opt)}"' for pr in prs)
+        shared = [f"-input {inputs}", '-device "$DEVICE"']
+        if opt.tr:
+            shared.append(f"-tr {opt.tr}")
+        if "fc" in opt.rest_analysis:
+            flags = list(shared)
+            if opt.fc_atlas:
+                flags.append("-atlas " + shlex.join(opt.fc_atlas))
+            if opt.fc_seed_1d:
+                flags.append("-seed_1D " + shlex.join(opt.fc_seed_1d))
+                if not opt.fc_atlas and not {"-wb_corr", "-wb_z"}.intersection(
+                    shlex.split(opt.fc_opts)
+                ):
+                    flags.append("-wb_z")
+            if _censoring_on(opt):
+                lines.append(_concat_censor(task, prs))
+                flags.append(f"-censor {_task_censor_path(task)}")
+            lines.append("fc_nuisance=()")
+            for n in nuisance_specs(task, opt, prs)[0]:
+                if n.label == "denoise":
+                    continue
+                label = n.label + (":" + n.transform if n.transform != "none" else "")
+                run = n.scope.split(":")[1]
+                add = f"fc_nuisance+=(-ortvec_run {shlex.quote(n.file)} {label} {run})"
+                if n.label == "micare":
+                    from fastfuncstuff.design.spec import EMPTY_COMPONENTS
+
+                    add = f"if ! grep -Fxq {shlex.quote(EMPTY_COMPONENTS)} {shlex.quote(n.file)}; then {add}; fi"
+                lines.append(add)
+            flags.extend(
+                [
+                    '"${fc_nuisance[@]}"',
+                    f"-prefix stage12.fc.task-{task}",
+                    shlex.join(shlex.split(opt.fc_opts)),
+                ]
+            )
+            lines.append(_ffs("ffs_fc", flags, indent=""))
+        if "ica" in opt.rest_analysis:
+            flags = [*shared, f"-prefix stage12.ica.task-{task}"]
+            if opt.ica_blur:
+                flags.append(f"-do_blur {opt.ica_blur:g}")
+            flags.append(shlex.join(shlex.split(opt.ica_opts)))
+            lines.append(_ffs("ffs_ica", flags, indent=""))
+    return "\n".join(lines)
+
+
+def _selection_calls(plan, task, prs, finals, spec):
+    opt = plan.options
+    base = [
+        f"-input {finals}",
+        f"-selection_spec {spec}",
+        '-device "$DEVICE"',
+        *_design_timing_flags(opt, "-tr"),
+    ]
+    if _glm_mask(plan):
+        base.append('-mask "$GLM_MASK"')
+    if _censoring_on(opt):
+        base.append(f"-ortvec {_task_censor_path(task)} censor:spikes")
+    if opt.glm_drop_first:
+        base.append(f"-drop_first {opt.glm_drop_first}")
+    if opt.glm_drop_last:
+        base.append(f"-drop_last {opt.glm_drop_last}")
+    calls = []
+    hrf = []
+    if opt.hrfopt:
+        prefix = f'"stage11.hrfopt.task-{task}.nii$GLM_FMT"'
+        calls.append(
+            _ffs(
+                "ffs_hrfopt",
+                [*base, f"-prefix {prefix}", shlex.join(shlex.split(opt.hrfopt_opts))],
+                indent="",
+            )
+        )
+        hrf = [f"-hrfopt_prefix {prefix}"]
+    if opt.denoise:
+        if len(prs) < 2:
+            calls.append(
+                f'echo "task-{task}: skipping denoise (cross-validation needs at least two runs)"'
+            )
+        else:
+            calls.append(
+                _ffs(
+                    "ffs_denoise",
+                    [
+                        *base,
+                        *hrf,
+                        f'-prefix "stage11.denoise.task-{task}.nii$GLM_FMT"',
+                        shlex.join(shlex.split(opt.denoise_opts)),
+                    ],
+                    indent="",
+                )
+            )
+    return calls, hrf
+
+
 def _stage_stats(plan: Plan, bids_root: str | None) -> str:
     """One GLM per task.
 
@@ -5797,7 +5943,7 @@ def _stage_stats(plan: Plan, bids_root: str | None) -> str:
     out.append(f'if [ "${{FFS_RUN_GLM:-{gate}}}" = "1" ]; then')
     out += _dofloss_sums(plan, tasks)
     for task, prs in tasks.items():
-        finals = " ".join(f'"stage10.final.{_frag(pr)}.nii$FINAL_FMT"' for pr in prs)
+        finals = " ".join(f'"{model_input(pr, opt)}"' for pr in prs)
         resolved = events_for_task(task, prs, bids_root, opt)
         # "stage12." or "stage12.blur6.noloco." — the token rides on the buckets,
         # not on the design, because -glm_blur does not change the xmat and
@@ -5825,6 +5971,10 @@ def _stage_stats(plan: Plan, bids_root: str | None) -> str:
                 f"# NOTE -glm_ortvec {' '.join(skipped)} skipped: the stage that writes "
                 "those regressors is not in this pipeline."
             )
+        if opt.hrfopt or opt.denoise:
+            calls, hrf = _selection_calls(plan, task, prs, finals, spec)
+            out.extend(calls)
+            common.extend(hrf)
         out.append(_ffs("ffs_reml", [f"-input {finals}", f"-spec {spec}", *common], indent=""))
         out.append(_stats_guard_close(task))
         out += _phasereg_glm(plan, task, prs, spec, tag, blur)
@@ -6008,7 +6158,7 @@ def _stage_hrftdv(plan: Plan, bids_root: str | None) -> str:
             continue
         spec = spec_path(task, opt)
         specs.append(spec)
-        finals = " ".join(f'"stage10.final.{_frag(pr)}.nii$FINAL_FMT"' for pr in prs)
+        finals = " ".join(f'"{model_input(pr, opt)}"' for pr in prs)
         stem = f"{d}/task-{task}"
         cmd = _ffs(
             "ffs_hrftdv",
@@ -6506,7 +6656,9 @@ def _pipeline_body(plan: Plan, bids_root: str | None, script_stem: str, header: 
         _stage_final(plan, script_stem),
         _stage_surface(plan, script_stem),
         _stage_masks(plan),
+        _stage_micare(plan),
         _stage_phasereg(plan, bids_root),
+        _stage_rest(plan),
         _stage_stats(plan, bids_root),
         _stage_hrftdv(plan, bids_root),
         _stage_surface_stats(plan, bids_root),

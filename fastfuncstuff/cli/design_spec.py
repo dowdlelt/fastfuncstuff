@@ -738,6 +738,12 @@ def _resolve_nuisance_for_compile(
             run_idx = int(n.scope.split(":", 1)[1])
             if run_idx < 1 or run_idx > n_runs:
                 raise ValueError(f"nuisance '{n.label}': run {run_idx} out of range [1, {n_runs}]")
+            if n.label in ("micare", "denoise"):
+                from fastfuncstuff.design.spec import EMPTY_COMPONENTS
+
+                with Path(n.file or "").open() as source:
+                    if source.readline().strip() == EMPTY_COMPONENTS:
+                        continue
             out = _materialize_nuisance(
                 _trim_1d_for_compile(
                     Path(n.file or ""), [n_timepoints_per_run[run_idx - 1]], trim, tmpdir
@@ -873,10 +879,30 @@ class SpecTiming:
     notes: list[str] = field(default_factory=list)
 
 
+def apply_selection_spec(args):
+    """Supply the shared pre-selection model to ffs_hrfopt and ffs_denoise."""
+    import atexit
+    import shutil
+
+    if args.onsets or args.events or args.durations:
+        raise SystemExit("-selection_spec supplies the onsets and durations")
+    st = resolve_spec_timing(args.selection_spec, selection=True)
+    atexit.register(shutil.rmtree, st.tmpdir, ignore_errors=True)
+    args.onsets = st.onset_files
+    args.durations = [f"{d:g}" for d in st.durations]
+    args.ortvec = (args.ortvec or []) + [list(x) for x in st.ortvec]
+    args.ortvec_run = (args.ortvec_run or []) + [list(x) for x in st.ortvec_run]
+    if args.polort is None:
+        args.polort = st.polort
+    if st.censor:
+        args.ortvec.append([st.censor, "censor:spikes"])
+
+
 def resolve_spec_timing(
     spec_path: str | Path,
     event_filters: list[EventFilter] | None = None,
     basis_split: tuple[str, ...] | None = None,
+    selection: bool = False,
 ) -> SpecTiming:
     """Resolve ``spec_path``'s events, nuisance, drift, censor and contrasts.
 
@@ -888,6 +914,10 @@ def resolve_spec_timing(
     """
     spec_path = Path(spec_path)
     spec = load_spec(spec_path)
+    if selection:
+        # The selected PC files are outputs of this very fit. Loading files
+        # from a previous fit would also leak its selection into cross-validation.
+        spec.nuisance = [n for n in spec.nuisance if n.label != "denoise"]
     if spec.stim_vec:
         raise ValueError(
             f"{spec_path}: [[stim_vec]] blocks need the compiled design (ffs_reml -spec "

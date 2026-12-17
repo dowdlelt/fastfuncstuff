@@ -260,6 +260,10 @@ def main(argv: list[str] | None = None) -> None:
     with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as ex:
         list(ex.map(lambda j: save_image(j[0], j[1], header_info=header, dtype=j[2]), jobs))
 
+    from fastfuncstuff.design.spec import write_component_regressors
+
+    rejected = (res.table["classification"] == "rejected").to_numpy(dtype=bool)
+    write_component_regressors(f"{pre}rejected.1D", res.mixing[:, rejected])
     comp_names = res.table["Component"].tolist()
     pd.DataFrame(res.mixing, columns=comp_names).to_csv(
         f"{pre}desc-ICA_mixing.tsv", sep="\t", index=False
