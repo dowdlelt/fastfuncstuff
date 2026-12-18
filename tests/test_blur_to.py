@@ -481,3 +481,56 @@ def test_reml_volume_blur_to_tsnr_end_to_end(tmp_path, monkeypatch, capsys):
     noisy, clean = mask.copy(), mask.copy()
     noisy[14:], clean[:18] = False, False
     assert np.median(fw[noisy]) > 1.5 * np.median(fw[clean])  # the noisy half got the blur
+
+
+@pytest.mark.parametrize("k", [1, 4])
+def test_adaptive_diffusion_numba_step_matches_torch(monkeypatch, k):
+    """The CPU route (fused numba step) against the torch one, with a mask that has a
+    hole and a diffusivity that varies voxel to voxel; one volume (the tSNR mode's
+    mean) and several. Replay goes through the same kernel over all recorded steps."""
+    import torch
+
+    from fastfuncstuff.stats.blur_to import AdaptiveDiffusion
+
+    rng = np.random.default_rng(k)
+    mask = np.ones((14, 12, 9), bool)
+    mask[5:8, 4:7, :] = False
+    ad = AdaptiveDiffusion(mask, (2.0, 2.0, 3.0), device=torch.device("cpu"))
+    u = torch.from_numpy(rng.standard_normal((k, *mask.shape)).astype(np.float32))
+    d = torch.from_numpy(rng.uniform(0, 1, mask.shape).astype(np.float32))
+    ad.steps = [(0.5 * ad.dt_max, d), (ad.dt_max, d > 0.3)]
+    rows = rng.standard_normal((mask.size, k)).astype(np.float32)
+
+    fast_step, fast_replay = ad.step(u, ad.dt_max, d), ad(rows)
+    monkeypatch.setattr(AdaptiveDiffusion, "_numba_ok", staticmethod(lambda u: False))
+    torch.testing.assert_close(fast_step, ad.step(u, ad.dt_max, d), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(fast_replay, ad(rows), rtol=1e-5, atol=1e-6)
+    # Nothing crosses the mask's wall, so each volume's in-mask total is conserved.
+    m = torch.from_numpy(mask)
+    torch.testing.assert_close(
+        (fast_step * m).sum((1, 2, 3)), (u * m).sum((1, 2, 3)), atol=1e-3, rtol=0
+    )
+
+
+def test_neighbour_corr_numba_matches_torch():
+    """The fused CPU neighbour correlation against the torch path it shortcuts, on
+    smooth noise with a hole in the mask and a constant (zero-variance) voxel."""
+    import torch
+
+    from fastfuncstuff.stats import blur_to
+    from fastfuncstuff.stats.smooth3d import gaussian3d_batched
+
+    shape = (13, 11, 8)
+    mask = np.ones(shape, bool)
+    mask[4:7, 3:6, 2:5] = False
+    vol = gaussian3d_batched(
+        torch.randn(40, *shape, generator=torch.Generator().manual_seed(0)), (1.2, 1.0, 0.8)
+    )
+    vol[:, 1, 1, 1] = 5.0
+    x = vol.reshape(40, -1).T.contiguous()
+    m = torch.from_numpy(mask)
+    fast = blur_to._neighbour_corr(x, m)
+    slow = blur_to._neighbour_corr(x.requires_grad_(True), m)  # grad keeps it on torch
+    for (pf, cf), (ps, cs) in zip(fast, slow, strict=True):
+        assert torch.equal(pf, ps)
+        torch.testing.assert_close(cf, cs.detach(), rtol=1e-5, atol=1e-5)

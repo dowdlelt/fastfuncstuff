@@ -218,7 +218,7 @@ class MaskedGaussian:
         return out
 
 
-def volume_fwhm(x: np.ndarray, mask: np.ndarray, voxdims, device=None) -> float:
+def volume_fwhm(x: np.ndarray | Tensor, mask: np.ndarray, voxdims, device=None) -> float:
     """Combined FWHM (mm) of ``(V, k)`` time series on ``mask``'s grid, from the mean
     temporal correlation of in-mask neighbours along each axis.
 
@@ -236,18 +236,19 @@ def volume_fwhm(x: np.ndarray, mask: np.ndarray, voxdims, device=None) -> float:
 
     device = device if device is not None else torch.device("cpu")
     m = torch.as_tensor(np.asarray(mask, bool), device=device)
-    z, ok = _unit_rows(torch.as_tensor(np.asarray(x, np.float32), device=device), m)
+    # A tensor stays where it is: the local search calls this ~20 times on a master
+    # already on the device, and a host round trip each time was most of its run.
+    if torch.is_tensor(x):
+        xt = x.to(device=device, dtype=torch.float32)
+    else:
+        xt = torch.as_tensor(np.asarray(x, np.float32), device=device)
+    pairs = _neighbour_corr(xt, m)
     out = []
-    for ax, width in enumerate(abs(float(v)) for v in voxdims):
-        lo = [slice(None)] * 3
-        hi = [slice(None)] * 3
-        lo[ax], hi[ax] = slice(0, -1), slice(1, None)
-        pair = ok[tuple(lo)] & ok[tuple(hi)]
+    for (pair, c), width in zip(pairs, (abs(float(v)) for v in voxdims), strict=True):
         if int(pair.sum()) < 6:
             out.append(0.0)
             continue
-        corr = (z[(slice(None), *lo)] * z[(slice(None), *hi)]).sum(0)[pair]
-        rho = float(corr.cpu().double().mean())
+        rho = float(c[pair].double().mean())
         out.append(2.35482 * width * np.sqrt(-1.0 / (4.0 * np.log(rho))) if 0 < rho < 1 else 0.0)
     return _geom_combine(*out)
 
@@ -291,6 +292,35 @@ def _unit_rows(x, m):
     return z.T.reshape(z.shape[1], *m.shape), m & (sd.reshape(m.shape) > 0)
 
 
+def _neighbour_corr(xt, m):
+    """Per axis, ``(pair, c)``: which neighbour pairs are both in ``m`` with nonzero
+    variance, and their temporal correlation (0 elsewhere), from ``(V, k)`` rows on
+    ``m``'s grid. One fused numba pass on the CPU, where the torch passes over the
+    master were most of a blur-to search (27 of 44 s on a 7T run)."""
+    import torch
+
+    k = xt.shape[1]
+    if xt.device.type == "cpu" and not (xt.requires_grad and torch.is_grad_enabled()):
+        from fastfuncstuff.processing.numba_kernels import neighbour_corr_cpu
+
+        ok, cs = neighbour_corr_cpu(xt.T.reshape(k, *m.shape).numpy(), m.numpy())
+        ok = torch.from_numpy(ok)
+        out = []
+        for ax, c in enumerate(cs):
+            n = m.shape[ax]
+            pair = ok.narrow(ax, 0, n - 1) & ok.narrow(ax, 1, n - 1)
+            out.append((pair, torch.from_numpy(c).to(torch.float32)))
+        return out
+    z, ok = _unit_rows(xt, m)
+    out = []
+    for ax in range(3):
+        n = m.shape[ax]
+        pair = ok.narrow(ax, 0, n - 1) & ok.narrow(ax, 1, n - 1)
+        c = (z.narrow(ax + 1, 0, n - 1) * z.narrow(ax + 1, 1, n - 1)).sum(0) * pair
+        out.append((pair, c))
+    return out
+
+
 def local_volume_fwhm(x, mask, voxdims, radius_mm: float, device=None):
     """Per-voxel FWHM (mm, ``mask``-shaped torch, NaN outside): :func:`volume_fwhm`'s
     neighbour correlation, pooled per axis over a Gaussian neighbourhood of
@@ -303,7 +333,7 @@ def local_volume_fwhm(x, mask, voxdims, radius_mm: float, device=None):
     device = device if device is not None else torch.device("cpu")
     m = torch.as_tensor(np.asarray(mask, bool), device=device)
     xt = torch.as_tensor(np.asarray(x, np.float32), device=device) if not torch.is_tensor(x) else x
-    z, ok = _unit_rows(xt, m)
+    pairs = _neighbour_corr(xt.to(torch.float32), m)
     widths = [abs(float(v)) for v in voxdims]
     sig = fwhm_mm_to_sigma_vox(radius_mm, tuple(widths))
     logs = torch.zeros(m.shape, device=device)
@@ -312,8 +342,8 @@ def local_volume_fwhm(x, mask, voxdims, radius_mm: float, device=None):
         lo = [slice(None)] * 3
         hi = [slice(None)] * 3
         lo[ax], hi[ax] = slice(0, -1), slice(1, None)
-        pair = (ok[tuple(lo)] & ok[tuple(hi)]).float()
-        c = (z[(slice(None), *lo)] * z[(slice(None), *hi)]).sum(0) * pair
+        pair, c = pairs[ax]
+        pair = pair.float()
         # Each pair counts at both of its voxels.
         num = torch.zeros(m.shape, device=device)
         den = torch.zeros(m.shape, device=device)
@@ -351,24 +381,65 @@ class AdaptiveDiffusion:
         self.steps: list[tuple[float, object]] = []  # (dt, map of who diffuses, how fast)
         self._idx = torch.as_tensor(np.flatnonzero(np.asarray(mask, bool)), device=self.device)
 
+    def _faces(self, dt: float, d):
+        """Per-axis weights between neighbours for one step: ``dt / h^2`` times the
+        face diffusivity, the smaller side's, so a frozen voxel neither takes nor gives
+        -- and zero across the mask edge."""
+        import torch
+
+        dm = d.float() * self.m
+        faces = []
+        for ax, h2 in enumerate(self.h2):
+            n = dm.shape[ax]
+            faces.append(
+                torch.minimum(dm.narrow(ax, 0, n - 1), dm.narrow(ax, 1, n - 1)) * (dt / h2)
+            )
+        return faces
+
+    @staticmethod
+    def _numba_ok(u) -> bool:
+        import torch
+
+        return (
+            u.device.type == "cpu"
+            and u.dtype == torch.float32
+            and not (u.requires_grad and torch.is_grad_enabled())
+        )
+
     def step(self, u, dt: float, d):
         """One step on ``(k, *shape)`` torch ``u``; ``d`` (bool, or a 0..1 diffusivity)
         marks the voxels still diffusing."""
         import torch
 
-        du = torch.zeros_like(u)
-        dm = d.float() * self.m
-        for ax, h2 in enumerate(self.h2):
-            lo = [slice(None)] * 3
-            hi = [slice(None)] * 3
-            lo[ax], hi[ax] = slice(0, -1), slice(1, None)
-            # Face diffusivity: the smaller side's, so a frozen voxel neither takes
-            # nor gives -- and zero across the mask edge.
-            face = torch.minimum(dm[tuple(lo)], dm[tuple(hi)])
-            flux = face * (u[(slice(None), *hi)] - u[(slice(None), *lo)]) / h2
-            du[(slice(None), *lo)] += flux
-            du[(slice(None), *hi)] -= flux
-        return u + dt * du
+        faces = self._faces(dt, d)
+        if self._numba_ok(u):
+            # Fused on the CPU: torch's version took 48 of an 82 s 7T search.
+            from fastfuncstuff.processing.numba_kernels import diffuse_faces_cpu
+
+            f = [np.ascontiguousarray(w.numpy()) for w in faces]
+            return torch.from_numpy(diffuse_faces_cpu(u.contiguous().numpy(), [tuple(f)]))
+        out = u.clone()
+        for ax, face in enumerate(faces):
+            n = u.shape[ax + 1]
+            flux = face * (u.narrow(ax + 1, 1, n - 1) - u.narrow(ax + 1, 0, n - 1))
+            out.narrow(ax + 1, 0, n - 1).add_(flux)
+            out.narrow(ax + 1, 1, n - 1).sub_(flux)
+        return out
+
+    def _replay(self, u):
+        import torch
+
+        if self._numba_ok(u):
+            from fastfuncstuff.processing.numba_kernels import diffuse_faces_cpu
+
+            steps = (
+                tuple(np.ascontiguousarray(w.numpy()) for w in self._faces(dt, d))
+                for dt, d in self.steps
+            )
+            return torch.from_numpy(diffuse_faces_cpu(u.contiguous().numpy(), steps))
+        for dt, d in self.steps:
+            u = self.step(u, dt, d)
+        return u
 
     def _volumes(self, x):
         import torch
@@ -391,9 +462,7 @@ class AdaptiveDiffusion:
         per_t = 6 * int(np.prod(self.shape)) * 4
         chunk = max(1, min(x.shape[1], int(get_available_memory(self.device) // per_t)))
         for t0 in range(0, x.shape[1], chunk):
-            u = self._volumes(x[:, t0 : t0 + chunk])
-            for dt, d in self.steps:
-                u = self.step(u, dt, d)
+            u = self._replay(self._volumes(x[:, t0 : t0 + chunk]))
             # Back in (V_in, k) order on the device, so the host write is row copies.
             out[idx, t0 : t0 + chunk] = (
                 u.reshape(u.shape[0], -1)[:, self._idx].T.contiguous().cpu().numpy()
@@ -432,7 +501,7 @@ def volume_blur_to_fwhm_local(
     u = ad._volumes(master)
 
     def glob(u_):
-        return volume_fwhm(u_.reshape(u_.shape[0], -1).T.cpu().numpy(), mask, voxdims, device)
+        return volume_fwhm(u_.reshape(u_.shape[0], -1).T, mask, voxdims, device)
 
     start = glob(u)
     if not np.isfinite(start) or start >= target:

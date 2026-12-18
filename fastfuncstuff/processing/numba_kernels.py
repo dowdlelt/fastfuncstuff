@@ -6425,3 +6425,109 @@ def diffuse_in_mask_cpu(
                                 np.float32(2 * fx), np.float32(2 * fy), np.float32(2 * fz),
                                 out_t)  # fmt: skip
     return out_t.T
+
+
+@njit(parallel=True, cache=True)
+def _diffuse_faces_step(a, f0, f1, f2, b):
+    """One explicit diffusion step on ``a`` ``(T, A, B, C)`` into ``b``: each voxel
+    gains ``f * (neighbour - itself)`` over its six faces, ``f0`` ``(A-1, B, C)``,
+    ``f1`` ``(A, B-1, C)``, ``f2`` ``(A, B, C-1)`` the weights between neighbours along
+    each axis (0 across a mask's edge, so nothing crosses it). Threads split
+    (volume, slice) rows, so a single volume still uses every core."""
+    nt, na, nb, nc = a.shape
+    for row in prange(nt * na):  # ty: ignore[not-iterable]
+        t = row // na
+        p = row - t * na
+        for q in range(nb):
+            for r in range(nc):
+                c = a[t, p, q, r]
+                s = c
+                if p > 0:
+                    s += f0[p - 1, q, r] * (a[t, p - 1, q, r] - c)
+                if p + 1 < na:
+                    s += f0[p, q, r] * (a[t, p + 1, q, r] - c)
+                if q > 0:
+                    s += f1[p, q - 1, r] * (a[t, p, q - 1, r] - c)
+                if q + 1 < nb:
+                    s += f1[p, q, r] * (a[t, p, q + 1, r] - c)
+                if r > 0:
+                    s += f2[p, q, r - 1] * (a[t, p, q, r - 1] - c)
+                if r + 1 < nc:
+                    s += f2[p, q, r] * (a[t, p, q, r + 1] - c)
+                b[t, p, q, r] = s
+
+
+def diffuse_faces_cpu(x: np.ndarray, steps) -> np.ndarray:
+    """Explicit diffusion of C-ordered ``x`` ``(T, A, B, C)`` through ``steps``, each a
+    ``(f0, f1, f2)`` of face weights (see :func:`_diffuse_faces_step`), fused per step:
+    torch streams the block through memory about a dozen times a step."""
+    a = np.array(x, dtype=np.float32, order="C")
+    b = np.empty_like(a)
+    with numba_threads():
+        for f0, f1, f2 in steps:
+            _diffuse_faces_step(a, f0, f1, f2, b)
+            a, b = b, a
+    return a
+
+
+@njit(parallel=True, cache=True)
+def _neighbour_corr_kernel(u, mask, isd, c0, c1, c2):
+    k, na, nb, nc = u.shape
+    mean = np.empty((na, nb, nc), np.float64)
+    for p in prange(na):  # ty: ignore[not-iterable]
+        s = np.zeros((nb, nc), np.float64)
+        for t in range(k):
+            for q in range(nb):
+                for r in range(nc):
+                    s[q, r] += u[t, p, q, r]
+        s /= k
+        ss = np.zeros((nb, nc), np.float64)
+        for t in range(k):
+            for q in range(nb):
+                for r in range(nc):
+                    dv = u[t, p, q, r] - s[q, r]
+                    ss[q, r] += dv * dv
+        for q in range(nb):
+            for r in range(nc):
+                mean[p, q, r] = s[q, r]
+                isd[p, q, r] = 1.0 / np.sqrt(ss[q, r]) if mask[p, q, r] and ss[q, r] > 0 else 0.0
+    for p in prange(na):  # ty: ignore[not-iterable]
+        a0 = np.zeros((nb, nc), np.float64)
+        a1 = np.zeros((nb, nc), np.float64)
+        a2 = np.zeros((nb, nc), np.float64)
+        for t in range(k):
+            for q in range(nb):
+                for r in range(nc):
+                    a = u[t, p, q, r] - mean[p, q, r]
+                    if p + 1 < na:
+                        a0[q, r] += a * (u[t, p + 1, q, r] - mean[p + 1, q, r])
+                    if q + 1 < nb:
+                        a1[q, r] += a * (u[t, p, q + 1, r] - mean[p, q + 1, r])
+                    if r + 1 < nc:
+                        a2[q, r] += a * (u[t, p, q, r + 1] - mean[p, q, r + 1])
+        for q in range(nb):
+            for r in range(nc):
+                w = isd[p, q, r]
+                if p + 1 < na:
+                    c0[p, q, r] = a0[q, r] * w * isd[p + 1, q, r]
+                if q + 1 < nb:
+                    c1[p, q, r] = a1[q, r] * w * isd[p, q + 1, r]
+                if r + 1 < nc:
+                    c2[p, q, r] = a2[q, r] * w * isd[p, q, r + 1]
+
+
+def neighbour_corr_cpu(u: np.ndarray, mask: np.ndarray):
+    """Temporal correlation between each pair of in-mask neighbours of ``u``
+    ``(k, A, B, C)``, in one pass for all three axes: ``(ok, (c0, c1, c2))``, ``ok`` the
+    voxels in ``mask`` with nonzero variance and ``c_ax`` ``mask``-shaped minus one along
+    ``ax`` (0 where either side is not ``ok``). Accumulated in double. The 3dFWHMx-style
+    estimates in ``stats.blur_to`` spent ~1.4 s a call on torch passes over a 7T master."""
+    u = np.ascontiguousarray(u, dtype=np.float32)
+    na, nb, nc = u.shape[1:]
+    isd = np.empty((na, nb, nc), np.float64)
+    c0 = np.zeros((max(na - 1, 0), nb, nc), np.float64)
+    c1 = np.zeros((na, max(nb - 1, 0), nc), np.float64)
+    c2 = np.zeros((na, nb, max(nc - 1, 0)), np.float64)
+    with numba_threads():
+        _neighbour_corr_kernel(u, np.ascontiguousarray(mask, dtype=np.bool_), isd, c0, c1, c2)
+    return isd > 0, (c0, c1, c2)
