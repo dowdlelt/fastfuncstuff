@@ -22,7 +22,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_benchmark": "1.0.0",
     "ffs_bigbench": "1.1.0",  # 1.1: -warm
     "ffs_blind_denoise": "1.0.1",  # 1.0.1: create -out folder before training
-    "ffs_blipflip": "3.0.1",  # 3.0.1: fused CG / Kronecker penalty (field r=0.99999988); 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
+    "ffs_blipflip": "3.0.2",  # 3.0.2: fused CG scratch zeroed (stale NaN crashed EPYC); 3.0.1: fused CG / Kronecker penalty (field r=0.99999988); 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
     "ffs_bsds": "1.0.0",
     "ffs_build_design": "1.0.0",
     "ffs_clustsim": "1.0.2",  # 1.0.2: fused CPU extent nulls
