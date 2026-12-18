@@ -131,6 +131,57 @@ items:
       afni_proc's first level against ffs_reml on a 3T visual-motor task run: blur, REML
       fit, residual smoothness, cluster thresholds, then TENT responses in the clusters.
 
+  - name: slicetime
+    title: Slice timing
+    check: slicetime
+    dataset: ds006926
+    key: {acq: task-VisMot_acq-tr800_bold, sub: a10}
+    inputs:
+      - sub-a10/func/sub-a10_task-VisMot_acq-tr800_echo-1_part-mag_bold.nii.gz
+      - task-VisMot_bold.json
+      - sub-a10/func/sub-a10_task-VisMot_acq-tr800_echo-1_part-mag_bold.json
+    needs: [afni]
+    figure: slicetime
+    blurb: >-
+      ffs_slicetime against AFNI 3dTshift (wsinc9, to the start of the TR) on a multiband
+      run: 40 slices in 10 shots, every 0.8 s.
+
+  - name: nordic
+    title: NORDIC denoising, magnitude and phase
+    check: nordic
+    dataset: ds006926
+    key: {acq: task-VisMot_acq-tr800_bold, sub: a10}
+    inputs:
+      - sub-a10/func/sub-a10_task-VisMot_acq-tr800_echo-1_part-mag_bold.nii.gz
+      - task-VisMot_bold.json
+      - sub-a10/func/sub-a10_task-VisMot_acq-tr800_echo-1_part-mag_bold.json
+      - sub-a10/func/sub-a10_task-VisMot_acq-tr800_echo-1_part-phase_bold.nii.gz
+    needs: [nordic]
+    bench_ref: {seconds: 82.3, tool: MATLAB NIFTI_NORDIC, host: Linux 6-core Xeon}
+    figure: nordic
+    blurb: >-
+      ffs_nordic against MATLAB NIFTI_NORDIC on the complex run (magnitude and phase): the
+      thermal-noise components of local patches removed, the g-factor estimated from the
+      data.
+
+  - name: physio
+    title: Heartbeat and breathing from the images
+    check: physio
+    dataset: ds006926
+    key: {acq: task-VisMot_acq-tr800_bold, sub: a10}
+    inputs:
+      - sub-a10/func/sub-a10_task-VisMot_acq-tr800_echo-1_part-mag_bold.nii.gz
+      - task-VisMot_bold.json
+      - sub-a10/func/sub-a10_task-VisMot_acq-tr800_echo-1_part-mag_bold.json
+      - sub-a10/func/sub-a10_task-VisMot_acq-tr800_echo-1_part-phase_bold.nii.gz
+      - sub-a10/func/sub-a10_task-VisMot_acq-tr800_physio.tsv.gz
+      - sub-a10/func/sub-a10_task-VisMot_acq-tr800_physio.json
+    figure: physio
+    blurb: >-
+      ffs_physio finds the cardiac and respiratory cycles in the magnitude and phase
+      images, with no recording, and gives every slice its RETROICOR phase. The run's ECG
+      is the judge.
+
   - name: tproject
     title: Nuisance projection, polynomials and motion
     check: tproject

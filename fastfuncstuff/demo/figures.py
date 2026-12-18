@@ -646,6 +646,309 @@ def fig_tproject(item, r, out: Path) -> list[Path]:
     return [_finish(item, r, body, out, cap)]
 
 
+def _input_path(item, work: Path, ends: str) -> Path:
+    """The fetched input whose name ends with ``ends``."""
+    import json
+
+    doc = json.loads((work.parents[1] / "inputs.json").read_text())[item.name]
+    return Path(next(p for rel, p in doc.items() if rel.endswith(ends)))
+
+
+def _axial_row(label: str, vol_xyz, aff, lo, hi, cmap: str, mask_xyz=None, plane="axial") -> tuple:
+    vol_r, zooms = to_ras(vol_xyz, aff)
+    m = np.isfinite(vol_r) if mask_xyz is None else to_ras(mask_xyz.astype(np.float32), aff)[0] > 0
+    grid = render.Grid(vol_r, zooms, m, n_cut=7)
+    return label, row_panels(grid, vol_r, plane, lo, hi, cmap, height=170)
+
+
+def fig_slicetime(item, r, out: Path) -> list[Path]:
+    """When each slice was taken, and what shifting it to the start of the TR does.
+
+    The map is how far the shift moves each voxel's series (RMS change over its SD), so
+    the slices acquired late in the TR stand out; the trace is one of their voxels, its
+    raw samples drawn at the times they were actually acquired."""
+    from matplotlib.figure import Figure
+
+    w = Path(r.work)
+    st = np.loadtxt(w / "tpattern.txt", ndmin=1)
+    raw, aff = _vol4(_input_series(item, w))
+    ref = _vol4(w / "ref_tshift.nii")[0]
+    ffs = _vol4(w / "ffs_tshift.nii")[0]
+    nt = ref.shape[-1]
+    raw = raw[..., :nt]
+    mu = raw.mean(-1)
+    mask = mu > 0.25 * np.percentile(mu[mu > 0], 98)
+    sd = raw.std(-1)
+    moved = np.where(mask, np.sqrt(((ref - raw) ** 2).mean(-1)) / np.maximum(sd, 1e-6), np.nan)
+    tr = float(nib_load(_input_series(item, w)).header.get_zooms()[3]) or 1.0
+    late = int(np.argmax(st))
+    # a strong in-brain voxel of the last slice: the 90th percentile of its tSNR
+    snr = np.where(mask[..., late], mu[..., late] / np.maximum(sd[..., late], 1e-6), np.nan)
+    q = np.nanpercentile(snr, 90)
+    i, j = np.unravel_index(int(np.nanargmin(np.abs(snr - q))), snr.shape)
+    rows = [
+        _axial_row("series moved\nRMS / SD, 0 to 1", moved, aff, 0, 1, "inferno", mask, "coronal")
+    ]
+
+    t = np.arange(nt) * tr
+    win = slice(0, min(nt, int(round(24 / tr))))
+    pct = 100 / max(float(mu[i, j, late]), 1e-6)
+    with style.mpl_style():
+        fig = Figure(figsize=(style.WIDTH / 100, 5.2), dpi=100)
+        a0, a1 = fig.subplots(1, 2, gridspec_kw={"width_ratios": [1, 2.6]})
+        a0.scatter(st * 1000, np.arange(len(st)), s=9, color=FFS_COLOUR)
+        a0.set_xlabel("acquired at (ms into the TR)")
+        a0.set_ylabel("slice")
+        n_shots = len(set(np.round(st, 4)))
+        a0.set_title(f"{len(st)} slices in {n_shots} shots", loc="left")
+        tt = t[win]
+        a1.plot(tt + st[late], (raw[i, j, late, win] - mu[i, j, late]) * pct, "o", ms=4,
+                color=style.MUTED, label=f"raw, at its acquisition time (+{st[late] * 1000:.0f} ms)")  # fmt: skip
+        a1.plot(tt, (ref[i, j, late, win] - mu[i, j, late]) * pct, color=REF_COLOUR, lw=3.2,
+                alpha=0.9, label="3dTshift, at the TR's start")  # fmt: skip
+        a1.plot(tt, (ffs[i, j, late, win] - mu[i, j, late]) * pct, color=FFS_COLOUR, lw=1.1,
+                label="ffs_slicetime")  # fmt: skip
+        a1.set_xlabel("seconds")
+        a1.set_ylabel("% of mean")
+        a1.set_title(f"A voxel in slice {late}, the last acquired", loc="left")
+        a1.legend(loc="upper right", ncols=1)
+        fig.tight_layout()
+        plots = render.figure_image(fig)
+    body = render.vstack([render.montage(rows, label_w=LABEL_W), plots])
+    cap = (
+        "Slice timing, wsinc9, to the start of each TR. Left: the acquisition order the "
+        "sidecar gives. Right: one voxel's raw samples where they were taken, 3dTshift's "
+        "(thick grey) and ffs_slicetime's drawn over it, at the TR's start. The coronal map "
+        "shows how much the shift changes each voxel's series, slice by slice."
+    )
+    return [_finish(item, r, body, out, cap)]
+
+
+def fig_nordic(item, r, out: Path) -> list[Path]:
+    """tSNR before and after, MATLAB's and ffs's, on one scale; both g-factor maps; and a
+    voxel's series. ffs here is the parity recipe (MATLAB's estimator and overlap).
+    Without MATLAB, ffs's alone."""
+    from matplotlib.figure import Figure
+
+    w = Path(r.work)
+    raw_p = _input_series(item, w)
+    raw, aff = _vol4(raw_p)
+    have_ref = (w / "ref/nordic.nii").exists()
+    ffs = _vol4(w / "ffs/nordic.nii.gz")[0]
+    ref = _vol4(w / "ref/nordic.nii")[0] if have_ref else ffs
+    keep = min(raw.shape[-1], ref.shape[-1], ffs.shape[-1])
+    keep -= int(r.metrics.get("reference", {}).get("noise_volumes") or 0)
+    raw, ref, ffs = raw[..., :keep], ref[..., :keep], ffs[..., :keep]
+    mu = raw.mean(-1)
+    mask = mu > 0.25 * np.percentile(mu[mu > 0], 98)
+    ts = {n: np.where(mask, tsnr(v), np.nan) for n, v in (("raw", raw), ("ref", ref), ("ffs", ffs))}
+    hi = float(np.nanpercentile(ts["ffs"], 99))
+
+    def gmap(path: Path) -> np.ndarray:
+        g = np.squeeze(np.asarray(nib_load(path).dataobj, np.float32))
+        return g[..., 0] if g.ndim == 4 else g
+
+    g_ffs = gmap(w / "ffs/nordic_gfactor.nii.gz")
+    g_ref = gmap(w / "ref/gfactor_nordic.nii") if have_ref else g_ffs
+    # each tool's g map on its own scale (MATLAB's is in raw noise units): over its median
+    g_ref = g_ref / max(float(np.median(g_ref[mask])), 1e-12)
+    g_ffs = g_ffs / max(float(np.median(g_ffs[mask])), 1e-12)
+    g_hi = float(np.nanpercentile(g_ref[mask], 99))
+    rows = [_axial_row(f"tSNR, raw\n0 to {hi:.0f}", ts["raw"], aff, 0, hi, "viridis", mask)]
+    if have_ref:
+        rows.append(_axial_row("tSNR,\nNIFTI_NORDIC", ts["ref"], aff, 0, hi, "viridis", mask))
+    rows.append(_axial_row("tSNR,\nffs_nordic", ts["ffs"], aff, 0, hi, "viridis", mask))
+    g_rows = [("MATLAB", g_ref)] if have_ref else []
+    for who, g in [*g_rows, ("ffs", g_ffs)]:
+        label = f"g-factor, {who}\n/ median, 0 to {g_hi:.1f}"
+        rows.append(_axial_row(label, np.where(mask, g, np.nan), aff, 0, g_hi, "magma", mask))
+    v = np.where(mask, ts["raw"], np.nan)
+    med = np.nanmedian(v)
+    i, j, z = np.unravel_index(int(np.nanargmin(np.abs(v - med))), v.shape)
+    tr = float(nib_load(raw_p).header.get_zooms()[3]) or 1.0
+    n = min(keep, int(round(90 / tr)))
+    t = np.arange(n) * tr
+    m0 = max(float(mu[i, j, z]), 1e-6)
+
+    def pct(x: np.ndarray) -> np.ndarray:
+        return (x[i, j, z, :n] - m0) / m0 * 100
+
+    with style.mpl_style():
+        fig = Figure(figsize=(style.WIDTH / 100, 2.8), dpi=100)
+        ax = fig.subplots()
+        ax.plot(t, pct(raw), color=style.MUTED, lw=0.9, label="raw")
+        if have_ref:
+            ax.plot(t, pct(ref), color=REF_COLOUR, lw=3.2, alpha=0.9, label="NIFTI_NORDIC")
+        ax.plot(t, pct(ffs), color=FFS_COLOUR, lw=1.1, label="ffs_nordic")
+        ax.set_xlabel("seconds")
+        ax.set_ylabel("% of mean")
+        ax.set_title(f"A voxel at the median raw tSNR ({med:.0f})", loc="left")
+        ax.legend(loc="upper right", ncols=3)
+        fig.tight_layout()
+        plots = render.figure_image(fig)
+    body = render.vstack([render.montage(rows, label_w=LABEL_W), plots])
+    i_ = r.metrics.get("intrinsic", {})
+    parts = [f"raw {i_['tsnr_raw']:.0f}"] if "tsnr_raw" in i_ else []
+    parts += [f"MATLAB {i_['tsnr_ref']:.0f}"] if "tsnr_ref" in i_ else []
+    parts += [f"ffs {i_['tsnr_ffs']:.0f}"] if "tsnr_ffs" in i_ else []
+    parts += (
+        [f"ffs default recipe {i_['tsnr_ffs_default']:.0f}"] if "tsnr_ffs_default" in i_ else []
+    )
+    cap = (
+        f"NORDIC on magnitude and phase. Median tSNR in the head: {', '.join(parts)}. The "
+        "g-factor maps are each tool's own estimate of the noise amplification."
+    )
+    return [_finish(item, r, body, out, cap)]
+
+
+def fig_physio(item, r, out: Path) -> list[Path]:
+    """Cardiac and respiratory cycles read from the images alone, against the recording.
+
+    The map is where ffs_physio found the pulse (its cardiac weight). The traces put the
+    recorded cycle phase (from the ECG's R peaks) beside the phase ffs_physio gives every
+    slice at its own acquisition time, merged in time order; the bars are the phase
+    locking per slice."""
+    import json
+
+    from matplotlib.figure import Figure
+
+    from ..benchmark.checks.physio import _read_physio, _recording
+
+    w = Path(r.work)
+    z = np.load(w / "truth.npz")
+    times = z["times"]
+    wmap, aff = _vol4(w / "ffs/run.cardiac_weight.nii.gz")
+    wmap = np.squeeze(wmap)
+    mean = np.asarray(nib_load(_input_series(item, w)).dataobj[..., :10], np.float32).mean(-1)
+    mask = mean > 0.25 * np.percentile(mean[mean > 0], 98)
+    w_hi = float(np.percentile(np.abs(wmap[mask]), 99.5)) or 1.0
+    rows = [
+        _axial_row("mean EPI", mean, aff, 0, float(np.percentile(mean, 99.5)), "gray", mask),
+        _axial_row("cardiac weight", np.where(mask, np.abs(wmap), np.nan), aff, 0, w_hi, "inferno", mask),
+    ]  # fmt: skip
+    order = np.argsort(times.ravel())
+    tt = times.ravel()[order]
+    m = r.metrics.get("truth", {})
+    belt = None
+    phys = _input_path(item, w, "_physio.tsv.gz")
+    meta = json.loads(phys.with_name(phys.name.replace(".tsv.gz", ".json")).read_text())
+    rec = _recording(_read_physio(phys, meta), meta)
+    if "respiratory" in rec:
+        bt, bx = rec["respiratory"]
+        step = max(1, int(float(meta["SamplingFrequency"]) / 25))
+        bt, bx = bt[::step], bx[::step]
+        belt = (bt, (bx - bx.mean()) / (bx.std() or 1))
+
+    t0 = 60.0
+    with style.mpl_style():
+        n_ax = 4 if belt is not None and "resp_phi_ffs" in z else 3
+        fig = Figure(figsize=(style.WIDTH / 100, 1.95 * n_ax + 0.4), dpi=100)
+        axes = list(fig.subplots(n_ax, 1))
+        ax = axes[0]
+        win = (tt >= t0) & (tt <= t0 + 12)
+        if "card_phi_rec" in z:
+            ax.plot(
+                tt[win],
+                np.cos(z["card_phi_rec"].ravel()[order][win]),
+                color=REF_COLOUR,
+                lw=3.2,
+                alpha=0.9,
+                label="from the ECG",
+            )
+        ax.plot(
+            tt[win],
+            np.cos(z["card_phi_ffs"].ravel()[order][win]),
+            color=FFS_COLOUR,
+            lw=1.1,
+            label="ffs_physio, from the images",
+        )
+        pk = z["card_peaks"]
+        for p in pk[(pk >= t0) & (pk <= t0 + 12)]:
+            ax.axvline(p, color=style.MUTED, lw=0.6, zorder=0)
+        ax.set_ylabel("cos(phase)")
+        ax.set_xlabel("seconds")
+        plv_s = m.get("card_plv")
+        lag_ms = None
+        if "card_phi_rec" in z and pk.size > 2:
+            # phase locking scores a steady offset as locked: show it, in ms into the beat.
+            # Its value is a convention (ffs's zero is a peak of an arbitrary-sign trace)
+            ok = z["card_ok"].ravel()
+            dphi = np.angle(np.exp(1j * (z["card_phi_ffs"].ravel() - z["card_phi_rec"].ravel())))[
+                ok
+            ]
+            rr = np.interp(times.ravel()[ok], 0.5 * (pk[1:] + pk[:-1]), np.diff(pk))
+            lag_ms = np.mod(-dphi / (2 * np.pi), 1.0) * rr * 1000
+        ax.set_title(
+            f"Cardiac cycle, 12 s; R peaks as lines. Phase locking {plv_s:.3f}, "
+            f"a fixed offset of {np.median(lag_ms):.0f} ms"
+            if plv_s and lag_ms is not None
+            else "Cardiac cycle",
+            loc="left",
+        )
+        ax.legend(loc="upper right", ncols=2)
+
+        ax = axes[1]
+        if pk.size > 2:
+            mid = 0.5 * (pk[1:] + pk[:-1])
+            ax.plot(mid, 60 / np.diff(pk), color=REF_COLOUR, lw=2.4, alpha=0.9, label="ECG")
+        ffs_rate = None
+        rates = w / "ffs/run.rates.tsv"
+        if rates.exists():
+            rt = np.genfromtxt(rates, dtype=None, names=True, delimiter="\t", encoding=None)
+            sel = rt["band"] == "cardiac"
+            ffs_rate = (rt["time_s"][sel], rt["rate_per_min"][sel])
+            ax.plot(*ffs_rate, color=FFS_COLOUR, lw=1.3, label="ffs_physio")
+        ax.set_ylabel("beats / min")
+        ax.set_xlabel("seconds")
+        ax.set_title(
+            f"Heart rate over the run: ECG {m.get('card_rate_rec_per_min', 0):.1f}, ffs {m.get('card_rate_ffs_per_min', 0):.1f} per min",
+            loc="left",
+        )
+        ax.legend(loc="upper right", ncols=2)
+
+        ax = axes[2]
+        if lag_ms is not None:
+            ax.hist(lag_ms, bins=60, color=FFS_COLOUR)
+            ax.axvline(float(np.median(lag_ms)), color=style.INK2, lw=1)
+        ax.set_xlabel("ms after the R peak at which ffs_physio's cycle starts")
+        ax.set_ylabel("samples")
+        ax.set_title(
+            "The offset, every slice of every volume: one narrow peak means the cycles stay locked",
+            loc="left",
+        )
+        if n_ax == 4 and belt is not None:
+            ax = axes[3]
+            bwin = (belt[0] >= 30) & (belt[0] <= 120)
+            ax.plot(
+                belt[0][bwin], belt[1][bwin], color=REF_COLOUR, lw=2.4, alpha=0.9, label="belt (z)"
+            )
+            rwin = (tt >= 30) & (tt <= 120)
+            ax.plot(
+                tt[rwin],
+                np.cos(z["resp_phi_ffs"].ravel()[order][rwin]),
+                color=FFS_COLOUR,
+                lw=1.1,
+                label="ffs_physio cos(phase)",
+            )
+            ax.set_xlabel("seconds")
+            ax.set_title(
+                f"Breathing, 90 s: ffs median {m.get('resp_rate_ffs_per_min', 0):.0f} per min",
+                loc="left",
+            )
+            ax.legend(loc="upper right", ncols=2)
+        fig.tight_layout()
+        plots = render.figure_image(fig)
+    body = render.vstack([render.montage(rows, label_w=LABEL_W), plots])
+    cap = (
+        "ffs_physio reads the cardiac and breathing cycles from the magnitude and phase "
+        "images alone; the recording plays no part. The ECG is the judge for the heart: "
+        "the image-derived cycle holds one offset from the R peak all run (where it puts "
+        "phase zero is a convention, not a measurement). The belt is drawn for breathing but not scored: on this run it "
+        "has energy at two rates (about 18 and 27 per minute)."
+    )
+    return [_finish(item, r, body, out, cap)]
+
+
 def nib_load(path: Path):
     import nibabel as nib
 
@@ -665,6 +968,9 @@ MAKERS = {
     "pair": fig_pair,
     "firstlevel": fig_firstlevel,
     "tproject": fig_tproject,
+    "slicetime": fig_slicetime,
+    "nordic": fig_nordic,
+    "physio": fig_physio,
 }
 
 

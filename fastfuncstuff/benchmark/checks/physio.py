@@ -599,6 +599,7 @@ class PhysioCheck(Check):
         found = bool(cw.get("found", False))
         m: dict[str, float | None] = {"card_found": float(found)}
         readers: dict[str, dict] = {}
+        saved: dict[str, np.ndarray] = {}  # what a figure needs: truth.npz
         for kind, band, short in (("cardiac", CARDIAC_BAND, "card"), ("respiratory", RESP_BAND, "resp")):  # fmt: skip
             cands = card_cands if kind == "cardiac" else resp_cands
             if not cands:
@@ -612,12 +613,15 @@ class PhysioCheck(Check):
             m[f"{short}_ibi_cv_rec"] = r.get("rcv")
             m[f"{short}_messy"] = float(r["verdict"] == "messy")
             m[f"{short}_unscored"] = float(r["verdict"] == "unreadable")
+            saved[f"{short}_peaks"] = np.asarray(r["peaks"], float)
+            saved[f"{short}_phi_ffs"] = phi_ffs
             if r["verdict"] == "unreadable":
                 m[f"{short}_plv"] = None
                 continue
             # scored only where the recording's intervals are plausible beats (breaths)
             phi_rec = beat_phase(r["peaks"], times.ravel()).reshape(times.shape)
             ok = plausible_times(r["peaks"], r["good"], times.ravel()).reshape(times.shape)
+            saved[f"{short}_phi_rec"], saved[f"{short}_ok"] = phi_rec, ok
             m[f"{short}_plv"] = plv(phi_ffs[ok], phi_rec[ok])
             m[f"{short}_rate_rec_per_min"] = r["rate"]
         hr_ffs = cw.get("heart_rate_per_min_median", summary.get("heart_rate_per_min_median"))
@@ -635,6 +639,9 @@ class PhysioCheck(Check):
         if (rp := m.get("resp_plv")) is not None:
             m["resp_right"] = float(rp > PLV_RIGHT)
         res.metrics["truth"] = m
+        if saved:
+            np.savez_compressed(work / "truth.npz", times=times, **saved)
+            res.artifacts.append((work / "truth.npz", "keep"))
 
         for f in sorted((work / "ffs").glob("run.*")):
             res.artifacts.append((f, "regenerable" if f.suffix == ".gz" else "keep"))

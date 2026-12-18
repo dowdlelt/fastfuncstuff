@@ -244,7 +244,8 @@ def run_item(
     res = ItemResult(item.name, item.title, item.check, "done")
     missing = [n for n in item.needs if not have.get(n)]
     chk = all_checks()[item.check]()
-    if missing and not (item.ffs_only or chk.ffs_only_ok):
+    # with a bench time to quote, an item runs ffs alone when its reference is missing
+    if missing and not (item.ffs_only or chk.ffs_only_ok or item.bench_ref):
         res.status, res.note = "skipped", f"needs {', '.join(missing)}"
         return res
     chk.with_reference = not (item.ffs_only or missing)
@@ -285,7 +286,7 @@ def run_item(
         times[side] = sec
         res.timings.append({"side": side, "label": spec.timing.get(side, side), "device": dev,
                             "seconds": sec})  # fmt: skip
-    if item.ffs_only and item.bench_ref and "ref" not in times:
+    if not chk.with_reference and item.bench_ref and "ref" not in times:
         times["ref"] = float(item.bench_ref["seconds"])
         res.timings.append({"side": "ref", "label": item.bench_ref["tool"], "device": "cpu",
                             "seconds": times["ref"], "from_bench": True,

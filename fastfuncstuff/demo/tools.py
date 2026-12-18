@@ -26,6 +26,8 @@ class Package:
     def path(self) -> str | None:
         if self.key == "spm":
             return spm_dir()
+        if self.key == "nordic":
+            return nordic_dir()
         if self.key == "niimath":  # the bench's own lookup: $FFS_BENCH_NIIMATH, then PATH
             from ..benchmark.arms import NIIMATH
 
@@ -43,6 +45,7 @@ PACKAGES = (
     Package("niimath", "niimath", "niimath", "a fast C implementation of common steps"),
     Package("matlab", "MATLAB", "matlab", "SPM, NORDIC, GLMsingle"),
     Package("spm", "SPM", "", "unified segmentation"),
+    Package("nordic", "NIFTI_NORDIC", "", "NORDIC denoising"),
     Package("fireants", "FireANTs", "", "GPU SyN"),
     Package("pigz", "pigz", "pigz", "parallel gzip"),
     Package("zstd", "zstd", "zstd", "Zstandard"),
@@ -58,6 +61,16 @@ def spm_dir() -> str | None:
     if not (shutil.which(matlab) or Path(matlab).is_file()):
         return None
     return str(SPM_DIR) if (SPM_DIR / "spm.m").is_file() else None
+
+
+def nordic_dir() -> str | None:
+    """The NIFTI_NORDIC toolbox when MATLAB is here to run it."""
+    from ..benchmark.checks.nordic import MATLAB, NORDIC_TOOLBOX
+
+    matlab = os.environ.get("FFS_MATLAB", MATLAB)
+    if not (shutil.which(matlab) or Path(matlab).is_file()):
+        return None
+    return str(NORDIC_TOOLBOX) if (NORDIC_TOOLBOX / "NIFTI_NORDIC.m").is_file() else None
 
 
 def available() -> dict[str, str | None]:
