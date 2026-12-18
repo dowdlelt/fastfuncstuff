@@ -4731,6 +4731,8 @@ def allineate(
 
 # Source-corner distance under which auto's two lpc fits count as the same answer.
 _LPC_PAIR_AGREE_MM = 6.0
+# Source-corner distance from the headers within which a fit refined them, not walked off.
+_NEAR_HEADERS_MM = 6.0
 # Local |r| score above which a lpa fit that doubles lpc's is the answer outright.
 _LPA_DECISIVE = 0.5
 
@@ -4827,6 +4829,22 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
             if verb >= 1:
                 print(f"  -cost auto: both lpc fits agree ({gap:.1f} mm apart); lpa set aside")
     k = 1 if lpa_decides else int(np.argmax(scores))
+    if config.lpc_edge == "flipdrop" and cands[k][0] == "headers":
+        # The headers are there for fits that walk off. One that stayed close did not,
+        # and refined them: with headers 2 mm off, edge agreement put them 0.00-0.02
+        # above fits at 0.2-0.5 mm in 6 of 40 cases (synthbench, 2026-12-18).
+        near = [
+            j
+            for j, (n, m, *_) in enumerate(cands)
+            if n != "headers"
+            and np.isfinite(scores[j])
+            and _corner_motion_mm(cands[k][1].cpu(), m.cpu(), tuple(source.shape), vox)
+            < _NEAR_HEADERS_MM
+        ]
+        if near:
+            k = max(near, key=lambda j: scores[j])
+            if verb >= 1:
+                print(f"  -cost auto: the {cands[k][0]} fit stayed near the headers; using it")
     if not lpa_decides and not np.isfinite(scores[k]):
         # Too little brain in view for edges (a small slab or test volume): fall back
         # to the larger |local r| of the two fits on one set of match points.

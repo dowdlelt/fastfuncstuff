@@ -168,6 +168,8 @@ def test_a_slabs_cut_faces_are_not_its_outline(tmp_path, monkeypatch):
         ([0.20, 0.40, 0.10, 0.30], 40.0, True, "lpa"),  # flip loses, the lpc fits disagree
         ([0.20, 0.40, 0.10, 0.30], 1.0, True, "lpc-flip"),  # they agree: lpa is set aside
         ([0.35, 0.40, 0.10, 0.30], 1.0, True, "lpc"),
+        ([0.40, 0.20, 0.41], 40.0, False, "headers"),  # the fits walked off: headers stand
+        ([0.40, 0.20, 0.41], 1.0, False, "lpc"),  # a fit that stayed near refined them
     ],
 )
 def test_auto_fits_lpc_flipped_only_when_lpa_beats_flipdrop(
