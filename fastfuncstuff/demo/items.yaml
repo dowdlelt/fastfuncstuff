@@ -13,6 +13,11 @@
 #   figure    the figure maker in demo/figures.py
 #   movie     the ffs tool re-run, untimed, with its movie on (figures.MOVIE_RECIPES)
 #   options   check attributes to set before it runs, e.g. ffs_arms to run only the right cost
+#   requires  packages needed even to run ffs alone (a template, a judge)
+#   cohort    more units of the same check: [{key, inputs}]; times are medians per unit
+#
+# A dataset is an OpenNeuro bucket (source) or one tarball (archive: {url, bytes}),
+# downloaded once into the cache and unpacked only as far as the items need.
 
 datasets:
   ds001168:
@@ -27,6 +32,11 @@ datasets:
     source: s3://openneuro.org/ds006926
     name: Complex multi-echo fMRI (3T, magnitude + phase, physiology, visual-motor task)
     license: CC0
+  Mindboggle101:
+    archive: {url: "https://osf.io/download/tyvhs/", bytes: 408405203}
+    host: OSF
+    name: Mindboggle-101, OASIS-TRT-20 volumes (Klein & Tourville 2012), manual DKT31 labels
+    license: CC BY 4.0
 
 items:
   - name: moco
@@ -253,3 +263,31 @@ items:
     blurb: >-
       ffs_blipflip against FSL topup (b02b0) and, when AFNI is here, 3dQwarp -plusminus as
       afni_proc.py runs it, on a reversed phase-encoding pair at 7T.
+
+  - name: warp_mni
+    title: Subject to MNI, every warp tool
+    check: warp_mni
+    dataset: Mindboggle101
+    key: {acq: T1w-head, subject: OASIS-TRT-20-1}
+    inputs: [OASIS-TRT-20_volumes/OASIS-TRT-20-1/t1weighted.nii.gz, OASIS-TRT-20_volumes/OASIS-TRT-20-1/t1weighted_brain.nii.gz, OASIS-TRT-20_volumes/OASIS-TRT-20-1/labels.DKT31.manual.nii.gz]
+    cohort:
+      - key: {acq: T1w-head, subject: OASIS-TRT-20-2}
+        inputs: [OASIS-TRT-20_volumes/OASIS-TRT-20-2/t1weighted.nii.gz, OASIS-TRT-20_volumes/OASIS-TRT-20-2/t1weighted_brain.nii.gz, OASIS-TRT-20_volumes/OASIS-TRT-20-2/labels.DKT31.manual.nii.gz]
+      - key: {acq: T1w-head, subject: OASIS-TRT-20-3}
+        inputs: [OASIS-TRT-20_volumes/OASIS-TRT-20-3/t1weighted.nii.gz, OASIS-TRT-20_volumes/OASIS-TRT-20-3/t1weighted_brain.nii.gz, OASIS-TRT-20_volumes/OASIS-TRT-20-3/labels.DKT31.manual.nii.gz]
+    requires: [afni]  # the MNI152_2009 template and the label judges are AFNI's
+    ffs_only: true  # @SSwarper takes 1.5-2 h a subject, ANTs ~20 min: quoted from the bench
+    bench_ref:
+      - {side: ref, seconds: 6617, tool: "@SSwarper", host: "Chronos, 6 threads, median of 3 Mindboggle subjects"}
+      - {side: ref_ants, seconds: 1130, tool: ANTs SyN, host: "Chronos, 6 threads, median of 3 Mindboggle subjects"}
+    # work -cohort warp_mni on Mindboggle101, 2026-11-29: @SSwarper and ANTs on 83 subjects
+    bench_cohort:
+      n: 83-98
+      pair_dice_mean: {sswarper: 0.512, ants: 0.540, formwarp: 0.542, fireants: 0.574, qwarp: 0.585, optiwarp_hs: 0.606}
+    figure: warp_mni
+    blurb: >-
+      Three Mindboggle-101 heads to the MNI152 2009 template, the way ffs_autoproc -do_mni
+      does it: ffs_allineate, then each ffs nonlinear tool (ffs_qwarp, ffs_optiwarp,
+      ffs_formwarp), and FireANTs SyN on the same affine where it is installed. Manual
+      cortical labels ride along with each warp; the score is how well two subjects' labels
+      land on each other in the template, which rewards anatomy, not intensity matching.

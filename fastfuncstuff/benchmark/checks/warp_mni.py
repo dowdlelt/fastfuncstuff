@@ -380,6 +380,13 @@ class WarpMniCheck(Check):
                                  for k, (c, a) in FFS_NL.items()}, **ffs_version(), "device": device}  # fmt: skip
         return res
 
+    def cohort_metrics(self, unit_dirs: list[Path]) -> dict[str, dict]:
+        """The truth judge over a handful of units run here (``ffs_demo``): the scalars of
+        :func:`cohort_scores`, keyed ``<score>_<tool>`` like the per-unit judges."""
+        scores = cohort_scores(unit_dirs)
+        return {"cohort": {f"{k}_{tool}": v for tool, d in scores.items() for k, v in d.items()
+                           if isinstance(v, int | float)}}  # fmt: skip
+
 
 def _fireants_version() -> str:
     from importlib.metadata import PackageNotFoundError, version

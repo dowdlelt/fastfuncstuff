@@ -84,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(sys.argv[1:] if argv is None else argv)
     if args.redraw is not None:
         return redraw(args.redraw)
-    from fastfuncstuff.demo import runner, tools
+    from fastfuncstuff.demo import all_checks, runner, tools
     from fastfuncstuff.demo.runner import BOLD, DIM, GREEN, RESET, YELLOW, say
 
     datasets, items = runner.load_items()
@@ -110,9 +110,17 @@ def main(argv: list[str] | None = None) -> int:
     say(f"{BOLD}Plan{RESET}")
     for it in items:
         missing = [n for n in it.needs if not have.get(n)]
-        how = "ffs only (reference time from the bench)" if it.ffs_only else "ffs and reference"
-        if missing:
+        lacking = [n for n in it.requires if not have.get(n)]
+        quotes = "times" if isinstance(it.bench_ref, list) else "time"
+        how = "ffs and reference"
+        if lacking:
+            how = f"{YELLOW}skipped: needs {', '.join(lacking)}{RESET}"
+        elif it.ffs_only or (missing and it.bench_ref):
+            how = f"ffs only (reference {quotes} from the bench)"
+        elif missing and not all_checks()[it.check].ffs_only_ok:
             how = f"{YELLOW}skipped: needs {', '.join(missing)}{RESET}"
+        elif missing:
+            how = "ffs only"
         say(f"  {it.name:<10} {it.title:<44} {DIM}{how}{RESET}")
     if not args.no_compression:
         say(

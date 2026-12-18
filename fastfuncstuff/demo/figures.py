@@ -175,6 +175,10 @@ def _short_label(label: str) -> str:
 
 def _subtitle(item, r) -> str:
     warm = " ffs tools started warm through ffs_daemon." if r.warm else ""
+    if item.cohort:
+        keys = [item.key, *(u["key"] for u in item.cohort)]
+        who = ", ".join(str(k.get("subject") or k.get("sub")) for k in keys)
+        return f"{item.dataset}: {len(keys)} subjects ({who}); times are medians per subject.{warm}"
     return (
         f"{item.dataset} {' '.join(f'{k}-{v}' for k, v in item.key.items() if k != 'acq')}.{warm}"
     )
@@ -1010,6 +1014,137 @@ def fig_blipflip(item, r, out: Path) -> list[Path]:
     return [_finish(item, r, body, out, cap)]
 
 
+MNI_ROWS = (  # (folder, label, cohort tool key)
+    ("ffs_qwarp", "ffs_qwarp", "qwarp"),
+    ("ffs_optiwarp_hs", "ffs_optiwarp", "optiwarp_hs"),
+    ("ffs_formwarp", "ffs_formwarp\n(ANTs' SyN flags)", "formwarp"),
+    ("fireants", "FireANTs SyN", "fireants"),
+)
+
+
+def _label_agreement(paths: list[Path]) -> np.ndarray:
+    """Per voxel, the share of subject pairs that put the same label there, over the pairs
+    where either subject has one; NaN where no subject does."""
+    import itertools
+
+    labs = [np.asarray(nib_load(p).dataobj, np.int32) for p in paths]
+    agree = np.zeros(labs[0].shape, np.float32)
+    seen = np.zeros(labs[0].shape, np.float32)
+    for a, b in itertools.combinations(labs, 2):
+        either = (a > 0) | (b > 0)
+        seen += either
+        agree += either & (a == b)
+    return np.where(seen > 0, agree / np.maximum(seen, 1), np.nan)
+
+
+def fig_warp_mni(item, r, out: Path) -> list[Path]:
+    """Where the subjects' manual labels land on each other in the template, per tool.
+
+    Each row is every pair of subjects compared voxel by voxel (bright: the same label in
+    both); the plot puts this run's pairwise Dice beside the bench's whole cohort."""
+    from matplotlib.figure import Figure
+
+    w = Path(r.work)
+    units = sorted(
+        (d for d in w.iterdir() if (d / "prep/tmpl_brain.nii.gz").exists()), key=lambda d: d.name
+    )
+    tmpl = nib_load(units[0] / "prep/tmpl_brain.nii.gz")
+    aff = tmpl.affine
+    tv = np.asarray(tmpl.dataobj, np.float32)
+    tmask = np.asarray(nib_load(units[0] / "prep/tmpl_mask.nii.gz").dataobj) > 0
+    coh = r.metrics.get("cohort", {})
+    bench = item.bench_cohort.get("pair_dice_mean", {})
+    n_bench = item.bench_cohort.get("n", "")
+
+    def label(name: str, key: str) -> str:
+        here = coh.get(f"pair_dice_mean_{key}")
+        b = bench.get(key)
+        lines = [name] + ([f"pair Dice {here:.3f} here"] if here is not None else [])
+        return "\n".join(lines + ([f"bench {b:.3f}"] if b is not None else []))
+
+    rows = [
+        _axial_row(
+            "MNI152 2009\ntemplate", tv, aff, 0, float(np.percentile(tv[tmask], 99)), "gray", tmask
+        )
+    ]
+    aff_paths = [u / "ffs_qwarp/labels_affine_mni.nii.gz" for u in units]
+    if all(p.exists() for p in aff_paths):
+        rows.append(
+            _axial_row(
+                "affine only\n(ffs_allineate)",
+                _label_agreement(aff_paths),
+                aff,
+                0,
+                1,
+                "inferno",
+                tmask,
+            )
+        )
+    drawn = []
+    for folder, name, key in MNI_ROWS:
+        paths = [u / folder / "labels_mni.nii.gz" for u in units]
+        if all(p.exists() for p in paths):
+            rows.append(
+                _axial_row(label(name, key), _label_agreement(paths), aff, 0, 1, "inferno", tmask)
+            )
+            drawn.append(key)
+    body = [render.montage(rows, label_w=LABEL_W)]
+
+    tools = [("sswarper", "@SSwarper"), ("ants", "ANTs SyN"), ("formwarp", "ffs_formwarp"),
+             ("fireants", "FireANTs SyN"), ("qwarp", "ffs_qwarp"), ("optiwarp_hs", "ffs_optiwarp")]  # fmt: skip
+    tools = [(k, n) for k, n in tools if k in bench or f"pair_dice_mean_{k}" in coh]
+    with style.mpl_style():
+        fig = Figure(figsize=(style.WIDTH / 100, 0.42 * len(tools) + 1.1), dpi=100)
+        ax = fig.add_axes(
+            (0.22, 0.75 / (0.42 * len(tools) + 1.1), 0.7, 1 - 1.15 / (0.42 * len(tools) + 1.1))
+        )
+        y = np.arange(len(tools))
+        for yi, (k, _) in zip(y, tools, strict=True):
+            ffs = k in ("formwarp", "qwarp", "optiwarp_hs")
+            if k in bench:
+                ax.barh(
+                    yi, bench[k], color=FFS_COLOUR if ffs else REF_COLOUR, height=0.6, alpha=0.55
+                )
+                ax.text(
+                    bench[k] - 0.002,
+                    yi,
+                    f"{bench[k]:.3f}",
+                    va="center",
+                    ha="right",
+                    fontsize=10,
+                    color=style.INK,
+                )
+            if (v := coh.get(f"pair_dice_mean_{k}")) is not None:
+                ax.plot([v], [yi], "o", color=style.INK, ms=7)
+        ax.set_yticks(y, [n for _, n in tools], fontsize=10)
+        lo = min(
+            [bench[k] for k, _ in tools if k in bench]
+            + [coh.get(f"pair_dice_mean_{k}", 1) for k, _ in tools]
+        )
+        ax.set_xlim(
+            max(0.0, lo - 0.06),
+            max(
+                [*bench.values(), *(v for v in coh.values() if isinstance(v, float) and v < 1)],
+                default=1,
+            )
+            + 0.04,
+        )
+        ax.invert_yaxis()
+        ax.set_xlabel(f"manual labels, mean Dice between subjects in the template (bars: bench, {n_bench} subjects; "
+                      f"dots: the {len(units)} run here)")  # fmt: skip
+        ax.grid(axis="y", visible=False)
+        body.append(render.figure_image(fig))
+    cap = (
+        "Mindboggle-101 heads, each with its brain extraction and manual DKT31 cortical labels "
+        "(Klein & Tourville 2012). The labels follow each subject's warp into the template; "
+        "where two subjects' labels coincide is anatomy matched, which the warp's own cost "
+        "never sees. Rows: share of subject pairs labelling each voxel alike. @SSwarper and "
+        "ANTs take 1.5-2 h and ~20 min a subject on 6 cores, so their times and scores are "
+        "the bench's; everything else ran here."
+    )
+    return [_finish(item, r, render.vstack(body), out, cap)]
+
+
 def nib_load(path: Path):
     import nibabel as nib
 
@@ -1033,6 +1168,7 @@ MAKERS = {
     "nordic": fig_nordic,
     "physio": fig_physio,
     "blipflip": fig_blipflip,
+    "warp_mni": fig_warp_mni,
 }
 
 

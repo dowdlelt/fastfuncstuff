@@ -19,6 +19,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 ITEMS_YAML = Path(__file__).with_name("items.yaml")
 
 
@@ -36,8 +38,12 @@ class Item:
     quick: bool = False
     ffs_only: bool = False
     movie: str = ""  # the ffs tool re-run with its movie on (figures.MOVIE_RECIPES)
-    bench_ref: dict | None = None
+    # one {seconds, tool, host} for the check's "ref" side, or a list of them naming their side
+    bench_ref: dict | list | None = None
     pair: dict = field(default_factory=dict)
+    requires: list[str] = field(default_factory=list)  # needed even to run ffs alone
+    cohort: list[dict] = field(default_factory=list)  # more units: [{key, inputs}, ...]
+    bench_cohort: dict = field(default_factory=dict)  # the bench's cohort scores, quoted
     options: dict = field(
         default_factory=dict
     )  # check attributes to set, e.g. ffs_arms  # figures.fig_pair's settings
@@ -53,6 +59,53 @@ def load_items(path: Path = ITEMS_YAML) -> tuple[dict, list[Item]]:
 def manifest_for(datasets: dict, name: str) -> dict:
     """The part of a bench manifest that fetching and curation read."""
     return {"dataset_id": name, "source": {"kind": "s3", "uri": datasets[name]["source"]}}
+
+
+def quoted_refs(item: Item) -> list[dict]:
+    refs = item.bench_ref or []
+    return [{"side": "ref"} | r for r in ([refs] if isinstance(refs, dict) else refs)]
+
+
+def fetch_inputs(datasets: dict, name: str, rels: list[str], cache: Path):
+    """``(paths, downloaded)`` for ``rels``: from OpenNeuro, or from a dataset published as
+    one tarball (``archive: {url, bytes}``), downloaded once and unpacked only as far as the
+    members asked for."""
+    from ..benchmark.fetch import download, fetch
+
+    ds = datasets[name]
+    if "archive" not in ds:
+        return fetch(manifest_for(datasets, name), rels, cache)
+    import tarfile
+
+    root = Path(cache) / name
+    paths = {rel: root / rel for rel in rels}
+    want = {rel for rel, p in paths.items() if not p.exists()}
+    if not want:
+        return paths, []
+    arc = ds["archive"]
+    tar = root / Path(arc["url"].rstrip("/")).name
+    tar = root / f"{name}.tar.gz" if not tar.name.endswith((".tar.gz", ".tgz")) else tar
+    got: list[Path] = []
+    if not tar.exists() or tar.stat().st_size != int(arc.get("bytes", tar.stat().st_size)):
+        root.mkdir(parents=True, exist_ok=True)
+        part = tar.with_name(tar.name + f".part{os.getpid()}")
+        say(f"      {DIM}{arc['url']} ({int(arc.get('bytes', 0)) / 1e6:.0f} MB, once){RESET}")
+        download(arc["url"], part)
+        if "bytes" in arc and part.stat().st_size != int(arc["bytes"]):
+            raise OSError(f"{arc['url']}: got {part.stat().st_size} bytes, expected {arc['bytes']}")
+        part.replace(tar)
+        got.append(tar)
+    with tarfile.open(tar) as tf:
+        for m in tf:
+            if m.name in want:
+                tf.extract(m, root, filter="data")  # the data filter refuses paths leaving root
+                want.discard(m.name)
+                got.append(paths[m.name])
+                if not want:
+                    break
+    if want:
+        raise FileNotFoundError(f"not in {tar.name}: {sorted(want)}")
+    return paths, got
 
 
 # ---------------------------------------------------------------------------
@@ -238,21 +291,25 @@ def run_item(
 ) -> ItemResult:
     from ..benchmark.census import unit_curation
     from ..benchmark.checks import base as check_base
-    from ..benchmark.fetch import fetch
     from . import all_checks
 
     res = ItemResult(item.name, item.title, item.check, "done")
     missing = [n for n in item.needs if not have.get(n)]
     chk = all_checks()[item.check]()
     # with a bench time to quote, an item runs ffs alone when its reference is missing
+    if lacking := [n for n in item.requires if not have.get(n)]:
+        res.status, res.note = "skipped", f"needs {', '.join(lacking)}"
+        return res
     if missing and not (item.ffs_only or chk.ffs_only_ok or item.bench_ref):
         res.status, res.note = "skipped", f"needs {', '.join(missing)}"
         return res
     chk.with_reference = not (item.ffs_only or missing)
-    m = manifest_for(datasets, item.dataset)
-    say(f"    {DIM}inputs from OpenNeuro {item.dataset}:{RESET}")
+    m = manifest_for(datasets, item.dataset) if "source" in datasets[item.dataset] else None
+    units = [(item.key, item.inputs), *((u["key"], u["inputs"]) for u in item.cohort)]
+    where = "OpenNeuro" if m else datasets[item.dataset].get("host", "the web")
+    say(f"    {DIM}inputs from {where} {item.dataset}:{RESET}")
     t = time.monotonic()
-    paths, got = fetch(m, item.inputs, cache)
+    paths, got = fetch_inputs(datasets, item.dataset, [r for _, ins in units for r in ins], cache)
     if got:
         mb = sum(p.stat().st_size for p in got) / 1e6
         say(
@@ -260,7 +317,8 @@ def run_item(
         )
     else:
         say(f"      {DIM}{len(paths)} file(s) already in the cache{RESET}")
-    chk.curation = unit_curation(m, item.key.get("acq"))
+    if m is not None:
+        chk.curation = unit_curation(m, item.key.get("acq"))
     for k, v in item.options.items():
         setattr(chk, k, tuple(v) if isinstance(v, list) else v)
     record = out / "inputs.json"
@@ -273,28 +331,49 @@ def run_item(
     console = Console({"": work, "cache": cache / item.dataset})
     check_base.COMMAND_HOOK = console
     served0 = daemon.ensure() if daemon is not None else 0
+    runs, dirs = [], []
     try:
-        r = chk.run(item.key, paths, work, device)
+        for i, (key, ins) in enumerate(units):
+            # a cohort's units each get a folder; a single unit keeps the item's own
+            d = work / _unit_name(key) if item.cohort else work
+            if item.cohort:
+                say(f"    {BOLD}{_unit_name(key)}{RESET} {DIM}({i + 1} of {len(units)}){RESET}")
+            runs.append(chk.run(key, {r: paths[r] for r in ins}, d, device))
+            dirs.append(d)
     finally:
         check_base.COMMAND_HOOK = None
         console.flush()
     res.warm = daemon is not None and daemon.served() > served0
     res.commands, res.raw_commands = console.commands, console.raw
     spec = getattr(chk, "report")  # noqa: B009  # every check the demo runs declares one
+    per_side: dict[str, list[tuple[str, float]]] = {}
+    for r in runs:
+        for side, dev, sec, _thr in r.timings:
+            per_side.setdefault(side, []).append((dev, sec))
     times: dict[str, float] = {}
-    for side, dev, sec, _thr in r.timings:
-        times[side] = sec
-        res.timings.append({"side": side, "label": spec.timing.get(side, side), "device": dev,
-                            "seconds": sec})  # fmt: skip
-    if not chk.with_reference and item.bench_ref and "ref" not in times:
-        times["ref"] = float(item.bench_ref["seconds"])
-        res.timings.append({"side": "ref", "label": item.bench_ref["tool"], "device": "cpu",
-                            "seconds": times["ref"], "from_bench": True,
-                            "host": item.bench_ref.get("host", "")})  # fmt: skip
+    for side, got_ in per_side.items():
+        times[side] = float(np.median([sec for _, sec in got_]))  # a cohort: per unit
+        res.timings.append({"side": side, "label": spec.timing.get(side, side),
+                            "device": got_[0][0], "seconds": times[side]})  # fmt: skip
+    if not chk.with_reference:
+        for q in quoted_refs(item):
+            if q["side"] in times:
+                continue
+            times[q["side"]] = float(q["seconds"])
+            res.timings.append({"side": q["side"], "label": q["tool"], "device": "cpu",
+                                "seconds": times[q["side"]], "from_bench": True,
+                                "host": q.get("host", "")})  # fmt: skip
     res.speedups = _speedups(spec, times)
-    res.metrics = r.metrics
-    res.headline = _headline(spec, r.metrics)
+    res.metrics = runs[0].metrics
+    if item.cohort:
+        res.metrics = {"units": [r.metrics for r in runs], **chk.cohort_metrics(dirs)}
+    # one unit's judges do not speak for a cohort: its figure carries the cohort's numbers
+    res.headline = [] if item.cohort else _headline(spec, runs[0].metrics)
     return res
+
+
+def _unit_name(key: dict) -> str:
+    return str(key.get("subject") or key.get("sub") or "_".join(map(str, key.values())))
 
 
 def run_all(
