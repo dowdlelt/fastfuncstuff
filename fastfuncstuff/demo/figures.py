@@ -1,0 +1,450 @@
+"""The demo's figures: brains first, numbers beside them, every PNG the QC look.
+
+Slices go through ``qc.render`` (numpy + PIL, RAS from the header), traces and bars
+through matplotlib in ``qc.style``. Each item figure is one PNG: a header band with the
+speed-up and the parity number, the images that show the two tools agree, and a timing
+strip at the bottom.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+from ..qc import render, style
+
+FFS_COLOUR = style.AQUA
+REF_COLOUR = "#77766f"
+DIVERGING = "berlin"  # dark at zero: agreement recedes into the surface instead of glaring white
+LABEL_W = 190
+BENCH_COLOUR = "#4a4a46"
+
+
+# ---------------------------------------------------------------------------
+# Volumes
+# ---------------------------------------------------------------------------
+
+
+def load(path: Path | str) -> tuple[np.ndarray, np.ndarray]:
+    """``(x, y, z[, t])`` float32 data and the affine, any format the toolbox reads."""
+    from ..io.afni import load_nifti
+
+    img = load_nifti(str(path))
+    return np.asarray(img.dataobj, dtype=np.float32), np.asarray(img.affine, dtype=float)
+
+
+def to_ras(vol_xyz: np.ndarray, affine: np.ndarray) -> tuple[np.ndarray, tuple]:
+    from ..termvis import to_ras as _to_ras
+
+    out, zooms = _to_ras(np.asarray(vol_xyz, dtype=np.float32), np.asarray(affine, float))
+    return np.ascontiguousarray(out), zooms
+
+
+def tsnr(series_xyzt: np.ndarray, skip: int = 0, chunk: int = 8) -> np.ndarray:
+    """Temporal SNR per voxel (mean / SD over time), a few slices at a time."""
+    nz = series_xyzt.shape[2]
+    out = np.zeros(series_xyzt.shape[:3], dtype=np.float32)
+    for z0 in range(0, nz, chunk):
+        blk = np.asarray(series_xyzt[:, :, z0 : z0 + chunk, skip:], dtype=np.float64)
+        m, sd = blk.mean(-1), blk.std(-1)
+        out[:, :, z0 : z0 + chunk] = np.where(sd > 0, m / np.maximum(sd, 1e-12), 0)
+    return out
+
+
+def head_mask(mean_ras: np.ndarray) -> np.ndarray:
+    v = mean_ras[mean_ras > 0]
+    return mean_ras > (0.25 * np.percentile(v, 98) if v.size else 0)
+
+
+# ---------------------------------------------------------------------------
+# Pieces
+# ---------------------------------------------------------------------------
+
+
+def row_panels(grid: render.Grid, vol: np.ndarray, plane: str, lo, hi, cmap="gray", height=220,
+               edges: np.ndarray | None = None, edge_rgb=(255, 214, 10),
+               edge_threshold: float = 0.3) -> list:  # fmt: skip
+    """One row: the grid's cuts of ``vol`` in ``plane``, with the edges of ``edges`` (a
+    volume on the same grid) drawn on top at display resolution, one pixel wide."""
+    from PIL import Image
+
+    asp = grid.aspect(plane)
+    cuts = grid.slices(vol, plane)
+    edge_cuts = grid.slices(edges, plane) if edges is not None else [None] * len(cuts)
+    out = []
+    for c, e in zip(cuts, edge_cuts, strict=True):
+        img = render.panel(render.colorize(c, lo, hi, cmap), asp, height)
+        if e is not None:
+            m = _display_edges(e, img.size, edge_threshold)
+            arr = np.asarray(img).copy()
+            arr[m] = edge_rgb
+            img = Image.fromarray(arr)
+        out.append(img)
+    return out
+
+
+def _display_edges(sl: np.ndarray, size: tuple[int, int], threshold: float) -> np.ndarray:
+    """Edges of a slice found after scaling it to ``size`` (so lines are display pixels
+    thin), smoothed in proportion so the same anatomical boundaries survive."""
+    import torch
+    from PIL import Image
+
+    from ..processing.edges import edge_map
+
+    scale = size[1] / max(sl.shape[0], 1)
+    src = Image.fromarray(np.nan_to_num(sl).astype(np.float32), mode="F")
+    up = np.array(src.resize(size, Image.Resampling.BILINEAR), dtype=np.float32)
+    e = edge_map(torch.from_numpy(up), sigma=1.2 * scale,
+                 threshold=threshold)  # fmt: skip
+    return e.numpy() > 0
+
+
+def timing_strip(timings: list[dict], width: int = style.WIDTH):
+    """Horizontal wall-time bars: references grey, ffs in colour, bench quotes dark."""
+    from matplotlib.figure import Figure
+
+    rows = sorted(timings, key=lambda t: (t["side"].startswith("ffs"), -t["seconds"]))
+    with style.mpl_style():
+        fig = Figure(figsize=(width / 100, 0.45 * len(rows) + 0.9), dpi=100)
+        ax = fig.add_axes(
+            (0.22, 0.75 / (0.45 * len(rows) + 0.9), 0.7, 1 - 1.05 / (0.45 * len(rows) + 0.9))
+        )
+        y = np.arange(len(rows))
+        cols = [FFS_COLOUR if t["side"].startswith("ffs") else BENCH_COLOUR if t.get("from_bench")
+                else REF_COLOUR for t in rows]  # fmt: skip
+        secs = [t["seconds"] for t in rows]
+        ax.barh(y, secs, color=cols, height=0.62)
+        xmax = max(secs) * 1.12
+        for yi, t in zip(y, rows, strict=True):
+            tag = f"{t['seconds']:.1f} s" + ("  (not run here)" if t.get("from_bench") else "")
+            ax.text(t["seconds"] + xmax * 0.008, yi, tag, va="center", fontsize=10, color=style.INK)
+        ax.set_yticks(y, [f"{t['label']}  [{t['device']}"
+                          + (f", bench: {t['host']}]" if t.get("from_bench") and t.get("host") else "]")
+                          for t in rows], fontsize=10)  # fmt: skip
+        ax.set_xlim(0, xmax)
+        ax.invert_yaxis()
+        ax.set_xlabel("wall seconds (outputs written uncompressed; gzip happens after the clock)")
+        ax.grid(axis="y", visible=False)
+        return render.figure_image(fig)
+
+
+def _stats(r) -> list[tuple[str, str | None]]:
+    out: list[tuple[str, str | None]] = []
+    if r.speedups:
+        s = max(r.speedups, key=lambda s: s["ref_s"])  # against the main reference
+        out.append((f"{s['x']:.1f}x faster than {s['ref_label']}", None))
+    for h in r.headline[:1]:
+        status = {True: "ok", False: "warn", None: None}[h["ok"]]
+        out.append((f"{_short_label(h['label'])} {fmt_value(h)}", status))
+    return out
+
+
+def fmt_value(h: dict) -> str:
+    """Enough digits to tell 0.99996 from 1, a sign and % for a percentage."""
+    v = h["value"]
+    if h["label"].endswith("(%)"):
+        return f"{v:+.1f}%"
+    if 0.99 <= abs(v) < 1:
+        return f"{v:.5f}"
+    return f"{v:.3g}"
+
+
+def _short_label(label: str) -> str:
+    return label.split(",")[0].split("(")[0].strip()
+
+
+def _subtitle(item, r) -> str:
+    warm = " ffs tools started warm through ffs_daemon." if r.warm else ""
+    return (
+        f"{item.dataset} {' '.join(f'{k}-{v}' for k, v in item.key.items() if k != 'acq')}.{warm}"
+    )
+
+
+def _finish(item, r, body, out: Path, caption: str = "") -> Path:
+    img = render.compose(render.vstack([body, timing_strip(r.timings)]), item.title,
+                         _subtitle(item, r), _stats(r), caption or item.blurb)  # fmt: skip
+    path = out / "figures" / f"{item.name}.png"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return render.save_png(img, path)
+
+
+# ---------------------------------------------------------------------------
+# Item figures
+# ---------------------------------------------------------------------------
+
+
+def make(item, r, out: Path) -> list[Path]:
+    fn = {
+        "moco": fig_moco,
+        "allineate": fig_allineate,
+        "locomoco": fig_locomoco,
+        "pair": fig_pair,
+    }.get(item.figure, fig_generic)
+    return fn(item, r, out)
+
+
+def fig_generic(item, r, out: Path) -> list[Path]:
+    """Timing and the parity numbers, for checks without a picture of their own yet."""
+    from PIL import Image, ImageDraw
+
+    lines = [f"{h['label']}: {fmt_value(h)}" + (f"   (line {h['line']:g})" if h["line"] is not None else "")
+             for h in r.headline]  # fmt: skip
+    body = Image.new("RGB", (style.WIDTH, 40 + 26 * max(len(lines), 1)), style.SURFACE)
+    d = ImageDraw.Draw(body)
+    for i, ln in enumerate(lines or ["(no parity metric for this check without its reference)"]):
+        d.text((24, 20 + 26 * i), ln, font=style.pil_font(16), fill=style.INK2)
+    return [_finish(item, r, body, out)]
+
+
+def _motion_traces(ref_1d: Path, ffs_1d: Path, tr: float | None = None, extra: dict | None = None):
+    """Rotations and translations, ffs over the reference, one panel each."""
+    from matplotlib.figure import Figure
+
+    ref, ffs = np.loadtxt(ref_1d, ndmin=2), np.loadtxt(ffs_1d, ndmin=2)
+    t = np.arange(len(ref)) * (tr or 1.0)
+    names = ("roll", "pitch", "yaw", "dS", "dL", "dP")
+    with style.mpl_style():
+        fig = Figure(figsize=(style.WIDTH / 100, 3.6), dpi=100)
+        axes = fig.subplots(1, 2)
+        for ax, cols, unit in ((axes[0], range(3), "degrees"), (axes[1], range(3, 6), "mm")):
+            for j, c in enumerate(cols):
+                colour = style.SERIES[j]
+                ax.plot(t, ref[:, c], color=REF_COLOUR, lw=3.2, alpha=0.9, solid_capstyle="round")
+                ax.plot(t, ffs[:, c], color=colour, lw=1.3, label=names[c])
+            ax.set_ylabel(unit)
+            ax.set_xlabel("seconds" if tr else "volume")
+            ax.legend(loc="upper left", ncols=3)
+        axes[0].set_title("Rotations: ffs_moco in colour over 3dvolreg in grey")
+        axes[1].set_title("Translations")
+        fig.tight_layout()
+        return render.figure_image(fig)
+
+
+def fig_moco(item, r, out: Path) -> list[Path]:
+    w = Path(r.work)
+    src = _input_series(item, w)
+    raw, aff = load(src)
+    skip = 5 if raw.shape[3] > 40 else 0
+    series = {"raw (uncorrected)": raw}
+    if (w / "ref" / "moco.nii").exists():
+        series["3dvolreg"] = load(w / "ref" / "moco.nii")[0]
+    series["ffs_moco"] = load(w / "ffs" / "moco.nii")[0]
+    maps = {k: to_ras(tsnr(v, skip), aff)[0] for k, v in series.items()}
+    del series, raw
+    mean_ras, zooms = to_ras(np.asarray(load(w / "ffs" / "mean.nii.gz")[0]), aff)
+    mask = head_mask(mean_ras)
+    grid = render.Grid(mean_ras, zooms, mask, n_cut=7)
+    hi = float(np.percentile(maps["ffs_moco"][mask], 98))
+    rows = [(f"tSNR\n{k}", row_panels(grid, v, "axial", 0, hi, "inferno")) for k, v in maps.items()]
+    if "3dvolreg" in maps:
+        d = maps["ffs_moco"] - maps["3dvolreg"]
+        lim = float(np.percentile(np.abs(d[mask]), 99)) or 1.0
+        d = np.where(mask, d, np.nan)
+        rows.append(
+            ("ffs - 3dvolreg\ntSNR difference", row_panels(grid, d, "axial", -lim, lim, DIVERGING))
+        )
+    body = [render.montage(rows, label_w=LABEL_W)]
+    if (w / "ref" / "motion.1D").exists():
+        body.append(_motion_traces(w / "ref" / "motion.1D", w / "ffs" / "motion.1D"))
+    gain = {k: float(np.median(v[mask])) for k, v in maps.items()}
+    cap = ("Temporal SNR (mean over standard deviation, inferno 0 to "
+           f"{hi:.0f}) before and after correction: median in the head {gain['raw (uncorrected)']:.1f} "
+           f"raw, {gain['ffs_moco']:.1f} after ffs_moco"
+           + (f", {gain['3dvolreg']:.1f} after 3dvolreg." if "3dvolreg" in gain else ".")
+           + " The difference row is blue where 3dvolreg's tSNR is higher, red where ffs_moco's is,"
+           " and dark where they agree.")  # fmt: skip
+    return [_finish(item, r, render.vstack(body), out, cap)]
+
+
+def _input_series(item, work: Path) -> Path:
+    """The run the check read: from the cache folder the item was fetched into."""
+    import json
+
+    doc = json.loads((work.parents[1] / "inputs.json").read_text())
+    return Path(doc[item.name][item.inputs[0]])
+
+
+def fig_allineate(item, r, out: Path) -> list[Path]:
+    w = Path(r.work)
+    t1, aff = load(w / "seg" / "t1_brain.nii.gz")
+    t1_ras, zooms = to_ras(t1, aff)
+    mask = t1_ras > 0
+    grid = render.Grid(t1_ras, zooms, mask, n_cut=6)
+    wm = to_ras(load(w / "seg" / "t1_c2.nii.gz")[0], aff)[0]
+    tools = [
+        ("align_epi_anat.py", w / "ref" / "al.nii.gz"),
+        ("ffs_allineate", w / "ffs" / "al.nii.gz"),
+    ]
+    rows, frames = [], []
+    for name, p in tools:
+        if not p.exists():
+            continue
+        epi = to_ras(load(p)[0], aff)[0]
+        lo, hi = render.window(epi, mask)
+        for plane in ("axial", "coronal", "sagittal"):
+            rows.append((f"{name}\n{plane}", row_panels(grid, epi, plane, lo, hi, edges=wm)))
+    # flicker: the T1 and ffs's EPI on the same cuts, frame by frame
+    lo_t, hi_t = render.window(t1_ras, mask)
+    epi_ffs = to_ras(load(w / "ffs" / "al.nii.gz")[0], aff)[0]
+    lo_e, hi_e = render.window(epi_ffs, mask)
+    for vol, lo, hi, label in (
+        (t1_ras, lo_t, hi_t, "T1w"),
+        (epi_ffs, lo_e, hi_e, "EPI (ffs_allineate)"),
+    ):
+        frames.append(
+            render.montage(
+                [(label, row_panels(grid, vol, "axial", lo, hi, edges=wm))], label_w=LABEL_W
+            )
+        )
+    cap = ("Each tool's aligned EPI mean, with the T1w's white-matter boundary in yellow. "
+           "A good alignment puts the yellow line on the EPI's own grey/white edge.")  # fmt: skip
+    fig = _finish(item, r, render.montage(rows, label_w=LABEL_W), out, cap)
+    flick = render.save_apng(frames, out / "figures" / f"{item.name}_flicker.png", 700)
+    return [fig, flick]
+
+
+def _vol(path: Path, index: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """A 3-D volume: one sub-brick of a 4-D file when ``index`` is given, else the mean."""
+    data, aff = load(path)
+    if data.ndim > 3:
+        data = data.reshape(*data.shape[:3], -1)
+        data = data[..., index] if index is not None else data.mean(-1)
+    return data, aff
+
+
+def fig_pair(item, r, out: Path) -> list[Path]:
+    """The reference's output and ffs's, same cuts and window, and where they differ.
+
+    ``item.pair``: ``ref`` / ``ffs`` (paths in the unit), optional ``index`` (sub-brick),
+    ``edges`` (a volume on the same grid whose edges are drawn on both), ``cmap``, ``what``
+    (a phrase for the caption), ``ref_label`` / ``ffs_label``."""
+    cfg = item.pair
+    w = Path(r.work)
+    ref, aff = _vol(w / cfg["ref"], cfg.get("index"))
+    ffs = _vol(w / cfg["ffs"], cfg.get("index"))[0]
+    ref_r, zooms = to_ras(ref, aff)
+    ffs_r = to_ras(ffs, aff)[0]
+    edges = to_ras(_vol(w / cfg["edges"])[0], aff)[0] if cfg.get("edges") else None
+    mask = head_mask(np.abs(ref_r))
+    grid = render.Grid(ref_r, zooms, mask, n_cut=7)
+    lo, hi = render.window(ref_r, mask)
+    cmap = cfg.get("cmap", "gray")
+    names = (cfg.get("ref_label", "reference"), cfg.get("ffs_label", "ffs"))
+    rows = []
+    for plane in ("axial", "coronal"):
+        for name, v in zip(names, (ref_r, ffs_r), strict=True):
+            rows.append(
+                (
+                    f"{name}\n{plane}",
+                    row_panels(
+                        grid,
+                        v,
+                        plane,
+                        lo,
+                        hi,
+                        cmap,
+                        edges=edges,
+                        edge_threshold=cfg.get("edge_threshold", 0.3),
+                    ),
+                )
+            )
+    d = np.where(mask, ffs_r - ref_r, np.nan)
+    lim = (hi - lo) * 0.05 or 1.0
+    rows.append(("difference\nffs - ref, +-5% of range",
+                 row_panels(grid, d, "axial", -lim, lim, DIVERGING)))  # fmt: skip
+    cap = (f"{cfg.get('what', 'Output')}: {names[0]} above, {names[1]} below, same cuts and window. "
+           "The last row is their difference, dark where they agree"
+           + (", with edges of the underlying image in yellow." if edges is not None else "."))  # fmt: skip
+    return [_finish(item, r, render.montage(rows, label_w=LABEL_W), out, cap)]
+
+
+def fig_locomoco(item, r, out: Path) -> list[Path]:
+    """tSNR after rigid moco and after locomoco, where it changed, and how far voxels moved."""
+    w = Path(r.work)
+    moco, aff = load(w / "moco.nii.gz")
+    lm = load(w / "ffs" / "lm_locomoco.nii.gz")[0]
+    t_moco, zooms = to_ras(tsnr(moco), aff)
+    t_lm = to_ras(tsnr(lm), aff)[0]
+    del moco, lm
+    warp = load(w / "ffs" / "lm_warp.nii.gz")[0]  # (x, y, z, t, 3) mm
+    move = to_ras(np.sqrt((warp**2).sum(-1)).max(-1), aff)[0]
+    del warp
+    mask = to_ras(load(w / "mask.nii.gz")[0], aff)[0] > 0
+    grid = render.Grid(t_moco, zooms, mask, n_cut=7)
+    hi = float(np.percentile(t_lm[mask], 98))
+    from scipy.ndimage import gaussian_filter
+
+    # voxel-wise ratios are speckle; 1.5 voxels of smoothing (inside the brain) shows where
+    raw_gain = np.where(mask, 100 * (t_lm - t_moco) / np.maximum(t_moco, 1e-6), 0)
+    wsum = gaussian_filter(mask.astype(np.float32), 1.5)
+    gain = np.where(mask, gaussian_filter(raw_gain, 1.5) / np.maximum(wsum, 1e-6), np.nan)
+    glim = float(np.nanpercentile(np.abs(gain[mask]), 98)) or 1.0
+    mlim = float(np.percentile(move[mask], 99)) or 1.0
+    rows = [
+        ("tSNR\nrigid moco only", row_panels(grid, t_moco, "axial", 0, hi, "inferno")),
+        ("tSNR\n+ ffs_locomoco", row_panels(grid, t_lm, "axial", 0, hi, "inferno")),
+        (
+            "tSNR change (%)\nsmoothed 1.5 voxels",
+            row_panels(grid, gain, "axial", -glim, glim, DIVERGING),
+        ),
+        (
+            "largest voxel\ndisplacement (mm)",
+            row_panels(grid, np.where(mask, move, np.nan), "axial", 0, mlim, "viridis"),
+        ),
+    ]
+    med_m, med_l = float(np.median(t_moco[mask])), float(np.median(t_lm[mask]))
+    r.headline = [{"key": "tsnr_gain_pct", "label": "median tSNR gain (%)",
+                   "value": 100 * (med_l - med_m) / med_m, "line": None, "better": "higher", "ok": None}]  # fmt: skip
+    cap = (f"Median tSNR in the brain {med_m:.1f} after rigid motion correction, {med_l:.1f} after "
+           f"ffs_locomoco also removes the nonlinear motion (orange: higher; {glim:.0f}% at full colour). Bottom row: the most "
+           f"any volume moved each voxel, 0 to {mlim:.1f} mm.")  # fmt: skip
+    return [_finish(item, r, render.montage(rows, label_w=LABEL_W), out, cap)]
+
+
+# ---------------------------------------------------------------------------
+# Movies
+# ---------------------------------------------------------------------------
+
+
+# How each tool is told to make its movie, and the file it writes: (flags to drop, flags to
+# add with {dest} for the movie path, the file it writes with {stem} for the -prefix stem).
+MOVIE_RECIPES = {
+    "ffs_allineate": ((), ("-movie", "{dest}"), "{dest}"),
+    "ffs_locomoco": (("-no_movie",), (), "{stem}_flow.mp4"),
+}
+
+
+def movie(item, r, out: Path) -> list[Path]:
+    """Re-run the item's ffs command with its movie on, untimed: the timing is the plain run."""
+    import shutil
+
+    from .runner import DIM, RESET, say
+
+    tool = item.movie
+    drop, add, made = MOVIE_RECIPES[tool]
+    cmd = next((list(c) for c in r.raw_commands if Path(c[0]).name == tool), None)
+    if cmd is None:
+        return []
+    scratch = Path(r.work) / "movie_run"
+    scratch.mkdir(exist_ok=True)
+    cmd = [a for a in cmd if a not in drop]
+    i = cmd.index("-prefix") + 1
+    ext = ".nii.gz" if cmd[i].endswith(".nii.gz") else ""
+    cmd[i] = str(scratch / f"m{ext}")
+    stem = str(scratch / "m")
+    dest = out / "movies" / f"{item.name}.mp4"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cmd += [a.format(dest=dest) for a in add]
+    say(
+        f"    {DIM}making the movie (untimed): {tool} ... {' '.join(a.format(dest=dest.name) for a in add) or 'with its flow movie on'}{RESET}"
+    )
+    with open(scratch / "movie.log", "w") as log:
+        subprocess.run(cmd, cwd=scratch, stdout=log, stderr=subprocess.STDOUT, check=True)
+    got = Path(made.format(dest=dest, stem=stem))
+    if got != dest and got.exists():
+        shutil.move(got, dest)
+    if not dest.exists():  # no ffmpeg: the tools fall back to a gif beside it
+        dest = next(iter(sorted(dest.parent.glob(f"{item.name}.*"))), dest)
+    return [dest] if dest.exists() else []

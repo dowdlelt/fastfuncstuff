@@ -1,0 +1,164 @@
+# ffs_demo: what it runs. Each item is one benchmark check (fastfuncstuff/benchmark/checks)
+# on one public OpenNeuro unit, run the way the bench runs it: same commands, same judges.
+#
+# Most items share one run: ds001168 sub-05, 7T resting state at 1.5 mm (128x128x70, 300
+# volumes), the run the bench has timed on every host it has. One 450 MB download serves
+# them all.
+#
+#   needs     packages the reference needs (demo/tools.py); without them the item is skipped,
+#             or run ffs-only when its check allows that
+#   ffs_only  never run the reference here; quote bench_ref instead
+#   bench_ref the fastest reference time the bench recorded on this unit (seconds, tool, host)
+#   quick     in the -quick set
+#   figure    the figure maker in demo/figures.py
+#   movie     the ffs tool re-run, untimed, with its movie on (figures.MOVIE_RECIPES)
+
+datasets:
+  ds001168:
+    source: s3://openneuro.org/ds001168
+    name: 7T resting-state test-retest (Gorgolewski et al.), 1.5 mm
+    license: CC0
+  ds003192:
+    source: s3://openneuro.org/ds003192
+    name: EuskalIBUR, 7T breath-hold, multi-echo
+    license: CC0
+
+items:
+  - name: moco
+    title: Motion correction
+    check: moco
+    dataset: ds001168
+    key: {acq: task-rest_acq-fullbrain_bold, run: "2", ses: "2", sub: "05"}
+    inputs: [sub-05/ses-2/func/sub-05_ses-2_task-rest_acq-fullbrain_run-2_bold.nii.gz]
+    needs: [afni]
+    quick: true
+    figure: moco
+    blurb: >-
+      ffs_moco against AFNI 3dvolreg (and FSL mcflirt, niimath when installed): same heptic
+      interpolation, same base volume.
+
+  - name: locomoco
+    title: Nonlinear motion, voxel by voxel
+    check: locomoco
+    dataset: ds001168
+    key: {acq: task-rest_acq-fullbrain_bold, run: "2", ses: "2", sub: "05"}
+    inputs:
+      - sub-05/ses-2/func/sub-05_ses-2_task-rest_acq-fullbrain_run-2_bold.nii.gz
+      - task-rest_acq-fullbrain_bold.json
+    needs: [afni]
+    ffs_only: true
+    quick: true
+    movie: ffs_locomoco
+    bench_ref: {seconds: 361.2, tool: ANTs SyN per volume, host: Apple M-series CPU}
+    figure: locomoco
+    blurb: >-
+      ffs_locomoco fits a smooth deformation to every volume along the phase-encode axis.
+      Its reference, ANTs SyN volume by volume, takes 6 to 25 minutes on this run, so the
+      demo quotes the bench's fastest time for it.
+
+  - name: nwarp
+    title: One-step resampling through a warp chain
+    check: nwarp
+    dataset: ds001168
+    key: {acq: task-rest_acq-fullbrain_bold, run: "2", ses: "2", sub: "05"}
+    inputs:
+      - sub-05/ses-2/func/sub-05_ses-2_task-rest_acq-fullbrain_run-2_bold.nii.gz
+      - sub-05/ses-1/anat/sub-05_ses-1_T1w.nii.gz
+    needs: [afni]
+    quick: true
+    figure: pair
+    pair:
+      ref: ref/bold40_w.nii.gz
+      ffs: ffs/bold40_w.nii.gz
+      edges: prep/mni_2mm.nii.gz
+      ref_label: 3dNwarpApply
+      ffs_label: ffs_nwarp
+      what: The first 40 volumes taken to MNI space in one resampling (their mean shown)
+    blurb: >-
+      ffs_nwarp against AFNI 3dNwarpApply: the whole 4D run pushed through a nonlinear warp
+      and an affine in one wsinc5 resampling.
+
+  - name: allineate
+    title: EPI to T1w alignment
+    check: allineate
+    dataset: ds001168
+    key: {acq: task-rest_acq-fullbrain_bold, run: "2", ses: "2", sub: "05"}
+    inputs:
+      - sub-05/ses-2/func/sub-05_ses-2_task-rest_acq-fullbrain_run-2_bold.nii.gz
+      - sub-05/ses-1/anat/sub-05_ses-1_T1w.nii.gz
+    needs: [afni]
+    movie: ffs_allineate
+    figure: allineate
+    blurb: >-
+      ffs_allineate against align_epi_anat.py as afni_proc.py runs it (lpc+ZZ, giant_move).
+      The T1w's tissue boundaries are drawn over each tool's aligned EPI.
+
+  - name: clustsim
+    title: Cluster-size thresholds
+    check: clustsim
+    dataset: ds001168
+    key: {acq: task-rest_acq-fullbrain_bold, run: "2", ses: "2", sub: "05"}
+    inputs:
+      - sub-05/ses-2/func/sub-05_ses-2_task-rest_acq-fullbrain_run-2_bold.nii.gz
+      - task-rest_acq-fullbrain_bold.json
+    needs: [afni]
+    figure: generic
+    blurb: >-
+      ffs_clustsim against AFNI 3dClustSim: Monte Carlo cluster-size thresholds from the
+      run's own spatial autocorrelation.
+
+  - name: localacf
+    title: Local smoothness maps
+    check: localacf
+    dataset: ds001168
+    key: {acq: task-rest_acq-fullbrain_bold, run: "2", ses: "2", sub: "05"}
+    inputs:
+      - sub-05/ses-2/func/sub-05_ses-2_task-rest_acq-fullbrain_run-2_bold.nii.gz
+      - task-rest_acq-fullbrain_bold.json
+    needs: [afni]
+    figure: generic
+    blurb: >-
+      ffs_util_localstat -stat ACF against AFNI 3dLocalstat: a smoothness estimate in a
+      sphere around every voxel.
+
+  - name: melodic
+    title: Independent components
+    check: melodic
+    dataset: ds001168
+    key: {acq: task-rest_acq-fullbrain_bold, run: "2", ses: "2", sub: "05"}
+    inputs:
+      - sub-05/ses-2/func/sub-05_ses-2_task-rest_acq-fullbrain_run-2_bold.nii.gz
+      - task-rest_acq-fullbrain_bold.json
+    needs: [afni]
+    ffs_only: true
+    bench_ref: {seconds: 1058.9, tool: FSL MELODIC, host: Apple M-series CPU}
+    figure: generic
+    blurb: >-
+      ffs_ica on the smoothed run in its automask. MELODIC takes 18 to 48 minutes on this
+      run, so the demo quotes the bench's fastest time for it.
+
+  - name: segment
+    title: Tissue segmentation
+    check: segment
+    dataset: ds001168
+    key: {acq: anat-T1w, ses: "1", sub: "05"}
+    inputs: [sub-05/ses-1/anat/sub-05_ses-1_T1w.nii.gz]
+    needs: [spm]
+    figure: generic
+    blurb: >-
+      ffs_segment against SPM25's unified segmentation, with the same tissue priors.
+
+  - name: blipflip
+    title: Distortion correction
+    check: blipflip
+    dataset: ds003192
+    key: {acq: fmap-breathhold, ses: "09", sub: "002"}
+    inputs:
+      - sub-002/ses-09/fmap/sub-002_ses-09_acq-breathhold_dir-AP_epi.nii.gz
+      - sub-002/ses-09/fmap/sub-002_ses-09_acq-breathhold_dir-AP_epi.json
+      - sub-002/ses-09/fmap/sub-002_ses-09_acq-breathhold_dir-PA_epi.nii.gz
+      - sub-002/ses-09/fmap/sub-002_ses-09_acq-breathhold_dir-PA_epi.json
+    needs: [fsl]
+    figure: generic
+    blurb: >-
+      ffs_blipflip against FSL topup on a reversed phase-encoding pair at 7T.

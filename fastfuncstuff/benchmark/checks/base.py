@@ -8,6 +8,7 @@ import os
 import shlex
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -88,6 +89,11 @@ def _gzip_after(paths: list[Path]) -> None:
         _compress_gz(p, p.with_name(p.name + ".gz"), remove_original=True)
 
 
+# Told each command before it runs (seconds None) and after it succeeds (its wall seconds).
+# None in the bench; ffs_demo prints the commands live through it.
+COMMAND_HOOK: Callable[[list[str], float | None], None] | None = None
+
+
 def timed(
     cmd: list[str],
     cwd: Path,
@@ -110,6 +116,8 @@ def timed(
     # nl.nii, they write nl_WARP.nii where the check expects nl_WARP.nii.gz.
     stems = [Path(cwd, g[:-7]) for g in gz]
     sib_before = {q: m for s_ in stems for q, m in _stem_mtimes(s_).items()}
+    if COMMAND_HOOK is not None:
+        COMMAND_HOOK(cmd, None)
     t = time.monotonic()
     with open(log, "a") as f:
         f.write(f"$ {shlex.join(cmd)}\n")
@@ -140,6 +148,8 @@ def timed(
         raise RuntimeError(f"{cmd[0]} exited {rc}:\n{tail}")
     with open(log, "a") as f:
         f.write(f"# wall {dt:.3f} s\n")
+    if COMMAND_HOOK is not None:
+        COMMAND_HOOK(cmd, dt)
     plain = [Path(cwd, g[:-3]) for g in gz]
     if fsl:
         plain += [p for p, m in _nii_mtimes(Path(cwd)).items() if before.get(p) != m]

@@ -37,7 +37,7 @@ from .base import (
 )
 
 MATLAB = "/usr/local/MATLAB/R2025a/bin/matlab"
-SPM_DIR = Path.home() / "Dropbox/Resources/code/matlab_toolboxes/spm25"
+SPM_DIR = Path(os.environ.get("FFS_SPM_DIR") or Path.home() / "Dropbox/Resources/code/matlab_toolboxes/spm25")
 # dataset -> where its manual labels live, and the label codes per tissue
 TRUTH = {
     "ds005216": {

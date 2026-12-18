@@ -128,6 +128,7 @@ ffs_laminar_tdv = "fastfuncstuff.cli.laminar_tdv:main"
 ffs_librarian = "fastfuncstuff.cli.librarian:main"
 ffs_ica = "fastfuncstuff.cli.ica:main"
 ffs_info = "fastfuncstuff.cli.info:main"
+ffs_demo = "fastfuncstuff.cli.demo:main"
 ffs_simulate = "fastfuncstuff.cli.simulate:main"
 pyrsos = "fastfuncstuff.cli.viewer:main"
 pyr = "fastfuncstuff.cli.viewer:main"
@@ -233,6 +234,7 @@ exclude = ["tests*", "examples*"]
 "fastfuncstuff.design" = ["*.tsv"]
 "fastfuncstuff.micare" = ["trees/*.json"]
 "fastfuncstuff.benchmark.configs" = ["*.yaml"]
+"fastfuncstuff.demo" = ["*.yaml"]
 "fastfuncstuff.benchmark" = ["assets/*.m", "assets/*.py", "assets/*.html"]
 "fastfuncstuff.viewer.shaders" = ["*.qsb", "*.vert", "*.frag"]
 
