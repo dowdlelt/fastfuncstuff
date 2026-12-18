@@ -1410,12 +1410,57 @@ def scale_to_percent_signal(
     return data, violations_mask, scale_info
 
 
+def afni_fir_gaussian(sigma_vox: float) -> torch.Tensor:
+    """AFNI's FIR Gaussian (edt_blur.c ``fir_gaussian_load``, its default since 2007).
+
+    Each tap is the Gaussian's mean over that voxel's cell (trapezoid rule, 23 points),
+    the taps run to ``ceil(2.5 sigma)`` voxels each side (``AFNI_BLUR_FIRFAC``), and the
+    kernel is normalised to sum 1. Averaging over the cell adds a voxel-wide box to the
+    kernel, which is why it blurs more than a sampled Gaussian when sigma is below a voxel.
+    AFNI switches to FFTs past 35 taps a side; this stays FIR there (same Gaussian, a
+    longer kernel).
+    """
+    ng = 11
+    m = max(1, int(np.ceil(2.5 * sigma_vox)))
+    d = 1.0 / sigma_vox  # one voxel, in sigmas
+    j = np.arange(-ng, ng + 1)
+    w = np.where(np.abs(j) == ng, 0.5, 1.0)
+    half = np.array(
+        [(w * np.exp(-0.5 * (i * d + j * d / (2 * ng)) ** 2)).sum() for i in range(m + 1)]
+    )
+    taps = np.concatenate([half[:0:-1], half])
+    return torch.from_numpy((taps / taps.sum()).astype(np.float32))
+
+
+def _afni_edge_blur(vol: torch.Tensor, k: torch.Tensor, axis: int) -> torch.Tensor:
+    """``blur_axis`` with edt_blur.c's edges. Every end reflects without repeating the
+    edge voxel (x[-j] = x[j]) except the high end of x and y, whose ``BMIRROR`` repeats
+    it (x[n-1+j] = x[n-j]); z's ``RMIRROR`` reflects at both. Matching 3dmerge at the
+    faces means copying that. ``axis`` 0, 1, 2 are the grid's i, j, k."""
+    from fastfuncstuff.stats.smooth3d import blur_axis
+
+    r = (k.numel() - 1) // 2
+    n = vol.shape[axis]
+    if r == 0:
+        return blur_axis(vol, k, axis)
+    lo_n, hi_n = min(r, n - 1), min(r, n)
+    lo = vol.narrow(axis, 1, lo_n).flip(axis)
+    if axis < 2:  # BMIRROR: the high end repeats the edge voxel
+        hi = vol.narrow(axis, n - hi_n, hi_n).flip(axis)
+    else:  # RMIRROR: a plain reflection
+        hi_n = min(r, n - 1)
+        hi = vol.narrow(axis, n - 1 - hi_n, hi_n).flip(axis)
+    padded = torch.cat([lo, vol, hi], dim=axis)
+    return blur_axis(padded, k, axis).narrow(axis, lo_n, n)
+
+
 def gaussian_blur_3d(
     data: np.ndarray,
     fwhm_mm: float,
     voxel_sizes: tuple[float, float, float],
     device: torch.device | None = None,
     verbose: bool = True,
+    kernel: str = "sampled",
 ) -> np.ndarray:
     """
     Apply 3D Gaussian spatial smoothing to 4D fMRI data.
@@ -1435,6 +1480,13 @@ def gaussian_blur_3d(
         Device for computation. If None, auto-detect GPU/CPU.
     verbose : bool, default=True
         Print progress information
+    kernel : {"sampled", "afni"}
+        ``sampled``: the Gaussian sampled at voxel centres, 4 sigma each side, zero
+        beyond the grid. ``afni``: 3dmerge -1blur_fwhm's FIR kernel
+        (:func:`afni_fir_gaussian`): each tap integrates the Gaussian over its voxel,
+        2.5 sigma each side, mirrored at the grid's edges. Below a voxel of sigma the
+        two differ: at 4 mm on 3 mm voxels white noise comes out 3.55 mm (sampled) and
+        4.33 mm (afni) by 3dFWHMx, and only the afni kernel reproduces afni_proc's blur.
 
     Returns
     -------
@@ -1485,15 +1537,21 @@ def gaussian_blur_3d(
 
     # 1D Gaussian kernels, 4 sigma each side; None skips an axis whose sigma
     # is too small to matter.
+    if kernel not in ("sampled", "afni"):
+        raise ValueError(f"kernel must be 'sampled' or 'afni', got {kernel!r}")
     kernels: list[torch.Tensor | None] = []
     for sigma in sigma_vox:
-        if sigma < 0.1:
+        if sigma < 0.1 and kernel == "sampled":
             kernels.append(None)
+            continue
+        if kernel == "afni":
+            kernels.append(afni_fir_gaussian(sigma))
             continue
         radius = max(1, int(np.ceil(4 * sigma)))
         x = torch.arange(-radius, radius + 1, dtype=torch.float32)
-        kernel = torch.exp(-0.5 * (x / sigma) ** 2)
-        kernels.append(kernel / kernel.sum())
+        k = torch.exp(-0.5 * (x / sigma) ** 2)
+        kernels.append(k / k.sum())
+    mirror = kernel == "afni"
 
     if verbose:
         kernel_sizes = [len(k) if k is not None else 1 for k in kernels]
@@ -1534,7 +1592,8 @@ def gaussian_blur_3d(
         vol = torch.from_numpy(block).to(device=device, dtype=torch.float32)
         for axis, k in enumerate(kernels):
             if k is not None:
-                vol = blur_axis(vol, k, axis)
+                # at a slab's cut the mirrored halo only feeds outputs that are discarded
+                vol = _afni_edge_blur(vol, k, axis) if mirror else blur_axis(vol, k, axis)
         vol = vol.narrow(axis_cut, a0 - h0, a1 - a0)
         dest = data_blurred[a0:a1] if axis_cut == 0 else data_blurred[..., a0:a1]
         torch.from_numpy(dest).copy_(vol)

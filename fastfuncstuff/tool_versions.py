@@ -75,7 +75,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qc_table": "1.0.0",
     "ffs_qwarp": "3.0.2",  # 3.0.2: fused GN no longer overflows shared memory on a 64-column tile over 4096+ voxels; 3.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 3.0.0: -allineate uses the 3.0 search
     "ffs_rbr": "1.0.0",
-    "ffs_reml": "2.2.0",  # 2.2: design_rank in fit QC. 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
+    "ffs_reml": "2.3.0",  # 2.3: -blur_kernel afni (3dmerge's blur). 2.2: design_rank in fit QC. 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
     "ffs_ridge": "4.0.1",  # 4.0.1: run-scoped nuisance assembled unpadded. 4.0.0: truncate numerical null directions in fractional ridge
     "ffs_single": "4.0.1",  # 4.0.1: bounded PC scoring in ffs_denoise
     "ffs_sauna": "1.0.0",
@@ -98,7 +98,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_convert_medic": "1.0.0",
     "ffs_util_cost": "1.0.0",
     "ffs_util_eventcheck": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_util_fwhm": "1.0.1",
+    "ffs_util_fwhm": "1.1.0",  # 1.1: -acf_curve writes the empirical ACF (3dFWHMx -acf's columns)
     "ffs_util_gmm": "1.0.0",
     "ffs_util_localstat": "2.1.1",  # 2.1: -global_signal check (report default, opt-in remove); 2.1.1: -stat ACF on the CPU on a Mac
     "ffs_util_mp2rage_denoise": "1.0.0",

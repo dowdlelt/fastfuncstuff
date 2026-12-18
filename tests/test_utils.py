@@ -881,6 +881,37 @@ class TestGaussianBlur3D:
         assert blurred.shape == data.shape
         assert blurred.dtype == data.dtype
 
+    def test_afni_kernel_keeps_a_constant_at_every_face(self):
+        """Mirrored edges and unit-sum taps: a flat field stays flat to the last voxel,
+        where the sampled kernel's zero padding darkens it."""
+        data = np.full((9, 7, 6, 2), 5.0, dtype=np.float32)
+        out = gaussian_blur_3d(data, 6.0, (2.0, 2.5, 3.0), device=torch.device("cpu"),
+                               verbose=False, kernel="afni")  # fmt: skip
+        np.testing.assert_allclose(out, 5.0, rtol=1e-6)
+
+    def test_afni_kernel_matches_3dmerge(self, tmp_path):
+        """kernel='afni' is 3dmerge -1blur_fwhm, faces included (AFNI mirrors the high
+        end of x and y differently from z). Measured 2026-12-18: 4.8e-7 at 4 mm and
+        3.0e-7 at 9 mm on 3 x 3 x 3.5 mm voxels, CPU and CUDA alike."""
+        import shutil
+        import subprocess
+
+        nib = pytest.importorskip("nibabel")
+        if shutil.which("3dmerge") is None:
+            pytest.skip("AFNI 3dmerge not on PATH")
+        rng = np.random.default_rng(3)
+        data = rng.standard_normal((17, 13, 11, 2)).astype(np.float32)
+        aff = np.diag([3.0, 3.0, 3.5, 1.0])
+        nib.save(nib.Nifti1Image(data, aff), tmp_path / "in.nii.gz")
+        for fwhm in (4.0, 9.0):
+            subprocess.run(["3dmerge", "-overwrite", "-1blur_fwhm", f"{fwhm:g}", "-doall",
+                            "-prefix", "out.nii.gz", "in.nii.gz"], cwd=tmp_path, check=True,
+                           capture_output=True)  # fmt: skip
+            ref = np.asarray(nib.load(tmp_path / "out.nii.gz").dataobj)
+            ours = gaussian_blur_3d(data, fwhm, (3.0, 3.0, 3.5), device=torch.device("cpu"),
+                                    verbose=False, kernel="afni")  # fmt: skip
+            np.testing.assert_allclose(ours, ref, atol=2e-6)
+
     def test_wrong_ndim_raises(self):
         data = np.ones((10, 10), dtype=np.float32)
         with pytest.raises(ValueError, match="Expected 4D data"):

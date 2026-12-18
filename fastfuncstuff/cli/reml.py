@@ -920,6 +920,16 @@ Examples:
         "(its edge is a wall), to the same FWHM.",
     )
     proc_opts.add_argument(
+        "-blur_kernel",
+        choices=["sampled", "afni"],
+        default="sampled",
+        help="Volume -do_blur's kernel. sampled: the Gaussian at voxel centres. afni: "
+        "3dmerge -1blur_fwhm's, each tap the Gaussian averaged over its voxel, mirrored "
+        "at the grid's edges; it matches 3dmerge to float rounding, and so afni_proc's "
+        "blur block. Below a voxel of sigma it smooths more (4 mm on 3 mm voxels: 4.33 "
+        "mm by 3dFWHMx, against 3.55 sampled).",
+    )
+    proc_opts.add_argument(
         "-blur_to_fwhm",
         type=float,
         metavar="FWHM",
@@ -3805,6 +3815,7 @@ def main():
                 voxel_sizes=voxel_sizes,
                 device=device,
                 verbose=(run_idx == 0),  # Only print details for first run
+                kernel=args.blur_kernel,
             )
             return torch.from_numpy(blurred.reshape(n_voxels, n_tps))
 
