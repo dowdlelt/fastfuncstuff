@@ -578,3 +578,45 @@ def test_report_finds_host_sets_ingested_with_a_relative_path(tmp_path, monkeypa
     wl.db.commit()
     monkeypatch.chdir(tmp_path)
     assert [h for h, _ in worklist_files(root)] == ["local", "epyc16"]
+
+
+def test_export_refs_on_keeps_units_whose_references_that_machine_stored(tmp_path):
+    # Chronos spent a night refitting analyzePRF and GLMsingle references the pod had
+    # stored: -refs_on sends a machine only the store-using units it can restore.
+    from fastfuncstuff.benchmark.hostset import export_hostset, ingest, units_with_refs
+
+    root, man = tmp_path / "bench", tmp_path / "bench" / "manifests"
+    man.mkdir(parents=True)
+    _manifest(man, "dsA", "s3")
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("glmsingle", "dsA", [({"sub": s}, [f"sub-{s}/bold.nii.gz"]) for s in "1234"])
+    wl.add_units("physio", "dsA", [({"sub": "1"}, ["sub-1/bold.nii.gz"])])  # stores nothing
+    ids = [r[0] for r in wl.db.execute("SELECT id FROM units WHERE check_name='glmsingle'")]
+    xeon = {"cpu_model": "Intel(R) Xeon(R) W-2133 CPU"}
+    # central runs on the Xeon: unit 0 stored, unit 1's fit too cheap to keep
+    for i, how in ((ids[0], "miss"), (ids[1], "miss, not kept (cheap for its size)")):
+        wl.record_provenance(i, "host", xeon)
+        wl.record_provenance(i, "ref", {"store": how})
+    # a pod set ran unit 2 on the EPYC
+    out = export_hostset(wl, man, tmp_path / "hs", ["glmsingle"], 10**9, "epyc",
+                         include_pending=True, only_ids={ids[2]})  # fmt: skip
+    hs = Worklist(out / "worklist.sqlite")
+    hs.record_provenance(ids[2], "host", {"cpu_model": "AMD EPYC 9555 64-Core Processor"})
+    hs.record_provenance(ids[2], "ref", {"store": "hit"})
+    hs.finish(ids[2], "done")
+    hs.close()
+    ingest(wl, root, out)
+
+    assert units_with_refs(wl, "epyc") == ({ids[2]}, {"glmsingle"})
+    refs = units_with_refs(wl, "Xeon")
+    assert refs[0] == {ids[0]}
+    sel = export_hostset(wl, man, tmp_path / "hs2", ["glmsingle", "physio"], 10**9, "chronos",
+                         include_pending=True, repeat_elsewhere=True, refs=refs)  # fmt: skip
+    got = Worklist(sel / "worklist.sqlite").db.execute("SELECT id, check_name FROM units")
+    assert {(r[0], r[1]) for r in got} == {
+        (ids[0], "glmsingle"),
+        *(
+            (r[0], "physio")
+            for r in wl.db.execute("SELECT id FROM units WHERE check_name='physio'")
+        ),
+    }

@@ -34,6 +34,7 @@ def select_units(
     bundle_local: bool = False,
     skip_ids: set[int] = frozenset(),  # type: ignore[assignment]
     only_ids: set[int] | None = None,
+    refs: tuple[set[int], set[str]] | None = None,
 ) -> tuple[list, list[str]]:
     """Up to ``n`` units per check, distinct datasets first, leaving out ``skip_ids``.
 
@@ -41,7 +42,8 @@ def select_units(
     measured; ``include_pending`` adds units not run here yet. ``only_ids`` (a
     :func:`query_units` answer) takes exactly those units, wherever they ran. Datasets on a
     local tree cannot be fetched elsewhere, so they are skipped unless ``bundle_local``
-    copies their inputs into the host set."""
+    copies their inputs into the host set. ``refs`` (:func:`units_with_refs`) leaves out
+    units of a store-using check whose references the target machine has not stored."""
     picked, skipped = [], []
     states = ("done", "pending") if include_pending else ("done",)
     if only_ids is not None:
@@ -63,6 +65,8 @@ def select_units(
                 or only_ids is not None
                 and not (include_pending and r["status"] == "pending")
             ):
+                continue
+            if refs is not None and check in refs[1] and r["id"] not in refs[0]:
                 continue
             m = manifests.get(r["dataset"])
             if m is None or (m["source"]["kind"] != "s3" and not bundle_local):
@@ -96,6 +100,7 @@ def export_hostset(
     only_ids: set[int] | None = None,
     priority: dict[int, int] | None = None,
     calibrate: int = 0,
+    refs: tuple[set[int], set[str]] | None = None,
 ) -> Path:
     """``priority`` ({unit id: 0 no current run, 1 unverified}; others 2, new coverage)
     orders the claims on the other host."""
@@ -120,6 +125,7 @@ def export_hostset(
         bundle_local,
         elsewhere,
         only_ids,
+        refs,
     )
     if not units:
         raise ValueError(f"no exportable units for {checks}")
@@ -230,6 +236,43 @@ def query_units(
         if ids := {int(u) for u in per.index[keep.to_numpy(bool)]}:
             out[check] = ids
     return out
+
+
+# A run whose reference fit is in its machine's store afterwards (timed_ref provenance).
+_STORED = ("hit", "miss", "adopted")
+
+
+def units_with_refs(wl: Worklist, machine: str) -> tuple[set[int], set[str]]:
+    """Units with a reference stored on machines whose CPU model contains ``machine``
+    (case ignored; ``here`` is this machine), and the checks that store references at all.
+
+    Read from the provenance of the central runs and of every ingested host set: each
+    reference run records whether its fit entered the store, and the host's CPU model
+    names the machine, whose store never moves (a pod's hostname changes, its CPU not)."""
+    if machine.lower() == "here":
+        from .arch import _get_cpu_model
+
+        machine = _get_cpu_model()
+    sql = (
+        "SELECT s.unit_id, u.check_name, s.value, c.value AS cpu FROM provenance s"
+        " JOIN units u ON u.id = s.unit_id"
+        " LEFT JOIN provenance c ON c.unit_id = s.unit_id AND c.key = 'cpu_model'"
+        " AND c.side = 'host' WHERE s.key = 'store'"
+    )
+    paths = [None] + [Path(h["path"]) / "worklist.sqlite" for h in hostsets(wl)]
+    ids: set[int] = set()
+    checks: set[str] = set()
+    for f in paths:
+        if f is not None and not f.exists():
+            continue
+        db = wl if f is None else Worklist(f)
+        for r in db.db.execute(sql):
+            checks.add(r["check_name"])
+            if r["value"] in _STORED and machine.lower() in (r["cpu"] or "").lower():
+                ids.add(r["unit_id"])
+        if f is not None:
+            db.close()
+    return ids, checks
 
 
 def done_on_hosts(wl: Worklist) -> set[int]:
