@@ -39,7 +39,7 @@ def blur_4d(
     """``data`` ``(X, Y, Z, T)`` float32 blurred to ``fwhm_xyz`` mm along the grid's axes.
 
     With a mask, voxels outside it come out 0, or as they went in with ``preserve``
-    (3dBlurInMask -preserve). Returns a new float32 array in ``data``'s memory order.
+    (3dBlurInMask -preserve). Returns a new float32 array.
     """
     if inmask not in ("diffuse", "gauss"):
         raise ValueError(f"inmask must be 'diffuse' or 'gauss', got {inmask!r}")
@@ -58,13 +58,23 @@ def blur_4d(
         den = gaussian_blur_3d(m[..., None].astype(np.float32), fwhm_xyz, voxel_mm,
                                device=device, verbose=False, kernel=kernel)[..., 0]  # fmt: skip
         out = np.divide(num, np.maximum(den, 1e-6)[..., None], out=num)
-    else:
-        out = _diffuse_series(data, m, fwhm_xyz, voxel_mm, device, verbose)
-    out[~m] = data[~m] if preserve else 0.0
-    return out
+        # broadcast, not out[~m]: boolean indexing a 4-D array took seconds on a 7T run
+        if preserve:
+            np.copyto(out, data, where=~m[..., None])
+        else:
+            out *= m[..., None]
+        return out
+    return _diffuse_series(data, m, fwhm_xyz, voxel_mm, preserve, device, verbose)
 
 
-def _diffuse_series(data, m, fwhm_xyz, voxel_mm, device, verbose) -> np.ndarray:
+def _diffuse_series(data, m, fwhm_xyz, voxel_mm, preserve, device, verbose) -> np.ndarray:
+    if device.type == "cpu":
+        from .numba_kernels import diffuse_in_mask_cpu
+
+        out = diffuse_in_mask_cpu(data, m, fwhm_xyz, voxel_mm)
+        if preserve:
+            np.copyto(out, data, where=~m[..., None])
+        return out
     nt = data.shape[3]
     out = np.empty_like(data, order="F" if data.flags.f_contiguous else "C")
     vol_bytes = int(np.prod(data.shape[:3])) * 4
@@ -79,7 +89,9 @@ def _diffuse_series(data, m, fwhm_xyz, voxel_mm, device, verbose) -> np.ndarray:
         if not blk.flags.writeable:  # torch will not wrap read-only memory (a memmap)
             blk = blk.copy(order="K")
         x = torch.from_numpy(blk).to(device)
-        y = diffuse_in_mask(x, mask_t, fwhm_xyz, voxel_mm)
+        y = diffuse_in_mask(x, mask_t, fwhm_xyz, voxel_mm)  # 0 outside the mask
+        if preserve:
+            y = torch.where(mask_t[..., None], y, x)
         dest = torch.from_numpy(out[..., t0:t1])
         if y.stride() != dest.stride():  # transpose on the device, not in the download
             y = torch.empty_strided(dest.shape, dest.stride(), dtype=y.dtype,

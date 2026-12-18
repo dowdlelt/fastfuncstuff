@@ -6344,3 +6344,64 @@ def interval_drives_cpu(
         out,
     )
     return [torch.from_numpy(np.ascontiguousarray(o.T)) for o in out]
+
+
+@njit(parallel=True, cache=True)
+def _diffuse_in_mask_kernel(x, mask, nrep, wx, wy, wz, out):
+    """3dBlurInMask's diffusion, one volume per thread: ``x`` and ``out`` are
+    ``(T, Z, Y, X)``, ``mask`` ``(Z, Y, X)``. Each volume runs all ``nrep`` steps in its
+    own two buffers, so they stay in cache; a step gathers from in-mask neighbours
+    (``w = 2 f`` per axis), the same exchange as AFNI's scatter."""
+    nt, nz, ny, nx = x.shape
+    for t in prange(nt):
+        a = np.empty((nz, ny, nx), np.float32)
+        b = np.empty((nz, ny, nx), np.float32)
+        for k in range(nz):
+            for j in range(ny):
+                for i in range(nx):
+                    a[k, j, i] = x[t, k, j, i] if mask[k, j, i] else _F0
+        for _ in range(nrep):
+            for k in range(nz):
+                for j in range(ny):
+                    for i in range(nx):
+                        if not mask[k, j, i]:
+                            b[k, j, i] = _F0
+                            continue
+                        c = a[k, j, i]
+                        s = c
+                        if i > 0 and mask[k, j, i - 1]:
+                            s += wx * (a[k, j, i - 1] - c)
+                        if i + 1 < nx and mask[k, j, i + 1]:
+                            s += wx * (a[k, j, i + 1] - c)
+                        if j > 0 and mask[k, j - 1, i]:
+                            s += wy * (a[k, j - 1, i] - c)
+                        if j + 1 < ny and mask[k, j + 1, i]:
+                            s += wy * (a[k, j + 1, i] - c)
+                        if k > 0 and mask[k - 1, j, i]:
+                            s += wz * (a[k - 1, j, i] - c)
+                        if k + 1 < nz and mask[k + 1, j, i]:
+                            s += wz * (a[k + 1, j, i] - c)
+                        b[k, j, i] = s
+            a, b = b, a
+        out[t] = a
+
+
+def diffuse_in_mask_cpu(
+    data: np.ndarray,
+    mask: np.ndarray,
+    fwhm_xyz: tuple[float, float, float],
+    voxel_mm: tuple[float, float, float],
+) -> np.ndarray:
+    """:func:`stats.smooth3d.diffuse_in_mask` for a host ``(X, Y, Z, T)`` series, fused:
+    torch's version streams the whole block through memory a dozen times a step (27 s
+    on a 7T run where this takes a few). Returns an F-ordered array, 0 outside."""
+    from fastfuncstuff.stats.smooth3d import afni_diffusion_steps
+
+    nrep, (fx, fy, fz) = afni_diffusion_steps(fwhm_xyz, voxel_mm)
+    xt = np.ascontiguousarray(np.asarray(data, dtype=np.float32).T)  # (T, Z, Y, X); free if F
+    out_t = np.empty_like(xt)
+    with numba_threads():
+        _diffuse_in_mask_kernel(xt, np.ascontiguousarray(mask.T).astype(np.bool_), nrep,
+                                np.float32(2 * fx), np.float32(2 * fy), np.float32(2 * fz),
+                                out_t)  # fmt: skip
+    return out_t.T
