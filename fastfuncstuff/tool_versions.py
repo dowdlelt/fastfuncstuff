@@ -33,7 +33,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_decompose": "2.0.0",  # 2.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_deconvolve": "2.0.0",  # 1.0.1: LORO -cv_metric corr/corr2/sse scored as COD; 2.0: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_denoisatorial": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_denoise": "5.0.0",  # 5.0: -save_model_fit betas no longer bent by zero-padded nuisance columns (fit_glm orthogonalization), no duplicate global polynomials, padding not counted in the dof; -selection_spec, per-run -ortvec_run blocks unpadded. 4.0.4: stream single-trial PC scoring in voxel batches
+    "ffs_denoise": "5.0.1",  # 5.0.1: -cv_blur stays on the device (30x on CUDA, 3x CPU). 5.0: -save_model_fit betas no longer bent by zero-padded nuisance columns (fit_glm orthogonalization), no duplicate global polynomials, padding not counted in the dof; -selection_spec, per-run -ortvec_run blocks unpadded. 4.0.4: stream single-trial PC scoring in voxel batches
     "ffs_design_spec": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.2",  # 1.1.2: run-scoped nuisance assembled unpadded (identical cleaner). 1.1.1: guard nuisance SVD on long censored passbands. 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
@@ -41,10 +41,10 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_formwarp": "2.0.1",  # 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: exclude nonpositive local variances from LNCC
     "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.1",  # 1.0.1: fused cluster and ETAC nulls
-    "ffs_hrfopt": "3.0.0",  # 3.0: full-data stats no longer bent by zero-padded -ortvec_run columns, nor charged dof for them; -selection_spec. 2.0.2: LORO -metric corr/corr2 scored as COD
+    "ffs_hrfopt": "3.0.1",  # 3.0.1: -cv_blur stays on the device (30x on CUDA, 3x CPU). 3.0: full-data stats no longer bent by zero-padded -ortvec_run columns, nor charged dof for them; -selection_spec. 2.0.2: LORO -metric corr/corr2 scored as COD
     "ffs_hrftdv": "2.0.0",
     "ffs_hrftdv_plot": "1.0.0",
-    "ffs_ica": "1.0.4",  # 1.0.4: -do_blur 3.5x faster on CUDA. 1.0.3: InfoMax loop off Metal (5x), converged restarts leave the batch
+    "ffs_ica": "1.0.5",  # 1.0.5: -do_blur 5x faster on CPU. 1.0.4: -do_blur 3.5x faster on CUDA. 1.0.3: InfoMax loop off Metal (5x), converged restarts leave the batch
     "ffs_info": "1.0.0",
     "ffs_laminar": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_laminar_sbi": "1.1.0",
@@ -75,7 +75,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qc_table": "1.0.0",
     "ffs_qwarp": "3.0.2",  # 3.0.2: fused GN no longer overflows shared memory on a 64-column tile over 4096+ voxels; 3.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 3.0.0: -allineate uses the 3.0 search
     "ffs_rbr": "1.0.0",
-    "ffs_reml": "2.3.1",  # 2.3.1: -do_blur 3.5x faster on CUDA. 2.3: -blur_kernel afni (3dmerge's blur), -clustsim_recipe afni (3dClustSim's field). 2.2: design_rank in fit QC. 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
+    "ffs_reml": "2.3.2",  # 2.3.2: -do_blur 4-6x faster on CPU. 2.3.1: -do_blur 3.5x faster on CUDA. 2.3: -blur_kernel afni (3dmerge's blur), -clustsim_recipe afni (3dClustSim's field). 2.2: design_rank in fit QC. 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
     "ffs_ridge": "4.0.1",  # 4.0.1: run-scoped nuisance assembled unpadded. 4.0.0: truncate numerical null directions in fractional ridge
     "ffs_single": "4.0.1",  # 4.0.1: bounded PC scoring in ffs_denoise
     "ffs_sauna": "1.0.0",
@@ -117,7 +117,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_surf2vox": "1.0.0",
     "ffs_util_surfplot": "1.0.0",
     "ffs_util_tcorr": "1.0.0",
-    "ffs_util_blur": "1.0.0",  # 1.0: 3dmerge -1blur_fwhm and 3dBlurInMask parity
+    "ffs_util_blur": "1.0.1",  # 1.0.1: whole-grid blur 6-9x faster on CPU. 1.0: 3dmerge -1blur_fwhm and 3dBlurInMask parity
     "ffs_util_tproject": "2.0.1",  # 2.0.1: run-scoped nuisance assembled unpadded (identical output). 2.0: reject silent non-orthogonal nuisance SVD results. 1.1: -recipe afni (damped psinv parity); 1.1.1: SVD fallback
     "ffs_util_updatedof": "1.0.0",
     "ffs_util_warpqc": "1.0.0",

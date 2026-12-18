@@ -1437,12 +1437,16 @@ def _afni_edge_blur(vol: torch.Tensor, k: torch.Tensor, axis: int) -> torch.Tens
     edge voxel (x[-j] = x[j]) except the high end of x and y, whose ``BMIRROR`` repeats
     it (x[n-1+j] = x[n-j]); z's ``RMIRROR`` reflects at both. Matching 3dmerge at the
     faces means copying that. ``axis`` 0, 1, 2 are the grid's i, j, k."""
-    from fastfuncstuff.stats.smooth3d import blur_axis
+    from fastfuncstuff.stats.smooth3d import _cpu_blur, blur_axis
 
     r = (k.numel() - 1) // 2
     n = vol.shape[axis]
     if r == 0:
         return blur_axis(vol, k, axis)
+    # On the CPU the numba correlate reads the mirror per tap: no padded copy.
+    fast = _cpu_blur(vol, k, axis, edge=3 if axis < 2 else 2)
+    if fast is not None:
+        return fast
     lo_n, hi_n = min(r, n - 1), min(r, n)
     lo = vol.narrow(axis, 1, lo_n).flip(axis)
     if axis < 2:  # BMIRROR: the high end repeats the edge voxel
@@ -1452,6 +1456,38 @@ def _afni_edge_blur(vol: torch.Tensor, k: torch.Tensor, axis: int) -> torch.Tens
         hi = vol.narrow(axis, n - 1 - hi_n, hi_n).flip(axis)
     padded = torch.cat([lo, vol, hi], dim=axis)
     return blur_axis(padded, k, axis).narrow(axis, lo_n, n)
+
+
+def gaussian_kernels_1d(sigma_vox, kernel: str = "sampled") -> list[torch.Tensor | None]:
+    """One 1-D kernel per grid axis for :func:`gaussian_blur_3d` (see its ``kernel``);
+    ``None`` skips an axis whose sigma is too small to matter."""
+    if kernel not in ("sampled", "afni"):
+        raise ValueError(f"kernel must be 'sampled' or 'afni', got {kernel!r}")
+    kernels: list[torch.Tensor | None] = []
+    for sigma in sigma_vox:
+        if (sigma < 0.1 and kernel == "sampled") or sigma <= 0:
+            kernels.append(None)
+        elif kernel == "afni":
+            kernels.append(afni_fir_gaussian(sigma))
+        else:
+            radius = max(1, int(np.ceil(4 * sigma)))
+            x = torch.arange(-radius, radius + 1, dtype=torch.float32)
+            k = torch.exp(-0.5 * (x / sigma) ** 2)
+            kernels.append(k / k.sum())
+    return kernels
+
+
+def blur_volume(
+    vol: torch.Tensor, kernels: list[torch.Tensor | None], *, mirror: bool = False
+) -> torch.Tensor:
+    """``vol`` ``(x, y, z, ...)`` on any device blurred along its first three axes:
+    zero beyond the grid, or AFNI's mirrored edges with ``mirror``."""
+    from fastfuncstuff.stats.smooth3d import blur_axis
+
+    for axis, k in enumerate(kernels):
+        if k is not None:
+            vol = _afni_edge_blur(vol, k, axis) if mirror else blur_axis(vol, k, axis)
+    return vol
 
 
 def gaussian_blur_3d(
@@ -1511,7 +1547,6 @@ def gaussian_blur_3d(
     from tqdm import tqdm
 
     from fastfuncstuff.memory import get_available_memory
-    from fastfuncstuff.stats.smooth3d import blur_axis
 
     if device is None:
         device = get_device()
@@ -1537,22 +1572,7 @@ def gaussian_blur_3d(
         )
         print(f"  Sigma (voxels): {sigma_vox[0]:.2f} × {sigma_vox[1]:.2f} × {sigma_vox[2]:.2f}")
 
-    # 1D Gaussian kernels, 4 sigma each side; None skips an axis whose sigma
-    # is too small to matter.
-    if kernel not in ("sampled", "afni"):
-        raise ValueError(f"kernel must be 'sampled' or 'afni', got {kernel!r}")
-    kernels: list[torch.Tensor | None] = []
-    for sigma in sigma_vox:
-        if (sigma < 0.1 and kernel == "sampled") or sigma <= 0:
-            kernels.append(None)
-            continue
-        if kernel == "afni":
-            kernels.append(afni_fir_gaussian(sigma))
-            continue
-        radius = max(1, int(np.ceil(4 * sigma)))
-        x = torch.arange(-radius, radius + 1, dtype=torch.float32)
-        k = torch.exp(-0.5 * (x / sigma) ** 2)
-        kernels.append(k / k.sum())
+    kernels = gaussian_kernels_1d(sigma_vox, kernel)
     mirror = kernel == "afni"
 
     if verbose:
@@ -1592,10 +1612,8 @@ def gaussian_blur_3d(
             # proxy); a copy in the same layout is cheaper than a warning.
             block = block.copy(order="K")
         vol = torch.from_numpy(block).to(device=device, dtype=torch.float32)
-        for axis, k in enumerate(kernels):
-            if k is not None:
-                # at a slab's cut the mirrored halo only feeds outputs that are discarded
-                vol = _afni_edge_blur(vol, k, axis) if mirror else blur_axis(vol, k, axis)
+        # at a slab's cut the mirrored halo only feeds outputs that are discarded
+        vol = blur_volume(vol, kernels, mirror=mirror)
         vol = vol.narrow(axis_cut, a0 - h0, a1 - a0)
         dest = torch.from_numpy(data_blurred[a0:a1] if axis_cut == 0 else data_blurred[..., a0:a1])
         if vol.stride() != dest.stride():

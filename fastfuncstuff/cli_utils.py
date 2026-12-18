@@ -4459,8 +4459,6 @@ def blur_masked_data(
     """
     import torch
 
-    from fastfuncstuff.utils import gaussian_blur_3d
-
     n_voxels, n_timepoints = data.shape
     n_vol_voxels = int(np.prod(volume_shape))
 
@@ -4483,52 +4481,50 @@ def blur_masked_data(
     if verbose:
         print(f"  Blurring selection-stage data (FWHM = {fwhm_mm} mm)...")
 
+    from fastfuncstuff.memory import get_available_memory
+    from fastfuncstuff.utils import blur_volume, gaussian_kernels_1d
+
+    # Scatter, blur and gather all on the device, in time blocks: the old round trip
+    # through host volumes per run was 1.3 s of a 417k-voxel x 300 blur on CUDA.
+    # Space only, so run boundaries need no special handling.
+    dev = device if device is not None else data.device
+    fwhm_to_sigma = 1.0 / (2.0 * np.sqrt(2.0 * np.log(2.0)))
+    kernels = gaussian_kernels_1d([fwhm_mm * fwhm_to_sigma / v for v in voxel_sizes])
+    kernels = [k if k is None else k.to(dev) for k in kernels]
+    idx = None if mask_idx is None else torch.as_tensor(mask_idx, device=dev)
+
     # Normalizer: the mask itself, blurred with the same kernel.  Computed once.
-    weight_vol = np.zeros(n_vol_voxels, dtype=np.float32)
-    if mask_idx is None:
-        weight_vol[:] = 1.0
+    weight = torch.zeros(n_vol_voxels, dtype=torch.float32, device=dev)
+    if idx is None:
+        weight.fill_(1.0)
     else:
-        weight_vol[mask_idx] = 1.0
-    weight = gaussian_blur_3d(
-        weight_vol.reshape(*volume_shape, 1),
-        fwhm_mm=fwhm_mm,
-        voxel_sizes=voxel_sizes,
-        device=device,
-        # Silent: this is the one-volume mask normalizer, and its "Blurred 1
-        # volumes" progress bar reads as if the whole dataset were one volume
-        # (the per-run data blurs below are the real work, and are quiet).
-        verbose=False,
-    ).reshape(n_vol_voxels)
+        weight[idx] = 1.0
+    weight = blur_volume(weight.view(*volume_shape, 1), kernels).reshape(n_vol_voxels, 1)
     # Below this the normalizer is all edge and the quotient is noise amplification.
-    weight = np.where(weight > 1e-3, weight, np.inf)
+    weight = torch.where(weight > 1e-3, weight, torch.inf)
+    if idx is not None:
+        weight = weight[idx]
 
     out = torch.empty_like(data)
-    run_bounds = list(run_starts) + [n_timepoints]
-    for run_idx in range(len(run_starts)):
-        start_tp, end_tp = run_bounds[run_idx], run_bounds[run_idx + 1]
-        n_tps = end_tp - start_tp
-
-        vol = np.zeros((n_vol_voxels, n_tps), dtype=np.float32)
-        run_data = data[:, start_tp:end_tp].detach().cpu().numpy().astype(np.float32, copy=False)
-        if mask_idx is None:
-            vol[:] = run_data
+    # The grid block, the blur's two ping-pong copies, the gathered result.
+    per_t = 4 * n_vol_voxels * 4
+    chunk = max(1, min(n_timepoints, int(get_available_memory(dev) // per_t)))
+    for t0 in range(0, n_timepoints, chunk):
+        t1 = min(n_timepoints, t0 + chunk)
+        cols = data[:, t0:t1].detach().to(device=dev, dtype=torch.float32)
+        if idx is None:
+            grid = cols.clone()
         else:
-            vol[mask_idx] = run_data
-
-        blurred = gaussian_blur_3d(
-            vol.reshape(*volume_shape, n_tps),
-            fwhm_mm=fwhm_mm,
-            voxel_sizes=voxel_sizes,
-            device=device,
-            verbose=False,
-        ).reshape(n_vol_voxels, n_tps)
-        blurred /= weight[:, None]
-
-        gathered = blurred if mask_idx is None else blurred[mask_idx]
-        out[:, start_tp:end_tp] = torch.from_numpy(gathered).to(
-            device=data.device, dtype=data.dtype
-        )
-        del vol, blurred
+            grid = torch.zeros((n_vol_voxels, t1 - t0), dtype=torch.float32, device=dev)
+            grid[idx] = cols
+        del cols
+        blurred = blur_volume(grid.view(*volume_shape, t1 - t0), kernels)
+        del grid
+        blurred = blurred.reshape(n_vol_voxels, t1 - t0)
+        if idx is not None:
+            blurred = blurred[idx]
+        out[:, t0:t1] = (blurred / weight).to(device=data.device, dtype=data.dtype)
+        del blurred
 
     return out
 

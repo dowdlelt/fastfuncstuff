@@ -159,3 +159,30 @@ def test_blur_in_mask_keeps_outside_and_ignores_it():
     out = blur_in_mask(x, mask, fwhm_mm=4.0, voxel_size_mm=(1.0, 1.0, 2.0))
     assert torch.equal(out[0][~mask], x[0][~mask])
     torch.testing.assert_close(out[0][mask], torch.full_like(out[0][mask], 7.0))
+
+
+@pytest.mark.parametrize("order", ["C", "F"])
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("edge", ["zero", "afni"])
+def test_numba_cpu_blur_matches_the_shift_add_path(monkeypatch, order, axis, edge):
+    """The CPU route (numba correlate) against the shift-add path it replaces, at a size
+    above its cut-in, in both memory orders: nibabel hands back F-ordered runs, and each
+    axis takes a different reshape into the kernel. ``afni`` is 3dmerge's mirrors."""
+    from fastfuncstuff.utils import _afni_edge_blur, afni_fir_gaussian
+
+    rng = np.random.default_rng(axis)
+    a = rng.standard_normal((40, 36, 20, 30)).astype(np.float32)
+    x = torch.from_numpy(np.asfortranarray(a) if order == "F" else a)
+    k = (
+        afni_fir_gaussian(2.2)
+        if edge == "afni"
+        else _gaussian_kernel_1d(2.2, torch.float32, x.device)
+    )
+
+    def run():
+        return _afni_edge_blur(x, k, axis) if edge == "afni" else blur_axis(x, k, axis)
+
+    fast = run()
+    monkeypatch.setenv("FFS_NO_FUSED_BLUR", "1")
+    ref = run()
+    torch.testing.assert_close(fast, ref, rtol=1e-6, atol=1e-6)

@@ -277,18 +277,30 @@ def jacobian_cpu(xd: Tensor, yd: Tensor, zd: Tensor, cut: float | None = None):
     return torch.from_numpy(det), (torch.from_numpy(owing) if cut is not None else None)
 
 
+# correlate1d edge rules: replicate, zero, reflect without repeating the edge sample
+# (both ends; 3dmerge's RMIRROR), and that at the low end with the edge sample repeated
+# at the high end (3dmerge's BMIRROR). The reflections need a radius below the axis.
+EDGE_REPLICATE, EDGE_ZERO, EDGE_REFLECT, EDGE_BMIRROR = 0, 1, 2, 3
+
+
 @njit(inline="always")
-def _tap_index(p, n, zero_edges):
-    # Replicate-clamped tap position, or -1 for a tap that falls off a zero-padded edge.
+def _tap_index(p, n, edge):
+    # Where tap position p reads from, or -1 for a tap that falls off a zero-padded edge.
     if p < 0:
-        return -1 if zero_edges else 0
+        if edge == 1:
+            return -1
+        return 0 if edge == 0 else -p
     if p >= n:
-        return -1 if zero_edges else n - 1
+        if edge == 1:
+            return -1
+        if edge == 0:
+            return n - 1
+        return 2 * n - 2 - p if edge == 2 else 2 * n - 1 - p
     return p
 
 
 @njit(parallel=True, cache=True)
-def _correlate_axis0(src, w, zero_edges, out):
+def _correlate_axis0(src, w, edge, out):
     nz, ny, nx = src.shape
     r = w.shape[0] // 2
     for j in prange(ny):  # ty: ignore[not-iterable]
@@ -296,7 +308,7 @@ def _correlate_axis0(src, w, zero_edges, out):
         for k in range(nz):
             acc[:] = 0.0
             for t in range(w.shape[0]):
-                kk = _tap_index(k + t - r, nz, zero_edges)
+                kk = _tap_index(k + t - r, nz, edge)
                 if kk >= 0:
                     wt = w[t]
                     for i in range(nx):
@@ -306,7 +318,7 @@ def _correlate_axis0(src, w, zero_edges, out):
 
 
 @njit(parallel=True, cache=True)
-def _correlate_axis1(src, w, zero_edges, out):
+def _correlate_axis1(src, w, edge, out):
     nz, ny, nx = src.shape
     r = w.shape[0] // 2
     for k in prange(nz):  # ty: ignore[not-iterable]
@@ -314,7 +326,7 @@ def _correlate_axis1(src, w, zero_edges, out):
         for j in range(ny):
             acc[:] = 0.0
             for t in range(w.shape[0]):
-                jj = _tap_index(j + t - r, ny, zero_edges)
+                jj = _tap_index(j + t - r, ny, edge)
                 if jj >= 0:
                     wt = w[t]
                     for i in range(nx):
@@ -324,7 +336,7 @@ def _correlate_axis1(src, w, zero_edges, out):
 
 
 @njit(parallel=True, cache=True)
-def _correlate_axis2(src, w, zero_edges, out):
+def _correlate_axis2(src, w, edge, out):
     nz, ny, nx = src.shape
     r = w.shape[0] // 2
     for k in prange(nz):  # ty: ignore[not-iterable]
@@ -334,8 +346,10 @@ def _correlate_axis2(src, w, zero_edges, out):
             for i in range(nx):
                 buf[i + r] = src[k, j, i]
             for i in range(r):
-                buf[i] = 0.0 if zero_edges else src[k, j, 0]
-                buf[nx + r + i] = 0.0 if zero_edges else src[k, j, nx - 1]
+                lo = _tap_index(-1 - i, nx, edge)
+                hi = _tap_index(nx + i, nx, edge)
+                buf[r - 1 - i] = 0.0 if lo < 0 else src[k, j, lo]
+                buf[nx + r + i] = 0.0 if hi < 0 else src[k, j, hi]
             acc[:] = 0.0
             for t in range(w.shape[0]):
                 wt = w[t]
@@ -348,22 +362,28 @@ def _correlate_axis2(src, w, zero_edges, out):
 _CORRELATE_AXIS = (_correlate_axis0, _correlate_axis1, _correlate_axis2)
 
 
-def correlate1d_cpu(arr: np.ndarray, weights: np.ndarray, axis: int, zero_edges: bool):
+def correlate1d_cpu(
+    arr: np.ndarray, weights: np.ndarray, axis: int, zero_edges: bool, *, edge: int | None = None
+):
     """1-D correlation of each (D, H, W) volume of a (G, D, H, W) array along ``axis``
     (0..2 of the volume), edges replicated or zero. Accumulated in double, in tap order:
     the same numbers as ``scipy.ndimage.correlate1d`` (mode 'nearest' / 'constant').
+    ``edge`` (an ``EDGE_*``) overrides ``zero_edges`` with one of the mirror rules.
 
     Each output row is a weighted sum of whole input rows on the two strided axes, and
     of shifted copies of one buffered row on the contiguous one, so the inner loop is a
     plain vector multiply-add: 13 ms per axis at 193x229x193 on 6 threads, against 25 ms
     for ndimage threaded over slabs (which walks every line through a scalar buffer).
     """
+    mode = (EDGE_ZERO if zero_edges else EDGE_REPLICATE) if edge is None else int(edge)
+    if mode >= EDGE_REFLECT and (len(weights) - 1) // 2 >= arr.shape[axis + 1]:
+        raise ValueError("a mirrored edge needs a kernel radius below the axis length")
     out = np.empty_like(arr)
     w = np.ascontiguousarray(weights, dtype=np.float64)
     kernel = _CORRELATE_AXIS[axis]
     with numba_threads():
         for g in range(arr.shape[0]):
-            kernel(arr[g], w, zero_edges, out[g])
+            kernel(arr[g], w, mode, out[g])
     return out
 
 
