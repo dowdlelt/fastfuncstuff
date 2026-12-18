@@ -160,9 +160,13 @@ def fmt_value(h: dict) -> str:
     v = h["value"]
     if h["label"].endswith("(%)"):
         return f"{v:+.1f}%"
+    import re
+
+    unit = re.search(r"\((mm|s|deg|vox)\)$", h["label"])
+    tail = f" {unit.group(1)}" if unit else ""
     if 0.99 <= abs(v) < 1:
-        return f"{v:.5f}"
-    return f"{v:.3g}"
+        return f"{v:.5f}{tail}"
+    return f"{v:.3g}{tail}"
 
 
 def _short_label(label: str) -> str:
@@ -292,13 +296,18 @@ def fig_allineate(item, r, out: Path) -> list[Path]:
         ("ffs_allineate", w / "ffs" / "al.nii.gz"),
     ]
     rows, frames = [], []
-    for name, p in tools:
+    # the reference gets one plane, ffs all three: side by side they look alike, which is the point
+    for (name, p), planes, head in zip(
+        tools, (("axial",), ("axial", "coronal", "sagittal")), ("reference", "ffs"), strict=True
+    ):
         if not p.exists():
             continue
         epi = to_ras(load(p)[0], aff)[0]
         lo, hi = render.window(epi, mask)
-        for plane in ("axial", "coronal", "sagittal"):
-            rows.append((f"{name}\n{plane}", row_panels(grid, epi, plane, lo, hi, edges=wm)))
+        for plane in planes:
+            rows.append(
+                (f"{head}\n{name}, {plane}", row_panels(grid, epi, plane, lo, hi, edges=wm))
+            )
     # flicker: the T1 and ffs's EPI on the same cuts, frame by frame
     lo_t, hi_t = render.window(t1_ras, mask)
     epi_ffs = to_ras(load(w / "ffs" / "al.nii.gz")[0], aff)[0]
