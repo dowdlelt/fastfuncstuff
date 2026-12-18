@@ -485,6 +485,15 @@ Examples:
         "smoothness vary on purpose. Default acf, for 3dClustSim compatibility.",
     )
     diag_out.add_argument(
+        "-clustsim_recipe",
+        choices=("ffs", "afni"),
+        default="ffs",
+        help="-clustsim's null field under -clustsim_null acf, as ffs_clustsim -recipe. "
+        "ffs: exactly the residuals' ACF. afni: 3dClustSim's, whose kernel crop leaves "
+        "the band around Nyquist unfilled, so its thresholds come out 2-7%% larger; "
+        "for tables that match an afni_proc run.",
+    )
+    diag_out.add_argument(
         "-clustsim_niter",
         "-clustsim-niter",
         dest="clustsim_niter",
@@ -5970,6 +5979,7 @@ def _run_clustsim(args, diag, device) -> None:
                 refit=target,
                 n_iter=args.clustsim_niter,
                 device=device,
+                recipe=args.clustsim_recipe,
                 mask_name=str(Path(args.mask).resolve()) if args.mask else "<automask>",
                 # AFNI cross-references the table's mask by IDCODE; without a
                 # -mask file there is nothing on disk to take one from, and the
