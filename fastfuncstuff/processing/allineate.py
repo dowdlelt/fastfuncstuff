@@ -2385,6 +2385,26 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
     # Available memory and point geometry are stable within one refinement stage.
     candidate_batch_steps: dict[int, int] = {}
 
+    # Separate from fn so that fn never names itself: a self-recursive closure is a
+    # reference cycle, and this one held every stage's volumes until a full garbage
+    # collection (0.35 GB per fit on a 3 mm EPI; parallel benches filled a 36 GB Mac).
+    def score(matrices: Tensor) -> Tensor:
+        warped = sample_affine_at_points_batched(
+            source_stage,
+            matrices,
+            points_xyz,
+            zero_outside=True,
+            interp=ctx.interp,
+            fused_cpu=fused_cpu,
+        )  # (T, M)
+        val = local_pearson_value_batched_prepared(pearson_base, warped, ctx.ppow)  # (T,)
+        c = (-val) if is_lpc else val.abs()
+        if ctx.micho is not None:
+            c = c + _micho_terms(ctx, base_pts, warped, weight_s, prepared=micho_prep)
+        if ctx.ov_weight > 0.0 and ctx.src_cov is not None:
+            c = c - ctx.ov_weight * _overlap_penalty(ctx, matrices)
+        return c
+
     def fn(matrices: Tensor) -> Tensor:
         no_grad = not (
             torch.is_grad_enabled() and (matrices.requires_grad or source_stage.requires_grad)
@@ -2477,24 +2497,9 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
                 candidate_batch_steps[n_candidates] = step
             if step < matrices.shape[0]:
                 return torch.cat(
-                    [fn(matrices[s : s + step]) for s in range(0, matrices.shape[0], step)]
+                    [score(matrices[s : s + step]) for s in range(0, matrices.shape[0], step)]
                 )
-
-        warped = sample_affine_at_points_batched(
-            source_stage,
-            matrices,
-            points_xyz,
-            zero_outside=True,
-            interp=ctx.interp,
-            fused_cpu=fused_cpu,
-        )  # (T, M)
-        val = local_pearson_value_batched_prepared(pearson_base, warped, ctx.ppow)  # (T,)
-        c = (-val) if is_lpc else val.abs()
-        if ctx.micho is not None:
-            c = c + _micho_terms(ctx, base_pts, warped, weight_s, prepared=micho_prep)
-        if ctx.ov_weight > 0.0 and ctx.src_cov is not None:
-            c = c - ctx.ov_weight * _overlap_penalty(ctx, matrices)
-        return c
+        return score(matrices)
 
     def grad_batch_limit() -> int:
         """Trials whose *backward* graphs fit at once (see _refine_adam_batched)."""

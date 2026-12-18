@@ -2795,3 +2795,31 @@ def test_explicit_cobyqa_recovers_full_grid_shift(monkeypatch):
     expected = torch.eye(4)
     expected[0, 3] = 1
     torch.testing.assert_close(matrix, expected, atol=0.03, rtol=0)
+
+
+def test_sampled_cost_frees_its_volumes_without_garbage_collection():
+    """A closure that named itself kept every stage's source alive until a full
+    collection: ~0.35 GB per fit, which filled a 36 GB Mac under parallel runs."""
+    import gc
+    import weakref
+
+    import fastfuncstuff.processing.allineate as al
+
+    base = torch.rand(16, 16, 16, generator=torch.Generator().manual_seed(1))
+    source = base.clone()
+    dims = (1.0, 1.0, 1.0)
+    ctx = CostContext(name="lpc", blokrad_mm=5.0)
+    sample = al._build_sample_set(base, None, dims, 1.0, ctx.bloktype, DEV)
+    cost = al._batched_sampled_cost(
+        source, sample.points_xyz, base.reshape(-1)[sample.idx_flat], sample.weight_s,
+        sample.blokset(5.0, DEV), ctx,
+    )  # fmt: skip
+    with torch.no_grad():
+        cost(torch.eye(4).repeat(3, 1, 1))
+    ref = weakref.ref(source)
+    gc.disable()
+    try:
+        del source, cost
+        assert ref() is None
+    finally:
+        gc.enable()
