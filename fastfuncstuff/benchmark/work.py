@@ -415,7 +415,9 @@ def _run_units(
         if stop_requested(until):
             print("Stopping before the next claim. Remaining work stays pending.", flush=True)
             break
-        cache = root / "cache"
+        from .refstore import cache_dir
+
+        cache = cache_dir(root)
         selection = dict(
             check=check,
             known_checks=checks,
@@ -466,10 +468,10 @@ def _run_units(
                 prefetch = _start_prefetch(
                     wl, manifests, cache, check, checks, rerun_only, datasets, ids
                 )
-            paths, _ = fetch(m, json.loads(u["inputs"]), root / "cache")
+            paths, _ = fetch(m, json.loads(u["inputs"]), cache)
             # Every cached input, not only the ones this unit downloaded: with parallel
             # workers another unit may have fetched it, and the last user prunes it.
-            cached = [p for p in paths.values() if (root / "cache") in p.parents]
+            cached = [p for p in paths.values() if cache in p.parents]
             wl.record_provenance(
                 u["id"],
                 "inputs",
