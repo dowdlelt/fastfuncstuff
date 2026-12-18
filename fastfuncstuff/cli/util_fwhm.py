@@ -109,6 +109,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="FILE",
         help="Write the fitted ACF params to a text file (a b c FWHM), one row.",
     )
+    parser.add_argument(
+        "-acf_curve",
+        default=None,
+        metavar="FILE",
+        help="Write the empirical ACF in 3dFWHMx -acf's four columns: radius (mm), "
+        "the measured ACF, the fitted mixed model, and a Gaussian of the model's FWHM. "
+        "For plotting the fit, as AFNI's own ACF plot does.",
+    )
     add_device_arg(parser)
     add_verbose_arg(parser, default=1)
     return parser.parse_args(argv)
@@ -233,8 +241,26 @@ def main(argv: list[str] | None = None) -> None:
         if verb >= 1:
             print(f"Wrote ACF params: {args.acf1D}")
 
+    if args.acf_curve is not None:
+        write_acf_curve(Path(args.acf_curve), res)
+        if verb >= 1:
+            print(f"Wrote ACF curve: {args.acf_curve}")
+
     if verb >= 1:
         print(f"Time: {time.time() - t0:.2f}s")
+
+
+def write_acf_curve(path: Path, res) -> None:
+    """3dFWHMx's ``-acf`` file: radius, empirical ACF, model, Gaussian of the model FWHM."""
+    r = np.asarray(res.acf_r, dtype=float)
+    y = np.asarray(res.acf_y, dtype=float)
+    model = res.a * np.exp(-r * r / (2 * res.b * res.b)) + (1 - res.a) * np.exp(-r / res.c)
+    sigma = res.fwhm / (2 * np.sqrt(2 * np.log(2)))
+    gauss = np.exp(-r * r / (2 * sigma * sigma))
+    rows = "\n".join(
+        f"{a:.4f} {b:.6f} {c:.6f} {d:.6f}" for a, b, c, d in zip(r, y, model, gauss, strict=True)
+    )
+    path.write_text("# radius(mm) ACF(r) model(r) gaussian(r)\n" + rows + "\n")
 
 
 if __name__ == "__main__":

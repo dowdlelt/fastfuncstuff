@@ -117,3 +117,30 @@ def test_cli_unif_runs_and_nounif_disables(tmp_path):
     fn = float(o_no.read_text().splitlines()[-1].split()[3])
     assert np.isfinite(fd) and np.isfinite(fn)
     assert fd != fn, "-nounif should change the result vs the unif-by-default -detrend"
+
+
+def test_acf_curve_matches_3dfwhmx_empirical_acf(tmp_path):
+    """-acf_curve's measured column is the curve 3dFWHMx -acf writes, radius by radius:
+    the demo draws the two on one plot, so a binning or normalisation drift would show."""
+    import shutil
+    import subprocess
+
+    pytest.importorskip("scipy")
+    if shutil.which("3dFWHMx") is None:
+        pytest.skip("AFNI 3dFWHMx not on PATH")
+    inp, mask = _smoothed_noise_nii(tmp_path, vox_mm=2.0, fwhm_mm=6.0, nt=20)
+    ours = tmp_path / "ffs_curve.1D"
+    main(["-input", inp, "-mask", mask, "-acf_curve", str(ours), "-device", "cpu", "-verb", "0"])
+    theirs = tmp_path / "afni_curve.1D"
+    subprocess.run(["3dFWHMx", "-mask", mask, "-acf", str(theirs), "-input", inp],
+                   check=True, capture_output=True, cwd=tmp_path)  # fmt: skip
+    f = np.loadtxt(ours, comments="#")
+    a = np.loadtxt(theirs, comments="#")
+    n = min(len(f), len(a))
+    assert n > 10
+    np.testing.assert_allclose(f[:n, 0], a[:n, 0], atol=1e-3)  # radii
+    # Measured 2026-12-18: 3e-4 out to ~1 FWHM, up to 0.011 in the far tail (r > 1.5 FWHM),
+    # where both estimates are noise around zero.
+    near = f[:n, 0] <= 6.0
+    np.testing.assert_allclose(f[:n, 1][near], a[:n, 1][near], atol=2e-3)
+    np.testing.assert_allclose(f[:n, 1], a[:n, 1], atol=2.5e-2)

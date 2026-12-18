@@ -70,6 +70,10 @@ class FWHMxResult:
     # matters for a resel product FWHMx*FWHMy*FWHMz on anisotropic data. -1.0 per axis
     # where the fit had too few offsets to be meaningful.
     acf_fwhm_axes: tuple[float, float, float] = (-1.0, -1.0, -1.0)
+    # The empirical ACF the model was fitted to: mean correlation by radius (mm), one
+    # bin per distinct offset distance, as 3dFWHMx -acf writes it. Empty when unfitted.
+    acf_r: tuple[float, ...] = ()
+    acf_y: tuple[float, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -495,6 +499,8 @@ def estimate_fwhmx_run(
         classic_combined=combined,
         n_subbricks=n_bricks,
         acf_fwhm_axes=axes_fwhm,
+        acf_r=tuple(float(v) for v in bin_r),
+        acf_y=tuple(float(v) for v in bin_y),
     )
 
 
