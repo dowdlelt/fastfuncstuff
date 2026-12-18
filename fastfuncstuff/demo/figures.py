@@ -868,20 +868,14 @@ def fig_physio(item, r, out: Path) -> list[Path]:
         ax.set_ylabel("cos(phase)")
         ax.set_xlabel("seconds")
         plv_s = m.get("card_plv")
-        lag_ms = None
+        curve = None
         if "card_phi_rec" in z and pk.size > 2:
-            # phase locking scores a steady offset as locked: show it, in ms into the beat.
-            # Its value is a convention (ffs's zero is a peak of an arbitrary-sign trace)
-            ok = z["card_ok"].ravel()
-            dphi = np.angle(np.exp(1j * (z["card_phi_ffs"].ravel() - z["card_phi_rec"].ravel())))[
-                ok
-            ]
-            rr = np.interp(times.ravel()[ok], 0.5 * (pk[1:] + pk[:-1]), np.diff(pk))
-            lag_ms = np.mod(-dphi / (2 * np.pi), 1.0) * rr * 1000
+            from ..benchmark.checks.physio import lag_curve
+
+            curve = lag_curve(pk, z["card_phi_ffs"], times, z["card_ok"])
         ax.set_title(
-            f"Cardiac cycle, 12 s; R peaks as lines. Phase locking {plv_s:.3f}, "
-            f"a fixed offset of {np.median(lag_ms):.0f} ms"
-            if plv_s and lag_ms is not None
+            f"Cardiac cycle, 12 s; R peaks as lines. Phase locking {plv_s:.3f}"
+            if plv_s
             else "Cardiac cycle",
             loc="left",
         )
@@ -907,15 +901,20 @@ def fig_physio(item, r, out: Path) -> list[Path]:
         ax.legend(loc="upper right", ncols=2)
 
         ax = axes[2]
-        if lag_ms is not None:
-            ax.hist(lag_ms, bins=60, color=FFS_COLOUR)
-            ax.axvline(float(np.median(lag_ms)), color=style.INK2, lw=1)
-        ax.set_xlabel("ms after the R peak at which ffs_physio's cycle starts")
-        ax.set_ylabel("samples")
-        ax.set_title(
-            "The offset, every slice of every volume: one narrow peak means the cycles stay locked",
-            loc="left",
-        )
+        if curve is not None:
+            lags, v, _ = curve
+            i = int(np.argmax(v))
+            ax.plot(lags * 1000, v, color=FFS_COLOUR, lw=1.6)
+            ax.axvline(lags[i] * 1000, color=style.INK2, lw=1)
+            ax.axvline(0, color=style.MUTED, lw=0.6)
+            ax.set_title(
+                f"Locking against the recording's delay: best {lags[i] * 1000:.0f} ms after the "
+                f"R peak (+{v[i] - v[int(np.argmin(np.abs(lags)))]:.4f}); only the heart "
+                "rate's variation decides it",
+                loc="left",
+            )
+        ax.set_xlabel("recorded beats shifted by (ms)")
+        ax.set_ylabel("phase locking")
         if n_ax == 4 and belt is not None:
             ax = axes[3]
             bwin = (belt[0] >= 30) & (belt[0] <= 120)
@@ -941,9 +940,10 @@ def fig_physio(item, r, out: Path) -> list[Path]:
     body = render.vstack([render.montage(rows, label_w=LABEL_W), plots])
     cap = (
         "ffs_physio reads the cardiac and breathing cycles from the magnitude and phase "
-        "images alone; the recording plays no part. The ECG is the judge for the heart: "
-        "the image-derived cycle holds one offset from the R peak all run (where it puts "
-        "phase zero is a convention, not a measurement). The belt is drawn for breathing but not scored: on this run it "
+        "images alone; the recording plays no part. The ECG is the judge for the heart. "
+        "The pulse reaches the brain after the R peak (and a fingertip after the brain), "
+        "so the recording is also scored shifted by the delay that locks best; a steady "
+        "heart leaves that delay broad, a varying one pins it. The belt is drawn for breathing but not scored: on this run it "
         "has energy at two rates (about 18 and 27 per minute)."
     )
     return [_finish(item, r, body, out, cap)]

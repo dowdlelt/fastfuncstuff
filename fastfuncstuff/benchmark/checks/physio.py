@@ -455,6 +455,36 @@ def plv(phi_a: np.ndarray, phi_b: np.ndarray) -> float:
     return float(np.abs(np.mean(np.exp(1j * (phi_a - phi_b)))))
 
 
+LAG_SEARCH_S = (-1.0, 1.0, 0.005)
+
+
+def lag_curve(peaks: np.ndarray, phi: np.ndarray, times: np.ndarray, ok: np.ndarray):
+    """Phase locking of ``phi`` with the recorded beats shifted by each delay in
+    ``LAG_SEARCH_S``: ``(lags_s, plv, residual phase)``.
+
+    The recording and the brain see the pulse at different times (an ECG's R peak leads
+    the brain; a fingertip trails it), and a fixed *time* delay is a fixed *phase* delay
+    only at a constant heart rate. Beyond the delay, ffs's cycle carries a constant phase
+    of its own (where it puts zero is a convention), which locking ignores. Only the
+    rate's beat-to-beat variation tells the two apart, so the curve is as sharp as the
+    run's heart rate is variable: flat on a steady heart, the delay then undetermined."""
+    from ...processing.physio import beat_phase
+
+    t = times[ok]
+    target = np.exp(1j * phi[ok])
+    lo, hi, step = LAG_SEARCH_S
+    lags = np.arange(lo, hi + step / 2, step)
+    c = np.array([np.mean(target * np.exp(-1j * beat_phase(peaks + lag, t))) for lag in lags])
+    return lags, np.abs(c), np.angle(c)
+
+
+def best_lag(peaks, phi, times, ok) -> tuple[float, float, float]:
+    """``(delay s, locking there, locking gained over no shift)`` from :func:`lag_curve`."""
+    lags, v, _ = lag_curve(peaks, phi, times, ok)
+    i = int(np.argmax(v))
+    return float(lags[i]), float(v[i]), float(v[i] - v[int(np.argmin(np.abs(lags)))])
+
+
 def _echo_num(rel: str) -> int:
     m = re.search(r"(?:^|_)echo-(\d+)(?:_|\.)", rel)
     return int(m.group(1)) if m else 1
@@ -482,6 +512,9 @@ class PhysioCheck(Check):
             Metric("truth.card_wrong", "Cardiac rate confidently wrong", kind="rate"),
             Metric("truth.card_rate_abs_err_per_min", "Cardiac rate |error| (per min)", log=True),
             Metric("truth.card_plv", "Cardiac phase locking with the recording", better="higher"),
+            Metric("truth.card_plv_lagged", "Cardiac phase locking, recording shifted by its best delay", better="higher"),
+            Metric("truth.card_lag_ms", "Delay from the recording's beat to the image-derived one (ms)",
+                   note="R peaks lead the brain's pulse; a fingertip pulse trails it"),
             Metric("truth.resp_plv", "Respiratory phase locking with the recording", better="higher"),
             Metric("truth.resp_right", "Respiration locked to the belt", better="higher", kind="rate"),
             Metric("truth.card_unscored", "Cardiac recording unreadable", kind="rate"),
@@ -624,6 +657,14 @@ class PhysioCheck(Check):
             saved[f"{short}_phi_rec"], saved[f"{short}_ok"] = phi_rec, ok
             m[f"{short}_plv"] = plv(phi_ffs[ok], phi_rec[ok])
             m[f"{short}_rate_rec_per_min"] = r["rate"]
+            if short == "card":
+                lag, p_lag, gain = best_lag(r["peaks"], phi_ffs, times, ok)
+                m["card_lag_ms"], m["card_plv_lagged"] = lag * 1000, p_lag
+                m["card_lag_gain"] = gain  # how well the rate's variation pins the delay
+                m["card_rec_is_ecg"] = float(
+                    any(k in (r["label"] or "").lower() for k in ("ecg", "ekg"))
+                )
+                saved["card_lag_s"] = np.asarray(lag)
         hr_ffs = cw.get("heart_rate_per_min_median", summary.get("heart_rate_per_min_median"))
         m["card_rate_ffs_per_min"] = hr_ffs
         m["resp_rate_ffs_per_min"] = summary.get("breathing_rate_per_min_median")
