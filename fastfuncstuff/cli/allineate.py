@@ -600,9 +600,10 @@ Examples:
         choices=("resampled", "native"),
         default="resampled",
         help="What the final lpc/lpa refinement samples: the source resampled onto the base "
-        "grid (as AFNI), or its own voxels. Sampling a resampled source interpolates twice, "
-        "which favours noise-smoothing half-voxel offsets and pushes the fit off a start "
-        "that was already right, by up to half a base voxel. Experimental.",
+        "grid, at base voxel centres (as AFNI), or the source's own voxels, at points spread "
+        "within base voxels. Voxel centres favour noise-smoothing half-voxel offsets, which "
+        "pushes a fit off a start that was already nearly right, by up to half a voxel. "
+        "Experimental.",
     )
     search_group.add_argument(
         "-widen_at_bound",

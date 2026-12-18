@@ -2825,21 +2825,24 @@ def test_sampled_cost_frees_its_volumes_without_garbage_collection():
         gc.enable()
 
 
-def test_native_sampling_holds_a_start_that_is_already_right():
-    """Sampling a source that was first resampled onto the base grid interpolates its
-    noise twice, and the cost rewards the sub-voxel offsets that smooth it most: started
-    at the truth, the fit walks off. The source's own voxels interpolate once."""
+@pytest.mark.parametrize("source_mm", [1, 2])
+def test_native_sampling_holds_a_start_that_is_already_right(source_mm):
+    """Whole-voxel offsets pass noise through and the offsets between average it, and the
+    cost rewards the smoother ones: started at the truth, the fit walks off. Points spread
+    within their voxels, read from the source's own grid, leave it where it was."""
     import fastfuncstuff.processing.allineate as al
 
     g = torch.Generator().manual_seed(1)
     n = 48
     tissue = al._separable_smooth_3d(torch.randn(n, n, n, generator=g), 2.0)
     tissue = tissue / tissue.std() + 5
-    coarse = tissue.unfold(0, 2, 2).unfold(1, 2, 2).unfold(2, 2, 2).mean((-1, -2, -3))
     base = tissue + 0.5 * torch.randn(n, n, n, generator=g)
-    source = coarse + 0.5 * torch.randn(coarse.shape, generator=g)
-    affine = np.diag([2.0, 2.0, 2.0, 1.0])
-    affine[:3, 3] = 0.5
+    affine = np.eye(4)
+    if source_mm == 2:
+        tissue = tissue.unfold(0, 2, 2).unfold(1, 2, 2).unfold(2, 2, 2).mean((-1, -2, -3))
+        affine = np.diag([2.0, 2.0, 2.0, 1.0])
+        affine[:3, 3] = 0.5
+    source = tissue + 0.5 * torch.randn(tissue.shape, generator=g)
 
     def walked(mode):
         cfg = AffineAlignConfig(
@@ -2847,11 +2850,10 @@ def test_native_sampling_holds_a_start_that_is_already_right():
             powell_maxfev=0, autoweight=False, source_sampling=mode,
         )  # fmt: skip
         with torch.enable_grad():
-            m, _ = al.allineate(
-                base, source, cfg, {"affine": np.eye(4)}, {"affine": affine}
-            )  # fmt: skip
+            m, _ = al.allineate(base, source, cfg, {"affine": np.eye(4)}, {"affine": affine})
         centre = np.array([n / 2, n / 2, n / 2, 1.0])
         return np.abs((affine @ m.double().numpy() @ centre - centre)[:3]).mean()
 
-    assert walked("native") < 0.05
-    assert walked("resampled") > 0.08  # the bias this option exists for
+    native, resampled = walked("native"), walked("resampled")
+    assert native < 0.05
+    assert resampled > 0.08  # the bias this option exists for

@@ -3592,26 +3592,29 @@ def _refine_progressive(
         )
 
     def _stage_cost(fixed, moving, radius, samp, stage_ctx):
-        # Resampling the source onto the base grid and sampling that again makes the
-        # cost depend on where the fit STARTED: at a whole-voxel residual the second
-        # interpolation passes the noise through, between voxels it averages it, and a
-        # smoother source correlates better. Started exactly at the truth, lpc walked
-        # 0.27 voxel off along every axis. Reading the source's own voxels
-        # interpolates once (synthbench, 2026-12-18: 0.53 -> 0.22 mm from that start).
+        # A volume sampled at a whole-voxel offset passes its noise through, and between
+        # voxels averages it; a smoother source correlates better, so the cost favours
+        # the half-voxel offsets around wherever the two grids line up, which is where
+        # a fit with good headers starts. Two T1s 0.5 degrees apart ended 0.2-0.6 mm
+        # off, 5 degrees apart 0.02 mm (synthbench, 2026-12-18). So under
+        # -source_sampling native the points are spread within their voxels, which
+        # meets every offset at any pose, and the source's own voxels are read rather
+        # than a copy already resampled (and so already half smoothed) onto the base.
         native = ctx.native if moving is source else None
         xyz, to_stage = samp.points_xyz, None
         if samp is reverse:
             fixed, moving = moving, fixed
         pts, bs = fixed.reshape(-1)[samp.idx_flat], samp.blokset(radius, device)
-        if native is not None and samp is reverse:
-            # Here the base is what moves, so its noise has the same problem; points
-            # spread within their voxels meet every sub-voxel offset at any pose.
+        if native is not None:
             xyz = xyz + _voxel_jitter(xyz)
+            here = torch.eye(4, device=xyz.device)
+            if samp is reverse:
+                fixed, here = native, ctx.native_from_opt
+            else:
+                moving, to_stage = native, ctx.native_from_opt
             pts = sample_affine_at_points_batched(
-                native, ctx.native_from_opt[None].to(xyz), xyz, zero_outside=True, interp="linear"
+                fixed, here[None].to(xyz), xyz, zero_outside=True, interp="linear"
             )[0]
-        elif native is not None:
-            moving, to_stage = native, ctx.native_from_opt
         if samp is reverse:
             # The slab's own points are fixed here, so its outline is the one that
             # correlates positively. Skipping this left -lpc_edge off on exactly the
@@ -4500,7 +4503,7 @@ def _prepare_grid(
         src_edge_mm=src_edge_mm,
     )
 
-    if config.source_sampling == "native" and source_on_base is not source_native:
+    if config.source_sampling == "native":
         # A masked or multi-volume source has no single native counterpart.
         if not config.source_automask and source_native.dim() == 3:
             ctx.native = source_native.to(source_opt.dtype)
