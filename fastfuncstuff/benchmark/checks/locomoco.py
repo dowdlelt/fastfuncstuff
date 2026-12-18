@@ -27,10 +27,19 @@ locomoco with ANTs directly, in the brain:
 
 On an oblique slab the nearest physical axis is only approximately the PE axis; ANTs
 restricts physical (LPS) components, not voxel axes.
+
+A second reference, FireANTs SyN per volume on the GPU (``fireants_locomoco``), runs
+whenever FireANTs and CUDA are present, with or without the ANTs reference (~1 min, so
+ffs-only hosts get it too, as warp_mni's FireANTs arm does). It is restricted to the voxel
+PE axis exactly, resampled with ANTs' own Lanczos sinc outside its clock, and judged the
+same way (``agreement_fireants``; intrinsic ``*_fireants``): a GPU method against a GPU
+method.
 """
 
 from __future__ import annotations
 
+import shutil
+import sys
 import time
 
 import numpy as np
@@ -78,9 +87,15 @@ def _rowwise_r(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def _agreement(
-    d_ants: np.ndarray, d_ffs: np.ndarray, moco: np.ndarray, ants: np.ndarray, ffs: np.ndarray
+    d_ants: np.ndarray,
+    d_ffs: np.ndarray,
+    moco: np.ndarray,
+    ants: np.ndarray,
+    ffs: np.ndarray,
+    ref_tag: str = "ants",
 ) -> dict[str, float | None]:
-    """locomoco vs ANTs. Displacements are (n_vox, t) PE mm; series (n_vox, t) intensities."""
+    """locomoco vs a reference (ANTs, or FireANTs as ``ref_tag``). Displacements are (n_vox,
+    t) PE mm; series (n_vox, t) intensities."""
     a, b = d_ants.ravel(), d_ffs.ravel()
     pooled = float(np.corrcoef(a, b)[0, 1]) if a.std() > 0 and b.std() > 0 else None
     r_vol = _rowwise_r(d_ants.T, d_ffs.T)
@@ -98,7 +113,7 @@ def _agreement(
         "pe_r_vol_min": low(r_vol),
         "pe_r": pooled,
         "pe_absdiff_median_mm": float(np.median(np.abs(a - b))),
-        "pe_abs_median_mm_ants": float(np.median(np.abs(a))),
+        f"pe_abs_median_mm_{ref_tag}": float(np.median(np.abs(a))),
         "pe_abs_median_mm_ffs": float(np.median(np.abs(b))),
         "correction_r_vol_median": med(r_corr),
         "correction_r_vol_min": low(r_corr),
@@ -198,9 +213,11 @@ class LocomocoCheck(Check):
         "high-resolution 2-D EPI, moco'd once and shared: ffs_locomoco against "
         "antsRegistration SyN per volume (PE axis only), both to the subsampled block's "
         "temporal median.",
-        tools={"moco": "moco only", "ants": "ANTs SyN", "ffs": "ffs_locomoco"},
-        timing={"ref": "ANTs per volume", "ffs": "ffs_locomoco"},
-        references=("ref",),
+        tools={"moco": "moco only", "ants": "ANTs SyN", "fireants": "FireANTs SyN (GPU)",
+               "ffs": "ffs_locomoco"},
+        timing={"ref": "ANTs per volume", "ref_fireants": "FireANTs per volume (GPU)",
+                "ffs": "ffs_locomoco"},
+        references=("ref", "ref_fireants", "ants", "fireants"),
         metrics=(
             Metric("agreement.pe_r_vol_median", "PE displacement, locomoco vs ANTs, r per volume "
                    "(median)", better="higher",
@@ -221,11 +238,17 @@ class LocomocoCheck(Check):
                    better="higher",
                    note="r across volumes of each tool's gain in volume-to-median r over moco."),
             Metric("intrinsic.tsnr_median_{tool}", "tSNR, median over the brain", better="higher"),
+            Metric("agreement_fireants.pe_r_vol_median_smooth", "PE displacement, locomoco vs "
+                   f"FireANTs, r per volume, both smoothed {SMOOTH_VOX:g} vox (median)",
+                   better="higher"),
+            Metric("agreement_fireants.ts_r_median", "Corrected time series, locomoco vs "
+                   "FireANTs, r per voxel (median)", better="higher"),
         ),
-        speedup=(("ffs", "ref"),),
+        speedup=(("ffs", "ref"), ("ffs", "ref_fireants")),
         code=("fastfuncstuff.cli.locomoco", "fastfuncstuff.benchmark.checks.locomoco"),
         judged=(
             ("intrinsic.tsnr_median_{tool}", "ffs", "ants", 0.1),
+            ("intrinsic.tsnr_median_{tool}", "ffs", "fireants", 0.1),
         ),
     )  # fmt: skip
 
@@ -345,6 +368,8 @@ class LocomocoCheck(Check):
                 "seconds": {"split": split_s, "register": reg_s, "merge": merge_s},
             }  # fmt: skip
 
+        fa = self._fireants(img, data, median, moco, pe_vox, comp, device, work, log, res)
+
         # judges
         med = np.asarray(nib.load(str(median)).dataobj, np.float32)
         mask = np.asarray(nib.load(str(mask_p)).dataobj) > 0
@@ -352,6 +377,14 @@ class LocomocoCheck(Check):
         w = np.asarray(nib.load(str(ffs_warp)).dataobj, np.float32)
         d_ffs = w.reshape(*data.shape[:3], n_t, 3)[..., comp]
         intr, agree = score(data, ants_data, lm, med, mask, d_ants, d_ffs)
+        if fa is not None:
+            fa_data, d_fa = fa
+            intr |= {f"{k}_fireants": v for k, v in _intrinsic(fa_data, med, mask).items()
+                     if k != "_vol_r"}  # fmt: skip
+            ag = _agreement(d_fa[mask], d_ffs[mask], data[mask], fa_data[mask], lm[mask],
+                            ref_tag="fireants")  # fmt: skip
+            ag["pe_r_vol_median_smooth"] = _smoothed_pe_r(d_fa, d_ffs, mask)
+            res.metrics["agreement_fireants"] = ag
         res.metrics["intrinsic"] = intr
         if agree:
             res.metrics["agreement"] = agree
@@ -365,3 +398,43 @@ class LocomocoCheck(Check):
             "pe_dir": ped,
         }  # fmt: skip
         return res
+
+    def _fireants(self, img, data, median, moco, pe_vox, comp, device, work, log, res):
+        """The FireANTs arm: ``(corrected series, PE displacement)`` (x, y, z, t), or None
+        when FireANTs, CUDA or antsApplyTransforms is missing."""
+        import nibabel as nib
+
+        from .warp_mni import _fireants_available, _fireants_fused, _fireants_version
+
+        if not (_fireants_available(device) and shutil.which("antsApplyTransforms")):
+            return None
+        d = work / "fireants"
+        d.mkdir(exist_ok=True)
+        t = timed([sys.executable, "-m", "fastfuncstuff.benchmark.fireants_locomoco", str(median),
+                   str(moco), str(d / "f"), str(pe_vox), device.replace(",", ":")],
+                  work, log, timeout_s=self.timeout_s)  # fmt: skip
+        res.timings.append(("ref_fireants", device.split(",")[0], t, 1))
+        # Lanczos sinc, as the ANTs arm's own output: FireANTs' trilinear would lift tSNR.
+        n_t = data.shape[3]
+        corrected, disp = [], []
+        for v in range(n_t):
+            src, out, warp = (
+                d / f"v{v:04d}.nii.gz",
+                d / f"v{v:04d}_w.nii.gz",
+                d / f"f_v{v:04d}_warp.nii.gz",
+            )
+            nib.save(nib.Nifti1Image(data[..., v], img.affine, img.header), str(src))
+            timed(["antsApplyTransforms", "-d", "3", "--float", "1", "-n", "LanczosWindowedSinc",
+                   "-i", str(src), "-r", str(median), "-t", str(warp), "-o", str(out)],
+                  work, log)  # fmt: skip
+            corrected.append(np.asarray(nib.load(str(out)).dataobj, np.float32))
+            disp.append(np.asarray(nib.load(str(warp)).dataobj, np.float32)
+                        .reshape(*data.shape[:3], 3)[..., comp])  # fmt: skip
+        res.artifacts += [(p, "regenerable") for p in d.glob("*.nii.gz")]
+        res.provenance["ref_fireants"] = {
+            "tool": "fireants", "version": _fireants_version(), "fused_ops": _fireants_fused(),
+            "settings": "SyN scales 4,2,1 x 100,75,50, CC 5, Adam lr 0.5, grad sigma 1 "
+                        "(authors' pairwise), gradient masked to the voxel PE axis",
+            "resample": "antsApplyTransforms LanczosWindowedSinc, untimed",
+        }  # fmt: skip
+        return np.stack(corrected, axis=3), np.stack(disp, axis=3)
