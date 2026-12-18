@@ -197,3 +197,28 @@ def test_auto_fits_lpc_flipped_only_when_lpa_beats_flipdrop(
     assert ("fitting lpc flipped" in out) == fitted
     assert f"-> keeping {kept}" in out
     assert next(it, None) is None
+
+
+def test_auto_keeps_a_strong_lpa_whatever_the_edges_say(tmp_path, monkeypatch, capsys):
+    """Same contrast: lpa correlates and lpc cannot. Edge agreement still preferred the
+    untouched headers, 24-32 mm off, on two stripped heads."""
+    import importlib
+
+    from fastfuncstuff.cli.allineate import main
+
+    from .test_allineate_masks import _save, _textured
+
+    E = importlib.import_module("fastfuncstuff.processing.edge_agreement")
+    it = iter([0.1, 0.2, 0.9])
+    monkeypatch.setattr(E, "edge_alignment", lambda *a, **k: next(it))
+    vol = _textured(n=40)
+    _save(tmp_path / "base.nii", vol, np.eye(4))
+    moved = np.eye(4)
+    moved[0, 3] = 2.0
+    _save(tmp_path / "src.nii", vol, moved)
+    main(["-base", str(tmp_path / "base.nii"), "-source", str(tmp_path / "src.nii"),
+          "-prefix", str(tmp_path / "o.nii"), "-cost", "auto", "-lpc_edge", "flipdrop",
+          "-rigid", "-superfast", "-device", "cpu", "-verb", "1"])  # fmt: skip
+    out = capsys.readouterr().out
+    assert "-> keeping lpa" in out
+    assert "fitting lpc flipped" not in out

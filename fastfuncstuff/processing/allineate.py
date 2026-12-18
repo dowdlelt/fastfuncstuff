@@ -4728,6 +4728,8 @@ def allineate(
 
 # Source-corner distance under which auto's two lpc fits count as the same answer.
 _LPC_PAIR_AGREE_MM = 6.0
+# Local |r| score above which a lpa fit that doubles lpc's is the answer outright.
+_LPA_DECISIVE = 0.5
 
 
 def _auto_choose(base, source, config, base_header, source_header, saves, info):
@@ -4778,7 +4780,20 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
     for _, _, w, _, _ in cands:
         e = edge_alignment(w.detach().float().cpu().numpy(), b, b != 0, vox)
         scores.append(e if e == e else -np.inf)
-    if config.lpc_edge == "flipdrop" and np.isfinite(scores[0]) and scores[1] > scores[0]:
+    # A same-contrast pair reads lpa 1.0-1.9 at its fit and lpc 0.06 at most; on EPI -> T1
+    # the two are within a factor of two whenever lpa passes 0.3 (493 synthbench cases).
+    # So a strong, lone lpa needs no vote, and edges can lose it: on two stripped heads the
+    # untouched headers, 24-32 mm off, outscored lpa fits at 0.04-0.07 mm.
+    own_lpc, own_lpa = info.get("own_signed") or 0.0, info2.get("own_signed") or 0.0
+    lpa_decides = (
+        config.lpc_edge == "flipdrop" and own_lpa > _LPA_DECISIVE and own_lpa > 2.0 * own_lpc
+    )
+    if (
+        config.lpc_edge == "flipdrop"
+        and not lpa_decides
+        and np.isfinite(scores[0])
+        and scores[1] > scores[0]
+    ):
         # flipdrop's drop polish can walk off on an EPI as flat as real ones, and the
         # sign is that lpa outscores it on edges. Only then is lpc fitted with the outline
         # flipped throughout (robust, less precise) as a further candidate. Fitting it
@@ -4801,21 +4816,23 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
         # Two lpc fits under different outline rules that land together found tissue, not
         # a runaway, and then lpa's win is edge agreement's slab bias: it threw away lpc
         # fits 0.14 mm off for lpa ones 1.4-23 mm off. Right lpc fits sat within 2.6 mm of
-        # each other, wrong ones (same contrast, runaways) 17 mm or more apart, so the
-        # tolerance is not delicate (synthbench, 2026-12-18).
+        # each other, wrong ones 15 mm or more apart, so the tolerance is not delicate
+        # (same-contrast pairs, whose lpc fits can fail 5 mm apart, were settled above).
         gap = _corner_motion_mm(m1.cpu(), m3.cpu(), tuple(source.shape), vox)
         if gap < _LPC_PAIR_AGREE_MM and np.isfinite(max(scores[0], scores[3])):
             scores[1] = -np.inf
             if verb >= 1:
                 print(f"  -cost auto: both lpc fits agree ({gap:.1f} mm apart); lpa set aside")
-    k = int(np.argmax(scores))
-    if not np.isfinite(scores[k]):
+    k = 1 if lpa_decides else int(np.argmax(scores))
+    if not lpa_decides and not np.isfinite(scores[k]):
         # Too little brain in view for edges (a small slab or test volume): fall back
         # to the larger |local r| of the two fits on one set of match points.
         common = info["score"]([m1, m2]) if "score" in info else None
         k = 1 if common is not None and common[1] > common[0] else 0
         scores = [abs(c) for c in common] + [float("nan")] * (len(cands) - 2) if common else scores
     if verb >= 1:
+        if lpa_decides:
+            print(f"  -cost auto: same contrast (lpa {own_lpa:.2f}, lpc {own_lpc:.2f}); no vote")
         table = ", ".join(f"{n} {sc:.3f}" for (n, *_), sc in zip(cands, scores, strict=True))
         print(f"  -cost auto: edge agreement {table} -> keeping {cands[k][0]}")
     name, m, w, inf, cfg = cands[k]
@@ -5489,6 +5506,7 @@ def _align(
         own = _common_scores(setup, source_native, [final_matrix])
         if info is not None and own is not None:
             info["own_score"] = abs(own[0])
+            info["own_signed"] = own[0]  # lpc: negative where it correlates positively
         if verb >= 1 and own is not None and (msg := _weak_fit_warning(ctx.name, abs(own[0]))):
             print(msg)
 
