@@ -117,6 +117,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_surf2vox": "1.0.0",
     "ffs_util_surfplot": "1.0.0",
     "ffs_util_tcorr": "1.0.0",
+    "ffs_util_blur": "1.0.0",  # 1.0: 3dmerge -1blur_fwhm and 3dBlurInMask parity
     "ffs_util_tproject": "2.0.1",  # 2.0.1: run-scoped nuisance assembled unpadded (identical output). 2.0: reject silent non-orthogonal nuisance SVD results. 1.1: -recipe afni (damped psinv parity); 1.1.1: SVD fallback
     "ffs_util_updatedof": "1.0.0",
     "ffs_util_warpqc": "1.0.0",

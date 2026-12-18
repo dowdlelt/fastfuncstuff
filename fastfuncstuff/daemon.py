@@ -151,6 +151,7 @@ SCRIPT_TO_MODULE: dict[str, str] = {
     "ffs_util_surfplot": "fastfuncstuff.cli.util_surfplot",
     "ffs_util_tcorr": "fastfuncstuff.cli.util_tcorr",
     "ffs_util_tproject": "fastfuncstuff.cli.util_tproject",
+    "ffs_util_blur": "fastfuncstuff.cli.util_blur",
     "ffs_util_updatedof": "fastfuncstuff.cli.util_updatedof",
     "ffs_util_warpqc": "fastfuncstuff.cli.util_warpqc",
     "ffs_varpart": "fastfuncstuff.cli.varpart",

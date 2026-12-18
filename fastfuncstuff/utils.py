@@ -1456,7 +1456,7 @@ def _afni_edge_blur(vol: torch.Tensor, k: torch.Tensor, axis: int) -> torch.Tens
 
 def gaussian_blur_3d(
     data: np.ndarray,
-    fwhm_mm: float,
+    fwhm_mm: float | tuple[float, float, float],
     voxel_sizes: tuple[float, float, float],
     device: torch.device | None = None,
     verbose: bool = True,
@@ -1521,15 +1521,17 @@ def gaussian_blur_3d(
 
     nx, ny, nz, nt = data.shape
 
-    # Convert FWHM to sigma (FWHM = 2.355 * sigma)
+    # Convert FWHM to sigma (FWHM = 2.355 * sigma); a tuple is one FWHM per grid axis
     fwhm_to_sigma = 1.0 / (2.0 * np.sqrt(2.0 * np.log(2.0)))  # ≈ 0.4247
-    sigma_mm = fwhm_mm * fwhm_to_sigma
-
-    # Convert sigma from mm to voxels for each dimension
-    sigma_vox = [sigma_mm / vs for vs in voxel_sizes]
+    fwhm_axes = (
+        tuple(float(f) for f in fwhm_mm)
+        if isinstance(fwhm_mm, (tuple, list))
+        else (float(fwhm_mm),) * 3
+    )
+    sigma_vox = [f * fwhm_to_sigma / vs for f, vs in zip(fwhm_axes, voxel_sizes, strict=True)]
 
     if verbose:
-        print(f"Gaussian blur: FWHM = {fwhm_mm:.1f} mm")
+        print(f"Gaussian blur: FWHM = {' x '.join(f'{f:.1f}' for f in fwhm_axes)} mm")
         print(
             f"  Voxel sizes: {voxel_sizes[0]:.2f} × {voxel_sizes[1]:.2f} × {voxel_sizes[2]:.2f} mm"
         )
@@ -1541,7 +1543,7 @@ def gaussian_blur_3d(
         raise ValueError(f"kernel must be 'sampled' or 'afni', got {kernel!r}")
     kernels: list[torch.Tensor | None] = []
     for sigma in sigma_vox:
-        if sigma < 0.1 and kernel == "sampled":
+        if (sigma < 0.1 and kernel == "sampled") or sigma <= 0:
             kernels.append(None)
             continue
         if kernel == "afni":

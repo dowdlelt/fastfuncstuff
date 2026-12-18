@@ -157,6 +157,69 @@ def blur_in_mask(
     return torch.where(mask, num[:-1] / num[-1].clamp(min=1e-6), x)
 
 
+def afni_diffusion_steps(
+    fwhm_xyz: tuple[float, float, float], voxel_mm: tuple[float, float, float]
+) -> tuple[int, tuple[float, float, float]]:
+    """3dBlurInMask's schedule (mri_blur3d_variable.c ``mri_blur3D_getfac3``): the
+    number of diffusion steps and the fraction each voxel passes to one neighbour per
+    step along each axis. Float32 arithmetic, as AFNI's, so the step count truncates
+    the same way."""
+    f32 = np.float32
+    reps = [
+        2 + int(f32(f) * f32(f) / (f32(d) * f32(d))) if f > 0 and d > 0 else 0
+        for f, d in zip(fwhm_xyz, voxel_mm, strict=True)
+    ]
+    nrep = max(reps)
+    if nrep == 0:
+        return 0, (0.0, 0.0, 0.0)
+    fac = tuple(
+        float(f32(0.045084) * f32(f) * f32(f) / (f32(nrep) * f32(d) * f32(d)))
+        if f > 0 and d > 0
+        else 0.0
+        for f, d in zip(fwhm_xyz, voxel_mm, strict=True)
+    )
+    return nrep, fac  # type: ignore[return-value]
+
+
+def diffuse_in_mask(
+    x: torch.Tensor,
+    mask: torch.Tensor,
+    fwhm_xyz: tuple[float, float, float],
+    voxel_mm: tuple[float, float, float],
+) -> torch.Tensor:
+    """3dBlurInMask: ``x`` ``(X, Y, Z, ...)`` blurred by explicit diffusion inside
+    ``mask`` ``(X, Y, Z)``, zero outside it.
+
+    Each step every in-mask voxel passes ``2 f`` of its value to each in-mask
+    neighbour along an axis and keeps the rest (``mri_blur3D_inmask``), so nothing
+    crosses the mask's edge or the grid's and the in-mask total is conserved -- a blur
+    that respects the mask's shape (a sulcus, a hemisphere), where a Gaussian
+    normalised by the blurred mask reaches across it. Steps and fractions follow
+    :func:`afni_diffusion_steps`. Exchange between neighbours is written as a flux
+    per voxel pair, the same sum as AFNI's scatter in another order (float32 differs
+    in the last bits).
+    """
+    nrep, fac = afni_diffusion_steps(fwhm_xyz, voxel_mm)
+    extra = (None,) * (x.ndim - 3)
+    m = mask.to(device=x.device, dtype=torch.bool)
+    x = x * m[(...,) + extra].to(x.dtype)
+    pairs = []
+    for axis, f in enumerate(fac):
+        n = x.shape[axis]
+        if f <= 0 or n < 2:
+            continue
+        both = m.narrow(axis, 0, n - 1) & m.narrow(axis, 1, n - 1)
+        pairs.append((axis, n, (both.to(x.dtype) * (2.0 * f))[(...,) + extra]))
+    for _ in range(nrep):
+        new = x.clone()
+        for axis, n, w in pairs:
+            flux = (x.narrow(axis, 1, n - 1) - x.narrow(axis, 0, n - 1)).mul_(w)
+            new.narrow(axis, 0, n - 1).add_(flux)
+            new.narrow(axis, 1, n - 1).sub_(flux)
+        x = new
+    return x
+
+
 def smooth_var_per_perm(
     var_pv: torch.Tensor,  # [P, V_in_mask], float32
     mask: np.ndarray,  # [X, Y, Z] bool
