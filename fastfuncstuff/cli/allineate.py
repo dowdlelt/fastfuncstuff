@@ -596,6 +596,15 @@ Examples:
         "slab's does not, so it pulls a slab off the right answer. Experimental.",
     )
     search_group.add_argument(
+        "-source_sampling",
+        choices=("resampled", "native"),
+        default="resampled",
+        help="What the final lpc/lpa refinement samples: the source resampled onto the base "
+        "grid (as AFNI), or its own voxels. Sampling a resampled source interpolates twice, "
+        "which favours noise-smoothing half-voxel offsets and pushes the fit off a start "
+        "that was already right, by up to half a base voxel. Experimental.",
+    )
+    search_group.add_argument(
         "-widen_at_bound",
         action="store_true",
         help="When the fit ends with a rotation pinned at the search bound (+-30 degrees by "
@@ -1044,6 +1053,7 @@ def build_align_config(
         widen_at_bound=args.widen_at_bound,
         lpc_edge=args.lpc_edge,
         ov_partial=args.ov_partial,
+        source_sampling=args.source_sampling,
         interp=args.interp,
         final_interp=args.final_interp,
         source_automask=args.source_automask,

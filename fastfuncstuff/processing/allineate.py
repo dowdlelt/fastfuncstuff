@@ -117,6 +117,9 @@ class AffineAlignConfig:
     # assumes the true pose covers >= 99.5% of the smaller automask, which a slab
     # does not (see _prepare_grid).
     ov_partial: str = "keep"
+    # What the sharp refinement samples: the source resampled onto the base grid
+    # ("resampled", as AFNI) or its own voxels ("native"); see _stage_cost.
+    source_sampling: str = "resampled"
 
     # Overlap penalty weight (AFNI lpc+/lpa+ "ov"). 0 = off (default). When > 0,
     # a differentiable (max(0, 9.95-10*overlap))**2 term is subtracted from the
@@ -763,6 +766,10 @@ class CostContext:
     # The same for the source's own mask (src_cov), for stages that hold the source's
     # points fixed (a slab under -cost auto): there the outline is the source's.
     src_edge_mm: Tensor | None = None
+    # -source_sampling native: the source as acquired, and the matrix taking an
+    # optimisation-grid voxel to its voxels.
+    native: Tensor | None = None
+    native_from_opt: Tensor | None = None
     _micho_idx: dict = None  # type: ignore[assignment]
     _blok_cache: dict = None  # type: ignore[assignment]
     _ov_points: tuple[Tensor, Tensor] | None = None
@@ -2339,12 +2346,23 @@ def _lpc_edge_adjust(
     )
 
 
-def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset, ctx: CostContext):
+def _batched_sampled_cost(
+    source_stage,
+    points_xyz,
+    base_pts,
+    weight_s,
+    blokset,
+    ctx: CostContext,
+    to_stage: Tensor | None = None,
+):
     """Build a batched blok cost: (T,4,4) matrices -> (T,) costs (higher better).
 
     Scores T independent transforms against one shared base/point/blok set in a
     single set of kernels — the GPU does T× the work per launch, which is what
     lifts utilisation out of the launch-bound regime.
+
+    ``to_stage`` takes the matrices' target voxels to ``source_stage``'s, when the
+    volume sampled is not on the optimisation grid.
     """
     is_lpc = ctx.name == "lpc"
     pearson_base = prepare_local_pearson_batched(base_pts, weight_s, blokset)
@@ -2385,13 +2403,16 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
     # Available memory and point geometry are stable within one refinement stage.
     candidate_batch_steps: dict[int, int] = {}
 
+    def onto_stage(matrices: Tensor) -> Tensor:
+        return matrices if to_stage is None else to_stage.to(matrices) @ matrices
+
     # Separate from fn so that fn never names itself: a self-recursive closure is a
     # reference cycle, and this one held every stage's volumes until a full garbage
     # collection (0.35 GB per fit on a 3 mm EPI; parallel benches filled a 36 GB Mac).
     def score(matrices: Tensor) -> Tensor:
         warped = sample_affine_at_points_batched(
             source_stage,
-            matrices,
+            onto_stage(matrices),
             points_xyz,
             zero_outside=True,
             interp=ctx.interp,
@@ -2427,7 +2448,7 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
             ) = pearson_base.cpu_csr
             val = affine_sample_local_pearson_cpu(
                 source_stage,
-                matrices,
+                onto_stage(matrices),
                 cpu_direct_pts,
                 w_np,
                 wb_np,
@@ -2457,7 +2478,7 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
                     jj_np, wx0_np, wx1_np, nww_f, xc1_norm_np, _good_np = micho_prep.cpu_pack
                     xyc_np, yc_np, live_np = affine_sample_joint_hist_cpu(
                         source_stage,
-                        matrices,
+                        onto_stage(matrices),
                         cpu_micho_pts,
                         jj_np,
                         wx0_np,
@@ -3450,6 +3471,12 @@ def _blur_rel_tol() -> float:
     return float(os.environ.get("FFS_ALLINEATE_BLUR_RTOL", "1e-3"))
 
 
+def _voxel_jitter(points_xyz: Tensor) -> Tensor:
+    """Fixed uniform offsets within +-half a voxel, one per point."""
+    g = torch.Generator(device="cpu").manual_seed(0x0A11)
+    return (torch.rand(points_xyz.shape, generator=g) - 0.5).to(points_xyz)
+
+
 def _source_sampled_cost(
     cost: Callable[[Tensor], Tensor], voxdims: tuple[float, float, float], device: torch.device
 ) -> Callable[[Tensor], Tensor]:
@@ -3565,9 +3592,26 @@ def _refine_progressive(
         )
 
     def _stage_cost(fixed, moving, radius, samp, stage_ctx):
+        # Resampling the source onto the base grid and sampling that again makes the
+        # cost depend on where the fit STARTED: at a whole-voxel residual the second
+        # interpolation passes the noise through, between voxels it averages it, and a
+        # smoother source correlates better. Started exactly at the truth, lpc walked
+        # 0.27 voxel off along every axis. Reading the source's own voxels
+        # interpolates once (synthbench, 2026-12-18: 0.53 -> 0.22 mm from that start).
+        native = ctx.native if moving is source else None
+        xyz, to_stage = samp.points_xyz, None
         if samp is reverse:
             fixed, moving = moving, fixed
         pts, bs = fixed.reshape(-1)[samp.idx_flat], samp.blokset(radius, device)
+        if native is not None and samp is reverse:
+            # Here the base is what moves, so its noise has the same problem; points
+            # spread within their voxels meet every sub-voxel offset at any pose.
+            xyz = xyz + _voxel_jitter(xyz)
+            pts = sample_affine_at_points_batched(
+                native, ctx.native_from_opt[None].to(xyz), xyz, zero_outside=True, interp="linear"
+            )[0]
+        elif native is not None:
+            moving, to_stage = native, ctx.native_from_opt
         if samp is reverse:
             # The slab's own points are fixed here, so its outline is the one that
             # correlates positively. Skipping this left -lpc_edge off on exactly the
@@ -3576,7 +3620,7 @@ def _refine_progressive(
             pts, bs = _lpc_edge_adjust(src_ctx, samp.points_xyz, pts, bs)
         else:
             pts, bs = _lpc_edge_adjust(stage_ctx, samp.points_xyz, pts, bs)
-        cost = _batched_sampled_cost(moving, samp.points_xyz, pts, samp.weight_s, bs, stage_ctx)
+        cost = _batched_sampled_cost(moving, xyz, pts, samp.weight_s, bs, stage_ctx, to_stage)
         return _source_sampled_cost(cost, voxdims, device) if samp is reverse else cost
 
     if reverse is not None:
@@ -4455,6 +4499,15 @@ def _prepare_grid(
         edge_mm=edge_mm,
         src_edge_mm=src_edge_mm,
     )
+
+    if config.source_sampling == "native" and source_on_base is not source_native:
+        # A masked or multi-volume source has no single native counterpart.
+        if not config.source_automask and source_native.dim() == 3:
+            ctx.native = source_native.to(source_opt.dtype)
+            ctx.native_from_opt = align_matrix.clone()
+            if crop_offset is not None:
+                off = torch.as_tensor([float(v) for v in crop_offset]).to(align_matrix)
+                ctx.native_from_opt[:3, 3] += align_matrix[:3, :3] @ off
 
     # Stage 1: the optimiser starts from identity — the cmass/manual shift is
     # already folded into ``align_matrix`` (the source was resampled through it
