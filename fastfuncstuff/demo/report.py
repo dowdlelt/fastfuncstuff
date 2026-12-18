@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from ..qc import render, style
-from .figures import BENCH_COLOUR, FFS_COLOUR
+from .figures import BENCH_COLOUR, FFS_COLOUR, main_speedup, quoted
 
 
 def speed_figure(results: list, out: Path, device: str) -> Path | None:
@@ -17,11 +17,9 @@ def speed_figure(results: list, out: Path, device: str) -> Path | None:
 
     rows = []
     for r in results:
-        if r.status != "done" or not r.speedups:
+        if r.status != "done" or (s := main_speedup(r)) is None:
             continue
-        s = max(r.speedups, key=lambda s: s["ref_s"])
-        quoted = any(t.get("from_bench") for t in r.timings if t["side"] == s["ref"])
-        rows.append((r.title, s, quoted))
+        rows.append((r.title, s, quoted(r, s)))
     if not rows:
         return None
     rows.sort(key=lambda x: -x[1]["x"])

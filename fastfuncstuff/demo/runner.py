@@ -68,6 +68,9 @@ def say(msg: str = "") -> None:
     print(msg, flush=True)
 
 
+SHOW_REPEATS = 2
+
+
 class Console:
     """Prints each timed command as it starts, one running clock for whatever is running
     (on a terminal; a check may run two references at once, from threads), and each
@@ -78,6 +81,12 @@ class Console:
         self.commands: list[tuple[str, float]] = []
         self.raw: list[list[str]] = []
         self._running: dict[int, tuple[str, float]] = {}
+        # a run of one tool back to back (40 per-volume registrations) shows its first
+        # SHOW_REPEATS commands, then one line for the rest
+        self._last = ""
+        self._repeats = 0
+        self._quiet: set[int] = set()
+        self._quiet_n, self._quiet_s = 0, 0.0
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._ticker: threading.Thread | None = None
@@ -105,12 +114,28 @@ class Console:
             sys.stdout.write("\r\033[K")
 
     def _start(self, cmd: list[str]) -> None:
-        say(f"    {self._colour(cmd)}${RESET} {DIM}{self.short(cmd)}{RESET}")
-        self._running[id(cmd)] = (Path(cmd[0]).name, time.monotonic())
+        name = Path(cmd[0]).name
+        same = name == self._last and not self._running
+        self._repeats = self._repeats + 1 if same else 0
+        if self._repeats >= SHOW_REPEATS:
+            self._quiet.add(id(cmd))
+            self._quiet_n += 1
+        else:
+            self.flush()
+            say(f"    {self._colour(cmd)}${RESET} {DIM}{self.short(cmd)}{RESET}")
+        self._last = name
+        self._running[id(cmd)] = (name, time.monotonic())
         if _TTY and self._ticker is None:
             self._stop = threading.Event()  # its own: a stopped ticker may not have seen its yet
             self._ticker = threading.Thread(target=self._tick, args=(self._stop,), daemon=True)
             self._ticker.start()
+
+    def flush(self) -> None:
+        """Print the line standing for the quiet repeats of the last tool, if any."""
+        if self._quiet_n:
+            say(f"      {DIM}... and {self._quiet_n} more {self._last}, "
+                f"{self._quiet_s:.1f} s together{RESET}")  # fmt: skip
+        self._quiet_n, self._quiet_s = 0, 0.0
 
     def _tick(self, stop: threading.Event) -> None:
         while not stop.wait(0.1):
@@ -126,7 +151,11 @@ class Console:
         self._running.pop(id(cmd), None)
         self.commands.append((self.short(cmd), seconds))
         self.raw.append(list(cmd))
-        say(f"      {self._colour(cmd)}{Path(cmd[0]).name}{RESET} {BOLD}{seconds:.1f} s{RESET}")
+        if id(cmd) in self._quiet:
+            self._quiet.discard(id(cmd))
+            self._quiet_s += seconds
+        else:
+            say(f"      {self._colour(cmd)}{Path(cmd[0]).name}{RESET} {BOLD}{seconds:.1f} s{RESET}")
         if not self._running and self._ticker is not None:
             self._stop.set()
             self._ticker = None  # it exits at its next wait; the lock keeps it from writing
@@ -242,6 +271,7 @@ def run_item(
         r = chk.run(item.key, paths, work, device)
     finally:
         check_base.COMMAND_HOOK = None
+        console.flush()
     res.warm = daemon is not None and daemon.served() > served0
     res.commands, res.raw_commands = console.commands, console.raw
     spec = getattr(chk, "report")  # noqa: B009  # every check the demo runs declares one

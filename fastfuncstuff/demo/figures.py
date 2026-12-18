@@ -118,11 +118,15 @@ def timing_strip(timings: list[dict], width: int = style.WIDTH):
         ax.barh(y, secs, color=cols, height=0.62)
         xmax = max(secs) * 1.12
         for yi, t in zip(y, rows, strict=True):
-            tag = f"{t['seconds']:.1f} s" + ("  (not run here)" if t.get("from_bench") else "")
-            ax.text(t["seconds"] + xmax * 0.008, yi, tag, va="center", fontsize=10, color=style.INK)
-        ax.set_yticks(y, [f"{t['label']}  [{t['device']}"
-                          + (f", bench: {t['host']}]" if t.get("from_bench") and t.get("host") else "]")
-                          for t in rows], fontsize=10)  # fmt: skip
+            where = f"bench, {t['host']}; " if t.get("host") else ""
+            tag = f"{t['seconds']:.1f} s" + (
+                f"  ({where}not run here)" if t.get("from_bench") else ""
+            )
+            inside = t["seconds"] > 0.6 * xmax  # a long bar holds its own tag
+            x = t["seconds"] + (-1 if inside else 1) * xmax * 0.008
+            ax.text(x, yi, tag, va="center", ha="right" if inside else "left", fontsize=10,
+                    color=style.INK)  # fmt: skip
+        ax.set_yticks(y, [f"{t['label']}  [{t['device']}]" for t in rows], fontsize=10)
         ax.set_xlim(0, xmax)
         ax.invert_yaxis()
         ax.set_xlabel("wall seconds (outputs written uncompressed; gzip happens after the clock)")
@@ -132,13 +136,23 @@ def timing_strip(timings: list[dict], width: int = style.WIDTH):
 
 def _stats(r) -> list[tuple[str, str | None]]:
     out: list[tuple[str, str | None]] = []
-    if r.speedups:
-        s = max(r.speedups, key=lambda s: s["ref_s"])  # against the main reference
+    if s := main_speedup(r):
         out.append((f"{s['x']:.1f}x faster than {s['ref_label']}", None))
     for h in r.headline[:1]:
         status = {True: "ok", False: "warn", None: None}[h["ok"]]
         out.append((f"{_short_label(h['label'])} {fmt_value(h)}", status))
     return out
+
+
+def quoted(r, s: dict) -> bool:
+    return any(t.get("from_bench") for t in r.timings if t["side"] == s["ref"])
+
+
+def main_speedup(r) -> dict | None:
+    """The pair to headline: the slowest reference measured here, else a quoted one."""
+    if not r.speedups:
+        return None
+    return max(r.speedups, key=lambda s: (not quoted(r, s), s["ref_s"]))
 
 
 def fmt_value(h: dict) -> str:
@@ -368,6 +382,13 @@ def fig_locomoco(item, r, out: Path) -> list[Path]:
     t_moco, zooms = to_ras(tsnr(moco), aff)
     t_lm = to_ras(tsnr(lm), aff)[0]
     del moco, lm
+    # the check's FireANTs arm (CUDA only) leaves its resampled volumes one file each
+    fa_vols = sorted((w / "fireants").glob("v[0-9][0-9][0-9][0-9]_w.nii.gz"))
+    t_fa = None
+    if fa_vols:
+        fa = np.stack([load(p)[0] for p in fa_vols], axis=3)
+        t_fa = to_ras(tsnr(fa), aff)[0]
+        del fa
     warp = load(w / "ffs" / "lm_warp.nii.gz")[0]  # (x, y, z, t, 3) mm
     move = to_ras(np.sqrt((warp**2).sum(-1)).max(-1), aff)[0]
     del warp
@@ -384,6 +405,11 @@ def fig_locomoco(item, r, out: Path) -> list[Path]:
     mlim = float(np.percentile(move[mask], 99)) or 1.0
     rows = [
         ("tSNR\nrigid moco only", row_panels(grid, t_moco, "axial", 0, hi, "inferno")),
+        *(
+            [("tSNR\n+ FireANTs SyN", row_panels(grid, t_fa, "axial", 0, hi, "inferno"))]
+            if t_fa is not None
+            else []
+        ),
         ("tSNR\n+ ffs_locomoco", row_panels(grid, t_lm, "axial", 0, hi, "inferno")),
         (
             "tSNR change (%)\nsmoothed 1.5 voxels",
@@ -397,8 +423,11 @@ def fig_locomoco(item, r, out: Path) -> list[Path]:
     med_m, med_l = float(np.median(t_moco[mask])), float(np.median(t_lm[mask]))
     r.headline = [{"key": "tsnr_gain_pct", "label": "median tSNR gain (%)",
                    "value": 100 * (med_l - med_m) / med_m, "line": None, "better": "higher", "ok": None}]  # fmt: skip
+    fa_txt = (f" ({float(np.median(t_fa[mask])):.1f} after FireANTs SyN per volume, the same model "
+              "on the GPU)" if t_fa is not None else "")  # fmt: skip
     cap = (f"Median tSNR in the brain {med_m:.1f} after rigid motion correction, {med_l:.1f} after "
-           f"ffs_locomoco also removes the nonlinear motion (orange: higher; {glim:.0f}% at full colour). Bottom row: the most "
+           f"ffs_locomoco also removes the nonlinear motion{fa_txt}. Change row: ffs_locomoco against "
+           f"moco only (orange: higher; {glim:.0f}% at full colour). Bottom row: the most "
            f"any volume moved each voxel, 0 to {mlim:.1f} mm.")  # fmt: skip
     return [_finish(item, r, render.montage(rows, label_w=LABEL_W), out, cap)]
 

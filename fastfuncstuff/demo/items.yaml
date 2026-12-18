@@ -53,8 +53,9 @@ items:
     figure: locomoco
     blurb: >-
       ffs_locomoco fits a smooth deformation to every volume along the phase-encode axis.
-      Its reference, ANTs SyN volume by volume, takes 6 to 25 minutes on this run, so the
-      demo quotes the bench's fastest time for it.
+      With CUDA, FireANTs runs the same model live on the GPU (SyN per volume, restricted to
+      that axis). ANTs SyN volume by volume takes 6 to 25 minutes on this run, so its time
+      is quoted from the bench.
 
   - name: nwarp
     title: One-step resampling through a warp chain
