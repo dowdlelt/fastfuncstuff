@@ -1595,8 +1595,14 @@ def gaussian_blur_3d(
                 # at a slab's cut the mirrored halo only feeds outputs that are discarded
                 vol = _afni_edge_blur(vol, k, axis) if mirror else blur_axis(vol, k, axis)
         vol = vol.narrow(axis_cut, a0 - h0, a1 - a0)
-        dest = data_blurred[a0:a1] if axis_cut == 0 else data_blurred[..., a0:a1]
-        torch.from_numpy(dest).copy_(vol)
+        dest = torch.from_numpy(data_blurred[a0:a1] if axis_cut == 0 else data_blurred[..., a0:a1])
+        if vol.stride() != dest.stride():
+            # Re-lay the slab out on the device first: a download into a differently
+            # strided host array makes torch transpose on the CPU (~1 s of a 2 s blur).
+            vol = torch.empty_strided(
+                dest.shape, dest.stride(), dtype=vol.dtype, device=vol.device
+            ).copy_(vol)
+        dest.copy_(vol)
         del vol
 
     if verbose:
