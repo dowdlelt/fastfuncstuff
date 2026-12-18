@@ -125,7 +125,7 @@ items:
       - task-VisMot_bold.json
       - sub-a10/func/sub-a10_task-VisMot_acq-tr800_events.tsv
     needs: [afni]
-    options: {only_condition: true}
+    options: {only_condition: true, motion: true}
     figure: firstlevel
     blurb: >-
       afni_proc's first level against ffs_reml on a 3T visual-motor task run: blur, REML
@@ -141,15 +141,7 @@ items:
       - task-rest_acq-fullbrain_bold.json
     needs: [afni]
     options: {passband: null, motion: true}
-    figure: pair
-    pair:
-      ref: ref/clean.nii.gz
-      ffs: ffs/clean.nii.gz
-      index: 150
-      cmap: gray
-      ref_label: 3dTproject
-      ffs_label: ffs_util_tproject
-      what: Volume 150 after Legendre drift and six 3dvolreg motion parameters are projected out
+    figure: tproject
     blurb: >-
       ffs_util_tproject against AFNI 3dTproject: Legendre drift and the six motion
       parameters 3dvolreg estimates, projected out of every voxel in one pass.

@@ -103,6 +103,9 @@ class FirstLevelCheck(Check):
     # events inside its blocks (ds006926's flashes and presses) leaves the block's own
     # regressor almost nothing to explain beyond them.
     only_condition: bool = False
+    # afni_proc's volreg block and motion regressors: 3dvolreg once (shared, untimed --
+    # it is moco's comparison, not this one's), then its six parameters in every design.
+    motion: bool = False
     blur_fwhm: float = 4.0  # afni_proc's default blur, mm; 0 = none
     report = ReportSpec(
         summary="One run, one design: REML GLM, residual smoothness, ClustSim, clusters, "
@@ -164,6 +167,12 @@ class FirstLevelCheck(Check):
         res = UnitResult()
         image, _ = self.trim_noise(image, work, log, res)
         nt = int(nib.Nifti1Image.from_filename(str(image)).shape[3])
+        ort: list[str] = []
+        if self.motion:
+            reg, mot = work / "volreg.nii.gz", work / "motion.1D"
+            timed(["3dvolreg", "-overwrite", "-base", "0", "-1Dfile", str(mot), "-prefix",
+                   str(reg), str(image)], work, log, timeout_s=self.timeout_s)  # fmt: skip
+            image, ort = reg, ["-ortvec", str(mot), "motion"]
 
         # -- frozen, shared: mean, mask, design ------------------------------------------
         mean, mask, xmat = work / "mean.nii.gz", work / "mask.nii.gz", work / "X.xmat.1D"
@@ -172,7 +181,7 @@ class FirstLevelCheck(Check):
         timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(mean), str(image)], work, log)
         timed(["3dAutomask", "-overwrite", "-prefix", str(mask), str(mean)], work, log)
         timed(["3dDeconvolve", "-overwrite", "-force_TR", f"{float(tr):g}", "-input",
-               str(image), "-polort", "A", *_stim_args(conds, tdir), "-x1D", str(xmat),
+               str(image), "-polort", "A", *_stim_args(conds, tdir), *ort, "-x1D", str(xmat),
                "-x1D_stop"], work, log, timeout_s=600)  # fmt: skip
         afni, ffs = work / "afni", work / "ffs"
         afni.mkdir(exist_ok=True)
@@ -262,13 +271,13 @@ class FirstLevelCheck(Check):
         t_atent = timed(["3dDeconvolve", "-overwrite", "-force_TR", f"{float(tr):g}", "-input",
                          str(blurred), "-mask", str(mask), "-polort", str(polort), "-float",
                          "-noFDR", "-num_stimts", "1", "-stim_times", "1", str(onsets), spec,
-                         "-stim_label", "1", lab, "-iresp", "1", str(a_iresp), "-bucket",
+                         "-stim_label", "1", lab, *ort, "-iresp", "1", str(a_iresp), "-bucket",
                          str(afni / "tent.nii.gz")], work, log,
                         timeout_s=self.timeout_s)  # fmt: skip
         res.timings.append(("ref_tent", "cpu", t_atent, threads))
         t_ftent = timed(["ffs_deconvolve", "-input", str(blurred), "-onsets", str(onsets),
                          "-labels", lab, "-model", "TENT", "-window", "0", f"{window:g}",
-                         "-tent-n-basis", str(n_knots), "-polort", str(polort), "-tr",
+                         "-tent-n-basis", str(n_knots), "-polort", str(polort), *ort, "-tr",
                          f"{float(tr):g}", "-mask", str(mask), "-dont_scale", "-prefix",
                          str(ffs / "dec"), "-device", device], work, log,
                         timeout_s=self.timeout_s)  # fmt: skip

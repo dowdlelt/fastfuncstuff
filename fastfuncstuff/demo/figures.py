@@ -485,9 +485,14 @@ def fig_firstlevel(item, r, out: Path) -> list[Path]:
     rows_img = render.montage(_cluster_rows(grid, mean_r, rows, tmax), label_w=LABEL_W)
     body = render.vstack([rows_img, _firstlevel_plots(w, m)])
     dice = m.get("cluster_dice")
-    cap = ("The same task run through afni_proc's regression and clustering steps (3dmerge "
-           "blur, 3dREMLfit, 3dFWHMx, 3dClustSim; no motion correction or motion regressors, "
-           "so the rim of the brain shows task-locked motion) and through ffs_reml with -blur_kernel afni -clustsim_recipe afni; "
+    moved = (w / "motion.1D").exists()
+    cap = ("The same task run, "
+           + ("registered by 3dvolreg with its six motion parameters in the design, "
+              if moved else "")
+           + "through afni_proc's regression and clustering steps (3dmerge "
+           "blur, 3dREMLfit, 3dFWHMx, 3dClustSim"
+           + ("" if moved else "; no motion regressors, so the rim shows task-locked motion")
+           + ") and through ffs_reml with -blur_kernel afni -clustsim_recipe afni; "
            "both maps are cut by 3dClusterize at p = 0.001 with each tool's own table"
            + (f" (Dice {dice:.3f})" if dice is not None else "")
            + ". The clusters' t is shown on the mean EPI. Below: each tool's smoothness "
@@ -568,6 +573,90 @@ MOVIE_RECIPES = {
 }
 
 
+def fig_tproject(item, r, out: Path) -> list[Path]:
+    """What projection does to a voxel's timeseries, and where it does the most.
+
+    Voxels are picked by the fraction of their variance the nuisance model removed (the
+    50th, 90th and 99.5th percentile in the mask), so the rows run from a typical voxel
+    to one the drift and motion dominate. Each shows the input (percent of its mean,
+    demeaned), 3dTproject's residual and ffs's over it."""
+    from matplotlib.figure import Figure
+
+    w = Path(r.work)
+    raw_img = nib_load(_input_series(item, w))
+    ref, aff = _vol4(w / "ref/clean.nii.gz")
+    ffs = _vol4(w / "ffs/clean.nii.gz")[0]
+    nt = ref.shape[-1]
+    mask = np.asarray(nib_load(w / "mask.nii.gz").dataobj) > 0
+    raw = np.asarray(raw_img.dataobj[..., :nt], dtype=np.float32)[mask]
+    mu = raw.mean(axis=1, keepdims=True)
+    raw_pct = (raw - mu) / np.maximum(mu, 1e-6) * 100
+    ref_pct = ref[mask] / np.maximum(mu, 1e-6) * 100
+    ffs_pct = ffs[mask] / np.maximum(mu, 1e-6) * 100
+    removed = 1 - ref_pct.var(axis=1) / np.maximum(raw_pct.var(axis=1), 1e-12)
+    tr = float(r.metrics.get("reference", r.metrics).get("tr", 1.0))
+    t = np.arange(nt) * tr
+    picks = [int(np.argsort(removed)[int(q * (len(removed) - 1))]) for q in (0.5, 0.9, 0.995)]
+
+    vol = np.full(mask.shape, np.nan, np.float32)
+    vol[mask] = removed * 100
+    vol_r, zooms = to_ras(vol, aff)
+    grid = render.Grid(vol_r, zooms, np.isfinite(vol_r), n_cut=7)
+    rows = [
+        (
+            "variance removed\n0 to 60%",
+            row_panels(grid, vol_r, "axial", 0, 60, "inferno", height=180),
+        )
+    ]
+
+    mot = w / "motion.1D"
+    n_ax = len(picks) + (1 if mot.exists() else 0)
+    ffs_c = style.SERIES[0]
+    with style.mpl_style():
+        fig = Figure(figsize=(style.WIDTH / 100, 1.9 * n_ax + 0.6), dpi=100)
+        axes = list(np.atleast_1d(fig.subplots(n_ax, 1, sharex=True)))
+        if mot.exists():
+            m = np.loadtxt(mot, ndmin=2)[:nt]
+            ax = axes.pop(0)
+            for j, name in enumerate(("roll", "pitch", "yaw", "dS", "dL", "dP")):
+                ax.plot(t, m[:, j] - m[0, j], color=style.SERIES[j], lw=1.1, label=name)
+            ax.set_ylabel("deg / mm")
+            ax.set_title("The six 3dvolreg motion parameters projected out, with Legendre drift")
+            ax.legend(loc="upper left", ncols=6)
+        for ax, i, q in zip(
+            axes, picks, ("median", "90th percentile", "99.5th percentile"), strict=True
+        ):
+            ax.plot(t, raw_pct[i], color=style.MUTED, lw=0.9, label="input")
+            ax.plot(t, ref_pct[i], color=REF_COLOUR, lw=3.2, alpha=0.9, label="3dTproject")
+            ax.plot(t, ffs_pct[i], color=ffs_c, lw=1.1, label="ffs_util_tproject")
+            ax.set_ylabel("% of mean")
+            ax.set_title(
+                f"A voxel at the {q} of variance removed ({removed[i] * 100:.0f}%)", loc="left"
+            )
+            ax.legend(loc="upper right", ncols=3)
+        axes[-1].set_xlabel("seconds")
+        fig.tight_layout()
+        plots = render.figure_image(fig)
+    body = render.vstack([render.montage(rows, label_w=LABEL_W), plots])
+    cap = (
+        "Projection, one call each: the input timeseries (light grey), 3dTproject's "
+        "residual (thick grey) and ffs_util_tproject's drawn over it. The map is the share "
+        "of each voxel's variance the drift and motion regressors removed."
+    )
+    return [_finish(item, r, body, out, cap)]
+
+
+def nib_load(path: Path):
+    import nibabel as nib
+
+    return nib.load(str(path))
+
+
+def _vol4(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    img = nib_load(path)
+    return np.asarray(img.dataobj, dtype=np.float32), img.affine
+
+
 MAKERS = {
     "generic": fig_generic,
     "moco": fig_moco,
@@ -575,6 +664,7 @@ MAKERS = {
     "locomoco": fig_locomoco,
     "pair": fig_pair,
     "firstlevel": fig_firstlevel,
+    "tproject": fig_tproject,
 }
 
 
