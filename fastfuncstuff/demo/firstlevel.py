@@ -99,6 +99,10 @@ class FirstLevelCheck(Check):
     # The condition whose t-map is clustered and whose response is drawn; None picks the
     # condition with the longest events (a block, when the design has one).
     condition: str | None = None
+    # Model only the condition, not every one: a block design that also lists the
+    # events inside its blocks (ds006926's flashes and presses) leaves the block's own
+    # regressor almost nothing to explain beyond them.
+    only_condition: bool = False
     blur_fwhm: float = 4.0  # afni_proc's default blur, mm; 0 = none
     report = ReportSpec(
         summary="One run, one design: REML GLM, residual smoothness, ClustSim, clusters, "
@@ -150,6 +154,9 @@ class FirstLevelCheck(Check):
             tt = max(conds, key=lambda k: float(np.median([d for _, d in conds[k]])))
         if tt not in conds:
             raise ValueError(f"condition {tt!r} not among {list(conds)}")
+        if self.only_condition:
+            conds = {tt: conds[tt]}
+            labels = {tt: labels[tt]}
         lab = labels[tt]
 
         work.mkdir(parents=True, exist_ok=True)
