@@ -81,6 +81,10 @@ class TprojectCheck(Check):
     reference = "AFNI 3dTproject"
     ffs_only_ok = False  # reference ~1 min or less: -sides ffs runs it whole
     timeout_s = 3600.0
+    # What is projected besides the drift: the bench's resting-state recipe by default;
+    # ffs_demo turns the passband off and adds the six motion parameters (3dvolreg, shared).
+    passband: tuple[float, float] | None = PASSBAND
+    motion: bool = False
     report = ReportSpec(
         summary="Per-run drift (polort A) and a 0.01-0.1 Hz passband projected out of a "
         "real run: ffs_util_tproject against AFNI 3dTproject, same mask and input.",
@@ -145,7 +149,17 @@ class TprojectCheck(Check):
             raise NotApplicableError(f"mask too small ({n_mask} voxels)")
         res.artifacts += [(mean, "regenerable"), (mask, "keep")]
 
-        band = [f"{PASSBAND[0]:g}", f"{PASSBAND[1]:g}"]
+        band_flag = (
+            ["-passband", f"{self.passband[0]:g}", f"{self.passband[1]:g}"] if self.passband else []
+        )
+        ort_ref: list[str] = []
+        ort_ffs: list[str] = []
+        if self.motion:  # one set of motion estimates, shared and untimed
+            mot = work / "motion.1D"
+            timed(["3dvolreg", "-overwrite", "-base", "0", "-1Dfile", str(mot),
+                   "-prefix", "NULL", src], work, log)  # fmt: skip
+            ort_ref, ort_ffs = ["-ort", str(mot)], ["-ortvec", str(mot), "motion"]
+            res.artifacts.append((mot, "keep"))
         threads = cpu_threads()
         ref_dir, ffs_dir = work / "ref", work / "ffs"
         ref_dir.mkdir(exist_ok=True)
@@ -154,7 +168,7 @@ class TprojectCheck(Check):
         if self.with_reference:
             t_ref = timed_cached(
                 ["3dTproject", "-overwrite", "-input", src, "-mask", str(mask),
-                 "-TR", f"{tr:g}", "-polort", str(polort), "-passband", *band,
+                 "-TR", f"{tr:g}", "-polort", str(polort), *band_flag, *ort_ref,
                  "-prefix", str(ref_out)],
                 ref_dir / "fit.timing.json", [ref_out], work, log,
                 timeout_s=self.timeout_s, env={"OMP_NUM_THREADS": str(threads)},
@@ -166,7 +180,7 @@ class TprojectCheck(Check):
         t_ffs = timed(
             ["ffs_util_tproject", "-input", src,
              "-mask", str(mask), "-tr", f"{tr:g}", "-polort", str(polort),
-             "-passband", *band, "-prefix", str(ffs_out), "-device", device, "-quiet"],
+             *band_flag, *ort_ffs, "-prefix", str(ffs_out), "-device", device, "-quiet"],
             work, log, timeout_s=self.timeout_s,
         )  # fmt: skip
         res.timings.append(("ffs", device.split(",")[0], t_ffs, ffs_threads(device)))
@@ -176,7 +190,7 @@ class TprojectCheck(Check):
             timed(
                 ["ffs_util_tproject", "-input", src,
                  "-mask", str(mask), "-tr", f"{tr:g}", "-polort", str(polort),
-                 "-passband", *band, "-recipe", "afni", "-prefix", str(afni_out),
+                 *band_flag, *ort_ffs, "-recipe", "afni", "-prefix", str(afni_out),
                  "-device", device, "-quiet"],
                 work, log, timeout_s=self.timeout_s,
             )  # fmt: skip
@@ -204,6 +218,7 @@ class TprojectCheck(Check):
         res.metrics["reference"] = metrics
         res.provenance["ffs"] = {
             "tool": "ffs_util_tproject", **ffs_version(), "device": device,
-            "polort": polort, "passband": list(PASSBAND), "parity_recipe": "afni",
+            "polort": polort, "passband": list(self.passband or ()), "motion": self.motion,
+            "parity_recipe": "afni",
         }  # fmt: skip
         return res
