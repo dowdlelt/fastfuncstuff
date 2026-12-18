@@ -161,20 +161,24 @@ def test_a_slabs_cut_faces_are_not_its_outline(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("edges", "fitted", "kept"),
+    ("edges", "apart", "fitted", "kept"),
     [
-        ([0.40, 0.20, 0.10], False, "lpc"),  # lpc wins: no extra fit
-        ([0.20, 0.40, 0.10, 0.50], True, "lpc-flip"),  # lpa beats it: flip fitted, best
-        ([0.20, 0.40, 0.10, 0.30], True, "lpa"),  # flip fitted but still loses
+        ([0.40, 0.20, 0.10], 40.0, False, "lpc"),  # lpc wins: no extra fit
+        ([0.20, 0.40, 0.10, 0.50], 40.0, True, "lpc-flip"),  # lpa beats it: flip fitted, best
+        ([0.20, 0.40, 0.10, 0.30], 40.0, True, "lpa"),  # flip loses, the lpc fits disagree
+        ([0.20, 0.40, 0.10, 0.30], 1.0, True, "lpc-flip"),  # they agree: lpa is set aside
+        ([0.35, 0.40, 0.10, 0.30], 1.0, True, "lpc"),
     ],
 )
 def test_auto_fits_lpc_flipped_only_when_lpa_beats_flipdrop(
-    tmp_path, monkeypatch, capsys, edges, fitted, kept
+    tmp_path, monkeypatch, capsys, edges, apart, fitted, kept
 ):
     """Under -lpc_edge flipdrop a lpa win on edges is the sign of a drop-polish runaway;
-    only then does auto also fit lpc with the outline flipped throughout."""
+    only then does auto also fit lpc with the outline flipped throughout. When the two lpc
+    fits land together there was no runaway, and lpa's win is edge agreement's slab bias."""
     import importlib
 
+    import fastfuncstuff.processing.allineate as A
     from fastfuncstuff.cli.allineate import main
 
     from .test_allineate_masks import _save, _textured
@@ -182,6 +186,7 @@ def test_auto_fits_lpc_flipped_only_when_lpa_beats_flipdrop(
     E = importlib.import_module("fastfuncstuff.processing.edge_agreement")
     it = iter(edges)
     monkeypatch.setattr(E, "edge_alignment", lambda *a, **k: next(it))
+    monkeypatch.setattr(A, "_corner_motion_mm", lambda *a: apart)
     vol = _textured(n=40)
     _save(tmp_path / "base.nii", vol, np.eye(4))
     _save(tmp_path / "src.nii", vol.max() - vol, np.eye(4))

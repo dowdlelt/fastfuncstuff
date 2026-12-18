@@ -4673,6 +4673,10 @@ def allineate(
         return matrix, warped
 
 
+# Source-corner distance under which auto's two lpc fits count as the same answer.
+_LPC_PAIR_AGREE_MM = 6.0
+
+
 def _auto_choose(base, source, config, base_header, source_header, saves, info):
     """-cost auto: fit lpc and lpa, keep the header pose as a third candidate, and choose
     by sign-free edge agreement with the base.
@@ -4741,6 +4745,16 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
         cands.append(("lpc-flip", m3, w3, info3, flip_cfg))
         e = edge_alignment(w3.detach().float().cpu().numpy(), b, b != 0, vox)
         scores.append(e if e == e else -np.inf)
+        # Two lpc fits under different outline rules that land together found tissue, not
+        # a runaway, and then lpa's win is edge agreement's slab bias: it threw away lpc
+        # fits 0.14 mm off for lpa ones 1.4-23 mm off. Right lpc fits sat within 2.6 mm of
+        # each other, wrong ones (same contrast, runaways) 17 mm or more apart, so the
+        # tolerance is not delicate (synthbench, 2026-12-18).
+        gap = _corner_motion_mm(m1.cpu(), m3.cpu(), tuple(source.shape), vox)
+        if gap < _LPC_PAIR_AGREE_MM and np.isfinite(max(scores[0], scores[3])):
+            scores[1] = -np.inf
+            if verb >= 1:
+                print(f"  -cost auto: both lpc fits agree ({gap:.1f} mm apart); lpa set aside")
     k = int(np.argmax(scores))
     if not np.isfinite(scores[k]):
         # Too little brain in view for edges (a small slab or test volume): fall back
