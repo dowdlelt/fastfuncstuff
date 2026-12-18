@@ -249,6 +249,7 @@ items:
       - sub-002/ses-09/fmap/sub-002_ses-09_acq-breathhold_dir-PA_epi.nii.gz
       - sub-002/ses-09/fmap/sub-002_ses-09_acq-breathhold_dir-PA_epi.json
     needs: [fsl]
-    figure: generic
+    figure: blipflip
     blurb: >-
-      ffs_blipflip against FSL topup on a reversed phase-encoding pair at 7T.
+      ffs_blipflip against FSL topup (b02b0) and, when AFNI is here, 3dQwarp -plusminus as
+      afni_proc.py runs it, on a reversed phase-encoding pair at 7T.

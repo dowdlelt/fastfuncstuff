@@ -949,6 +949,67 @@ def fig_physio(item, r, out: Path) -> list[Path]:
     return [_finish(item, r, body, out, cap)]
 
 
+def fig_blipflip(item, r, out: Path) -> list[Path]:
+    """After correction the two polarities should be one image: each tool's |up - down|
+    on one scale (agreement goes dark), then the fields. 3dQwarp appears when AFNI ran."""
+    w = Path(r.work)
+
+    def vol(p: Path) -> np.ndarray:
+        return np.squeeze(np.asarray(nib_load(p).dataobj, np.float32))
+
+    aff = nib_load(w / "up.nii.gz").affine
+    raw = np.stack([vol(w / "up.nii.gz"), vol(w / "down.nii.gz")], -1)
+    pairs = [("uncorrected", raw)]
+    if (w / "topup/unwarped.nii.gz").exists():
+        pairs.append(("topup", vol(w / "topup/unwarped.nii.gz")))
+    if (w / "qwarp/up_dc.nii.gz").exists():
+        qw = np.stack([vol(w / "qwarp/up_dc.nii.gz"), vol(w / "qwarp/down_dc.nii.gz")], -1)
+        pairs.append(("3dQwarp -plusminus", qw))
+    pairs.append(("ffs_blipflip", vol(w / "ffs_workhard/dc_unwarped.nii.gz")))
+    mean = pairs[-1][1].mean(-1)
+    mask = mean > 0.1 * np.percentile(mean, 98)
+    scale = float(np.percentile(mean[mask], 98))
+    cons = r.metrics.get("consistency", {})
+    keys = {
+        "uncorrected": "raw",
+        "topup": "topup",
+        "3dQwarp -plusminus": "qwarp",
+        "ffs_blipflip": "ffs_workhard",
+    }
+    rows = [_axial_row("ffs corrected\nmean", mean, aff, 0, scale, "gray")]
+    for name, pr in pairs:
+        diff = np.where(mask, np.abs(pr[..., 0] - pr[..., 1]) / scale, np.nan)
+        rr = cons.get(f"updown_r_{keys[name]}")
+        label = f"{name}\n|up - down|, r {rr:.3f}" if rr is not None else f"{name}\n|up - down|"
+        rows.append(_axial_row(label, diff, aff, 0, 0.5, "inferno", mask))
+    fields = []
+    if (w / "topup/field.nii.gz").exists():
+        fields.append(("topup", vol(w / "topup/field.nii.gz")))
+    fields.append(("ffs_blipflip", vol(w / "ffs_workhard/dc_field.nii.gz")))
+    lim = float(np.percentile(np.abs(fields[0][1][mask]), 98)) or 1.0
+    for name, f in fields:
+        rows.append(
+            _axial_row(
+                f"field, {name}\n±{lim:.0f} Hz",
+                np.where(mask, f, np.nan),
+                aff,
+                -lim,
+                lim,
+                DIVERGING,
+                mask,
+            )
+        )
+    body = render.montage(rows, label_w=LABEL_W)
+    cap = (
+        "A reversed phase-encoding pair at 7T. Each row of differences is one tool's two "
+        "corrected images subtracted (a fraction of the brain's intensity; dark is "
+        "agreement). topup and ffs_blipflip also correct the intensity the distortion "
+        "piles up or spreads out; 3dQwarp -plusminus, as afni_proc runs it, aligns the "
+        "pair without that, which this judge counts against it."
+    )
+    return [_finish(item, r, body, out, cap)]
+
+
 def nib_load(path: Path):
     import nibabel as nib
 
@@ -971,6 +1032,7 @@ MAKERS = {
     "slicetime": fig_slicetime,
     "nordic": fig_nordic,
     "physio": fig_physio,
+    "blipflip": fig_blipflip,
 }
 
 

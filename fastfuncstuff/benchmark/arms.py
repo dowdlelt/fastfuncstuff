@@ -41,6 +41,9 @@ def _version(name: str, path: str) -> str:
         first = (out.stdout or out.stderr).splitlines()[:1]
         words = first[0].split() if first else []
         return next((w for w in words if w.startswith("v") and w[1:2].isdigit()), "")
+    if name == "qwarp":
+        out = subprocess.run([path, "-ver"], capture_output=True, text=True, timeout=30).stdout
+        return out.split("version=")[-1].split()[0] if "version=" in out else ""
     if name in FSL_TOOLS:
         fsldir = os.environ.get("FSLDIR")
         try:
@@ -52,6 +55,7 @@ def _version(name: str, path: str) -> str:
 
 NIIMATH = ExternalTool("niimath", "niimath", "FFS_BENCH_NIIMATH")
 MCFLIRT = ExternalTool("mcflirt", "mcflirt", "FFS_BENCH_MCFLIRT")
+QWARP_PM = ExternalTool("qwarp", "3dQwarp", "FFS_BENCH_3DQWARP")
 FSL_TOOLS = {"mcflirt", "flirt", "fnirt", "slicetimer"}
 
 
