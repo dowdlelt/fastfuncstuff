@@ -6373,7 +6373,7 @@ def _diffuse_in_mask_kernel(x, mask, nrep, wx, wy, wz, out):
     own two buffers, so they stay in cache; a step gathers from in-mask neighbours
     (``w = 2 f`` per axis), the same exchange as AFNI's scatter."""
     nt, nz, ny, nx = x.shape
-    for t in prange(nt):
+    for t in prange(nt):  # ty: ignore[not-iterable]
         a = np.empty((nz, ny, nx), np.float32)
         b = np.empty((nz, ny, nx), np.float32)
         for k in range(nz):
