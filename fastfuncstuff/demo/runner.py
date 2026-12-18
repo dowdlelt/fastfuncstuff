@@ -37,7 +37,10 @@ class Item:
     ffs_only: bool = False
     movie: str = ""  # the ffs tool re-run with its movie on (figures.MOVIE_RECIPES)
     bench_ref: dict | None = None
-    pair: dict = field(default_factory=dict)  # figures.fig_pair's settings
+    pair: dict = field(default_factory=dict)
+    options: dict = field(
+        default_factory=dict
+    )  # check attributes to set, e.g. ffs_arms  # figures.fig_pair's settings
 
 
 def load_items(path: Path = ITEMS_YAML) -> tuple[dict, list[Item]]:
@@ -257,6 +260,8 @@ def run_item(
     else:
         say(f"      {DIM}{len(paths)} file(s) already in the cache{RESET}")
     chk.curation = unit_curation(m, item.key.get("acq"))
+    for k, v in item.options.items():
+        setattr(chk, k, tuple(v) if isinstance(v, list) else v)
     record = out / "inputs.json"
     known = json.loads(record.read_text()) if record.exists() else {}
     known[item.name] = {rel: str(p) for rel, p in paths.items()}

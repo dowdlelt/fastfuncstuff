@@ -265,6 +265,9 @@ class AllineateCheck(Check):
     sampling = "breadth"
     reference = "AFNI align_epi_anat.py (lpc+ZZ -giant_move, -partial_* per unit)"
     ffs_only_ok = True
+    # Which ffs_allineate arms to run; None runs all three. ffs_demo runs lpc alone, the cost
+    # meant for inverse-contrast EPI to T1 and the one align_epi_anat uses.
+    ffs_arms: tuple[str, ...] | None = None
     report = ReportSpec(
         summary="Mean EPI to the subject's stripped T1w, rigid: ffs_allineate LPC, LPA and auto against "
         "align_epi_anat.py -rigid_body (lpc+ZZ -giant_move, -partial_* where the EPI covers part "
@@ -391,7 +394,8 @@ class AllineateCheck(Check):
                    "-no_invwarp", "-device", device], work, log, timeout_s=1800)  # fmt: skip
 
         threads = cpu_threads()
-        out = {s: work / s for s in ("ref", *FFS_ARMS)}
+        arms = {s: a for s, a in FFS_ARMS.items() if self.ffs_arms is None or s in self.ffs_arms}
+        out = {s: work / s for s in ("ref", *arms)}
         for d in out.values():
             d.mkdir(exist_ok=True)
 
@@ -431,7 +435,7 @@ class AllineateCheck(Check):
                 "args": aea_args, "apply": "3dAllineate -1Dmatrix_apply -final wsinc5",
             }  # fmt: skip
         version = ffs_version()
-        for side, args in FFS_ARMS.items():
+        for side, args in arms.items():
             t = timed(
                 ["ffs_allineate", "-base", str(brain), "-source", str(mean),
                  "-prefix", str(out[side] / "al.nii.gz"),
@@ -454,17 +458,13 @@ class AllineateCheck(Check):
         write_aff12(out["header"] / "al.aff12.1D", header_aff12(b.affine, e.affine))
         nib.save(resample_from_to(e, b, order=1), str(out["header"] / "al.nii.gz"))
 
-        al = {s: out[s] / "al.nii.gz" for s in ("ref", *FFS_ARMS, "header")}
+        al = {s: out[s] / "al.nii.gz" for s in ("ref", *arms, "header")}
         arm_sides = (
             self._run_arms(brain, mean, work, log, res, threads) if self.with_reference else {}
         )
         for s, d in arm_sides.items():
             out[s], al[s] = d, d / "al.nii"
-        sides = (
-            ("ref", *FFS_ARMS, "header", *arm_sides)
-            if self.with_reference
-            else (*FFS_ARMS, "header")
-        )
+        sides = ("ref", *arms, "header", *arm_sides) if self.with_reference else (*arms, "header")
         ijk = np.argwhere(mask)[:: max(1, int(mask.sum() // 200000))]
         ras = apply_affine(b.affine, ijk)
         rai = ras * np.array([-1.0, -1.0, 1.0])
@@ -491,8 +491,9 @@ class AllineateCheck(Check):
                     "scale_ref": float(abs(np.linalg.det(m_ref[:3, :3])) ** (1 / 3)),
                 }
             )
-            ref_metrics["affine_rms_auto_mm"] = rms_displacement(m_ref, mats["ffs_auto"], rai)
-            ref_metrics["aligned_r_auto"] = float(np.corrcoef(x, imgs["ffs_auto"][mask])[0, 1])
+            if "ffs_auto" in mats:
+                ref_metrics["affine_rms_auto_mm"] = rms_displacement(m_ref, mats["ffs_auto"], rai)
+                ref_metrics["aligned_r_auto"] = float(np.corrcoef(x, imgs["ffs_auto"][mask])[0, 1])
             for s in arm_sides:
                 ref_metrics[f"affine_rms_vs_ref_{s}"] = rms_displacement(m_ref, mats[s], rai)
                 ref_metrics[f"affine_rms_vs_ffs_{s}"] = rms_displacement(m_ffs, mats[s], rai)
@@ -548,7 +549,7 @@ class AllineateCheck(Check):
             )
         res.metrics["truth"] = truth
         if self.with_reference:
-            for suffix in ("", "_auto"):
+            for suffix in ("", "_auto") if "ffs_auto" in mats else ("",):
                 ref_metrics[f"affine_rms{suffix}_when_ref_aligned_mm"] = (
                     ref_metrics[f"affine_rms{suffix}_mm"]
                     if truth["aligned_ref"] > 0.5

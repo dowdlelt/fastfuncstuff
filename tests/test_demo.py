@@ -24,6 +24,8 @@ def test_every_item_names_things_that_exist():
         assert not it.ffs_only or it.bench_ref, f"{it.name}: ffs-only needs a quoted reference time"
         if it.figure == "pair":
             assert {"ref", "ffs"} <= set(it.pair), it.name
+        for k in it.options:  # a misspelt option would set an attribute nothing reads
+            assert hasattr(CHECKS[it.check], k), (it.name, k)
     assert any(it.quick for it in items)
 
 

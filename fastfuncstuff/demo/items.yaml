@@ -12,6 +12,7 @@
 #   quick     in the -quick set
 #   figure    the figure maker in demo/figures.py
 #   movie     the ffs tool re-run, untimed, with its movie on (figures.MOVIE_RECIPES)
+#   options   check attributes to set before it runs, e.g. ffs_arms to run only the right cost
 
 datasets:
   ds001168:
@@ -89,6 +90,7 @@ items:
       - sub-05/ses-1/anat/sub-05_ses-1_T1w.nii.gz
     needs: [afni]
     movie: ffs_allineate
+    options: {ffs_arms: [ffs]}  # lpc: the cost for inverse-contrast EPI to T1, as align_epi_anat
     figure: allineate
     blurb: >-
       ffs_allineate against align_epi_anat.py as afni_proc.py runs it (lpc+ZZ, giant_move).
