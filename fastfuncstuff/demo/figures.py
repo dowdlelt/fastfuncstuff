@@ -194,13 +194,7 @@ def _finish(item, r, body, out: Path, caption: str = "") -> Path:
 
 
 def make(item, r, out: Path) -> list[Path]:
-    fn = {
-        "moco": fig_moco,
-        "allineate": fig_allineate,
-        "locomoco": fig_locomoco,
-        "pair": fig_pair,
-    }.get(item.figure, fig_generic)
-    return fn(item, r, out)
+    return MAKERS.get(item.figure, fig_generic)(item, r, out)
 
 
 def fig_generic(item, r, out: Path) -> list[Path]:
@@ -383,6 +377,126 @@ def fig_pair(item, r, out: Path) -> list[Path]:
     return [_finish(item, r, render.montage(rows, label_w=LABEL_W), out, cap)]
 
 
+def _cluster_rows(grid: render.Grid, mean, rows: list[tuple[str, np.ndarray, np.ndarray]],
+                  tmax: float, height: int = 200) -> list:  # fmt: skip
+    """Each (label, t, clusters): axial cuts of ``mean`` with ``t`` painted inside the
+    clusters, one diverging window shared by every row."""
+    lo, hi = render.window(mean, grid.mask)
+    table = render.diverging_overlay_lut()
+    asp = grid.aspect("axial")
+    out = []
+    for label, t, cl in rows:
+        panels = []
+        for m, ts, c in zip(*(grid.slices(v, "axial") for v in (mean, t, cl)), strict=True):
+            rgb = render.overlay(render.colorize(m, lo, hi), ts, c > 0, -tmax, tmax, table)
+            panels.append(render.panel(rgb, asp, height))
+        out.append((label, panels))
+    return out
+
+
+def _firstlevel_plots(w: Path, m: dict):
+    """Smoothness, the threshold it buys, and the response it finds, AFNI against ffs."""
+    import json
+
+    from matplotlib.figure import Figure
+
+    from ..stats.clustsim import parse_clustsim_niml
+
+    a_acf, f_acf = np.loadtxt(w / "afni/acf_curve.1D"), np.loadtxt(w / "ffs/acf_curve.1D")
+    ffs_c = style.SERIES[0]
+    with style.mpl_style():
+        fig = Figure(figsize=(style.WIDTH / 100, 3.9), dpi=100)
+        ax_acf, ax_cs, ax_tent = fig.subplots(1, 3, width_ratios=(1, 1, 1.25))
+
+        ax_acf.plot(a_acf[:, 0], a_acf[:, 1], "o", color=REF_COLOUR, ms=7, alpha=0.8,
+                    label="measured")  # fmt: skip
+        ax_acf.plot(f_acf[:, 0], f_acf[:, 1], ".", color=ffs_c, ms=4)
+        ax_acf.plot(a_acf[:, 0], a_acf[:, 2], color=REF_COLOUR, lw=3.2, label="3dFWHMx model")
+        ax_acf.plot(f_acf[:, 0], f_acf[:, 2], color=ffs_c, lw=1.3, label="ffs_util_fwhm model")
+        ax_acf.plot(f_acf[:, 0], f_acf[:, 3], ":", color=style.MUTED, lw=1.2, label="Gaussian")
+        for key, col, lw in (("acf_fwhm_afni", REF_COLOUR, 3.0), ("acf_fwhm_ffs", ffs_c, 1.2)):
+            if key in m:
+                ax_acf.axvline(m[key] / 2, color=col, lw=lw, ls="--", alpha=0.8)
+        ax_acf.axhline(0.5, color=style.GRID, lw=0.8)
+        fw = [m[k] for k in ("acf_fwhm_afni", "acf_fwhm_ffs") if k in m]
+        ax_acf.set_title(
+            "Residual ACF" + (f": FWHM {fw[0]:.2f} vs {fw[1]:.2f} mm" if len(fw) == 2 else "")
+        )
+        ax_acf.set_xlabel("radius (mm); dashed = FWHM / 2")
+        ax_acf.set_ylim(-0.02, 1.02)
+        ax_acf.legend(loc="upper right")
+
+        for tool, path, col, lw in (("3dClustSim", w / "afni/cs.NN1_bisided.niml", REF_COLOUR, 3.2),
+                                    ("ffs_reml -clustsim", w / "ffs/cs.NN1_bisided.niml", ffs_c, 1.3)):  # fmt: skip
+            if not path.exists() or (tab := parse_clustsim_niml(path.read_text())) is None:
+                continue
+            j = int(np.argmin(np.abs(np.asarray(tab.athr) - 0.05)))
+            ax_cs.plot(tab.pthr, tab.sizes[:, j], color=col, lw=lw, marker="o" if lw < 2 else None,
+                       ms=3, label=tool)  # fmt: skip
+        ax_cs.set_xscale("log")
+        ax_cs.set_yscale("log")
+        ax_cs.invert_xaxis()
+        ax_cs.axvline(0.001, color=style.GRID, lw=0.8)
+        ax_cs.set_title("Minimum cluster at alpha 0.05 (NN1, bi-sided)")
+        ax_cs.set_xlabel("per-voxel p")
+        ax_cs.set_ylabel("voxels")
+        ax_cs.legend(loc="upper left")
+
+        tc = w / "tent_curves.json"
+        if tc.exists():
+            d = json.loads(tc.read_text())
+            step = d["window_s"] / max(d["n_knots"] - 1, 1)
+            t = np.arange(d["n_knots"]) * step
+            for i, roi in enumerate(d["rois"]):
+                col = style.SERIES[i % len(style.SERIES)]
+                ax_tent.plot(t, roi["afni"], color=REF_COLOUR, lw=3.6, alpha=0.85)
+                ax_tent.plot(
+                    t,
+                    roi["ffs"],
+                    color=col,
+                    lw=1.4,
+                    label=f"cluster {roi['roi']} ({roi['n_vox']} vox)",
+                )
+            if d.get("duration_s"):
+                ax_tent.axvspan(0, d["duration_s"], color=style.GRID, alpha=0.35, lw=0)
+            ax_tent.axhline(0, color=style.GRID, lw=0.8)
+            ax_tent.set_title(f"TENT response to {d.get('label', d['condition'])}, per cluster")
+            ax_tent.set_xlabel("seconds from onset (shaded: the block)")
+            ax_tent.set_ylabel("% of ROI mean")
+            ax_tent.legend(loc="upper right")
+        fig.tight_layout()
+        return render.figure_image(fig)
+
+
+def fig_firstlevel(item, r, out: Path) -> list[Path]:
+    """afni_proc's first level and ffs's: the clusters each finds, then why they agree."""
+    w = Path(r.work)
+    m = r.metrics.get("reference", r.metrics)
+    mean, aff = _vol(w / "mean.nii.gz")
+    mean_r, zooms = to_ras(mean, aff)
+    mask_r = to_ras(_vol(w / "mask.nii.gz")[0], aff)[0] > 0
+    grid = render.Grid(mean_r, zooms, mask_r, n_cut=7)
+    rows, tmax = [], 1.0
+    for label, side in (("3dREMLfit\n+ 3dClustSim", "afni"), ("ffs_reml\n-clustsim", "ffs")):
+        cl = to_ras(_vol(w / side / "clusters.nii.gz")[0], aff)[0]
+        t = to_ras(_vol(w / side / "tstat.nii.gz")[0], aff)[0]
+        tmax = max(tmax, float(np.nanpercentile(np.abs(t[cl > 0]), 99)) if (cl > 0).any() else 1.0)
+        rows.append((label, t, cl))
+    rows_img = render.montage(_cluster_rows(grid, mean_r, rows, tmax), label_w=LABEL_W)
+    body = render.vstack([rows_img, _firstlevel_plots(w, m)])
+    dice = m.get("cluster_dice")
+    cap = ("The same task run through afni_proc's regression and clustering steps (3dmerge "
+           "blur, 3dREMLfit, 3dFWHMx, 3dClustSim; no motion correction or motion regressors, "
+           "so the rim of the brain shows task-locked motion) and through ffs_reml with -blur_kernel afni -clustsim_recipe afni; "
+           "both maps are cut by 3dClusterize at p = 0.001 with each tool's own table"
+           + (f" (Dice {dice:.3f})" if dice is not None else "")
+           + ". The clusters' t is shown on the mean EPI. Below: each tool's smoothness "
+           "estimate on the same residuals, the cluster-size threshold it implies, and the "
+           "TENT response ffs_deconvolve and 3dDeconvolve find in AFNI's four largest "
+           "clusters (AFNI thick grey, ffs over it).")  # fmt: skip
+    return [_finish(item, r, body, out, cap)]
+
+
 def fig_locomoco(item, r, out: Path) -> list[Path]:
     """tSNR after rigid moco and after locomoco, where it changed, and how far voxels moved."""
     w = Path(r.work)
@@ -451,6 +565,16 @@ def fig_locomoco(item, r, out: Path) -> list[Path]:
 MOVIE_RECIPES = {
     "ffs_allineate": ((), ("-movie", "{dest}"), "{dest}"),
     "ffs_locomoco": (("-no_movie",), (), "{stem}_flow.mp4"),
+}
+
+
+MAKERS = {
+    "generic": fig_generic,
+    "moco": fig_moco,
+    "allineate": fig_allineate,
+    "locomoco": fig_locomoco,
+    "pair": fig_pair,
+    "firstlevel": fig_firstlevel,
 }
 
 

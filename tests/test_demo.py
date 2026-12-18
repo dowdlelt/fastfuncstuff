@@ -5,21 +5,20 @@ from __future__ import annotations
 import math
 from types import SimpleNamespace
 
-from fastfuncstuff.benchmark.checks import CHECKS
 from fastfuncstuff.benchmark.report_spec import Metric
-from fastfuncstuff.demo import figures, runner, tools
+from fastfuncstuff.demo import all_checks, figures, runner, tools
 
 
 def test_every_item_names_things_that_exist():
     """A typo in items.yaml would otherwise surface half an hour into someone's demo."""
+    CHECKS = all_checks()  # noqa: N806
     datasets, items = runner.load_items()
-    makers = {"generic", "moco", "allineate", "locomoco", "pair"}
     assert len({it.name for it in items}) == len(items)
     for it in items:
         assert it.check in CHECKS, it.name
         assert it.dataset in datasets, it.name
         assert set(it.needs) <= set(tools.BY_KEY), it.name
-        assert it.figure in makers, it.name
+        assert it.figure in figures.MAKERS, it.name
         assert not it.movie or it.movie in figures.MOVIE_RECIPES, it.name
         assert not it.ffs_only or it.bench_ref, f"{it.name}: ffs-only needs a quoted reference time"
         if it.figure == "pair":

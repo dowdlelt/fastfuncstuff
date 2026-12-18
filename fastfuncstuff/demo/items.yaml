@@ -23,6 +23,10 @@ datasets:
     source: s3://openneuro.org/ds003192
     name: EuskalIBUR, 7T breath-hold, multi-echo
     license: CC0
+  ds006926:
+    source: s3://openneuro.org/ds006926
+    name: Complex multi-echo fMRI (3T, magnitude + phase, physiology, visual-motor task)
+    license: CC0
 
 items:
   - name: moco
@@ -109,6 +113,22 @@ items:
     blurb: >-
       ffs_clustsim against AFNI 3dClustSim: Monte Carlo cluster-size thresholds from the
       run's own spatial autocorrelation.
+
+  - name: firstlevel
+    title: First-level model, clusters and responses
+    check: firstlevel
+    dataset: ds006926
+    key: {acq: task-VisMot_acq-tr800_bold, sub: a10}
+    inputs:
+      - sub-a10/func/sub-a10_task-VisMot_acq-tr800_echo-1_part-mag_bold.nii.gz
+      - sub-a10/func/sub-a10_task-VisMot_acq-tr800_echo-1_part-mag_bold.json
+      - task-VisMot_bold.json
+      - sub-a10/func/sub-a10_task-VisMot_acq-tr800_events.tsv
+    needs: [afni]
+    figure: firstlevel
+    blurb: >-
+      afni_proc's first level against ffs_reml on a 3T visual-motor task run: blur, REML
+      fit, residual smoothness, cluster thresholds, then TENT responses in the clusters.
 
   - name: localacf
     title: Local smoothness maps

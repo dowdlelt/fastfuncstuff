@@ -237,13 +237,13 @@ def run_item(
     daemon=None,
 ) -> ItemResult:
     from ..benchmark.census import unit_curation
-    from ..benchmark.checks import CHECKS
     from ..benchmark.checks import base as check_base
     from ..benchmark.fetch import fetch
+    from . import all_checks
 
     res = ItemResult(item.name, item.title, item.check, "done")
     missing = [n for n in item.needs if not have.get(n)]
-    chk = CHECKS[item.check]()
+    chk = all_checks()[item.check]()
     if missing and not (item.ffs_only or chk.ffs_only_ok):
         res.status, res.note = "skipped", f"needs {', '.join(missing)}"
         return res
