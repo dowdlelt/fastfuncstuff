@@ -181,6 +181,7 @@ def _tools(d: Path) -> dict[str, list[str]]:
                                "-input", f"{d}/resid.nii.gz", "-prefix", "{out}/lacf.nii.gz"],
         "ffs_clustsim": ["-mask", f"{d}/mask.nii.gz", "-acf", "0.43", "0.42", "9.3", "-niter",
                          "2000", "-pthr", "0.01", "0.001", "-athr", "0.05", "-seed", "1",
+                         "-batch", "200",  # -seed repeats a run only at a fixed batch
                          "-prefix", "{out}/cs"],
         "ffs_util_tproject": ["-input", f"{d}/epi.nii.gz", "-mask", f"{d}/mask.nii.gz", "-tr",
                               f"{TR:g}", "-polort", "2", "-passband", "0.01", "0.1",

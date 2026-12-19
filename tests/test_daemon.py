@@ -451,7 +451,9 @@ def test_bench_run_decides_cold_or_warm_whatever_the_shell_says(tmp_path, monkey
     monkeypatch.setattr(census, "unit_curation", lambda *a: {
         "sidecar": None, "noise_volumes": None, "events_columns": None})  # fmt: skip
     monkeypatch.setenv("FFS_DAEMON", "1")  # the user's shell
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    # Not tmp_path: macOS caps a socket path at 104 bytes and pytest's is longer.
+    runtime = tempfile.TemporaryDirectory(prefix="ffs_", dir="/tmp")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", runtime.name)
 
     root = tmp_path / "bench"
     wl = Worklist(root / "worklist.sqlite")
@@ -473,5 +475,6 @@ def test_bench_run_decides_cold_or_warm_whatever_the_shell_says(tmp_path, monkey
     assert seen[-1] == "1" and start == "warm"
     assert sides == ["ffs", "ffs_warm", "ref"]  # ref re-recorded under its own name
     assert os.environ["FFS_DAEMON"] == "1"  # the shell's setting is back
-    assert not list(tmp_path.glob("ffs_daemon/bench-*.sock"))  # the daemon was stopped
+    assert not list(Path(runtime.name).glob("ffs_daemon/bench-*.sock"))  # the daemon was stopped
+    runtime.cleanup()
     wl.close()
