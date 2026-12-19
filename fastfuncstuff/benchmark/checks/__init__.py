@@ -7,6 +7,7 @@ A check declares what a dataset must offer (``needs``), how it draws units
 from __future__ import annotations
 
 from .allineate import AllineateCheck
+from .allineate_mni import AllineateMniCheck
 from .base import Check, UnitResult
 from .blipflip import BlipflipCheck
 from .blur import BlurCheck
@@ -43,6 +44,7 @@ CHECKS: dict[str, type[Check]] = {
         PhysioCheck,
         QwarpCheck,
         AllineateCheck,
+        AllineateMniCheck,
         NordicCheck,
         FcCheck,
         SegmentCheck,
