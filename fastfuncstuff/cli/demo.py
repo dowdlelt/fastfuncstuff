@@ -1,7 +1,8 @@
 """ffs_demo: see what fastfuncstuff does on this machine, against the tools you know.
 
-Downloads one public 7T run, runs the toolbox's benchmark comparisons on it with whatever
-reference packages are installed (AFNI, FSL, ANTs, niimath, SPM), prints every command as
+Downloads a few public datasets (OpenNeuro runs at 3T and 7T, Mindboggle-101 heads from
+OSF), runs the toolbox's benchmark comparisons on them with whatever reference packages are
+installed (AFNI, FSL, ANTs, FireANTs, niimath, SPM, MATLAB NORDIC), prints every command as
 it runs, and writes figures, movies and an index.html.
 """
 
@@ -22,7 +23,7 @@ def build_parser() -> FfsArgumentParser:
         formatter_class=FfsHelpFormatter,
         epilog=(
             "Examples:\n"
-            "  ffs_demo                       # everything this machine can run (~20-30 min)\n"
+            "  ffs_demo                       # everything this machine can run (~45-60 min)\n"
             "  ffs_demo -quick                # three comparisons and the codecs (~3-5 min)\n"
             "  ffs_demo -only moco allineate  # just these\n"
             "  ffs_demo -list                 # what it would run, and what is missing\n"
@@ -37,7 +38,7 @@ def build_parser() -> FfsArgumentParser:
                         "(default ./ffs_demo_<date>).")  # fmt: skip
     p.add_argument("-cache", type=Path, default=None,
                    help="Where downloaded data is kept between runs "
-                        "($FFS_DEMO_CACHE, default ~/.cache/ffs_demo; about 0.6 GB).")  # fmt: skip
+                        "($FFS_DEMO_CACHE, default ~/.cache/ffs_demo; about 1.2 GB).")  # fmt: skip
     add_device_arg(p, default="auto")
     p.add_argument("-quick", action="store_true", help="Only the quick set.")
     p.add_argument("-only", nargs="+", metavar="NAME", default=None, help="Only these items.")
