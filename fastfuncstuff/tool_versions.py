@@ -66,7 +66,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_phase_unwrap": "1.0.0",
     "ffs_phasedrift": "1.0.0",
     "ffs_phasereg": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_physio": "1.0.2",  # 1.0.1: runs under 60 s of volumes crashed; 1.0.2: split-half with no alias in band
+    "ffs_physio": "1.1.0",  # MRI waveforms, respiratory weighting and cardiac smoothing
     "ffs_plexica": "1.0.1",  # 1.0.1: runs on MPS (float64 eigvecs were moved before the downcast)
     "ffs_profile": "1.0.0",
     "ffs_pyrf": "7.0.0",  # 7.0: -screen on multi-run data no longer projects spurious directions from the zero-padded nuisance of held-out runs (moves which voxels pass the screen). 6.0.1: numba interval drives for the CPU float64 polish (2-3x faster). 6.0: sigma floor 0.5 px (was 1e-3: collapsed fits). 5.0: CPU float64 polish and prediction on Metal. 4.0: low-rank aperture frames, tail-prediction energy floor, derivative-free final scoring; 3.0: short-run noise PCs (ffs_denoise 4.0)

@@ -684,6 +684,13 @@ def respiration_volume(
     Depth is the envelope of the band-passed respiratory trace (Hilbert magnitude),
     rate the tracked fundamental -- the same quantity as Birn's (max - min)/period.
     """
+    env = _breath_envelope(t, x, rate_f)
+    rate = np.interp(t, rate_t, rate_f)
+    return env * rate
+
+
+def _breath_envelope(t, x, rate_f):
+    """Smoothed Hilbert magnitude, before RVT multiplies by breathing rate."""
     fs = _fs(t)
     f0 = float(np.median(rate_f))
     xb = _bandpass(x, 0.6 * f0, 1.6 * f0, fs)
@@ -691,8 +698,57 @@ def respiration_volume(
     # smooth to one breath, so the envelope is a breath-by-breath depth, not a ripple
     b, a = signal.butter(2, min(0.45 * fs, 0.8 * f0), fs=fs)
     env = signal.filtfilt(b, a, env)
-    rate = np.interp(t, rate_t, rate_f)
-    return env * rate
+    return env
+
+
+def smooth_cardiac_phase(t: np.ndarray, phase: np.ndarray) -> np.ndarray:
+    """Remove jitter around the run's mean cardiac frequency, without a time shift.
+
+    Filter the complex residual on an even grid. Unwrapping the original carrier
+    directly on a sparse grid can silently change the alias across a long TR gap.
+    A vanishing residual phasor or changed cycle count is grounds to abstain.
+    """
+    carrier = (phase[-1] - phase[0]) * (t - t[0]) / (t[-1] - t[0])
+    residual = phase - carrier
+    u, z = _uniform(t, np.exp(1j * residual))
+    if len(u) <= 9 or _fs(u) <= 1.1:
+        return phase
+    sos = signal.butter(2, 0.55, fs=_fs(u), output="sos")
+    filtered = np.interp(t, u, signal.sosfiltfilt(sos, z))
+    correction = np.angle(filtered * np.exp(-1j * residual))
+    if np.min(abs(filtered)) < 1e-6 or np.any(abs(np.diff(correction)) > np.pi):
+        return phase
+    return phase + correction
+
+
+def brain_waveforms(traces: ExcitationTraces, diag: dict, *, cardiac: bool) -> dict:
+    """MRI-only measurements in excitation order, in the scanner time frame.
+
+    The cardiac shape is the repeating part of the brain signal at the estimated
+    phase. The measured trace also retains nonperiodic variation. Its amplitude
+    cannot be inferred from the periodic fit.
+    """
+    s = diag["series"]
+    t, mag = traces.series("magnitude")
+    phase = np.interp(t, s["t_resp"], s["phi_resp"])
+    amplitude = np.interp(t, s["t_resp"], s["resp_envelope"])
+    out = {
+        "time_s": t,
+        "resp_source": traces.series(diag["respiration_from"])[1],
+        "resp_phase_rad": phase,
+        "resp_amplitude": amplitude,
+        "resp_wave": amplitude * np.cos(phase),
+        "resp_quadrature": amplitude * np.sin(phase),
+        "rvt": np.interp(t, s["t_resp"], s["rv"]),
+    }
+    if cardiac:
+        pc = np.interp(t, s["t_card"], s["phi_card"])
+        # Fit harmonic coefficients to this run's measured signal. The CM
+        # detector's weighted trace itself can be a unit cosine.
+        basis = np.column_stack([f(i * pc) for i in (1, 2, 3) for f in (np.cos, np.sin)])
+        coef = np.linalg.lstsq(basis, mag - mag.mean(), rcond=None)[0]
+        out.update(card_phase_rad=pc, card_wave=basis @ coef)
+    return out
 
 
 def _depth_rvt(traces: ExcitationTraces, t_r, x_r, rt, rf) -> np.ndarray:
@@ -754,6 +810,10 @@ def slice_regressors(
     rvt_shifts: tuple[float, ...] = (0.0, 1.0, 2.0, 3.0, 4.0),
     order: int = 2,
     card_window: float = 20.0,
+    *,
+    resp_amplitude: str = "off",
+    card_smooth: bool = False,
+    waveforms: bool = False,
 ) -> tuple[np.ndarray, list[str], dict]:
     """Per-slice RETROICOR + RVT regressors, AFNI ``slibase`` layout (slice-major).
 
@@ -781,31 +841,28 @@ def slice_regressors(
     phi_r = cycle_phase(t_r, x_r, rf)
     rv = _depth_rvt(traces, t_r, x_r, rt, rf)
 
-    nt, G = traces.times.shape
-    t_true = traces.times  # (nt, G): each excitation's own acquisition time
+    if resp_amplitude not in ("off", "source", "field"):
+        raise ValueError("resp_amplitude must be off, source or field")
+    series = {"t_card": t_c, "phi_card": phi_c, "t_resp": t_r, "phi_resp": phi_r, "rv": rv}
+    if card_smooth:
+        refined = smooth_cardiac_phase(t_c, phi_c)
+        if refined is not phi_c:
+            series["phi_card"] = refined
+            ct, cf = t_c, np.gradient(refined, t_c) / (2 * np.pi)
+    if waveforms or resp_amplitude != "off":
+        source = field_breathing_trace(traces)[1] if resp_amplitude == "field" else x_r
+        envelope = np.maximum(_breath_envelope(t_r, source, rf), 0)
+        scale = envelope.mean()
+        if not np.isfinite(scale) or scale <= 0:
+            # No signal to scale. Do not silently erase the RETROICOR columns.
+            series["resp_envelope"] = np.zeros_like(t_r)
+        else:
+            series["resp_envelope"] = envelope / scale
+            if resp_amplitude != "off":
+                series["resp_weight"] = series["resp_envelope"]
 
-    def per_excitation(tu: np.ndarray, v: np.ndarray, shift: float = 0.0) -> np.ndarray:
-        """A series on the even grid ``tu``, read at every excitation's true time."""
-        return np.interp(t_true.ravel() - shift, tu, v).reshape(nt, G)
-
-    pc, pr = per_excitation(t_c, phi_c), per_excitation(t_r, phi_r)
-    rvx = per_excitation(t_r, rv)
-    rv_shifted = [per_excitation(t_r, rv, s) for s in rvt_shifts]
-    labels_one = [f"rvt{i:02d}" for i in range(len(rvt_shifts))]
-    labels_one += [f"card.{cs}{m}" for m in range(1, order + 1) for cs in ("c", "s")]
-    labels_one += [f"resp.{cs}{m}" for m in range(1, order + 1) for cs in ("c", "s")]
-    nsl = traces.group.size
-    cols = []
-    labels = []
-    for k in range(nsl):
-        g = traces.group[k]
-        block = [rv_shifted[i][:, g] for i in range(len(rvt_shifts))]
-        for m in range(1, order + 1):
-            block += [np.cos(m * pc[:, g]), np.sin(m * pc[:, g])]
-        for m in range(1, order + 1):
-            block += [np.cos(m * pr[:, g]), np.sin(m * pr[:, g])]
-        cols.extend(block)
-        labels.extend(f"s{k:03d}.{lab}" for lab in labels_one)
+    nt, groups = traces.times.shape
+    times = traces.times.ravel()
     diag = {
         "cardiac_from": card_from,
         "respiration_from": resp_from,
@@ -813,11 +870,16 @@ def slice_regressors(
         "respiration_rate_hz": (rt, rf),
         "cardiac_prominence": cprom,
         "respiration_prominence": rprom,
-        "rv": rvx,
+        "rv": np.interp(times, t_r, rv).reshape(nt, groups),
         # the continuous models, for regressors at other times (volume_regressors)
-        "series": {"t_card": t_c, "phi_card": phi_c, "t_resp": t_r, "phi_resp": phi_r, "rv": rv},
+        "series": series,
+        "card_smoothed": series["phi_card"] is not phi_c,
     }
-    return np.stack(cols, 1), labels, diag
+    # Evaluate each distinct excitation once, using the same basis as -tzero.
+    values, names = volume_regressors(diag, times, rvt_shifts, order)
+    blocks = values.reshape(nt, groups, -1)[:, traces.group, :]
+    labels = [f"s{k:03d}.{name}" for k in range(len(traces.group)) for name in names]
+    return np.ascontiguousarray(blocks.reshape(nt, -1)), labels, diag
 
 
 # ---------------------------------------------------------------------------
@@ -1779,6 +1841,12 @@ def _refine_cardiac(
     )
 
 
+def _resp_weight(series, times):
+    if "resp_weight" not in series:
+        return 1.0
+    return np.interp(times, series["t_resp"], series["resp_weight"])
+
+
 def volume_regressors(
     diag: dict,
     times: np.ndarray,
@@ -1813,8 +1881,9 @@ def volume_regressors(
     if cardiac:
         phases.insert(0, ("card", np.interp(times, s["t_card"], s["phi_card"])))
     for name, ph in phases:
+        weight = _resp_weight(s, times) if name == "resp" else 1.0
         for m in range(1, order + 1):
-            cols += [np.cos(m * ph), np.sin(m * ph)]
+            cols += [weight * np.cos(m * ph), weight * np.sin(m * ph)]
             labels += [f"{name}.c{m}", f"{name}.s{m}"]
     return np.stack(cols, 1), labels
 
@@ -2163,6 +2232,8 @@ def standard_regressors(
     inter_order: int = 1,
     hrv: bool = True,
     rvt: bool = True,
+    *,
+    diag: dict | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     """RETROICOR (cardiac, respiratory, interaction) + HRV*CRF + RVT*RRF at ``times``.
 
@@ -2170,14 +2241,19 @@ def standard_regressors(
     defaults are its common c3 r4 cr1. Interaction terms are cos/sin of
     m*phi_c +- n*phi_r (Harvey et al. 2008, JMRI 28:1337).
     """
-    phc = beat_phase(model.card_peaks, times)
+    series = diag["series"] if diag is not None else {}
+    if diag is not None and diag.get("card_smoothed"):
+        phc = np.interp(times, series["t_card"], series["phi_card"])
+    else:
+        phc = beat_phase(model.card_peaks, times)
+    weight = _resp_weight(series, times)
     phr = np.interp(times, model.resp_t, model.resp_phase)
     cols, labels = [], []
     for m in range(1, card_order + 1):
         cols += [np.cos(m * phc), np.sin(m * phc)]
         labels += [f"card.c{m}", f"card.s{m}"]
     for m in range(1, resp_order + 1):
-        cols += [np.cos(m * phr), np.sin(m * phr)]
+        cols += [weight * np.cos(m * phr), weight * np.sin(m * phr)]
         labels += [f"resp.c{m}", f"resp.s{m}"]
     for m in range(1, inter_order + 1):
         for sgn, name in ((1, "p"), (-1, "m")):

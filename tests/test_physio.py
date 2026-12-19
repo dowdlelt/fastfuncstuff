@@ -713,7 +713,7 @@ def test_cli_drops_unfound_cardiac_from_the_nuisance_and_keeps_the_slibase(tmp_p
     args = ["-input", str(tmp_path / "run_mag.nii.gz"), "-phase", str(tmp_path / "run_ph.nii.gz")]
     for mode, n_cols in (("drop", 9), ("keep", 13)):
         prefix = tmp_path / mode / "run"
-        rc = main([*args, "-prefix", str(prefix), "-tzero", "0.5", "-card_unfound", mode,
+        rc = main([*args, "-prefix", str(prefix), "-tzero", "0.5", "-card_unfound", mode, "-card_smooth", "-waveforms",
                    "-device", "cpu", "-verb", "0", "-no_qc"])  # fmt: skip
         assert rc == 0
         assert load_1d_matrix(str(prefix) + ".nuisance.1D").shape == (200, n_cols)
@@ -721,6 +721,8 @@ def test_cli_drops_unfound_cardiac_from_the_nuisance_and_keeps_the_slibase(tmp_p
         summ = json.loads(Path(str(prefix) + ".json").read_text())
         assert summ["cardiac_weighted"]["found"] is False
         assert summ["cardiac_weighted"]["in_nuisance"] is (mode == "keep")
+        assert not summ["measurements"]["card_smoothed"]
+        assert "card_phase_rad" not in summ["measurements"]["columns"]
         assert Path(summ["cardiac_weighted"]["weight_map"]).exists()
 
 
@@ -1051,3 +1053,80 @@ def test_pe_shift_recovers_a_sub_voxel_shift_along_phase_encode():
     assert np.corrcoef(d, true)[0, 1] > 0.98
     other = _pe_shift(vol, 0, sel, 0, proj.to(torch.float32), dev)  # the read-out axis
     assert abs(np.corrcoef(other, true)[0, 1]) < 0.5
+
+
+def test_mri_waveforms_and_weighted_slice_volume_parity():
+    """Variable breathing and a gapped acquisition, with known cardiac jitter."""
+    st = _mb_slice_times(20, 2, fill=0.85)
+    groups, offsets = physio.excitation_groups(st)
+    t = np.arange(180)[:, None] + offsets
+    depth = 1 + 0.6 * np.sin(2 * np.pi * 0.023 * t)
+    resp = depth * np.cos(2 * np.pi * F_RESP * t)
+    true = 2 * np.pi * F_CARD * t
+    raw = true + 0.25 * np.sin(2 * np.pi * 2.4 * t)
+    mag = 0.02 * np.cos(true) + 0.01 * np.cos(2 * true)
+    traces = physio.ExcitationTraces(t, groups, mag, resp, cardiac=np.cos(raw), cardiac_phase=raw)
+    base, labels, _ = physio.slice_regressors(traces, "weighted", "phase")
+    export, _, _ = physio.slice_regressors(traces, "weighted", "phase", waveforms=True)
+    np.testing.assert_array_equal(base, export)
+    x, names, diag = physio.slice_regressors(
+        traces, "weighted", "phase", resp_amplitude="source", card_smooth=True, waveforms=True
+    )
+    assert names == labels and x.shape == base.shape
+    assert diag["card_smoothed"]
+    wave = physio.brain_waveforms(traces, diag, cardiac=True)
+    np.testing.assert_array_equal(wave["time_s"], t.ravel())
+    assert np.corrcoef(wave["resp_amplitude"], depth.ravel())[0, 1] > 0.95
+    assert np.corrcoef(wave["resp_wave"], resp.ravel())[0, 1] > 0.97
+    assert np.corrcoef(wave["card_wave"], mag.ravel())[0, 1] > 0.99
+    assert np.std(wave["card_phase_rad"] - true.ravel()) < 0.03
+    for k, g in enumerate(groups):
+        block = x[:, 13 * k : 13 * (k + 1)]
+        amp = wave["resp_amplitude"].reshape(t.shape)[:, g, None]
+        np.testing.assert_array_equal(block[:, :5], base[:, 13 * k : 13 * k + 5])
+        np.testing.assert_allclose(block[:, 9:], base[:, 13 * k + 9 : 13 * k + 13] * amp)
+        np.testing.assert_allclose(block, physio.volume_regressors(diag, t[:, g])[0])
+    assert "card_wave" not in physio.brain_waveforms(traces, diag, cardiac=False)
+
+
+def test_cli_experimental_waveforms(tmp_path):
+    import json
+
+    from fastfuncstuff.cli.physio import main
+
+    args = _write_cli_inputs(tmp_path)
+    prefix = str(tmp_path / "measure")
+    assert (
+        main(
+            [
+                *args,
+                "-prefix",
+                prefix,
+                "-device",
+                "cpu",
+                "-no_qc",
+                "-waveforms",
+                "-card_smooth",
+                "-resp_amplitude",
+                "field",
+                "-tzero",
+                "0",
+                "-nuisance_set",
+                "tapas",
+            ]
+        )
+        == 0
+    )
+    report = json.loads(Path(prefix + ".json").read_text())
+    info = report["measurements"]
+    assert info["cardiac_status"] == "found" and info["card_smoothed"]
+    wave = np.genfromtxt(info["file"], names=True, delimiter="\t")
+    assert tuple(info["columns"]) == wave.dtype.names
+    assert np.all(np.diff(wave["time_s"]) > 0)
+    assert np.isfinite(wave["card_wave"]).all()
+    vols = np.loadtxt(prefix + ".nuisance.1D")
+    first = wave[:: report["excitations_per_tr"]]
+    np.testing.assert_allclose(vols[:, 0], np.cos(first["card_phase_rad"]), atol=2e-6)
+    np.testing.assert_allclose(np.hypot(vols[:, 6], vols[:, 7]), first["resp_amplitude"], atol=2e-6)
+    with pytest.raises(SystemExit, match="requires 2D EPI with -phase"):
+        main([*args[:2], "-prefix", prefix, "-device", "cpu", "-resp_amplitude", "field"])

@@ -117,6 +117,72 @@ Requirements: 2-D slice-by-slice acquisition (single- or multi-echo), or 3D EPI 
 `-physio_mode nuisance` only. Without phase, respiration is read from magnitude, which was
 unreliable on task runs and at long TR (*Limits*).
 
+## Experimental brain waveforms and variable breath amplitude
+
+These switches are independent and off by default. To export measurements with
+the standard regressors, use just `-waveforms`. To try all three on raw 2D EPI
+with a BIDS sidecar, set the reference time to the one used for resampling.
+
+```bash
+ffs_physio -input mag.nii.gz -phase phase.nii.gz -prefix run \
+    -waveforms -resp_amplitude source -card_smooth -tzero 0.5
+```
+
+- `-resp_amplitude source` multiplies each respiratory sine and cosine by
+  the smoothed Hilbert envelope of the selected breathing signal, normalized
+  to a run mean of one. This includes displacement when phase is absent.
+  `field` takes depth from the first principal component of the x/y/z field
+  gradients (2D with phase). Both keep the original respiratory phase, RVT
+  calculation and column count. A flat envelope leaves the design unweighted.
+  These options apply to slice regressors, cleaning and volume nuisance terms.
+  TAPAS interaction terms remain unweighted.
+- `-card_smooth` demodulates confirmed phase around its mean frequency,
+  low-passes the complex residual at 0.55 Hz in both directions and restores
+  the carrier. It affects cardiac phase, rates and harmonics, including
+  TAPAS interactions. TAPAS HRV retains its original peak-based calculation.
+  It cannot rescue a rejected heartbeat. A sparse grid, short series or
+  ambiguous phase correction can leave smoothing unapplied.
+- `-waveforms` writes `PREFIX.waveforms.tsv` in actual excitation order.
+  `time_s` is relative to the first volume start. Angles are in radians.
+  `resp_source` is the input trace before respiratory filtering.
+  `resp_amplitude` is relative depth. `resp_wave` and `resp_quadrature` are
+  depth times cosine and sine of respiratory phase. Together they retain
+  the brain signal's phase convention. `rvt` is the existing unshifted RVT.
+  `card_phase_rad` and `card_wave` appear only for a confirmed heartbeat.
+  The latter fits three harmonic pairs to the run's fractional magnitude
+  (partition field for 3D). It estimates the repeating shape. It does not
+  measure individual pulse amplitudes. Keep `.traces.tsv` for the underlying
+  measured signal. No sensor delay, polarity change or belt calibration
+  enters these files or the nuisance design.
+
+See `measurements` in the JSON for the actual settings and detection status.
+Use the existing alignment, split-half or partition diagnostics to assess
+cardiac evidence. Envelope size is not a confidence score. Legacy fallback
+cardiac columns remain in the fixed-width slibase even on rejection.
+The default volume nuisance drops them. Treat all three options as research
+features, especially outside 2D runs with phase. Better prediction of held-out
+voxel fluctuations alone cannot demonstrate preservation of task signal.
+
+### Validate separately against a BIDS recording
+
+From the repository root, with the same Python environment as FFS, run
+
+```bash
+python -m scripts.physio_phase_review.validate_waveforms run run_physio.tsv.gz
+```
+
+The evaluator reads completed outputs and a BIDS sidecar (or `--metadata FILE`).
+It uses the benchmark reader's plausible intervals and unshifted PLV threshold
+of 0.5. Unreadable references are unscored. For pulse channels, it additionally
+estimates a polarity and finger delay (0–500 ms) from the first half, then
+reports native and aligned correlation on the second half. A positive delay
+compares MRI at t with the finger at t plus the delay. A boundary optimum is
+flagged. Use this comparison only for a peripheral pulse. Explicit ECG/EKG
+channels receive timing scores only. The offset includes differences of shape
+and instrumentation. It is not a transit-time measurement and never changes
+the verdict. Repeated runs from one subject can share an offset that does
+not transfer to another dataset.
+
 ## Where in the pipeline
 
 **Default: a GLM nuisance on the preprocessed data, evaluated at `tzero`.** This is

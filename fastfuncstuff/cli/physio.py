@@ -145,6 +145,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "the image along PE; the brain-mean magnitude cancels it).",
     )
     parser.add_argument(
+        "-waveforms",
+        action="store_true",
+        help="Write PREFIX.waveforms.tsv at actual excitation times. Respiratory "
+        "source, amplitude, phase, waveform and RVT, plus phase and the repeating "
+        "MRI pulse shape for a confirmed heartbeat. No peripheral delay correction.",
+    )
+    parser.add_argument(
+        "-resp_amplitude",
+        choices=["off", "source", "field"],
+        default="off",
+        help="Experimental: weight respiratory harmonics by the relative breath "
+        "envelope of the selected source or the spatial field gradient (field "
+        "requires 2D EPI with -phase). No extra columns. RVT is unchanged.",
+    )
+    parser.add_argument(
+        "-card_smooth",
+        action="store_true",
+        help="Experimental: smooth confirmed cardiac phase around the run's mean "
+        "frequency before generating rates and harmonics. Detection is unchanged.",
+    )
+    parser.add_argument(
         "-tzero",
         type=float,
         default=None,
@@ -362,6 +383,59 @@ def _write_rates(base: str, diag: dict) -> tuple[np.ndarray, np.ndarray]:
     return cf, rf
 
 
+def _regressors(args, traces, sources, detector):
+    from fastfuncstuff.processing import physio
+
+    return physio.slice_regressors(
+        traces,
+        sources["cardiac"],
+        sources["respiration"],
+        resp_amplitude=args.resp_amplitude,
+        card_smooth=args.card_smooth and detector is not None and detector.found,
+        waveforms=args.waveforms,
+    )
+
+
+def _write_measurements(args, base, summary, traces, diag, detector):
+    """Report what was actually used, including abstentions and flat envelopes."""
+    if not (args.waveforms or args.card_smooth or args.resp_amplitude != "off"):
+        return
+    from fastfuncstuff.processing import physio
+
+    found = detector is not None and detector.found
+    settings = {
+        "cardiac_status": "untested" if detector is None else "found" if found else "not_found",
+        "card_smooth_requested": args.card_smooth,
+        "card_smoothed": diag["card_smoothed"],
+        "resp_amplitude_requested": args.resp_amplitude,
+        "resp_amplitude": args.resp_amplitude if "resp_weight" in diag["series"] else "off",
+    }
+    summary["measurements"] = settings
+    if args.waveforms:
+        cols = physio.brain_waveforms(traces, diag, cardiac=found)
+        path = base + ".waveforms.tsv"
+        np.savetxt(
+            path,
+            np.column_stack(list(cols.values())),
+            delimiter="\t",
+            header="\t".join(cols),
+            comments="",
+            fmt="%.10g",
+        )
+        if args.verb >= 1:
+            print(f"  wrote {path} (cardiac {settings['cardiac_status']})")
+        settings.update(
+            file=path,
+            columns=list(cols),
+            clock="MRI excitation time in seconds",
+            envelope="field" if args.resp_amplitude == "field" else diag["respiration_from"],
+            envelope_valid=bool(np.any(cols["resp_amplitude"])),
+            pulse_source=("partition field" if "partition" in summary else "fractional magnitude")
+            if found
+            else None,
+        )
+
+
 def _write_nuisance(args, base, summary, traces, sources, diag, nt, tr, tzero,
                     cardiac_in_nuisance) -> None:  # fmt: skip
     """PREFIX.nuisance.1D: the -nuisance_set at f*TR + tzero."""
@@ -371,7 +445,7 @@ def _write_nuisance(args, base, summary, traces, sources, diag, nt, tr, tzero,
     if args.nuisance_set == "tapas":
         model = physio.model_from_traces(traces, sources["cardiac"], sources["respiration"])
         no_card = {} if cardiac_in_nuisance else {"card_order": 0, "inter_order": 0, "hrv": False}
-        Xv, vlabels = physio.standard_regressors(model, times, **no_card)
+        Xv, vlabels = physio.standard_regressors(model, times, diag=diag, **no_card)
     else:
         Xv, vlabels = physio.volume_regressors(diag, times, cardiac=cardiac_in_nuisance)
     with open(base + ".nuisance.1D", "w") as fh:
@@ -513,7 +587,7 @@ def _main_3d(args, device, t0: float) -> int:
                 f"(peak prominence {card.prominence:.1f} at the true cell times must beat all "
                 f"{card.n_shuffles} shuffles, best {card.shuffled_max:.1f})"
             )
-    X, labels, diag = physio.slice_regressors(traces, sources["cardiac"], sources["respiration"])
+    X, labels, diag = _regressors(args, traces, sources, card)
     prefix = Path(args.prefix)
     prefix.parent.mkdir(parents=True, exist_ok=True)
     base = str(prefix)
@@ -582,6 +656,7 @@ def _main_3d(args, device, t0: float) -> int:
             "te_ratio_vs_last_echo": [t / tes_ms[-1] for t in tes_ms] if tes_ms else None,
         }
         render.save_png(checks.physio_kz_figure(kz, Path(inputs[0]).name), base + ".kz.png")
+    _write_measurements(args, base, summary, traces, diag, card)
     Path(base + ".json").write_text(json.dumps(summary, indent=2))
     if not args.no_qc:
         _qc_figure(Path(base + ".qc.png"), traces, sources, diag)
@@ -610,7 +685,14 @@ def main(argv: list[str] | None = None) -> int:
     device = setup_device(args.device)
     verb = args.verb
 
-    if _acquisition(args) == "3d":
+    acquisition = _acquisition(args)
+    if args.resp_amplitude == "field" and (acquisition == "3d" or not args.phase):
+        raise SystemExit("ffs_physio: -resp_amplitude field requires 2D EPI with -phase")
+    if args.card_smooth and acquisition != "3d" and args.card_from not in ("auto", "weighted"):
+        raise SystemExit(
+            "ffs_physio: -card_smooth requires a tested heartbeat (-card_from auto or weighted)"
+        )
+    if acquisition == "3d":
         return _main_3d(args, device, t0)
     if args.kz_plot:
         print("ffs_physio: -kz_plot applies to 3D EPI only; ignored")
@@ -737,7 +819,7 @@ def main(argv: list[str] | None = None) -> int:
             # The slibase keeps its layout, built from the mean trace as before.
             sources["cardiac"] = "magnitude"
             cardiac_in_nuisance = args.card_unfound == "keep"
-    X, labels, diag = physio.slice_regressors(traces, sources["cardiac"], sources["respiration"])
+    X, labels, diag = _regressors(args, traces, sources, refined)
 
     prefix = Path(args.prefix)
     prefix.parent.mkdir(parents=True, exist_ok=True)
@@ -824,6 +906,7 @@ def main(argv: list[str] | None = None) -> int:
             "echo_share": list(refined.echo_share) or None,
             "in_nuisance": bool(cardiac_in_nuisance),
         }
+    _write_measurements(args, base, summary, traces, diag, refined)
     Path(base + ".json").write_text(json.dumps(summary, indent=2))
     if not args.no_qc:
         _qc_figure(Path(base + ".qc.png"), traces, sources, diag)
