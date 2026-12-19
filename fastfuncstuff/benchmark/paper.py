@@ -54,6 +54,10 @@ TOOL_COLORS = (
     "#008a17",
     "#6a4ce2",
     "#ec4647",
+    "#8c5a3c",
+    "#13a8c4",
+    "#8a8a8a",
+    "#a3a300",
 )
 
 
@@ -490,9 +494,9 @@ def fig_speed(sp: pd.DataFrame, out: Path, stem: str) -> str:
         order = [c for c in checks if c in set(sub.check)]
         for _, r in sub.iterrows():
             axc.scatter(r.ref_s, r.ffs_s, marker=ARCH[r.ffs_arch][2], s=80, zorder=3, lw=0.8,
-                        color=TOOL_COLORS[order.index(r.check)], edgecolors="white")  # fmt: skip
+                        color=TOOL_COLORS[order.index(r.check) % len(TOOL_COLORS)], edgecolors="white")  # fmt: skip
         names = sub.drop_duplicates("check").set_index("check").pair.map(_short)
-        axc.legend(handles=[Line2D([], [], ls="", marker="o", ms=8, color=TOOL_COLORS[i], label=names[c])
+        axc.legend(handles=[Line2D([], [], ls="", marker="o", ms=8, color=TOOL_COLORS[i % len(TOOL_COLORS)], label=names[c])
                             for i, c in enumerate(order)],
                    loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=1, fontsize=8.5)  # fmt: skip
         axc.set(xscale="log", yscale="log", xlim=lim, ylim=lim, xlabel="reference time per unit (s)",
@@ -506,7 +510,7 @@ def fig_speed(sp: pd.DataFrame, out: Path, stem: str) -> str:
                              loc="upper left", fontsize=8.5,
                              title="machine", title_fontsize=9)  # fmt: skip
             axc.add_artist(leg)
-            axc.legend(handles=[Line2D([], [], ls="", marker="o", ms=8, color=TOOL_COLORS[i], label=names[c])
+            axc.legend(handles=[Line2D([], [], ls="", marker="o", ms=8, color=TOOL_COLORS[i % len(TOOL_COLORS)], label=names[c])
                                 for i, c in enumerate(order)],
                        loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=1, fontsize=8.5)  # fmt: skip
     R._save(fig, out, stem, med)
