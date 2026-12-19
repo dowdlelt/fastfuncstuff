@@ -118,7 +118,8 @@ class AffineAlignConfig:
     # does not (see _prepare_grid).
     ov_partial: str = "keep"
     # What the sharp refinement samples: the source resampled onto the base grid
-    # ("resampled", as AFNI) or its own voxels ("native"); see _stage_cost.
+    # ("resampled", as AFNI), its own voxels ("native"), or its own only when the fit
+    # enters that stage nearly aligned with the grid ("auto"); see _stage_cost.
     source_sampling: str = "resampled"
 
     # Overlap penalty weight (AFNI lpc+/lpa+ "ov"). 0 = off (default). When > 0,
@@ -3471,6 +3472,11 @@ def _blur_rel_tol() -> float:
     return float(os.environ.get("FFS_ALLINEATE_BLUR_RTOL", "1e-3"))
 
 
+# Rotation (degrees) off the base grid under which -source_sampling auto reads the source's
+# own voxels.
+_GRID_ALIGNED_DEG = 7.0
+
+
 def _voxel_jitter(points_xyz: Tensor) -> Tensor:
     """Fixed uniform offsets within +-half a voxel, one per point."""
     g = torch.Generator(device="cpu").manual_seed(0x0A11)
@@ -3591,6 +3597,18 @@ def _refine_progressive(
             source, ctx.src_cov, voxdims, config.n_match, ctx.bloktype, device
         )
 
+    use_native = [ctx.native is not None]
+
+    def _pick_sampling(params):
+        # The grid bias needs the grids lined up, which is a matter of rotation: a few
+        # degrees spread the sub-voxel offsets across the head. Past that native gains
+        # nothing, and a little is lost to interpolating the base.
+        if config.source_sampling == "auto" and ctx.native is not None:
+            use_native[0] = float(np.linalg.norm(params[3:6])) < _GRID_ALIGNED_DEG
+
+    if trials:
+        _pick_sampling(trials[0][1])
+
     def _stage_cost(fixed, moving, radius, samp, stage_ctx):
         # A volume sampled at a whole-voxel offset passes its noise through, and between
         # voxels averages it; a smoother source correlates better, so the cost favours
@@ -3600,7 +3618,7 @@ def _refine_progressive(
         # -source_sampling native the points are spread within their voxels, which
         # meets every offset at any pose, and the source's own voxels are read rather
         # than a copy already resampled (and so already half smoothed) onto the base.
-        native = ctx.native if moving is source else None
+        native = ctx.native if moving is source and use_native[0] else None
         xyz, to_stage = samp.points_xyz, None
         if samp is reverse:
             fixed, moving = moving, fixed
@@ -3793,6 +3811,8 @@ def _refine_progressive(
             cma_state.clear()
         if not trials:
             continue
+        if sigma_vox == 0.0:
+            _pick_sampling(trials[0][1])  # after the blurred stage has moved them
         if sigma_vox > 0.0:
             base_s = _separable_smooth_3d(base, sigma_vox)
             source_s = _separable_smooth_3d(source, sigma_vox)
@@ -4503,7 +4523,7 @@ def _prepare_grid(
         src_edge_mm=src_edge_mm,
     )
 
-    if config.source_sampling == "native":
+    if config.source_sampling != "resampled":
         # A masked or multi-volume source has no single native counterpart.
         if not config.source_automask and source_native.dim() == 3:
             ctx.native = source_native.to(source_opt.dtype)

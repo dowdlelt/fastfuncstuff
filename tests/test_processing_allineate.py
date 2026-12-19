@@ -2857,3 +2857,40 @@ def test_native_sampling_holds_a_start_that_is_already_right(source_mm):
     native, resampled = walked("native"), walked("resampled")
     assert native < 0.05
     assert resampled > 0.08  # the bias this option exists for
+
+
+@pytest.mark.parametrize(
+    ("mode", "degrees", "native"),
+    [("native", 12.0, True), ("auto", 1.0, True), ("auto", 12.0, False), ("resampled", 1.0, False)],
+)
+def test_auto_sampling_reads_native_voxels_only_near_the_grid(monkeypatch, mode, degrees, native):
+    """The grid bias is gone once the fit is a few degrees off the grid, and there native
+    sampling only adds an interpolation of the base."""
+    import fastfuncstuff.processing.allineate as al
+
+    g = torch.Generator().manual_seed(2)
+    base = torch.rand(24, 24, 24, generator=g)
+    source, own = base.clone(), torch.rand(12, 12, 12, generator=g)
+    cfg = AffineAlignConfig(
+        device="cpu", dof="rigid", cost="lpa", cmass=False, twopass=False, optimizer="cmaes",
+        adam_iters_1x=2, powell_maxfev=0, verb=0, source_sampling=mode,
+    )  # fmt: skip
+    ctx = CostContext(name="lpa", blokrad_mm=5.0)
+    if mode != "resampled":
+        ctx.native, ctx.native_from_opt = own, torch.eye(4)
+    dims = (1.0, 1.0, 1.0)
+    sample = al._build_sample_set(base, None, dims, 1.0, ctx.bloktype, DEV)
+    sampled = []
+
+    def record(moving, *args):
+        sampled.append(moving is own)
+        return lambda m: m[:, 0, 3]
+
+    monkeypatch.setattr(al, "_batched_sampled_cost", record)
+    start = al._identity_physical()
+    start[3] = degrees
+    al._refine_progressive(
+        base, source, None, [start], cfg, ctx, dims, _compute_param_bounds(base.shape), DEV,
+        verb=0, sample=sample, skip_blur=True,
+    )  # fmt: skip
+    assert sampled == [native]

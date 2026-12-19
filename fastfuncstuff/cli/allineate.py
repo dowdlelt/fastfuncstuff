@@ -597,11 +597,12 @@ Examples:
     )
     search_group.add_argument(
         "-source_sampling",
-        choices=("resampled", "native"),
+        choices=("resampled", "native", "auto"),
         default="resampled",
         help="What the final lpc/lpa refinement samples: the source resampled onto the base "
-        "grid, at base voxel centres (as AFNI), or the source's own voxels, at points spread "
-        "within base voxels. Voxel centres favour noise-smoothing half-voxel offsets, which "
+        "grid, at base voxel centres (as AFNI); native, the source's own voxels, at points "
+        "spread within base voxels; or auto, native when the fit is within 7 degrees of the "
+        "grid, where the difference matters. Voxel centres favour noise-smoothing half-voxel offsets, which "
         "pushes a fit off a start that was already nearly right, by up to half a voxel. "
         "Experimental.",
     )
