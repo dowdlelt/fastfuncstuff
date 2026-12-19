@@ -43,6 +43,35 @@ class Options:
     """
 
     recipe: str | None = None  # named preset (for the header/provenance only)
+    stage_overrides: dict[str, str] = field(default_factory=dict)
+
+    def stage_opts(self, key: str) -> str:
+        if key in self.stage_overrides:
+            return self.stage_overrides[key]
+        if key in config.NL_STAGE_KEYS:
+            return config.nl_stage_opts(getattr(self, key + "_backend"), key)
+        return config.DEFAULT_OPTS[key]
+
+    rest_analysis: list[str] = field(default_factory=list)
+    rest_tasks: list[str] = field(default_factory=lambda: ["rest", "resting"])
+    fc_atlas: list[str] = field(default_factory=list)
+    fc_seed_1d: list[str] = field(default_factory=list)
+    fc_opts: str = ""
+    ica_opts: str = ""
+    ica_blur: float | None = None
+
+    hrfopt: bool = False
+    hrfopt_opts: str = ""
+    denoise: bool = False
+    denoise_opts: str = ""
+    micare: bool = False
+    micare_mode: str = "regressors"
+    micare_opts: str = ""
+
+    @property
+    def micare_nuisance(self):
+        return self.micare and self.micare_mode == "regressors"
+
     want_nordic: bool = False
     # Data-derived physio (ffs_physio) from the raw slices. Single-echo 2-D.
     physio: bool = False

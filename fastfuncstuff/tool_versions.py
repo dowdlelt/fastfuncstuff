@@ -17,12 +17,12 @@ from __future__ import annotations
 
 TOOL_VERSIONS: dict[str, str] = {
     "ffs_allineate": "5.7.0",  # 5.7.0: -source_sampling auto (native within 7 degrees of the base grid); 5.6.3: auto + flipdrop keeps the headers only when every fit left them; 5.6.2: -source_sampling native also spreads its points off the voxel grid, and acts on same-grid pairs; 5.6.1: auto + flipdrop keeps a lpa fit that correlates strongly where lpc does not, without a vote; 5.6.0: -source_sampling native (the final lpc/lpa refinement reads the source's own voxels); 5.5.5: auto + flipdrop sets lpa aside when its two lpc fits agree; 5.5.4: sampled costs free their volumes at once (no number change); 5.5.3: auto + flipdrop also fits lpc flipped when lpa beats it on edges; 5.5.2: a slab's cut faces are not outline for -lpc_edge on the source-sampled rung; 5.5.1: -lpc_edge also acts on the source-sampled slab refinement of -cost auto; 5.5.0: -ov_partial keep/off (the overlap term on a partial-FoV source); 5.4.0: -lpc_edge flipdrop (flip while searching, drop on the final rung); 5.3.1: -base_mask follows the fit onto a coarser work grid (EPI to T1 used to raise); 5.3.0: -lpc_edge keep/drop/flip (lpc on the brain-outline bloks); 5.2.0: -widen_at_bound (refit at 1.5x range when a rotation is pinned at the bound); 5.1.0: -onepass/-superfast refine with COBYQA plus 3dAllineate's restart (-optimizer cobyqa); sub-1.5-voxel same-grid cmass no longer pre-resampled under -onepass; 5.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 5.0: -cost auto fits lpc and lpa, keeps the header pose, chooses by edge agreement
-    "ffs_autoproc": "1.1.0",  # 1.1: -use_daemon
+    "ffs_autoproc": "2.0.0",  # 2.0: adaptive recipes (default standard), gzip intermediates, optiwarp_demons nonlinear backend; -config, -show_plan, -micare/-hrfopt/-denoise/-rest_analysis. 1.1: -use_daemon
     "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
     "ffs_bigbench": "1.1.0",  # 1.1: -warm
     "ffs_blind_denoise": "1.0.1",  # 1.0.1: create -out folder before training
-    "ffs_blipflip": "3.0.1",  # 3.0.1: fused CG / Kronecker penalty (field r=0.99999988); 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
+    "ffs_blipflip": "3.0.2",  # 3.0.2: fused CG scratch zeroed (stale NaN crashed EPYC); 3.0.1: fused CG / Kronecker penalty (field r=0.99999988); 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
     "ffs_bsds": "1.0.0",
     "ffs_build_design": "1.0.0",
     "ffs_clustsim": "1.0.2",  # 1.0.2: fused CPU extent nulls
@@ -33,15 +33,15 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_decompose": "2.0.0",  # 2.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_deconvolve": "2.0.0",  # 1.0.1: LORO -cv_metric corr/corr2/sse scored as COD; 2.0: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_denoisatorial": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_denoise": "4.0.4",  # 4.0.4: stream single-trial PC scoring in voxel batches
+    "ffs_denoise": "5.0.0",  # 5.0: -save_model_fit betas no longer bent by zero-padded nuisance columns (fit_glm orthogonalization), no duplicate global polynomials, padding not counted in the dof; -selection_spec, per-run -ortvec_run blocks unpadded. 4.0.4: stream single-trial PC scoring in voxel batches
     "ffs_design_spec": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
-    "ffs_fc": "1.1.1",  # 1.1.1: guard nuisance SVD on long censored passbands. 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
+    "ffs_fc": "1.1.2",  # 1.1.2: run-scoped nuisance assembled unpadded (identical cleaner). 1.1.1: guard nuisance SVD on long censored passbands. 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
     "ffs_fitbasis": "2.0.0",  # 2.0.0: fractional ridge rank fix
     "ffs_formwarp": "2.0.4",  # 2.0.4: -noXdis/-noYdis/-noZdis hold for the inverse halves and the saved warp (they leaked under the compose rule); 2.0.3: help steers EPI-to-anat to ngf/mind, warns on -metric lpc (measured runaway); 2.0.2: support masks and SynConfig built by shared helpers (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: exclude nonpositive local variances from LNCC
     "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.1",  # 1.0.1: fused cluster and ETAC nulls
-    "ffs_hrfopt": "2.0.2",  # 2.0.2: LORO -metric corr/corr2 scored as COD
+    "ffs_hrfopt": "3.0.0",  # 3.0: full-data stats no longer bent by zero-padded -ortvec_run columns, nor charged dof for them; -selection_spec. 2.0.2: LORO -metric corr/corr2 scored as COD
     "ffs_hrftdv": "2.0.0",
     "ffs_hrftdv_plot": "1.0.0",
     "ffs_ica": "1.0.3",  # 1.0.3: InfoMax loop off Metal (5x), converged restarts leave the batch
@@ -69,14 +69,14 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_physio": "1.0.2",  # 1.0.1: runs under 60 s of volumes crashed; 1.0.2: split-half with no alias in band
     "ffs_plexica": "1.0.1",  # 1.0.1: runs on MPS (float64 eigvecs were moved before the downcast)
     "ffs_profile": "1.0.0",
-    "ffs_pyrf": "6.0.1",  # 6.0.1: numba interval drives for the CPU float64 polish (2-3x faster). 6.0: sigma floor 0.5 px (was 1e-3: collapsed fits). 5.0: CPU float64 polish and prediction on Metal. 4.0: low-rank aperture frames, tail-prediction energy floor, derivative-free final scoring; 3.0: short-run noise PCs (ffs_denoise 4.0)
+    "ffs_pyrf": "7.0.0",  # 7.0: -screen on multi-run data no longer projects spurious directions from the zero-padded nuisance of held-out runs (moves which voxels pass the screen). 6.0.1: numba interval drives for the CPU float64 polish (2-3x faster). 6.0: sigma floor 0.5 px (was 1e-3: collapsed fits). 5.0: CPU float64 polish and prediction on Metal. 4.0: low-rank aperture frames, tail-prediction energy floor, derivative-free final scoring; 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_qc_report": "1.0.0",
     "ffs_qc_stack": "1.0.0",
     "ffs_qc_table": "1.0.0",
     "ffs_qwarp": "3.0.2",  # 3.0.2: fused GN no longer overflows shared memory on a 64-column tile over 4096+ voxels; 3.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 3.0.0: -allineate uses the 3.0 search
     "ffs_rbr": "1.0.0",
-    "ffs_reml": "2.1.2",  # 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
-    "ffs_ridge": "4.0.0",  # 4.0.0: truncate numerical null directions in fractional ridge
+    "ffs_reml": "2.2.0",  # 2.2: design_rank in fit QC. 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
+    "ffs_ridge": "4.0.1",  # 4.0.1: run-scoped nuisance assembled unpadded. 4.0.0: truncate numerical null directions in fractional ridge
     "ffs_single": "4.0.1",  # 4.0.1: bounded PC scoring in ffs_denoise
     "ffs_sauna": "1.0.0",
     "ffs_segment": "2.0.0",  # 2.0: fused EM/PCG/warp prior (tissue maps r>=0.99993, warp <=0.0046 mm)
@@ -84,7 +84,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_slicetime": "1.0.1",  # 1.0.1: detrend slope as a centred matvec (last-bit float32 change)
     "ffs_spatial_xcorr": "1.0.0",
     "ffs_spherewarp": "1.1.1",  # 1.1.1: triangle inv/det via policy_linalg (CPU/CUDA unchanged)
-    "ffs_micare": "0.2.0",  # 0.2: robustica/melodic/infomax; FastICA in float64 where the device has it
+    "ffs_micare": "0.3.0",  # 0.3: rejected.1D (rejected component time courses for the GLM). 0.2: robustica/melodic/infomax; FastICA in float64 where the device has it
     "ffs_synthbench": "1.3.0",  # 1.3: -distort, -dropout (EPI susceptibility distortion, scaled to the in-brain peak); 1.2: -contrast epi:f flattens the EPI tissue levels (real EPI means are flat); 1.1: head parents (_c1.._c6), -base_noise, -base_strip (generator 4); 1.0: brain mask never from a _seg label map (generator 2); 0.1: allineate and warp suites
     "ffs_t2smap": "1.0.1",  # 1.0.1: all-timepoint loglin fit from the mean of logs (same math, E not E*T obs)
     "ffs_tps": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
@@ -118,7 +118,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_surf2vox": "1.0.0",
     "ffs_util_surfplot": "1.0.0",
     "ffs_util_tcorr": "1.0.0",
-    "ffs_util_tproject": "2.0.0",  # 2.0: reject silent non-orthogonal nuisance SVD results. 1.1: -recipe afni (damped psinv parity); 1.1.1: SVD fallback
+    "ffs_util_tproject": "2.0.1",  # 2.0.1: run-scoped nuisance assembled unpadded (identical output). 2.0: reject silent non-orthogonal nuisance SVD results. 1.1: -recipe afni (damped psinv parity); 1.1.1: SVD fallback
     "ffs_util_updatedof": "1.0.0",
     "ffs_util_warpqc": "1.0.0",
     "ffs_varpart": "1.0.0",

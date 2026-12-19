@@ -106,6 +106,10 @@ def timed(
     """
     run_cmd, env, gz, fsl = plain_outputs(cmd, env)
     before = _nii_mtimes(Path(cwd)) if fsl else {}
+    # Tools name sidecar outputs from the prefix (optiwarp/3dQwarp nl -> nl_WARP): told
+    # nl.nii, they write nl_WARP.nii where the check expects nl_WARP.nii.gz.
+    stems = [Path(cwd, g[:-7]) for g in gz]
+    sib_before = {q: m for s_ in stems for q, m in _stem_mtimes(s_).items()}
     t = time.monotonic()
     with open(log, "a") as f:
         f.write(f"$ {shlex.join(cmd)}\n")
@@ -139,6 +143,8 @@ def timed(
     plain = [Path(cwd, g[:-3]) for g in gz]
     if fsl:
         plain += [p for p, m in _nii_mtimes(Path(cwd)).items() if before.get(p) != m]
+    for s_ in stems:
+        plain += [q for q, m in _stem_mtimes(s_).items() if sib_before.get(q) != m]
     plain = [p for p in dict.fromkeys(plain) if p.is_file()]
     if plain:
         t = time.monotonic()
@@ -152,6 +158,13 @@ def timed(
 
 def _nii_mtimes(cwd: Path) -> dict[Path, int]:
     return {p: p.stat().st_mtime_ns for p in cwd.rglob("*.nii") if p.is_file()}
+
+
+def _stem_mtimes(stem: Path) -> dict[Path, int]:
+    """Plain .nii files beside ``stem`` whose names start with it."""
+    if not stem.parent.is_dir():
+        return {}
+    return {p: p.stat().st_mtime_ns for p in stem.parent.glob(stem.name + "*.nii") if p.is_file()}
 
 
 def compress_keep(p: Path) -> Path:

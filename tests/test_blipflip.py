@@ -848,6 +848,34 @@ def test_fused_normal_matvec_equals_jt_j():
         assert n == nt == 8 and (x - xt).norm() < 1e-10 * xt.norm(), reg_mode
 
 
+def test_fused_cg_ignores_whatever_its_scratch_held(monkeypatch):
+    # Outside the active spans the fused kernels read scratch with zero weight, so stale
+    # NaN there gave 0*NaN = NaN and a crash on the EPYC pod, whose reused heap held NaN.
+    torch.manual_seed(7)
+    basis, scans, _, coeff = _small_gn_setup()
+    d = scans[0].data.reshape(-1)
+    mask_idx = torch.nonzero(d > d.quantile(0.6)).squeeze(-1)  # leaves inactive rows
+    lin = T._linearize(coeff, basis, scans, mask_idx, 1, 3e-3, "bending", 5.0, 0.1)
+    b = torch.randn(basis.coeff_shape, dtype=torch.float64).reshape(-1)
+    clean = T._NormalOperator(lin, T.reg_gram_terms(basis, "bending"))
+    x_clean, _ = clean.cg_solve(b, 8, 0.0)
+
+    real_empty = np.empty
+
+    def nan_empty(shape, dtype=float, *a, **k):
+        out = real_empty(shape, dtype, *a, **k)
+        if np.issubdtype(out.dtype, np.floating):
+            out.fill(np.nan)
+        return out
+
+    monkeypatch.setattr(np, "empty", nan_empty)
+    dirty = T._NormalOperator(lin, T.reg_gram_terms(basis, "bending"))
+    assert dirty.slab
+    x, _ = dirty.cg_solve(b, 8, 0.0)
+    assert torch.isfinite(x).all()
+    assert (x - x_clean).norm() < 1e-12 * x_clean.norm()
+
+
 def _anat_term_for(basis, scans, mask_idx, coeff):
     """An anat term whose target is refit to the scans undistorted by ``coeff``."""
     torch.manual_seed(11)

@@ -45,6 +45,21 @@ ENV = "FFS_BENCH_REFSTORE"
 _SELECTOR = re.compile(r"(\[[^\]]*\]|\{[^}]*\}|<[^>]*>)+$")  # AFNI sub-brick/row selectors
 
 
+def machine_root(root: Path) -> Path:
+    """Where a bench root's per-machine stores live: a host set at BASE/hostsets/NAME shares
+    BASE's refstore and input cache with the machine's other sets and its central runs,
+    since neither ever moves between machines."""
+    root = Path(root)
+    return root.parent.parent if root.parent.name == "hostsets" else root
+
+
+def cache_dir(root: Path) -> Path:
+    """Input downloads for ``root``: its own ``cache`` when it has one (a set that already
+    downloaded there), else the machine's (:func:`machine_root`)."""
+    own = Path(root) / "cache"
+    return own if own.exists() else machine_root(root) / "cache"
+
+
 def store_root(work: Path) -> Path | None:
     env = os.environ.get(ENV, "").strip()
     if env:
@@ -52,7 +67,7 @@ def store_root(work: Path) -> Path | None:
     w = Path(work).resolve()
     for p in (w, *w.parents):
         if p.name == "units":
-            return p.parent / "refstore"
+            return machine_root(p.parent) / "refstore"
     return None
 
 

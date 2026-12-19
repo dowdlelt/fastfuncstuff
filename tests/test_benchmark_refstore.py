@@ -448,3 +448,21 @@ def test_a_calibration_unit_refits_a_stored_reference(unit, monkeypatch):
     monkeypatch.setenv("FFS_BENCH_REFIT", "1")
     t, _ = _run(work, tool, src, counter)
     assert _runs(counter) == 2 and t is not None
+
+
+def test_host_sets_share_the_machines_store_and_cache(tmp_path, monkeypatch):
+    # A host set run on its own machine must find the references that machine's other
+    # sets stored (Chronos refit coco GLMsingle for 4.5 h when each set had its own).
+    monkeypatch.delenv(refstore.ENV, raising=False)
+    base = tmp_path / "bench"
+    hs = base / "hostsets" / "night1"
+    work = hs / "units" / "glmsingle" / "dsX" / "unit000001"
+    work.mkdir(parents=True)
+    assert refstore.store_root(work) == (base / "refstore").resolve()
+    assert (
+        refstore.store_root(base / "units" / "moco" / "dsX" / "u1") == (base / "refstore").resolve()
+    )
+    assert refstore.cache_dir(hs) == base / "cache"
+    (hs / "cache").mkdir()  # a set that already downloaded into its own cache keeps it
+    assert refstore.cache_dir(hs) == hs / "cache"
+    assert refstore.cache_dir(base) == base / "cache"

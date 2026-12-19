@@ -415,7 +415,9 @@ def _run_units(
         if stop_requested(until):
             print("Stopping before the next claim. Remaining work stays pending.", flush=True)
             break
-        cache = root / "cache"
+        from .refstore import cache_dir
+
+        cache = cache_dir(root)
         selection = dict(
             check=check,
             known_checks=checks,
@@ -466,10 +468,10 @@ def _run_units(
                 prefetch = _start_prefetch(
                     wl, manifests, cache, check, checks, rerun_only, datasets, ids
                 )
-            paths, _ = fetch(m, json.loads(u["inputs"]), root / "cache")
+            paths, _ = fetch(m, json.loads(u["inputs"]), cache)
             # Every cached input, not only the ones this unit downloaded: with parallel
             # workers another unit may have fetched it, and the last user prunes it.
-            cached = [p for p in paths.values() if (root / "cache") in p.parents]
+            cached = [p for p in paths.values() if cache in p.parents]
             wl.record_provenance(
                 u["id"],
                 "inputs",
@@ -914,6 +916,13 @@ def main(argv: list[str] | None = None) -> int:
         "rebuilds a lost set. With -stale / -unverified, only those of these hosts' units.",
     )
     p.add_argument(
+        "-refs_on",
+        metavar="CPU",
+        help="-export_hostset: for checks that store references, only units whose "
+        "references the machine whose CPU model contains CPU (e.g. EPYC, Xeon; 'here' for "
+        "this one) has already stored, so the set never refits a slow reference there.",
+    )
+    p.add_argument(
         "-repeat_elsewhere",
         action="store_true",
         help="-export_hostset: keep units another ingested host already finished (default "
@@ -1049,11 +1058,17 @@ def main(argv: list[str] | None = None) -> int:
             only = set().union(*found.values()) if found else set()
         if not checks:
             p.error("-export_hostset needs -checks (or a selector that finds units)")
+        refs = None
+        if args.refs_on:
+            from .hostset import units_with_refs
+
+            refs = units_with_refs(wl, args.refs_on)
+            print(f"-refs_on {args.refs_on}: {len(refs[0])} units have references stored there")
         export_hostset(wl, args.manifests, args.export_hostset, checks,
                        args.n or (2 if only is None else 10**9), args.label, args.datasets,
                        args.include_pending, args.bundle_local, not args.keep_outputs,
                        args.repeat_elsewhere, only, prio if only is not None else None,
-                       args.calibrate)  # fmt: skip
+                       args.calibrate, refs)  # fmt: skip
     elif args.submit:
         from .hostset import submit
 

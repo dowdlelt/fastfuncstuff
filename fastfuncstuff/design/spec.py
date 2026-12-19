@@ -66,6 +66,19 @@ class EventSpec:
     round_duration: int | Literal["TR"] | None = None
 
 
+EMPTY_COMPONENTS = "# ffs: no selected nuisance components"
+
+
+def write_component_regressors(path, values):
+    """Record a completed zero-component selection distinctly from a missing result."""
+    import numpy as np
+
+    if values.shape[1] == 0:
+        Path(path).write_text(EMPTY_COMPONENTS + "\n")
+    else:
+        np.savetxt(path, values, fmt="%.10g")
+
+
 @dataclass
 class NuisanceSpec:
     """A single nuisance regressor block.

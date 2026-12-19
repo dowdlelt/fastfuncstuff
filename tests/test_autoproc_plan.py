@@ -755,7 +755,7 @@ def test_output_format_flags_map_to_fmt_vars():
 
     # Defaults unchanged when the flags are absent.
     d = write_script(build_plan(subj, Options(go_to_anat=True)), "wd", bids_root="/bids")
-    assert "\nFMT=.zst " in d and "\nFINAL_FMT=.gz " in d and "\nGLM_FMT=.gz " in d
+    assert "\nFMT=.gz " in d and "\nFINAL_FMT=.gz " in d and "\nGLM_FMT=.gz " in d
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
@@ -4366,7 +4366,7 @@ def test_xrun_method_moco_stacks_each_anchors_runs_into_one_call():
     assert "ffs_allineate -batch" not in stage
     assert 'ffs_moco -stack "$base" "${xsrc[@]}" -stack_matrices "${xmat[@]}"' in stage
     assert 'XSTK_MAT["$base"]+="${xstem}.aff12.1D"' in stage
-    assert "ffs_formwarp -batch" in stage  # the nonlinear refinement still follows
+    assert "ffs_optiwarp -force demons -batch" in stage  # the nonlinear refinement still follows
     default = write_script(build_plan(subj, Options()), "wd", bids_root="/bids")
     assert "-stack_matrices" not in default and "ffs_allineate -batch" in default
     if shutil.which("bash"):
@@ -4620,3 +4620,191 @@ def test_inherited_sidecar_is_written_where_tools_can_read_it(tmp_path):
     assert write_merged_sidecars(plan, tmp_path / "wd") == 1
     written = tmp_path / "wd" / "sidecars" / "sub-X_ses-01_task-foo_run-1_bold.json"
     assert __import__("json").loads(written.read_text()) == merged
+
+
+@pytest.mark.parametrize(
+    ("recipe", "flags", "expected"),
+    [
+        ("standard", [], ["motion"]),
+        ("minimal", ["-locomoco"], ["motion", "locomoco"]),
+        ("thorough", [], ["motion", "motion_deriv"]),
+        ("extreme", ["-no_locomoco", "-glm_ortvec_remove", "motion_deriv"], ["motion"]),
+        ("extreme", ["-glm_ortvec", "none"], []),
+        ("thorough", ["-motsim", "-glm_ortvec", "motion"], ["motion"]),
+        ("standard", ["-motsim", "-glm_ortvec_add", "motion_deriv"], ["motsim", "motion_deriv"]),
+    ],
+)
+def test_recipe_preview_matches_written_design(tmp_path, recipe, flags, expected):
+    import json
+
+    from fastfuncstuff.cli.autoproc import main
+    from fastfuncstuff.design.spec import load_spec
+
+    _bids_with_events(tmp_path)
+    dest = tmp_path / "plan.json"
+    out = tmp_path / "proc.sh"
+    args = [
+        "-bids_dir",
+        str(tmp_path),
+        "-subject",
+        "ME1",
+        "-device",
+        "cpu",
+        "-out",
+        str(out),
+        "-work_dir",
+        str(tmp_path / "work"),
+        "-save_plan",
+        str(dest),
+        "-format",
+        "zst",
+        "-glm_format",
+        "nii",
+        *flags,
+    ]
+    if recipe != "standard":
+        args += ["-recipe", recipe]
+    assert main(args) == 0
+    data = json.loads(dest.read_text())
+    assert data["recipe"] == recipe
+    assert data["formats"] == ["nii.zst", "nii.zst", "nii"]
+    assert data["space"] == "EPI"
+    model = data["families"][0]["models"][0]
+    assert model["nuisance"] == expected
+    spec = load_spec(model["design"])
+    assert [(n.label, n.scope) for n in spec.nuisance] == [
+        (name, f"run:{i}") for name in expected for i in [1, 2]
+    ]
+    for n in spec.nuisance:
+        assert f"task-floc.run-0{n.scope[-1]}" in n.file
+    script = out.read_text()
+    assert ("ffs_optiwarp -force demons -batch" in script) == (recipe in ("thorough", "extreme"))
+    if recipe == "thorough":
+        assert "-total_sigma 0.5 -update_sigma 0.6" in script
+
+
+def test_micare_per_run_and_zero_selected_components(tmp_path, monkeypatch):
+    import numpy as np
+
+    from fastfuncstuff.autoproc.emit import model_input
+    from fastfuncstuff.autoproc.glm import nuisance_specs
+    from fastfuncstuff.cli.design_spec import _resolve_nuisance_for_compile
+    from fastfuncstuff.design.spec import write_component_regressors
+
+    monkeypatch.chdir(tmp_path)
+    subject = Subject("X", [Session("01", [_me_run("01", "foo", str(i)) for i in [1, 2]])])
+    opt = Options(micare=True, glm_ortvec=["micare"], device="cpu")
+    plan = build_plan(subject, opt)
+    script = write_script(plan, "wd", bids_root="/bids")
+    assert 'ffs_micare -input "${ins[@]}"' in script
+    assert model_input(plan.runs[0], opt).startswith("stage10.final.")
+    specs, _ = nuisance_specs("foo", opt, plan.runs)
+    for spec, n in zip(specs, [0, 3], strict=True):
+        write_component_regressors(spec.file, np.ones((25, n)))
+    _, blocks = _resolve_nuisance_for_compile(specs, 2, [25, 25])
+    assert blocks == [(Path(specs[1].file), "micare", 2)]
+    opt.micare_mode = "clean"
+    assert "desc-denoised_bold" in model_input(plan.runs[0], opt)
+    assert nuisance_specs("foo", opt, plan.runs) == ([], ["micare"])
+
+
+def test_rest_is_per_task_and_independent_of_glm():
+    from fastfuncstuff.autoproc.emit import _stage_rest
+
+    runs = [_run("01", task, "01") for task in ("rest", "resting", "motor")]
+    opt = Options(
+        rest_analysis=["ica", "fc"],
+        ica_blur=5,
+        fc_atlas=["two parcels.nii.gz"],
+        glm_ortvec=["motion", "motion_deriv"],
+        run_glm=False,
+        censor_motion=0.4,
+        device="cpu",
+    )
+    script = _stage_rest(build_plan(Subject("X", [Session("01", runs)]), opt))
+    assert "motor" not in script
+    assert script.count("ffs_ica ") == script.count("ffs_fc ") == 2
+    assert script.count("-do_blur 5") == 2
+    assert "-atlas 'two parcels.nii.gz'" in script
+    assert "-censor stage12.censor.task-rest.1D" in script
+    assert "motion_deriv:deriv 1" in script
+    subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+
+def test_selection_reuses_timing_and_never_reads_pending_pcs(tmp_path, monkeypatch):
+    from fastfuncstuff.autoproc import figure, report
+    from fastfuncstuff.autoproc.bids import scan_subject
+    from fastfuncstuff.autoproc.glm import spec_path, write_design_specs
+    from fastfuncstuff.cli.design_spec import resolve_spec_timing
+
+    _bids_with_events(tmp_path)
+    opt = Options(denoise=True, hrfopt=True, glm_ortvec=["denoise"], device="cpu", go_to_anat=False)
+    plan = build_plan(scan_subject(tmp_path, "ME1"), opt)
+    script = write_script(plan, str(tmp_path), bids_root=str(tmp_path))
+    assert (
+        script.index("ffs_hrfopt " + chr(92))
+        < script.index("ffs_denoise " + chr(92))
+        < script.index("ffs_reml " + chr(92))
+    )
+    details = report.describe(plan, str(tmp_path), str(tmp_path))
+    assert "HRF cross-validation → denoise cross-validation" in figure.svg(details)
+    assert script.count('-hrfopt_prefix "stage11.hrfopt.task-floc.nii$GLM_FMT"') == 2
+    write_design_specs(plan, str(tmp_path), str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    st = resolve_spec_timing(spec_path("floc", opt), selection=True)
+    assert len(st.onset_files) == 2 and st.ortvec_run == []
+    with pytest.raises(FileNotFoundError):
+        resolve_spec_timing(spec_path("floc", opt))
+    plan.runs.pop()
+    script = write_script(plan, str(tmp_path), bids_root=str(tmp_path))
+    assert "skipping denoise" in script and "ffs_denoise " + chr(92) not in script
+
+
+def test_board_reports_the_emitted_echo_and_surface_pullbacks(tmp_path):
+    from xml.etree import ElementTree
+
+    from fastfuncstuff.autoproc import figure, report
+
+    subj = Subject("X", [Session("01", [_me_run("01", "foo", "1")])])
+    opt = Options(
+        go_to_anat=True,
+        anat_path="/data/sub-X_T1w.nii.gz",
+        acq_3d=True,
+        locomoco=True,
+        do_mni=True,
+        mni_template="template.nii.gz",
+        surface_target=["native"],
+        fs_subject="/fs/sub-X",
+        device="cpu",
+    )
+    plan = build_plan(subj, opt)
+    script = write_script(plan, "wd", bids_root=str(tmp_path)).replace("$FMT", opt.fmt)
+    details = report.describe(plan, str(tmp_path), "wd")
+    run = details["families"][0]["runs"][0]
+    assert run["surface_chain"] == list(reversed(run["transforms"]))[2:]
+    for i, chains in enumerate(run["echo_chains"], 1):
+        for name, target in [("ECHAIN", "volume"), ("SURFCHAIN", "surface")]:
+            files = " ".join(chains[target])
+            key = f"01:foo:1|{i}"
+            assert f'{name}[{key!r}]="{files}"' in script
+    board = ElementTree.fromstring(figure.svg(details))
+    assert "mni_nl → mni_lin → anat_lin" in "".join(board.itertext())
+    assert "VSCALE:1,1,4.71053:" in figure.page(details)
+
+
+def test_board_groups_shared_references_but_keeps_each_run_selectable(tmp_path):
+    from fastfuncstuff.autoproc import figure, report
+
+    runs = [_run("01", "foo", i) for i in ("1", "2", "3")]
+    maps = [
+        FmapGroup("01", "A", Path("/a.nii.gz"), {}, [("foo", "1")]),
+        FmapGroup("01", "B", Path("/b.nii.gz"), {}, [("foo", "2"), ("foo", "3")]),
+    ]
+    opt = Options(fmap_ref=["A"], xfmap_nonlin=True, go_to_anat=False, device="cpu")
+    plan = build_plan(Subject("X", [Session("01", runs, maps)]), opt)
+    details = report.describe(plan, str(tmp_path), "wd")
+    page = figure.page(details)
+    assert page.count('class="row"') == 2
+    assert page.count("<option>") == 3
+    assert "xfmap_nl → xfmap_lin → blip_half" in page
+    assert "Cortical ribbon" not in page

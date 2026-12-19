@@ -5667,10 +5667,7 @@ def _write_glm_qc(args, design_info: dict, data=None, device=None) -> None:
     ``data`` is the series the fit used, still resident as ``(x, y, z, time)``; the
     residual figures are skipped when the fit read it some other way.
     """
-    from typing import cast
-
-    import nibabel as nib
-
+    from fastfuncstuff.io.afni import load_nifti
     from fastfuncstuff.io.headers import read_brick_labels, read_brick_stataux
     from fastfuncstuff.qc import checks
     from fastfuncstuff.qc.record import QCRecord
@@ -5682,7 +5679,7 @@ def _write_glm_qc(args, design_info: dict, data=None, device=None) -> None:
     rec.info["bucket"] = buck
     kw: dict = {}
     if buck and ".nii" in buck:
-        img = cast("nib.Nifti1Image", nib.load(buck))  # stub gap: FileBasedImage
+        img = load_nifti(buck)
         labels = read_brick_labels(img)
         if len(img.shape) >= 4 and "Full_Fstat" in labels:
             stataux = read_brick_stataux(img)
@@ -5704,7 +5701,7 @@ def _write_glm_qc(args, design_info: dict, data=None, device=None) -> None:
         und = getattr(args, "qc_underlay", None)
         if und and kw:
             try:
-                uimg = cast("nib.Nifti1Image", nib.load(und))
+                uimg = load_nifti(und)
                 u = np.asanyarray(uimg.dataobj, dtype=np.float32)
                 u = u.reshape(u.shape[:3]) if u.ndim > 3 else u
                 kw.update(

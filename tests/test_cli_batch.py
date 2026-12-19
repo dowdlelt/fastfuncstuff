@@ -451,7 +451,7 @@ def test_emit_final_stage_is_batched():
 
 def test_emit_xrun_stage_is_batched():
     """stage06 writes two manifests in the run loop, then launches one
-    ffs_allineate and (with -xrun_nonlin) one ffs_formwarp for all runs."""
+    ffs_allineate and (with -xrun_nonlin) one ffs_optiwarp -force demons for all runs."""
     from fastfuncstuff.autoproc.emit import write_script
 
     s = write_script(
@@ -460,13 +460,15 @@ def test_emit_xrun_stage_is_batched():
     assert 'albatch="proc_sub-X_xrunbatch.txt"' in s
     assert 'fwbatch="proc_sub-X_xrunnlbatch.txt"' in s
     assert 'ffs_allineate -batch "$albatch"' in s
-    assert 'ffs_formwarp -batch "$fwbatch"' in s
+    assert 'ffs_optiwarp -force demons -batch "$fwbatch"' in s
     # The loop only appends; no per-run tool call survives in the stage.
     stage = s.split("stage06:")[1].split("# ====")[0]
-    assert "\n    ffs_allineate" not in stage and "\n    ffs_formwarp" not in stage
+    assert "\n    ffs_allineate" not in stage and "\n    ffs_optiwarp -force demons" not in stage
     # The linear batch must launch before the nonlinear one — its output is the
     # nonlinear source.
-    assert s.index('ffs_allineate -batch "$albatch"') < s.index('ffs_formwarp -batch "$fwbatch"')
+    assert s.index('ffs_allineate -batch "$albatch"') < s.index(
+        'ffs_optiwarp -force demons -batch "$fwbatch"'
+    )
 
 
 def test_emit_xses_stage_is_batched():
@@ -489,7 +491,7 @@ def test_emit_xses_stage_is_batched():
     s = write_script(plan, "wd", bids_root="/bids", script_stem="p")
     assert 'albatch="p_xsesbatch.txt"' in s and 'fwbatch="p_xsesnlbatch.txt"' in s
     assert 'ffs_allineate -batch "$albatch"' in s
-    assert 'ffs_formwarp -batch "$fwbatch"' in s
+    assert 'ffs_optiwarp -force demons -batch "$fwbatch"' in s
 
 
 def test_emit_single_session_writes_no_xses_batch():

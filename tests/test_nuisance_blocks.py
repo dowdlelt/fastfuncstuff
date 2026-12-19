@@ -908,3 +908,19 @@ def test_block_diagonal_assembly_applies_the_transform():
     d0 = np.array([0, 1, 3, 5, 7], dtype=np.float32)
     np.testing.assert_allclose(X[:5, 0], d0 - d0.mean(), atol=1e-6)
     assert np.all(X[5:, 0] == 0)
+
+
+def test_local_fit_does_not_pad_other_runs_before_block_diagonal():
+    rng = np.random.default_rng(42)
+    blocks = [
+        NuisanceBlock("motion", [rng.normal(size=(30, 6)), None], block_diagonal=True),
+        NuisanceBlock("motion", [None, rng.normal(size=(25, 6))], block_diagonal=True),
+        NuisanceBlock(
+            "noise", [rng.normal(size=(30, 2)), rng.normal(size=(25, 3))], block_diagonal=True
+        ),
+    ]
+    assembly = assemble_per_run_nuisance(blocks, [0, 30], 55, 1, CPU)
+    assert [x.shape[1] for x in assembly.per_run] == [10, 11]
+    assert [len(x) for x in assembly.per_run_column_names] == [10, 11]
+    design = torch.block_diag(*assembly.per_run)
+    assert torch.linalg.matrix_rank(design) == design.shape[1]

@@ -198,17 +198,36 @@ def orthogonalize_design(X: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
     X_orth : torch.Tensor
         Orthogonalized design matrix
     """
-    if Z.shape[1] == 0:
+    Q = nuisance_basis(Z)
+    if Q is None:
         return X
+    return X - Q @ plinalg.stable_mm(Q.T, X)
 
-    # Project out Z from X: X_orth = X - Z * (Z'Z)^-1 * Z'X
-    # Using QR for numerical stability
-    qr_device = cpu_if_mps(Z.device, "qr")
-    Q, _ = plinalg.qr(Z.to(qr_device))
-    Q = Q.to(Z.device)
-    X_orth = X - Q @ plinalg.stable_mm(Q.T, X)
 
-    return X_orth
+def drop_zero_columns(m: torch.Tensor) -> torch.Tensor:
+    """``m`` without its all-zero columns.
+
+    A concatenated multi-run nuisance matrix keeps a regressor that applies to only
+    some runs (its other rows are zero), but a column that is zero in *every* row
+    -- padding to the widest run, or a run-specific regressor after a split --
+    models nothing and only makes X'X singular.
+    """
+    return m[:, m.abs().sum(dim=0) > 1e-10]
+
+
+def nuisance_basis(Z: torch.Tensor) -> torch.Tensor | None:
+    """Orthonormal basis of ``Z``'s columns by QR, or None when ``Z`` spans nothing.
+
+    All-zero columns are dropped first: QR returns them as arbitrary unit vectors,
+    so a run zero-padded to the widest run's nuisance width would have a random
+    direction projected out of its task regressors (wrong betas, not just a lost
+    dof), as ``glm/xval.py:compute_qr_projectors`` already guards against.
+    """
+    Z = drop_zero_columns(Z)
+    if Z.shape[1] == 0:
+        return None
+    Q, _ = plinalg.qr(Z.to(cpu_if_mps(Z.device, "qr")))
+    return Q.to(Z.device)
 
 
 @torch.inference_mode()
@@ -684,6 +703,12 @@ def fit_glm(
 
     # Build full design matrices with polynomials and extra regressors
     full_designs = []
+    # All-zero nuisance columns: a run padded to the widest run's nuisance width,
+    # or a regressor whose rows all fall in another run of a split. They stay in
+    # place so every column index (task_indices, GLTs, column_sets) keeps its
+    # meaning, but they are fitted as absent: beta 0, not counted in the dof.
+    # Task columns are left alone -- 3dDeconvolve -allzero_OK counts those.
+    zero_nuisance_cols: list[int] = []
     for run_idx in range(n_runs):
         n_tp = design_2d[run_idx].shape[0]
 
@@ -703,6 +728,10 @@ def fit_glm(
         # Orthogonalize task design with respect to nuisance
         if nuisance.shape[1] > 0:
             full_design = orthogonalize_design(full_design, nuisance)
+
+        offset = sum(d.shape[1] for d in full_designs) + full_design.shape[1]
+        zero = torch.nonzero(nuisance.abs().sum(dim=0) <= 1e-10).flatten()
+        zero_nuisance_cols.extend((zero + offset).tolist())
 
         # Concatenate task + nuisance for final design matrix
         full_design = torch.cat([full_design, nuisance], dim=1)
@@ -758,6 +787,12 @@ def fit_glm(
 
     # Pre-compute matrices for statistics
     xtx = plinalg.stable_mm(design_concat.T, design_concat)
+    if zero_nuisance_cols:
+        # The column's row and column of X'X are exactly zero and so is its X'y:
+        # a unit diagonal makes X'X positive definite, leaves every other beta
+        # untouched and solves the column's own beta to exactly 0.
+        zi = torch.tensor(zero_nuisance_cols, device=xtx.device)
+        xtx[zi, zi] = 1.0
     # MPS lacks LAPACK; factor on CPU for these small square matrices.
     ld = _linalg_device(design_concat.device)
     xtx_ld = xtx.to(ld)
@@ -853,7 +888,7 @@ def fit_glm(
     # Also needed for F-stat when n_regressors == 1
     xtx_inv_full_diag = torch.diagonal(xtx_inv, dim1=0, dim2=1)
 
-    dof = design_concat.shape[0] - design_concat.shape[1]
+    dof = design_concat.shape[0] - design_concat.shape[1] + len(zero_nuisance_cols)
     if dof <= 0:
         warnings.warn(
             "Non-positive degrees of freedom detected in GLM fit; statistics may be invalid",

@@ -1844,23 +1844,25 @@ class _NormalOperator:
         # PE along y or x: fused active-span slab + hybrid CBLAS/banded penalty.
         self.slab = self.tdims[0] in (1, 2)
         if self.slab:
+            # Zeroed, not empty: the kernels read scratch outside the active spans with zero
+            # weight, and 0 * a stale NaN from a reused heap is NaN (EPYC bench, 12-17).
             self._slab_scratch = (
-                np.empty((nz, ny, nx), dt) if self.tdims[0] == 1 else np.empty((1, 1, 1), dt),
-                np.empty((nz, ny, nx), dt) if self.tdims[0] == 1 else np.empty((1, 1, 1), dt),
-                np.empty((nz, ky, kx), dt),
-                np.empty((nz, kx), dt),
-                np.empty((nz, nx), dt) if self.tdims[0] == 2 else np.empty((1, 1), dt),
-                np.empty((nz, nx), dt) if self.tdims[0] == 2 else np.empty((1, 1), dt),
-                np.empty((nz, nx), dt),
-                np.empty((nz, ky, kx), dt),
-                np.empty((kz, ky, kx), dt),
-                np.empty(kz, np.float64),
+                np.zeros((nz, ny, nx), dt) if self.tdims[0] == 1 else np.empty((1, 1, 1), dt),
+                np.zeros((nz, ny, nx), dt) if self.tdims[0] == 1 else np.empty((1, 1, 1), dt),
+                np.zeros((nz, ky, kx), dt),
+                np.zeros((nz, kx), dt),
+                np.zeros((nz, nx), dt) if self.tdims[0] == 2 else np.empty((1, 1), dt),
+                np.zeros((nz, nx), dt) if self.tdims[0] == 2 else np.empty((1, 1), dt),
+                np.zeros((nz, nx), dt),
+                np.zeros((nz, ky, kx), dt),
+                np.zeros((kz, ky, kx), dt),
+                np.zeros(kz, np.float64),
             )
             self.slab_bufs = (
-                np.empty((nz, ky, kx), dt),
-                np.empty((nz, ny, kx), dt),
-                np.empty((nz, ny, kx), dt),
-                np.empty((nz, ky, kx), dt),
+                np.zeros((nz, ky, kx), dt),
+                np.zeros((nz, ny, kx), dt),
+                np.zeros((nz, ny, kx), dt),
+                np.zeros((nz, ky, kx), dt),
             )
             if self.penalty is not None:
                 kz_m = np.ascontiguousarray(self.penalty.kz.numpy().astype(dt))

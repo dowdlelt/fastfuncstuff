@@ -36,7 +36,24 @@ def spec_path(task: str, opt=None) -> str:
     tag = ""
     if opt is not None and opt.event_filters.get(task) and opt.glm_label:
         tag = f"{opt.glm_label}."
+    if opt:
+        if opt.micare:
+            tag += f"micare_{opt.micare_mode}."
+        if opt.denoise:
+            tag += "denoise."
     return f"stage{STAGE_NUMBERS['design']:02d}.design.{tag}task-{task}.toml"
+
+
+def rest_target(opt, runs):
+    """Match original task entities even when the scanner split a task by acquisition."""
+    from .bids import parse_entities
+
+    names = {name.removeprefix("task-").casefold() for name in opt.rest_tasks}
+    return bool(opt.rest_analysis) and any(
+        p.bold.task.casefold() in names
+        or parse_entities(p.bold.mag_path.name).get("task", "").casefold() in names
+        for p in runs
+    )
 
 
 def runs_by_task(plan: Plan) -> dict[str, list[PlanRun]]:
@@ -230,7 +247,7 @@ def cut_event_warnings(task: str, runs_events: list, opt) -> list[str]:
     return out
 
 
-def nuisance_specs(task: str, opt) -> tuple[list, list[str]]:
+def nuisance_specs(task: str, opt, runs=None) -> tuple[list, list[str]]:
     """``([NuisanceSpec], [skipped_name])`` for the named sources in
     ``opt.glm_ortvec``. A source whose ``requires`` option is off is skipped —
     asking for locomoco PCs without locomoco should not produce a glob that
@@ -239,10 +256,34 @@ def nuisance_specs(task: str, opt) -> tuple[list, list[str]]:
 
     out, skipped = [], []
     for name in opt.glm_ortvec:
+        if name == "denoise" and runs is not None and len(runs) < 2:
+            skipped.append(name)
+            continue
         entry = config.GLM_ORTVEC[name]
         req = entry.get("requires")
         if req and not getattr(opt, req, False):
             skipped.append(name)
+            continue
+        if runs is not None:
+            # Session-local run numbers can repeat, and task-A* also matches
+            # task-AB. Pin each file to the actual concatenation order.
+            from fastfuncstuff.autoproc.emit import _frag
+
+            for i, pr in enumerate(runs, 1):
+                if name == "micare" and not pr.bold.is_multiecho:
+                    continue
+                if name == "denoise":
+                    filename = entry["pattern"].format(task=task).replace("*", f"{i:02d}")
+                else:
+                    filename = entry["pattern"].replace("*task-{task}*", _frag(pr))
+                out.append(
+                    NuisanceSpec(
+                        label=name,
+                        scope=f"run:{i}",
+                        file=filename,
+                        transform=entry.get("transform", "none"),
+                    )
+                )
             continue
         out.append(
             NuisanceSpec(
@@ -304,7 +345,7 @@ def _n_timepoints(pr: PlanRun, opt) -> int:
     return min(n_tp, cut) if cut is not None else n_tp
 
 
-def _kept_status(dest: Path, task: str, opt) -> str:
+def _kept_status(dest: Path, task: str, opt, runs) -> str:
     """Status for a TOML left in place: a warning when it is not what was asked for."""
     from fastfuncstuff.design.spec import load_spec, parse_contrasts_text
 
@@ -313,6 +354,8 @@ def _kept_status(dest: Path, task: str, opt) -> str:
     except (OSError, ValueError):
         return "kept"
     problems = []
+    if kept.nuisance != nuisance_specs(task, opt, runs)[0]:
+        problems.append("its nuisance regressors differ from the requested model")
     requested = opt.event_filters.get(task, [])
     if [f.describe() for f in kept.meta.event_filters] != [f.describe() for f in requested]:
         problems.append("its event_filters differ from the ones requested")
@@ -391,7 +434,7 @@ def write_design_specs(
     re-generating the script is routine, and silently discarding an edited model
     would be the worst bug this tool could have.
     """
-    from fastfuncstuff.autoproc.emit import _frag
+    from fastfuncstuff.autoproc.emit import model_input
     from fastfuncstuff.design.spec import build_stub_spec, load_spec, write_spec
 
     opt = plan.options
@@ -420,7 +463,7 @@ def write_design_specs(
             continue
 
         if dest.exists() and not opt.glm_spec_overwrite:
-            rows.append((task, str(dest), _kept_status(dest, task, opt)))
+            rows.append((task, str(dest), _kept_status(dest, task, opt, prs)))
             continue
 
         # Scan the copies under work_dir, but record the work-dir-relative name:
@@ -438,13 +481,13 @@ def write_design_specs(
         # -TR wins over the sidecar: for a 3D acquisition the header value is the
         # per-partition time, and the design must be sampled at the volume TR.
         trs = {opt.tr} if opt.tr is not None else {pr.bold.tr for pr in prs if pr.bold.tr}
-        nuisance, _skipped = nuisance_specs(task, opt)
+        nuisance, _skipped = nuisance_specs(task, opt, prs)
         stim_vecs = stim_vec_specs(task, opt)
         event_cols, _warn = resolve_event_cols(task, scan_paths, opt)
         round_onset, round_duration = round_modes(task, opt)
         try:
             spec, notes = build_stub_spec(
-                [Path(f"stage10.final.{_frag(pr)}.nii{opt.final_fmt}") for pr in prs],
+                [Path(model_input(pr, opt, opt.final_fmt)) for pr in prs],
                 scan_paths,
                 tr=trs.pop() if len(trs) == 1 else None,
                 n_timepoints_per_run=[_n_timepoints(pr, opt) for pr in prs],
