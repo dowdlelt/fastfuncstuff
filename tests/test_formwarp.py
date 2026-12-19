@@ -211,10 +211,14 @@ def test_formwarp_exhaustion_returns_best_not_last():
 
 
 def test_formwarp_noxdis_zeros_x_component():
-    """With NO_X_DISP set, every emitted warp has a zero X component."""
+    """With NO_X_DISP set, every emitted warp has a zero X component -- the inverse halves
+    and the composed totals too, which are what the saved warp and the warped image are
+    made of. The mismatch is diagonal, so an unrestricted update does carry X: under the
+    ITK compose rule the update was composed onto the inverses before the flags applied,
+    and a y-only distortion fit of an EPI leaked up to 3 mm along x and z."""
     nz, ny, nx = 20, 22, 24
     fixed = _blobs(nz, ny, nx)
-    moving = _blobs(nz, ny, nx, shift=(0.0, 2.0, 0.0))
+    moving = _blobs(nz, ny, nx, shift=(1.5, 2.0, 1.5))
 
     cfg = SynConfig(
         metric="cc",
@@ -229,8 +233,8 @@ def test_formwarp_noxdis_zeros_x_component():
     res = formwarp(fixed, moving, config=cfg, device=DEVICE)
 
     # Half-warps are pure SyN intermediates: their X component must be exactly zero.
-    assert res.fixed_to_mid[0].abs().max().item() == 0.0
-    assert res.moving_to_mid[0].abs().max().item() == 0.0
+    for name in ("fixed_to_mid", "moving_to_mid", "mid_to_fixed", "mid_to_moving", "fwd", "inv"):
+        assert getattr(res, name)[0].abs().max().item() == 0.0, name
     # The Y half-warp should carry real deformation (the mismatch was along Y).
     assert res.moving_to_mid[1].abs().max().item() > 0.1
 

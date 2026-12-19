@@ -2795,3 +2795,102 @@ def test_explicit_cobyqa_recovers_full_grid_shift(monkeypatch):
     expected = torch.eye(4)
     expected[0, 3] = 1
     torch.testing.assert_close(matrix, expected, atol=0.03, rtol=0)
+
+
+def test_sampled_cost_frees_its_volumes_without_garbage_collection():
+    """A closure that named itself kept every stage's source alive until a full
+    collection: ~0.35 GB per fit, which filled a 36 GB Mac under parallel runs."""
+    import gc
+    import weakref
+
+    import fastfuncstuff.processing.allineate as al
+
+    base = torch.rand(16, 16, 16, generator=torch.Generator().manual_seed(1))
+    source = base.clone()
+    dims = (1.0, 1.0, 1.0)
+    ctx = CostContext(name="lpc", blokrad_mm=5.0)
+    sample = al._build_sample_set(base, None, dims, 1.0, ctx.bloktype, DEV)
+    cost = al._batched_sampled_cost(
+        source, sample.points_xyz, base.reshape(-1)[sample.idx_flat], sample.weight_s,
+        sample.blokset(5.0, DEV), ctx,
+    )  # fmt: skip
+    with torch.no_grad():
+        cost(torch.eye(4).repeat(3, 1, 1))
+    ref = weakref.ref(source)
+    gc.disable()
+    try:
+        del source, cost
+        assert ref() is None
+    finally:
+        gc.enable()
+
+
+@pytest.mark.parametrize("source_mm", [1, 2])
+def test_native_sampling_holds_a_start_that_is_already_right(source_mm):
+    """Whole-voxel offsets pass noise through and the offsets between average it, and the
+    cost rewards the smoother ones: started at the truth, the fit walks off. Points spread
+    within their voxels, read from the source's own grid, leave it where it was."""
+    import fastfuncstuff.processing.allineate as al
+
+    g = torch.Generator().manual_seed(1)
+    n = 48
+    tissue = al._separable_smooth_3d(torch.randn(n, n, n, generator=g), 2.0)
+    tissue = tissue / tissue.std() + 5
+    base = tissue + 0.5 * torch.randn(n, n, n, generator=g)
+    affine = np.eye(4)
+    if source_mm == 2:
+        tissue = tissue.unfold(0, 2, 2).unfold(1, 2, 2).unfold(2, 2, 2).mean((-1, -2, -3))
+        affine = np.diag([2.0, 2.0, 2.0, 1.0])
+        affine[:3, 3] = 0.5
+    source = tissue + 0.5 * torch.randn(tissue.shape, generator=g)
+
+    def walked(mode):
+        cfg = AffineAlignConfig(
+            device="cpu", dof="rigid", cost="lpa", cmass=False, twopass=False, verb=0,
+            powell_maxfev=0, autoweight=False, source_sampling=mode,
+        )  # fmt: skip
+        with torch.enable_grad():
+            m, _ = al.allineate(base, source, cfg, {"affine": np.eye(4)}, {"affine": affine})
+        centre = np.array([n / 2, n / 2, n / 2, 1.0])
+        return np.abs((affine @ m.double().numpy() @ centre - centre)[:3]).mean()
+
+    native, resampled = walked("native"), walked("resampled")
+    assert native < 0.05
+    assert resampled > 0.08  # the bias this option exists for
+
+
+@pytest.mark.parametrize(
+    ("mode", "degrees", "native"),
+    [("native", 12.0, True), ("auto", 1.0, True), ("auto", 12.0, False), ("resampled", 1.0, False)],
+)
+def test_auto_sampling_reads_native_voxels_only_near_the_grid(monkeypatch, mode, degrees, native):
+    """The grid bias is gone once the fit is a few degrees off the grid, and there native
+    sampling only adds an interpolation of the base."""
+    import fastfuncstuff.processing.allineate as al
+
+    g = torch.Generator().manual_seed(2)
+    base = torch.rand(24, 24, 24, generator=g)
+    source, own = base.clone(), torch.rand(12, 12, 12, generator=g)
+    cfg = AffineAlignConfig(
+        device="cpu", dof="rigid", cost="lpa", cmass=False, twopass=False, optimizer="cmaes",
+        adam_iters_1x=2, powell_maxfev=0, verb=0, source_sampling=mode,
+    )  # fmt: skip
+    ctx = CostContext(name="lpa", blokrad_mm=5.0)
+    if mode != "resampled":
+        ctx.native, ctx.native_from_opt = own, torch.eye(4)
+    dims = (1.0, 1.0, 1.0)
+    sample = al._build_sample_set(base, None, dims, 1.0, ctx.bloktype, DEV)
+    sampled = []
+
+    def record(moving, *args):
+        sampled.append(moving is own)
+        return lambda m: m[:, 0, 3]
+
+    monkeypatch.setattr(al, "_batched_sampled_cost", record)
+    start = al._identity_physical()
+    start[3] = degrees
+    al._refine_progressive(
+        base, source, None, [start], cfg, ctx, dims, _compute_param_bounds(base.shape), DEV,
+        verb=0, sample=sample, skip_blur=True,
+    )  # fmt: skip
+    assert sampled == [native]

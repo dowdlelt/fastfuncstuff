@@ -124,7 +124,9 @@ class SynConfig:
 
     metric: str = "cc"
     """Image metric: 'cc' (neighborhood cross-correlation, the ANTs SyN default),
-    'lpa'/'lpc' (the project's local Pearson costs, for similar / cross contrast),
+    'lpa'/'lpc' (the project's local Pearson costs; lpc is NOT the cross-contrast choice
+    for a free warp -- it bends the brain outline, 22-30 mm on synthetic identity pairs;
+    use 'ngf' or 'mind'),
     'pearson' (global), or 'mse' (squared difference, same-modality sanity)."""
 
     cc_radius: int = 4
@@ -1855,6 +1857,15 @@ def _syn_level(
         if guard is not None:
             ufx, ufy, ufz = _apply_void_guard(ufx, ufy, ufz, guard, config.void_guard)
             umx, umy, umz = _apply_void_guard(umx, umy, umz, guard, config.void_guard)
+
+        # A locked axis is locked in the update itself. Zeroing only the forward halves
+        # afterwards leaves the compose rule's inverses -- which the update is composed
+        # onto, and which the saved warp and the warped image are made of -- free to move
+        # along it (a y-only EPI fit leaked 3 mm along x and z). A restricted update stays
+        # restricted through composing, smoothing and inverting.
+        if flags:
+            ufx, ufy, ufz = _apply_axis_flags(ufx, ufy, ufz, flags)
+            umx, umy, umz = _apply_axis_flags(umx, umy, umz, flags)
 
         # Normalize the update so the largest displacement step is grad_step.
         # sqrt after max: one scalar instead of a volume, and bit-identical

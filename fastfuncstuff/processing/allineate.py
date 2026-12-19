@@ -108,6 +108,19 @@ class AffineAlignConfig:
     bloktype: str = "tohd"  # "tohd" (AFNI default), "rhdd", or "cube"
     blokrad: float | None = None
     ppow: float = 1.0  # |z| emphasis exponent (AFNI AFNI_LPC_POWER)
+    # What signed lpc does with bloks on the brain outline, which correlate POSITIVELY
+    # at the right pose whatever the tissue contrast (see _lpc_edge_adjust): "keep"
+    # (AFNI), "drop" them, "flip" their sign so outline and tissue agree, or
+    # "flipdrop" (flip on the work-grid rungs, drop on the final base-grid rung).
+    lpc_edge: str = "keep"
+    # The -ov overlap term on a partial-FoV source: "keep" (AFNI) or "off". The term
+    # assumes the true pose covers >= 99.5% of the smaller automask, which a slab
+    # does not (see _prepare_grid).
+    ov_partial: str = "keep"
+    # What the sharp refinement samples: the source resampled onto the base grid
+    # ("resampled", as AFNI), its own voxels ("native"), or its own only when the fit
+    # enters that stage nearly aligned with the grid ("auto"); see _stage_cost.
+    source_sampling: str = "resampled"
 
     # Overlap penalty weight (AFNI lpc+/lpa+ "ov"). 0 = off (default). When > 0,
     # a differentiable (max(0, 9.95-10*overlap))**2 term is subtracted from the
@@ -199,6 +212,9 @@ class AffineAlignConfig:
     # start the start costs passed over, each with its own footprint, and the better on
     # one yardstick kept. Costs a second fit only when the first failed.
     start_rescue: bool = True
+    # Refit once with the coarse range and bounds widened 1.5x (-hugerange) when the
+    # kept fit has a rotation pinned at the bound.
+    widen_at_bound: bool = False
     # Starting transform, as an .aff12.1D would hold it: 4x4, base->source, AFNI
     # DICOM mm. Baked into the pre-resample exactly where the header grid map
     # goes, so the optimiser starts from it and searches only a residual -- the
@@ -744,6 +760,17 @@ class CostContext:
     # over every match point is what makes the combined costs slow (measured
     # fwd+bwd at 11 trials: 95 ms/iteration on 896k points, 12 ms on 100k).
     micho_npts: int = 100_000
+    # -lpc_edge: the mode, and each optimisation-grid voxel's distance (mm) to the edge
+    # of the base's brain weight; None when the mode is keep.
+    lpc_edge: str = "keep"
+    edge_mm: Tensor | None = None
+    # The same for the source's own mask (src_cov), for stages that hold the source's
+    # points fixed (a slab under -cost auto): there the outline is the source's.
+    src_edge_mm: Tensor | None = None
+    # -source_sampling native: the source as acquired, and the matrix taking an
+    # optimisation-grid voxel to its voxels.
+    native: Tensor | None = None
+    native_from_opt: Tensor | None = None
     _micho_idx: dict = None  # type: ignore[assignment]
     _blok_cache: dict = None  # type: ignore[assignment]
     _ov_points: tuple[Tensor, Tensor] | None = None
@@ -1743,6 +1770,7 @@ def _coarse_search_joint(
     source_blur = _separable_smooth_3d(source_opt, sigma)
     base_pts = base_blur.reshape(-1)[idx_c]
     blokset_c = assign_bloks_points(coords_mm, ctx.bloktype, blokrad_c, device=device)
+    base_pts, blokset_c = _lpc_edge_adjust(ctx, pts_xyz, base_pts, blokset_c)
 
     # The coarse pass always interpolates linearly, whatever -interp asks for.
     # It ranks seeds on a 2-voxel-blurred volume at 40k subsampled points, where
@@ -2278,12 +2306,64 @@ def _refine_adam_normalized(
     return best_phys, best_cost_t.item()
 
 
-def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset, ctx: CostContext):
+_EDGE_BLOK_FRAC = 0.3
+
+
+def _lpc_edge_adjust(
+    ctx: CostContext, points_xyz: Tensor, base_pts: Tensor, blokset: BlokSet
+) -> tuple[Tensor, BlokSet]:
+    """Apply -lpc_edge to the bloks that sit on the brain outline.
+
+    At the right pose an EPI and its T1 correlate negatively inside the brain and
+    POSITIVELY across its outline (both bright inside, dark outside): measured on three
+    real pairs with a stripped T1, edge bloks +0.39..+0.43 against interior
+    -0.27..-0.42. Signed lpc sums the two, so the outline cancels part of the tissue
+    signal, and with noise all of it (synthetic EPI at noise 0.08: net +0.02 at the
+    truth). A blok is an edge blok when over ``_EDGE_BLOK_FRAC`` of its points lie within
+    a blok radius of the weight's edge. Negating the base within a blok flips its r
+    exactly, so "flip" needs no kernel of its own; "drop" excludes the blok."""
+    if ctx.name != "lpc" or ctx.lpc_edge == "keep" or ctx.edge_mm is None:
+        return base_pts, blokset
+    d = ctx.edge_mm.to(points_xyz.device)
+    nz, ny, nx = d.shape
+    ijk = points_xyz.round().long()
+    x, y, z = ijk[:, 0].clamp(0, nx - 1), ijk[:, 1].clamp(0, ny - 1), ijk[:, 2].clamp(0, nz - 1)
+    near = (d[z, y, x] < blokset.blokrad).to(torch.float32)
+    idx = blokset.index.to(points_xyz.device)
+    valid = idx >= 0
+    safe = idx.clamp(min=0)
+    n = torch.zeros(blokset.nblok, device=idx.device).index_add_(
+        0, safe[valid], torch.ones_like(near[valid])
+    )
+    e = torch.zeros(blokset.nblok, device=idx.device).index_add_(0, safe[valid], near[valid])
+    edge_pt = valid & ((e / n.clamp(min=1.0))[safe] > _EDGE_BLOK_FRAC)
+    if ctx.lpc_edge in ("flip", "flipdrop"):
+        return torch.where(edge_pt.to(base_pts.device), -base_pts, base_pts), blokset
+    n_dropped = int(torch.unique(idx[edge_pt]).numel())
+    return base_pts, replace(
+        blokset,
+        index=torch.where(edge_pt, -1, idx).to(blokset.index.device),
+        n_populated=max(0, blokset.n_populated - n_dropped),
+    )
+
+
+def _batched_sampled_cost(
+    source_stage,
+    points_xyz,
+    base_pts,
+    weight_s,
+    blokset,
+    ctx: CostContext,
+    to_stage: Tensor | None = None,
+):
     """Build a batched blok cost: (T,4,4) matrices -> (T,) costs (higher better).
 
     Scores T independent transforms against one shared base/point/blok set in a
     single set of kernels — the GPU does T× the work per launch, which is what
     lifts utilisation out of the launch-bound regime.
+
+    ``to_stage`` takes the matrices' target voxels to ``source_stage``'s, when the
+    volume sampled is not on the optimisation grid.
     """
     is_lpc = ctx.name == "lpc"
     pearson_base = prepare_local_pearson_batched(base_pts, weight_s, blokset)
@@ -2324,6 +2404,29 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
     # Available memory and point geometry are stable within one refinement stage.
     candidate_batch_steps: dict[int, int] = {}
 
+    def onto_stage(matrices: Tensor) -> Tensor:
+        return matrices if to_stage is None else to_stage.to(matrices) @ matrices
+
+    # Separate from fn so that fn never names itself: a self-recursive closure is a
+    # reference cycle, and this one held every stage's volumes until a full garbage
+    # collection (0.35 GB per fit on a 3 mm EPI; parallel benches filled a 36 GB Mac).
+    def score(matrices: Tensor) -> Tensor:
+        warped = sample_affine_at_points_batched(
+            source_stage,
+            onto_stage(matrices),
+            points_xyz,
+            zero_outside=True,
+            interp=ctx.interp,
+            fused_cpu=fused_cpu,
+        )  # (T, M)
+        val = local_pearson_value_batched_prepared(pearson_base, warped, ctx.ppow)  # (T,)
+        c = (-val) if is_lpc else val.abs()
+        if ctx.micho is not None:
+            c = c + _micho_terms(ctx, base_pts, warped, weight_s, prepared=micho_prep)
+        if ctx.ov_weight > 0.0 and ctx.src_cov is not None:
+            c = c - ctx.ov_weight * _overlap_penalty(ctx, matrices)
+        return c
+
     def fn(matrices: Tensor) -> Tensor:
         no_grad = not (
             torch.is_grad_enabled() and (matrices.requires_grad or source_stage.requires_grad)
@@ -2346,7 +2449,7 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
             ) = pearson_base.cpu_csr
             val = affine_sample_local_pearson_cpu(
                 source_stage,
-                matrices,
+                onto_stage(matrices),
                 cpu_direct_pts,
                 w_np,
                 wb_np,
@@ -2376,7 +2479,7 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
                     jj_np, wx0_np, wx1_np, nww_f, xc1_norm_np, _good_np = micho_prep.cpu_pack
                     xyc_np, yc_np, live_np = affine_sample_joint_hist_cpu(
                         source_stage,
-                        matrices,
+                        onto_stage(matrices),
                         cpu_micho_pts,
                         jj_np,
                         wx0_np,
@@ -2416,24 +2519,9 @@ def _batched_sampled_cost(source_stage, points_xyz, base_pts, weight_s, blokset,
                 candidate_batch_steps[n_candidates] = step
             if step < matrices.shape[0]:
                 return torch.cat(
-                    [fn(matrices[s : s + step]) for s in range(0, matrices.shape[0], step)]
+                    [score(matrices[s : s + step]) for s in range(0, matrices.shape[0], step)]
                 )
-
-        warped = sample_affine_at_points_batched(
-            source_stage,
-            matrices,
-            points_xyz,
-            zero_outside=True,
-            interp=ctx.interp,
-            fused_cpu=fused_cpu,
-        )  # (T, M)
-        val = local_pearson_value_batched_prepared(pearson_base, warped, ctx.ppow)  # (T,)
-        c = (-val) if is_lpc else val.abs()
-        if ctx.micho is not None:
-            c = c + _micho_terms(ctx, base_pts, warped, weight_s, prepared=micho_prep)
-        if ctx.ov_weight > 0.0 and ctx.src_cov is not None:
-            c = c - ctx.ov_weight * _overlap_penalty(ctx, matrices)
-        return c
+        return score(matrices)
 
     def grad_batch_limit() -> int:
         """Trials whose *backward* graphs fit at once (see _refine_adam_batched)."""
@@ -3384,6 +3472,17 @@ def _blur_rel_tol() -> float:
     return float(os.environ.get("FFS_ALLINEATE_BLUR_RTOL", "1e-3"))
 
 
+# Rotation (degrees) off the base grid under which -source_sampling auto reads the source's
+# own voxels.
+_GRID_ALIGNED_DEG = 7.0
+
+
+def _voxel_jitter(points_xyz: Tensor) -> Tensor:
+    """Fixed uniform offsets within +-half a voxel, one per point."""
+    g = torch.Generator(device="cpu").manual_seed(0x0A11)
+    return (torch.rand(points_xyz.shape, generator=g) - 0.5).to(points_xyz)
+
+
 def _source_sampled_cost(
     cost: Callable[[Tensor], Tensor], voxdims: tuple[float, float, float], device: torch.device
 ) -> Callable[[Tensor], Tensor]:
@@ -3498,17 +3597,51 @@ def _refine_progressive(
             source, ctx.src_cov, voxdims, config.n_match, ctx.bloktype, device
         )
 
+    use_native = [ctx.native is not None]
+
+    def _pick_sampling(params):
+        # The grid bias needs the grids lined up, which is a matter of rotation: a few
+        # degrees spread the sub-voxel offsets across the head. Past that native gains
+        # nothing, and a little is lost to interpolating the base.
+        if config.source_sampling == "auto" and ctx.native is not None:
+            use_native[0] = float(np.linalg.norm(params[3:6])) < _GRID_ALIGNED_DEG
+
+    if trials:
+        _pick_sampling(trials[0][1])
+
     def _stage_cost(fixed, moving, radius, samp, stage_ctx):
+        # A volume sampled at a whole-voxel offset passes its noise through, and between
+        # voxels averages it; a smoother source correlates better, so the cost favours
+        # the half-voxel offsets around wherever the two grids line up, which is where
+        # a fit with good headers starts. Two T1s 0.5 degrees apart ended 0.2-0.6 mm
+        # off, 5 degrees apart 0.02 mm (synthbench, 2026-12-18). So under
+        # -source_sampling native the points are spread within their voxels, which
+        # meets every offset at any pose, and the source's own voxels are read rather
+        # than a copy already resampled (and so already half smoothed) onto the base.
+        native = ctx.native if moving is source and use_native[0] else None
+        xyz, to_stage = samp.points_xyz, None
         if samp is reverse:
             fixed, moving = moving, fixed
-        cost = _batched_sampled_cost(
-            moving,
-            samp.points_xyz,
-            fixed.reshape(-1)[samp.idx_flat],
-            samp.weight_s,
-            samp.blokset(radius, device),
-            stage_ctx,
-        )
+        pts, bs = fixed.reshape(-1)[samp.idx_flat], samp.blokset(radius, device)
+        if native is not None:
+            xyz = xyz + _voxel_jitter(xyz)
+            here = torch.eye(4, device=xyz.device)
+            if samp is reverse:
+                fixed, here = native, ctx.native_from_opt
+            else:
+                moving, to_stage = native, ctx.native_from_opt
+            pts = sample_affine_at_points_batched(
+                fixed, here[None].to(xyz), xyz, zero_outside=True, interp="linear"
+            )[0]
+        if samp is reverse:
+            # The slab's own points are fixed here, so its outline is the one that
+            # correlates positively. Skipping this left -lpc_edge off on exactly the
+            # final rung a slab is refined on (synthbench MSC06: 1.05 mm vs 0.19 mm).
+            src_ctx = replace(stage_ctx, edge_mm=stage_ctx.src_edge_mm)
+            pts, bs = _lpc_edge_adjust(src_ctx, samp.points_xyz, pts, bs)
+        else:
+            pts, bs = _lpc_edge_adjust(stage_ctx, samp.points_xyz, pts, bs)
+        cost = _batched_sampled_cost(moving, xyz, pts, samp.weight_s, bs, stage_ctx, to_stage)
         return _source_sampled_cost(cost, voxdims, device) if samp is reverse else cost
 
     if reverse is not None:
@@ -3678,6 +3811,8 @@ def _refine_progressive(
             cma_state.clear()
         if not trials:
             continue
+        if sigma_vox == 0.0:
+            _pick_sampling(trials[0][1])  # after the blurred stage has moved them
         if sigma_vox > 0.0:
             base_s = _separable_smooth_3d(base, sigma_vox)
             source_s = _separable_smooth_3d(source, sigma_vox)
@@ -4287,6 +4422,19 @@ def _prepare_grid(
         from .cost_blok import auto_blok_radius
 
         blokrad_mm = auto_blok_radius(voxdims, config.bloktype)
+    edge_mm = None
+    if config.lpc_edge != "keep" and cost_name in _BLOK_COSTS:
+        from scipy import ndimage as ndi
+
+        dom = brain_weight > 0
+        if crop_offset is not None:
+            x0, y0, z0 = (int(v) for v in crop_offset)
+            nz, ny, nx = base_opt.shape
+            dom = dom[z0 : z0 + nz, y0 : y0 + ny, x0 : x0 + nx]
+        dist = ndi.distance_transform_edt(
+            dom.cpu().numpy(), sampling=(voxdims[2], voxdims[1], voxdims[0])
+        )
+        edge_mm = torch.from_numpy(dist.astype(np.float32)).to(device)
     base_clip = source_clip = None
     # The lpc+/lpa+ combinations lean on the histogram functionals too, so they
     # need the same clip ranges the pure histogram costs get.
@@ -4301,7 +4449,7 @@ def _prepare_grid(
     # true alignment, breaking AFNI's 9.95/10 calibration). ``base_dom`` is the
     # base brain domain; ``ov_denom`` mirrors AFNI's MIN(nbsmask, najmask) so a
     # source brain smaller than the base can still reach overlap ~1.
-    src_cov = base_dom = None
+    src_cov = base_dom = src_edge_mm = None
     ov_denom = 1.0
     small_source = False
     if config.ov > 0.0:
@@ -4312,6 +4460,45 @@ def _prepare_grid(
         # Prefer the usual base weights for comparable supports. A much smaller
         # acquired slab can move right out of the initial match domain.
         small_source = source_validity is not None and 0 < ns < 0.6 * nb
+        if edge_mm is not None:
+            from scipy import ndimage as ndi
+
+            # A slab's cut faces are not an outline: the brain goes on past them in
+            # the base, so voxels outside the source's field of view count as inside.
+            dom_s = src_cov > 0
+            if source_validity is not None:
+                sv = source_validity
+                if crop_offset is not None:
+                    x0, y0, z0 = (int(v) for v in crop_offset)
+                    nz_, ny_, nx_ = base_opt.shape
+                    sv = sv[z0 : z0 + nz_, y0 : y0 + ny_, x0 : x0 + nx_]
+                dom_s = dom_s | ~sv.to(dom_s.device).bool()
+            src_edge_mm = torch.from_numpy(
+                ndi.distance_transform_edt(
+                    dom_s.cpu().numpy(), sampling=(voxdims[2], voxdims[1], voxdims[0])
+                ).astype(np.float32)
+            ).to(device)
+
+    # AFNI's (9.95 - 10 ov)^2 is zero only when the true pose covers >= 99.5% of the
+    # smaller automask. Measured at the TRUE pose on synthbench pairs: full FoV 0.996-
+    # 0.999, a 25% slab 0.92-0.97 (0.4 x penalty up to 0.22), a 40% slab against an
+    # unstripped T1 0.69-0.74 (2.6-3.6) -- while the whole lpc signal there is
+    # 0.1-0.4, so the term drags a slab off the right answer. Started at the truth,
+    # an ov fit walked 3.9 mm off a clean 25% slab.
+    ov_weight = config.ov
+    if (
+        ov_weight > 0.0
+        and config.ov_partial == "off"
+        and grid_matrix is not None
+        and base_header is not None
+        and source_header is not None
+        and _cmass_partial_normals(
+            base, source_native.shape, base_header["affine"], source_header["affine"], 0.5
+        )
+    ):
+        ov_weight = 0.0
+        if verb >= 1:
+            print("  Partial-FoV source: overlap term off (-ov_partial off)")
 
     ctx = CostContext(
         name=cost_name,
@@ -4325,13 +4512,25 @@ def _prepare_grid(
         ppow=config.ppow,
         base_clip=base_clip,
         source_clip=source_clip,
-        ov_weight=config.ov,
+        ov_weight=ov_weight,
         src_cov=src_cov,
         base_dom=base_dom,
         ov_denom=ov_denom,
         small_source=small_source,
         interp=config.interp,
+        lpc_edge=config.lpc_edge,
+        edge_mm=edge_mm,
+        src_edge_mm=src_edge_mm,
     )
+
+    if config.source_sampling != "resampled":
+        # A masked or multi-volume source has no single native counterpart.
+        if not config.source_automask and source_native.dim() == 3:
+            ctx.native = source_native.to(source_opt.dtype)
+            ctx.native_from_opt = align_matrix.clone()
+            if crop_offset is not None:
+                off = torch.as_tensor([float(v) for v in crop_offset]).to(align_matrix)
+                ctx.native_from_opt[:3, 3] += align_matrix[:3, :3] @ off
 
     # Stage 1: the optimiser starts from identity — the cmass/manual shift is
     # already folded into ``align_matrix`` (the source was resampled through it
@@ -4436,18 +4635,54 @@ def allineate(
     # The recorder is reached through a ContextVar rather than five more parameters,
     # so it is opened here and the whole alignment runs inside it.
     with _recording_movie(movie_recorder, _align_device(base, config)), _pivot_scope():
-        info: dict = {}
         saves = (save_automask_path, save_cmass_path, save_weight_path, save_cost_trace_path)
-        if config.cost.lower() == "auto":
-            matrix, warped, info, config = _auto_choose(
-                base, source, config, base_header, source_header, saves, info
+
+        def fit(cfg):
+            got: dict = {}
+            if cfg.cost.lower() == "auto":
+                m, w, got, cfg = _auto_choose(
+                    base, source, cfg, base_header, source_header, saves, got
+                )
+            else:
+                m, w = _align(base, source, cfg, base_header, source_header, *saves, got)
+            if not cfg.cost.lower().startswith("auto"):
+                m, w, got = _rescue_weak_start(
+                    base, source, cfg, base_header, source_header, m, w, got
+                )
+            return m, w, got, cfg
+
+        matrix, warped, info, used = fit(config)
+        if (
+            config.widen_at_bound
+            and info.get("rot_at_bound")
+            and config.twopass
+            and config.range_scale <= 1.0
+        ):
+            # A rotation pinned to the search bound is usually the bound, not an answer:
+            # a 45 degree start fails every time at +-30 and is found every time at
+            # +-45 (ffs_synthbench anat_rigid).
+            if config.verb >= 1:
+                print("  Rotation at the search bound: refitting with the range widened 1.5x")
+            wide = fit(replace(config, range_scale=config.range_scale * 1.5))
+            # Keep the refit only if it agrees better with the base. A pinned fit is not
+            # always wrong: on a noisy inverse-contrast EPI one candidate can pin while
+            # the kept fit is right (0.37 mm), and the wider search lost it (45 mm).
+            from .edge_agreement import edge_alignment
+
+            b = base.detach().float().cpu().numpy()
+            vox = _voxdims_from_header(base_header) if base_header is not None else (1.0, 1.0, 1.0)
+            old_e, new_e = (
+                edge_alignment(w.detach().float().cpu().numpy(), b, b != 0, vox)
+                for w in (warped, wide[1])
             )
-        else:
-            matrix, warped = _align(base, source, config, base_header, source_header, *saves, info)
-        if not config.cost.lower().startswith("auto"):
-            matrix, warped, info = _rescue_weak_start(
-                base, source, config, base_header, source_header, matrix, warped, info
-            )
+            if config.verb >= 1:
+                print(f"  Edge agreement: in range {old_e:.3f}, widened {new_e:.3f}")
+            if new_e == new_e and not (old_e >= new_e):
+                info.clear()
+                matrix, warped, info, used = wide
+            else:
+                wide[2].clear()
+        config = used
         dev = _align_device(base, config)
         if not _reanchor_wanted(config, info, base_header, source_header):
             info.clear()
@@ -4514,6 +4749,14 @@ def allineate(
         return matrix, warped
 
 
+# Source-corner distance under which auto's two lpc fits count as the same answer.
+_LPC_PAIR_AGREE_MM = 6.0
+# Source-corner distance from the headers within which a fit refined them, not walked off.
+_NEAR_HEADERS_MM = 6.0
+# Local |r| score above which a lpa fit that doubles lpc's is the answer outright.
+_LPA_DECISIVE = 0.5
+
+
 def _auto_choose(base, source, config, base_header, source_header, saves, info):
     """-cost auto: fit lpc and lpa, keep the header pose as a third candidate, and choose
     by sign-free edge agreement with the base.
@@ -4562,14 +4805,75 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
     for _, _, w, _, _ in cands:
         e = edge_alignment(w.detach().float().cpu().numpy(), b, b != 0, vox)
         scores.append(e if e == e else -np.inf)
-    k = int(np.argmax(scores))
-    if not np.isfinite(scores[k]):
+    # A same-contrast pair reads lpa 1.0-1.9 at its fit and lpc 0.06 at most; on EPI -> T1
+    # the two are within a factor of two whenever lpa passes 0.3 (493 synthbench cases).
+    # So a strong, lone lpa needs no vote, and edges can lose it: on two stripped heads the
+    # untouched headers, 24-32 mm off, outscored lpa fits at 0.04-0.07 mm.
+    own_lpc, own_lpa = info.get("own_signed") or 0.0, info2.get("own_signed") or 0.0
+    lpa_decides = (
+        config.lpc_edge == "flipdrop" and own_lpa > _LPA_DECISIVE and own_lpa > 2.0 * own_lpc
+    )
+    if (
+        config.lpc_edge == "flipdrop"
+        and not lpa_decides
+        and np.isfinite(scores[0])
+        and scores[1] > scores[0]
+    ):
+        # flipdrop's drop polish can walk off on an EPI as flat as real ones, and the
+        # sign is that lpa outscores it on edges. Only then is lpc fitted with the outline
+        # flipped throughout (robust, less precise) as a further candidate. Fitting it
+        # always and taking the argmax broke 12/60 strong-contrast cases, because edge
+        # agreement prefers flip's 0.5 mm to flipdrop's 0.1; this way none broke, and on
+        # calibrated heads the 40 mm worst became 2.5 (synthbench, 2026-12-17).
+        flip_cfg = replace(lpc_cfg, lpc_edge="flip")
+        info3: dict = {"reuse_coarse": coarse}
+        if verb >= 1:
+            print("  -cost auto: lpa beat the flipdrop lpc on edges; fitting lpc flipped")
+        m3, w3 = _align(
+            base, source, flip_cfg, base_header, source_header, None, None, None, None, info3
+        )
+        m3, w3, info3 = _rescue_weak_start(
+            base, source, flip_cfg, base_header, source_header, m3, w3, info3
+        )
+        cands.append(("lpc-flip", m3, w3, info3, flip_cfg))
+        e = edge_alignment(w3.detach().float().cpu().numpy(), b, b != 0, vox)
+        scores.append(e if e == e else -np.inf)
+        # Two lpc fits under different outline rules that land together found tissue, not
+        # a runaway, and then lpa's win is edge agreement's slab bias: it threw away lpc
+        # fits 0.14 mm off for lpa ones 1.4-23 mm off. Right lpc fits sat within 2.6 mm of
+        # each other, wrong ones 15 mm or more apart, so the tolerance is not delicate
+        # (same-contrast pairs, whose lpc fits can fail 5 mm apart, were settled above).
+        gap = _corner_motion_mm(m1.cpu(), m3.cpu(), tuple(source.shape), vox)
+        if gap < _LPC_PAIR_AGREE_MM and np.isfinite(max(scores[0], scores[3])):
+            scores[1] = -np.inf
+            if verb >= 1:
+                print(f"  -cost auto: both lpc fits agree ({gap:.1f} mm apart); lpa set aside")
+    k = 1 if lpa_decides else int(np.argmax(scores))
+    if config.lpc_edge == "flipdrop" and cands[k][0] == "headers":
+        # The headers are there for fits that walk off. One that stayed close did not,
+        # and refined them: with headers 2 mm off, edge agreement put them 0.00-0.02
+        # above fits at 0.2-0.5 mm in 6 of 40 cases (synthbench, 2026-12-18).
+        near = [
+            j
+            for j, (n, m, *_) in enumerate(cands)
+            if n != "headers"
+            and np.isfinite(scores[j])
+            and _corner_motion_mm(cands[k][1].cpu(), m.cpu(), tuple(source.shape), vox)
+            < _NEAR_HEADERS_MM
+        ]
+        if near:
+            k = max(near, key=lambda j: scores[j])
+            if verb >= 1:
+                print(f"  -cost auto: the {cands[k][0]} fit stayed near the headers; using it")
+    if not lpa_decides and not np.isfinite(scores[k]):
         # Too little brain in view for edges (a small slab or test volume): fall back
         # to the larger |local r| of the two fits on one set of match points.
         common = info["score"]([m1, m2]) if "score" in info else None
         k = 1 if common is not None and common[1] > common[0] else 0
         scores = [abs(c) for c in common] + [float("nan")] * (len(cands) - 2) if common else scores
     if verb >= 1:
+        if lpa_decides:
+            print(f"  -cost auto: same contrast (lpa {own_lpa:.2f}, lpc {own_lpc:.2f}); no vote")
         table = ", ".join(f"{n} {sc:.3f}" for (n, *_), sc in zip(cands, scores, strict=True))
         print(f"  -cost auto: edge agreement {table} -> keeping {cands[k][0]}")
     name, m, w, inf, cfg = cands[k]
@@ -4906,6 +5210,16 @@ def _align(
     base, base_header, full_to_work = _plan_work_grid(
         base, base_header, source_header, config.work_dxyz, device, verb
     )
+    # -base_mask is given on the caller's base grid; the work-grid rungs need it on
+    # theirs (without this an EPI -> T1 -base_mask raised on the shape check), and
+    # the final rung, back on the base grid, gets the original.
+    full_mask = config.base_mask
+    if full_to_work is not None and full_mask is not None:
+        work_mask = apply_affine(
+            full_mask.to(device).float(), plinalg.inv(full_to_work), tuple(base.shape),
+            zero_outside=True,
+        )  # fmt: skip
+        config = replace(config, base_mask=(work_mask > 0.5).float())
 
     setup = _prepare_grid(
         base,
@@ -5168,7 +5482,13 @@ def _align(
             base_header_out,
             source_native,
             source_header,
-            config,
+            # flipdrop: the outline steers the search (flip, robust) and is left out of
+            # the final rung (drop, precise), as +ZZ drops its helper terms at the end.
+            replace(
+                config,
+                base_mask=full_mask,
+                lpc_edge="drop" if config.lpc_edge == "flipdrop" else config.lpc_edge,
+            ),
             device,
             verb,
             save_automask_path=save_automask_path,
@@ -5215,6 +5535,8 @@ def _align(
         source_native = source_native.to(device)
 
     if info is not None:
+        lim = config.coarse_range * config.range_scale
+        info["rot_at_bound"] = bool(np.max(np.abs(np.asarray(best_params_phys)[3:6])) >= lim - 0.5)
         info["footprint_overlap"] = _footprint_overlap(
             setup, tuple(source_native.shape), final_matrix
         )
@@ -5225,6 +5547,7 @@ def _align(
         own = _common_scores(setup, source_native, [final_matrix])
         if info is not None and own is not None:
             info["own_score"] = abs(own[0])
+            info["own_signed"] = own[0]  # lpc: negative where it correlates positively
         if verb >= 1 and own is not None and (msg := _weak_fit_warning(ctx.name, abs(own[0]))):
             print(msg)
 

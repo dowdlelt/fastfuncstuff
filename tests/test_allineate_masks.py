@@ -61,3 +61,61 @@ def test_source_mask_masks_the_fit_but_not_the_output(tmp_path):
     # DICOM x/y are negated from NIfTI: the 1.5 / -1.0 voxel shift reads -1.5 / +1.0
     np.testing.assert_allclose(m[:, 3], [-1.5, 1.0, 0.0], atol=0.1)
     assert nib.load(tmp_path / "out.nii").get_fdata().max() > 250  # output unmasked
+
+
+def test_base_mask_survives_a_coarser_work_grid(tmp_path):
+    """A source coarser than the base moves the search onto a work grid (-work_dxyz auto,
+    the EPI -> T1 case). The mask, given on the base grid, must follow it there: it
+    used to raise 'base_mask is not on the base grid', so -base_mask could not be used
+    for EPI to T1 at all. The fit must also still respect it on the final base grid."""
+    fine = np.diag([1.0, 1.0, 1.0, 1.0])
+    vol = _textured(n=40)
+    _save(tmp_path / "base.nii", vol, fine)
+    coarse = vol[::2, ::2, ::2]
+    _save(tmp_path / "src.nii", coarse, np.diag([2.0, 2.0, 2.0, 1.0]))
+    half = np.zeros((40, 40, 40), np.float32)
+    half[:20] = 1
+    _save(tmp_path / "mask.nii", half, fine)
+    main(["-base", str(tmp_path / "base.nii"), "-source", str(tmp_path / "src.nii"),
+          "-prefix", str(tmp_path / "out.nii"), "-base_mask", str(tmp_path / "mask.nii"),
+          "-save_weight", str(tmp_path / "w.nii"), "-rigid", "-superfast", "-device", "cpu",
+          "-verb", "0"])  # fmt: skip
+    w = nib.load(tmp_path / "w.nii").get_fdata()
+    assert w.shape == (40, 40, 40)  # the final rung's weight, on the base grid
+    assert w[20:].max() == 0
+    assert w[:20].max() > 0
+
+
+def test_ov_partial_off_drops_the_overlap_term_for_a_slab_only(tmp_path, monkeypatch):
+    """-ov_partial off: a slab's true pose does not cover 99.5% of the smaller automask,
+    so AFNI's overlap term pulls it off the answer (synthbench: ov 0.92 at the truth on a
+    25% slab). The term must go for the slab and stay for a full-FoV source, and keep
+    must leave both as AFNI has them."""
+    import importlib
+
+    A = importlib.import_module("fastfuncstuff.processing.allineate")
+    seen: list[float] = []
+    real = A.CostContext
+
+    def spy(**kw):
+        seen.append(kw["ov_weight"])
+        return real(**kw)
+
+    monkeypatch.setattr(A, "CostContext", spy)
+    vol = _textured(n=40)
+    _save(tmp_path / "base.nii", vol, np.eye(4))
+    _save(tmp_path / "full.nii", vol, np.eye(4))
+    slab_aff = np.eye(4)
+    slab_aff[2, 3] = 14.0
+    _save(tmp_path / "slab.nii", vol[:, :, 14:24], slab_aff)
+
+    def ov_weights(src, mode):
+        seen.clear()
+        main(["-base", str(tmp_path / "base.nii"), "-source", str(tmp_path / src),
+              "-prefix", str(tmp_path / f"o_{src}_{mode}.nii"), "-cost", "lpc+",
+              "-ov_partial", mode, "-rigid", "-superfast", "-device", "cpu", "-verb", "0"])  # fmt: skip
+        return set(seen)
+
+    assert ov_weights("slab.nii", "off") == {0.0}
+    assert ov_weights("full.nii", "off") == {0.4}
+    assert ov_weights("slab.nii", "keep") == {0.4}

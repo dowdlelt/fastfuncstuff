@@ -16,7 +16,7 @@ the numbers held; one that did not means a MAJOR bump was missed (wiki: Tool ver
 from __future__ import annotations
 
 TOOL_VERSIONS: dict[str, str] = {
-    "ffs_allineate": "5.1.0",  # 5.1.0: -onepass/-superfast refine with COBYQA plus 3dAllineate's restart (-optimizer cobyqa); sub-1.5-voxel same-grid cmass no longer pre-resampled under -onepass; 5.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 5.0: -cost auto fits lpc and lpa, keeps the header pose, chooses by edge agreement
+    "ffs_allineate": "5.7.0",  # 5.7.0: -source_sampling auto (native within 7 degrees of the base grid); 5.6.3: auto + flipdrop keeps the headers only when every fit left them; 5.6.2: -source_sampling native also spreads its points off the voxel grid, and acts on same-grid pairs; 5.6.1: auto + flipdrop keeps a lpa fit that correlates strongly where lpc does not, without a vote; 5.6.0: -source_sampling native (the final lpc/lpa refinement reads the source's own voxels); 5.5.5: auto + flipdrop sets lpa aside when its two lpc fits agree; 5.5.4: sampled costs free their volumes at once (no number change); 5.5.3: auto + flipdrop also fits lpc flipped when lpa beats it on edges; 5.5.2: a slab's cut faces are not outline for -lpc_edge on the source-sampled rung; 5.5.1: -lpc_edge also acts on the source-sampled slab refinement of -cost auto; 5.5.0: -ov_partial keep/off (the overlap term on a partial-FoV source); 5.4.0: -lpc_edge flipdrop (flip while searching, drop on the final rung); 5.3.1: -base_mask follows the fit onto a coarser work grid (EPI to T1 used to raise); 5.3.0: -lpc_edge keep/drop/flip (lpc on the brain-outline bloks); 5.2.0: -widen_at_bound (refit at 1.5x range when a rotation is pinned at the bound); 5.1.0: -onepass/-superfast refine with COBYQA plus 3dAllineate's restart (-optimizer cobyqa); sub-1.5-voxel same-grid cmass no longer pre-resampled under -onepass; 5.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 5.0: -cost auto fits lpc and lpa, keeps the header pose, chooses by edge agreement
     "ffs_autoproc": "2.1.0",  # 2.1: -physio_opts. 2.0: adaptive recipes (default standard), gzip intermediates, optiwarp_demons nonlinear backend; -config, -show_plan, -micare/-hrfopt/-denoise/-rest_analysis. 1.1: -use_daemon
     "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
@@ -38,7 +38,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.2",  # 1.1.2: run-scoped nuisance assembled unpadded (identical cleaner). 1.1.1: guard nuisance SVD on long censored passbands. 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
     "ffs_fitbasis": "2.0.0",  # 2.0.0: fractional ridge rank fix
-    "ffs_formwarp": "2.0.1",  # 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: exclude nonpositive local variances from LNCC
+    "ffs_formwarp": "2.0.4",  # 2.0.4: -noXdis/-noYdis/-noZdis hold for the inverse halves and the saved warp (they leaked under the compose rule); 2.0.3: help steers EPI-to-anat to ngf/mind, warns on -metric lpc (measured runaway); 2.0.2: support masks and SynConfig built by shared helpers (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: exclude nonpositive local variances from LNCC
     "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.1",  # 1.0.1: fused cluster and ETAC nulls
     "ffs_hrfopt": "3.0.1",  # 3.0.1: -cv_blur stays on the device (30x on CUDA, 3x CPU). 3.0: full-data stats no longer bent by zero-padded -ortvec_run columns, nor charged dof for them; -selection_spec. 2.0.2: LORO -metric corr/corr2 scored as COD
@@ -58,7 +58,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_motsim": "1.0.0",
     "ffs_nordic": "1.0.4",  # 1.0.4: real float32 magnitude path, tile-factored g-factor Gram (r=0.9999981); 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
     "ffs_nwarp": "1.0.2",  # 1.0.2: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 1.0.1: cached interior-tap slopes in the tissue-following sampler
-    "ffs_optiwarp": "2.0.1",  # 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: -allineate uses the 3.0 search
+    "ffs_optiwarp": "2.0.3",  # 2.0.3: its formwarp pass honours -noXdis etc. in every field; 2.0.2: support masks built by the shared warp_support (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: -allineate uses the 3.0 search
     "ffs_otalign": "1.0.0",
     "ffs_pathfinder": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_pcpatch": "1.0.0",
@@ -85,6 +85,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_spatial_xcorr": "1.0.0",
     "ffs_spherewarp": "1.1.1",  # 1.1.1: triangle inv/det via policy_linalg (CPU/CUDA unchanged)
     "ffs_micare": "0.3.0",  # 0.3: rejected.1D (rejected component time courses for the GLM). 0.2: robustica/melodic/infomax; FastICA in float64 where the device has it
+    "ffs_synthbench": "1.3.0",  # 1.3: -distort, -dropout (EPI susceptibility distortion, scaled to the in-brain peak); 1.2: -contrast epi:f flattens the EPI tissue levels (real EPI means are flat); 1.1: head parents (_c1.._c6), -base_noise, -base_strip (generator 4); 1.0: brain mask never from a _seg label map (generator 2); 0.1: allineate and warp suites
     "ffs_t2smap": "1.0.1",  # 1.0.1: all-timepoint loglin fit from the mean of logs (same math, E not E*T obs)
     "ffs_tps": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_tunewarp": "2.0.0",  # 2.0.0: allineate 3.0 search

@@ -578,6 +578,43 @@ Examples:
         "By default both poses are compared on the same points.",
     )
     search_group.add_argument(
+        "-lpc_edge",
+        choices=("keep", "drop", "flip", "flipdrop"),
+        default="keep",
+        help="What signed lpc does with bloks on the brain outline, which correlate "
+        "positively at the right pose whatever the tissue contrast and so cancel part of "
+        "the (negative) tissue signal: keep (AFNI), drop them, flip their sign, or "
+        "flipdrop (flip while searching, drop for the final rung). Experimental.",
+    )
+    search_group.add_argument(
+        "-ov_partial",
+        choices=("keep", "off"),
+        default="keep",
+        help="The overlap term (-ov; on by default under lpc+/lpa+/auto) when the source "
+        "covers only part of the base along some axis (a slab): keep (AFNI) or off. The "
+        "term assumes the right pose covers 99.5%% of the smaller brain mask, which a "
+        "slab's does not, so it pulls a slab off the right answer. Experimental.",
+    )
+    search_group.add_argument(
+        "-source_sampling",
+        choices=("resampled", "native", "auto"),
+        default="resampled",
+        help="What the final lpc/lpa refinement samples: the source resampled onto the base "
+        "grid, at base voxel centres (as AFNI); native, the source's own voxels, at points "
+        "spread within base voxels; or auto, native when the fit is within 7 degrees of the "
+        "grid, where the difference matters. Voxel centres favour noise-smoothing half-voxel offsets, which "
+        "pushes a fit off a start that was already nearly right, by up to half a voxel. "
+        "Experimental.",
+    )
+    search_group.add_argument(
+        "-widen_at_bound",
+        action="store_true",
+        help="When the fit ends with a rotation pinned at the search bound (+-30 degrees by "
+        "default), refit once with every range widened 1.5x, as -hugerange. A pinned "
+        "rotation means the answer lies outside the range searched; fits that end inside "
+        "it cost nothing extra. Experimental, from synthetic 45-degree starts.",
+    )
+    search_group.add_argument(
         "-cmass_partial",
         type=float,
         default=0.5,
@@ -1015,6 +1052,10 @@ def build_align_config(
         cmass_direct=(tuple(args.cmass_direct) if args.cmass_direct is not None else None),
         cmass_partial_frac=args.cmass_partial,
         start_rescue=not args.no_start_rescue,
+        widen_at_bound=args.widen_at_bound,
+        lpc_edge=args.lpc_edge,
+        ov_partial=args.ov_partial,
+        source_sampling=args.source_sampling,
         interp=args.interp,
         final_interp=args.final_interp,
         source_automask=args.source_automask,
