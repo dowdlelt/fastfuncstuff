@@ -118,6 +118,7 @@ SCRIPT_TO_MODULE: dict[str, str] = {
     "ffs_slicetime": "fastfuncstuff.cli.slicetime",
     "ffs_spatial_xcorr": "fastfuncstuff.cli.spatial_xcorr",
     "ffs_spherewarp": "fastfuncstuff.cli.spherewarp",
+    "ffs_synthbench": "fastfuncstuff.cli.synthbench",
     "ffs_t2smap": "fastfuncstuff.cli.t2smap",
     "ffs_tps": "fastfuncstuff.cli.tps",
     "ffs_tunewarp": "fastfuncstuff.cli.tunewarp",

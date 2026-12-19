@@ -12,6 +12,8 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from fastfuncstuff import policy_linalg as plinalg
+
 from .geometry import Grid
 
 
@@ -58,7 +60,7 @@ def truth_field(transform, grid: Grid, slices: int = 8) -> Tensor:
     """(3, nz, ny, nx) float32 voxel displacement d(v) = A^-1 T^-1(A v) - v, from float64."""
     nz, ny, nx = grid.shape
     a = torch.as_tensor(grid.affine, dtype=torch.float64)
-    inv_a = torch.linalg.inv(a)
+    inv_a = plinalg.inv(a)
     out = torch.empty((3, nz, ny, nx), dtype=torch.float32)
     for z0 in range(0, nz, slices):
         z1 = min(nz, z0 + slices)
@@ -76,7 +78,7 @@ def jacobian_det(field: Tensor) -> Tensor:
     grads = [torch.gradient(f[c], dim=(2, 1, 0)) for c in range(3)]  # d/dx, d/dy, d/dz
     j = torch.stack([torch.stack(g, 0) for g in grads], 0)  # (comp, deriv, z, y, x)
     j = j + torch.eye(3, dtype=f.dtype)[:, :, None, None, None]
-    return torch.linalg.det(j.permute(2, 3, 4, 0, 1))
+    return plinalg.det(j.permute(2, 3, 4, 0, 1))
 
 
 @torch.no_grad()
