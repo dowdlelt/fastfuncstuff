@@ -674,7 +674,10 @@ class PhysioCheck(Check):
         resp = chosen.get("respiratory")
         if resp and resp[1] is not None and "resp_amplitude" in names:
             r, (_, rt, x) = resp
-            ok = plausible_times(r["peaks"], r["good"], t)
+            # Between the first and last breath, holds included: a held breath has no phase
+            # to lock, but it is the belt shape depth is for (plausible_times drops it).
+            pk = r["peaks"]
+            ok = (t >= pk[0]) & (t <= pk[-1]) if len(pk) > 1 else np.zeros(t.size, bool)
             rate = float(r.get("rate") or np.nan)
             sc = np.isfinite(rate) and breath_wave_scores(
                 t, wf["resp_phase_rad"], wf["resp_amplitude"], rt, x, ok, rate / 60
