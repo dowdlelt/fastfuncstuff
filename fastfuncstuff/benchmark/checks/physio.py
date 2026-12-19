@@ -23,6 +23,7 @@ from __future__ import annotations
 import gzip
 import json
 import re
+from pathlib import Path
 
 import numpy as np
 from scipy import signal
@@ -485,6 +486,115 @@ def best_lag(peaks, phi, times, ok) -> tuple[float, float, float]:
     return float(lags[i]), float(v[i]), float(v[i] - v[int(np.argmin(np.abs(lags)))])
 
 
+# Within one beat either way: a periodic waveform also correlates one period away, and
+# the delays seen so far (TASKFORCE fingertip ~200 ms, ds004645 ~70 ms) sit well inside.
+WAVE_DELAY_S = (-0.5, 0.5, 0.005)
+
+
+def _corr(x: np.ndarray, y: np.ndarray) -> float | None:
+    if x.size < 3 or not (np.std(x) > 0 and np.std(y) > 0):
+        return None
+    return float(np.corrcoef(x, y)[0, 1])
+
+
+def _halves(t: np.ndarray, ok: np.ndarray, rt: np.ndarray, pad: float):
+    """First and second half of the scored samples, a second apart, inside the recording."""
+    valid = ok & (t - pad >= rt[0]) & (t + pad <= rt[-1])
+    if not valid.any():
+        return valid, valid
+    mid = 0.5 * (t[valid].min() + t[valid].max())
+    return valid & (t < mid - 1), valid & (t > mid + 1)
+
+
+def _heldout_r(basis: np.ndarray, y: np.ndarray, train: np.ndarray, test: np.ndarray):
+    """Least squares on ``train``, correlation of the prediction on ``test``."""
+    b = np.column_stack([np.ones(len(basis)), basis])
+    coef = np.linalg.lstsq(b[train], y[train], rcond=None)[0]
+    return _corr(b[test] @ coef, y[test])
+
+
+def _harmonics(phi: np.ndarray, k: int, weight: np.ndarray | float = 1.0) -> np.ndarray:
+    return np.column_stack([weight * f(m * phi) for m in range(1, k + 1) for f in (np.cos, np.sin)])
+
+
+def pulse_shape_scores(t, wave, phi, rt, pulse, ok) -> dict | None:
+    """How much of the recorded pulse *shape* the brain's own waveform carries.
+
+    ``wave`` (ffs_physio ``card_wave``: harmonics of the image phase fitted to the image)
+    gets a polarity and a delay fitted on the first half, and is scored on the second.
+    Two yardsticks are fitted to the *recording* at the same phase and delay, the same
+    way: ``floor`` is the best sinusoid (timing alone), ``ceiling`` the best 3-harmonic
+    shape. ``share`` = where the brain lands between them; 1 = the image gave as good a
+    shape as the recording itself could. ``gain`` = brain minus floor, in r: the shape
+    credit on any recording. ``share`` only where the recording has a shape to recover
+    (ceiling 0.05 or more over the floor); near-sinusoidal recordings make it a ratio of
+    noise. The ceiling is the *fingertip's* shape, which the brain's pulsatility need not
+    share: low credit means "unlike the finger", not a proven wrong shape. Evaluation only;
+    the delay is never fed back."""
+    lo, hi, step = WAVE_DELAY_S
+    delays = np.arange(lo, hi + step / 2, step)
+    train, test = _halves(t, ok & np.isfinite(wave), rt, max(abs(lo), hi))
+    if train.sum() < 30 or test.sum() < 30:
+        return None
+    rs = np.array([_corr(wave[train], np.interp(t[train] + d, rt, pulse)) or 0.0 for d in delays])
+    if not np.any(rs):
+        return None
+    i = int(np.argmax(np.abs(rs)))
+    d, sign = float(delays[i]), (1.0 if rs[i] >= 0 else -1.0)
+    y = np.interp(t + d, rt, pulse)
+    r = _corr(wave[test], y[test])
+    floor = _heldout_r(_harmonics(phi, 1), y, train, test)
+    ceiling = _heldout_r(_harmonics(phi, 3), y, train, test)
+    r = None if r is None else sign * r
+    gain = share = None
+    if None not in (r, floor, ceiling):
+        gain = r - floor
+        if ceiling - floor >= 0.05:
+            share = gain / (ceiling - floor)
+    return {
+        "r": r,
+        "r_native": _corr(wave[test], np.interp(t[test], rt, pulse)),
+        "floor": floor,
+        "ceiling": ceiling,
+        "gain": gain,
+        "share": share,
+        "delay_ms": 1000 * d,
+        "delay_at_edge": bool(i in (0, len(delays) - 1)),
+        "polarity": sign,
+    }
+
+
+def belt_envelope(
+    rt: np.ndarray, belt: np.ndarray, rate_hz: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """The belt's breath depth, the same smoothed Hilbert magnitude ffs_physio uses."""
+    from ...processing.physio import _breath_envelope
+
+    # belts come at up to 1 kHz; a 25 Hz grid keeps the one-breath lowpass well conditioned
+    u = np.arange(rt[0], rt[-1], 0.04)
+    return u, _breath_envelope(u, np.interp(u, rt, belt), np.array([rate_hz]))
+
+
+def breath_wave_scores(t, phi, amp, rt, belt, ok, rate_hz: float) -> dict | None:
+    """Does the image's breath depth add to its breath phase, judged by the belt?
+
+    ``flat`` and ``depth`` both fit cos/sin of the image phase to the belt on the first
+    half and score the second; ``depth`` weights them by the image's own breath envelope
+    (what ``-resp_amplitude source`` regresses). Same freedom, so the gap is the depth.
+    ``depth_r``: the image envelope against the belt's, nothing fitted."""
+    train, test = _halves(t, ok & np.isfinite(amp), rt, 0.0)
+    if train.sum() < 30 or test.sum() < 30:
+        return None
+    y = np.interp(t, rt, belt)
+    u, env = belt_envelope(rt, belt, rate_hz)
+    scored = train | test
+    return {
+        "flat": _heldout_r(_harmonics(phi, 1), y, train, test),
+        "depth": _heldout_r(_harmonics(phi, 1, amp), y, train, test),
+        "depth_r": _corr(amp[scored], np.interp(t[scored], u, env)),
+    }
+
+
 def _echo_num(rel: str) -> int:
     m = re.search(r"(?:^|_)echo-(\d+)(?:_|\.)", rel)
     return int(m.group(1)) if m else 1
@@ -516,6 +626,14 @@ class PhysioCheck(Check):
             Metric("truth.card_lag_ms", "Delay from the recording's beat to the image-derived one (ms)",
                    note="R peaks lead the brain's pulse; a fingertip pulse trails it"),
             Metric("truth.resp_plv", "Respiratory phase locking with the recording", better="higher"),
+            Metric("truth.card_shape_r", "Pulse waveform from the brain vs the pulse recording (held-out r)", better="higher",
+                   note="delay and polarity fitted on the first half, scored on the second; pulse-ox only"),
+            Metric("truth.card_shape_gain", "Pulse shape credit: brain waveform minus a sinusoid at our timing (r)", better="higher"),
+            Metric("truth.card_shape_share", "Pulse shape recovered: 0 = a sinusoid at our timing, 1 = the best 3-harmonic shape", better="higher"),
+            Metric("truth.card_shape_delay_ms", "Delay from the brain's pulse to the recorded one (ms)"),
+            Metric("truth.resp_wave_r_depth", "Belt from the brain, phase x breath depth (held-out r)", better="higher"),
+            Metric("truth.resp_wave_r_flat", "Belt from the brain, phase alone (held-out r)", better="higher"),
+            Metric("truth.resp_depth_r", "Breath depth from the brain vs the belt envelope (r)", better="higher"),
             Metric("truth.resp_right", "Respiration locked to the belt", better="higher", kind="rate"),
             Metric("truth.card_unscored", "Cardiac recording unreadable", kind="rate"),
             Metric("truth.resp_unscored", "Belt recording unreadable", kind="rate"),
@@ -523,6 +641,48 @@ class PhysioCheck(Check):
         code=("fastfuncstuff.cli.physio", "fastfuncstuff.benchmark.checks.physio"),
         since="0a5cfa16",  # the judge: read_beats (spectrum-agreeing readers, verdicts)
     )  # fmt: skip
+
+    @staticmethod
+    def _score_waveforms(path: Path, chosen: dict, m: dict, saved: dict) -> None:
+        """Shape scores from ffs_physio -waveforms against the trace each reader chose."""
+        if not path.exists():
+            return
+        wf = np.genfromtxt(path, names=True, delimiter="\t")
+        names = wf.dtype.names or ()
+        t = wf["time_s"]
+        saved["wave_t"] = t
+        card = chosen.get("cardiac")
+        if card and card[1] is not None and "card_wave" in names:
+            r, (_, rt, x) = card
+            if not any(k in (r["label"] or "").lower() for k in ("ecg", "ekg")):
+                ok = plausible_times(r["peaks"], r["good"], t)
+                sc = pulse_shape_scores(t, wf["card_wave"], wf["card_phase_rad"], rt, x, ok)
+                if sc:
+                    for k in (
+                        "r",
+                        "r_native",
+                        "floor",
+                        "ceiling",
+                        "gain",
+                        "share",
+                        "delay_ms",
+                        "polarity",
+                    ):
+                        m[f"card_shape_{k}"] = sc[k]
+                    m["card_shape_delay_at_edge"] = float(sc["delay_at_edge"])
+                    saved["card_wave"] = wf["card_wave"]
+        resp = chosen.get("respiratory")
+        if resp and resp[1] is not None and "resp_amplitude" in names:
+            r, (_, rt, x) = resp
+            ok = plausible_times(r["peaks"], r["good"], t)
+            rate = float(r.get("rate") or np.nan)
+            sc = np.isfinite(rate) and breath_wave_scores(
+                t, wf["resp_phase_rad"], wf["resp_amplitude"], rt, x, ok, rate / 60
+            )
+            if sc:
+                m["resp_wave_r_flat"], m["resp_wave_r_depth"] = sc["flat"], sc["depth"]
+                m["resp_depth_r"] = sc["depth_r"]
+                saved["resp_wave"], saved["resp_amplitude"] = wf["resp_wave"], wf["resp_amplitude"]
 
     def unit_inputs(self, files, index):
         mags = sorted(
@@ -622,6 +782,8 @@ class PhysioCheck(Check):
         if ph_ps:
             cmd += ["-phase", *(str(p) for p in ph_ps)]
         cmd += ["-tpattern", str(tp), "-TR", f"{tr:g}", "-prefix", str(prefix), "-no_qc"]
+        # measurement only: -waveforms writes a file, the regressors are unchanged
+        cmd += ["-waveforms"]
         t = timed([*cmd, "-device", device], work, log, timeout_s=self.timeout_s)
         res.timings.append(("ffs", device.split(",")[0], t, ffs_threads(device)))
 
@@ -633,6 +795,7 @@ class PhysioCheck(Check):
         m: dict[str, float | None] = {"card_found": float(found)}
         readers: dict[str, dict] = {}
         saved: dict[str, np.ndarray] = {}  # what a figure needs: truth.npz
+        chosen: dict[str, tuple] = {}  # kind -> (reader, (name, t, x) it read)
         for kind, band, short in (("cardiac", CARDIAC_BAND, "card"), ("respiratory", RESP_BAND, "resp")):  # fmt: skip
             cands = card_cands if kind == "cardiac" else resp_cands
             if not cands:
@@ -652,6 +815,7 @@ class PhysioCheck(Check):
                 m[f"{short}_plv"] = None
                 continue
             # scored only where the recording's intervals are plausible beats (breaths)
+            chosen[kind] = (r, next((c for c in cands if r["label"].startswith(c[0])), None))
             phi_rec = beat_phase(r["peaks"], times.ravel()).reshape(times.shape)
             ok = plausible_times(r["peaks"], r["good"], times.ravel()).reshape(times.shape)
             saved[f"{short}_phi_rec"], saved[f"{short}_ok"] = phi_rec, ok
@@ -665,6 +829,7 @@ class PhysioCheck(Check):
                     any(k in (r["label"] or "").lower() for k in ("ecg", "ekg"))
                 )
                 saved["card_lag_s"] = np.asarray(lag)
+        self._score_waveforms(Path(f"{prefix}.waveforms.tsv"), chosen, m, saved)
         hr_ffs = cw.get("heart_rate_per_min_median", summary.get("heart_rate_per_min_median"))
         m["card_rate_ffs_per_min"] = hr_ffs
         m["resp_rate_ffs_per_min"] = summary.get("breathing_rate_per_min_median")
