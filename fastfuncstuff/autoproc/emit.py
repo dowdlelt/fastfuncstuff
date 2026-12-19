@@ -1956,6 +1956,13 @@ def _stage_physio(plan: Plan) -> str:
             f'    mags+=("{_ECHO_MAG}")\n'
             f'    p="{_ECHO_PHASE}"; [ -n "$p" ] && phs+=("$p")\n  done'
         )
+    flags = _split_flags(opt.stage_opts("physio"))
+    # Stage output names are fixed. A resumed run with different measurement
+    # options must not reuse nuisance columns from the previous model.
+    settings = shlex.quote(" ".join(flags))
+    extra = ""
+    if "-waveforms" in flags:
+        extra = ' && [ -f "stage00.physio.${FRAG[$k]}.regs.waveforms.tsv" ]'
     cmd = _ffs(
         "ffs_physio",
         [
@@ -1971,6 +1978,7 @@ def _stage_physio(plan: Plan) -> str:
             '-TR "${TR[$k]}"',
             '-drop_last "$drop"',
             '-prefix "stage00.physio.${FRAG[$k]}.regs"',
+            *(shlex.join(flag.split()) for flag in flags),
             *(['-clean "$outf"'] if clean else ([] if opt.acq_3d else [f"-tzero {opt.tzero:g}"])),
             *([f'-qc {QC_DIR} -qc_label "stage00.physio.${{FRAG[$k]}}"'] if _qc_on(plan) else []),
             '-device "$DEVICE"',
@@ -2002,11 +2010,15 @@ def _stage_physio(plan: Plan) -> str:
 echo '== stage00: physio =='
 for k in "${{RUN_KEYS[@]}}"; do
   outf="{_physio_clean_out() if clean else _physio_out()}"
-  [ "$skip_physio" -eq 1 ] && [ -f "$outf" ] && continue
+  settings="stage00.physio.${{FRAG[$k]}}.regs.options"
+  prior=""
+  if [ -f "$settings" ]; then prior=$(cat "$settings"); fi
+  [ "$skip_physio" -eq 1 ] && [ -f "$outf" ] && [ "$prior" = {settings} ]{extra} && continue
 {src}
   phase_arg=(); [ "${{#phs[@]}}" -eq "${{#mags[@]}}" ] && phase_arg=(-phase "${{phs[@]}}")
   te_arg=(); [ "${{NECHO[$k]:-1}}" -gt 1 ] && te_arg=(-echo_times ${{TES[$k]}})
 {cmd}
+  if [ -n {settings} ] || [ -f "$settings" ]; then printf '%s\\n' {settings} > "$settings"; fi
 done
 """
 

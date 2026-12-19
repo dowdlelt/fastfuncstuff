@@ -527,3 +527,23 @@ def test_project_cli_wins_and_run_defaults_do_not_leak(tmp_path):
     assert data["families"][0]["runs"][0]["transforms"] == ["moco"]
     assert data["stage_options"]["moco"] == "-twopass"
     assert "-cost wls" in config.DEFAULT_OPTS["moco"]
+
+
+def test_physio_options_reach_glm_stage_and_guard_resume():
+    import subprocess
+
+    from fastfuncstuff.cli.autoproc import _physio_errors
+
+    flags = "-waveforms -resp_amplitude source -card_smooth"
+    opt = Options(physio=True, stage_overrides={"physio": flags})
+    assert not _physio_errors(opt, _subject(), [])
+    script = write_script(build_plan(_subject(), opt), "wd", bids_root="/bids")
+    subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+    stage = script.split("== stage00: physio ==", 1)[1].split("\ndone", 1)[0]
+    assert ".regs.waveforms.tsv" in stage and ".regs.options" in stage
+    command = stage.split("ffs_physio", 1)[1]
+    assert "-resp_amplitude source" in command and "-card_smooth" in command
+    assert "-waveforms" in command and "-tzero" in command
+    for invalid in ("-resp_amplitude field", "-prefix elsewhere", "-tzero 1"):
+        opt.stage_overrides["physio"] = invalid
+        assert _physio_errors(opt, _subject(), [])

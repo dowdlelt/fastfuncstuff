@@ -17,7 +17,7 @@ from __future__ import annotations
 
 TOOL_VERSIONS: dict[str, str] = {
     "ffs_allineate": "5.1.0",  # 5.1.0: -onepass/-superfast refine with COBYQA plus 3dAllineate's restart (-optimizer cobyqa); sub-1.5-voxel same-grid cmass no longer pre-resampled under -onepass; 5.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 5.0: -cost auto fits lpc and lpa, keeps the header pose, chooses by edge agreement
-    "ffs_autoproc": "2.0.0",  # 2.0: adaptive recipes (default standard), gzip intermediates, optiwarp_demons nonlinear backend; -config, -show_plan, -micare/-hrfopt/-denoise/-rest_analysis. 1.1: -use_daemon
+    "ffs_autoproc": "2.1.0",  # 2.1: -physio_opts. 2.0: adaptive recipes (default standard), gzip intermediates, optiwarp_demons nonlinear backend; -config, -show_plan, -micare/-hrfopt/-denoise/-rest_analysis. 1.1: -use_daemon
     "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
     "ffs_bigbench": "1.1.0",  # 1.1: -warm

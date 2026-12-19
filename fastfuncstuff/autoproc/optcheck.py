@@ -23,6 +23,7 @@ from fastfuncstuff.cli_help import spelling_variants
 # Stage key → the cli module whose parser owns that stage's flags.
 STAGE_TOOL: dict[str, str] = {
     "nordic": "nordic",
+    "physio": "physio",
     "unwrap": "phase_unwrap",
     "tshift": "slicetime",
     "moco": "moco",

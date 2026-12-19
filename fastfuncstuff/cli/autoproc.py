@@ -1748,11 +1748,29 @@ def _physio_errors(opt, subject, warnings: list[str]) -> list[str]:
     """-physio reads one physiological sample per multiband excitation of a 2-D run, or
     per partition cell of a 3-D run (BETA, from phase); refuse what that does not
     describe, warn where phase is missing."""
+    flags = opt.stage_opts("physio").split()
     if not opt.physio:
-        return []
+        return ["-physio_opts requires -physio"] if flags else []
     errors: list[str] = []
+    # The emitter owns the input grid, outputs, and nuisance/clean placement.
+    for flag in flags:
+        key = flag.split("=")[0].lstrip("-").replace("-", "_")
+        if flag.startswith("-") and key not in {
+            "waveforms",
+            "resp_amplitude",
+            "card_smooth",
+            "card_from",
+            "resp_from",
+            "card_unfound",
+            "nuisance_set",
+            "no_qc",
+        }:
+            errors.append(f"-physio_opts cannot override {flag} in autoproc")
+
     runs = [r for s in subject.sessions for r in s.bold_runs]
     no_ph = [f"{r.session or '-'}/{r.task}/{r.run or '-'}" for r in runs if r.phase_path is None]
+    if "field" in opt.stage_opts("physio").replace("=", " ").split() and (opt.acq_3d or no_ph):
+        errors.append("-resp_amplitude field requires 2D EPI with phase on every run")
     if opt.acq_3d and no_ph:
         errors.append(
             "-physio on 3-D EPI reads the field from phase, one sample per partition cell; "

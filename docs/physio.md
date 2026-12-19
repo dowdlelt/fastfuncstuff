@@ -163,6 +163,12 @@ The default volume nuisance drops them. Treat all three options as research
 features, especially outside 2D runs with phase. Better prediction of held-out
 voxel fluctuations alone cannot demonstrate preservation of task signal.
 
+In an autoproc command add
+`-physio -physio_opts "-waveforms -resp_amplitude source -card_smooth"`.
+The stage owns the input paths, output prefix, reference time and cleaning mode.
+It checks the option string and requested waveform file on resume. Use a fresh
+work directory for model comparisons so downstream results are recomputed too.
+
 ### Validate separately against a BIDS recording
 
 From the repository root, with the same Python environment as FFS, run

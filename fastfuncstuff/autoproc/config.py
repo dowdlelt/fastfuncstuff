@@ -21,6 +21,7 @@ import sys
 DEFAULT_OPTS: dict[str, str] = {
     # NORDIC denoise. -nordic = the NORDIC (not MPPCA) threshold rule.
     "nordic": "-nordic -verbose",
+    "physio": "",
     # slice timing (-slicetiming_method first). tzero 0 = shift to the first
     # slice's acquisition instant, matching what the integrate path assumes.
     "tshift": "-tzero 0",
