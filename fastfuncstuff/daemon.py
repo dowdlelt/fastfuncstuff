@@ -65,6 +65,7 @@ SCRIPT_TO_MODULE: dict[str, str] = {
     "ffs_connfield": "fastfuncstuff.cli.connfield",
     "ffs_decompose": "fastfuncstuff.cli.decompose",
     "ffs_deconvolve": "fastfuncstuff.cli.deconvolve",
+    "ffs_demo": "fastfuncstuff.cli.demo",
     "ffs_denoisatorial": "fastfuncstuff.cli.denoisatorial",
     "ffs_denoise": "fastfuncstuff.cli.denoise",
     "ffs_design_spec": "fastfuncstuff.cli.design_spec",
