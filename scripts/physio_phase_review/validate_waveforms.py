@@ -39,8 +39,9 @@ def evaluate(wave, summary, channels):
             plv = judge.plv(wave[phase][ok], physio.beat_phase(peaks, t[ok]))
             result.update(plv=plv, verdict="hit" if plv > judge.PLV_RIGHT else "miss")
             if kind == "respiratory" and np.isfinite(reader["rate"]):
+                span = (t >= peaks[0]) & (t <= peaks[-1])  # holds included, as the bench
                 result["belt"] = judge.breath_wave_scores(
-                    t, wave[phase], wave["resp_amplitude"], rt, x, ok, reader["rate"] / 60
+                    t, wave[phase], wave["resp_amplitude"], rt, x, span, reader["rate"] / 60
                 )
             elif kind == "cardiac" and not any(k in name.lower() for k in ("ecg", "ekg")):
                 result["pulse"] = judge.pulse_shape_scores(
