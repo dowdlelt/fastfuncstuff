@@ -22,7 +22,9 @@ from .base import (
 )
 from .fwhm import prepare_residuals
 
-MAX_MASK_VOXELS = 400_000  # guard CPU 3dLocalACF against ultra-high-res whole-brain runs
+# Time guard only: 3dLocalACF costs ~50 s per 100k mask voxels on a 4-thread EPYC worker,
+# so the cap (~20 min) admits whole-brain high-res runs, where ffs gains most.
+MAX_MASK_VOXELS = 2_400_000
 MAX_TIMEPOINTS = 120
 MIN_TIMEPOINTS = 39  # 3dLocalACF.c refuses shorter series (ERROR_exit at nt < 39)
 NBHD = "SPHERE(-6.5)"

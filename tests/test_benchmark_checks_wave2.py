@@ -159,7 +159,7 @@ def test_clustsim_compare_tables_and_ffs_only_run(tmp_path, monkeypatch):
 def test_localacf_mask_cap_and_ffs_only(tmp_path, monkeypatch):
     from fastfuncstuff.benchmark.checks import localacf as la_mod
     from fastfuncstuff.benchmark.checks.base import NotApplicableError
-    from fastfuncstuff.benchmark.checks.localacf import MAX_MASK_VOXELS, LocalAcfCheck
+    from fastfuncstuff.benchmark.checks.localacf import LocalAcfCheck
 
     huge_mask = tmp_path / "huge.nii.gz"
     resid = tmp_path / "r.nii.gz"
@@ -169,10 +169,11 @@ def test_localacf_mask_cap_and_ffs_only(tmp_path, monkeypatch):
         la_mod, "prepare_residuals", lambda *a, **kw: (resid, huge_mask, "rest_polort")
     )
 
+    monkeypatch.setattr(la_mod, "MAX_MASK_VOXELS", 400_000)  # the 500k mask is over it
     chk = LocalAcfCheck()
     chk.curation = {}
     chk.with_reference = False
-    with pytest.raises(NotApplicableError, match=str(MAX_MASK_VOXELS)):
+    with pytest.raises(NotApplicableError, match="400000 cap"):
         chk.run({}, {}, tmp_path / "la_fail", "cpu")
 
     small_mask = tmp_path / "small.nii.gz"
