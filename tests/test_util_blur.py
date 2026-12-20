@@ -93,3 +93,14 @@ def test_matches_afni(tmp_path, monkeypatch, afni_args, ffs_args):
     a = np.asarray(nib.load("a.nii").dataobj, dtype=np.float32)
     f = np.asarray(nib.load("f.nii").dataobj, dtype=np.float32)
     np.testing.assert_allclose(f, a, atol=2e-4)  # values ~100
+
+
+@pytest.mark.parametrize("shape", [(24, 20, 18, 3), (48, 40, 36, 2)])  # torch path; numba path
+def test_whole_grid_edges_mirror_alike_at_both_ends(shape):
+    # AFNI before 26.3 repeated the edge voxel at the high end of x and y only, so a
+    # flipped input did not blur to the flipped output there (4b677d3c fixed it).
+    x = _series(shape)
+    out = blur_4d(x, VOX, (6.0, 6.0, 6.0), device=CPU)
+    for axis in range(3):
+        flipped = blur_4d(np.flip(x, axis).copy(), VOX, (6.0, 6.0, 6.0), device=CPU)
+        np.testing.assert_allclose(np.flip(flipped, axis), out, rtol=0, atol=1e-4)

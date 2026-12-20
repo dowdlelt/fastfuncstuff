@@ -277,10 +277,9 @@ def jacobian_cpu(xd: Tensor, yd: Tensor, zd: Tensor, cut: float | None = None):
     return torch.from_numpy(det), (torch.from_numpy(owing) if cut is not None else None)
 
 
-# correlate1d edge rules: replicate, zero, reflect without repeating the edge sample
-# (both ends; 3dmerge's RMIRROR), and that at the low end with the edge sample repeated
-# at the high end (3dmerge's BMIRROR). The reflections need a radius below the axis.
-EDGE_REPLICATE, EDGE_ZERO, EDGE_REFLECT, EDGE_BMIRROR = 0, 1, 2, 3
+# correlate1d edge rules: replicate, zero, and reflect without repeating the edge sample
+# (both ends, as 3dmerge's edges). The reflection needs a radius below the axis.
+EDGE_REPLICATE, EDGE_ZERO, EDGE_REFLECT = 0, 1, 2
 
 
 @njit(inline="always")
@@ -295,7 +294,7 @@ def _tap_index(p, n, edge):
             return -1
         if edge == 0:
             return n - 1
-        return 2 * n - 2 - p if edge == 2 else 2 * n - 1 - p
+        return 2 * n - 2 - p
     return p
 
 

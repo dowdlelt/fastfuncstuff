@@ -1443,10 +1443,10 @@ def afni_fir_gaussian(sigma_vox: float) -> torch.Tensor:
 
 
 def _afni_edge_blur(vol: torch.Tensor, k: torch.Tensor, axis: int) -> torch.Tensor:
-    """``blur_axis`` with edt_blur.c's edges. Every end reflects without repeating the
-    edge voxel (x[-j] = x[j]) except the high end of x and y, whose ``BMIRROR`` repeats
-    it (x[n-1+j] = x[n-j]); z's ``RMIRROR`` reflects at both. Matching 3dmerge at the
-    faces means copying that. ``axis`` 0, 1, 2 are the grid's i, j, k."""
+    """``blur_axis`` with edt_blur.c's edges: every end of every axis reflects without
+    repeating the edge voxel (x[-j] = x[j], x[n-1+j] = x[n-1-j]). AFNI before 26.3
+    (4b677d3c, 6 Nov 2026) repeated it at the high end of x and y, up to 17% of the
+    range at the faces of a 4 mm blur. ``axis`` 0, 1, 2 are the grid's i, j, k."""
     from fastfuncstuff.stats.smooth3d import _cpu_blur, blur_axis
 
     r = (k.numel() - 1) // 2
@@ -1454,18 +1454,14 @@ def _afni_edge_blur(vol: torch.Tensor, k: torch.Tensor, axis: int) -> torch.Tens
     if r == 0:
         return blur_axis(vol, k, axis)
     # On the CPU the numba correlate reads the mirror per tap: no padded copy.
-    fast = _cpu_blur(vol, k, axis, edge=3 if axis < 2 else 2)
+    fast = _cpu_blur(vol, k, axis, edge=2)
     if fast is not None:
         return fast
-    lo_n, hi_n = min(r, n - 1), min(r, n)
-    lo = vol.narrow(axis, 1, lo_n).flip(axis)
-    if axis < 2:  # BMIRROR: the high end repeats the edge voxel
-        hi = vol.narrow(axis, n - hi_n, hi_n).flip(axis)
-    else:  # RMIRROR: a plain reflection
-        hi_n = min(r, n - 1)
-        hi = vol.narrow(axis, n - 1 - hi_n, hi_n).flip(axis)
+    w = min(r, n - 1)
+    lo = vol.narrow(axis, 1, w).flip(axis)
+    hi = vol.narrow(axis, n - 1 - w, w).flip(axis)
     padded = torch.cat([lo, vol, hi], dim=axis)
-    return blur_axis(padded, k, axis).narrow(axis, lo_n, n)
+    return blur_axis(padded, k, axis).narrow(axis, w, n)
 
 
 def gaussian_kernels_1d(sigma_vox, kernel: str = "sampled") -> list[torch.Tensor | None]:
