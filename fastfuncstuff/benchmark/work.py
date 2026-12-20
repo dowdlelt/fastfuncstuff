@@ -328,7 +328,7 @@ class _BenchDaemon:
 
     Its own socket, never the user's: that one may be serving their processing, and it is
     not pinned to this worker's cores or thread budget. Started after the worker pins
-    itself, so the daemon and every tool it forks inherit the pin."""
+    itself, so the daemon and its workers inherit the pin."""
 
     def __init__(self) -> None:
         from ..daemon import default_socket_path
@@ -345,6 +345,7 @@ class _BenchDaemon:
         st = query_daemon("status", sock_path=self.sock) or start_background(
             self.sock, idle_timeout=7200.0
         )
+        self.backend = st.get("backend", "fork")
         return int(st.get("requests", 0))
 
     def served(self) -> int:
@@ -539,6 +540,7 @@ def _run_units(
                 {
                     "sides": "all" if chk.with_reference else "ffs",
                     "start": "warm" if warm else "cold",
+                    **({"daemon_backend": daemon.backend} if warm and daemon is not None else {}),
                     # outputs written plain and gzipped after the clock (base.plain_outputs);
                     # runs without this key timed some compression
                     "timing": UNZIPPED,

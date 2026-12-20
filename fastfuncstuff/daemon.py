@@ -1,12 +1,10 @@
-"""Opt-in fork-server daemon for amortizing Python/PyTorch/Numba import costs.
+"""Warm CLI dispatch before the tool imports its dependencies.
 
-When a user starts ``ffs_daemon`` and opts in via ``FFS_DAEMON=1`` (or sets
-``FFS_DAEMON_SOCK``), every supported ``ffs_*`` CLI script intercepts execution
-in :mod:`fastfuncstuff.cli` *before* importing ``torch`` or tool modules, hands
-``(argv, cwd, env, stdin/stdout/stderr)`` over a private Unix domain socket,
-and runs inside a fresh ``os.fork()`` child of the pre-imported parent.
+macOS automatically discovers a per-installation pool of exec-started
+interpreters. Metal must never run in a fork child before exec. Other POSIX
+platforms retain the opt-in fork server (FFS_DAEMON=1).
 
-Why a **fork server** rather than a single mutable worker:
+Why keep fork where supported:
   * Each command gets a clean copy-on-write address space: no OpenMP / Numba
     thread-count leaks, no ``torch.compile`` cache exhaustion, no CUDA
     allocator fragmentation, and no ``os.environ`` / ``cwd`` / singleton
@@ -191,7 +189,22 @@ DEFAULT_PRELOAD_MODULES: tuple[str, ...] = (
     "fastfuncstuff.processing.numba_kernels",
 )
 
-DEFAULT_IDLE_TIMEOUT = 1800.0  # 30 minutes
+DEFAULT_IDLE_TIMEOUT = 0.0 if sys.platform == "darwin" else 1800.0
+_POOL_ACK = -2  # Cancellation travels over this request's socket, never by PID.
+
+
+def _installation() -> str:
+    import hashlib
+
+    identity = (
+        sys.prefix,
+        os.path.realpath(sys.executable),
+        sys.implementation.cache_tag,
+        os.path.realpath(__file__),
+    )
+    return hashlib.sha256(os.fsencode(repr(identity))).hexdigest()[:16]
+
+
 _CONNECT_TIMEOUT = 0.25
 _HDR_STRUCT = struct.Struct("!I")
 _INT_STRUCT = struct.Struct("!i")
@@ -205,6 +218,8 @@ def default_socket_path() -> str:
     else:
         uid = os.getuid() if hasattr(os, "getuid") else 0
         base = os.path.join("/tmp", f"ffs_daemon_{uid}")
+    if sys.platform == "darwin":
+        return os.path.join(base, f"pool-{_installation()}.sock")
     return os.path.join(base, "daemon.sock")
 
 
@@ -216,7 +231,7 @@ def resolve_socket_path() -> str | None:
     explicit = os.environ.get("FFS_DAEMON_SOCK", "").strip()
     if explicit:
         return explicit
-    if flag in {"1", "true", "yes", "on"}:
+    if sys.platform == "darwin" or flag in {"1", "true", "yes", "on"}:
         return default_socket_path()
     return None
 
@@ -250,6 +265,17 @@ def _send_json(sock: socket.socket, payload: dict[str, Any], fds: list[int] | No
 
 def _recv_json_with_fds(sock: socket.socket, max_fds: int = 3) -> tuple[dict[str, Any], list[int]]:
     fds = array.array("i")
+    try:
+        return _read_frame(sock, max_fds, fds)
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+
+
+def _read_frame(
+    sock: socket.socket, max_fds: int, fds: array.array
+) -> tuple[dict[str, Any], list[int]]:
     cmsg_space = socket.CMSG_SPACE(max_fds * fds.itemsize) if max_fds > 0 else 0
     hdr_chunks = bytearray()
     while len(hdr_chunks) < _HDR_STRUCT.size:
@@ -265,6 +291,8 @@ def _recv_json_with_fds(sock: socket.socket, max_fds: int = 3) -> tuple[dict[str
         for cmsg_level, cmsg_type, cmsg_data in ancdata:
             if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
                 fds.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % fds.itemsize)])
+        if len(fds) > max_fds or _flags & socket.MSG_CTRUNC:
+            raise ValueError("unexpected descriptors")
     (length,) = _HDR_STRUCT.unpack(hdr_chunks)
     if length > 16 * 1024 * 1024:
         raise ValueError(f"daemon request too large: {length} bytes")
@@ -286,13 +314,21 @@ def dispatch_to_daemon(
     cwd: str | None = None,
     env: dict[str, str] | None = None,
 ) -> int | None:
-    """Send one CLI invocation to a running fork daemon.
+    """Send one CLI invocation to a running daemon.
 
     Returns the child's exit code on success, or ``None`` if no daemon is
     reachable (allowing transparent fallback to cold execution).
     """
     if sys.platform == "win32" or not hasattr(socket, "AF_UNIX"):
         return None
+    pool = sys.platform == "darwin"
+    if pool:
+        # Automatic discovery must never hand env and stdio to another user.
+        try:
+            if os.lstat(sock_path).st_uid != os.getuid():
+                return None
+        except OSError:
+            return None
     if not os.path.exists(sock_path):
         return None
 
@@ -318,6 +354,8 @@ def dispatch_to_daemon(
             "cwd": os.getcwd() if cwd is None else cwd,
             "env": dict(os.environ) if env is None else dict(env),
         }
+        if pool:
+            req.update(op="pool_run", installation=_installation())
         # Flush client buffers before handing stdio descriptors over.
         try:
             sys.stdout.flush()
@@ -326,11 +364,16 @@ def dispatch_to_daemon(
             pass
         _send_json(sock, req, fds=[0, 1, 2])
         (child_pid,) = _INT_STRUCT.unpack(_recv_exact(sock, _INT_STRUCT.size))
-        if child_pid <= 0:
+        if child_pid <= 0 and child_pid != _POOL_ACK:
             return None
 
         def _forward_signal(signum: int, _frame: Any) -> None:
-            if child_pid > 0:
+            if child_pid == _POOL_ACK:
+                try:
+                    sock.send(bytes([signum]))
+                except OSError:
+                    pass
+            elif child_pid > 0:
                 try:
                     os.kill(child_pid, signum)
                 except OSError:
@@ -345,7 +388,7 @@ def dispatch_to_daemon(
         return 1
     except OSError:
         # Connection dropped before fork ack -> fall back to cold execution.
-        return None if child_pid <= 0 else 1
+        return None if not pool and child_pid <= 0 else 1
     finally:
         signal.signal(signal.SIGINT, old_sigint)
         signal.signal(signal.SIGTERM, old_sigterm)
@@ -353,14 +396,8 @@ def dispatch_to_daemon(
 
 
 def maybe_dispatch_from_cli_init() -> None:
-    """Opt-in hook called from :mod:`fastfuncstuff.cli` before tool imports.
-
-    Cost when disabled (default): one ``os.environ`` lookup (~1 microsecond).
-    """
+    """Dispatch supported scripts before importing tool dependencies."""
     if _IN_DAEMON or sys.platform == "win32":
-        return
-    sock_path = resolve_socket_path()
-    if sock_path is None:
         return
     if not sys.argv:
         return
@@ -375,6 +412,12 @@ def maybe_dispatch_from_cli_init() -> None:
         prog = next((s for s, m in SCRIPT_TO_MODULE.items() if m == name), "")
         module = name if prog else None
     if module is None:
+        return
+    if sys.platform == "darwin" and os.environ.get("FFS_AUDIT"):
+        # The client's audit hook finishes at interpreter exit.
+        return
+    sock_path = resolve_socket_path()
+    if sock_path is None:
         return
     rc = dispatch_to_daemon(
         module, prog if sys.argv[0] == "-m" else sys.argv[0], sys.argv[1:], sock_path=sock_path
@@ -397,7 +440,7 @@ def query_daemon(
         _send_json(sock, {"op": op})
         resp, _ = _recv_json_with_fds(sock, max_fds=0)
         return resp
-    except OSError:
+    except (OSError, EOFError):
         return None
     finally:
         sock.close()
@@ -504,7 +547,7 @@ def _run_in_child(req: dict[str, Any], fds: list[int]) -> None:
         try:
             from multiprocessing import util as mp_util
 
-            getattr(mp_util, "_exit_function")()  # private, absent from typeshed
+            getattr(mp_util, "_exit_function")()  # noqa: B009  # private, absent from typeshed
         except Exception:
             pass
         for stream in (sys.stdout, sys.stderr):
@@ -531,17 +574,29 @@ def serve(
     preload: tuple[str, ...] = DEFAULT_PRELOAD_MODULES,
     ready_fd: int | None = None,
 ) -> int:
-    """Run the single-threaded fork server until stopped or idle-timed-out."""
+    """Run the selected backend until stopped or idle-timed-out."""
     global _IN_DAEMON
     if sys.platform == "win32" or not hasattr(os, "fork"):
         raise RuntimeError("ffs_daemon requires a POSIX platform with os.fork()")
 
     path = sock_path or default_socket_path()
     _prepare_socket_dir(path)
+    if sys.platform == "darwin" and os.stat(Path(path).parent).st_uid != os.getuid():
+        raise PermissionError("daemon socket directory must belong to this user")
 
     # Refuse to clobber a live daemon on the same socket.
     if os.path.exists(path):
-        if query_daemon("status", sock_path=path, timeout=0.3) is not None:
+        if sys.platform == "darwin":
+            # A second start during preload must not unlink a live socket.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.3)
+                try:
+                    probe.connect(path)
+                except (ConnectionRefusedError, FileNotFoundError):
+                    pass
+                else:
+                    raise RuntimeError(f"ffs_daemon is already listening at {path}")
+        elif query_daemon("status", sock_path=path, timeout=0.3) is not None:
             raise RuntimeError(f"ffs_daemon is already listening at {path}")
         try:
             os.unlink(path)
@@ -550,6 +605,10 @@ def serve(
 
     _IN_DAEMON = True
     t_start = time.monotonic()
+    if sys.platform == "darwin":
+        from ._daemon_pool import serve_pool
+
+        return serve_pool(path, idle_timeout, preload, ready_fd)
     loaded = _preload_modules(preload)
 
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -787,7 +846,7 @@ def start_background(
     idle_timeout: float = DEFAULT_IDLE_TIMEOUT,
     startup_timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Spawn the fork server detached in the background and wait until ready."""
+    """Spawn the daemon detached in the background and wait until ready."""
     path = sock_path or default_socket_path()
     existing = query_daemon("status", sock_path=path, timeout=0.3)
     if existing is not None:
@@ -809,6 +868,8 @@ def start_background(
     ]
     env = dict(os.environ)
     env["FFS_DAEMON"] = "0"
+    if sys.platform == "darwin":
+        env.pop("FFS_AUDIT", None)
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,

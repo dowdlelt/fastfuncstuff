@@ -15,6 +15,26 @@ pip install -e .          # Python >= 3.11; add ".[dev]" for tests + linters
 See **[INSTALL.md](INSTALL.md)** for details about conda / uv,  `zstd` needed for `.nii.zst`, Bash requirements for `ffs_autoproc` scripts, FreeSurfer / AFNI / ROMEO / SPM-template expectations, and a list of the environment variable the tools read.
 If something fails at install or launch time, see **[TROUBLESHOOTING.md](TROUBLESHOOTING.md)**.
 
+### Keep command-line tools warm
+
+On macOS (beta), run `ffs_daemon start` once. Supported commands in the same Python
+environment and FFS checkout discover it automatically, including in new shells.
+Run `ffs_daemon restart` after updating code or dependencies. Use
+`ffs_daemon status` to inspect the pool and `ffs_daemon stop` to shut it down.
+Stop or restart between jobs, since either interrupts active workers.
+
+The daemon keeps one Python process warm, grows to four for concurrent jobs,
+then releases spare workers after a minute. It stays up until stopped or the
+session ends. Workers can retain imported modules and caches across commands.
+The [macOS tool list](docs/daemon-macos.md) explains which commands reuse
+a worker and which retire it after one job. For a fresh interpreter, prefix
+a command with `FFS_DAEMON=0`. GUI tools,
+audits, some orchestration commands, explicit `cpu,N` overrides and incompatible
+import settings bypass the pool. Benchmark workers use private daemons.
+
+Linux retains the opt-in fork server. Run `ffs_daemon start` and
+`eval "$(ffs_daemon env)"` in your shell. The default idle timeout is 30 minutes.
+
 ### Try a synthetic GLM
 
 Run `python examples/synthetic_glm.py` from the checkout after installation.

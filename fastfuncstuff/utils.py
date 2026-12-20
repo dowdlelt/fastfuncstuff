@@ -28,6 +28,14 @@ from fastfuncstuff._io_progress import (  # noqa: F401 — re-exported for calle
 # data resident? does this plan match?) would otherwise be false on a Mac: wrong
 # branch at best, a refusal at worst. There is only ever one Metal device.
 MPS_DEVICE = torch.device("mps", 0)
+# The reusable worker synchronizes only requests which selected Metal.
+_MPS_SELECTED = False
+
+
+def _select_mps() -> torch.device:
+    global _MPS_SELECTED
+    _MPS_SELECTED = True
+    return MPS_DEVICE
 
 
 _ALLOCATOR_TUNED = False
@@ -114,7 +122,7 @@ def get_device(prefer_device: str | None = None) -> torch.device:
                     "MPS device requested but not available. Enable Apple Metal Performance "
                     "Shaders (macOS 13+ with Apple Silicon) before running."
                 )
-            return MPS_DEVICE
+            return _select_mps()
         if prefer_device == "cuda":
             if not torch.cuda.is_available():
                 raise RuntimeError(
@@ -144,7 +152,7 @@ def get_device(prefer_device: str | None = None) -> torch.device:
             )
             return torch.device("cpu")
         if mps_fallback_active():
-            return MPS_DEVICE
+            return _select_mps()
         warnings.warn(
             "MPS is available but the PyTorch CPU fallback did not arm (torch was "
             "imported before fastfuncstuff, or PYTORCH_ENABLE_MPS_FALLBACK=0). "
@@ -1014,6 +1022,8 @@ def configure_torch_backends(
     """
     # Set both ways: the switch is process-global, so tf32=False must undo an
     # earlier in-process caller's "high" rather than inherit it.
+    if device.type == "mps":
+        _select_mps()
     torch.set_float32_matmul_precision("high" if tf32 else "highest")
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True

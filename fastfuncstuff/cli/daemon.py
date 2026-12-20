@@ -1,12 +1,12 @@
-"""CLI for managing the opt-in fastfuncstuff fork server (``ffs_daemon``).
+"""CLI for managing the fastfuncstuff warm runtime (``ffs_daemon``).
 
 Commands:
-    ffs_daemon start     Start the fork server in the background
+    ffs_daemon start     Start the daemon in the background
     ffs_daemon stop      Stop the running fork server
-    ffs_daemon restart   Restart the fork server (picks up code edits)
+    ffs_daemon restart   Restart the daemon (picks up code edits)
     ffs_daemon status    Show daemon PID, uptime, and requests served
     ffs_daemon env       Print shell exports (``eval "$(ffs_daemon env)"``)
-    ffs_daemon run       Run the fork server in the foreground
+    ffs_daemon run       Run the daemon in the foreground
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import os
 import shlex
+import sys
 import tempfile
 
 from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter
@@ -31,16 +32,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = FfsArgumentParser(
         prog="ffs_daemon",
         description=(
-            "Opt-in fork server that keeps Python, PyTorch, NumPy, SciPy, "
-            "NiBabel, and Numba pre-imported in a single-threaded parent and "
-            "forks a clean child per ffs_* invocation. Activate with FFS_DAEMON=1 "
-            "(transparently falls back to normal cold launch if not running)."
+            "Keep Python dependencies warm for ffs_* commands. On macOS, start "
+            "enables automatic discovery of warm workers (macOS beta) in this installation. "
+            "Other POSIX systems use a fork server with FFS_DAEMON=1. "
+            "Set FFS_DAEMON=0 to bypass either backend."
         ),
         epilog=(
             "Examples:\n"
             "  # Start for an interactive shell:\n"
             "  ffs_daemon start\n"
-            '  eval "$(ffs_daemon env)"\n'
+            '  eval "$(ffs_daemon env)"  # optional on macOS\n'
             "\n"
             "  # Scoped daemon inside a bash script (exits cleanly with the script):\n"
             '  eval "$(ffs_daemon start -scoped)"\n'
@@ -111,7 +112,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.action == "start":
         if args.scoped and not args.socket:
-            d = tempfile.mkdtemp(prefix="ffs_daemon_scoped_")
+            d = tempfile.mkdtemp(
+                prefix="ffs_daemon_scoped_", dir="/tmp" if sys.platform == "darwin" else None
+            )
             os.chmod(d, 0o700)
             sock = os.path.join(d, "daemon.sock")
         else:
@@ -126,7 +129,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"ffs_daemon running (pid {info['pid']}, {info['preloaded']} modules preloaded, "
                 f"socket {info['socket']})"
             )
-            print('Enable in this shell with: eval "$(ffs_daemon env)"')
+            if sys.platform == "darwin" and sock == default_socket_path():
+                print("Available automatically to commands in this installation.")
+            else:
+                print('Enable in this shell with: eval "$(ffs_daemon env)"')
         return 0
 
     if args.action == "stop":
@@ -158,6 +164,13 @@ def main(argv: list[str] | None = None) -> int:
             f"requests={info['requests']} active={info['active_children']} "
             f"preloaded={info['preloaded']} socket={info['socket']}"
         )
+        if info.get("backend") == "persistent":
+            print(
+                f"backend=persistent (macOS beta) workers={info['workers']} idle={info['idle']} "
+                f"queued={info['queued']} single_use={info.get('single_use', 0)} "
+                f"recycled={info['recycled']} "
+                f"worker_rss={info['worker_rss'] / 1024**2:.0f} MiB (last reported)"
+            )
         return 0
 
     if args.action == "env":
