@@ -55,9 +55,9 @@ BY_KEY = {p.key: p for p in PACKAGES}
 
 def spm_dir() -> str | None:
     """SPM's folder ($FFS_SPM_DIR) when MATLAB is here to run it."""
-    from ..benchmark.checks.segment import MATLAB, SPM_DIR
+    from ..benchmark.checks.base import SPM_DIR, matlab_exe
 
-    matlab = os.environ.get("FFS_MATLAB", MATLAB)
+    matlab = matlab_exe()
     if not (shutil.which(matlab) or Path(matlab).is_file()):
         return None
     return str(SPM_DIR) if (SPM_DIR / "spm.m").is_file() else None
@@ -65,9 +65,10 @@ def spm_dir() -> str | None:
 
 def nordic_dir() -> str | None:
     """The NIFTI_NORDIC toolbox when MATLAB is here to run it."""
-    from ..benchmark.checks.nordic import MATLAB, NORDIC_TOOLBOX
+    from ..benchmark.checks.base import matlab_exe
+    from ..benchmark.checks.nordic import NORDIC_TOOLBOX
 
-    matlab = os.environ.get("FFS_MATLAB", MATLAB)
+    matlab = matlab_exe()
     if not (shutil.which(matlab) or Path(matlab).is_file()):
         return None
     return str(NORDIC_TOOLBOX) if (NORDIC_TOOLBOX / "NIFTI_NORDIC.m").is_file() else None

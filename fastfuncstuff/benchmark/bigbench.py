@@ -276,6 +276,22 @@ def launch(cmd, root, log, jobs, check):
             print(last.strip(), flush=True)
 
 
+def compact_store(root):
+    """Gzip the references the last check stored, now that no worker is being timed."""
+    from .refstore import compact, store_root
+
+    store = store_root(root / "units")
+    if store is None or not store.is_dir():
+        return
+    try:
+        freed = compact(store)
+    except (OSError, subprocess.CalledProcessError) as exc:  # saves space only: never ends a run
+        print(f"Reference store not compressed: {exc}", flush=True)
+        return
+    if freed > 1e8:
+        print(f"Reference store gzipped, {freed / 1e9:.1f} GB freed", flush=True)
+
+
 def locked(root):
     """The launcher holds the queue locks across checks, including during submit."""
     import fcntl
@@ -428,6 +444,8 @@ def run_queue(jobs, args, flags, stop, stamp):
                     before_run = rows[check]
                     launch(cmd, root, log, jobs, check)
             ran = True
+            if not args.plan:
+                compact_store(root)
             if not args.plan and not args.no_submit:
                 # after every check, into this run's one folder: a four-day run can be
                 # synced (and ingested) at any point, not only when it ends

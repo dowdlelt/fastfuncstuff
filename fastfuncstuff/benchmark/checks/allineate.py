@@ -54,7 +54,6 @@ but not always, so the bench measures when they can be trusted.
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 from pathlib import Path
@@ -72,6 +71,7 @@ from .base import (
     cpu_threads,
     ffs_threads,
     ffs_version,
+    spm_tpm,
     timed,
 )
 
@@ -385,10 +385,12 @@ class AllineateCheck(Check):
         epi, _ = self.trim_noise(epi, work, log, res)
         if not self.reuse_prepared(work, mean):
             timed(["3dTstat", "-overwrite", "-mean", "-prefix", str(mean), str(epi)], work, log)
-        tpm = os.environ.get("FFS_TPM")  # provenance names it on a reused strip too
+        tpm = spm_tpm()  # provenance names it on a reused strip too
         if not self.reuse_prepared_dir(work, "seg"):
             if not tpm:
-                raise RuntimeError("FFS_TPM (SPM's tpm/TPM.nii) is needed for the T1 strip")
+                raise RuntimeError(
+                    "no TPM.nii for the T1 strip: set FFS_TPM, or FFS_SPM_DIR to SPM's folder"
+                )
             seg.parent.mkdir(exist_ok=True)
             timed(["ffs_segment", "-input", str(t1), "-tpm", tpm, "-prefix", str(seg), "-brain",
                    "-no_invwarp", "-device", device], work, log, timeout_s=1800)  # fmt: skip

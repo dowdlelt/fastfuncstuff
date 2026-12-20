@@ -19,6 +19,9 @@ model and thread count), since a speed-up computed against another machine's ref
 time is not a speed-up. On any other class the hit returns ``None`` for the time and the
 unit records accuracy without a reference timing.
 
+Disk space: a stored ``.nii`` may be gzipped in place and a hit unpacks it. ffs_bigbench
+does so between checks (:func:`compact`); ``pigz`` by hand works too.
+
 Adopting old runs: on a miss whose outputs already exist, the unit's own commands.log
 is read. When the same command (after normalisation) finished there, newer than every
 input, those outputs are taken into the store with the logged time instead of fitting
@@ -196,6 +199,50 @@ def _place(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+def _stored(f: Path) -> Path | None:
+    """The file an entry holds as ``f``: itself, or ``f.gz`` for a ``.nii`` gzipped since
+    (:func:`compact`, or ``pigz`` by hand). The plain file wins: beside it, a ``.gz`` may
+    still be being written."""
+    if f.is_file():
+        return f
+    gz = f.with_name(f.name + ".gz")
+    return gz if f.name.endswith(".nii") and gz.is_file() else None
+
+
+def _unpack(src: Path, dst: Path) -> None:
+    """``src`` (.nii.gz) decompressed to ``dst``, whole or not at all."""
+    import gzip
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f"{dst.name}.tmp{os.getpid()}")
+    try:
+        with gzip.open(src, "rb") as fi, open(tmp, "wb") as fo:
+            shutil.copyfileobj(fi, fo, 1 << 22)
+        tmp.replace(dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def compact(root: Path) -> int:
+    """Gzip the plain ``.nii`` files in a store; returns the bytes freed. It takes every
+    thread, so call it only while nothing is being timed. A file a unit still hard-links is
+    left alone: its bytes would stay, and the ``.gz`` would come on top."""
+    from ..io.afni import _compress_gz
+
+    freed = 0
+    for f in sorted(Path(root).glob("??/*/*.nii")):
+        st = f.stat()
+        if st.st_nlink > 1:
+            continue
+        gz = f.with_name(f.name + ".gz")
+        gz.unlink(missing_ok=True)  # left by an interrupted pass, perhaps partial
+        _compress_gz(f, gz, remove_original=False)
+        os.chmod(gz, 0o444)
+        f.unlink()
+        freed += st.st_size - gz.stat().st_size
+    return freed
+
+
 def _entry(root: Path, key: str) -> Path:
     return root / key[:2] / key
 
@@ -206,7 +253,7 @@ def lookup(root: Path, key: str) -> dict | None:
         meta = json.loads((d / "meta.json").read_text())
     except (OSError, ValueError):
         return None
-    if not all((d / f).is_file() for f in meta["files"]):
+    if not all(_stored(d / f) for f in meta["files"]):
         return None
     return meta
 
@@ -227,8 +274,13 @@ def restore(
     d = _entry(root, key)
     dest = {f"o{i}": o for i, o in enumerate(outputs)} | {f"d{j}": p for j, p in enumerate(derived)}
     for f, slot in zip(meta["files"], _slots(meta), strict=True):
-        if slot in dest:
-            _place(d / f, Path(dest[slot]))
+        if slot not in dest:
+            continue
+        src = _stored(d / f) or d / f
+        if src.name == f:
+            _place(src, Path(dest[slot]))
+        else:
+            _unpack(src, Path(dest[slot]))
 
 
 def _write_entry(root: Path, key: str, meta: dict, files: dict[str, Path], replace: bool) -> None:

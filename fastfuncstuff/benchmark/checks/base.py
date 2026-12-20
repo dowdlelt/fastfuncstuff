@@ -373,6 +373,33 @@ def afni_version(prog: str = "3dvolreg") -> str:
     return out.split("version=")[-1].split()[0] if "version=" in out else out.strip()[:80]
 
 
+SPM_DIR = Path(
+    os.environ.get("FFS_SPM_DIR") or Path.home() / "Dropbox/Resources/code/matlab_toolboxes/spm25"
+)
+# where the installers put MATLAB when it is not on PATH (Mac, Linux)
+MATLAB_INSTALLS = ("/Applications/MATLAB_R*.app/bin/matlab", "/usr/local/MATLAB/R*/bin/matlab")
+
+
+def matlab_exe() -> str:
+    """The MATLAB to run: ``$FFS_MATLAB``, else the one on PATH, else the newest installed.
+    Plain ``matlab`` when there is none, so a check can test for it or fail naming it."""
+    import glob
+    import shutil
+
+    if found := os.environ.get("FFS_MATLAB") or shutil.which("matlab"):
+        return found
+    installed = [p for pattern in MATLAB_INSTALLS for p in sorted(glob.glob(pattern))]
+    return installed[-1] if installed else "matlab"
+
+
+def spm_tpm() -> str | None:
+    """SPM's tissue priors: ``$FFS_TPM``, else ``tpm/TPM.nii`` in :data:`SPM_DIR`."""
+    if env := os.environ.get("FFS_TPM"):
+        return env
+    p = SPM_DIR / "tpm" / "TPM.nii"
+    return str(p) if p.is_file() else None
+
+
 class Check:
     name = ""
     description = ""

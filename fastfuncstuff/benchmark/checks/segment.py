@@ -18,7 +18,6 @@ Judges:
 from __future__ import annotations
 
 import gzip
-import os
 import shutil
 from pathlib import Path
 
@@ -27,19 +26,18 @@ import numpy as np
 from .. import census
 from ..report_spec import Metric, ReportSpec
 from .base import (
+    SPM_DIR,
     Check,
     UnitResult,
     _stable_rank,
     cpu_threads,
     ffs_threads,
     ffs_version,
+    matlab_exe,
+    spm_tpm,
     timed_cached,
 )
 
-MATLAB = "/usr/local/MATLAB/R2025a/bin/matlab"
-SPM_DIR = Path(
-    os.environ.get("FFS_SPM_DIR") or Path.home() / "Dropbox/Resources/code/matlab_toolboxes/spm25"
-)
 # dataset -> where its manual labels live, and the label codes per tissue
 TRUTH = {
     "ds005216": {
@@ -191,9 +189,9 @@ class SegmentCheck(Check):
     def run(self, key, inputs, work, device):
         import nibabel as nib
 
-        tpm = os.environ.get("FFS_TPM")
+        tpm = spm_tpm()
         if not tpm:
-            raise RuntimeError("FFS_TPM (SPM's tpm/TPM.nii) is needed")
+            raise RuntimeError("no TPM.nii: set FFS_TPM, or FFS_SPM_DIR to SPM's folder")
         imgs = [r for r in inputs if r.endswith((".nii", ".nii.gz"))]
         truth_rel = next((r for r in imgs if r.startswith("derivatives/")), None)
         t1_rel = next(r for r in imgs if r != truth_rel)
@@ -213,7 +211,7 @@ class SegmentCheck(Check):
             else:
                 shutil.copyfile(src, t1)
         threads = cpu_threads()
-        matlab = os.environ.get("FFS_MATLAB", MATLAB)
+        matlab = matlab_exe()
         ref_c = [ref / f"c{k}t1.nii" for k in (1, 2, 3)]
         # No MATLAB (the Mac host): time and truth-score ffs alone; the run is then
         # recorded ffs-only and the report keeps SPM's side from a complete run.

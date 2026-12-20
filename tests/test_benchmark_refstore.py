@@ -96,6 +96,55 @@ def test_an_entry_whose_files_were_deleted_is_refilled(unit):
     assert prov["store"] == "hit" and _runs(counter) == 2
 
 
+def test_an_entry_gzipped_by_hand_is_unpacked_not_refit(unit):
+    """An 80 GB store of plain .nii can be gzipped in place without paying for the fits again."""
+    import gzip
+
+    work, tool, src, counter = unit
+    out = work / "ref" / "out.nii"
+    cmd = [sys.executable, str(tool), str(src), str(out)]
+
+    def run():
+        prov: dict = {}
+        refstore.timed_ref(
+            cmd, [out], work, work / "commands.log", version="v1", threads=4, provenance=prov
+        )
+        return prov["store"]
+
+    assert run() == "miss"
+    stored = next((work.parents[3] / "refstore").rglob("out0_out.nii"))
+    gz = stored.with_name("out0_out.nii.gz")
+    gz.write_bytes(b"half written")  # pigz still at work: the plain file is used
+    assert run() == "hit" and out.read_text() == "ABC"
+    gz.write_bytes(gzip.compress(stored.read_bytes()))
+    stored.unlink()
+    assert run() == "hit" and _runs(counter) == 1
+    assert out.read_text() == "ABC"  # over the previous restore, a link into the store
+    assert [p.name for p in out.parent.iterdir()] == ["out.nii"]
+
+
+def test_compact_gzips_what_no_unit_links_and_the_entry_still_hits(unit):
+    work, tool, src, counter = unit
+    out = work / "ref" / "out.nii"
+    cmd = [sys.executable, str(tool), str(src), str(out)]
+    log = work / "commands.log"
+    store = work.parents[3] / "refstore"
+    refstore.timed_ref(cmd, [out], work, log, version="v1", threads=4)
+    stored = next(store.rglob("out0_out.nii"))
+
+    refstore.compact(store)
+    assert stored.is_file()  # the unit's copy is the same inode: gzipping would add bytes
+
+    out.unlink()  # pruned
+    gz = stored.with_name("out0_out.nii.gz")
+    gz.write_bytes(b"cut short")  # an interrupted pass
+    gz.chmod(0o444)
+    refstore.compact(store)
+    assert not stored.exists() and gz.is_file()
+    refstore.timed_ref(cmd, [out], work, log, version="v1", threads=4)
+    assert out.read_text() == "ABC" and _runs(counter) == 1
+
+
 def test_another_unit_with_the_same_input_reuses_the_fit(unit):
     work, tool, src, counter = unit
     _run(work, tool, src, counter)

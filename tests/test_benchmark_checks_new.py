@@ -693,6 +693,35 @@ def test_segment_runs_ffs_only_without_matlab(tmp_path, monkeypatch):
     assert [t[0] for t in res.timings] == ["ffs"] and "reference" not in res.metrics
 
 
+def test_matlab_and_tpm_are_found_without_env_vars(tmp_path, monkeypatch):
+    """mac12 2026-12-20: 32 units failed on a Linux MATLAB path and an unset FFS_TPM."""
+    from fastfuncstuff.benchmark.checks import base
+
+    monkeypatch.delenv("FFS_MATLAB", raising=False)
+    monkeypatch.delenv("FFS_TPM", raising=False)
+    apps = tmp_path / "apps"
+    for release in ("R2024b", "R2025a"):
+        exe = apps / release / "matlab"
+        exe.parent.mkdir(parents=True)
+        exe.touch(mode=0o755)
+    monkeypatch.setattr(base, "MATLAB_INSTALLS", (f"{apps}/R*/matlab",))
+    monkeypatch.setattr(base, "SPM_DIR", tmp_path / "spm")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert base.matlab_exe() == str(apps / "R2025a/matlab")
+    monkeypatch.setenv("PATH", str(apps / "R2024b"))  # PATH beats a newer install
+    assert base.matlab_exe() == str(apps / "R2024b/matlab")
+    monkeypatch.setenv("FFS_MATLAB", "/mine/matlab")
+    assert base.matlab_exe() == "/mine/matlab"
+
+    assert base.spm_tpm() is None
+    tpm = tmp_path / "spm/tpm/TPM.nii"
+    tpm.parent.mkdir(parents=True)
+    tpm.touch()
+    assert base.spm_tpm() == str(tpm)
+    monkeypatch.setenv("FFS_TPM", "/mine/TPM.nii")
+    assert base.spm_tpm() == "/mine/TPM.nii"
+
+
 def _melodic_fake(monkeypatch, *, singular: bool):
     """Fake the AFNI prep, MELODIC and ffs_ica calls of the melodic check; log the calls."""
     from pathlib import Path

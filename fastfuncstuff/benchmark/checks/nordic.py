@@ -35,13 +35,13 @@ from .base import (
     cpu_threads,
     ffs_threads,
     ffs_version,
+    matlab_exe,
     timed_cached,
     trailing_noise_count,
     volume_means,
 )
 
 NORDIC_TOOLBOX = Path.home() / "Dropbox/Resources/code/matlab_toolboxes/NORDIC_Raw"
-MATLAB = "/usr/local/MATLAB/R2025a/bin/matlab"
 # under the overnight service MemoryMax (scripts/bench_overnight.sh, 200G) with room for
 # the check's own float32 copies; override per host with FFS_MATLAB_MAX_GB
 MATLAB_MAX_GB = float(os.environ.get("FFS_MATLAB_MAX_GB") or 160)
@@ -186,7 +186,7 @@ class NordicCheck(Check):
             + f" NIFTI_NORDIC('mag{ext_mag}', 'phase{ext}', 'nordic', ARGA);"
         )
         out_ref, gf_ref = ref / "nordic.nii", ref / "gfactor_nordic.nii"
-        matlab = os.environ.get("FFS_MATLAB", MATLAB)
+        matlab = matlab_exe()
         # Through the reference store, so an ffs change never refits MATLAB (4-10 min a
         # long run): the unit's own copy is pruned as regenerable, and a cache kept only
         # there sent every redo back to MATLAB. The script names its inputs as plain
