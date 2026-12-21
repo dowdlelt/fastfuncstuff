@@ -3702,7 +3702,7 @@ _patch_sum_4 = _patch_sum(4, 4)
 _patch_sum_6 = _patch_sum(6, 8)
 _patch_sum_8 = _patch_sum(8, 8)
 _patch_sum_10 = _patch_sum(10, 16)
-_ROW_PAD = 5, 16  # samples a patch row may read before / after the image
+_PATCH_PAD = 5, 16  # samples a patch row may read before / after the image
 
 # Taylor coefficients in x**2 of cos(x) for |x| <= pi/2, and of cos(x), sin(x)/x for |x| <= 0.63:
 # exact to float64 there, and unlike the libm calls they vectorise.
@@ -3816,7 +3816,7 @@ def _patch_resample_kernel(
                 wz[j] = W[2, j, i]
                 yo[j] = min(max(B[1, i] + lo + j, 0), ny - 1) * nxp
                 zo[j] = min(max(B[2, i] + lo + j, 0), nz - 1) * ny * nxp
-            base = min(max(B[0, i] + lo + _ROW_PAD[0], 0), nxp - 16)
+            base = min(max(B[0, i] + lo + _PATCH_PAD[0], 0), nxp - 16)
             if nt == 10:
                 out[p0 + i] = _patch_sum_10(vol, base, yo, zo, wy, wz, wx)
             elif nt == 8:
@@ -3852,9 +3852,9 @@ def separable_resample_cpu(
         pts = [t.detach().contiguous().numpy() for t in (xs, ys, zs)]
         nz, ny, nx = src.shape[1:]
         for ch in range(src.shape[0]):
-            vol = np.pad(src[ch], ((0, 0), (0, 0), _ROW_PAD), mode="edge").reshape(-1)
+            vol = np.pad(src[ch], ((0, 0), (0, 0), _PATCH_PAD), mode="edge").reshape(-1)
             _with_threads(
-                _patch_resample_kernel, vol, nz, ny, nx + sum(_ROW_PAD), *pts,
+                _patch_resample_kernel, vol, nz, ny, nx + sum(_PATCH_PAD), *pts,
                 SEPARABLE_KERNEL_IDS[kernel_name], float(wrad), bool(hamming),
                 np.cos(angle), np.sin(angle), out[ch],
             )  # fmt: skip
