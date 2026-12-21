@@ -177,8 +177,8 @@ class MocoCheck(Check):
         references=("ref", "volreg", "niimath", "mcflirt", "ref_niimath", "ref_mcflirt"),
         metrics=(
             Metric("reference.aff12_max_trans_mm", "Largest translation difference (mm)",
-                   line=0.5, line_label="gate", log=True,
-                   note="Over all volumes, between the two tools' base-to-source matrices.", headline=True),
+                   log=True,
+                   note="Over all volumes, between the two tools' base-to-source matrices."),
             Metric("reference.aff12_max_rot", "Largest rotation-block difference",
                    line=0.05, line_label="gate", log=True,
                    note="Largest element difference of the matrices' 3x3 blocks."),
@@ -186,7 +186,9 @@ class MocoCheck(Check):
                    log=True, note="RMS over the brain's voxels of the distance between where the two "
                    "tools put them; the median over the run's volumes."),
             Metric("reference.disp_rms_max_mm", "Distance from 3dvolreg over the brain, worst volume (mm)",
-                   log=True),
+                   line=0.1, line_label="gate", log=True, headline=True,
+                   note="The same distance in the run's worst volume. Up to 0.1 mm matches; "
+                   "0.1 to 0.2 mm just misses."),
             Metric("reference.mean_image_r", "Mean corrected image, r with 3dvolreg's",
                    better="higher", line=0.98, line_label="gate"),
             Metric("reference.motion_min_r", "Motion parameters, lowest r over the six",
@@ -204,7 +206,6 @@ class MocoCheck(Check):
             ("realdata.motion_r2_{tool}", "ffs", "volreg", 0.002),
             ("realdata.motion_r2_{tool}", "ffs", "niimath", 0.002),
         ),
-        info=(("reference.disp_rms_max_mm", "", ""),),
     )  # fmt: skip
 
     def unit_inputs(self, files, index):

@@ -513,7 +513,11 @@ def fig_accuracy(acc: pd.DataFrame, out: Path, stem: str, ncol: int = 4) -> str:
             ax.axvline(0, color=INK2, lw=0.8, zorder=1)
         ax.set_xlim(*lim)
         if gate is not None:
-            ax.axvspan(gx, lim[1], color="#fbe3e1", lw=0, zorder=0)
+            edge = 2 * gate if first.better == "lower" else gate - (1 - gate)
+            ex = 1 - edge if near1 else edge  # where grade() turns from just misses to fails
+            ax.axvspan(gx, min(ex, lim[1]), color="#fdf1cc", lw=0, zorder=0)
+            if ex < lim[1]:
+                ax.axvspan(ex, lim[1], color="#fbe3e1", lw=0, zorder=0)
             ax.axvline(gx, color="#b3261e", lw=1.1, ls=(0, (4, 2)), zorder=5)
             ok = v <= gate if first.better == "lower" else v >= gate
             note = f"gate {gate:g}: {ok.mean():.1%} inside"
