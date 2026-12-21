@@ -452,6 +452,16 @@ def _recording_movie(recorder, device: torch.device):
 _pivot: ContextVar[tuple[Tensor, Tensor] | None] = ContextVar("_ffs_allineate_pivot", default=None)
 
 
+def _set_deterministic(on: bool, warn_only: bool) -> None:
+    """``torch.use_deterministic_algorithms`` for eager kernels only. torch's own also sets a
+    flag of its compiler's, importing the compiler (900 modules, 0.8 s a process) to do so;
+    nothing under :func:`_deterministic_scatter` compiles."""
+    if "torch._inductor.config" in sys.modules:
+        torch.use_deterministic_algorithms(on, warn_only=warn_only)
+    else:
+        torch._C._set_deterministic_algorithms(on, warn_only=warn_only)
+
+
 @contextmanager
 def _deterministic_scatter():
     """Deterministic CUDA scatters for one alignment, then the caller's setting back.
@@ -470,7 +480,7 @@ def _deterministic_scatter():
         torch.are_deterministic_algorithms_enabled(),
         torch.is_deterministic_algorithms_warn_only_enabled(),
     )
-    torch.use_deterministic_algorithms(True, warn_only=True)
+    _set_deterministic(True, True)
     try:
         with warnings.catch_warnings():
             warnings.filterwarnings(
@@ -478,7 +488,7 @@ def _deterministic_scatter():
             )
             yield
     finally:
-        torch.use_deterministic_algorithms(was, warn_only=warn_only)
+        _set_deterministic(was, warn_only)
 
 
 def _deterministic(fn):
@@ -1845,7 +1855,7 @@ def _coarse_search_joint(
             valid_base_np,
             score_w_np,
         ) = pearson_c.cpu_csr
-        pts_sorted = np.ascontiguousarray(pts_xyz.detach().to(source_blur.dtype).numpy()[gather_np])
+        pts_sorted = pts_xyz.detach().to(source_blur.dtype).numpy()[gather_np].T.copy()
         with torch.no_grad():
             val = affine_sample_local_pearson_cpu(
                 source_blur,
@@ -2378,9 +2388,9 @@ def _batched_sampled_cost(
         and pearson_base.cpu_csr is not None
         and not torch.compiler.is_compiling()
     ):
-        cpu_direct_pts = np.ascontiguousarray(
+        cpu_direct_pts = (
             points_xyz.detach().to(source_stage.dtype).numpy()[pearson_base.cpu_csr[0]]
-        )
+        ).T.copy()  # (3, M)
     micho_prep: cost_hist.PreparedJointHistBase | None = None
     cpu_micho_pts: np.ndarray | None = None
     if ctx.micho is not None:

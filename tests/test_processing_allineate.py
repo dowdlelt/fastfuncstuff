@@ -2894,3 +2894,25 @@ def test_auto_sampling_reads_native_voxels_only_near_the_grid(monkeypatch, mode,
         verb=0, sample=sample, skip_blur=True,
     )  # fmt: skip
     assert sampled == [native]
+
+
+def test_vector_blok_scorer_matches_the_scalar_one():
+    """float32 inputs take the pass-per-block sums, float64 ones the point-by-point loop; both
+    parallel layouts, with points off every face of the source."""
+    from fastfuncstuff.processing.numba_kernels import affine_sample_local_pearson_cpu
+
+    rng = np.random.default_rng(0)
+    nz, ny, nx = 14, 17, 19
+    src = torch.from_numpy(rng.random((nz, ny, nx)).astype(np.float32))
+    pts = rng.uniform([-2, -2, -2], [nx + 1, ny + 1, nz + 1], (4000, 3)).astype(np.float32).T.copy()
+    ptr = np.array([0, 3, 300, 1500, 4000])  # shorter and longer than one pass
+    w, b = rng.random((2, 4000)).astype(np.float32)
+    tot = lambda v: np.add.reduceat(v.astype(np.float64), ptr[:-1])  # noqa: E731
+    sw, swx = tot(w), tot(w * b)
+    args = (w, w * b, ptr, sw, sw, swx, tot(w * b * b) - swx**2 / sw, np.ones(4, bool), sw, 4)
+    for n in (2, 40):  # split by blok, split by candidate
+        mats = np.eye(4) + rng.normal(0, 0.02, (n, 4, 4))
+        mats = torch.from_numpy(mats.astype(np.float32))
+        fast = affine_sample_local_pearson_cpu(src, mats, pts, *args, 0.9999, 1.0)
+        slow = affine_sample_local_pearson_cpu(src.double(), mats, pts, *args, 0.9999, 1.0)
+        np.testing.assert_allclose(fast.numpy(), slow.numpy(), rtol=1e-4, atol=1e-6)

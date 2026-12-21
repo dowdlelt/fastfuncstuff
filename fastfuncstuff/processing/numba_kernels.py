@@ -18,7 +18,9 @@ import torch
 from numba import prange
 from torch import Tensor
 
-njit = numba.njit
+# Python's division rules put a zero check, hence a branch that can raise, inside every
+# loop that divides, and LLVM will not vectorise those. NumPy's rules give inf/nan instead.
+njit = functools.partial(numba.njit, error_model="numpy")
 
 # torch's arm64 build compiles ATen with multiply-add contraction, so the float32
 # arithmetic inside one fused ATen kernel (grid_sampler and its backward) rounds
@@ -28,7 +30,7 @@ njit = numba.njit
 # that replay a chain of separate torch elementwise ops (the Jacobian) must NOT
 # contract: each of those ops rounds on its own.
 _ATEN_CONTRACTS = platform.machine().lower() in {"arm64", "aarch64"}
-njit_aten = functools.partial(numba.njit, fastmath={"contract"} if _ATEN_CONTRACTS else False)
+njit_aten = functools.partial(njit, fastmath={"contract"} if _ATEN_CONTRACTS else False)
 
 _F1 = np.float32(1.0)
 _F2 = np.float32(2.0)
@@ -805,7 +807,7 @@ _GN_SPLIT_TASKS = 64
 
 # reassoc lets LLVM vectorise the block dot products (and contract fuses them); the
 # kernel promises float32 rounding, not bit-identity, so neither costs a guarantee.
-@numba.njit(parallel=True, cache=True, fastmath={"reassoc", "contract"})
+@njit(parallel=True, cache=True, fastmath={"reassoc", "contract"})
 def _gn_normal_eqs_kernel(g, hw, bt, scale, omega, res, mean, has_mean, nsplit, hpart, gpart):
     nd, nb = g.shape[0], bt.shape[1]
     ncol = nd * nb
@@ -5212,6 +5214,76 @@ def _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz):
     return c0 * (1.0 - fz) + c1 * fz
 
 
+# No inline="always" on a kernel with its own fastmath: numba would compile the body under
+# the caller's flags. LLVM inlines the call and keeps them.
+_SUM = {"reassoc", "contract", "nsz"}
+_PTS = 256  # points per pass of _affine_blok_sums
+
+
+@njit(fastmath=_SUM | {"nnan"})
+def _affine_cells(dims, m, pts, start, n, pos, cell, frac):  # pragma: no cover - compiled
+    """The source cell and the fractions inside it of ``n`` points taken through ``m``;
+    ``frac[3]`` is 1 inside the field of view and 0 outside. Coordinates are finite, which
+    the clamps need to be told before they vectorise."""
+    nx, ny, nz = dims
+    f0, f1, h = np.float32(0.0), np.float32(1.0), np.float32(0.5)
+    for a in range(3):
+        ma, mb, mc, md = m[a, 0], m[a, 1], m[a, 2], m[a, 3]
+        for i in range(n):
+            q = start + i
+            pos[a, i] = ma * pts[0, q] + mb * pts[1, q] + mc * pts[2, q] + md
+    for i in range(n):
+        x, y, z = pos[0, i], pos[1, i], pos[2, i]
+        inside = (x >= -h) & (x <= nx - h) & (y >= -h) & (y <= ny - h) & (z >= -h) & (z <= nz - h)
+        x = min(max(x, f0), np.float32(nx - 1))
+        y = min(max(y, f0), np.float32(ny - 1))
+        z = min(max(z, f0), np.float32(nz - 1))
+        ix = min(np.int32(x), np.int32(nx - 2))
+        iy = min(np.int32(y), np.int32(ny - 2))
+        iz = min(np.int32(z), np.int32(nz - 2))
+        frac[0, i] = x - np.float32(ix)
+        frac[1, i] = y - np.float32(iy)
+        frac[2, i] = z - np.float32(iz)
+        frac[3, i] = f1 if inside else f0
+        cell[i] = (iz * np.int32(ny) + iy) * np.int32(nx) + ix
+
+
+@njit(fastmath=_SUM)
+def _affine_blok_sums(src, dims, m, pts, w, wb, start, end, pos, cell, frac):  # pragma: no cover
+    """Sums of w*y, w*y*y and wb*y over points ``start:end``, y the source at ``m @ pt``:
+    _affine_trilinear_oob0 split into passes without a branch, which vectorise.
+
+    ``src`` flat (z, y, x), every axis at least 2 long; ``pts`` (3, M); all float32. ``pos``/``cell``/``frac``
+    are scratch, (3 | 1 | 4, _PTS)."""
+    nx, ny, _ = dims
+    row, plane, one = np.uint64(nx), np.uint64(nx * ny), np.uint64(1)
+    swy = swyy = swxy = 0.0
+    while start < end:
+        n = min(_PTS, end - start)
+        _affine_cells(dims, m, pts, start, n, pos, cell, frac)
+        for i in range(n):
+            q = np.uint64(cell[i])
+            fx, fy = frac[0, i], frac[1, i]
+            c00 = src[q] + (src[q + one] - src[q]) * fx
+            q1 = q + row
+            c01 = src[q1] + (src[q1 + one] - src[q1]) * fx
+            q2 = q + plane
+            c10 = src[q2] + (src[q2 + one] - src[q2]) * fx
+            q3 = q2 + row
+            c11 = src[q3] + (src[q3 + one] - src[q3]) * fx
+            c0 = c00 + (c01 - c00) * fy
+            c1 = c10 + (c11 - c10) * fy
+            frac[3, i] *= c0 + (c1 - c0) * frac[2, i]
+        for i in range(n):
+            y = float(frac[3, i])
+            wy = float(w[start + i]) * y
+            swy += wy
+            swyy += wy * y
+            swxy += float(wb[start + i]) * y
+        start += n
+    return swy, swyy, swxy
+
+
 @njit(parallel=True, cache=True)
 def _affine_sample_local_pearson_batch_kernel(
     src,
@@ -5235,7 +5307,12 @@ def _affine_sample_local_pearson_batch_kernel(
     nz, ny, nx = src.shape
     B = mats.shape[0]
     n_bins = sw.shape[0]
+    flat = src.reshape(-1)
+    fast = min(nz, ny, nx) >= 2 and src.itemsize == 4 and pts_sorted.itemsize == 4
     for b_idx in prange(B):  # ty: ignore[not-iterable]
+        pos = np.empty((3, _PTS), np.float32)
+        cell = np.empty(_PTS, np.int32)
+        frac = np.empty((4, _PTS), np.float32)
         m00 = float(mats[b_idx, 0, 0])
         m01 = float(mats[b_idx, 0, 1])
         m02 = float(mats[b_idx, 0, 2])
@@ -5256,21 +5333,34 @@ def _affine_sample_local_pearson_batch_kernel(
                 continue
             start = bin_ptr[k]
             end = bin_ptr[k + 1]
-            swy = 0.0
-            swyy = 0.0
-            swxy = 0.0
-            for m in range(start, end):
-                px = float(pts_sorted[m, 0])
-                py = float(pts_sorted[m, 1])
-                pz = float(pts_sorted[m, 2])
-                sx = m00 * px + m01 * py + m02 * pz + m03
-                sy = m10 * px + m11 * py + m12 * pz + m13
-                sz = m20 * px + m21 * py + m22 * pz + m23
-                y = _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz)
-                wy = float(w_sorted[m]) * y
-                swy += wy
-                swyy += wy * y
-                swxy += float(wb_sorted[m]) * y
+            if fast:
+                swy, swyy, swxy = _affine_blok_sums(
+                    flat,
+                    (nx, ny, nz),
+                    mats[b_idx],
+                    pts_sorted,
+                    w_sorted,
+                    wb_sorted,
+                    start,
+                    end,
+                    pos,
+                    cell,
+                    frac,
+                )
+            else:
+                swy = swyy = swxy = 0.0
+                for m in range(start, end):
+                    px = float(pts_sorted[0, m])
+                    py = float(pts_sorted[1, m])
+                    pz = float(pts_sorted[2, m])
+                    sx = m00 * px + m01 * py + m02 * pz + m03
+                    sy = m10 * px + m11 * py + m12 * pz + m13
+                    sz = m20 * px + m21 * py + m22 * pz + m23
+                    y = _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz)
+                    wy = float(w_sorted[m]) * y
+                    swy += wy
+                    swyy += wy * y
+                    swxy += float(wb_sorted[m]) * y
             sws = float(sw_safe[k])
             yv = swyy - swy * swy / sws
             if yv > 0.0:
@@ -5325,6 +5415,8 @@ def _affine_sample_local_pearson_bins_kernel(
     B = mats.shape[0]
     n_bins = sw.shape[0]
     total = B * n_bins
+    flat = src.reshape(-1)
+    fast = min(nz, ny, nx) >= 2 and src.itemsize == 4 and pts_sorted.itemsize == 4
     for idx in prange(total):  # ty: ignore[not-iterable]
         b_idx = idx // n_bins
         k = idx - b_idx * n_bins
@@ -5333,6 +5425,9 @@ def _affine_sample_local_pearson_bins_kernel(
             wcon_out[b_idx, k] = 0.0
             ok_out[b_idx, k] = 0
             continue
+        pos = np.empty((3, _PTS), np.float32)
+        cell = np.empty(_PTS, np.int32)
+        frac = np.empty((4, _PTS), np.float32)
         m00 = float(mats[b_idx, 0, 0])
         m01 = float(mats[b_idx, 0, 1])
         m02 = float(mats[b_idx, 0, 2])
@@ -5347,21 +5442,34 @@ def _affine_sample_local_pearson_bins_kernel(
         m23 = float(mats[b_idx, 2, 3])
         start = bin_ptr[k]
         end = bin_ptr[k + 1]
-        swy = 0.0
-        swyy = 0.0
-        swxy = 0.0
-        for m in range(start, end):
-            px = float(pts_sorted[m, 0])
-            py = float(pts_sorted[m, 1])
-            pz = float(pts_sorted[m, 2])
-            sx = m00 * px + m01 * py + m02 * pz + m03
-            sy = m10 * px + m11 * py + m12 * pz + m13
-            sz = m20 * px + m21 * py + m22 * pz + m23
-            y = _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz)
-            wy = float(w_sorted[m]) * y
-            swy += wy
-            swyy += wy * y
-            swxy += float(wb_sorted[m]) * y
+        if fast:
+            swy, swyy, swxy = _affine_blok_sums(
+                flat,
+                (nx, ny, nz),
+                mats[b_idx],
+                pts_sorted,
+                w_sorted,
+                wb_sorted,
+                start,
+                end,
+                pos,
+                cell,
+                frac,
+            )
+        else:
+            swy = swyy = swxy = 0.0
+            for m in range(start, end):
+                px = float(pts_sorted[0, m])
+                py = float(pts_sorted[1, m])
+                pz = float(pts_sorted[2, m])
+                sx = m00 * px + m01 * py + m02 * pz + m03
+                sy = m10 * px + m11 * py + m12 * pz + m13
+                sz = m20 * px + m21 * py + m22 * pz + m23
+                y = _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz)
+                wy = float(w_sorted[m]) * y
+                swy += wy
+                swyy += wy * y
+                swxy += float(wb_sorted[m]) * y
         sws = float(sw_safe[k])
         yv = swyy - swy * swy / sws
         if yv > 0.0:
@@ -5402,7 +5510,8 @@ def affine_sample_local_pearson_cpu(
     cmax: float,
     ppow: float,
 ) -> Tensor:
-    """Single-pass CPU affine trilinear sample + local Pearson (zero (B, M) buffers)."""
+    """Single-pass CPU affine trilinear sample + local Pearson (zero (B, M) buffers).
+    ``pts_sorted`` is (3, M), a row per axis."""
     B = matrices.shape[0]
     src_np = np.ascontiguousarray(source.detach().numpy())
     mats_np = np.ascontiguousarray(matrices.detach().to(source.dtype).numpy())
