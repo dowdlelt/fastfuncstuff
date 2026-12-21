@@ -107,7 +107,7 @@ def _cpu_blur(
     after = math.prod(shape[ax + 1 :])
     from fastfuncstuff.processing.numba_kernels import correlate1d_cpu
 
-    w = kernel.detach().to(torch.float64).cpu().numpy()
+    w = kernel.detach().cpu().to(torch.float64).numpy()
     arr = c.numpy()
     if after == 1:
         out = correlate1d_cpu(arr.reshape(1, before, 1, n), w, 2, False, edge=edge)
