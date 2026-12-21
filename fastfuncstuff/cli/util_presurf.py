@@ -57,7 +57,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     req = p.add_argument_group("required")
     req.add_argument("-uni", required=True, help="MP2RAGE UNI (uniform / T1-weighted) image")
     req.add_argument("-inv2", required=True, help="MP2RAGE second-inversion magnitude image")
-    req.add_argument("-tpm", required=True, help="4-D tissue-probability template (SPM TPM.nii)")
+    req.add_argument("-tpm", help="4-D tissue-probability template (SPM TPM.nii). Default: $FFS_TPM, "
+                     "else the one ffs_util_config recorded.")  # fmt: skip
     req.add_argument("-prefix", required=True, help="Output prefix")
     req.add_argument("-inv1", default=None, help="MP2RAGE first-inversion magnitude (for -denoise)")
 
@@ -143,7 +144,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     o.add_argument("-no_classes", action="store_true", help="Don't write the cN maps")
     add_device_arg(o)
     o.add_argument("-quiet", action="store_true")
-    return p.parse_args(sys.argv[1:] if argv is None else argv)
+    args = p.parse_args(sys.argv[1:] if argv is None else argv)
+    if args.tpm is None:
+        from fastfuncstuff.site_config import configured
+
+        args.tpm = configured("tpm")
+        if args.tpm is None:
+            p.error("no tissue template: pass -tpm FILE, or run ffs_util_config once")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -15,6 +15,8 @@ import subprocess
 from dataclasses import dataclass
 from functools import lru_cache
 
+from ..site_config import configured
+
 
 @dataclass(frozen=True)
 class ExternalTool:
@@ -23,7 +25,8 @@ class ExternalTool:
     env_var: str
 
     def path(self) -> str | None:
-        env = os.environ.get(self.env_var, "").strip()
+        key = "niimath" if self.name == "niimath" else ""
+        env = os.environ.get(self.env_var, "").strip() or (key and configured(key))
         if env:
             return env if os.access(env, os.X_OK) else None
         return shutil.which(self.exe)

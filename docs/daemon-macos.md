@@ -57,7 +57,7 @@ need testing. New tools default to this group.
 ## Run normally (6)
 
 - `ffs_autoproc`, `ffs_benchmark` and `ffs_demo` coordinate other tools. Their children can still use a daemon.
-- `ffs_profile` needs a normal process for profiling. `ffs_completion` inspects entry points. `ffs_design_spec` stays outside the pool while the design workflows are reviewed.
+- `ffs_profile` needs a normal process for profiling. `ffs_completion` inspects entry points. `ffs_util_config` asks questions in the terminal. `ffs_design_spec` stays outside the pool while the design workflows are reviewed.
 
 Also bypass the pool for audits, incompatible import settings and explicit
 `cpu,N` overrides. The registration commands that support `-deterministic`

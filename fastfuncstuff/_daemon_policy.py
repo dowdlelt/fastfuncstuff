@@ -13,7 +13,7 @@ def _modules(names: str) -> frozenset[str]:
 
 # Controllers need their own process, signal handling or subprocess environment.
 # Completion inspects other entry points. Profiling needs a normal process.
-COLD = _modules("autoproc benchmark completion demo design_spec profile")
+COLD = _modules("autoproc benchmark completion demo design_spec profile util_config")
 
 # No persistent input caches, interpreter-level hooks or global seeding found
 # on the reviewed paths. The worker's health checks can still override reuse.

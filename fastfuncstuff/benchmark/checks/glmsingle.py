@@ -25,9 +25,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
-import os
 import subprocess
-import sys
 from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
@@ -36,6 +34,7 @@ from typing import Any
 
 import numpy as np
 
+from ... import site_config
 from .. import census
 from ..refstore import timed_ref
 from ..report_spec import Metric, ReportSpec
@@ -63,15 +62,12 @@ ENV_NAME = "py312_glmsingle"
 
 
 def glmsingle_python() -> str:
-    env = os.environ.get("FFS_GLMSINGLE_PYTHON", "").strip()
-    if env:
-        return env
-    prefix = Path(sys.prefix)
-    envs = prefix.parent if prefix.parent.name == "envs" else prefix / "envs"
-    py = envs / ENV_NAME / "bin" / "python"
-    if not py.is_file():
-        raise RuntimeError(f"no GLMsingle python: set FFS_GLMSINGLE_PYTHON or create {py}")
-    return str(py)
+    py = site_config.get("glmsingle_python")
+    if py is None:
+        raise RuntimeError(
+            f"no python with GLMsingle: make a conda env {ENV_NAME}, then run ffs_util_config"
+        )
+    return py
 
 
 @lru_cache(maxsize=1)

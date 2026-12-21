@@ -16,6 +16,7 @@ from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ..site_config import configured
 from .watch import WORKLIST, _connect
 from .work import _hms, deadline_from, disk_low, stop_requested
 from .worklist import progress_of
@@ -207,7 +208,7 @@ def refresh(jobs):
 
 def worker_env(root):
     env = {"FFS_BENCH_ROOT": str(root)}
-    if "FFS_TPM" not in os.environ and (root.parent / "TPM.nii").is_file():
+    if configured("tpm") is None and (root.parent / "TPM.nii").is_file():
         env.setdefault("FFS_TPM", str(root.parent / "TPM.nii"))
     return env
 

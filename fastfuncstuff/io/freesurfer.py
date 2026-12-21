@@ -475,7 +475,9 @@ def read_color_lut(
     volume atlas still answers, with numbers instead of names.
     """
     if path is None:
-        home = os.environ.get("FREESURFER_HOME")
+        from ..site_config import configured
+
+        home = configured("freesurfer")
         if not home:
             return {}
         path = Path(home) / "FreeSurferColorLUT.txt"

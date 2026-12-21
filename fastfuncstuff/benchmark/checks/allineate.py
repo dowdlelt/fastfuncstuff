@@ -389,7 +389,7 @@ class AllineateCheck(Check):
         if not self.reuse_prepared_dir(work, "seg"):
             if not tpm:
                 raise RuntimeError(
-                    "no TPM.nii for the T1 strip: set FFS_TPM, or FFS_SPM_DIR to SPM's folder"
+                    "no TPM.nii for the T1 strip: run ffs_util_config, or set FFS_TPM"
                 )
             seg.parent.mkdir(exist_ok=True)
             timed(["ffs_segment", "-input", str(t1), "-tpm", tpm, "-prefix", str(seg), "-brain",

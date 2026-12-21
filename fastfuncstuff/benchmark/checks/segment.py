@@ -26,7 +26,6 @@ import numpy as np
 from .. import census
 from ..report_spec import Metric, ReportSpec
 from .base import (
-    SPM_DIR,
     Check,
     UnitResult,
     _stable_rank,
@@ -34,6 +33,7 @@ from .base import (
     ffs_threads,
     ffs_version,
     matlab_exe,
+    spm_dir,
     spm_tpm,
     timed_cached,
 )
@@ -84,7 +84,7 @@ def spm_script(t1: Path, tpm: str, threads: int) -> str:
         for k, g in zip(range(1, 7), (1, 1, 2, 3, 4, 2), strict=True)
     )
     return (
-        f"maxNumCompThreads({threads}); addpath('{SPM_DIR}'); spm('defaults','fmri'); "
+        f"maxNumCompThreads({threads}); addpath('{spm_dir()}'); spm('defaults','fmri'); "
         "spm_jobman('initcfg'); "
         f"matlabbatch{{1}}.spm.spatial.preproc.channel.vols = {{'{t1},1'}}; "
         "matlabbatch{1}.spm.spatial.preproc.channel.biasreg = 0.001; "
@@ -191,7 +191,7 @@ class SegmentCheck(Check):
 
         tpm = spm_tpm()
         if not tpm:
-            raise RuntimeError("no TPM.nii: set FFS_TPM, or FFS_SPM_DIR to SPM's folder")
+            raise RuntimeError("no TPM.nii: run ffs_util_config, or set FFS_TPM")
         imgs = [r for r in inputs if r.endswith((".nii", ".nii.gz"))]
         truth_rel = next((r for r in imgs if r.startswith("derivatives/")), None)
         t1_rel = next(r for r in imgs if r != truth_rel)
@@ -267,7 +267,7 @@ class SegmentCheck(Check):
             res.artifacts.append((p, "regenerable"))
         res.artifacts += [(t1, "regenerable"), (log, "keep")]
         if self.with_reference:
-            res.provenance["ref"] = {"tool": "SPM25 spm_preproc8 (batch defaults)", "spm": str(SPM_DIR),
+            res.provenance["ref"] = {"tool": "SPM25 spm_preproc8 (batch defaults)", "spm": str(spm_dir()),
                                      "tpm": tpm, "threads": threads}  # fmt: skip
         res.provenance["ffs"] = {"tool": "ffs_segment", **ffs_version(), "device": device,
                                  "args": ["-no_invwarp"]}  # fmt: skip

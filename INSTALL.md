@@ -136,7 +136,7 @@ belong to the selected scan.
 **Templates**
 - **SPM tissue-probability map** (`tpm/TPM.nii` from your SPM install). It is the group prior for
   `-anat_nonlin`, `-presurf` and `ffs_segment` when there is no `-suma`. Give it as `-spm_tpm FILE`
-  / `-tpm FILE`, or `export FFS_TPM=/path/to/spm/tpm/TPM.nii`. A script that needs one and has none
+  / `-tpm FILE`, or once for all with `ffs_util_config` (`-fetch_tpm` downloads it if you have no SPM). A script that needs one and has none
   stops with "set FFS_TPM".
 - **MNI152_2009 SSW template**, as in the table above.
 
@@ -146,7 +146,13 @@ belong to the selected scan.
 `torch.compile`d kernels need a C++ compiler; if compilation fails the tool drops to eager mode
 with one warning.
 
-**Environment variables.** None are required, apart from `FFS_TPM` when a script needs a TPM.
+**Config file.** `ffs_util_config` looks for AFNI, FSL, ANTs, FreeSurfer, MATLAB and its toolboxes, SPM's
+`TPM.nii` and AFNI's MNI template, and writes `~/.config/fastfuncstuff/config.toml`. Lookup order is
+command-line flag, environment variable, config file, then a search (benchmark and demo only). Each
+entry in the file names the variable that overrides it. `FFS_CONFIG=FILE` uses another file,
+`FFS_CONFIG=none` uses none.
+
+**Environment variables.** None are required.
 
 | Variable | Effect |
 |---|---|
@@ -155,7 +161,7 @@ with one warning.
 | `FFS_MIN_CHUNK_SIZE`, `FFS_MAX_CHUNK_SIZE_GPU`, `FFS_MAX_CHUNK_SIZE_CPU`, `FFS_DATA_THRESHOLD_GB`, `FFS_ARMA_SAFETY_FACTOR` | Hard overrides for chunk planning. |
 | `FFS_DEBUG_VRAM=1` | Reports predicted vs actual peak GPU memory. |
 | `FFS_LOAD_THREADS`, `FFS_GZIP_LEVEL` | Decode threads and gzip level for image I/O. |
-| `FFS_TPM` | Default SPM TPM path. |
+| `FFS_TPM` | SPM TPM path; overrides the config file. |
 | `FREESURFER_HOME`, `SUBJECTS_DIR` | Standard FreeSurfer variables; see the table above. |
 | `FFS_BENCHMARK_DATA_DIR`, `NORDIC_MATLAB_PATH`, `ROMEO_PATH` | Benchmark data location, the NORDIC MATLAB toolbox, and a ROMEO binary that is not on `PATH` (benchmark only). |
 | `XDG_CACHE_HOME`, `XDG_CONFIG_HOME` | Compiled-kernel and surface caches go to `$XDG_CACHE_HOME/fastfuncstuff` (default `~/.cache`); viewer favourites to `$XDG_CONFIG_HOME/fastfuncstuff` (default `~/.config`). |

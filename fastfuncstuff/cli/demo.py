@@ -8,11 +8,11 @@ it runs, and writes figures, movies and an index.html.
 
 from __future__ import annotations
 
-import os
 import sys
 import time
 from pathlib import Path
 
+from fastfuncstuff import site_config
 from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter, add_device_arg
 
 
@@ -98,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.quick:
         items = [it for it in items if it.quick]
 
+    site_config.apply_environment()
     device, device_name = _device(args.device)
     have = tools.available()
     say(f"{BOLD}fastfuncstuff demo{RESET}  {DIM}{device_name}{RESET}")
@@ -131,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     cache = args.cache or Path(
-        os.environ.get("FFS_DEMO_CACHE") or Path.home() / ".cache" / "ffs_demo"
+        site_config.configured("demo_cache") or Path.home() / ".cache" / "ffs_demo"
     )
     out = args.out or Path.cwd() / f"ffs_demo_{time.strftime('%Y%m%d_%H%M')}"
     out.mkdir(parents=True, exist_ok=True)

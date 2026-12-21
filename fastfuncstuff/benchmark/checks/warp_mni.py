@@ -101,7 +101,7 @@ def template_path() -> Path:
 
     p = find_afni_file(TEMPLATE)
     if p is None:
-        raise FileNotFoundError(f"{TEMPLATE} not found beside the AFNI on PATH")
+        raise FileNotFoundError(f"{TEMPLATE} not found: run ffs_util_config")
     return Path(p)
 
 

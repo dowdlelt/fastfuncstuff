@@ -27,7 +27,6 @@ Validation:
 
 from __future__ import annotations
 
-import os
 import shlex
 import shutil
 import subprocess
@@ -37,6 +36,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ... import site_config
 from ..runner import BenchmarkContext, run_timed
 
 name = "phasereg"
@@ -75,14 +75,10 @@ def _ref_script_source() -> Path:
 
 
 def _find_romeo() -> str:
-    which = shutil.which("romeo")
-    if which:
-        return which
-    env = os.environ.get("ROMEO_PATH")
-    if env and Path(env).exists():
-        return env
+    if found := site_config.get("romeo"):
+        return found
     raise FileNotFoundError(
-        "ROMEO not found. Add it to PATH or set ROMEO_PATH=/path/to/romeo.\n"
+        "ROMEO not found: add it to PATH, or ffs_util_config -set romeo=/path/to/romeo.\n"
         "Download from https://github.com/korbinian90/ROMEO/releases"
     )
 

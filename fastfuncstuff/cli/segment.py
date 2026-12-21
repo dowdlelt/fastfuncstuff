@@ -236,9 +236,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     req.add_argument(
         "-tpm",
-        required=True,
         help="4-D tissue-probability template (e.g. SPM's tpm/TPM.nii). The number of "
-        "classes is read from its 4th dimension — any count works.",
+        "classes is read from its 4th dimension — any count works. Default: $FFS_TPM, "
+        "else the one ffs_util_config recorded.",
     )
     req.add_argument("-prefix", required=True, help="Output prefix for all written files")
 
@@ -775,7 +775,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     raw = sys.argv[1:] if argv is None else argv
     raw = normalize_axis_argv(raw, {"-pe_axis"})
-    return p.parse_args(raw)
+    args = p.parse_args(raw)
+    if args.tpm is None:
+        from fastfuncstuff.site_config import configured
+
+        args.tpm = configured("tpm")
+        if args.tpm is None:
+            p.error("no tissue template: pass -tpm FILE, or run ffs_util_config once")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

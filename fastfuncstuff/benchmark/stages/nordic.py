@@ -10,13 +10,13 @@ Validation:
 
 from __future__ import annotations
 
-import os
 import shlex
 import shutil
 from pathlib import Path
 
 import numpy as np
 
+from ... import site_config
 from ..runner import BenchmarkContext, run_timed
 
 name = "nordic"
@@ -72,13 +72,7 @@ def _reference_path(magnitude: Path) -> Path:
 
 
 def _nordic_toolbox() -> str | None:
-    """Find the NORDIC MATLAB toolbox configured by the caller."""
-    env = os.environ.get("NORDIC_MATLAB_PATH")
-    if env:
-        toolbox = Path(env).expanduser().resolve()
-        if toolbox.is_dir():
-            return str(toolbox)
-    return None
+    return site_config.get("nordic")
 
 
 def check_prerequisites(ctx: BenchmarkContext) -> list[str]:
@@ -106,10 +100,7 @@ def check_prerequisites(ctx: BenchmarkContext) -> list[str]:
             if not shutil.which("matlab"):
                 missing.append("matlab not found on PATH (needed to generate NORDIC reference)")
             elif _nordic_toolbox() is None:
-                missing.append(
-                    "NORDIC MATLAB toolbox not found — "
-                    "set NORDIC_MATLAB_PATH to the toolbox directory"
-                )
+                missing.append("NORDIC MATLAB toolbox not found — run ffs_util_config")
 
     return missing
 

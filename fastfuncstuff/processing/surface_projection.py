@@ -27,6 +27,8 @@ from fastfuncstuff.surface.projection import SurfaceSampling, build_sampling
 from fastfuncstuff.surface.remesh import remesh_via_sphere
 from fastfuncstuff.surface.topology import MeshBundle
 
+from ..site_config import configured
+
 __all__ = [
     "DEFAULT_DEPTHS",
     "AnatCheck",
@@ -71,8 +73,8 @@ class HemiTarget:
 def _freesurfer_dirs() -> list[Path]:
     """Where FreeSurfer keeps subjects by name: ``$SUBJECTS_DIR``, then the copy of
     fsaverage & co. that ships in ``$FREESURFER_HOME/subjects``."""
-    dirs = [os.environ.get("SUBJECTS_DIR")]
-    home = os.environ.get("FREESURFER_HOME")
+    dirs = [configured("subjects_dir")]
+    home = configured("freesurfer")
     dirs.append(str(Path(home) / "subjects") if home else None)
     return [Path(d) for d in dirs if d]
 

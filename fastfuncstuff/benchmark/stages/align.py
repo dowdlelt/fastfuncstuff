@@ -12,9 +12,9 @@ output (handled by the warp stage).
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
+from ...site_config import MNI_TEMPLATE, find_afni_file
 from ..runner import BenchmarkContext, run_timed
 from ..validation import compare_volumes
 
@@ -45,19 +45,12 @@ def _anat_input(ctx: BenchmarkContext) -> Path:
 
 
 def _afni_template() -> str:
-    """Find the MNI template alongside the AFNI installation."""
-    afni_bin = shutil.which("afni")
-    if afni_bin:
-        return str(Path(afni_bin).parent / "MNI152_2009_template.nii.gz")
-    return "MNI152_2009_template.nii.gz"
+    """AFNI's MNI template, or its bare name (the stage then fails naming it)."""
+    return find_afni_file("MNI152_2009_template.nii.gz") or "MNI152_2009_template.nii.gz"
 
 
 def _afni_ssw_template() -> str:
-    """AFNI SSW template."""
-    afni_bin = shutil.which("afni")
-    if afni_bin:
-        return str(Path(afni_bin).parent / "MNI152_2009_template_SSW.nii.gz")
-    return "MNI152_2009_template_SSW.nii.gz"
+    return find_afni_file(MNI_TEMPLATE) or MNI_TEMPLATE
 
 
 def validation_inputs(ctx: BenchmarkContext) -> list[Path]:

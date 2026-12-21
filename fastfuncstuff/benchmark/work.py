@@ -23,6 +23,8 @@ from pathlib import Path
 from fastfuncstuff._paths import get_bench_root
 from fastfuncstuff.cli_help import FfsArgumentParser
 
+from ..site_config import apply_environment
+
 
 def worker_info() -> dict:
     """Which worker ran the unit, on which CPUs, with how many threads."""
@@ -999,6 +1001,7 @@ def main(argv: list[str] | None = None) -> int:
         "after an ISO date and time, e.g. 2026-11-30T07:00 (a weekend run).",
     )
     args = p.parse_args(argv)
+    apply_environment()
     if args.root is None:
         p.error("-root is required (or set FFS_BENCH_ROOT / FFS_BENCHMARK_DATA_DIR)")
     # A service starts in another folder, so a relative root names nothing there.

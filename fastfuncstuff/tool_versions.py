@@ -17,7 +17,7 @@ from __future__ import annotations
 
 TOOL_VERSIONS: dict[str, str] = {
     "ffs_allineate": "5.7.0",  # 5.7.0: -source_sampling auto (native within 7 degrees of the base grid); 5.6.3: auto + flipdrop keeps the headers only when every fit left them; 5.6.2: -source_sampling native also spreads its points off the voxel grid, and acts on same-grid pairs; 5.6.1: auto + flipdrop keeps a lpa fit that correlates strongly where lpc does not, without a vote; 5.6.0: -source_sampling native (the final lpc/lpa refinement reads the source's own voxels); 5.5.5: auto + flipdrop sets lpa aside when its two lpc fits agree; 5.5.4: sampled costs free their volumes at once (no number change); 5.5.3: auto + flipdrop also fits lpc flipped when lpa beats it on edges; 5.5.2: a slab's cut faces are not outline for -lpc_edge on the source-sampled rung; 5.5.1: -lpc_edge also acts on the source-sampled slab refinement of -cost auto; 5.5.0: -ov_partial keep/off (the overlap term on a partial-FoV source); 5.4.0: -lpc_edge flipdrop (flip while searching, drop on the final rung); 5.3.1: -base_mask follows the fit onto a coarser work grid (EPI to T1 used to raise); 5.3.0: -lpc_edge keep/drop/flip (lpc on the brain-outline bloks); 5.2.0: -widen_at_bound (refit at 1.5x range when a rotation is pinned at the bound); 5.1.0: -onepass/-superfast refine with COBYQA plus 3dAllineate's restart (-optimizer cobyqa); sub-1.5-voxel same-grid cmass no longer pre-resampled under -onepass; 5.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 5.0: -cost auto fits lpc and lpa, keeps the header pose, chooses by edge agreement
-    "ffs_autoproc": "2.1.0",  # 2.1: -physio_opts. 2.0: adaptive recipes (default standard), gzip intermediates, optiwarp_demons nonlinear backend; -config, -show_plan, -micare/-hrfopt/-denoise/-rest_analysis. 1.1: -use_daemon
+    "ffs_autoproc": "2.1.1",  # 2.1.1: templates also from ffs_util_config. 2.1: -physio_opts. 2.0: adaptive recipes (default standard), gzip intermediates, optiwarp_demons nonlinear backend; -config, -show_plan, -micare/-hrfopt/-denoise/-rest_analysis. 1.1: -use_daemon
     "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
     "ffs_bigbench": "1.1.0",  # 1.1: -warm
@@ -79,7 +79,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_ridge": "4.0.1",  # 4.0.1: run-scoped nuisance assembled unpadded. 4.0.0: truncate numerical null directions in fractional ridge
     "ffs_single": "4.0.1",  # 4.0.1: bounded PC scoring in ffs_denoise
     "ffs_sauna": "1.0.0",
-    "ffs_segment": "2.0.0",  # 2.0: fused EM/PCG/warp prior (tissue maps r>=0.99993, warp <=0.0046 mm)
+    "ffs_segment": "2.1.0",  # 2.1: -tpm defaults to the configured one. 2.0: fused EM/PCG/warp prior (tissue maps r>=0.99993, warp <=0.0046 mm)
     "ffs_simulate": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_slicetime": "1.0.1",  # 1.0.1: detrend slope as a centred matvec (last-bit float32 change)
     "ffs_spatial_xcorr": "1.0.0",
@@ -107,7 +107,8 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_outcount": "1.0.0",
     "ffs_util_pcwarp": "1.0.0",
     "ffs_util_physio2bids": "1.0.0",
-    "ffs_util_presurf": "1.0.0",
+    "ffs_util_presurf": "1.1.0",  # 1.1: -tpm defaults to the configured one
+    "ffs_util_config": "1.0.0",
     "ffs_util_prfplot": "1.0.0",
     "ffs_util_reface": "2.0.0",  # 2.0.0: allineate 3.0 search
     "ffs_util_resample": "1.0.0",

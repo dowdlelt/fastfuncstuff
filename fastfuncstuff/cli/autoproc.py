@@ -12,7 +12,6 @@ written (the point is: no broken scripts).
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import shlex
 import shutil
@@ -40,6 +39,7 @@ from fastfuncstuff.autoproc.plan import Options, build_plan
 from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter, suggest
 from fastfuncstuff.design.spec import DEFAULT_DROP_TRIAL_TYPES, DEFAULT_EVENT_COLUMNS
 from fastfuncstuff.processing import _censor_defaults as censor_defaults
+from fastfuncstuff.site_config import configured
 
 # The tuned-preset recipe -do_mni runs under. Named once: the op string says it
 # (`-type MNI_T1a`) and the family→engine resolution has to agree with it.
@@ -1654,9 +1654,9 @@ def _resolve_mni(args) -> tuple[str, str | None]:
 def find_mni_template() -> str | None:
     """AFNI's MNI152_2009_template_SSW.nii.gz, found the way a user would: next to
     the afni on $PATH. Sub-brick 0 is its skull-off volume."""
-    from fastfuncstuff.cli_utils import find_afni_file
+    from fastfuncstuff.site_config import MNI_TEMPLATE, find_afni_file
 
-    return find_afni_file("MNI152_2009_template_SSW.nii.gz")
+    return find_afni_file(MNI_TEMPLATE)
 
 
 def _resolve_nl_backends(args) -> dict[str, str]:
@@ -1940,7 +1940,7 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
             # is unavailable, say which half is missing rather than listing all three.
             " An unstripped anat plus an SPM group TPM would build one, but "
             + (
-                "no group TPM was found: pass -spm_tpm FILE (SPM's tpm/TPM.nii) or set $FFS_TPM."
+                "no group TPM was found: pass -spm_tpm FILE (SPM's tpm/TPM.nii) or run ffs_util_config ($FFS_TPM)."
                 if opt.anat_skull
                 else "this anat is already skull-stripped (-anat_skull no), and the group "
                 "TPM's bone/soft-tissue/air classes need the head they describe."
@@ -2978,7 +2978,7 @@ def _resolve_tpm(
     classes are half of what the EPI fit uses to know where brain is not.
     """
     tpm, fs_tpm, anat_tpm = args.tpm, False, False
-    spm_tpm = args.spm_tpm or os.environ.get("FFS_TPM")
+    spm_tpm = args.spm_tpm or configured("tpm")
     anat_t2 = None
     # -ref_anat segment reads the same subject TPM, on the ref head.
     ref_seg = bool(args.ref_anat) and args.ref_anat_nonlin_method == "segment"
@@ -3041,14 +3041,14 @@ def _resolve_presurf(
             None,
             (f"  presurfer skipped: no acq-inv2 beside {', '.join(missing)}; UNI used as found."),
         )
-    tpm = args.presurf_tpm or args.spm_tpm or args.tpm or os.environ.get("FFS_TPM")
+    tpm = args.presurf_tpm or args.spm_tpm or args.tpm or configured("tpm")
     if not tpm:
         return (
             [],
             None,
             (
                 "  presurfer skipped: MP2RAGE inv2/uni found, but no tissue template. Pass "
-                "-presurf_tpm (SPM's tpm/TPM.nii) or set $FFS_TPM; UNI used as found."
+                "-presurf_tpm (SPM's tpm/TPM.nii) or run ffs_util_config ($FFS_TPM); UNI used as found."
             ),
         )
     triples = [(p, str(inv2), str(inv1) if inv1 else None) for p, inv2, inv1 in pairs]
@@ -3078,13 +3078,13 @@ def _resolve_ref_presurf(args) -> tuple[tuple[str, str, str | None] | None, str 
     inv1 = args.ref_anat_inv1 or (str(inv1) if inv1 else None)
     if inv2 is None:
         return None, None, ""
-    tpm = args.presurf_tpm or args.spm_tpm or args.tpm or os.environ.get("FFS_TPM")
+    tpm = args.presurf_tpm or args.spm_tpm or args.tpm or configured("tpm")
     if not tpm:
         return (
             None,
             None,
             "  ref presurfer skipped: an INV2 was found for -ref_anat, but no tissue "
-            "template. Pass -presurf_tpm (SPM's tpm/TPM.nii) or set $FFS_TPM.",
+            "template. Pass -presurf_tpm (SPM's tpm/TPM.nii) or run ffs_util_config ($FFS_TPM).",
         )
     return (
         (args.ref_anat, inv2, inv1),

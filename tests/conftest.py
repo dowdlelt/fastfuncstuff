@@ -43,6 +43,9 @@ for _var in (
 ):
     os.environ[_var] = str(_TEST_THREADS)
 
+# The developer's own ffs_util_config file must not decide what a test finds.
+os.environ["FFS_CONFIG"] = "none"
+
 import pytest  # noqa: E402
 import torch  # noqa: E402
 

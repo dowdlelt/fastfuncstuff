@@ -41,6 +41,7 @@ from typing import Any
 
 import numpy as np
 
+from ... import site_config
 from .. import census
 from .. import prf_evaluator as ev
 from ..refstore import timed_ref
@@ -74,11 +75,10 @@ EXPT_FLOOR = 0.002
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 DRIVER_SH = ASSETS / "run_analyzeprf.sh"
 DRIVER_M = ASSETS / "run_analyzeprf.m"
-ANALYZEPRF_DIR = Path.home() / "Dropbox/Resources/code/matlab_toolboxes/analyzePRF"
 
 
 def analyzeprf_dir() -> Path:
-    return Path(os.environ.get("ANALYZEPRF_DIR") or ANALYZEPRF_DIR)
+    return Path(site_config.get("analyzeprf") or "analyzePRF")
 
 
 @lru_cache(maxsize=1)

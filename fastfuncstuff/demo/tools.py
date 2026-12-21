@@ -13,6 +13,8 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from .. import site_config
+
 TPM_URL = "https://raw.githubusercontent.com/spm/spm/main/tpm/TPM.nii"
 
 
@@ -25,9 +27,9 @@ class Package:
 
     def path(self) -> str | None:
         if self.key == "spm":
-            return spm_dir()
+            return _with_matlab("spm")
         if self.key == "nordic":
-            return nordic_dir()
+            return _with_matlab("nordic")
         if self.key == "niimath":  # the bench's own lookup: $FFS_BENCH_NIIMATH, then PATH
             from ..benchmark.arms import NIIMATH
 
@@ -35,6 +37,8 @@ class Package:
         if self.key == "fireants":
             spec = importlib.util.find_spec("fireants")
             return spec.origin if spec is not None else None
+        if self.key == "matlab":
+            return site_config.get("matlab")
         return shutil.which(self.probe)
 
 
@@ -53,25 +57,9 @@ PACKAGES = (
 BY_KEY = {p.key: p for p in PACKAGES}
 
 
-def spm_dir() -> str | None:
-    """SPM's folder ($FFS_SPM_DIR) when MATLAB is here to run it."""
-    from ..benchmark.checks.base import SPM_DIR, matlab_exe
-
-    matlab = matlab_exe()
-    if not (shutil.which(matlab) or Path(matlab).is_file()):
-        return None
-    return str(SPM_DIR) if (SPM_DIR / "spm.m").is_file() else None
-
-
-def nordic_dir() -> str | None:
-    """The NIFTI_NORDIC toolbox when MATLAB is here to run it."""
-    from ..benchmark.checks.base import matlab_exe
-    from ..benchmark.checks.nordic import NORDIC_TOOLBOX
-
-    matlab = matlab_exe()
-    if not (shutil.which(matlab) or Path(matlab).is_file()):
-        return None
-    return str(NORDIC_TOOLBOX) if (NORDIC_TOOLBOX / "NIFTI_NORDIC.m").is_file() else None
+def _with_matlab(key: str) -> str | None:
+    """A MATLAB toolbox's folder, when MATLAB is here to run it."""
+    return site_config.get(key) if site_config.get("matlab") else None
 
 
 def available() -> dict[str, str | None]:
@@ -79,11 +67,9 @@ def available() -> dict[str, str | None]:
 
 
 def tpm_path(cache: Path) -> Path | None:
-    """SPM's tissue priors: $FFS_TPM, SPM's own copy, or one this demo downloaded."""
-    if env := os.environ.get("FFS_TPM"):
-        return Path(env)
-    if (d := spm_dir()) and (p := Path(d) / "tpm" / "TPM.nii").is_file():
-        return p
+    """SPM's tissue priors: the configured or found ones, or a copy this demo downloaded."""
+    if found := site_config.get("tpm"):
+        return Path(found)
     p = cache / "spm_tpm" / "TPM.nii"
     return p if p.is_file() else None
 

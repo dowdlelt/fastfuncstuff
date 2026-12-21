@@ -12,6 +12,14 @@ cd fastfuncstuff
 pip install -e .          # Python >= 3.11; add ".[dev]" for tests + linters
 ```
 
+Then tell it where AFNI, FSL, MATLAB, SPM's TPM and the rest live:
+
+```bash
+ffs_util_config           # finds what it can, writes ~/.config/fastfuncstuff/config.toml
+```
+
+Every entry is optional. Rerun it when something moves; `ffs_util_config -show` prints what is in use.
+
 See **[INSTALL.md](INSTALL.md)** for details about conda / uv,  `zstd` needed for `.nii.zst`, Bash requirements for `ffs_autoproc` scripts, FreeSurfer / AFNI / ROMEO / SPM-template expectations, and a list of the environment variable the tools read.
 If something fails at install or launch time, see **[TROUBLESHOOTING.md](TROUBLESHOOTING.md)**.
 
@@ -218,6 +226,7 @@ Tools marked *(beta)* are working but less tested; *(experimental)* means explor
 | `ffs_util_presurf` | Prepare an MP2RAGE UNI/INV2 pair for FreeSurfer `recon-all` (the presurfer workflow of Kashyap, on `ffs_segment`, without MATLAB/SPM). |
 | `ffs_util_mp2rage_denoise` | Denoise an MP2RAGE INV1/INV2 pair jointly and rebuild UNI from the denoised pair. |
 | `ffs_util_surf2layers` | Cortical depth and equivolume layers (LN2_LAYERS outputs) computed directly from FreeSurfer white/pial surfaces, on any grid. |
+| `ffs_util_config` | Finds AFNI, FSL, ANTs, FreeSurfer, MATLAB, SPM's TPM and AFNI's MNI template, and records them in one file the tools, benchmark and demo read. |
 | `ffs_util_blursurf` | Heat-kernel smoothing along the cortical surface (SurfSmooth HEAT_07): by a FWHM, to a target FWHM, or to a tSNR. |
 | `ffs_util_surfmask` | Vertex mask across runs for surface GLMs (intersection of per-run footprints, minus signal dropout). |
 

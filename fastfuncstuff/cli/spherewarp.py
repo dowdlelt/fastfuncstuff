@@ -32,6 +32,7 @@ from dataclasses import replace
 import numpy as np
 
 from fastfuncstuff.cli_help import FfsArgumentParser, add_device_arg
+from fastfuncstuff.site_config import configured
 
 _DESCRIPTION = """\
 EXPERIMENTAL: validated on one study only; FreeSurfer's own sphere.reg stays the
@@ -213,12 +214,12 @@ def _single_template(spec: str, hemi: str, channels, extras):
     from fastfuncstuff.surface import spherewarp as sw
 
     if spec == "fsaverage":
-        fs_home = os.environ.get("FREESURFER_HOME", "")
+        fs_home = configured("freesurfer") or ""
         path = os.path.join(fs_home, "average",
                             f"{hemi}.folding.atlas.acfb40.noaparc.i12.2016-08-02.tif")  # fmt: skip
         if not os.path.exists(path):
             raise SystemExit(f"ffs_spherewarp: FreeSurfer's atlas not found ({path}); "
-                             "set FREESURFER_HOME or pass -template ATLAS.tif")  # fmt: skip
+                             "run ffs_util_config, set FREESURFER_HOME or pass -template ATLAS.tif")  # fmt: skip
         return sw.template_from_atlas(path)
     if spec.endswith(".tif"):
         return sw.template_from_atlas(spec.replace("?h", hemi))

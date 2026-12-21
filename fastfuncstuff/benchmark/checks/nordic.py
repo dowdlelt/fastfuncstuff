@@ -22,10 +22,10 @@ from __future__ import annotations
 
 import os
 import shlex
-from pathlib import Path
 
 import numpy as np
 
+from ... import site_config
 from ..fetch import sha256
 from ..refstore import timed_ref
 from ..report_spec import Metric, ReportSpec
@@ -41,7 +41,6 @@ from .base import (
     volume_means,
 )
 
-NORDIC_TOOLBOX = Path.home() / "Dropbox/Resources/code/matlab_toolboxes/NORDIC_Raw"
 # under the overnight service MemoryMax (scripts/bench_overnight.sh, 200G) with room for
 # the check's own float32 copies; override per host with FFS_MATLAB_MAX_GB
 MATLAB_MAX_GB = float(os.environ.get("FFS_MATLAB_MAX_GB") or 160)
@@ -178,7 +177,9 @@ class NordicCheck(Check):
             ext_mag = ext
         del mag_img
         threads = cpu_threads()
-        toolbox = os.environ.get("NORDIC_MATLAB_PATH", str(NORDIC_TOOLBOX))
+        toolbox = site_config.get("nordic")
+        if self.with_reference and toolbox is None:
+            raise RuntimeError("no NIFTI_NORDIC toolbox: run ffs_util_config")
         arga = {**REF_ARGA, "noise_volume_last": k}
         script = (
             f"maxNumCompThreads({threads}); addpath(genpath('{toolbox}')); "

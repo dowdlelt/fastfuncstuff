@@ -207,6 +207,9 @@ def _find_data_dir() -> Path | None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    from ..site_config import apply_environment
+
+    apply_environment()
 
     # --- Plot-from-cache mode: just generate plots, no stages ---
     if args.plot_from_cache is not None:
