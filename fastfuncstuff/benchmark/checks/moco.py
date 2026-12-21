@@ -184,6 +184,9 @@ class MocoCheck(Check):
             Metric("reference.disp_rms_median_mm", "Distance from 3dvolreg over the brain, typical volume (mm)",
                    log=True, note="RMS over the brain's voxels of the distance between where the two "
                    "tools put them; the median over the run's volumes."),
+            Metric("reference.disp_rms_p95_mm", "Distance from 3dvolreg over the brain, 95th percentile of volumes (mm)",
+                   log=True, note="The same distance, at the level 95% of the run's volumes stay "
+                   "under: one odd volume does not set it."),
             Metric("reference.disp_rms_max_mm", "Distance from 3dvolreg over the brain, worst volume (mm)",
                    line=0.1, line_label="gate", log=True, headline=True,
                    note="The same distance in the run's worst volume. Up to 0.1 mm matches; "
@@ -205,6 +208,7 @@ class MocoCheck(Check):
             ("realdata.motion_r2_{tool}", "ffs", "volreg", 0.002),
             ("realdata.motion_r2_{tool}", "ffs", "niimath", 0.002),
         ),
+        info=(("reference.disp_rms_p95_mm", "", ""),),
     )  # fmt: skip
 
     def unit_inputs(self, files, index):
