@@ -87,7 +87,7 @@ class NordicConfig:
     # saved magnitude residual, so the residual reads as a data-scaled 4-D series
     # (mean + removed noise) rather than a zero-baseline noise field. Off by
     # default; only useful when the residual is carried through the same
-    # resampling/interpolation as the data (see ffs_pcpatch), where a realistic
+    # resampling/interpolation as the data (see ffs_z_pcpatch), where a realistic
     # baseline makes interpolation/masking behave like the real series.
     add_mean: bool = False
     save_num_comps: bool = False

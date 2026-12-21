@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ffs_otalign -- Fused Unbalanced Gromov-Wasserstein & SpectralOT hyperalignment."""
+"""ffs_z_otalign -- Fused Unbalanced Gromov-Wasserstein & SpectralOT hyperalignment."""
 
 from __future__ import annotations
 
@@ -15,26 +15,26 @@ from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter, add_devi
 _EPILOG = """\
 examples:
   # Self-contained synthetic misaligned cortical patch benchmark + diagnostic figures
-  ffs_otalign -demo -prefix demo_otalign -device cpu
+  ffs_z_otalign -demo -prefix demo_otalign -device cpu
 
   # Pairwise alignment directly from FreeSurfer subjects + raw 4-D BOLD NIfTIs
-  ffs_otalign -src_fs_subj /data/sub01 -src_vol sub01_run1.nii.gz sub01_run2.nii.gz \\
+  ffs_z_otalign -src_fs_subj /data/sub01 -src_vol sub01_run1.nii.gz sub01_run2.nii.gz \\
       -tgt_fs_subj /data/sub02 -tgt_vol sub02_run1.nii.gz sub02_run2.nii.gz \\
       -hemi lh -depth_frac 0.5 -prefix sub01_to_sub02
 
   # Pairwise alignment from loose white/pial meshes + 4-D BOLD NIfTIs
-  ffs_otalign -src_white_mesh sub01.lh.white.gii -src_pial_mesh sub01.lh.pial.gii \\
+  ffs_z_otalign -src_white_mesh sub01.lh.white.gii -src_pial_mesh sub01.lh.pial.gii \\
       -src_vol sub01_bold.nii.gz \\
       -tgt_white_mesh sub02.lh.white.gii -tgt_pial_mesh sub02.lh.pial.gii \\
       -tgt_vol sub02_bold.nii.gz -prefix sub01_to_sub02
 
   # Multi-subject barycenter directly from FreeSurfer subjects + 4-D BOLD NIfTIs
-  ffs_otalign -fs_subjs /data/sub01 /data/sub02 /data/sub03 \\
+  ffs_z_otalign -fs_subjs /data/sub01 /data/sub02 /data/sub03 \\
       -vols sub01_bold.nii.gz sub02_bold.nii.gz sub03_bold.nii.gz \\
       -hemi lh -prefix group_bary
 
   # Pairwise FUGW alignment from pre-extracted feature and geometry matrices
-  ffs_otalign -source sub01_feat.npy -target sub02_feat.npy \\
+  ffs_z_otalign -source sub01_feat.npy -target sub02_feat.npy \\
       -source_geom sub01_coords.npy -target_geom sub02_coords.npy \\
       -alpha 0.5 -rho 1.0 -eps 0.05 -cv -prefix sub01_to_sub02
 
@@ -74,8 +74,8 @@ references:
 
 def create_parser() -> FfsArgumentParser:
     parser = FfsArgumentParser(
-        prog="ffs_otalign",
-        description="EXPERIMENTAL: synthetic-data tests only, not yet validated on real data.\nffs_otalign - Fused Unbalanced Gromov-Wasserstein & SpectralOT hyperalignment",
+        prog="ffs_z_otalign",
+        description="EXPERIMENTAL: synthetic-data tests only, not yet validated on real data.\nffs_z_otalign - Fused Unbalanced Gromov-Wasserstein & SpectralOT hyperalignment",
         epilog=_EPILOG,
         formatter_class=FfsHelpFormatter,
     )
@@ -471,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
             aligned_isc=cv_res.aligned_isc,
         )
         print(
-            f"[ffs_otalign demo] Anatomical ISC={cv_res.mean_anatomical_isc:.3f} -> "
+            f"[ffs_z_otalign demo] Anatomical ISC={cv_res.mean_anatomical_isc:.3f} -> "
             f"FUGW ISC={cv_res.mean_aligned_isc:.3f} | "
             f"Retrieval={100 * (cv_res.retrieval_acc_anatomical or 0):.1f}% -> "
             f"{100 * cv_res.retrieval_acc_aligned:.1f}% | "
@@ -549,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
             template_surface=subjects[0],
         )
         print(
-            f"[ffs_otalign barycenter] {len(subjects)} FreeSurfer subjects ({args.hemi}) -> "
+            f"[ffs_z_otalign barycenter] {len(subjects)} FreeSurfer subjects ({args.hemi}) -> "
             f"{prefix}_barycenter.npz, {gii_path.name} ({time.perf_counter() - t0:.2f}s)"
         )
         return 0
@@ -580,7 +580,7 @@ def main(argv: list[str] | None = None) -> int:
             loss_history=np.asarray(bary.loss_history, dtype=np.float32),
         )
         print(
-            f"[ffs_otalign barycenter] {len(feats)} subjects -> "
+            f"[ffs_z_otalign barycenter] {len(feats)} subjects -> "
             f"{prefix}_barycenter.npz ({time.perf_counter() - t0:.2f}s)"
         )
         return 0
@@ -673,7 +673,7 @@ def main(argv: list[str] | None = None) -> int:
     landmarks = _resolve_coarse_landmarks(n_max, args.coarse_landmarks, args.coarse_threshold)
     if landmarks is not None and args.verbose:
         print(
-            f"[ffs_otalign] Large mesh (max V={n_max:,} > {args.coarse_threshold:,}) -> "
+            f"[ffs_z_otalign] Large mesh (max V={n_max:,} > {args.coarse_threshold:,}) -> "
             f"coarse-to-fine FUGW ({landmarks} landmarks)"
         )
 
@@ -792,13 +792,13 @@ def main(argv: list[str] | None = None) -> int:
             else ""
         )
         print(
-            f"[ffs_otalign] {anat_str}FUGW ISC={cv_res.mean_aligned_isc:.3f} | "
+            f"[ffs_z_otalign] {anat_str}FUGW ISC={cv_res.mean_aligned_isc:.3f} | "
             f"Topo={cv_res.topological_preservation:.3f} "
             f"({time.perf_counter() - t0:.2f}s) -> {prefix}_plan.npz{gii_note}"
         )
     else:
         print(
-            f"[ffs_otalign] Done in {time.perf_counter() - t0:.2f}s -> {prefix}_plan.npz{gii_note}"
+            f"[ffs_z_otalign] Done in {time.perf_counter() - t0:.2f}s -> {prefix}_plan.npz{gii_note}"
         )
     return 0
 

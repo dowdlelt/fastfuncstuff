@@ -1,4 +1,4 @@
-"""I/O, BIDS sidecar discovery, phase scaling, automask, and surface projection for ffs_complex_me."""
+"""I/O, BIDS sidecar discovery, phase scaling, automask, and surface projection for ffs_z_complex_me."""
 
 from __future__ import annotations
 

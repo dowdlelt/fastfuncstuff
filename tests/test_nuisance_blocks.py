@@ -723,7 +723,7 @@ class TestNuisanceTransforms:
 
 
 class TestPrefixedOrtvecFamily:
-    """`ffs_denoisatorial` carries two independent nuisance sets — one for the
+    """`ffs_z_denoisatorial` carries two independent nuisance sets — one for the
     input runs, one for `-test_input` — so the flags and the collector must
     stay separable."""
 

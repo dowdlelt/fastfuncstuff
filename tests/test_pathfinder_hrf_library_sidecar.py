@@ -1,4 +1,4 @@
-"""ffs_pathfinder's index map must come with the library it numbers into.
+"""ffs_z_pathfinder's index map must come with the library it numbers into.
 
 It writes ``{prefix}_hrf_index`` under the name every -hrf_opt consumer reads,
 but never wrote ``{prefix}_hrf_library.pt``, so those consumers fitted its

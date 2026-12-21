@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI for patch-based residual-PC projection (ffs_pcpatch).
+"""CLI for patch-based residual-PC projection (ffs_z_pcpatch).
 
 Projects the temporal noise subspace estimated from a NORDIC residual (carried
 through the same preprocessing as the data) out of the non-denoised data —
@@ -45,7 +45,7 @@ def _parse_ncomps(token: str) -> tuple[str, float]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = FfsArgumentParser(
-        prog="ffs_pcpatch",
+        prog="ffs_z_pcpatch",
         description="[FAILED EXPERIMENT — DO NOT USE] Patch-based residual-PC projection. "
         "The premise fails: NORDIC's residual is the near-full-rank thermal-noise floor, so "
         "this over-removes and guts signal. Use 'ffs_nordic -retain_dof' to cap DoF loss, or "
@@ -61,17 +61,17 @@ Original (non-working) workflow:
   1. ffs_nordic ... -save-residual-map -add-mean -save-num-comps
   2. Apply your preprocessing (motion/blur/warp) to BOTH the raw data and the
      NORDIC residual (and, optionally, the numcomps map) identically.
-  3. ffs_pcpatch -data <preproc_raw> -residual <preproc_residual> -prefix clean \\
+  3. ffs_z_pcpatch -data <preproc_raw> -residual <preproc_residual> -prefix clean \\
                  -ncomps 0.95 -polort 3 -ort motion.1D
   4. Feed clean_numcomps.nii.gz to ffs_util_updatedof / ffs_reml -adjust_dof.
 
 Examples:
   # 95% of the post-skip residual variance per patch
-  ffs_pcpatch -data raw_preproc.nii.gz -residual resid_preproc.nii.gz \\
+  ffs_z_pcpatch -data raw_preproc.nii.gz -residual resid_preproc.nii.gz \\
               -prefix clean -ncomps 0.95
 
   # Fixed 20 components, skip the top injected-signal PC, de-nuisance the residual
-  ffs_pcpatch -data raw_preproc.nii.gz -residual resid_preproc.nii.gz \\
+  ffs_z_pcpatch -data raw_preproc.nii.gz -residual resid_preproc.nii.gz \\
               -prefix clean -ncomps 20 -skip-first 1 -polort 3 -ort motion.1D
 """,
     )
@@ -169,7 +169,7 @@ def main(argv: list[str] | None = None) -> None:
     prefix = parse_prefix(args.prefix).stem
     device = setup_device(args.device)
 
-    print_cli_header("ffs_pcpatch", "Patch-based residual-PC projection")
+    print_cli_header("ffs_z_pcpatch", "Patch-based residual-PC projection")
     print(
         "  [FAILED EXPERIMENT] This tool over-removes on real data (see its --help). "
         "Prefer 'ffs_nordic -retain_dof' or 'ffs_reml -adjust_dof'."

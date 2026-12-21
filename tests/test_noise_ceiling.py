@@ -39,7 +39,7 @@ def _condition_design(n_runs: int, run_length: int, n_conditions: int, seed: int
 
 
 class TestLoroCeilingByVoxelGroup:
-    """The shared entry point ffs_denoise and ffs_denoisatorial both call."""
+    """The shared entry point ffs_denoise and ffs_z_denoisatorial both call."""
 
     @staticmethod
     def _case(seed=7, n_runs=6, run_length=40, n_voxels=60):

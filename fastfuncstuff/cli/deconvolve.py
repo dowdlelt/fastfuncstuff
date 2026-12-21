@@ -426,7 +426,7 @@ def parse_args():
         "External Nuisance Regressors",
         description=(
             "Motion, physio, or denoising components (ffs_denoise /\n"
-            "ffs_denoisatorial PC timeseries).  Columns join the per-run\n"
+            "ffs_z_denoisatorial PC timeseries).  Columns join the per-run\n"
             "polynomial block diagonal, so they stay run-specific."
         ),
     )
@@ -1007,7 +1007,7 @@ def _compute_xval_r2_map(
 
 
 def main(argv: list[str] | None = None):
-    """Main CLI entry point (``argv`` lets presets such as ffs_tps call in)."""
+    """Main CLI entry point (``argv`` lets presets such as ffs_z_tps call in)."""
     parser = parse_args()
     args = parser.parse_args(argv)
 

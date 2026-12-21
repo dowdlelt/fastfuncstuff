@@ -883,7 +883,7 @@ def noise_pcs(
     """``(T, n)`` PC time courses from the pool, and their variance ratios.
 
     Through ``denoise/combinatorial.py:extract_pcs_single_run_with_variance``,
-    which is the same extraction ``ffs_denoisatorial`` selects over: projection
+    which is the same extraction ``ffs_z_denoisatorial`` selects over: projection
     of the nuisance first, then unit-length normalisation per voxel, then PCA.
     A PC derived a slightly different way here would not be the PC that tool
     would have chosen, and the two would disagree about the same run.

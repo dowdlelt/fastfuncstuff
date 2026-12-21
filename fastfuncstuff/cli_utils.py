@@ -1455,7 +1455,7 @@ def save_r2_ceiling_stack(
     for passing the R2 the ceiling was actually built from** -- for several tools
     that is not the map with the most obvious filename.
 
-    Used by ffs_denoise, ffs_ridge, ffs_hrfopt, ffs_reml and ffs_denoisatorial so
+    Used by ffs_denoise, ffs_ridge, ffs_hrfopt, ffs_reml and ffs_z_denoisatorial so
     the family's outputs can be read the same way and compared to each other.
     """
     import torch

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ffs_denoisatorial - Combinatorial PC denoising via exhaustive subset evaluation
+ffs_z_denoisatorial - Combinatorial PC denoising via exhaustive subset evaluation
 
 Instead of testing prefix subsets {0}, {0,1}, {0,1,2}, ... like 3dDenoisefast,
 this tool tests ALL 2^k subsets of noise PCs to find the optimal per-run
@@ -15,19 +15,19 @@ Algorithm:
     5. Select optimal combination (argmax median CoD)
 
 Basic usage:
-    ffs_denoisatorial -input run1.nii.gz run2.nii.gz run3.nii.gz \\
+    ffs_z_denoisatorial -input run1.nii.gz run2.nii.gz run3.nii.gz \\
                       -onsets cond1.txt cond2.txt \\
                       -durations 2.0 5.0 \\
                       -tr 2.0 \\
                       -prefix subject01_combinatorial
 
-    ffs_denoisatorial -input run*.nii.gz \\
+    ffs_z_denoisatorial -input run*.nii.gz \\
                       -events sub-01_task-loc_run-*_events.tsv \\
                       -tr 2.0 \\
                       -prefix subject01_combinatorial
 
 For help:
-    ffs_denoisatorial -help
+    ffs_z_denoisatorial -help
 """
 
 import json
@@ -108,19 +108,19 @@ except ImportError as e:
 def create_parser():
     """Create argument parser."""
     parser = FfsArgumentParser(
-        description="ffs_denoisatorial - Combinatorial PC Denoising",
+        description="ffs_z_denoisatorial - Combinatorial PC Denoising",
         formatter_class=FfsHelpFormatter,
         epilog="""
 Examples:
   # Basic combinatorial denoising (7 PCs, 128 combinations)
-  ffs_denoisatorial -input run1.nii.gz run2.nii.gz run3.nii.gz \\
+  ffs_z_denoisatorial -input run1.nii.gz run2.nii.gz run3.nii.gz \\
                     -onsets cond1.txt cond2.txt \\
                     -durations 2.0 \\
                     -tr 2.0 \\
                     -prefix subject01_combinatorial
 
   # Fewer PCs for faster evaluation
-  ffs_denoisatorial -input run*.nii.gz \\
+  ffs_z_denoisatorial -input run*.nii.gz \\
                     -onsets face.txt house.txt \\
                     -durations 2.0 \\
                     -tr 2.0 \\
@@ -128,20 +128,20 @@ Examples:
                     -prefix sub01_combo5
 
   # BIDS events TSVs (one per run) instead of AFNI timing files
-  ffs_denoisatorial -input run*.nii.gz \\
+  ffs_z_denoisatorial -input run*.nii.gz \\
                     -events sub-01_task-loc_run-*_events.tsv \\
                     -event_ignore fixation \\
                     -tr 2.0 \\
                     -prefix sub01_bids
 
   # One shared events TSV, broadcast to every run (identical timing per run)
-  ffs_denoisatorial -input run*.nii.gz \\
+  ffs_z_denoisatorial -input run*.nii.gz \\
                     -events task-loc_events.tsv \\
                     -tr 2.0 \\
                     -prefix sub01_shared_timing
 
   # With diagnostic plots
-  ffs_denoisatorial -input run*.nii.gz \\
+  ffs_z_denoisatorial -input run*.nii.gz \\
                     -onsets stim.txt \\
                     -durations 1.0 \\
                     -tr 2.0 \\
@@ -152,7 +152,7 @@ Examples:
   # instead of 2^k) and make it beat phase-randomised surrogates of itself before
   # it is kept. Without -null_surrogates the rule is a bare "delta > 0", which has
   # no magnitude floor and keeps about half of any set of useless PCs.
-  ffs_denoisatorial -input run*.nii.gz \\
+  ffs_z_denoisatorial -input run*.nii.gz \\
                     -events events.tsv \\
                     -tr 2.0 \\
                     -singleton_only \\
@@ -1005,7 +1005,7 @@ def main():
     args.prefix = pfx.stem  # overwrite with clean stem
     _nii_ext = pfx.nifti_ext
 
-    print_cli_header("ffs_denoisatorial", "Combinatorial PC Denoising")
+    print_cli_header("ffs_z_denoisatorial", "Combinatorial PC Denoising")
 
     # ======================================================================
     # Parse and validate inputs
@@ -1138,7 +1138,7 @@ def main():
 
     validate_hrf_compatibility(
         is_fir_model=is_fir_model,
-        single_trial=False,  # ffs_denoisatorial doesn't have -single_trial
+        single_trial=False,  # ffs_z_denoisatorial doesn't have -single_trial
         hrf_opt=args.hrf_opt,
     )
 

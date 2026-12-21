@@ -1,4 +1,4 @@
-"""CPU-only unit tests for fastfuncstuff.complex_me and ffs_complex_me."""
+"""CPU-only unit tests for fastfuncstuff.complex_me and ffs_z_complex_me."""
 
 from __future__ import annotations
 
@@ -205,7 +205,7 @@ def test_diagnostic_plots_render_pngs(tmp_path: Path) -> None:
 
 
 def test_cli_demo_mode(tmp_path: Path) -> None:
-    """ffs_complex_me -demo runs end-to-end on CPU and writes NIfTIs + PNGs."""
+    """ffs_z_complex_me -demo runs end-to-end on CPU and writes NIfTIs + PNGs."""
     from fastfuncstuff.cli.complex_me import main
 
     prefix = tmp_path / "cme_demo"

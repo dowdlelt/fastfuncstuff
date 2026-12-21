@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ffs_dynaica — GPU sliding-window dFC/dFNC and instantaneous phase-state (LEiDA) analysis.
+"""BETA. ffs_dynaica — GPU sliding-window dFC/dFNC and instantaneous phase-state (LEiDA) analysis.
 
 Discovers recurrent dynamic functional connectivity states and quantifies brain
 state kinetics (fractional occupancy, mean dwell time, transition matrices,

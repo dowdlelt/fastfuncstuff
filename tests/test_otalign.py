@@ -456,7 +456,7 @@ def test_ribbon_4d_nifti_cli_end_to_end(tmp_path):
     assert sub_check.run_lengths == [n_time, n_time]
     assert np.allclose(sub_check.vertices[:, 2], 7.5, atol=0.1)
 
-    # Run ffs_otalign CLI end-to-end without explicit -cv (auto-CV triggers because T >= 20).
+    # Run ffs_z_otalign CLI end-to-end without explicit -cv (auto-CV triggers because T >= 20).
     out_prefix = tmp_path / "ribbon_align"
     rc = otalign_cli_main(
         [

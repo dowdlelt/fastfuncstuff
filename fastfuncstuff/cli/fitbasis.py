@@ -954,7 +954,7 @@ def create_parser() -> argparse.ArgumentParser:
         "External nuisance regressors",
         description=(
             "Motion, physio, or denoising components (ffs_denoise /\n"
-            "ffs_denoisatorial PC timeseries).  Columns join the per-run\n"
+            "ffs_z_denoisatorial PC timeseries).  Columns join the per-run\n"
             "polynomial block-diagonal, so they stay run-specific, and are\n"
             "projected out before the amplitudes are read."
         ),

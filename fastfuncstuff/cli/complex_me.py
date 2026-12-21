@@ -1,11 +1,11 @@
-"""CLI for Unified Complex 5D Multi-Echo Physics Tensor Unmixing (ffs_complex_me).
+"""CLI for Unified Complex 5D Multi-Echo Physics Tensor Unmixing (ffs_z_complex_me).
 
 Usage:
-    ffs_complex_me -mag e1_mag.nii.gz e2_mag.nii.gz e3_mag.nii.gz \\
+    ffs_z_complex_me -mag e1_mag.nii.gz e2_mag.nii.gz e3_mag.nii.gz \\
         -phase e1_ph.nii.gz e2_ph.nii.gz e3_ph.nii.gz \\
         -tes 14 32 50 -prefix sub01_cme -device cuda
 
-    ffs_complex_me -demo -prefix demo_cme -device cpu
+    ffs_z_complex_me -demo -prefix demo_cme -device cpu
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ references:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = FfsArgumentParser(
-        prog="ffs_complex_me",
+        prog="ffs_z_complex_me",
         epilog=_EPILOG,
         description=(
             "EXPERIMENTAL: synthetic-data tests only, not yet validated on real data.\n\n"
@@ -343,14 +343,14 @@ def main(argv: list[str] | None = None) -> None:
             input_a, input_b, polar = args.real, args.imag, False
             label = f"Loading {len(args.real)} real+imag echoes"
         else:
-            raise SystemExit("ffs_complex_me: provide -mag & -phase, -real & -imag, or -demo")
+            raise SystemExit("ffs_z_complex_me: provide -mag & -phase, -real & -imag, or -demo")
 
         tes_list = args.tes
         if tes_list is None:
             tes_list = discover_echo_times_ms(input_a) or discover_echo_times_ms(input_b)
             if tes_list is None:
                 raise SystemExit(
-                    "ffs_complex_me: -tes is required when matching BIDS .json sidecars "
+                    "ffs_z_complex_me: -tes is required when matching BIDS .json sidecars "
                     "do not provide EchoTime (or use -demo)"
                 )
             if verb >= 1:
@@ -429,7 +429,7 @@ def main(argv: list[str] | None = None) -> None:
         med_gain = float(torch.median(result.tsnr_gain[m]))
         med_b0 = float(torch.median(result.b0_rms_hz[m]))
         print(
-            f"ffs_complex_me done in {time.perf_counter() - t0:.2f}s | "
+            f"ffs_z_complex_me done in {time.perf_counter() - t0:.2f}s | "
             f"median T2*={med_t2s:.1f} ms | median B0 RMS={med_b0:.2f} Hz | "
             f"median tSNR gain={med_gain:.2f}x"
         )

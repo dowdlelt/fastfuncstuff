@@ -23,7 +23,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         formatter_class=FfsHelpFormatter,
         prog="ffs_physio",
         description=(
-            "EXPERIMENTAL. Cardiac and respiratory noise regressors estimated from the data\n"
+            "BETA. Cardiac and respiratory noise regressors estimated from the data\n"
             "itself. Cardiac detection is judged by slice timing and reports 'not found'\n"
             "rather than guess, but it is not yet trusted on all data: it finds few runs at\n"
             "TR >= 2 s (see docs/physio.md, Limits). Check the QC before relying on it.\n\n"

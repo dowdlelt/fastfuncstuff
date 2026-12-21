@@ -21,7 +21,7 @@ scoped thread pool need not retain the input across calls.
 | Image and mask operations | `ffs_util_autobox`, `ffs_util_automask`, `ffs_util_blur`, `ffs_util_complex`, `ffs_util_mp2rage_denoise`, `ffs_util_resample` |
 | Field maps, phase and echoes | `ffs_megre`, `ffs_phase_unwrap`, `ffs_phasedrift`, `ffs_t2smap`, `ffs_util_b0fmap`, `ffs_util_convert_medic`, `ffs_util_shiftcorr` |
 | Apply transforms and measure alignment | `ffs_nwarp`, `ffs_util_cost`, `ffs_util_warpqc` |
-| Filtering and time series | `ffs_pcpatch`, `ffs_sauna`, `ffs_slicetime`, `ffs_util_outcount`, `ffs_util_spikehunt`, `ffs_util_tproject` |
+| Filtering and time series | `ffs_z_pcpatch`, `ffs_z_sauna`, `ffs_slicetime`, `ffs_util_outcount`, `ffs_util_spikehunt`, `ffs_util_tproject` |
 | Statistics | `ffs_util_fwhm`, `ffs_util_gmm`, `ffs_util_localstat`, `ffs_util_noiseceiling`, `ffs_util_tcorr`, `ffs_util_updatedof` |
 | Surface operations | `ffs_util_blursurf`, `ffs_util_surf2layers`, `ffs_util_surf2vox`, `ffs_util_surfmask` |
 
@@ -45,12 +45,12 @@ need testing. New tools default to this group.
 | What to check | Commands |
 | --- | --- |
 | User expressions can change NumPy state. A batch can include expressions without an explicit `-expr` on the command line. | `ffs_util_3dmath` |
-| Registration, iterative solvers and retained grids. Alternate shapes and devices. Check precision and compile settings. | `ffs_allineate`, `ffs_bbr`, `ffs_blipflip`, `ffs_formwarp`, `ffs_locomoco`, `ffs_moco`, `ffs_optiwarp`, `ffs_otalign`, `ffs_qwarp`, `ffs_rbr`, `ffs_spherewarp`, `ffs_tunewarp` |
-| Decomposition, training and denoising. ICA and blind denoising explicitly call `torch.manual_seed`. Check repeated fits and random streams. | `ffs_blind_denoise`, `ffs_complex_me`, `ffs_decompose`, `ffs_denoisatorial`, `ffs_denoise`, `ffs_ica`, `ffs_micare`, `ffs_nordic`, `ffs_util_pcwarp` |
-| Simulation, inference and resampling. Compare fixed seeds and batch sizes, then check an unrelated subsequent job. | `ffs_clustsim`, `ffs_group`, `ffs_motsim`, `ffs_perm`, `ffs_simulate`, `ffs_synthbench`, `ffs_waves` |
-| Model fitting and multi-stage workflows. Exercise optional model specifications, plots, caches and calls into other CLIs. | `ffs_deconvolve`, `ffs_fitbasis`, `ffs_hrfopt`, `ffs_hrftdv`, `ffs_librarian`, `ffs_pathfinder`, `ffs_reml`, `ffs_ridge`, `ffs_single`, `ffs_tps`, `ffs_util_concalc`, `ffs_varpart`, `ffs_xval_r2` |
+| Registration, iterative solvers and retained grids. Alternate shapes and devices. Check precision and compile settings. | `ffs_allineate`, `ffs_bbr`, `ffs_blipflip`, `ffs_formwarp`, `ffs_locomoco`, `ffs_moco`, `ffs_optiwarp`, `ffs_z_otalign`, `ffs_qwarp`, `ffs_rbr`, `ffs_z_spherewarp`, `ffs_tunewarp` |
+| Decomposition, training and denoising. ICA and blind denoising explicitly call `torch.manual_seed`. Check repeated fits and random streams. | `ffs_z_blind_denoise`, `ffs_z_complex_me`, `ffs_decompose`, `ffs_z_denoisatorial`, `ffs_denoise`, `ffs_ica`, `ffs_micare`, `ffs_nordic`, `ffs_util_pcwarp` |
+| Simulation, inference and resampling. Compare fixed seeds and batch sizes, then check an unrelated subsequent job. | `ffs_clustsim`, `ffs_group`, `ffs_motsim`, `ffs_perm`, `ffs_simulate`, `ffs_synthbench`, `ffs_z_waves` |
+| Model fitting and multi-stage workflows. Exercise optional model specifications, plots, caches and calls into other CLIs. | `ffs_deconvolve`, `ffs_fitbasis`, `ffs_hrfopt`, `ffs_hrftdv`, `ffs_librarian`, `ffs_z_pathfinder`, `ffs_reml`, `ffs_ridge`, `ffs_single`, `ffs_z_tps`, `ffs_util_concalc`, `ffs_varpart`, `ffs_xval_r2` |
 | Connectivity, dynamics and topography. Exercise optional fits, worker pools and visualizations. | `ffs_bsds`, `ffs_connfield`, `ffs_dynaica`, `ffs_fc`, `ffs_gradients`, `ffs_plexica`, `ffs_pyrf` |
-| Laminar analysis. Inspect nested process pools, thread limits and model state. | `ffs_laminar`, `ffs_laminar_sbi`, `ffs_laminar_tdv`, `ffs_laminascope` |
+| Laminar analysis. Inspect nested process pools, thread limits and model state. | `ffs_laminar`, `ffs_z_laminar_sbi`, `ffs_z_laminar_tdv`, `ffs_laminascope` |
 | Subject-specific inputs and external dependencies. In particular, reface caches a loaded reference by path. Try replacing a file at the same path. | `ffs_medic`, `ffs_phasereg`, `ffs_physio`, `ffs_segment`, `ffs_util_presurf`, `ffs_util_reface`, `ffs_veinmask` |
 | Plotting and reports. Check rendering backends, style changes and retained figures. | `ffs_hrftdv_plot`, `ffs_qc_report`, `ffs_qc_stack`, `ffs_qc_table`, `ffs_spatial_xcorr`, `ffs_util_prfplot`, `ffs_util_surfplot` |
 

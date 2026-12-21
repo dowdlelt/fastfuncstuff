@@ -1,4 +1,4 @@
-"""Publication-grade, Agg-safe diagnostic figures for ``ffs_blind_denoise``."""
+"""Publication-grade, Agg-safe diagnostic figures for ``ffs_z_blind_denoise``."""
 
 from __future__ import annotations
 
@@ -310,7 +310,7 @@ def plot_blind_denoise_summary(
     cbar.ax.tick_params(labelsize=7.5)
 
     suptitle = (
-        title or f"ffs_blind_denoise Summary — {result.mode_used} (Δt={result.temporal_gap_used})"
+        title or f"ffs_z_blind_denoise Summary — {result.mode_used} (Δt={result.temporal_gap_used})"
     )
     fig.suptitle(suptitle, fontsize=13, fontweight="bold", y=0.97)
     fig.savefig(out_path, dpi=dpi)
@@ -408,7 +408,7 @@ def plot_loro_comparison(
     _style_axes(ax_b)
 
     ref_kind = "Design GLM LORO" if loro.used_design else "Repeated-Run LORO"
-    suptitle = title or f"ffs_blind_denoise Empirical Referee — {ref_kind}"
+    suptitle = title or f"ffs_z_blind_denoise Empirical Referee — {ref_kind}"
     fig.suptitle(suptitle, fontsize=12.5, fontweight="bold", y=0.96)
     fig.savefig(out_path, dpi=dpi)
     return out_path

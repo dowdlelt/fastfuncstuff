@@ -8,13 +8,10 @@ Analysis tools:
   ffs_decompose     - ICA decomposition with stability analysis
   ffs_deconvolve    - Event-related deconvolution (FIR estimation)
   ffs_denoise       - Cross-validated noise PC denoising (GLMdenoise/GLMsingle)
-  ffs_denoisatorial - Combinatorial denoising (exhaustive PC subset evaluation)
   ffs_hrfopt        - Cross-validated HRF optimization per voxel
   ffs_ica           - MELODIC-style ICA with auto component selection
-  ffs_pathfinder    - Joint HRF + denoising optimization
   ffs_reml          - ARMA(1,1) prewhitened GLM (like AFNI 3dREMLfit)
   ffs_ridge         - Fractional ridge regression with per-voxel regularization
-  ffs_tps           - Smooth spline HRF (preset of ffs_deconvolve -model CSPLIN -tent-smooth)
   ffs_xval_r2       - Cross-validated R-squared computation
 
 Image processing tools:
@@ -30,6 +27,8 @@ Image processing tools:
 Stats / utility tools:
   ffs_info          - Dataset header report / 3dinfo-compatible value flags
   ffs_spatial_xcorr - Spatial cross-correlation
+
+Experimental tools (ffs_z_*, may or may not be a good idea): see the README.
 
 Benchmark:
   ffs_benchmark     - Performance benchmarking suite

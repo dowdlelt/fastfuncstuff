@@ -1,4 +1,4 @@
-"""Patch-based residual-PC projection (``ffs_pcpatch``).
+"""Patch-based residual-PC projection (``ffs_z_pcpatch``).
 
 FAILED EXPERIMENT — kept for the record, not for use. The premise (below) does
 not hold: NORDIC's residual is the *noise floor*, which is temporally
@@ -22,7 +22,7 @@ NORDIC. The idea:
   (motion, blur, interpolation, warp). Blurring/interpolation correlate
   neighbouring noise, so the residual becomes **lower rank** than it was at
   NORDIC time — the same thermal noise now lives in a smaller temporal subspace.
-* ``ffs_pcpatch`` re-estimates that subspace patch-by-patch from the transformed
+* ``ffs_z_pcpatch`` re-estimates that subspace patch-by-patch from the transformed
   residual and projects it out of the **non-denoised** (but identically
   preprocessed) data. Fewer components removed → fewer DoF lost.
 

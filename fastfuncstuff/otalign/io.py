@@ -1,4 +1,4 @@
-"""FreeSurfer ribbon loading, 4-D volume projection, and GIfTI I/O for ffs_otalign."""
+"""FreeSurfer ribbon loading, 4-D volume projection, and GIfTI I/O for ffs_z_otalign."""
 
 from __future__ import annotations
 

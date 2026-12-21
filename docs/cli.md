@@ -165,7 +165,7 @@ Key flags:
 - `-hrf_mode {library,pighs}` — `library` is double-gamma variants (default); `pighs` is a parametric half-cosine basis with configurable ranges.
 - `-n_hrfs N` — library size (PIGHS only).
 - `-select {xval,full}` — pick by CV or by full-data fit.
-- Outputs `{prefix}_hrf_index.nii.gz`, consumable by `ffs_ridge -hrf_opt`, `ffs_denoise -hrf_opt`, and `ffs_denoisatorial -hrf_opt`.
+- Outputs `{prefix}_hrf_index.nii.gz`, consumable by `ffs_ridge -hrf_opt`, `ffs_denoise -hrf_opt`, and `ffs_z_denoisatorial -hrf_opt`.
 
 ### `ffs_denoise` — cross-validated PC/IC denoising
 
@@ -187,61 +187,6 @@ Key flags:
 - `-max_comps` upper bound; `-pcstop 1.05` stopping rule (within 5% of max CV R²).
 - `-brainthresh PERCENTILE FRACTION` for unmasked data to exclude background before the noise pool selection.
 - `-save_pcs timecourse` to keep the chosen noise regressors as a `.1D` file.
-
-### `ffs_denoisatorial` — combinatorial PC denoising
-
-Same idea as `ffs_denoise` but evaluates all 2^k subsets of the top PCs (or just singletons with `-singleton_only`). 
-_Slow_, idiotically thorough and likely a bad approach.
-But some testing shows that `-singleton` might just be a good idea (and it does xval).
-Here we only keep in PCs that improved xval R2 - so it will skip over bad ones that hurt the model AND each run can have a variable number of noise regressors!
-
-```
-ffs_denoisatorial \
-    -input run*.nii.gz \
-    -onsets cond1.1D cond2.1D \
-    -durations 3 \
-    -prefix denoisatorial \
-    -max_pcs 7
-```
-
-Key flags:
-
-- `-max_pcs 7` → 128 combinations (default). 8 → 256, 10 → 1024.
-- `-singleton_only` evaluates k+1 combinations instead of 2^k.
-- `-selection_strategy parsimonious` prefers the smallest combination within 1% of the max CoD.
-
-### `ffs_pathfinder` — joint HRF + denoising
-
-Runs HRF library search and PC denoising in a single CV loop, returning a per-voxel HRF index and selected noise regressors together. WIP, not tested, likely broken.
-
-```
-ffs_pathfinder \
-    -input run*.nii.gz \
-    -onsets cond1.1D cond2.1D \
-    -durations 3 \
-    -prefix path
-```
-
-Useful when you don't want to commit to an HRF before picking the noise regressors. Roughly the union of `ffs_hrfopt` and `ffs_denoise` options; see `-help` for the full grid.
-
-### `ffs_tps` — thin-plate-spline HRF estimation
-
-Penalized splines for smooth HRF estimation with cross-validated smoothness λ. Based on Chen et al. (2023, NeuroImage). WIP, not tested, likely broken.
-
-```
-ffs_tps \
-    -input func.nii.gz \
-    -stim_times face.txt house.txt \
-    -stim_labels face house \
-    -tps_window '0 15' \
-    -output_prefix tps
-```
-
-Key flags:
-
-- `-optimize_level {global,per_voxel}` — single λ vs adaptive per-voxel.
-- `-n_knots N` (auto if omitted) and `-force_zero_edges` for HRFs pinned to 0 at the edges of the window.
-- `-save_lambda_map` to inspect where the spline wanted to smooth more.
 
 ### `ffs_ica` — whole-brain ICA
 
@@ -321,24 +266,6 @@ Key flags:
 - `-kernel-size-pca KX KY KZ` and `-patch-overlap` for the LLR patch geometry.
 - `-noise-volume-last N` to use trailing noise-only volumes (preferred when available).
 - `-save-gfactor-map` / `-save-residual-map` for QC.
-
-### `ffs_sauna` — noise-volume g-factor + Gavish-Donoho shrinkage
-
-Newer denoiser that tries to cleverly use trailing noise-only volumes to estimate the g-factor map directly, then applies optimal singular-value shrinkage. Requires `-noise-volume-last >= 2`. Similar results, testing required. Perhaps reasonable?
-
-```
-ffs_sauna \
-    -input-magn func_magn.nii.gz \
-    -input-phase func_phase.nii.gz \
-    -prefix sauna \
-    -noise-volume-last 3
-```
-
-Key flags:
-
-- `-gfactor-method {gaussian,polynomial,auto}` — how to smooth/fit the noise-volume std map.
-- `-shrinkage {optimal,hard}` — Gavish-Donoho optimal shrinkage or MP-PCA hard threshold.
-- `-magnitude-only` for magnitude-only acquisitions.
 
 ---
 
@@ -537,6 +464,83 @@ Key flags:
 - `-abs` for sign-ambiguous data (ICA components, eigenvectors).
 - `-mask` for a shared mask, or `-mask_a` / `-mask_b` for per-dataset masks (intersected).
 - `-save_matrix` writes the full correlation matrix; `-plot` writes a heatmap with the optimal Hungarian matching highlighted.
+
+---
+
+## Experimental (`ffs_z_*`)
+
+### `ffs_z_denoisatorial` — combinatorial PC denoising
+
+Same idea as `ffs_denoise` but evaluates all 2^k subsets of the top PCs (or just singletons with `-singleton_only`). 
+_Slow_, idiotically thorough and likely a bad approach.
+But some testing shows that `-singleton` might just be a good idea (and it does xval).
+Here we only keep in PCs that improved xval R2 - so it will skip over bad ones that hurt the model AND each run can have a variable number of noise regressors!
+
+```
+ffs_z_denoisatorial \
+    -input run*.nii.gz \
+    -onsets cond1.1D cond2.1D \
+    -durations 3 \
+    -prefix denoisatorial \
+    -max_pcs 7
+```
+
+Key flags:
+
+- `-max_pcs 7` → 128 combinations (default). 8 → 256, 10 → 1024.
+- `-singleton_only` evaluates k+1 combinations instead of 2^k.
+- `-selection_strategy parsimonious` prefers the smallest combination within 1% of the max CoD.
+
+### `ffs_z_pathfinder` — joint HRF + denoising
+
+Runs HRF library search and PC denoising in a single CV loop, returning a per-voxel HRF index and selected noise regressors together. WIP, not tested, likely broken.
+
+```
+ffs_z_pathfinder \
+    -input run*.nii.gz \
+    -onsets cond1.1D cond2.1D \
+    -durations 3 \
+    -prefix path
+```
+
+Useful when you don't want to commit to an HRF before picking the noise regressors. Roughly the union of `ffs_hrfopt` and `ffs_denoise` options; see `-help` for the full grid.
+
+### `ffs_z_sauna` — noise-volume g-factor + Gavish-Donoho shrinkage
+
+Newer denoiser that tries to cleverly use trailing noise-only volumes to estimate the g-factor map directly, then applies optimal singular-value shrinkage. Requires `-noise-volume-last >= 2`. Similar results, testing required. Perhaps reasonable?
+
+```
+ffs_z_sauna \
+    -input-magn func_magn.nii.gz \
+    -input-phase func_phase.nii.gz \
+    -prefix sauna \
+    -noise-volume-last 3
+```
+
+Key flags:
+
+- `-gfactor-method {gaussian,polynomial,auto}` — how to smooth/fit the noise-volume std map.
+- `-shrinkage {optimal,hard}` — Gavish-Donoho optimal shrinkage or MP-PCA hard threshold.
+- `-magnitude-only` for magnitude-only acquisitions.
+
+### `ffs_z_tps` — thin-plate-spline HRF estimation
+
+Penalized splines for smooth HRF estimation with cross-validated smoothness λ. Based on Chen et al. (2023, NeuroImage). WIP, not tested, likely broken.
+
+```
+ffs_z_tps \
+    -input func.nii.gz \
+    -stim_times face.txt house.txt \
+    -stim_labels face house \
+    -tps_window '0 15' \
+    -output_prefix tps
+```
+
+Key flags:
+
+- `-optimize_level {global,per_voxel}` — single λ vs adaptive per-voxel.
+- `-n_knots N` (auto if omitted) and `-force_zero_edges` for HRFs pinned to 0 at the edges of the window.
+- `-save_lambda_map` to inspect where the spline wanted to smooth more.
 
 ---
 

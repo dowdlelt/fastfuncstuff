@@ -1169,7 +1169,7 @@ if __name__ == "__main__":
 # ---------------------------------------------------------------------------
 # Per-run accumulation fast path in compute_xval_r2
 # ---------------------------------------------------------------------------
-# compute_xval_r2 is shared by ffs_denoise, ffs_deconvolve, ffs_pathfinder,
+# compute_xval_r2 is shared by ffs_denoise, ffs_deconvolve, ffs_z_pathfinder,
 # hrf_selection and the combinatorial denoiser, so the fast path is pinned
 # against the legacy streaming loop rather than against stored numbers. The
 # legacy loop is reachable at runtime via FFS_XVAL_LEGACY=1.

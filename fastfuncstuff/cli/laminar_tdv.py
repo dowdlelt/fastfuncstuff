@@ -1,11 +1,11 @@
-"""ffs_laminar_tdv (EXPERIMENTAL): remove ascending-vein transport from GE-BOLD runs.
+"""ffs_z_laminar_tdv (EXPERIMENTAL): remove ascending-vein transport from GE-BOLD runs.
 
-Command: ffs_laminar_tdv (registered as entry point in pyproject.toml)
+Command: ffs_z_laminar_tdv (registered as entry point in pyproject.toml)
 
 Usage:
-    ffs_laminar_tdv -input run1.nii.gz run2.nii.gz run3.nii.gz \\
+    ffs_z_laminar_tdv -input run1.nii.gz run2.nii.gz run3.nii.gz \\
         -fs_subj $SUBJECTS_DIR/sub01 -repeated_runs -prefix ltdv/sub01
-    ffs_laminar_tdv -input rest.nii.gz -fs_subj $SUBJECTS_DIR/sub01 \\
+    ffs_z_laminar_tdv -input rest.nii.gz -fs_subj $SUBJECTS_DIR/sub01 \\
         -ridge 0.1 -prefix ltdv/rest
 
 Not a validated preprocessing step: the vascular physiology is fixed (nothing
@@ -213,7 +213,7 @@ what to expect
 
 def create_parser() -> FfsArgumentParser:
     parser = FfsArgumentParser(
-        prog="ffs_laminar_tdv",
+        prog="ffs_z_laminar_tdv",
         description="EXPERIMENTAL: remove ascending-vein transport from laminar GE-BOLD "
         "timeseries with a linearised vascular model",
         formatter_class=FfsHelpFormatter,
@@ -653,7 +653,7 @@ def main(argv: list[str] | None = None) -> None:
     from fastfuncstuff.processing.laminar_tdv import LAG_GATE_EDGES, devein_volume_runs
 
     verbose = args.verb >= 1
-    print("ffs_laminar_tdv is EXPERIMENTAL: model physiology, not validated on real data")
+    print("ffs_z_laminar_tdv is EXPERIMENTAL: model physiology, not validated on real data")
     device = setup_device(args.device)
     files = [str(f) for f in parse_input_files(args.input)]
     pfx = parse_prefix(args.prefix)
@@ -943,7 +943,7 @@ def main(argv: list[str] | None = None) -> None:
         )
     save_image(bucket, f"{pfx.stem}_ltdv{ext}", header, brick_labels=list(bricks))
     meta = {
-        "tool": "ffs_laminar_tdv",
+        "tool": "ffs_z_laminar_tdv",
         "experimental": True,
         **{k: v for k, v in vars(args).items() if k != "verb"},
         "input_files": files,

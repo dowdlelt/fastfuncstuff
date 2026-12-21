@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ffs_plexica — Complex PCA, Complex FastICA, and Time-Lagged ICA for fMRI.
+"""BETA. ffs_plexica — Complex PCA, Complex FastICA, and Time-Lagged ICA for fMRI.
 
 Restores time and phase propagation to spatial decomposition by applying a GPU
 Hilbert transform to BOLD time series before decomposing into complex-valued

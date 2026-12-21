@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ffs_waves -- Cortical wave mechanics: geometric eigenmodes, Helmholtz-Hodge flow & neural field PDE."""
+"""ffs_z_waves -- Cortical wave mechanics: geometric eigenmodes, Helmholtz-Hodge flow & neural field PDE."""
 
 from __future__ import annotations
 
@@ -14,14 +14,14 @@ from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter
 _EPILOG = """\
 examples:
   # Self-contained synthetic traveling wave demo on a unit icosphere
-  ffs_waves -demo -prefix demo_waves -device cpu
+  ffs_z_waves -demo -prefix demo_waves -device cpu
 
   # One-command 4D BOLD NIfTI + FreeSurfer subject (auto-TR, ribbon projection, bandpass)
-  ffs_waves -input rest_bold.nii.gz -fs_subj freesurfer/sub-01 -hemi both \\
+  ffs_z_waves -input rest_bold.nii.gz -fs_subj freesurfer/sub-01 -hemi both \\
       -depth_range 0.2 0.8 -detrend 2 -fmin 0.01 -fmax 0.1 -prefix sub01_waves
 
   # Analyze an existing cortical surface timeseries (GIfTI mesh + functional series)
-  ffs_waves -surf lh.midthickness.surf.gii -input lh.rest.func.gii -tr 0.8 \\
+  ffs_z_waves -surf lh.midthickness.surf.gii -input lh.rest.func.gii -tr 0.8 \\
       -n_modes 60 -prefix sub01_lh_waves
 
 outputs:
@@ -68,8 +68,8 @@ def create_parser() -> FfsArgumentParser:
     from fastfuncstuff.surface.ribbon_args import add_ribbon_args
 
     parser = FfsArgumentParser(
-        prog="ffs_waves",
-        description="EXPERIMENTAL: synthetic-data tests only, not yet validated on real data.\nffs_waves - cortical geometric eigenmodes, Helmholtz-Hodge wave flow & neural field PDE inversion",
+        prog="ffs_z_waves",
+        description="EXPERIMENTAL: synthetic-data tests only, not yet validated on real data.\nffs_z_waves - cortical geometric eigenmodes, Helmholtz-Hodge wave flow & neural field PDE inversion",
         epilog=_EPILOG,
         formatter_class=FfsHelpFormatter,
     )
@@ -360,7 +360,7 @@ def _run_wave_pipeline(
     elapsed = time.perf_counter() - t0
     tag = f" [{label}]" if label else ""
     msg = (
-        f"ffs_waves{tag}: {verts.shape[0]} vertices, {ts.shape[1]} frames (TR={tr:g}s), "
+        f"ffs_z_waves{tag}: {verts.shape[0]} vertices, {ts.shape[1]} frames (TR={tr:g}s), "
         f"est. wave speed c={dispersion.estimated_wave_speed:.3f}, "
         f"mean R(t)={float(np.mean(hhd.kuramoto_r)):.3f}"
     )

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI for subject-specific self-supervised blind 4D fMRI denoising (``ffs_blind_denoise``)."""
+"""CLI for subject-specific self-supervised blind 4D fMRI denoising (``ffs_z_blind_denoise``)."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from fastfuncstuff.surface.ribbon_args import add_ribbon_args
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = FfsArgumentParser(
-        prog="ffs_blind_denoise",
+        prog="ffs_z_blind_denoise",
         description=(
             "EXPERIMENTAL: synthetic-data tests only, not yet validated on real data.\n\n"
             "Subject-specific self-supervised blind 4D fMRI denoising.\n"
@@ -47,18 +47,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         epilog="""
 Examples:
   # Single-echo, single-run resting-state or task scan (autocorrelation-aware J-invariant)
-  ffs_blind_denoise -input run1.nii.gz -mode j_invariant -out run1_blind -fig_dir qc_blind
+  ffs_z_blind_denoise -input run1.nii.gz -mode j_invariant -out run1_blind -fig_dir qc_blind
 
   # Multi-run task/naturalistic fMRI with held-out validation run
-  ffs_blind_denoise -input run1.nii.gz run2.nii.gz run3.nii.gz \\
+  ffs_z_blind_denoise -input run1.nii.gz run2.nii.gz run3.nii.gz \\
                     -mode cross_run -val_run 2 -out blind_runs -fig_dir qc_blind
 
   # Multi-echo Noise2Noise (optional bonus mode)
-  ffs_blind_denoise -input echo1.nii.gz echo2.nii.gz echo3.nii.gz \\
+  ffs_z_blind_denoise -input echo1.nii.gz echo2.nii.gz echo3.nii.gz \\
                     -mode cross_echo -out blind_me
 
   # Fast synthetic benchmark demo (no input files required)
-  ffs_blind_denoise -demo -fig_dir demo_blind_qc
+  ffs_z_blind_denoise -demo -fig_dir demo_blind_qc
 
 references:
   Self-supervised denoising
@@ -353,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if verbose:
         print_cli_header(
-            "ffs_blind_denoise", subtitle=f"Self-supervised blind 4D denoiser ({device})"
+            "ffs_z_blind_denoise", subtitle=f"Self-supervised blind 4D denoiser ({device})"
         )
 
     if args.demo:

@@ -2,8 +2,8 @@
 
 argparse makes a dead flag completely silent: it appears in -help, it accepts
 its value, and the tool proceeds as if the default had been given.  Four were
-found this way -- ffs_xval_r2 -R2method and -data_chunk_size, ffs_pathfinder
--cv_metric, ffs_tps -cv-method -- so the check is now mechanical: every
+found this way -- ffs_xval_r2 -R2method and -data_chunk_size, ffs_z_pathfinder
+-cv_metric, ffs_z_tps -cv-method -- so the check is now mechanical: every
 declared option name has to appear somewhere in the module body that isn't its
 own declaration.
 

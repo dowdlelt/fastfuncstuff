@@ -1620,7 +1620,7 @@ def cross_validate_noise_pcs(
         The default referee is deliberately frozen: the held-out data is the same
         at every k, PCs enter only through the betas, and the R2 denominator sits
         outside the PC loop. That is what makes the curve comparable across k,
-        and it is what ``ffs_denoisatorial -criterion within_run`` got wrong.
+        and it is what ``ffs_z_denoisatorial -criterion within_run`` got wrong.
 
         It also assumes the held-out run is trustworthy truth. When a subject
         breathes or moves in time with the task, it is not: the 0-PC model earns

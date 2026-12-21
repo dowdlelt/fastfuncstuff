@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI for SAUNA denoising (ffs_sauna)."""
+"""CLI for SAUNA denoising (ffs_z_sauna)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from fastfuncstuff.denoise.sauna import SaunaConfig, run_sauna
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = FfsArgumentParser(
-        prog="ffs_sauna",
+        prog="ffs_z_sauna",
         description=(
             "SAUNA: Signal-Adaptive Unbiased Noise Attenuation.\n"
             "Next-gen fMRI denoiser using noise-volume g-factor estimation\n"
@@ -30,20 +30,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         epilog="""
 Examples:
   # Complex data with 3 trailing noise volumes
-  ffs_sauna -input-magn sub-01_bold.nii.gz \\
+  ffs_z_sauna -input-magn sub-01_bold.nii.gz \\
             -input-phase sub-01_phase.nii.gz \\
             -prefix SAUNA_sub-01_bold \\
             -noise-volume-last 3
 
   # Magnitude-only with custom smoothing
-  ffs_sauna -input-magn sub-01_bold.nii.gz \\
+  ffs_z_sauna -input-magn sub-01_bold.nii.gz \\
             -prefix SAUNA_sub-01_bold \\
             -magnitude-only \\
             -noise-volume-last 3 \\
             -gfactor-smooth-fwhm 8
 
   # Fall back to MP-PCA hard threshold (instead of optimal shrinkage)
-  ffs_sauna -input-magn sub-01_bold.nii.gz \\
+  ffs_z_sauna -input-magn sub-01_bold.nii.gz \\
             -input-phase sub-01_phase.nii.gz \\
             -prefix SAUNA_sub-01_bold \\
             -noise-volume-last 3 \\
@@ -194,7 +194,7 @@ def main(argv: list[str] | None = None) -> None:
 
     device = setup_device(args.device)
 
-    print_cli_header("ffs_sauna", "SAUNA: Signal-Adaptive Unbiased Noise Attenuation")
+    print_cli_header("ffs_z_sauna", "SAUNA: Signal-Adaptive Unbiased Noise Attenuation")
     print(f"Input magnitude: {args.input_magn}")
     print(f"Input phase: {args.input_phase}")
     print(f"Output prefix: {prefix}")

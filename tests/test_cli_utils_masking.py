@@ -1,4 +1,4 @@
-"""Voxel-restriction helpers shared by ffs_denoise / ffs_denoisatorial."""
+"""Voxel-restriction helpers shared by ffs_denoise / ffs_z_denoisatorial."""
 
 import numpy as np
 import torch

@@ -210,7 +210,7 @@ def test_neural_field_pde_recovers_wave_speed_and_damping():
 
 
 def test_plots_and_cli_demo_render_outputs(tmp_path):
-    """All three publication figures and ffs_waves -demo produce non-empty outputs."""
+    """All three publication figures and ffs_z_waves -demo produce non-empty outputs."""
     from fastfuncstuff.cli.waves import main as waves_main
 
     prefix = tmp_path / "wave_demo"

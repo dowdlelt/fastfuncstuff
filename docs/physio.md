@@ -1,6 +1,6 @@
 # `ffs_physio`: physiological noise from the data
 
-> **Experimental.** Off by default (`ffs_autoproc -physio` opts in). Cardiac detection was
+> **Beta.** Off by default (`ffs_autoproc -physio` opts in). Cardiac detection was
 > checked against pulse recordings on 190 runs from seven datasets, TR 0.23–4 s. It found the
 > heartbeat in 173 and never reported a wrong heart rate. At TR ≥ 2 s outside the prefrontal
 > slab it found 42 of 46 runs; the previous detector found 9 of the 45 it scored

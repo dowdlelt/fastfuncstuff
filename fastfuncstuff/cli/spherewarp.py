@@ -1,4 +1,4 @@
-"""Command-line interface for ffs_spherewarp (EXPERIMENTAL) — spherical (cortical surface) registration.
+"""Command-line interface for ffs_z_spherewarp (EXPERIMENTAL) — spherical (cortical surface) registration.
 
 Warps a FreeSurfer subject's sphere onto a template, MSM's problem solved with a
 continuous, GPU-first optimiser (see ``surface/spherewarp.py``). The output is a new
@@ -7,16 +7,16 @@ new positions on the template sphere.
 
 Usage:
     # Refine FreeSurfer's registration against FreeSurfer's own atlas (fsaverage space)
-    ffs_spherewarp -subject $SUBJECTS_DIR/sub-01 -prefix sw/
+    ffs_z_spherewarp -subject $SUBJECTS_DIR/sub-01 -prefix sw/
 
     # From scratch: start at the unregistered ?h.sphere (rigid search first)
-    ffs_spherewarp -subject $SUBJECTS_DIR/sub-01 -init sphere -prefix sw/
+    ffs_z_spherewarp -subject $SUBJECTS_DIR/sub-01 -init sphere -prefix sw/
 
     # A study aligned to itself (template = the group, anchored to fsaverage)
-    ffs_spherewarp -subject $SUBJECTS_DIR/sub-* -template group -prefix sw/
+    ffs_z_spherewarp -subject $SUBJECTS_DIR/sub-* -template group -prefix sw/
 
     # ... adding a functional map to the folding channels (one file per subject)
-    ffs_spherewarp -subject $SUBJECTS_DIR/sub-* -template group -prefix sw/ \\
+    ffs_z_spherewarp -subject $SUBJECTS_DIR/sub-* -template group -prefix sw/ \\
         -extra faces={subject_dir}/../maps/{subject}.{hemi}.faces.mgh -weight faces=2
 """
 
@@ -64,14 +64,14 @@ def _pairs(items, what: str, cast=str) -> dict:
     out = {}
     for it in items or []:
         if "=" not in it:
-            raise SystemExit(f"ffs_spherewarp: {what} '{it}' must be NAME=VALUE")
+            raise SystemExit(f"ffs_z_spherewarp: {what} '{it}' must be NAME=VALUE")
         k, v = it.split("=", 1)
         out[k] = cast(v)
     return out
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = FfsArgumentParser(prog="ffs_spherewarp", description=_DESCRIPTION)
+    p = FfsArgumentParser(prog="ffs_z_spherewarp", description=_DESCRIPTION)
     p.add_argument("-subject", nargs="+", required=True, metavar="DIR",
                    help="FreeSurfer subject folder(s).")  # fmt: skip
     p.add_argument("-hemi", nargs="+", default=["lh", "rh"], choices=["lh", "rh"])
@@ -132,18 +132,18 @@ def main(argv: list[str] | None = None) -> int:
     extras = _pairs(args.extra, "-extra")
     is_atlas = args.template == "fsaverage" or args.template.endswith(".tif")
     if extras and is_atlas:
-        raise SystemExit("ffs_spherewarp: FreeSurfer's atlas has only folding; -extra channels "
+        raise SystemExit("ffs_z_spherewarp: FreeSurfer's atlas has only folding; -extra channels "
                          "need -template group, subject:DIR or a group template .npz")  # fmt: skip
     if is_atlas and list(args.channels) != list(sw.FOLDING_CHANNELS):
-        raise SystemExit(f"ffs_spherewarp: the folding atlas matches {list(sw.FOLDING_CHANNELS)}")
+        raise SystemExit(f"ffs_z_spherewarp: the folding atlas matches {list(sw.FOLDING_CHANNELS)}")
     if args.template == "group" and len(args.subject) < 3:
-        raise SystemExit("ffs_spherewarp: -template group needs at least 3 subjects")
+        raise SystemExit("ffs_z_spherewarp: -template group needs at least 3 subjects")
     levels = [replace(lv, strain=lv.strain * args.strain_scale,
                       iters=args.iters or lv.iters)
               for lv in sw.DEFAULT_LEVELS if lv.control <= args.max_level]  # fmt: skip
     mu = sw.MU * args.shape_weight
     os.makedirs(args.prefix, exist_ok=True)
-    cmd = " ".join(["ffs_spherewarp", *(argv if argv is not None else sys.argv[1:])])
+    cmd = " ".join(["ffs_z_spherewarp", *(argv if argv is not None else sys.argv[1:])])
 
     for hemi in args.hemi:
         loaded = []
@@ -218,7 +218,7 @@ def _single_template(spec: str, hemi: str, channels, extras):
         path = os.path.join(fs_home, "average",
                             f"{hemi}.folding.atlas.acfb40.noaparc.i12.2016-08-02.tif")  # fmt: skip
         if not os.path.exists(path):
-            raise SystemExit(f"ffs_spherewarp: FreeSurfer's atlas not found ({path}); "
+            raise SystemExit(f"ffs_z_spherewarp: FreeSurfer's atlas not found ({path}); "
                              "run ffs_util_config, set FREESURFER_HOME or pass -template ATLAS.tif")  # fmt: skip
         return sw.template_from_atlas(path)
     if spec.endswith(".tif"):
@@ -234,10 +234,12 @@ def _single_template(spec: str, hemi: str, channels, extras):
         missing = set(channels) | set(extras)
         missing -= set(z["names"].tolist())
         if missing:
-            raise SystemExit(f"ffs_spherewarp: template {spec} has no channel(s) {sorted(missing)}")
+            raise SystemExit(
+                f"ffs_z_spherewarp: template {spec} has no channel(s) {sorted(missing)}"
+            )
         return sw.TemplateData(names=list(z["names"]), mean=z["mean"], variance=z["variance"],
                                mask=z["mask"], grid_level=6)  # fmt: skip
-    raise SystemExit(f"ffs_spherewarp: unknown -template {spec!r}")
+    raise SystemExit(f"ffs_z_spherewarp: unknown -template {spec!r}")
 
 
 if __name__ == "__main__":

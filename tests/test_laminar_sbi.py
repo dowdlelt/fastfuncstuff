@@ -1,4 +1,4 @@
-"""CPU-only unit tests for amortized laminar SBI (ffs_laminar_sbi)."""
+"""CPU-only unit tests for amortized laminar SBI (ffs_z_laminar_sbi)."""
 
 from __future__ import annotations
 

@@ -98,7 +98,7 @@ The residual effects of this can also be reduced by using PCs from the 4D warp, 
 
 I work in the command line, and I tend to use bash scripts - so, everything is more or less built with that in mind.
 Every CLI is registered as a console script and accepts `-help`. Flag style follows AFNI conventions (single dash).
-Tools marked *(beta)* are working but less tested; *(experimental)* means exploratory, and may or may not be a good idea (usually....not).
+Tools marked *(beta)* are working but less tested; exploratory ones are named `ffs_z_*` and listed last.
 
 ### Pipelines
 
@@ -141,14 +141,10 @@ Tools marked *(beta)* are working but less tested; *(experimental)* means explor
 | `ffs_hrfopt` | Per-voxel HRF library selection (as in GLMsingle; Prince et al. 2022). Tests each HRF in a library by LORO CV; refits with the winner. Canonical or PIGHS libraries. No requirement for TR-locking or identical event durations. |
 | `ffs_librarian` | Derive a custom HRF library from a subject's own data, for use with `ffs_hrfopt` (cf. the NSD library; Allen et al. 2022). |
 | `ffs_fitbasis` | Constrained basis-set HRF fits (SPMG1/2/3, FLOBS; Woolrich, Behrens & Smith 2004). |
-| `ffs_tps` *(experimental)* | Thin-plate-spline HRF estimation with cross-validated smoothness. Global or per-voxel λ. |
-| `ffs_pathfinder` *(experimental)* | Joint HRF + denoising optimisation: picks the HRF that works best with the denoising level chosen for that voxel. |
 | `ffs_denoise` | GLMdenoise-style noise-PC denoising (Kay et al. 2013). Identifies a noise pool, extracts PCs, picks the count by LORO CV. No requirement of TR locking or identical durations. |
 | `ffs_nordic` | Fast NORDIC-style patch-SVD denoising (Moeller et al. 2021). Magnitude-only or complex (mag + phase), with optional g-factor map. Writes the number of components removed per voxel, for `ffs_util_updatedof` to give you corrected statistics, per-voxel. |
 | `ffs_motsim` | Motion-simulation nuisance regressors (Patriat, Reynolds & Birn 2017). |
-| `ffs_denoisatorial` *experimental* | Exhaustive 2^k subset evaluation of noise PCs, for the best non-contiguous combination rather than a prefix. |
-| `ffs_sauna` *(experimental)* | NORDIC-adjacent denoiser: g-factor from trailing noise volumes + Gavish–Donoho optimal singular-value shrinkage. Not vetted, not trusted. |
-| `ffs_pcpatch` *(failed experiment)* | Patch-based residual-PC projection after NORDIC. Over-removes signal; kept as evidence of bad decision making, do not use. |
+| `ffs_physio` *(beta)* | Cardiac and respiratory regressors estimated from the data itself, no pulse or belt recording needed. Reports "not found" rather than guess; see [docs/physio.md](docs/physio.md). |
 
 ### Phase
 
@@ -187,7 +183,7 @@ Tools marked *(beta)* are working but less tested; *(experimental)* means explor
 | `ffs_formwarp` | SyN nonlinear registration (ANTs-style symmetric normalization; Avants et al. 2008). Single-pair or per-volume timeseries; writes `ffs_nwarp`-compatible warps. |
 | `ffs_tunewarp` | Search nonlinear registration settings across backends and subjects, scored by measures the backend did not optimise plus a deformation-regularity gate. |
 | `ffs_nwarp` | Apply a chain of warps (single or time-varying) and affines to a volume or 4D timeseries in one resample (`3dNwarpApply`-style; reads AFNI and ANTs warps). Complex (mag + phase) warping, joint slice-timing correction (`-tpattern`, Roche 2011), Jacobian modulation (`-jac`), `VSCALE:` per-axis warp scaling, and projection onto surfaces (`-surf`). |
-| `ffs_bbr` | Boundary-based refinement of an EPI→anat affine: seats the anatomical WM/GM boundary on the EPI's grey/white edge (the bbregister idea). |
+| `ffs_bbr` *(beta)* | Boundary-based refinement of an EPI→anat affine: seats the anatomical WM/GM boundary on the EPI's grey/white edge (the bbregister idea). |
 | `ffs_rbr` | Nonlinear boundary-based distortion correction: a smooth control-point warp that seats the WM boundary on the EPI edge everywhere. Run after `ffs_bbr`. |
 | `ffs_util_warpqc` | Deformation-regularity QC for a warp (folding, Jacobian range, displacement, bending energy). |
 | `ffs_util_cost` | Report every alignment cost for an image pair (`3dAllineate -allcostX`). |
@@ -214,6 +210,8 @@ Tools marked *(beta)* are working but less tested; *(experimental)* means explor
 | `ffs_ica` | Probabilistic ICA (Beckmann & Smith 2004). Auto component count, GGM mixture-model thresholding, MIGP for temporal concat, optional ICASSO and *(beta)* component classification. |
 | `ffs_decompose` | ICA with an emphasis on stability via ICASSO clustering (Himberg et al. 2004). |
 | `ffs_bsds` | Bayesian switching dynamical systems on ROI time series (dynamic brain states; Taghia 2018 / Cai 2024). |
+| `ffs_dynaica` *(beta)* | Dynamic functional connectivity states: sliding window or LEiDA (Cabral et al. 2017), with occupancy, dwell time and transitions. |
+| `ffs_plexica` *(beta)* | Complex PCA/ICA and time-lagged ICA, for patterns that travel rather than switch on and off. |
 | `ffs_spatial_xcorr` | Spatial cross-correlation matrix between two 4D volumes within a mask, with optimal matching and consistency metrics. |
 | `ffs_util_tcorr` | Voxel-to-voxel temporal correlation between datasets on one grid (`3dTcorrelate` for N inputs, one r-map per pair). |
 | `ffs_util_tproject` | Nuisance projection in one pass (`3dTproject`, plus automask, percent-signal scaling and run concatenation): per-run polort, regressors, passband, censoring; a design matrix as the nuisance gives GLM residuals (`3dDeconvolve -errts`). |
@@ -234,6 +232,25 @@ Tools marked *(beta)* are working but less tested; *(experimental)* means explor
 | `ffs_bigbench` | Run exported benchmark folders in order with live progress, parallel CPU workers and submit packaging. |
 | `ffs_profile` | Profile one ffs command in-process (Python call stack and PyTorch operations). |
 | `ffs_completion` | Generate static bash/fish/zsh command line tab completions for the `ffs_*` tools. |
+
+### Experimental (`ffs_z_*`)
+
+Exploratory: each may or may not be a good idea (usually....not). The `z` keeps them at the end of the list.
+
+| command | description |
+|---|---|
+| `ffs_z_blind_denoise` | Self-supervised 4D denoiser trained on the subject's own runs. Did worse than NORDIC on the one real dataset tried. |
+| `ffs_z_complex_me` | Joint fit of multi-echo magnitude and phase. Synthetic data only. |
+| `ffs_z_denoisatorial` | Exhaustive 2^k subset evaluation of noise PCs, for the best non-contiguous combination rather than a prefix. |
+| `ffs_z_laminar_sbi` | Simulation-based (neural network) inference of the laminar BOLD model. Synthetic data only. |
+| `ffs_z_laminar_tdv` | Removes modelled ascending-vein signal from laminar GE-BOLD time series. Not validated on real data. |
+| `ffs_z_otalign` | Functional alignment across subjects by optimal transport (fused unbalanced Gromov-Wasserstein). Synthetic data only. |
+| `ffs_z_pathfinder` | Joint HRF + denoising optimisation: picks the HRF that works best with the denoising level chosen for that voxel. |
+| `ffs_z_pcpatch` *(failed experiment)* | Patch-based residual-PC projection after NORDIC. Over-removes signal; kept as evidence of bad decision making, do not use. |
+| `ffs_z_sauna` | NORDIC-adjacent denoiser: g-factor from trailing noise volumes + Gavish–Donoho optimal singular-value shrinkage. Not vetted, not trusted. |
+| `ffs_z_spherewarp` | Spherical (cortical surface) registration. Checked on one study; FreeSurfer's `sphere.reg` stays the default. |
+| `ffs_z_tps` | Thin-plate-spline HRF estimation with cross-validated smoothness. Global or per-voxel λ. |
+| `ffs_z_waves` | Cortical geometric eigenmodes, wave flow (Helmholtz-Hodge) and neural field fits on the surface. Synthetic data only. |
 
 ## A typical pipeline for denoising
 

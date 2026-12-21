@@ -218,7 +218,7 @@ def test_pool_timing_merges_runs_and_keeps_the_longest_duration():
     assert note is not None and "2 s" in note
 
 
-def test_ffs_tps_is_a_smoothed_csplin_preset_with_passthrough(tmp_path, capsys):
+def test_ffs_z_tps_is_a_smoothed_csplin_preset_with_passthrough(tmp_path, capsys):
     from fastfuncstuff.cli import tps
 
     runs, timing = _dataset(tmp_path)

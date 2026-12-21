@@ -1,4 +1,4 @@
-"""Argument-parsing tests for ffs_denoisatorial's timing inputs."""
+"""Argument-parsing tests for ffs_z_denoisatorial's timing inputs."""
 
 from fastfuncstuff.cli.denoisatorial import create_parser
 

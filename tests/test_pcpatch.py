@@ -1,4 +1,4 @@
-"""Tests for patch-based residual-PC projection (ffs_pcpatch)."""
+"""Tests for patch-based residual-PC projection (ffs_z_pcpatch)."""
 
 from pathlib import Path
 

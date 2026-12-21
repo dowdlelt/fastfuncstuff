@@ -3957,7 +3957,7 @@ def screen_voxels_ridge(
 
     # A voxel with no variance to explain (all-zero, or constant) would score a
     # perfect 1.0 from 0/0 and sail to the top of any ranking. This is the same
-    # trap that made constant voxels win PC selection in ffs_denoisatorial.
+    # trap that made constant voxels win PC selection in ffs_z_denoisatorial.
     return torch.where(
         total_ss > eps,
         1.0 - residual_ss / total_ss.clamp_min(eps),

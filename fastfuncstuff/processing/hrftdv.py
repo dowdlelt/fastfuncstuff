@@ -754,7 +754,7 @@ def fit_hrftdv(
     shape; the pair (step 4) still comes from the responsive voxels.
     ``voxel_share`` ``(V,)`` scales each voxel in the unit mean and in the pair's
     percentiles: a ribbon-edge voxel only partly in grey matter counts by that part
-    (``ribbon_patches(min_gm_fraction=)``), as in ffs_laminar_tdv's column profiles.
+    (``ribbon_patches(min_gm_fraction=)``), as in ffs_z_laminar_tdv's column profiles.
     """
     device = linalg_device(device)  # float64 throughout; Metal has none
     V = y.shape[1]

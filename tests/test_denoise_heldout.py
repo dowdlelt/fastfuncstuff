@@ -1,5 +1,5 @@
 """
-Tests for denoise/heldout.py — fully held-out prediction for ffs_denoisatorial.
+Tests for denoise/heldout.py — fully held-out prediction for ffs_z_denoisatorial.
 
 The point of the held-out path is that nothing about the held-out runs feeds
 the fit, and nothing about the fit touches the held-out data. These tests pin

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ffs_pathfinder - Joint HRF + Denoising Optimization Pipeline
+ffs_z_pathfinder - Joint HRF + Denoising Optimization Pipeline
 
 This tool combines HRF optimization (from 3dHRFoptfast) with adaptive denoising
 (from 3dDenoisefast) into a single joint optimization loop:
@@ -24,14 +24,14 @@ Chunking Strategy:
 - Inner loop: Voxels (GLM fitting and CV are chunked automatically)
 
 Basic usage:
-    ffs_pathfinder -input run1.nii.gz run2.nii.gz run3.nii.gz \\
+    ffs_z_pathfinder -input run1.nii.gz run2.nii.gz run3.nii.gz \\
                    -onsets cond1.txt cond2.txt \\
                    -durations 2.0 5.0 \\
                    -tr 2.0 \\
                    -prefix subject01_pathfinder
 
 For help:
-    ffs_pathfinder -help
+    ffs_z_pathfinder -help
 """
 
 import json
@@ -155,19 +155,19 @@ class PathfinderResults:
 def create_parser():
     """Create argument parser"""
     parser = FfsArgumentParser(
-        description="ffs_pathfinder - Joint HRF + Denoising Optimization",
+        description="ffs_z_pathfinder - Joint HRF + Denoising Optimization",
         formatter_class=FfsHelpFormatter,
         epilog="""
 Examples:
   # Basic joint optimization
-  ffs_pathfinder -input run1.nii.gz run2.nii.gz run3.nii.gz \\
+  ffs_z_pathfinder -input run1.nii.gz run2.nii.gz run3.nii.gz \\
                  -onsets cond1.txt cond2.txt \\
                  -durations 2.0 \\
                  -tr 2.0 \\
                  -prefix subject01_pathfinder
 
   # With PIGHS HRF library and custom PC range
-  ffs_pathfinder -input run*.nii.gz \\
+  ffs_z_pathfinder -input run*.nii.gz \\
                  -onsets face.txt house.txt \\
                  -durations 2.0 \\
                  -tr 2.0 \\
@@ -177,7 +177,7 @@ Examples:
                  -prefix sub01_pighs_denoised
 
   # With mask and motion regressors
-  ffs_pathfinder -input run*.nii.gz \\
+  ffs_z_pathfinder -input run*.nii.gz \\
                  -onsets stim.txt \\
                  -durations 1.0 \\
                  -tr 2.0 \\
@@ -412,7 +412,7 @@ def print_header():
     """Print program header"""
     from fastfuncstuff.cli_utils import print_cli_header
 
-    print_cli_header("ffs_pathfinder", "Joint HRF and denoising optimization")
+    print_cli_header("ffs_z_pathfinder", "Joint HRF and denoising optimization")
 
 
 def cross_validate_denoising_for_hrf(
@@ -1645,7 +1645,7 @@ def main():
         if count > 0:
             pct = 100 * count / n_voxels
             print(f"    HRF {i + 1}: {count:,} voxels ({pct:.1f}%)")
-    print_cli_footer("ffs_pathfinder")
+    print_cli_footer("ffs_z_pathfinder")
 
 
 if __name__ == "__main__":

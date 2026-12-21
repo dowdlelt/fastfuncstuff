@@ -18,12 +18,13 @@ COLD = _modules("autoproc benchmark completion demo design_spec profile util_con
 # No persistent input caches, interpreter-level hooks or global seeding found
 # on the reviewed paths. The worker's health checks can still override reuse.
 REUSABLE = _modules("""
-    build_design info megre nwarp pcpatch phase_unwrap phasedrift sauna slicetime t2smap
+    build_design info megre nwarp phase_unwrap phasedrift slicetime t2smap
     util_autobox util_automask util_b0fmap util_blur util_blursurf
     util_complex util_convert_medic util_cost util_eventcheck util_fwhm util_gmm
     util_localstat util_mp2rage_denoise util_noiseceiling util_outcount
     util_physio2bids util_resample util_shiftcorr util_spikehunt util_surf2layers
     util_surf2vox util_surfmask util_tcorr util_tproject util_updatedof util_warpqc
+    z_pcpatch z_sauna
 """)
 
 # enable_determinism can exec Python, replacing the worker and losing its

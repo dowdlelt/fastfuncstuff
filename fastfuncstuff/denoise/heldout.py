@@ -1,7 +1,7 @@
 """
 Fully held-out evaluation of a denoising solution.
 
-The combinatorial / GLMdenoise selections inside ``ffs_denoisatorial`` are
+The combinatorial / GLMdenoise selections inside ``ffs_z_denoisatorial`` are
 chosen by cross-validation *within* the input runs, so their cross-validated
 R² is optimistic by construction: the same data picked the PCs and scored
 them. This module answers the other question — do the task betas that came

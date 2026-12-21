@@ -1,4 +1,4 @@
-"""Subject-specific self-supervised blind 4D fMRI denoising (``ffs_blind_denoise``).
+"""Subject-specific self-supervised blind 4D fMRI denoising (``ffs_z_blind_denoise``).
 
 Trains a lightweight spatiotemporal denoiser directly on a subject's own 4D
 data with zero external pretraining, supporting three self-supervised regimes:

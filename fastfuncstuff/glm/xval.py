@@ -1883,7 +1883,7 @@ def compute_xval_r2(
     results = {
         "r2": r2_final,
         # Backward compat: "r2_median" is a misnomer — it's the per-voxel R² tensor.
-        # Kept for ffs_pathfinder compatibility.
+        # Kept for ffs_z_pathfinder compatibility.
         "r2_median": r2_final,
         "r2_mean": r2_final.mean(),
         "r2_std": r2_final.std(),

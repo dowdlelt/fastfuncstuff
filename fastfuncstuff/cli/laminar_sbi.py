@@ -1,21 +1,21 @@
 """CLI: Amortized GPU biophysical laminar inversion (Neural Posterior Estimation).
 
-Command: ffs_laminar_sbi
+Command: ffs_z_laminar_sbi
 
 Usage:
     # End-to-end 4D BOLD NIfTI + FreeSurfer subject -> depths, SBI, .shape.gii, figures
-    ffs_laminar_sbi -input bold.nii.gz -fs_subj /data/freesurfer/sub01 \\
+    ffs_z_laminar_sbi -input bold.nii.gz -fs_subj /data/freesurfer/sub01 \\
         -depths 6 -t2s_vol t2s.nii.gz -prefix results/sub01
 
     # End-to-end synthetic benchmark & diagnostic figures
-    ffs_laminar_sbi -demo -prefix out/demo -device cpu
+    ffs_z_laminar_sbi -demo -prefix out/demo -device cpu
 
     # Train a reusable amortized posterior estimator + SBC calibration report
-    ffs_laminar_sbi -train -K 9 -n_scans 12 -TR 1.6 -duration 2.0 -n_sims 4096 \\
+    ffs_z_laminar_sbi -train -K 9 -n_scans 12 -TR 1.6 -duration 2.0 -n_sims 4096 \\
         -epochs 80 -prefix models/lbr_k9
 
     # Infer whole-brain depth-sampled columns from a saved checkpoint
-    ffs_laminar_sbi -infer -model models/lbr_k9_sbi_model.pt -input columns.npy \\
+    ffs_z_laminar_sbi -infer -model models/lbr_k9_sbi_model.pt -input columns.npy \\
         -prefix results/sub01 -plots
 """
 
@@ -76,7 +76,7 @@ references:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = FfsArgumentParser(prog="ffs_laminar_sbi", description=_DESCRIPTION, epilog=_EPILOG)
+    p = FfsArgumentParser(prog="ffs_z_laminar_sbi", description=_DESCRIPTION, epilog=_EPILOG)
 
     mode = p.add_argument_group("Mode (optional when -input + surfaces are given)")
     mx = mode.add_mutually_exclusive_group(required=False)
@@ -324,9 +324,9 @@ def _run_train(args: argparse.Namespace, device: torch.device) -> int:
         )
 
     if args.verb >= 1:
-        print(f"ffs_laminar_sbi: saved model -> {model_path}")
+        print(f"ffs_z_laminar_sbi: saved model -> {model_path}")
         print(
-            f"ffs_laminar_sbi: best val NLL = {est.history.best_val_loss:.3f}, PPC median R2 = {summary['ppc_median_r2']:.3f}"
+            f"ffs_z_laminar_sbi: best val NLL = {est.history.best_val_loss:.3f}, PPC median R2 = {summary['ppc_median_r2']:.3f}"
         )
     return 0
 
@@ -410,7 +410,7 @@ def _run_infer(args: argparse.Namespace, device: torch.device) -> int:
 
     if args.verb >= 1:
         print(
-            f"ffs_laminar_sbi: inferred {bold.shape[0]} column(s), "
+            f"ffs_z_laminar_sbi: inferred {bold.shape[0]} column(s), "
             f"median R2 = {summary['median_r2']:.3f}, OOD = {summary['n_ood']}"
         )
     return 0
@@ -539,7 +539,7 @@ def _run_demo(args: argparse.Namespace, device: torch.device) -> int:
     }
     Path(f"{args.prefix}_sbi_demo.json").write_text(json.dumps(summary, indent=2) + "\n")
     if args.verb >= 1:
-        print(f"ffs_laminar_sbi -demo: wrote model + 3 figures under {args.prefix}_sbi_*")
+        print(f"ffs_z_laminar_sbi -demo: wrote model + 3 figures under {args.prefix}_sbi_*")
     return 0
 
 
@@ -671,7 +671,7 @@ def _run_ribbon(args: argparse.Namespace, device: torch.device) -> int:
 
     if args.verb >= 1:
         print(
-            f"ffs_laminar_sbi: sampled {n_cols:,} columns x {n_depths} "
+            f"ffs_z_laminar_sbi: sampled {n_cols:,} columns x {n_depths} "
             f"{'equivolume' if equivolume else 'equidistant'} depths x {n_scans} TRs "
             f"(TR={tr_sec:g}s)"
         )
@@ -840,7 +840,7 @@ def _run_ribbon(args: argparse.Namespace, device: torch.device) -> int:
 
     if args.verb >= 1:
         print(
-            f"ffs_laminar_sbi: inferred {n_cols:,} ribbon column(s) across "
+            f"ffs_z_laminar_sbi: inferred {n_cols:,} ribbon column(s) across "
             f"{','.join(sampled.hemis)}, median R2 = {summary['median_r2']:.3f}, "
             f"OOD = {summary['n_ood']}"
         )
@@ -866,10 +866,10 @@ def main(argv: list[str] | None = None) -> int:
                 "-white_mesh & -pial_mesh"
             )
     except Exception as exc:
-        print(f"ffs_laminar_sbi: ERROR: {exc}", file=sys.stderr)
+        print(f"ffs_z_laminar_sbi: ERROR: {exc}", file=sys.stderr)
         return 1
     if args.verb >= 1:
-        print(f"ffs_laminar_sbi: done in {time.time() - t0:.1f} s")
+        print(f"ffs_z_laminar_sbi: done in {time.time() - t0:.1f} s")
     return rc
 
 

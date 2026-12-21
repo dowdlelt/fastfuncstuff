@@ -21,18 +21,15 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
     "ffs_bigbench": "1.1.0",  # 1.1: -warm
-    "ffs_blind_denoise": "1.0.1",  # 1.0.1: create -out folder before training
     "ffs_blipflip": "3.0.2",  # 3.0.2: fused CG scratch zeroed (stale NaN crashed EPYC); 3.0.1: fused CG / Kronecker penalty (field r=0.99999988); 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
     "ffs_bsds": "1.0.0",
     "ffs_build_design": "1.0.0",
     "ffs_clustsim": "1.0.2",  # 1.0.2: fused CPU extent nulls
     "ffs_completion": "1.0.0",
-    "ffs_complex_me": "1.1.0",  # 1.1.0: BIDS sidecar TE discovery, phase auto-scaling, automask, surface projection
     "ffs_connfield": "1.0.0",
     "ffs_dataviz": "1.0.0",
     "ffs_decompose": "2.0.0",  # 2.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_deconvolve": "2.0.0",  # 1.0.1: LORO -cv_metric corr/corr2/sse scored as COD; 2.0: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_denoisatorial": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_denoise": "5.0.1",  # 5.0.1: -cv_blur stays on the device (30x on CUDA, 3x CPU). 5.0: -save_model_fit betas no longer bent by zero-padded nuisance columns (fit_glm orthogonalization), no duplicate global polynomials, padding not counted in the dof; -selection_spec, per-run -ortvec_run blocks unpadded. 4.0.4: stream single-trial PC scoring in voxel batches
     "ffs_design_spec": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
@@ -47,8 +44,6 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_ica": "1.0.5",  # 1.0.5: -do_blur 5x faster on CPU. 1.0.4: -do_blur 3.5x faster on CUDA. 1.0.3: InfoMax loop off Metal (5x), converged restarts leave the batch
     "ffs_info": "1.0.0",
     "ffs_laminar": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_laminar_sbi": "1.1.0",
-    "ffs_laminar_tdv": "1.0.0",
     "ffs_laminascope": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_librarian": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_locomoco": "1.1.3",  # 1.1.3: fused scaled echo sampling in the multi-echo qwarp polish (CUDA); 1.1.2: multi-echo qwarp polish builds its normal equations from the shared qwarp ones; 1.1.1: 3-D and multi-echo flow solves batch frames on the GPU; 1.1.0: -pe_dir A B implies 3-D, -not_slicewise; 1.0.3: one transposing copy of the input series; 1.0.2: fused Lanczos-3 pulls, single-reference LK pyramid
@@ -59,9 +54,6 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_nordic": "1.0.4",  # 1.0.4: real float32 magnitude path, tile-factored g-factor Gram (r=0.9999981); 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
     "ffs_nwarp": "1.0.2",  # 1.0.2: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 1.0.1: cached interior-tap slopes in the tissue-following sampler
     "ffs_optiwarp": "2.0.3",  # 2.0.3: its formwarp pass honours -noXdis etc. in every field; 2.0.2: support masks built by the shared warp_support (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: -allineate uses the 3.0 search
-    "ffs_otalign": "1.0.0",
-    "ffs_pathfinder": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
-    "ffs_pcpatch": "1.0.0",
     "ffs_perm": "1.0.1",  # 1.0.1: fused cluster nulls
     "ffs_phase_unwrap": "1.0.0",
     "ffs_phasedrift": "1.0.0",
@@ -78,16 +70,13 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_reml": "2.3.3",  # 2.3.3: local and tSNR -blur_to 6x faster on CUDA, 8-10x on CPU. 2.3.2: -do_blur 4-6x faster on CPU. 2.3.1: -do_blur 3.5x faster on CUDA. 2.3: -blur_kernel afni (3dmerge's blur), -clustsim_recipe afni (3dClustSim's field). 2.2: design_rank in fit QC. 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
     "ffs_ridge": "4.0.1",  # 4.0.1: run-scoped nuisance assembled unpadded. 4.0.0: truncate numerical null directions in fractional ridge
     "ffs_single": "4.0.1",  # 4.0.1: bounded PC scoring in ffs_denoise
-    "ffs_sauna": "1.0.0",
     "ffs_segment": "2.1.0",  # 2.1: -tpm defaults to the configured one. 2.0: fused EM/PCG/warp prior (tissue maps r>=0.99993, warp <=0.0046 mm)
     "ffs_simulate": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_slicetime": "1.0.1",  # 1.0.1: detrend slope as a centred matvec (last-bit float32 change)
     "ffs_spatial_xcorr": "1.0.0",
-    "ffs_spherewarp": "1.1.1",  # 1.1.1: triangle inv/det via policy_linalg (CPU/CUDA unchanged)
     "ffs_micare": "0.3.0",  # 0.3: rejected.1D (rejected component time courses for the GLM). 0.2: robustica/melodic/infomax; FastICA in float64 where the device has it
     "ffs_synthbench": "1.3.0",  # 1.3: -distort, -dropout (EPI susceptibility distortion, scaled to the in-brain peak); 1.2: -contrast epi:f flattens the EPI tissue levels (real EPI means are flat); 1.1: head parents (_c1.._c6), -base_noise, -base_strip (generator 4); 1.0: brain mask never from a _seg label map (generator 2); 0.1: allineate and warp suites
     "ffs_t2smap": "1.0.1",  # 1.0.1: all-timepoint loglin fit from the mean of logs (same math, E not E*T obs)
-    "ffs_tps": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_tunewarp": "2.0.0",  # 2.0.0: allineate 3.0 search
     "ffs_util_3dmath": "1.0.0",
     "ffs_util_autobox": "1.0.0",
@@ -126,8 +115,19 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_varpart": "1.0.0",
     "ffs_veinmask": "1.0.0",
     "ffs_viewer": "1.2.0",
-    "ffs_waves": "1.0.0",
     "ffs_xval_r2": "1.0.1",  # 1.0.1: LORO -metric corr/corr2 scored as COD
+    "ffs_z_blind_denoise": "1.0.1",  # 1.0.1: create -out folder before training
+    "ffs_z_complex_me": "1.1.0",  # 1.1.0: BIDS sidecar TE discovery, phase auto-scaling, automask, surface projection
+    "ffs_z_denoisatorial": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
+    "ffs_z_laminar_sbi": "1.1.0",
+    "ffs_z_laminar_tdv": "1.0.0",
+    "ffs_z_otalign": "1.0.0",
+    "ffs_z_pathfinder": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)
+    "ffs_z_pcpatch": "1.0.0",
+    "ffs_z_sauna": "1.0.0",
+    "ffs_z_spherewarp": "1.1.1",  # 1.1.1: triangle inv/det via policy_linalg (CPU/CUDA unchanged)
+    "ffs_z_tps": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
+    "ffs_z_waves": "1.0.0",
 }
 
 # Runs recorded before versions existed (2026-12-06) count as 1.0.0.

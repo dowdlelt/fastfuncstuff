@@ -1,4 +1,4 @@
-"""SAUNA benchmark: ffs_sauna vs MATLAB NIFTI_NORDIC reference.
+"""SAUNA benchmark: ffs_z_sauna vs MATLAB NIFTI_NORDIC reference.
 
 There is no existing SAUNA implementation to compare against, so we use the
 MATLAB NORDIC output as a reference (both do similar patch-based denoising).
@@ -26,9 +26,9 @@ from .nordic import (
 )
 
 name = "sauna"
-description = "SAUNA denoising (ffs_sauna vs MATLAB NORDIC reference)"
+description = "SAUNA denoising (ffs_z_sauna vs MATLAB NORDIC reference)"
 
-FFS_PREFIX = "ffs_sauna"
+FFS_PREFIX = "ffs_sauna"  # outputs already on disk carry the old name
 
 THRESHOLDS = {
     "ts_median_r": 0.90,
@@ -56,17 +56,17 @@ def check_prerequisites(ctx: BenchmarkContext) -> list[str]:
 
 
 def run_ffs(ctx: BenchmarkContext) -> float:
-    """Run ffs_sauna."""
+    """Run ffs_z_sauna."""
     nd = _nordic_dir(ctx)
     out = nd / f"{FFS_PREFIX}.nii.gz"
 
     if out.exists() and not ctx.force_ffs:
-        print("  Skipping ffs_sauna (output exists, use -force-ffs to re-run)")
+        print("  Skipping ffs_z_sauna (output exists, use -force-ffs to re-run)")
         return 0.0
 
     magnitude, phase = _nordic_inputs(nd)
     elapsed, _ = run_timed(
-        f"ffs_sauna "
+        f"ffs_z_sauna "
         f"-input-magn {shlex.quote(magnitude.name)} "
         f"-input-phase {shlex.quote(phase.name)} "
         f"-prefix {FFS_PREFIX} "
@@ -76,7 +76,7 @@ def run_ffs(ctx: BenchmarkContext) -> float:
         f"-gfactor-method polynomial "
         f"-gfactor-degree-range 16 18 20 23 25 27"
         f"{ctx.ffs_device_flag()}",
-        label="ffs_sauna",
+        label="ffs_z_sauna",
         cwd=nd,
         verbose=ctx.verbose,
     )
@@ -84,7 +84,7 @@ def run_ffs(ctx: BenchmarkContext) -> float:
 
 
 def validate(ctx: BenchmarkContext) -> dict:
-    """Compare ffs_sauna output against MATLAB NORDIC reference."""
+    """Compare ffs_z_sauna output against MATLAB NORDIC reference."""
     nd = _nordic_dir(ctx)
 
     magnitude, _ = _nordic_inputs(nd)
