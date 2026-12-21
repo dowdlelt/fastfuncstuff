@@ -66,7 +66,7 @@ def test_moco_batches_all_runs_into_one_command(ctx, commands):
     cmd = commands[0]
     # Settings shared by every run ride on the outer command, where the batch
     # runner turns them into each line's defaults.
-    for flag in ("-interp heptic", "-final heptic", "-weight_automask", "-base 0", "-save_mean"):
+    for flag in ("-interp heptic", "-final heptic", "-base 0", "-save_mean"):
         assert flag in cmd, f"{flag} dropped from the batched command"
     assert "-device cpu" in cmd
 

@@ -44,14 +44,13 @@ MOTION_PARAM_NAMES = ["roll", "pitch", "yaw", "dS", "dL", "dP"]
 # Same settings as the old stage (stages/moco.py), whose thresholds stay the fastbench gate.
 # The base volume is chosen per run (first steady-state volume), not fixed at 0.
 REF_ARGS = ["-heptic"]
-FFS_ARGS = ["-interp", "heptic", "-final", "heptic", "-weight_automask", "-save_mean"]
+FFS_ARGS = ["-interp", "heptic", "-final", "heptic", "-save_mean"]
 FFS_VASO_ARGS = [
     "-vaso",
     "-interp",
     "heptic",
     "-final",
     "heptic",
-    "-weight_automask",
     "-vaso_save_unshifted",
 ]
 

@@ -172,7 +172,7 @@ def run_ffs(ctx: BenchmarkContext) -> float:
         manifest.write_text("\n".join(jobs) + "\n")
         elapsed, _ = run_timed(
             f"ffs_moco -interp heptic -final heptic "
-            f"-weight_automask -base 0 -save_mean "
+            f"-base 0 -save_mean "
             f"-batch {manifest}"
             f"{ctx.ffs_device_flag()}",
             label=f"ffs_moco batch ({len(jobs)} runs)",
