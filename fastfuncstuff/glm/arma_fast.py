@@ -290,6 +290,9 @@ def _get_triton_kernels() -> dict | None:
     except ImportError:
         _TRITON_KERNELS = None
         return None
+    from fastfuncstuff.triton_key import install_triton_key_cache
+
+    install_triton_key_cache()
 
     @triton.jit
     def _energy_all_pairs_triton_kernel(
