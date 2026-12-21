@@ -35,7 +35,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.2",  # 1.1.2: run-scoped nuisance assembled unpadded (identical cleaner). 1.1.1: guard nuisance SVD on long censored passbands. 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
     "ffs_fitbasis": "2.0.0",  # 2.0.0: fractional ridge rank fix
-    "ffs_formwarp": "2.0.4",  # 2.0.4: -noXdis/-noYdis/-noZdis hold for the inverse halves and the saved warp (they leaked under the compose rule); 2.0.3: help steers EPI-to-anat to ngf/mind, warns on -metric lpc (measured runaway); 2.0.2: support masks and SynConfig built by shared helpers (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: exclude nonpositive local variances from LNCC
+    "ffs_formwarp": "2.0.5",  # 2.0.5: CPU sharp-kernel resampling ~4x faster (7th digit); 2.0.4: -noXdis/-noYdis/-noZdis hold for the inverse halves and the saved warp (they leaked under the compose rule); 2.0.3: help steers EPI-to-anat to ngf/mind, warns on -metric lpc (measured runaway); 2.0.2: support masks and SynConfig built by shared helpers (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: exclude nonpositive local variances from LNCC
     "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.1",  # 1.0.1: fused cluster and ETAC nulls
     "ffs_hrfopt": "3.0.1",  # 3.0.1: -cv_blur stays on the device (30x on CUDA, 3x CPU). 3.0: full-data stats no longer bent by zero-padded -ortvec_run columns, nor charged dof for them; -selection_spec. 2.0.2: LORO -metric corr/corr2 scored as COD
@@ -53,7 +53,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_motsim": "1.0.0",
     "ffs_nordic": "2.0.0",  # 2.0.0: the phase filter's window sits on the same side of DC as MATLAB's (time-series r .93 -> .996 on ds006947) and empty voxels do not count in the g-factor's noise estimate; 1.0.4: real float32 magnitude path, tile-factored g-factor Gram (r=0.9999981); 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
     "ffs_nwarp": "1.0.3",  # 1.0.3: CPU sharp kernels ~9x faster (vector patch sums, 7th digit); 1.0.2: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 1.0.1: cached interior-tap slopes in the tissue-following sampler
-    "ffs_optiwarp": "2.0.4",  # 2.0.4: Horn-Schunck steps 2.4x faster on the CPU (bit-identical); 2.0.3: its formwarp pass honours -noXdis etc. in every field; 2.0.2: support masks built by the shared warp_support (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: -allineate uses the 3.0 search
+    "ffs_optiwarp": "2.0.4",  # 2.0.4: Horn-Schunck steps 2.4x faster on the CPU (bit-identical), sharp resampling ~4x (7th digit); 2.0.3: its formwarp pass honours -noXdis etc. in every field; 2.0.2: support masks built by the shared warp_support (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: -allineate uses the 3.0 search
     "ffs_perm": "1.0.1",  # 1.0.1: fused cluster nulls
     "ffs_phase_unwrap": "1.0.0",
     "ffs_phasedrift": "1.0.0",
@@ -65,7 +65,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qc_report": "1.0.0",
     "ffs_qc_stack": "1.0.0",
     "ffs_qc_table": "1.0.0",
-    "ffs_qwarp": "3.0.2",  # 3.0.2: fused GN no longer overflows shared memory on a 64-column tile over 4096+ voxels; 3.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 3.0.0: -allineate uses the 3.0 search
+    "ffs_qwarp": "3.0.3",  # 3.0.3: CPU sharp-kernel resampling ~4x faster (7th digit); 3.0.2: fused GN no longer overflows shared memory on a 64-column tile over 4096+ voxels; 3.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 3.0.0: -allineate uses the 3.0 search
     "ffs_rbr": "1.0.0",
     "ffs_reml": "2.3.4",  # 2.3.4: 1 s less start-up on CUDA; 2.3.3: local and tSNR -blur_to 6x faster on CUDA, 8-10x on CPU. 2.3.2: -do_blur 4-6x faster on CPU. 2.3.1: -do_blur 3.5x faster on CUDA. 2.3: -blur_kernel afni (3dmerge's blur), -clustsim_recipe afni (3dClustSim's field). 2.2: design_rank in fit QC. 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
     "ffs_ridge": "4.0.1",  # 4.0.1: run-scoped nuisance assembled unpadded. 4.0.0: truncate numerical null directions in fractional ridge
@@ -77,11 +77,11 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_micare": "0.3.0",  # 0.3: rejected.1D (rejected component time courses for the GLM). 0.2: robustica/melodic/infomax; FastICA in float64 where the device has it
     "ffs_synthbench": "1.3.0",  # 1.3: -distort, -dropout (EPI susceptibility distortion, scaled to the in-brain peak); 1.2: -contrast epi:f flattens the EPI tissue levels (real EPI means are flat); 1.1: head parents (_c1.._c6), -base_noise, -base_strip (generator 4); 1.0: brain mask never from a _seg label map (generator 2); 0.1: allineate and warp suites
     "ffs_t2smap": "1.0.1",  # 1.0.1: all-timepoint loglin fit from the mean of logs (same math, E not E*T obs)
-    "ffs_tunewarp": "2.0.0",  # 2.0.0: allineate 3.0 search
+    "ffs_tunewarp": "2.0.1",  # 2.0.1: its CPU fits and sharp resampling are faster (allineate 5.7.1); 2.0.0: allineate 3.0 search
     "ffs_util_3dmath": "1.0.0",
     "ffs_util_autobox": "1.0.0",
     "ffs_util_automask": "1.0.0",
-    "ffs_util_b0fmap": "3.0.0",  # 3.0.0: allineate 3.0 search
+    "ffs_util_b0fmap": "3.0.1",  # 3.0.1: its CPU fits and sharp resampling are faster (allineate 5.7.1); 3.0.0: allineate 3.0 search
     "ffs_util_blursurf": "1.0.0",
     "ffs_util_complex": "1.0.0",
     "ffs_util_concalc": "1.0.0",
@@ -99,7 +99,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_presurf": "1.1.0",  # 1.1: -tpm defaults to the configured one
     "ffs_util_config": "1.0.0",
     "ffs_util_prfplot": "1.0.0",
-    "ffs_util_reface": "2.0.0",  # 2.0.0: allineate 3.0 search
+    "ffs_util_reface": "2.0.1",  # 2.0.1: its CPU fits and sharp resampling are faster (allineate 5.7.1); 2.0.0: allineate 3.0 search
     "ffs_util_resample": "1.0.1",  # 1.0.1: parallel grids resample in three 1-D passes (CPU 23x, CUDA 2x, 7th digit)
     "ffs_util_shiftcorr": "1.0.0",
     "ffs_util_spikehunt": "1.0.0",
