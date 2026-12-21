@@ -1116,6 +1116,13 @@ def compose_warp_then_warp(
     nz, ny, nx = warp_a.shape
     device = warp_a.xd.device
 
+    if interp == "linear":
+        from .compose_cpu import compose_linear
+
+        fused = compose_linear((warp_a.xd, warp_a.yd, warp_a.zd), (warp_b.xd, warp_b.yd, warp_b.zd))
+        if fused is not None:
+            return NonlinearWarp(*fused, header_info=warp_a.header_info)
+
     grid_plan = grid_plan or make_voxel_grid_plan(warp_a.shape, device)
     if grid_plan.shape != warp_a.shape:
         raise ValueError("Grid plan shape does not match warp")
