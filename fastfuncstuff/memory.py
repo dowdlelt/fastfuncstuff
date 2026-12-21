@@ -937,8 +937,14 @@ def mixture_voxel_chunk(n_voxels: int, n_maps: int, device: torch.device) -> int
     # The normaliser and three posteriors persist across tiles. Leave space
     # for the next M step and the previous iteration's views as well.
     per_column = max(1, n_maps) * 8
-    budget = get_available_memory(device, empty_cache=False) - 10 * per_column * n_voxels
-    return max(1, min(n_voxels, budget // (12 * per_column)))
+    # Those are certain, so they come off the whole of the free memory, not off the half
+    # the scratch may use.
+    free = get_available_memory(device, safety_factor=1.0, empty_cache=False)
+    budget = (free - 10 * per_column * n_voxels) // 2
+    # Never less than a small tile: a negative budget used to mean one voxel at a time, an
+    # ICA that ran for hours instead of failing.
+    budget = max(budget, 64 * 1024**2)
+    return max(1, min(n_voxels, int(budget // (12 * per_column))))
 
 
 def bytes_per_voxel_finite_scan(n_timepoints: int) -> int:

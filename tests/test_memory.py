@@ -1031,3 +1031,11 @@ def test_retry_smaller_restarts_with_half_the_batch():
     assert got == "done" and tried == [12, 6, 3] and len(freed) == 2
     with pytest.raises(torch.OutOfMemoryError):
         retry_smaller(lambda b: fn(99), 4, torch.device("cpu"))
+
+
+def test_mixture_tile_stays_worth_launching_when_memory_is_short(monkeypatch):
+    import fastfuncstuff.memory as M
+
+    monkeypatch.setattr(M, "get_available_memory", lambda *a, **k: 200 * 1024**2)
+    tile = M.mixture_voxel_chunk(340_000, 90, torch.device("cpu"))
+    assert 1000 < tile < 340_000  # was 1
