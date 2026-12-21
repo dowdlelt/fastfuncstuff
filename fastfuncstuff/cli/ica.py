@@ -179,7 +179,8 @@ def _run_single_ica(
     _vprint(args.verb >= 1, f"Loading {run_file} ...")
     img = load_nifti(run_file)
     data = img.get_fdata(dtype=np.float32)
-    data_unblurred = data.copy() if (args.depth_lag and args.depth_lag_use_unsmoothed) else None
+    # the blur returns a new array, so holding the original costs no copy
+    data_unblurred = data if (args.depth_lag and args.depth_lag_use_unsmoothed) else None
     affine = img.affine
     shape3d = data.shape[:3]
     n_t = data.shape[3]
@@ -276,7 +277,7 @@ def _run_single_ica(
         )
 
     if mask3d is not None:
-        data_vox_t_np = data[mask3d].astype(np.float32)
+        data_vox_t_np = to_voxel_major(data, mask_flat=mask3d.reshape(-1))
     else:
         data_vox_t_np = to_voxel_major(data)
 
@@ -336,7 +337,7 @@ def _run_single_ica(
     if args.depth_lag and depth_mask_info is not None:
         source_4d = data_unblurred if data_unblurred is not None else data
         if mask3d is not None:
-            depth_source_vox_t_np = source_4d[mask3d].astype(np.float32)
+            depth_source_vox_t_np = to_voxel_major(source_4d, mask_flat=mask3d.reshape(-1))
         else:
             depth_source_vox_t_np = to_voxel_major(source_4d)
 
@@ -1672,7 +1673,7 @@ def _run_concat_ica(
 
         # --- Extract masked voxels: (n_vox, n_t_run) ---
         if mask3d is not None:
-            run_vox_np = data[mask3d].astype(np.float32)
+            run_vox_np = to_voxel_major(data, mask_flat=mask3d.reshape(-1))
         else:
             run_vox_np = to_voxel_major(data)
         del data
@@ -2617,7 +2618,7 @@ def _temporal_ica_preprocess_runs(
             )
 
         if mask3d is not None:
-            run_vox_np = data[mask3d].astype(np.float32)
+            run_vox_np = to_voxel_major(data, mask_flat=mask3d.reshape(-1))
         else:
             run_vox_np = to_voxel_major(data)
         del data
@@ -3133,7 +3134,7 @@ def _run_tensorial_ica(
             )
 
         if mask3d is not None:
-            run_vox_np = data[mask3d].astype(np.float32)
+            run_vox_np = to_voxel_major(data, mask_flat=mask3d.reshape(-1))
         else:
             run_vox_np = to_voxel_major(data)
         del data

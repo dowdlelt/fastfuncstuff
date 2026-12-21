@@ -1498,8 +1498,11 @@ def _voxel_major_masked_numpy(
     return out
 
 
-def to_voxel_major(data_4d: np.ndarray, n_threads: int | None = None) -> np.ndarray:
-    """Reorder a volume-major ``(x, y, z, t)`` array to C-order ``(n_voxels, t)``.
+def to_voxel_major(
+    data_4d: np.ndarray, n_threads: int | None = None, mask_flat: np.ndarray | None = None
+) -> np.ndarray:
+    """Reorder a volume-major ``(x, y, z, t)`` array to C-order ``(n_voxels, t)``, only the
+    voxels a C-order ``mask_flat`` selects when it is given.
 
     The shared primitive for code that has already got a 4D array in hand and
     cannot use :func:`load_and_concatenate_runs` (which does this itself, and
@@ -1510,6 +1513,8 @@ def to_voxel_major(data_4d: np.ndarray, n_threads: int | None = None) -> np.ndar
     if n_threads is None:
         n_cpu, _ = resolve_cpu_threads()
         n_threads = max(1, min(8, n_cpu))
+    if mask_flat is not None:
+        return _voxel_major_masked_numpy(data_4d, mask_flat, n_threads)
     return _voxel_major_numpy(data_4d, n_threads)
 
 

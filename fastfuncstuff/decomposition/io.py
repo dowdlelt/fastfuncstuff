@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from fastfuncstuff.io.afni import get_tr_from_file, load_nifti, save_nifti
+from fastfuncstuff.io.afni import from_voxel_major, get_tr_from_file, load_nifti, save_nifti
 
 
 def save_masked_component_maps_4d(
@@ -24,19 +24,11 @@ def save_masked_component_maps_4d(
     out_file: str | Path,
 ) -> Path:
     """Save (n_components, n_voxels) maps into a 4D image with optional masking."""
-    k, n_vox = components_kv.shape
-    out = np.zeros((*shape3d, k), dtype=np.float32)
-    if mask3d is None:
-        if np.prod(shape3d) != n_vox:
-            raise ValueError("Component size does not match full volume size")
-        for i in range(k):
-            out[..., i] = components_kv[i].reshape(shape3d)
-    else:
-        flat_mask = mask3d.reshape(-1)
-        for i in range(k):
-            vol = np.zeros(flat_mask.shape[0], dtype=np.float32)
-            vol[flat_mask] = components_kv[i]
-            out[..., i] = vol.reshape(shape3d)
+    n_vox = components_kv.shape[1]
+    if mask3d is None and np.prod(shape3d) != n_vox:
+        raise ValueError("Component size does not match full volume size")
+    mask_flat = None if mask3d is None else mask3d.reshape(-1).astype(bool)
+    out = from_voxel_major(components_kv.T, shape3d, mask_flat)
 
     out_path = Path(out_file)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -144,20 +136,11 @@ def _write_interleaved_stat_bucket(
     k = vol1_kv.shape[0]
     n_digits = len(str(k))
 
-    out_4d = np.zeros((*shape3d, 2 * k), dtype=np.float32)
-    if mask3d is None:
-        for i in range(k):
-            out_4d[..., 2 * i] = vol1_kv[i].astype(np.float32).reshape(shape3d)
-            out_4d[..., 2 * i + 1] = vol2_kv[i].astype(np.float32).reshape(shape3d)
-    else:
-        flat_mask = mask3d.reshape(-1).astype(bool)
-        for i in range(k):
-            v1 = np.zeros(flat_mask.shape[0], dtype=np.float32)
-            v2 = np.zeros(flat_mask.shape[0], dtype=np.float32)
-            v1[flat_mask] = vol1_kv[i].astype(np.float32)
-            v2[flat_mask] = vol2_kv[i].astype(np.float32)
-            out_4d[..., 2 * i] = v1.reshape(shape3d)
-            out_4d[..., 2 * i + 1] = v2.reshape(shape3d)
+    pairs = np.empty((vol1_kv.shape[1], 2 * k), dtype=np.float32)
+    pairs[:, 0::2] = vol1_kv.T
+    pairs[:, 1::2] = vol2_kv.T
+    mask_flat = None if mask3d is None else mask3d.reshape(-1).astype(bool)
+    out_4d = from_voxel_major(pairs, shape3d, mask_flat)
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -334,9 +317,9 @@ def write_melodic_compat_outputs(
     # melodic_ICstats: K × 4 — explained%, total%, spatial kurtosis, signal-fraction.
     n_k = component_explained_share_pct.shape[0]
     if comp_kv_for_stats is not None and comp_kv_for_stats.shape[0] >= n_k:
-        from scipy.stats import kurtosis as _kurt
+        from .mapca import kurtosis_cols
 
-        ic_kurt = np.asarray([_kurt(comp_kv_for_stats[i]) for i in range(n_k)], dtype=np.float64)
+        ic_kurt = kurtosis_cols(torch.from_numpy(comp_kv_for_stats[:n_k].T).double())
     else:
         ic_kurt = np.zeros(n_k, dtype=np.float64)
     if p_maps is not None and p_maps.shape[0] >= n_k:

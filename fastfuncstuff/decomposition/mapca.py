@@ -242,7 +242,7 @@ def _first_rise(curve: np.ndarray) -> int:
     return int(rise[0] + 1) if rise.size else int(curve.size)
 
 
-def _kurtosis_cols(x: Tensor) -> np.ndarray:
+def kurtosis_cols(x: Tensor) -> np.ndarray:
     """Fisher kurtosis per column with the biased moments (scipy default)."""
     xc = x - x.mean(dim=0, keepdim=True)
     m2 = xc.square().mean(dim=0)
@@ -293,7 +293,7 @@ def mapca(
     eig = (evals / (n_samples - 1)).cpu().numpy()
 
     proj = x @ evecs  # (V, T) PC maps, descending
-    kurt = np.clip(_kurtosis_cols(proj), 0, None)
+    kurt = np.clip(kurtosis_cols(proj), 0, None)
     kurt[eig > eig.mean()] = 1000
     idx = np.flatnonzero((kurt < 0.3) & (kurt > 0) & (eig > _EPS64))
     dfs = int(np.sum(eig > _EPS64))
