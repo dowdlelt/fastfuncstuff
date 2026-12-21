@@ -53,7 +53,7 @@ def _gaussian_kernel_1d(
 _fused_unavailable = False
 
 
-def _fused_blur(x: torch.Tensor):
+def fused_blur(x: torch.Tensor):
     """The one-pass CUDA kernel for ``x``, or None for the shift-add path.
 
     float32 on CUDA only, and never under autograd: the kernel has no backward,
@@ -144,9 +144,9 @@ def blur_axis(
     r = (int(kernel.numel()) - 1) // 2
     if reflect and r >= n:
         raise ValueError(f"reflect padding needs radius < {n}, got {r}")
-    fused = _fused_blur(x)
+    fused = fused_blur(x)
     if fused is not None:
-        return fused(x, kernel, axis, reflect=reflect)
+        return fused(x, kernel, axis, edge="reflect" if reflect else "zero")
     if not reflect:
         y = _cpu_blur(x, kernel, axis)
         if y is not None:

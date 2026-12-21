@@ -42,7 +42,7 @@ def _rows_kernel(
     n,
     inner,
     R,
-    REFLECT: tl.constexpr,
+    EDGE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)  # o * n + i
@@ -56,10 +56,15 @@ def _rows_kernel(
         w = tl.load(w_ptr + R + j)
         ip = i + j
         im = i - j
-        if REFLECT:
+        if EDGE == 1:
             # Mirror without repeating the edge sample (torch's ``reflect``).
             ip = tl.where(ip > n - 1, 2 * (n - 1) - ip, ip)
             im = tl.where(im < 0, -im, im)
+            mp = m
+            mm = m
+        elif EDGE == 2:
+            ip = tl.minimum(ip, n - 1)
+            im = tl.maximum(im, 0)
             mp = m
             mm = m
         else:
@@ -78,7 +83,7 @@ def _along_kernel(
     n,
     inner,
     R,
-    REFLECT: tl.constexpr,
+    EDGE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     line = tl.program_id(0)  # o * inner + c
@@ -92,9 +97,14 @@ def _along_kernel(
         w = tl.load(w_ptr + R + j)
         ip = i + j
         im = i - j
-        if REFLECT:
+        if EDGE == 1:
             ip = tl.where(ip > n - 1, 2 * (n - 1) - ip, ip)
             im = tl.where(im < 0, -im, im)
+            mp = m
+            mm = m
+        elif EDGE == 2:
+            ip = tl.minimum(ip, n - 1)
+            im = tl.maximum(im, 0)
             mp = m
             mm = m
         else:
@@ -105,8 +115,10 @@ def _along_kernel(
     tl.store(out_ptr + base + i.to(tl.int64) * inner, acc, mask=m)
 
 
-def blur_axis_cuda(x: Tensor, taps: Tensor, axis: int, *, reflect: bool = False) -> Tensor:
-    """``smooth3d.blur_axis`` for a float32 CUDA tensor, in one pass.  Returns a new tensor."""
+def blur_axis_cuda(x: Tensor, taps: Tensor, axis: int, *, edge: str = "zero") -> Tensor:
+    """``smooth3d.blur_axis`` for a float32 CUDA tensor, in one pass.  Returns a new tensor.
+    ``edge``: ``zero`` outside, ``reflect`` (edge sample not repeated) or ``replicate``."""
+    mode = {"zero": 0, "reflect": 1, "replicate": 2}[edge]
     x = x.contiguous()
     axis = axis % x.dim()
     n = int(x.shape[axis])
@@ -120,9 +132,9 @@ def blur_axis_cuda(x: Tensor, taps: Tensor, axis: int, *, reflect: bool = False)
     if inner >= _ROWS_MIN_INNER:
         block = min(512, triton.next_power_of_2(inner))
         grid = (outer * n, triton.cdiv(inner, block))
-        _rows_kernel[grid](x, w, out, n, inner, R=r, REFLECT=reflect, BLOCK=block)
+        _rows_kernel[grid](x, w, out, n, inner, R=r, EDGE=mode, BLOCK=block)
     else:
         block = min(256, triton.next_power_of_2(n))
         grid = (outer * inner, triton.cdiv(n, block))
-        _along_kernel[grid](x, w, out, n, inner, R=r, REFLECT=reflect, BLOCK=block)
+        _along_kernel[grid](x, w, out, n, inner, R=r, EDGE=mode, BLOCK=block)
     return out

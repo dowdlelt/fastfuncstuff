@@ -6607,10 +6607,15 @@ def flow_hs_cpu(
         raise ValueError(f"flow_hs_cpu smooths with 7 taps, got {weights.shape[0]}")
     nz, ny, nx = diff.shape
     np_dt = diff.dtype
+    # The first step starts from no flow, whose neighbourhood average is zero.
     d3 = np.zeros((3, nz, ny, nx), dtype=np_dt)
+    if n_iter > 0:
+        first = diff.astype(np.float64) * inv_denom
+        for out, g in zip(d3, (gxn, gyn, gzn), strict=True):
+            out[:] = -(g * first)
     nxt = np.empty_like(d3)
     with numba_threads():
-        for _ in range(n_iter):
+        for _ in range(n_iter - 1):
             _hs_sweep(d3, weights, gxn, gyn, gzn, diff, inv_denom, nxt)
             d3, nxt = nxt, d3
     return torch.from_numpy(d3[0]), torch.from_numpy(d3[1]), torch.from_numpy(d3[2])

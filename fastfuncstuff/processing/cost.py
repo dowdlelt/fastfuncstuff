@@ -292,7 +292,8 @@ def _clamped_correlate_adjoint(grad: Tensor, weights, axis: int) -> Tensor:
 
 
 def _conv1d_along_axis(vol: Tensor, kernel: Tensor, axis: int, n_groups: int) -> Tensor:
-    """One separable pass: convolve ``vol`` (1, G, D, H, W) along ``axis``.
+    """One separable pass: convolve ``vol`` (1, G, D, H, W) along ``axis`` with a symmetric
+    odd-length ``kernel``.
 
     Replicate-padded on that axis alone, so a blur radius wider than the extent
     still applies.
@@ -306,10 +307,17 @@ def _conv1d_along_axis(vol: Tensor, kernel: Tensor, axis: int, n_groups: int) ->
     3 ms). The matmul path is the loser as soon as there IS a group dimension,
     so the single-group test is the whole dispatch.
 
-    CUDA keeps the grouped conv unconditionally: it has plenty to parallelise
-    either way, and this is a CPU cache story.
+    CUDA takes the one-pass Triton kernel, or under autograd the grouped conv.
     """
     radius = kernel.shape[0] // 2
+
+    if vol.device.type == "cuda" and not torch.compiler.is_compiling():
+        # One read and one write per axis; the conv pads a copy of the volume first (3-4x).
+        from fastfuncstuff.stats.smooth3d import fused_blur
+
+        fused = fused_blur(vol)
+        if fused is not None:
+            return fused(vol, kernel, axis, edge="replicate")
 
     if (
         vol.device.type == "cpu"

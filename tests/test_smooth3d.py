@@ -118,7 +118,7 @@ def test_fused_blur_matches_the_shift_add_reference(shape, axis, sigma, reflect)
         pytest.skip("reflect needs radius < n")
     x = torch.randn(shape, dtype=torch.float64)
     ref = blur_axis(x, k, axis, reflect=reflect)  # float64 CPU shift-add
-    got = blur_axis_cuda(x.float().cuda(), k.float(), axis, reflect=reflect)
+    got = blur_axis_cuda(x.float().cuda(), k.float(), axis, edge="reflect" if reflect else "zero")
     torch.testing.assert_close(got.double().cpu(), ref, atol=2e-6, rtol=0)
 
 
@@ -186,3 +186,34 @@ def test_numba_cpu_blur_matches_the_shift_add_path(monkeypatch, order, axis, edg
     monkeypatch.setenv("FFS_NO_FUSED_BLUR", "1")
     ref = run()
     torch.testing.assert_close(fast, ref, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.gpu
+@_CUDA
+@pytest.mark.parametrize("axis", [2, 3, 4])
+def test_fused_smoothing_replicates_edges_like_the_cpu(axis):
+    """cost._conv1d_along_axis: the CUDA kernel against the CPU one, on an axis shorter than
+    the filter too."""
+    from fastfuncstuff.processing.cost import _conv1d_along_axis, _make_kernel_1d
+
+    g = torch.Generator().manual_seed(0)
+    v = torch.randn((1, 3, 9, 70, 41), generator=g)
+    k = _make_kernel_1d("gauss", 4.0, torch.device("cpu"))
+    want = _conv1d_along_axis(v, k, axis, 3)
+    got = _conv1d_along_axis(v.cuda(), k.cuda(), axis, 3)
+    torch.testing.assert_close(got.cpu(), want, rtol=0, atol=2e-6)
+
+
+@pytest.mark.gpu
+@_CUDA
+def test_horn_schunck_is_the_same_flow_on_both_devices():
+    from fastfuncstuff.processing.optiwarp import _flow_hs, _grad3
+
+    g = torch.Generator().manual_seed(1)
+    fixed = torch.randn((12, 21, 300), generator=g)
+    warped = fixed + 0.3 * torch.randn(fixed.shape, generator=g)
+    grad = _grad3(warped)
+    want = _flow_hs(warped, fixed, grad, 1.0, 20)
+    got = _flow_hs(warped.cuda(), fixed.cuda(), tuple(c.cuda() for c in grad), 1.0, 20)
+    for a, b in zip(got, want, strict=True):
+        torch.testing.assert_close(a.cpu(), b, rtol=0, atol=1e-6)

@@ -606,6 +606,17 @@ def _flow_lk(
     return dx, dy, dz
 
 
+def _fused_relax(vol: Tensor):
+    """``flow_triton.relax_x`` where the fused CUDA kernels run (see ``fused_blur``), else None."""
+    from fastfuncstuff.stats.smooth3d import fused_blur
+
+    if vol.shape[-1] < 2 or torch.compiler.is_compiling() or fused_blur(vol) is None:
+        return None
+    from .flow_triton import relax_x
+
+    return relax_x
+
+
 def _flow_hs(
     warped: Tensor,
     fixed: Tensor,
@@ -633,13 +644,18 @@ def _flow_hs(
     from .cost import _conv1d_along_axis, _make_kernel_1d
 
     k1d = _make_kernel_1d("gauss", 1.0, warped.device).to(dtype=warped.dtype)
-    d3 = torch.zeros((1, 3, *warped.shape), dtype=warped.dtype, device=warped.device)
     g3 = torch.stack((gx, gy, gz), dim=0)[None]
-    for _ in range(n_iter):
+    # The first step starts from no flow, whose neighbourhood average is zero.
+    d3 = -g3 * (diff * inv_denom)[None, None] if n_iter > 0 else torch.zeros_like(g3)
+    relax = _fused_relax(warped)
+    for _ in range(n_iter - 1):
         a3 = d3
-        for axis in (2, 3, 4):
+        for axis in (2, 3) if relax else (2, 3, 4):
             if a3.shape[axis] > 1:
                 a3 = _conv1d_along_axis(a3, k1d, axis, 3)
+        if relax:
+            d3 = relax(a3, grad, diff, inv_denom, k1d)
+            continue
         resid = ((g3 * a3).sum(dim=1, keepdim=True) + diff[None, None]) * inv_denom[None, None]
         d3 = a3 - g3 * resid
     return d3[0, 0], d3[0, 1], d3[0, 2]
