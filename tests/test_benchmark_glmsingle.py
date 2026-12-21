@@ -33,16 +33,23 @@ def test_design_snaps_onsets_and_needs_repeats(tmp_path):
 
 
 def test_design_rejects_off_grid_onsets_and_mixed_durations(tmp_path):
-    off = [_events(tmp_path, f"o{i}.tsv", [(k * 4 + 1.0, 4, "x") for k in range(10)]) for i in range(2)]
+    off = [
+        _events(tmp_path, f"o{i}.tsv", [(k * 4 + 1.0, 4, "x") for k in range(10)]) for i in range(2)
+    ]
     with pytest.raises(NotApplicableError, match="TR-locked"):
         select_design(off, 2.0, [100, 100], {})
-    mixed = [_events(tmp_path, f"m{i}.tsv", [(k * 4, 2 + k % 2, "x") for k in range(10)]) for i in range(2)]
+    mixed = [
+        _events(tmp_path, f"m{i}.tsv", [(k * 4, 2 + k % 2, "x") for k in range(10)])
+        for i in range(2)
+    ]
     with pytest.raises(NotApplicableError, match="durations"):
         select_design(mixed, 2.0, [100, 100], {})
 
 
 def test_design_rejects_two_trials_on_one_tr(tmp_path):
-    runs = [_events(tmp_path, f"f{i}.tsv", [(4, 1, "a"), (4.1, 1, "b"), (8, 1, "a")]) for i in range(2)]
+    runs = [
+        _events(tmp_path, f"f{i}.tsv", [(4, 1, "a"), (4.1, 1, "b"), (8, 1, "a")]) for i in range(2)
+    ]
     with pytest.raises(NotApplicableError, match="one TR"):
         select_design(runs, 2.0, [100, 100], {})
 
@@ -59,7 +66,10 @@ def test_plan_groups_runs_by_session():
             stem = f"sub-{sub}/func/sub-{sub}_task-loc_run-{r}"
             names += [f"{stem}_bold.nii.gz", f"{stem}_events.tsv"]
     index = census.Index({n: 1 for n in names + ["task-loc_bold.json"]})
-    man = {"dataset_id": "dsX", "acquisitions": [{"id": "task-loc_bold", "offers": ["events", "epi_2d"]}]}
+    man = {
+        "dataset_id": "dsX",
+        "acquisitions": [{"id": "task-loc_bold", "offers": ["events", "epi_2d"]}],
+    }
     chk = GlmsingleCheck()
     chk.qualifies = lambda m, a: True  # type: ignore[method-assign]
     units = chk.plan(man, index, 5)
@@ -73,9 +83,17 @@ def test_plan_groups_runs_by_session():
 def test_grid_factor_finds_the_coarsest_locking_grid(tmp_path):
     from fastfuncstuff.benchmark.checks.glmsingle import grid_factor
 
-    on_tr = [_events(tmp_path, f"a{i}.tsv", [(k * 4.0, 1, "x") for k in range(10)]) for i in range(2)]
-    half = [_events(tmp_path, f"h{i}.tsv", [(k * 4.0 + 1.0, 1, "x") for k in range(10)]) for i in range(2)]
-    odd = [_events(tmp_path, f"o{i}.tsv", [(k * 4.0 + 0.37, 1, "x") for k in range(10)]) for i in range(2)]
+    on_tr = [
+        _events(tmp_path, f"a{i}.tsv", [(k * 4.0, 1, "x") for k in range(10)]) for i in range(2)
+    ]
+    half = [
+        _events(tmp_path, f"h{i}.tsv", [(k * 4.0 + 1.0, 1, "x") for k in range(10)])
+        for i in range(2)
+    ]
+    odd = [
+        _events(tmp_path, f"o{i}.tsv", [(k * 4.0 + 0.37, 1, "x") for k in range(10)])
+        for i in range(2)
+    ]
     assert grid_factor(on_tr, 2.0) == 1
     assert grid_factor(half, 2.0) == 2  # onsets at TR/2: resample to 1 s
     with pytest.raises(NotApplicableError, match="no grid"):

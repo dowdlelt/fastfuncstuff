@@ -703,7 +703,9 @@ def test_lag_gate_leaves_fluctuations_without_transport_lag_alone():
     torch.manual_seed(11)
     runs = []
     for _ in range(3):
-        drive = torch.randn(T, 1, dtype=torch.float64) + 0.02 * torch.randn(T, K, dtype=torch.float64)
+        drive = torch.randn(T, 1, dtype=torch.float64) + 0.02 * torch.randn(
+            T, K, dtype=torch.float64
+        )
         a = 0.03 * torch.fft.irfft(
             torch.fft.rfft(drive, dim=0) / (1 + (freq[:, None] / 0.03) ** 4), n=T, dim=0
         )

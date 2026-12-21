@@ -11,7 +11,12 @@ def test_header_matches_a_full_parse(tmp_path, shape):
     path = tmp_path / "x.func.gii"
     data = np.random.default_rng(0).standard_normal(shape).astype(np.float32)
     # Values that need escaping in XML, and an empty one.
-    meta = {"mesh_fingerprint": "V37_F70_abc", "note": 'a < b & "c"', "empty": "", "TR_seconds": "1.5"}
+    meta = {
+        "mesh_fingerprint": "V37_F70_abc",
+        "note": 'a < b & "c"',
+        "empty": "",
+        "TR_seconds": "1.5",
+    }
     save_gifti_data(path, data, meta, time_series=len(shape) == 2)
     full, full_meta = load_gifti_data(path)
     header = gifti_header(path)

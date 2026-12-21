@@ -158,7 +158,6 @@ def test_multiecho_mean_and_params(tmp_path):
     assert params.shape == (echo1.shape[0], 6)
 
 
-
 def test_save_median_ignores_a_spike_volume_the_mean_does_not(tmp_path):
     """-save_median (autoproc's -xrun_ref median lane): one bright volume moves the
     mean, not the median."""

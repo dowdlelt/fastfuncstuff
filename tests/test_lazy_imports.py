@@ -11,11 +11,7 @@ import pytest
 
 def _import_probe(code: str) -> set[str]:
     """Run ``code`` in a fresh interpreter and return imported top-level/submodule names."""
-    probe = (
-        f"{code}\n"
-        "import sys\n"
-        "print('\\n'.join(sorted(sys.modules)))\n"
-    )
+    probe = f"{code}\nimport sys\nprint('\\n'.join(sorted(sys.modules)))\n"
     out = subprocess.check_output([sys.executable, "-c", probe], text=True)
     return set(out.splitlines())
 

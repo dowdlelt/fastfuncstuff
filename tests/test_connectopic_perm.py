@@ -64,7 +64,11 @@ def test_connectopic_permutation_detects_topography_shift_and_tsm(
     w_ant = np.clip(0.5 * (1.0 - x), 0.0, 1.0)[:, None]
     w_post = np.clip(0.5 * (1.0 + x), 0.0, 1.0)[:, None]
     roi += 1.4 * w_ant * z1[None, :]
-    roi += 1.4 * w_post * (wb[None, :] * z2[None, :] + wa[None, :] * (0.2 * z2[None, :] + 1.1 * z1[None, :]))
+    roi += (
+        1.4
+        * w_post
+        * (wb[None, :] * z2[None, :] + wa[None, :] * (0.2 * z2[None, :] + 1.1 * z1[None, :]))
+    )
     # Give anterior tip a secondary z3 component during A so Gradient 1 actually reorganizes.
     roi[:10] += 1.4 * wa[None, :] * z3[None, :]
 

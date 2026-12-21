@@ -479,9 +479,7 @@ def test_noise_pool_mask_is_refused_paired_and_says_what_to_use(tmp_path):
         ])  # fmt: skip
 
 
-def test_a_paired_fit_cleans_up_its_merge_and_points_outputs_at_real_meshes(
-    surface_runs, tmp_path
-):
+def test_a_paired_fit_cleans_up_its_merge_and_points_outputs_at_real_meshes(surface_runs, tmp_path):
     """Both hemispheres in, one file per hemisphere out. The merged runs are a copy
     of the inputs, so the default merge folder goes once the outputs are written;
     -hemi_dir keeps them for the next fit."""
