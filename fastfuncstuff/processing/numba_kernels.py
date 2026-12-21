@@ -3635,6 +3635,196 @@ def _contract_point(src, p, yb, zb, lo, wx, wy, wz, ix, x0, nt, out):
         out[ch, p] = acc
 
 
+def _patch_sum(nt: int, lanes: int):
+    """Compiled ``sum_tuv wz[t] wy[u] wx[v] vol[base + zo[t] + yo[u] + v]`` over an ``nt``**3
+    patch, ``lanes`` samples of a row at a time (``wx`` zero-padded to ``lanes``; the rows
+    must be readable that far).
+
+    Vector IR because no spelling of the loop made LLVM keep the partial sums in registers:
+    slices cost more than their taps, and indexing left it at half this speed."""
+    import llvmlite.ir as ir
+    from numba import types
+    from numba.extending import intrinsic
+
+    flags = ("contract", "reassoc", "nsz")
+    i32, i64 = ir.IntType(32), ir.IntType(64)
+    vec = ir.VectorType(ir.FloatType(), lanes)
+
+    @intrinsic
+    def patch_sum(typingctx, vol, base, yo, zo, wy, wz, wx):
+        def codegen(context, b, sig, args):
+            def data(k):
+                return context.make_array(sig.args[k])(context, b, args[k]).data
+
+            def at(ptr, k):
+                return b.load(b.gep(ptr, [ir.Constant(i64, k)]))
+
+            def splat(x):
+                und = ir.Constant(vec, ir.Undefined)
+                one = b.insert_element(und, x, ir.Constant(i32, 0))
+                return b.shuffle_vector(
+                    one, und, ir.Constant(ir.VectorType(i32, lanes), [0] * lanes)
+                )
+
+            def row(ptr):
+                return b.load(b.bitcast(ptr, vec.as_pointer()), align=4)
+
+            def add(x, y):
+                return y if x is None else b.fadd(x, y, flags=flags)
+
+            vol_, yo_, zo_, wy_, wz_, wx_ = (data(k) for k in (0, 2, 3, 4, 5, 6))
+            y_off = [at(yo_, k) for k in range(nt)]
+            y_w = [splat(at(wy_, k)) for k in range(nt)]
+            acc = None
+            for t in range(nt):
+                plane = b.gep(vol_, [b.add(args[1], at(zo_, t))])
+                part = None
+                for u in range(nt):
+                    part = add(part, b.fmul(row(b.gep(plane, [y_off[u]])), y_w[u], flags=flags))
+                acc = add(acc, b.fmul(part, splat(at(wz_, t)), flags=flags))
+            r, n = b.fmul(acc, row(wx_), flags=flags), lanes
+            while n > 1:
+                n //= 2
+                und, half = ir.Constant(r.type, ir.Undefined), ir.VectorType(i32, n)
+                lo = b.shuffle_vector(r, und, ir.Constant(half, list(range(n))))
+                hi = b.shuffle_vector(r, und, ir.Constant(half, list(range(n, 2 * n))))
+                r = b.fadd(lo, hi, flags=flags)
+            return b.extract_element(r, ir.Constant(i32, 0))
+
+        return types.float32(vol, types.int64, yo, zo, wy, wz, wx), codegen
+
+    return patch_sum
+
+
+_patch_sum_4 = _patch_sum(4, 4)
+_patch_sum_6 = _patch_sum(6, 8)
+_patch_sum_8 = _patch_sum(8, 8)
+_patch_sum_10 = _patch_sum(10, 16)
+_ROW_PAD = 5, 16  # samples a patch row may read before / after the image
+
+# Taylor coefficients in x**2 of cos(x) for |x| <= pi/2, and of cos(x), sin(x)/x for |x| <= 0.63:
+# exact to float64 there, and unlike the libm calls they vectorise.
+_COS_HALF_PI = (
+    1.0,
+    -0.5,
+    0.041666666666666664,
+    -0.001388888888888889,
+    2.48015873015873e-05,
+    -2.755731922398589e-07,
+    2.08767569878681e-09,
+    -1.1470745597729725e-11,
+    4.779477332387385e-14,
+    -1.5619206968586225e-16,
+)
+_COS_SMALL = (
+    1.0,
+    -0.5,
+    0.041666666666666664,
+    -0.001388888888888889,
+    2.48015873015873e-05,
+    -2.755731922398589e-07,
+    2.08767569878681e-09,
+    -1.1470745597729725e-11,
+)
+_SINC_SMALL = (
+    1.0,
+    -0.16666666666666666,
+    0.008333333333333333,
+    -0.0001984126984126984,
+    2.7557319223985893e-06,
+    -2.505210838544172e-08,
+    1.6059043836821613e-10,
+    -7.647163731819816e-13,
+)
+
+
+@njit(inline="always")
+def _even_poly(c, x2):  # pragma: no cover - compiled
+    r = c[-1]
+    for k in range(len(c) - 2, -1, -1):
+        r = r * x2 + c[k]
+    return r
+
+
+@njit(fastmath=True)
+def _wsinc5_block(f, wrad, hamming, ck, sk, W, tmp):  # pragma: no cover - compiled
+    """``_separable_taps``' ten wsinc5 weights for a block of fractions, tap-major."""
+    n = f.shape[0]
+    for i in range(n):
+        t = math.pi * (f[i] - 0.5)
+        a = math.pi * f[i] / wrad
+        tmp[0, i] = _even_poly(_COS_HALF_PI, t * t)  # sin(pi f)
+        tmp[1, i] = _even_poly(_COS_SMALL, a * a)
+        tmp[2, i] = a * _even_poly(_SINC_SMALL, a * a)
+        tmp[3, i] = 0.0
+    for j in range(10):
+        k = j - 4
+        sign = -1.0 if k & 1 else 1.0
+        cj, sj = ck[j], sk[j]
+        for i in range(n):
+            u = f[i] - k
+            c = tmp[1, i] * cj + tmp[2, i] * sj
+            win = 0.53836 + 0.46164 * c if hamming else _wsinc_window(c)
+            q = sign * tmp[0, i] * win / (math.pi * u) if abs(u) >= 1e-7 else 1.0
+            W[j, i] = q
+            tmp[3, i] += q
+    for j in range(10):
+        for i in range(n):
+            W[j, i] /= tmp[3, i]
+
+
+@njit(parallel=True, cache=True)
+def _patch_resample_kernel(
+    vol, nz, ny, nxp, xs, ys, zs, kid, wrad, hamming, ck, sk, out
+):  # pragma: no cover - compiled
+    npt = xs.shape[0]
+    blk = 512
+    nt = 10 if kid == 0 else 2 + 2 * kid
+    lo = 1 - nt // 2
+    for bi in prange((npt + blk - 1) // blk):  # ty: ignore[not-iterable]  # numba prange
+        p0 = bi * blk
+        m = min(npt, p0 + blk) - p0
+        f = np.empty(blk)
+        tmp = np.empty((4, blk))
+        w1 = np.empty(42)
+        W = np.empty((3, 10, blk))
+        B = np.empty((3, blk), np.int64)
+        for a in range(3):
+            pts = xs if a == 0 else ys if a == 1 else zs
+            for i in range(m):
+                b = math.floor(pts[p0 + i])
+                B[a, i] = int(b)
+                f[i] = pts[p0 + i] - b
+            if kid == 0:
+                _wsinc5_block(f[:m], wrad, hamming, ck, sk, W[a], tmp)
+            else:
+                for i in range(m):
+                    _separable_taps(f[i], kid, 5, wrad, 0.0, False, ck, sk, w1)
+                    for j in range(nt):
+                        W[a, j, i] = w1[j]
+        wx = np.zeros(16, np.float32)
+        wy = np.zeros(10, np.float32)
+        wz = np.zeros(10, np.float32)
+        yo = np.empty(10, np.int64)
+        zo = np.empty(10, np.int64)
+        for i in range(m):
+            for j in range(nt):
+                wx[j] = W[0, j, i]
+                wy[j] = W[1, j, i]
+                wz[j] = W[2, j, i]
+                yo[j] = min(max(B[1, i] + lo + j, 0), ny - 1) * nxp
+                zo[j] = min(max(B[2, i] + lo + j, 0), nz - 1) * ny * nxp
+            base = min(max(B[0, i] + lo + _ROW_PAD[0], 0), nxp - 16)
+            if nt == 10:
+                out[p0 + i] = _patch_sum_10(vol, base, yo, zo, wy, wz, wx)
+            elif nt == 8:
+                out[p0 + i] = _patch_sum_8(vol, base, yo, zo, wy, wz, wx)
+            elif nt == 6:
+                out[p0 + i] = _patch_sum_6(vol, base, yo, zo, wy, wz, wx)
+            else:
+                out[p0 + i] = _patch_sum_4(vol, base, yo, zo, wy, wz, wx)
+
+
 def separable_resample_cpu(
     source: Tensor, xs: Tensor, ys: Tensor, zs: Tensor, kernel_name: str,
     wsinc5: tuple[int, float, float, bool],
@@ -3645,7 +3835,9 @@ def separable_resample_cpu(
     (points, ntaps) weight and index tables and either materialises an (ntaps, ntaps)
     plane per z-tap (eager) or pays seconds of compile warm-up per process; this does
     neither. Weights and sums in float64, so it differs from the float32 torch route
-    at the 1e-6 relative level. ``wsinc5`` is interp's (irad, wrad, wcut, hamming).
+    at the 1e-6 relative level. float32 sources take the vector patch kernel (sums in
+    float32, ~9x faster on 6 cores); a non-default wsinc5 radius or taper cut, or another
+    dtype, takes the general one. ``wsinc5`` is interp's (irad, wrad, wcut, hamming).
     ``source`` (nz, ny, nx) or (C, nz, ny, nx); returns (M,) or (C, M)."""
     batched = source.dim() == 4
     src = source.detach().contiguous().numpy()
@@ -3654,6 +3846,18 @@ def separable_resample_cpu(
     out = np.empty((src.shape[0], xs.shape[0]), dtype=src.dtype)
     irad, wrad, wcut, hamming = wsinc5
     angle = np.pi * np.arange(-(int(irad) - 1), int(irad) + 1) / float(wrad)
+    if src.dtype == np.float32 and (kernel_name != "wsinc5" or (irad == 5 and wcut == 0.0)):
+        pts = [t.detach().contiguous().numpy() for t in (xs, ys, zs)]
+        nz, ny, nx = src.shape[1:]
+        for ch in range(src.shape[0]):
+            vol = np.pad(src[ch], ((0, 0), (0, 0), _ROW_PAD), mode="edge").reshape(-1)
+            _with_threads(
+                _patch_resample_kernel, vol, nz, ny, nx + sum(_ROW_PAD), *pts,
+                SEPARABLE_KERNEL_IDS[kernel_name], float(wrad), bool(hamming),
+                np.cos(angle), np.sin(angle), out[ch],
+            )  # fmt: skip
+        res = torch.from_numpy(out)
+        return res if batched else res[0]
     _with_threads(
         _separable_resample_kernel, src,
         *(t.detach().contiguous().numpy() for t in (xs, ys, zs)),

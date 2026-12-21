@@ -255,3 +255,31 @@ def test_4d_resample_preserves_the_time_axis():
     # Frames are independent: scaling one frame scales only that output frame.
     single = resample_to_grid(data[3], AFFINE, shape, affine, interp="linear")
     assert torch.allclose(out[3], single)
+
+
+@pytest.mark.parametrize("interp", ["cubic", "quintic", "heptic", "wsinc5"])
+def test_aligned_grids_take_three_passes_and_match_the_voxelwise_kernel(interp, monkeypatch):
+    """Parallel axes split the 3-D kernel into 1-D passes; the values, the clamped ends and
+    the zeros outside the field of view must be those of the voxel-wise resample."""
+    from fastfuncstuff.processing import grid
+
+    gen = torch.Generator().manual_seed(3)
+    data = torch.rand(3, 14, 17, 19, generator=gen)
+    src_aff = np.diag([2.0, -2.0, 3.0, 1.0])
+    out_aff = np.diag([1.3, -2.6, 1.9, 1.0])
+    out_aff[:3, 3] = [-2.0, 1.7, -4.0]  # starts outside the source on every axis
+    shape = (26, 15, 32)
+    calls = []
+    real = grid._resample_aligned
+    monkeypatch.setattr(grid, "_resample_aligned", lambda *a: calls.append(1) or real(*a))
+    got = grid.resample_to_grid(data, src_aff, shape, out_aff, interp)
+    assert calls
+    m = grid.voxel_map(src_aff, out_aff).astype(np.float32)
+    zyx = [
+        m[a, a] * torch.arange(n, dtype=torch.float32) + m[a, 3]
+        for a, n in zip((2, 1, 0), shape, strict=True)
+    ]
+    z, y, x = torch.meshgrid(*zyx, indexing="ij")
+    want = grid._sample_batch(data, x, y, z, interp)
+    torch.testing.assert_close(got, want, rtol=0, atol=2e-5)
+    assert (want == 0).any()  # part of the grid lies outside the field of view

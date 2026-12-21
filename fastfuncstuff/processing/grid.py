@@ -30,7 +30,12 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from .interp import _separable_resample_3d, trilinear_interpolate_multi
+from .interp import (
+    _KERNELS,
+    _kernel_half_width,
+    _separable_resample_3d,
+    trilinear_interpolate_multi,
+)
 
 # AFNI orientation letters name the side each axis *starts* from, so they are the
 # opposite of nibabel's axcodes (which name the side an axis points toward):
@@ -485,6 +490,42 @@ def _sample_batch(source: Tensor, sx: Tensor, sy: Tensor, sz: Tensor, interp: st
     return out
 
 
+def _axis_matrix(kernel_name: str, step: float, start: float, n_in: int, n_out: int) -> Tensor:
+    """(n_out, n_in) weights that resample one axis at ``start + step * i``: the separable
+    kernel's taps, clamped at the ends, and a zero row where the point leaves the grid."""
+    kernel_fn = _KERNELS[kernel_name][0]
+    half = _kernel_half_width(kernel_name)
+    # float32 points, as the voxel-wise route has them; float64 weights
+    x = (torch.arange(n_out, dtype=torch.float32) * step + start).double()
+    base = x.floor()
+    w = kernel_fn(x - base)
+    idx = (base.long()[:, None] + torch.arange(-(half - 1), half + 1)).clamp(0, n_in - 1)
+    m = torch.zeros(n_out, n_in, dtype=torch.float64).scatter_add_(1, idx, w)
+    m[(x < -0.5) | (x > n_in - 0.5)] = 0.0
+    return m
+
+
+def _resample_aligned(src: Tensor, m: np.ndarray, out_shape, interp: str, batch: int) -> Tensor:
+    """``(T, nz, ny, nx)`` onto a grid whose axes are parallel to its own.
+
+    The 3-D kernel is a product of 1-D ones and on such a grid each axis's weights depend on
+    that axis alone, so three matrix products replace 8 * half-width**3 taps per voxel: the
+    same sum in another order."""
+    mats = [
+        _axis_matrix(interp, float(m[a, a]), float(m[a, 3]), n_in, n_out).to(torch.float32)
+        for a, n_in, n_out in zip((2, 1, 0), src.shape[1:], out_shape, strict=True)
+    ]
+    wz, wy, wx = (w.to(src.device) for w in mats)
+    out = torch.empty((src.shape[0], *out_shape), dtype=torch.float32, device=src.device)
+    for t0 in range(0, src.shape[0], batch):
+        v = src[t0 : t0 + batch].to(torch.float32)
+        v = torch.matmul(v, wx.T)  # (t, nz, ny, onx)
+        v = torch.matmul(wy, v)  # (t, nz, ony, onx)
+        t, nz, ony, onx = v.shape
+        out[t0 : t0 + t] = torch.matmul(wz, v.reshape(t, nz, -1)).reshape(t, -1, ony, onx)
+    return out
+
+
 def resample_to_grid(
     data: Tensor,
     src_affine: np.ndarray,
@@ -532,6 +573,15 @@ def resample_to_grid(
     batch = compute_moco_resample_batch_size(
         onz, ony, onx, nt, device, interp=interp if interp in ("cubic", "wsinc5") else "linear"
     )
+    lin = m[:3, :3]
+    aligned = np.abs(lin - np.diag(np.diag(lin))).max() * max(out_shape) < 1e-4
+    if aligned and interp in _KERNELS and src.is_floating_point():
+        out = _resample_aligned(src, m, out_shape, interp, batch).to(src.dtype)
+        if interp == "cubic":
+            for t0 in range(0, nt, batch):
+                t1 = min(nt, t0 + batch)
+                out[t0:t1] = _afni_cubic_edges(src[t0:t1], sx, sy, sz, out[t0:t1])
+        return out if is_4d else out[0]
     out = torch.zeros((nt, onz, ony, onx), dtype=src.dtype, device=device)
 
     chunks = range(0, nt, batch)
