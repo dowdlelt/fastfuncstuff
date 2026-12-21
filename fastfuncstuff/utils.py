@@ -1096,9 +1096,17 @@ class ParallelNormalCPU:
     def __init__(self, seed: int | None = None, n_streams: int = 64) -> None:
         children = np.random.SeedSequence(seed).spawn(n_streams)
         self._rngs = [np.random.Generator(np.random.SFC64(s)) for s in children]
+        self._buffer: np.ndarray | None = None
 
-    def randn(self, shape: tuple[int, ...]) -> torch.Tensor:
-        out = np.empty(int(np.prod(shape)), dtype=np.float32)
+    def randn(self, shape: tuple[int, ...], reuse: bool = False) -> torch.Tensor:
+        """``reuse`` returns the previous call's memory, overwritten: faulting fresh pages in
+        costs as much as the draws."""
+        size = int(np.prod(shape))
+        if reuse and self._buffer is not None and self._buffer.size >= size:
+            out = self._buffer[:size]
+        else:
+            out = np.empty(size, dtype=np.float32)
+            self._buffer = out if reuse else None
         blocks = np.array_split(out, len(self._rngs))
         n_threads = max(1, min(torch.get_num_threads(), len(blocks)))
 

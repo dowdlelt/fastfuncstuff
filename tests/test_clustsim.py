@@ -511,7 +511,11 @@ def test_mps_null_batches_stay_under_the_verified_size(monkeypatch):
     n = _plan_batch(sim, 10000)
     assert n * mask.size <= MPS_MAX_BATCH_ELEMENTS and n >= 128
     sim.device = torch.device("cpu")
-    assert _plan_batch(sim, 10000) > n  # the cap is Metal's alone
+    on_cpu = _plan_batch(sim, 10000)
+    assert on_cpu * sim.bytes_per_field() <= 2**30
+    # A seed reproduces a table only at one batch size, so free memory must not set it.
+    monkeypatch.setattr(M, "get_available_memory", lambda device: 8 * 1024**3)
+    assert _plan_batch(sim, 10000) == on_cpu
 
 
 def test_ols_null_memory_estimate_covers_t_to_z():

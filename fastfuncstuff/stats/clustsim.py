@@ -359,21 +359,20 @@ class NullFieldSimulator:
         sx, sy, sz = self.shape
         n_pair = (n + 1) // 2
         if self._cpu_normal is not None:
-            noise = self._cpu_normal.randn((n_pair, gx, gy, gz, 2))
+            noise = self._cpu_normal.randn((n_pair, gx, gy, gz, 2), reuse=True)
         else:
             noise = torch.randn(
                 (n_pair, gx, gy, gz, 2), generator=self.gen, device=self.device, dtype=torch.float32
             )
-        spec = torch.view_as_complex(noise) * self.weight
+        spec = torch.view_as_complex(noise).mul_(self.weight)
         del noise
         vol = batched_ifftn(spec, dim=(1, 2, 3))
         del spec
         # Real and imaginary parts are two independent fields with this ACF.
-        pair = torch.stack((vol.real, vol.imag), dim=1).reshape(2 * n_pair, gx, gy, gz)
+        vol = vol[:, px : px + sx, py : py + sy, pz : pz + sz]
+        crop = torch.stack((vol.real, vol.imag), dim=1).reshape(2 * n_pair, -1)
         del vol
-        crop = pair[:, px : px + sx, py : py + sy, pz : pz + sz].reshape(2 * n_pair, -1)
-        del pair
-        crop = crop[:n].contiguous()
+        crop = crop[:n]
         # Unit stdev over the whole cropped volume, before masking.
         scale = torch.sqrt(self.n_vox / crop.pow(2).sum(dim=1).clamp_min(1e-30))
         crop *= scale.unsqueeze(1)
@@ -694,6 +693,9 @@ def _simulate_on_device(
 MPS_MAX_BATCH_ELEMENTS = 2**26
 
 
+CPU_BATCH_BYTES = 2**30
+
+
 def _plan_batch(sim: NullFieldSimulator | ResidualNull, n_iter: int) -> int:
     """Fields per generation batch, from free memory on the target device."""
     from fastfuncstuff.memory import get_available_memory
@@ -702,6 +704,11 @@ def _plan_batch(sim: NullFieldSimulator | ResidualNull, n_iter: int) -> int:
     # 0.5 safety factor: PyTorch's caching allocator holds more than the
     # live tensors, and the host-side copy of the batch lands alongside.
     budget = int(avail * 0.5)
+    if sim.device.type == "cpu":
+        # No launches to amortise: 12 to 192 fields at a time cost the same each, and half of
+        # a 251 GB machine went no faster. Fixed, so that a seed gives the same table on any
+        # machine with the memory.
+        budget = min(budget, CPU_BATCH_BYTES)
     per_field = sim.bytes_per_field()
     if sim.device.type == "cuda":
         # Labelling on-device costs far more than generation: the volume->

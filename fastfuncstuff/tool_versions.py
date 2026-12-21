@@ -24,7 +24,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_blipflip": "3.0.2",  # 3.0.2: fused CG scratch zeroed (stale NaN crashed EPYC); 3.0.1: fused CG / Kronecker penalty (field r=0.99999988); 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
     "ffs_bsds": "1.0.0",
     "ffs_build_design": "1.0.0",
-    "ffs_clustsim": "1.0.2",  # 1.0.2: fused CPU extent nulls
+    "ffs_clustsim": "1.0.3",  # 1.0.3: the CPU takes 1 GB a batch, not half the free memory (95 -> 1.5 GB), and is 25% faster; 1.0.2: fused CPU extent nulls
     "ffs_completion": "1.0.0",
     "ffs_connfield": "1.0.0",
     "ffs_dataviz": "1.0.0",
