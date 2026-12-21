@@ -50,7 +50,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_medic": "1.0.0",
     "ffs_megre": "1.0.0",
     "ffs_moco": "2.0.0",  # 2.0.0: each volume's overall brightness is fitted with its motion, as 3dvolreg does (0.12 -> 0.03 mm error on a slab 7% dimmer than its base); 1.0.3: reused warps in the two-pass fit, batched CPU blur, shear plan search and faster wsinc5; 1.0.1: -cost quad rigid in mm (default wls unchanged); 1.0.2: shear plan factored on CPU float64; CPU -tpattern uses the fused shear
-    "ffs_motsim": "1.0.0",
+    "ffs_motsim": "2.0.0",  # 2.0.0: its re-registration fits brightness with motion (ffs_moco 2.0)
     "ffs_nordic": "2.0.0",  # 2.0.0: the phase filter's window sits on the same side of DC as MATLAB's (time-series r .93 -> .996 on ds006947) and empty voxels do not count in the g-factor's noise estimate; 1.0.4: real float32 magnitude path, tile-factored g-factor Gram (r=0.9999981); 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
     "ffs_nwarp": "1.0.3",  # 1.0.3: CPU sharp kernels ~9x faster (vector patch sums, 7th digit); 1.0.2: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 1.0.1: cached interior-tap slopes in the tissue-following sampler
     "ffs_optiwarp": "2.0.4",  # 2.0.4: Horn-Schunck steps 2.4x faster on the CPU (bit-identical), sharp resampling ~4x (7th digit); 2.0.3: its formwarp pass honours -noXdis etc. in every field; 2.0.2: support masks built by the shared warp_support (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: -allineate uses the 3.0 search
