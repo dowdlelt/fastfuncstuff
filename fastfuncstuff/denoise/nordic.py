@@ -335,10 +335,12 @@ def _compute_dd_phase(
         n_slices = z1 - z0
         # View as (nx, ny, n_slices * nt) — no copy
         sl = data[:, :, z0:z1, :].reshape(nx, ny, n_slices * nt)
-        k = torch.fft.fftshift(torch.fft.fft2(sl, dim=(0, 1)), dim=(0, 1))
+        # Inverse transform in, forward out, as MATLAB: the window is centred half a bin
+        # off DC, so the forward direction would put it one bin over (r 0.92 on ds006947).
+        k = torch.fft.ifftshift(torch.fft.ifft2(sl, dim=(0, 1)), dim=(0, 1))
         k *= win2d
         dd[:, :, z0:z1, :] = (
-            torch.fft.ifft2(torch.fft.ifftshift(k, dim=(0, 1)), dim=(0, 1))
+            torch.fft.fft2(torch.fft.fftshift(k, dim=(0, 1)), dim=(0, 1))
             .reshape(nx, ny, n_slices, nt)
             .to(out_device)
         )
@@ -443,6 +445,7 @@ def _mp_hard_index_batch(
     s_batch: torch.Tensor,
     m: int,
     n: int,
+    n_zero: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Vectorized MP-PCA threshold for a batch of singular value vectors.
 
@@ -450,6 +453,8 @@ def _mp_hard_index_batch(
     ----------
     s_batch : (B, R) real singular values
     m, n    : patch matrix dimensions
+    n_zero  : (B,) rows of each patch that are all zero (outside the image); they hold no
+              noise, so they do not count towards ``m``
 
     Returns
     -------
@@ -463,28 +468,26 @@ def _mp_hard_index_batch(
             torch.zeros(B, dtype=s_batch.dtype, device=s_batch.device),
         )
 
-    nn_mat = max(m, n)
-    mm_mat = min(m, n)
     R_eff = min(m, n)
     s_use = s_batch[:, :R_eff]  # (B, R_eff)
-
-    vals = s_use**2 / float(mm_mat)  # (B, R_eff)
-
-    # cumulative mean from tail
-    csum = torch.flip(torch.cumsum(torch.flip(vals, [1]), dim=1), [1])
-    denom = torch.arange(R_eff, 0, -1, device=s_batch.device, dtype=s_batch.dtype)
-    cmean = csum / denom.unsqueeze(0)
-
     idx = torch.arange(R_eff, device=s_batch.device, dtype=s_batch.dtype)
-    scaling = (float(nn_mat) - idx) / float(mm_mat)
-    scaling = torch.clamp(scaling, min=1e-8)
-    sigmasq_1 = cmean / scaling.unsqueeze(0)
+    rows = torch.full((B, 1), float(m), device=s_batch.device, dtype=s_batch.dtype)
+    if n_zero is not None:
+        rows -= n_zero.to(rows)[:, None]
+        rows[rows < 2] = float(m)  # an all-zero patch: its singular values are zero anyway
+    rank = rows.clamp(max=float(n))  # (B, 1) singular values that can be nonzero
 
-    gamma = (float(m) - idx) / float(n)
-    gamma = torch.clamp(gamma, min=1e-8)
-    range_mp = 4.0 * torch.sqrt(gamma)
-    range_data = vals - vals[:, -1:]
-    sigmasq_2 = range_data / torch.clamp(range_mp.unsqueeze(0), min=1e-8)
+    vals = s_use**2 / rank
+    vals = torch.where(idx < rank, vals, torch.zeros_like(vals))
+    # cumulative mean from the tail of each patch's own rank
+    csum = torch.flip(torch.cumsum(torch.flip(vals, [1]), dim=1), [1])
+    cmean = csum / (rank - idx).clamp(min=1.0)
+    scaling = torch.clamp((rows.clamp(min=float(n)) - idx) / rank, min=1e-8)
+    sigmasq_1 = cmean / scaling
+
+    gamma = torch.clamp((rows - idx) / float(n), min=1e-8)
+    smallest = vals.gather(1, (rank - 1).to(torch.int64))
+    sigmasq_2 = (vals - smallest) / torch.clamp(4.0 * torch.sqrt(gamma), min=1e-8)
 
     # First index where sigmasq_2 < sigmasq_1
     below = sigmasq_2 < sigmasq_1  # (B, R_eff)
@@ -713,6 +716,11 @@ def _llr_denoise(
     recon_acc = (
         torch.zeros(nx, ny, nz, nt, dtype=data.dtype, device=device) if return_recon else None
     )
+    # MP counts samples: voxels that are zero throughout (off the image) are not any
+    empty = None
+    if threshold_mode == "mp":
+        empty = (data == 0).all(-1).to(device=device, dtype=torch.float32)
+        empty = empty if bool(empty.any()) else None
     weight = torch.zeros((nx, ny, nz), dtype=torch.float32, device=device)
     noise_map = torch.zeros_like(weight)
     threshold_map = torch.zeros_like(weight)
@@ -859,7 +867,12 @@ def _llr_denoise(
                     (B_sl,), noise_sigma**2, device=device, dtype=torch.float32
                 )
             elif threshold_mode == "mp":
-                cuts, mp_noise = _mp_hard_index_batch(s0, m=n_patch_voxels, n=nt)
+                n_zero = None
+                if empty is not None:
+                    e_sl = empty[:nx_used, :ny_used, z0:z1]
+                    n_zero = e_sl.unfold(0, wx, sx).unfold(1, wy, sy).sum((-1, -2))
+                    n_zero = n_zero.permute(2, 0, 1).reshape(-1)
+                cuts, mp_noise = _mp_hard_index_batch(s0, m=n_patch_voxels, n=nt, n_zero=n_zero)
                 weights = (idx_range_K < cuts.unsqueeze(1)).float()
                 idx_removed_vec = (K - cuts).float()
                 local_noise_vec = mp_noise
@@ -1160,7 +1173,10 @@ def _llr_denoise(
             idx_removed_vec = (weights == 0).sum(dim=1).float()
             local_noise_vec = torch.full((B,), noise_sigma**2, device=device, dtype=torch.float32)
         elif threshold_mode == "mp":
-            cuts, mp_noise = _mp_hard_index_batch(s0, m=n_patch_voxels, n=nt)
+            n_zero = None
+            if empty is not None:
+                n_zero = empty.reshape(-1)[flat_b].reshape(B, -1).sum(1)
+            cuts, mp_noise = _mp_hard_index_batch(s0, m=n_patch_voxels, n=nt, n_zero=n_zero)
             idx_range = torch.arange(K, device=s0.device).unsqueeze(0)  # (1, K)
             weights = (idx_range < cuts.unsqueeze(1)).float()  # (B, K)
             idx_removed_vec = (K - cuts).float()  # (B,)

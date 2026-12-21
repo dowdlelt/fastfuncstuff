@@ -16,6 +16,7 @@ from fastfuncstuff.denoise.nordic import (
     _estimate_nordic_lambda,
     _llr_denoise,
     _llr_denoise_multiecho,
+    _mp_hard_index_batch,
     _phase_to_radians,
     _rescue_null_threshold,
     _residual_xcorr_qc,
@@ -66,6 +67,37 @@ def test_dd_phase_lowpass():
     dd = _compute_dd_phase(data, phase_filter_width=3.0, verbose=False)
     # dd should have lower total energy (smoothed)
     assert torch.sum(torch.abs(dd) ** 2) < torch.sum(torch.abs(data) ** 2)
+
+
+@pytest.mark.parametrize("shape", [(16, 18), (15, 17)])
+def test_phase_filter_window_sits_on_matlabs_side_of_dc(shape):
+    """NIFTI_NORDIC.m's lines as written. Its window is centred off DC, so going to k-space
+    with the forward transform instead moves it a bin (time-series r 0.92 on real data)."""
+    nx, ny = shape
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(nx, ny, 1, 3)) + 1j * rng.normal(size=(nx, ny, 1, 3))
+    want = x
+    for ax in (0, 1):
+        want = np.fft.ifftshift(np.fft.ifft(np.fft.ifftshift(want, ax), axis=ax), ax)
+    hann = [(0.5 - 0.5 * np.cos(2 * np.pi * np.arange(n) / (n - 1))) ** 10 for n in shape]
+    want = want * hann[0][:, None, None, None] * hann[1][None, :, None, None]
+    for ax in (0, 1):
+        want = np.fft.fftshift(np.fft.fft(np.fft.fftshift(want, ax), axis=ax), ax)
+    got = _compute_dd_phase(torch.from_numpy(x).to(torch.complex64), 10, False).numpy()
+    np.testing.assert_allclose(got, want, atol=1e-5 * np.abs(want).max())
+
+
+def test_mp_noise_ignores_empty_voxels():
+    """Empty rows leave the singular values alone, so they must leave sigma alone too."""
+    rng = np.random.default_rng(1)
+    full = rng.normal(size=(8, 140, 60)).astype(np.float32)
+    s = torch.linalg.svdvals(torch.from_numpy(full))
+    want = _mp_hard_index_batch(s, 140, 60)
+    got = _mp_hard_index_batch(s, 196, 60, n_zero=torch.full((8,), 56.0))
+    assert torch.equal(got[0], want[0])
+    torch.testing.assert_close(got[1], want[1])
+    biased = _mp_hard_index_batch(s, 196, 60)[1]
+    assert (biased < 0.95 * want[1]).all()
 
 
 # --- Integration tests ---
