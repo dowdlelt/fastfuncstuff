@@ -24,6 +24,7 @@ from .melodic import MelodicCheck
 from .moco import MocoCheck
 from .nordic import NordicCheck
 from .nwarp import NwarpCheck
+from .outcount import OutcountCheck
 from .physio import PhysioCheck
 from .pyrf import PyrfCheck
 from .qwarp import QwarpCheck
@@ -63,6 +64,7 @@ CHECKS: dict[str, type[Check]] = {
         GroupCheck,
         GroupClustsimCheck,
         TprojectCheck,
+        OutcountCheck,
         BlurCheck,
         GlmsingleCheck,
         PyrfCheck,

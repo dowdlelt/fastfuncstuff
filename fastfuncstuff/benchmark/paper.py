@@ -42,7 +42,7 @@ WHERE = {"warp_mni": "  (to MNI)", "warp_pair": "  (brain to brain)"}  # same pa
 FAMILIES = {  # panel c, by kind of tool
     "Preprocessing and registration": ("moco", "slicetime", "blipflip", "crossrun", "allineate", "crossrun_warp", "nwarp",
                                        "warp_pair", "warp_mni", "locomoco"),
-    "GLM and statistics": ("reml", "deconvolve", "fc", "group", "group_clustsim", "fwhm", "clustsim", "localacf", "tproject"),
+    "GLM and statistics": ("reml", "deconvolve", "fc", "group", "group_clustsim", "fwhm", "clustsim", "localacf", "tproject", "outcount"),
     "Models, segmentation and denoising": ("pyrf", "melodic", "nordic", "glmsingle", "segment"),
 }  # fmt: skip
 # Categorical slots in their validated order; at most eight tools a panel (FAMILIES)
