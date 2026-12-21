@@ -1313,16 +1313,17 @@ def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
         oracle_panels(data),
         thread_table(root),
     )
+    acc = accuracy_table(data)
     export_figdata(out / "figdata", acq=acq, units_per_check=cnt, parity=par.drop(columns="bad"),
                    judged=jud.drop(columns="losers"), speed=sp,
                    run_sizes=size.rename_axis(["check", "unit_id"]).rename("size").reset_index(),
-                   oracle=orc, oracle_panels=panels, threads=tab, thresholds=threshold_table(data))  # fmt: skip
+                   oracle=orc, oracle_panels=panels, threads=tab, thresholds=threshold_table(data),
+                   accuracy=acc)  # fmt: skip
     from .explorer import build_explorer
 
     build_explorer(root, data, sp, orc, panels, acq, size, out)
     var["stem"] = fig_variety(acq, cnt, out, "fig1_variety")
     agree = fig_agreement(par, jud, out, "fig2_agreement")
-    acc = accuracy_table(data)
     accuracy = fig_accuracy(acc, out, "fig2s_accuracy")
     gates = gate_table(acc)
     gates.to_csv(out / "gates.csv", index=False)

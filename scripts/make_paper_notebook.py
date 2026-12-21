@@ -20,11 +20,13 @@ from pathlib import Path
 from fastfuncstuff.benchmark import paper
 
 CONSTANTS = ("ARCH", "WIN", "TIE", "LOSS", "INK", "INK2", "FIELD", "WHERE", "FAMILIES",
-             "TOOL_COLORS", "GRADE", "GRADE_LABEL", "UNSCORED", "XMIN_C", "ROLE", "SWEEP_CPU")  # fmt: skip
-HELPERS = ("_bold", "_short", "_arch_mark", "_dist", "_spread_labels")
+             "TOOL_COLORS", "GRADE", "GRADE_LABEL", "UNSCORED", "XMIN_C", "ROLE", "SWEEP_CPU",
+             "OTHER")  # fmt: skip
+HELPERS = ("_bold", "_short", "_arch_mark", "_dist", "_spread_labels", "_sig")
 FIGS = (  # (function, call, default knobs that reproduce `work -paper -font_scale 1.6`)
     ("fig_variety", 'fig_variety(acq, cnt, OUT, "fig1_variety")', {}),
     ("fig_agreement", 'fig_agreement(par, jud, OUT, "fig2_agreement")', {}),
+    ("fig_accuracy", 'fig_accuracy(acc, OUT, "fig2s_accuracy")', {}),
     ("fig_speed", 'fig_speed(sp, OUT, "fig3_speed")', {}),
     ("fig_startup", 'fig_startup(sp, run_size, OUT, "fig3s_startup")', {}),
     ("fig_oracle", 'fig_oracle(orc, panels, OUT, "fig4_oracle", ncol=3)', {}),
@@ -131,6 +133,7 @@ def _csv(name):
 acq = _csv("acq")
 cnt = _csv("units_per_check")
 par, jud = _csv("parity"), _csv("judged")
+acc = _csv("accuracy")
 sp = _csv("speed")
 run_size = _csv("run_sizes").set_index(["check", "unit_id"])["size"]
 orc, panels = _csv("oracle"), _csv("oracle_panels")
