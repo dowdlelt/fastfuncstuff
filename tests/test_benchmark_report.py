@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+from fastfuncstuff.benchmark import report
 from fastfuncstuff.benchmark.report import (
     arch_label,
     build_section,
@@ -647,3 +648,21 @@ def test_a_warm_time_stands_in_for_the_cold_one_where_a_unit_has_it():
     assert set(sp.pair) == {"ffstool vs reftool"}
     table = paper.speed_table({"toy": (spec, None, tim.assign(arch=next(iter(paper.ARCH))))})
     assert table.headline.all() and len(table) == 2
+
+
+def test_run_on_a_rebased_commit_is_not_unknown_code(monkeypatch):
+    """mac12 2026-12-20: 80 runs named a commit that was rebased before its push."""
+    head = report.repo_head()
+    if head is None:
+        pytest.skip("needs the git checkout")
+    gone = "0" * 39 + "1"
+    assert not report.contains(gone, head)
+    report.contains.cache_clear()
+    report.code_changed.cache_clear()
+    monkeypatch.setitem(report.REBASED, gone, head)
+    try:
+        assert report.contains(gone, head)
+        assert not report.code_changed(gone, head, ("fastfuncstuff/benchmark/report.py",))
+    finally:
+        report.contains.cache_clear()
+        report.code_changed.cache_clear()

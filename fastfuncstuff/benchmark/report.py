@@ -235,9 +235,18 @@ def entry_files(entries: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(sorted(str(f.relative_to(REPO)) for f in files if f is not None))
 
 
+# Commits a host ran on that were rebased before they were pushed -> what was pushed.
+# Without this the runs read as unknown code, which any ``since`` ages.
+REBASED = {
+    # mac12: authored 17:03 on 2026-12-20, ran from 17:10, rebased the next day
+    "0a745eac5b5b89fbe67b978fefa82f4dce3e0413": "8ceca01216d4f66c6983ed0627471c4251317f1a",
+}
+
+
 @cache
 def commit_time(sha: str) -> float:
     """Commit date, so the newest code wins, not the last run to finish (hosts lag)."""
+    sha = REBASED.get(sha, sha)
     r = subprocess.run(
         ["git", "-C", str(REPO), "log", "-1", "--format=%ct", sha], capture_output=True, text=True
     )
@@ -247,6 +256,7 @@ def commit_time(sha: str) -> float:
 @cache
 def code_changed(old: str | None, new: str | None, files: tuple[str, ...]) -> bool:
     """Whether any of ``files`` differs between two commits; unknown commits count as changed."""
+    old, new = REBASED.get(old or "", old), REBASED.get(new or "", new)
     if old == new:
         return False
     if not old or not new or not files or not (REPO / ".git").exists():
@@ -261,6 +271,7 @@ def code_changed(old: str | None, new: str | None, files: tuple[str, ...]) -> bo
 @cache
 def contains(sha: str | None, since: str) -> bool:
     """Whether commit ``sha`` includes ``since``; an unknown commit does not."""
+    sha = REBASED.get(sha or "", sha)
     if not sha or not (REPO / ".git").exists():
         return False
     r = subprocess.run(
