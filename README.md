@@ -23,32 +23,6 @@ Every entry is optional. Rerun it when something moves; `ffs_util_config -show` 
 See **[INSTALL.md](INSTALL.md)** for details about conda / uv,  `zstd` needed for `.nii.zst`, Bash requirements for `ffs_autoproc` scripts, FreeSurfer / AFNI / ROMEO / SPM-template expectations, and a list of the environment variable the tools read.
 If something fails at install or launch time, see **[TROUBLESHOOTING.md](TROUBLESHOOTING.md)**.
 
-### Keep command-line tools warm
-
-On macOS (beta), run `ffs_daemon start` once. Supported commands in the same Python
-environment and FFS checkout discover it automatically, including in new shells.
-Run `ffs_daemon restart` after updating code or dependencies. Use
-`ffs_daemon status` to inspect the pool and `ffs_daemon stop` to shut it down.
-Stop or restart between jobs, since either interrupts active workers.
-
-The daemon keeps one Python process warm, grows to four for concurrent jobs,
-then releases spare workers after a minute. It stays up until stopped or the
-session ends. Workers can retain imported modules and caches across commands.
-The [macOS tool list](docs/daemon-macos.md) explains which commands reuse
-a worker and which retire it after one job. For a fresh interpreter, prefix
-a command with `FFS_DAEMON=0`. GUI tools,
-audits, some orchestration commands, explicit `cpu,N` overrides and incompatible
-import settings bypass the pool. Benchmark workers use private daemons.
-
-Linux retains the opt-in fork server. Run `ffs_daemon start` and
-`eval "$(ffs_daemon env)"` in your shell. The default idle timeout is 30 minutes.
-
-### Try a synthetic GLM
-
-Run `python examples/synthetic_glm.py` from the checkout after installation.
-The example simulates two task responses, fits them on CPU, and writes a NIfTI
-stats bucket with a JSON sidecar. It needs no downloaded data or AFNI installation.
-
 ### File formats
 
 Inputs read `.nii`, `.nii.gz`, and `.nii.zst` (zstd) transparently. ZSTD is a fast option for
@@ -306,6 +280,32 @@ Other entry points worth knowing about: `fit_glm_arma11`, `fit_glm_hrf_library`,
 `generate_fmri_noise`, `simulate_fmri_run`, and `find_optimal_designs` (Liu &
 Frank efficiency). See `docs/` for details.
 
+
+### Keep command-line tools warm (aka - lets not pay python startup)
+
+Every time you call one of the ffs tools, you'll have to wait for pytorch and the others to import. 
+This is annoying, of course. In `ffs_autoproc`, we batch, so we only pay the cost one time. 
+But if you are just testing - then `ffs` looks slower. 
+`ffs_daemon` is an attempt at a solution - it does all the import, and then hads off ready-to-go python kernels - minimal cost, maximum speed!
+
+On macOS (beta), run `ffs_daemon start` once. Supported commands in the same Python
+environment and FFS checkout discover it automatically, including in new shells.
+Run `ffs_daemon restart` after updating code or dependencies. Use
+`ffs_daemon status` to inspect the pool and `ffs_daemon stop` to shut it down.
+Stop or restart between jobs, since either interrupts active workers.
+
+The daemon keeps one Python process warm, grows to four for concurrent jobs,
+then releases spare workers after a minute. It stays up until stopped or the
+session ends. Workers can retain imported modules and caches across commands.
+The [macOS tool list](docs/daemon-macos.md) explains which commands reuse
+a worker and which retire it after one job. For a fresh interpreter, prefix
+a command with `FFS_DAEMON=0`. GUI tools,
+audits, some orchestration commands, explicit `cpu,N` overrides and incompatible
+import settings bypass the pool. Benchmark workers use private daemons.
+
+Linux retains uses a simpler fork server. Run `ffs_daemon start` and
+`eval "$(ffs_daemon env)"` in your shell. The default idle timeout is 30 minutes.
+You can change that of course, but same rules apply, restart after a new install.
 
 ### PyTorch, CPU and Mac MPS
 
