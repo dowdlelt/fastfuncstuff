@@ -55,6 +55,7 @@ output voxel ``(i,j,k)`` samples its source at ``(i+xd, j+yd, k+zd)`` in **voxel
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from math import isfinite
@@ -93,7 +94,10 @@ from .formwarp import (
     _apply_void_guard,
     _convergence_value,
     _fold_damping_mask,
+    _fold_damping_mask_and_region,
     _grad3,
+    _grow_region,
+    _jacobian_refreshed_in,
     _resize_field,
     _resize_volume,
     _shrunk_shape,
@@ -360,31 +364,43 @@ def _compose(a: Field, b: Field, grid_plan=None) -> Field:
     return c.xd, c.yd, c.zd
 
 
-def _exp_field(v: Field, max_norm: float = 0.5, max_squarings: int = 8, grid_plan=None) -> Field:
+def _exp_field(
+    v: Field, max_norm: float = 0.5, max_squarings: int = 8, grid_plan=None, n: int | None = None
+) -> Field:
     """Exponentiate a stationary velocity field by scaling-and-squaring.
 
     ``exp(v)`` is the displacement field of the flow that ``v`` generates in unit time.
     Scale ``v`` down until its largest magnitude is below ``max_norm`` (where the
     field is trivially a diffeomorphism), then square by self-composition. This is what
-    makes the diffeomorphic-demons update foldless by construction.
+    makes the diffeomorphic-demons update foldless by construction. ``n`` fixes the number
+    of squarings, for a piece of a larger field.
     """
-    # max-then-sqrt, not sqrt-then-max: sqrt is monotone, so this is the same
-    # scalar without a full 3-D sqrt over the velocity field. Kept as a tensor
-    # op rather than math.sqrt so the sqrt still happens in the field's dtype —
-    # widening to float64 first would shift `mag` by ~1e-7 relative, which is
-    # enough to flip the squaring-count comparison below right at its boundary.
-    mag = (v[0] ** 2 + v[1] ** 2 + v[2] ** 2).max().sqrt().item()
-    if mag < _EPS:
+    if n is None:
+        n = _squarings(_max_norm(v), max_norm, max_squarings)
+    if n == 0:
         return v
-    n = 0
-    while mag > max_norm and n < max_squarings:
-        mag *= 0.5
-        n += 1
     scale = 0.5**n
     f: Field = (v[0] * scale, v[1] * scale, v[2] * scale)
     for _ in range(n):
         f = _compose(f, f, grid_plan=grid_plan)
     return f
+
+
+def _max_norm(v: Field) -> float:
+    # max-then-sqrt, not sqrt-then-max: sqrt is monotone, so this is the same
+    # scalar without a full 3-D sqrt over the velocity field. Kept as a tensor
+    # op rather than math.sqrt so the sqrt still happens in the field's dtype —
+    # widening to float64 first would shift it by ~1e-7 relative, which is
+    # enough to flip the squaring-count comparison right at its boundary.
+    return (v[0] ** 2 + v[1] ** 2 + v[2] ** 2).max().sqrt().item()
+
+
+def _squarings(mag: float, max_norm: float = 0.5, max_squarings: int = 8) -> int:
+    n = 0
+    while mag > max_norm and n < max_squarings:
+        mag *= 0.5
+        n += 1
+    return n
 
 
 def _step_with_fold_guard(
@@ -394,23 +410,56 @@ def _step_with_fold_guard(
 
     Returns ``(new_fwd, jacobian, n_damped)``. The composition that the guard has to
     perform anyway *is* the step, so a clean iteration pays one extra determinant and
-    nothing else — the candidate is reused rather than recomputed.
+    nothing else — the candidate is reused rather than recomputed. A damped retry changes
+    the update inside a small box, so only what that can reach is recomputed.
     """
+    if cfg.step_mode not in STEP_MODES:
+        raise ValueError(f"unknown step_mode {cfg.step_mode!r}; choose from {STEP_MODES}")
+    diffeo = cfg.step_mode == "diffeo"
+
+    def _raw(u: Field, at: Field, plan, n: int) -> Field:
+        """The step before the elastic smoothing."""
+        if diffeo:
+            return _compose(_exp_field(u, grid_plan=plan, n=n), at, grid_plan=plan)
+        return (at[0] + u[0], at[1] + u[1], at[2] + u[2])
+
+    def _apply(u: Field) -> tuple[Field, Field, Tensor, int]:
+        n = _squarings(_max_norm(u)) if diffeo else 0
+        raw = _raw(u, fwd, grid_plan, n)
+        cand = _smooth_field(raw[0], raw[1], raw[2], cfg.total_sigma)
+        return raw, cand, jacobian_determinant(*cand), n
+
     ux, uy, uz = update
-
-    def _apply(u: Field) -> tuple[Field, Tensor]:
-        if cfg.step_mode == "diffeo":
-            cand = _compose(_exp_field(u, grid_plan=grid_plan), fwd, grid_plan=grid_plan)
-        elif cfg.step_mode == "additive":
-            cand = (fwd[0] + u[0], fwd[1] + u[1], fwd[2] + u[2])
-        else:
-            raise ValueError(f"unknown step_mode {cfg.step_mode!r}; choose from {STEP_MODES}")
-        cand = _smooth_field(cand[0], cand[1], cand[2], cfg.total_sigma)
-        return cand, jacobian_determinant(*cand)
-
-    cand, jac = _apply((ux, uy, uz))
+    raw, cand, jac, n = _apply((ux, uy, uz))
     if cfg.fold_guard <= 0:
         return cand, jac, 0
+
+    shape = jac.shape
+    smooth_reach = max(1, int(3.0 * cfg.total_sigma + 0.5)) if cfg.total_sigma > 0 else 0
+
+    def _reapply(u: Field, box) -> tuple[Field, Field, Tensor, int]:
+        """:func:`_apply` when ``u`` changed inside ``box`` only since the last call."""
+        size = _max_norm(u) if diffeo else 0.0
+        n_new = _squarings(size)
+        # A sample travels at most the step's size in all, plus one voxel of interpolation per
+        # composition: how far the change spreads, and the margin a crop needs to be exact.
+        reach = math.ceil(size) + n_new + 2 if diffeo else 0
+        changed = _grow_region(box, reach, shape)
+        read = _grow_region(changed, reach, shape)
+        smoothed = _grow_region(changed, smooth_reach, shape)
+        smooth_read = _grow_region(smoothed, smooth_reach, shape)
+        if n_new != n or 2 * _box_voxels(smooth_read) > jac.numel():
+            return _apply(u)
+        part = _raw(tuple(c[read] for c in u), tuple(c[read] for c in fwd), None, n)  # type: ignore[arg-type]
+        new_raw: Field = (raw[0].clone(), raw[1].clone(), raw[2].clone())
+        for c, q in zip(new_raw, part, strict=True):
+            c[changed] = q[_inside(changed, read)]
+        part = _smooth_field(*(c[smooth_read] for c in new_raw), cfg.total_sigma)
+        new_cand: Field = (cand[0].clone(), cand[1].clone(), cand[2].clone())
+        for c, q in zip(new_cand, part, strict=True):
+            c[smoothed] = q[_inside(smoothed, smooth_read)]
+        new_jac = _jacobian_refreshed_in(new_cand, jac, _grow_region(smoothed, 1, shape))
+        return new_raw, new_cand, new_jac, n
 
     best_cand, best_jac = cand, jac
     damped = 0
@@ -422,9 +471,11 @@ def _step_with_fold_guard(
         # region keeps moving — just less far. Freezing it outright was measurably
         # worse: the level found its best legal iterate at 3 and then spent 56 more
         # fighting the clamp, ending at a worse cost than an unguarded fold.
-        keep = 1.0 - _fold_damping_mask(best_jac, cfg.jac_floor, cfg.fold_guard)
+        mask, box = _fold_damping_mask_and_region(best_jac, cfg.jac_floor, cfg.fold_guard)
+        keep = 1.0 - mask
         ux, uy, uz = ux * keep, uy * keep, uz * keep
-        cand, jac = _apply((ux, uy, uz))
+        step = (ux, uy, uz)
+        raw, cand, jac, n = _apply(step) if box is None else _reapply(step, box)
         damped += 1
         # Keep whichever candidate is furthest from folding, so a round that
         # somehow made things worse cannot be what the level walks away with.
@@ -433,6 +484,19 @@ def _step_with_fold_guard(
     if float(best_jac.min()) < cfg.jac_floor:
         return fwd, jacobian_determinant(*fwd), damped
     return best_cand, best_jac, damped
+
+
+Box = tuple[slice, slice, slice]
+
+
+def _box_voxels(box: Box) -> int:
+    return math.prod(b.stop - b.start for b in box)
+
+
+def _inside(box: Box, outer: Box) -> Box:
+    """``box`` in the coordinates of a crop taken at ``outer``."""
+    z, y, x = (slice(b.start - o.start, b.stop - o.start) for b, o in zip(box, outer, strict=True))
+    return z, y, x
 
 
 def _resize_flow_field(fwd: Field, target: tuple[int, int, int], cfg: OptiwarpConfig) -> Field:

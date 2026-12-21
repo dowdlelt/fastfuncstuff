@@ -443,3 +443,35 @@ def test_data_coverage_stops_flow_into_a_clipped_wedge():
     # And the region that does have data is registered at least as well.
     resid = lambda w: ((fixed - w)[:, cut + 2 :, :] ** 2).mean().item()  # noqa: E731
     assert resid(held.warped) <= resid(free.warped)
+
+
+@pytest.mark.parametrize("step_mode", ["diffeo", "additive"])
+@pytest.mark.parametrize("corner", [False, True])
+def test_local_fold_retry_equals_the_whole_volume_one(step_mode, corner, monkeypatch):
+    """Recomputing only what a damped patch can reach must give the field that recomputing
+    everything gives, against a face of the volume too."""
+    import fastfuncstuff.processing.formwarp as fw
+    import fastfuncstuff.processing.optiwarp as ow
+
+    g = torch.Generator().manual_seed(0)
+    shape = (90, 84, 88)
+    fwd = ow._smooth_field(*(4 * torch.randn(shape, generator=g) for _ in range(3)), 3.0)
+    u = [
+        0.4 * c for c in ow._smooth_field(*(torch.randn(shape, generator=g) for _ in range(3)), 2.0)
+    ]
+    at = 2 if corner else 40
+    u[1] += 2.5  # the fastest motion is elsewhere, so damping leaves the squarings alone
+    u[0][at : at + 3, at : at + 3, at : at + 2] += 1.4  # folds here and nowhere else
+    u[0][at : at + 3, at : at + 3, at + 2 : at + 4] -= 1.4
+    cfg = OptiwarpConfig(step_mode=step_mode, total_sigma=0.4, jac_floor=0.3)
+    whole = ow._step_with_fold_guard(tuple(u), fwd, cfg)
+    monkeypatch.setattr(fw, "_SPARSE_GUARD_MIN_VOXELS", 0)
+    crops = []
+    refreshed = ow._jacobian_refreshed_in
+    monkeypatch.setattr(
+        ow, "_jacobian_refreshed_in", lambda *a: crops.append(a[2]) or refreshed(*a)
+    )
+    local = ow._step_with_fold_guard(tuple(u), fwd, cfg)
+    assert crops and whole[2] == local[2] > 0
+    for a, b in zip((*whole[0], whole[1]), (*local[0], local[1]), strict=True):
+        torch.testing.assert_close(a, b, rtol=0, atol=2e-5)
