@@ -12,6 +12,7 @@ from .base import Check, UnitResult
 from .blipflip import BlipflipCheck
 from .blur import BlurCheck
 from .clustsim import ClustsimCheck
+from .crossrun import CrossrunCheck, CrossrunWarpCheck
 from .deconvolve import DeconvolveCheck
 from .fc import FcCheck
 from .fwhm import FwhmCheck
@@ -45,6 +46,8 @@ CHECKS: dict[str, type[Check]] = {
         QwarpCheck,
         AllineateCheck,
         AllineateMniCheck,
+        CrossrunCheck,
+        CrossrunWarpCheck,
         NordicCheck,
         FcCheck,
         SegmentCheck,
