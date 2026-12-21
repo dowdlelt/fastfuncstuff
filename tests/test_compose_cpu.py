@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from fastfuncstuff.processing.compose_cpu import compose_linear
@@ -20,3 +21,38 @@ def test_fused_composition_matches_double_precision():
 def test_fused_composition_declines_autograd():
     f = tuple(torch.zeros(4, 4, 4, requires_grad=True) for _ in range(3))
     assert compose_linear(f, f) is None
+
+
+def test_fused_image_warp_matches_double_precision():
+    """Source and output grids differ, and some points leave the source on every side."""
+    from fastfuncstuff.processing.compose_cpu import warp_linear
+    from fastfuncstuff.processing.interp import warp_image_linear
+
+    g = torch.Generator().manual_seed(2)
+    src = torch.rand(10, 12, 13, generator=g)
+    d = [3 * torch.randn(9, 14, 11, generator=g) for _ in range(3)]
+    got = warp_linear(src, *d)
+    want = warp_image_linear(src.double(), *(c.double() for c in d))
+    assert got is not None and (want == 0).any()
+    torch.testing.assert_close(got.double(), want, rtol=0, atol=2e-6)
+
+
+@pytest.mark.parametrize("gradient_weight", [0.0, 2.0])
+@pytest.mark.parametrize("shape", [(19, 27, 23), (3, 40, 9)])
+def test_blocked_lucas_kanade_matches_double_precision(gradient_weight, shape):
+    """Blocks, their halos and the clamped edges: same flow as whole-volume box smoothing, on
+    an axis shorter than the box too."""
+    from fastfuncstuff.processing.optiwarp import _flow_lk, _grad3
+
+    g = torch.Generator().manual_seed(4)
+    fixed = torch.rand(shape, generator=g)
+    warped = fixed + 0.2 * torch.rand(shape, generator=g)
+    weight = (torch.rand(shape, generator=g) > 0.3).float()
+
+    def flow(cast):
+        f, w = cast(fixed), cast(warped)
+        kw = {"gradient_weight": gradient_weight, "fixed_grad": _grad3(f)}
+        return _flow_lk(w, f, _grad3(w), 2, 0.01, cast(weight), **kw)
+
+    for a, b in zip(flow(lambda t: t), flow(lambda t: t.double()), strict=True):
+        torch.testing.assert_close(a.double(), b, rtol=0, atol=2e-5)

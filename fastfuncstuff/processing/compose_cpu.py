@@ -1,4 +1,5 @@
-"""Linear composition of two displacement fields on the CPU, one row at a time.
+"""Linear sampling through a displacement field on the CPU, one row at a time: warping an
+image, and composing two fields.
 
 ``grid_sample`` walks the volume point by point and needs the coordinates, the stacked field
 and the samples as whole volumes; here only the result leaves the cache.
@@ -69,16 +70,68 @@ def _compose_kernel(ax, ay, az, bx, by, bz, ox, oy, oz):  # pragma: no cover - c
             _row_add_sample(bz, cell, frac, row, plane, az[k, j], oz[k, j])
 
 
+@njit(fastmath=_SUM | {"nnan"})
+def _row_inside(ax, ay, az, j, k, nx, ny, nz, keep):  # pragma: no cover - compiled
+    """1 where the displaced point lies within half a voxel of the grid, else 0."""
+    h, f0, f1 = np.float32(0.5), np.float32(0.0), np.float32(1.0)
+    hx, hy, hz = np.float32(nx) - h, np.float32(ny) - h, np.float32(nz) - h
+    fj, fk = np.float32(j), np.float32(k)
+    for i in range(ax.shape[0]):
+        x, y, z = np.float32(i) + ax[i], fj + ay[i], fk + az[i]
+        inside = (x >= -h) & (x <= hx) & (y >= -h) & (y <= hy) & (z >= -h) & (z <= hz)
+        keep[i] = f1 if inside else f0
+
+
+@njit(parallel=True)
+def _warp_kernel(src, dims, ax, ay, az, out):  # pragma: no cover - compiled
+    nz, ny, nx = dims
+    row, plane = np.uint64(nx), np.uint64(nx * ny)
+    n = ax.shape[2]
+    for k in prange(ax.shape[0]):  # ty: ignore[not-iterable]  # numba prange
+        cell = np.empty(n, np.int32)
+        frac = np.empty((3, n), np.float32)
+        keep = np.empty(n, np.float32)
+        zero = np.zeros(n, np.float32)
+        for j in range(ax.shape[1]):
+            _row_cells(ax[k, j], ay[k, j], az[k, j], j, k, nx, ny, nz, cell, frac)
+            _row_inside(ax[k, j], ay[k, j], az[k, j], j, k, nx, ny, nz, keep)
+            _row_add_sample(src, cell, frac, row, plane, zero, out[k, j])
+            for i in range(n):
+                out[k, j, i] *= keep[i]
+
+
+def _plain_float32(*fields: Tensor) -> bool:
+    return not (
+        any(f.device.type != "cpu" or f.dtype != torch.float32 for f in fields)
+        or (torch.is_grad_enabled() and any(f.requires_grad for f in fields))
+        or torch.compiler.is_compiling()
+    )
+
+
+def warp_linear(source: Tensor, xd: Tensor, yd: Tensor, zd: Tensor) -> Tensor | None:
+    """``source(p + d(p))``, zero past half a voxel outside. None when the inputs are not
+    float32 CPU volumes without autograd."""
+    if not _plain_float32(source, xd, yd, zd) or min(source.shape) < 2:
+        return None
+    from .numba_kernels import numba_threads
+
+    out = np.empty(xd.shape, np.float32)
+    with numba_threads():
+        _warp_kernel(
+            source.detach().contiguous().numpy().reshape(-1), tuple(source.shape),
+            *(f.detach().contiguous().numpy() for f in (xd, yd, zd)), out,
+        )  # fmt: skip
+    return torch.from_numpy(out)
+
+
 def compose_linear(a: tuple[Tensor, ...], b: tuple[Tensor, ...]) -> tuple[Tensor, ...] | None:
     """``a(p) + b(p + a(p))`` for (x, y, z) voxel displacements on one grid, ``b`` clamped at
     its border. None when the fields are not float32 CPU volumes without autograd."""
     fields = (*a, *b)
     if (
-        any(f.device.type != "cpu" or f.dtype != torch.float32 for f in fields)
+        not _plain_float32(*fields)
         or any(f.shape != a[0].shape for f in fields)
         or min(a[0].shape) < 2
-        or (torch.is_grad_enabled() and any(f.requires_grad for f in fields))
-        or torch.compiler.is_compiling()
     ):
         return None
     from .numba_kernels import numba_threads

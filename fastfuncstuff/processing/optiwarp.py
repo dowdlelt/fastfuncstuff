@@ -541,6 +541,18 @@ def _flow_lk(
         fixed_grad if fixed_grad is not None else (_grad3(fixed) if gradient_weight > 0 else grad)
     )
 
+    if (
+        warped.device.type == "cpu"
+        and warped.dtype == torch.float32
+        and not torch.compiler.is_compiling()
+    ):
+        from .flow_cpu import flow_lk_cpu
+
+        channels = [(diff, grad, 1.0)]
+        for c, row in enumerate(hessian):
+            channels.append((grad[c] - reference_grad[c], row, gradient_weight))
+        return flow_lk_cpu(channels, weight, radius, reg)
+
     def raw_moment(i: int, j: int) -> Tensor:
         value = grad[i] * grad[j]
         for row in hessian:

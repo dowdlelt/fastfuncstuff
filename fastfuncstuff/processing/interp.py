@@ -288,6 +288,12 @@ def warp_image_linear(
     out_nz, out_ny, out_nx = warp_xd.shape
     src_nz, src_ny, src_nx = source.shape
     device = source.device
+    if mask is None and device.type == "cpu":
+        from .compose_cpu import warp_linear
+
+        fused = warp_linear(source, warp_xd, warp_yd, warp_zd)
+        if fused is not None:
+            return fused
 
     if voxel_grid is None:
         kk, jj, ii = torch.meshgrid(

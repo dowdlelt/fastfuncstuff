@@ -6520,68 +6520,106 @@ def invert_field_itk_cpu(
     return torch.from_numpy(ex), torch.from_numpy(ey), torch.from_numpy(ez)
 
 
-@njit
-def _blend7(dst, a, b, c, d, e, f, g, w):  # pragma: no cover - compiled
-    """``dst = w[0] a + ... + w[6] g`` over rows, summed in double in that order."""
-    w0, w1, w2, w3, w4, w5, w6 = w[0], w[1], w[2], w[3], w[4], w[5], w[6]
+# Row helpers of _hs_sweep. They take whole arrays and indices, not row slices: numba counts
+# references to a slice's parent atomically, and with every thread slicing the same volume
+# those counters cost more than the arithmetic. One output per loop: LLVM vectorises only
+# after checking that outputs and inputs do not overlap, and gives up past eight checks.
+@njit(fastmath={"contract"})
+def _hs_blend_z(dst, c, row, j, v, p, n, w):  # pragma: no cover - compiled
+    """``dst[c, row]`` = the seven taps ``w`` along z at slice ``p`` of ``v[c, :, j]``."""
+    w0, w1, w2, w3 = w[0], w[1], w[2], w[3]
+    a, b, d = max(p - 3, 0), max(p - 2, 0), max(p - 1, 0)
+    e, f, g = min(p + 1, n - 1), min(p + 2, n - 1), min(p + 3, n - 1)
+    for i in range(dst.shape[2]):
+        dst[c, row, i] = (
+            w3 * v[c, p, j, i]
+            + w2 * (v[c, d, j, i] + v[c, e, j, i])
+            + w1 * (v[c, b, j, i] + v[c, f, j, i])
+            + w0 * (v[c, a, j, i] + v[c, g, j, i])
+        )
+
+
+@njit(fastmath={"contract"})
+def _hs_blend_y(buf, v, c, p, lo, hi, w):  # pragma: no cover - compiled
+    """``buf[3:]`` = the taps along y at row ``p`` of ``v[c]``, whose rows run ``lo``..``hi``."""
+    w0, w1, w2, w3 = w[0], w[1], w[2], w[3]
+    a, b, d = max(p - 3, lo), max(p - 2, lo), max(p - 1, lo)
+    e, f, g = min(p + 1, hi), min(p + 2, hi), min(p + 3, hi)
+    for i in range(v.shape[2]):
+        buf[i + 3] = (
+            w3 * v[c, p, i]
+            + w2 * (v[c, d, i] + v[c, e, i])
+            + w1 * (v[c, b, i] + v[c, f, i])
+            + w0 * (v[c, a, i] + v[c, g, i])
+        )
+
+
+@njit(fastmath={"contract"})
+def _hs_blend_x(rows, c, buf, w):  # pragma: no cover - compiled
+    """``rows[c]`` = the taps along ``buf``, whose first and last three samples are padding."""
+    w0, w1, w2, w3 = w[0], w[1], w[2], w[3]
+    n = rows.shape[1]
+    buf[0] = buf[1] = buf[2] = buf[3]
+    buf[n + 3] = buf[n + 4] = buf[n + 5] = buf[n + 2]
+    for i in range(n):
+        rows[c, i] = (
+            w3 * buf[i + 3]
+            + w2 * (buf[i + 2] + buf[i + 4])
+            + w1 * (buf[i + 1] + buf[i + 5])
+            + w0 * (buf[i] + buf[i + 6])
+        )
+
+
+@njit(fastmath={"contract"})
+def _hs_residual(dst, rows, gx, gy, gz, e, q, k, j):  # pragma: no cover - compiled
     for i in range(dst.shape[0]):
-        dst[i] = w0 * a[i] + w1 * b[i] + w2 * c[i] + w3 * d[i] + w4 * e[i] + w5 * f[i] + w6 * g[i]
+        dst[i] = (
+            gx[k, j, i] * rows[0, i] + gy[k, j, i] * rows[1, i] + gz[k, j, i] * rows[2, i]
+            + e[k, j, i]
+        ) * q[k, j, i]  # fmt: skip
+
+
+@njit(fastmath={"contract"})
+def _hs_relax(out, c, rows, g, resid, k, j):  # pragma: no cover - compiled
+    for i in range(resid.shape[0]):
+        out[c, k, j, i] = rows[c, i] - g[k, j, i] * resid[i]
 
 
 @njit(parallel=True, cache=True)
 def _hs_sweep(d, w, gx, gy, gz, diff, inv_denom, out):  # pragma: no cover - compiled
     """One Horn-Schunck Jacobi step from ``d`` into ``out``, (3, nz, ny, nx): the seven-tap
-    Gaussian of ``correlate1d_cpu`` (edges replicated) along z, y and x, then the update, a
-    slice at a time so nothing but the result leaves the cache. Rounds to float32 between
-    axes, as that does."""
+    symmetric Gaussian along z, y and x (edges replicated), then the update. Summed in the
+    volume's own type, as on CUDA.
+
+    In strips of rows: the z taps read seven slices, and whole slices of three components
+    overflow a core's L2, which fetched every sample seven times."""
     _, nz, ny, nx = d.shape
-    for k in prange(nz):  # ty: ignore[not-iterable]  # numba prange
-        flat = np.empty((3, ny, nx), d.dtype)
+    alone = np.zeros(7, d.dtype)  # an axis of one sample is left as it is
+    alone[3] = 1
+    wz, wy, wx = w if nz > 1 else alone, w if ny > 1 else alone, w if nx > 1 else alone
+    strip = min(ny, max(8, 40_000 // (7 * nx)))
+    depth = 32
+    n_strip, n_block = -(-ny // strip), -(-nz // depth)
+    for task in prange(n_strip * n_block):  # ty: ignore[not-iterable]  # numba prange
+        j0, k0 = (task % n_strip) * strip, (task // n_strip) * depth
+        j1, k1 = min(j0 + strip, ny), min(k0 + depth, nz)
+        h0, h1 = max(j0 - 3, 0), min(j1 + 3, ny)  # with the rows the y taps reach
+        flat = np.empty((3, h1 - h0, nx), d.dtype)
         rows = np.empty((3, nx), d.dtype)
         buf = np.empty(nx + 6, d.dtype)
-        z0, z1, z2 = max(k - 3, 0), max(k - 2, 0), max(k - 1, 0)
-        z4, z5, z6 = min(k + 1, nz - 1), min(k + 2, nz - 1), min(k + 3, nz - 1)
-        for c in range(3):
-            v = d[c]
-            for j in range(ny):
-                if nz > 1:
-                    _blend7(
-                        flat[c, j],
-                        v[z0, j], v[z1, j], v[z2, j], v[k, j], v[z4, j], v[z5, j], v[z6, j], w,
-                    )  # fmt: skip
-                else:
-                    flat[c, j] = v[k, j]
-        for j in range(ny):
-            y0, y1, y2 = max(j - 3, 0), max(j - 2, 0), max(j - 1, 0)
-            y4, y5, y6 = min(j + 1, ny - 1), min(j + 2, ny - 1), min(j + 3, ny - 1)
+        resid = np.empty(nx, d.dtype)
+        for k in range(k0, k1):
             for c in range(3):
-                v2, row = flat[c], rows[c]
-                mid = buf[3 : nx + 3]
-                if ny > 1:
-                    _blend7(mid, v2[y0], v2[y1], v2[y2], v2[j], v2[y4], v2[y5], v2[y6], w)
-                else:
-                    mid[:] = v2[j]
-                if nx > 1:
-                    buf[:3] = mid[0]
-                    buf[nx + 3 :] = mid[nx - 1]
-                    _blend7(
-                        row,
-                        buf[: nx], buf[1 : nx + 1], buf[2 : nx + 2], mid,
-                        buf[4 : nx + 4], buf[5 : nx + 5], buf[6 : nx + 6], w,
-                    )  # fmt: skip
-                else:
-                    row[:] = mid
-            ax, ay, az = rows[0], rows[1], rows[2]
-            px, py, pz = gx[k, j], gy[k, j], gz[k, j]
-            e, q = diff[k, j], inv_denom[k, j]
-            ox, oy, oz = out[0, k, j], out[1, k, j], out[2, k, j]
-            for i in range(nx):
-                x, y, z = float(ax[i]), float(ay[i]), float(az[i])
-                u, v1, t = float(px[i]), float(py[i]), float(pz[i])
-                resid = (u * x + v1 * y + t * z + float(e[i])) * float(q[i])
-                ox[i] = x - u * resid
-                oy[i] = y - v1 * resid
-                oz[i] = z - t * resid
+                for j in range(h0, h1):
+                    _hs_blend_z(flat, c, j - h0, j, d, k, nz, wz)
+            for j in range(j0, j1):
+                for c in range(3):
+                    _hs_blend_y(buf, flat, c, j - h0, 0, h1 - h0 - 1, wy)
+                    _hs_blend_x(rows, c, buf, wx)
+                _hs_residual(resid, rows, gx, gy, gz, diff, inv_denom, k, j)
+                _hs_relax(out, 0, rows, gx, resid, k, j)
+                _hs_relax(out, 1, rows, gy, resid, k, j)
+                _hs_relax(out, 2, rows, gz, resid, k, j)
 
 
 def flow_hs_cpu(
@@ -6595,28 +6633,22 @@ def flow_hs_cpu(
     kernel_1d: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """``optiwarp._flow_hs`` on the CPU, two buffers for all ``n_iter`` steps."""
-    diff = np.ascontiguousarray((warped - fixed).detach().numpy())
-    gxn = np.ascontiguousarray(gx.detach().numpy())
-    gyn = np.ascontiguousarray(gy.detach().numpy())
-    gzn = np.ascontiguousarray(gz.detach().numpy())
-    inv_denom = np.ascontiguousarray(
-        1.0 / np.maximum(alpha * alpha + gxn * gxn + gyn * gyn + gzn * gzn, 1e-10)
-    )
-    weights = np.ascontiguousarray(kernel_1d.detach().to(torch.float64).numpy())
-    if weights.shape[0] != 7:
-        raise ValueError(f"flow_hs_cpu smooths with 7 taps, got {weights.shape[0]}")
-    nz, ny, nx = diff.shape
-    np_dt = diff.dtype
+    warped, fixed, gx, gy, gz = (t.detach().contiguous() for t in (warped, fixed, gx, gy, gz))
+    if kernel_1d.shape[0] != 7:
+        raise ValueError(f"flow_hs_cpu smooths with 7 taps, got {kernel_1d.shape[0]}")
+    if n_iter < 1:
+        return torch.zeros_like(gx), torch.zeros_like(gy), torch.zeros_like(gz)
+    diff = warped - fixed
+    inv = (alpha * alpha + gx * gx + gy * gy + gz * gz).clamp_(min=1e-10).reciprocal_()
     # The first step starts from no flow, whose neighbourhood average is zero.
-    d3 = np.zeros((3, nz, ny, nx), dtype=np_dt)
-    if n_iter > 0:
-        first = diff.astype(np.float64) * inv_denom
-        for out, g in zip(d3, (gxn, gyn, gzn), strict=True):
-            out[:] = -(g * first)
+    first = diff * inv
+    d3 = torch.stack([g * first for g in (gx, gy, gz)]).neg_().numpy()
     nxt = np.empty_like(d3)
+    coefs = [t.numpy() for t in (gx, gy, gz, diff, inv)]
+    weights = kernel_1d.detach().to(diff.dtype).numpy()
     with numba_threads():
         for _ in range(n_iter - 1):
-            _hs_sweep(d3, weights, gxn, gyn, gzn, diff, inv_denom, nxt)
+            _hs_sweep(d3, weights, *coefs, nxt)
             d3, nxt = nxt, d3
     return torch.from_numpy(d3[0]), torch.from_numpy(d3[1]), torch.from_numpy(d3[2])
 
