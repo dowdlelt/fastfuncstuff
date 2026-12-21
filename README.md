@@ -1,13 +1,16 @@
 # fastfuncstuff (ffs)
 
-A small collection of fMRI analysis tools reimplemented in PyTorch, with a GPU-first bias.
-CPU paths also receive performance work and can be faster for smaller linear-algebra workloads.
+A ~~small~~ collection of fMRI analysis tools reimplemented in PyTorch, with a GPU-first bias.
+CPU paths also receive performance work and are often faster, particularly for large datasets.
 CUDA is preferred where available; see the Apple Silicon guidance below for CPU versus MPS.
 
 ## Install
+This is what I do - and it should be enough to get you started!
 
 ```bash
 git clone https://github.com/dowdlelt/fastfuncstuff.git
+conda create -n py314_ffs python=3.14
+conda activate py314_ffs
 cd fastfuncstuff
 pip install -e .          # Python >= 3.11; add ".[dev]" for tests + linters
 ```
@@ -18,7 +21,7 @@ Then tell it where AFNI, FSL, MATLAB, SPM's TPM and the rest live:
 ffs_util_config           # finds what it can, writes ~/.config/fastfuncstuff/config.toml
 ```
 
-Every entry is optional. Rerun it when something moves; `ffs_util_config -show` prints what is in use.
+Every entry is optional. If you change the location of something, update this.  `ffs_util_config -show` prints what is in use.
 
 See **[INSTALL.md](INSTALL.md)** for details about conda / uv,  `zstd` needed for `.nii.zst`, Bash requirements for `ffs_autoproc` scripts, FreeSurfer / AFNI / ROMEO / SPM-template expectations, and a list of the environment variable the tools read.
 If something fails at install or launch time, see **[TROUBLESHOOTING.md](TROUBLESHOOTING.md)**.
@@ -31,7 +34,7 @@ It needs the `zstd` / `pzstd` (preferred - gets you parallel  deflate) programs 
 [INSTALL.md](INSTALL.md#zstd-niizst-support)) and AFNI cannot read it, so default outputs are
 `.nii.gz`, written with ISA-L when available, otherwise `pigz`.
 
-## What I'm very happy with
+## What I'm very happy with (non-exhaustive)
 
 ### ffs_autoproc
 
@@ -95,7 +98,7 @@ The residual effects of this can also be reduced by using PCs from the 4D warp, 
 
 I work in the command line, and I tend to use bash scripts - so, everything is more or less built with that in mind.
 Every CLI is registered as a console script and accepts `-help`. Flag style follows AFNI conventions (single dash).
-Tools marked *(beta)* are working but less tested; *(experimental)* means exploratory, and may or may not be a good idea.
+Tools marked *(beta)* are working but less tested; *(experimental)* means exploratory, and may or may not be a good idea (usually....not).
 
 ### Pipelines
 
@@ -145,7 +148,7 @@ Tools marked *(beta)* are working but less tested; *(experimental)* means explor
 | `ffs_motsim` | Motion-simulation nuisance regressors (Patriat, Reynolds & Birn 2017). |
 | `ffs_denoisatorial` *experimental* | Exhaustive 2^k subset evaluation of noise PCs, for the best non-contiguous combination rather than a prefix. |
 | `ffs_sauna` *(experimental)* | NORDIC-adjacent denoiser: g-factor from trailing noise volumes + Gavish–Donoho optimal singular-value shrinkage. Not vetted, not trusted. |
-| `ffs_pcpatch` *(failed experiment)* | Patch-based residual-PC projection after NORDIC. Over-removes signal; kept for the record, do not use. |
+| `ffs_pcpatch` *(failed experiment)* | Patch-based residual-PC projection after NORDIC. Over-removes signal; kept as evidence of bad decision making, do not use. |
 
 ### Phase
 
@@ -391,9 +394,11 @@ large accelerator work in float32 and performs only small precision-sensitive
 operations on CPU where needed.
 
 
-## Validation
+## Validation (**WIP**)
 
-Tools are checked against established references (AFNI, FSL, ANTs, GLMsingle, ...) with `ffs_benchmark`; see [docs/benchmarks.md](docs/benchmarks.md) for how to run the comparisons and the benchmark host sets.
+Previously, tools are checked against established references (AFNI, FSL, ANTs, GLMsingle, ...) with `ffs_benchmark` on small datasets; see [docs/benchmarks.md](docs/benchmarks.md). 
+
+*Ongoing* - `ffs_bigbench` to test with 10,000s of subjects. Results strongly encouraging, but still cooking. 
 
 ## Status
 
