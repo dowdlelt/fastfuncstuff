@@ -86,10 +86,9 @@ items:
     pair:
       ref: ref/bold40_w.nii.gz
       ffs: ffs/bold40_w.nii.gz
-      edges: prep/mni_2mm.nii.gz
       ref_label: 3dNwarpApply
       ffs_label: ffs_nwarp
-      what: The first 40 volumes taken to MNI space in one resampling (their mean shown)
+      what: The first 40 volumes taken to MNI space in one resampling
     blurb: >-
       ffs_nwarp against AFNI 3dNwarpApply: the whole 4D run pushed through a nonlinear warp
       and an affine in one wsinc5 resampling.
@@ -216,7 +215,7 @@ items:
       - sub-05/ses-2/func/sub-05_ses-2_task-rest_acq-fullbrain_run-2_bold.nii.gz
       - task-rest_acq-fullbrain_bold.json
     needs: [afni]
-    figure: generic
+    figure: localacf
     blurb: >-
       ffs_util_localstat -stat ACF against AFNI 3dLocalstat: a smoothness estimate in a
       sphere around every voxel.
@@ -244,7 +243,7 @@ items:
     key: {acq: anat-T1w, ses: "1", sub: "05"}
     inputs: [sub-05/ses-1/anat/sub-05_ses-1_T1w.nii.gz]
     needs: [spm]
-    figure: generic
+    figure: segment
     blurb: >-
       ffs_segment against SPM25's unified segmentation, with the same tissue priors.
 

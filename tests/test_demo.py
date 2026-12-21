@@ -5,6 +5,9 @@ from __future__ import annotations
 import math
 from types import SimpleNamespace
 
+import numpy as np
+import pytest
+
 from fastfuncstuff.benchmark.report_spec import Metric
 from fastfuncstuff.demo import all_checks, figures, runner, tools
 
@@ -84,3 +87,26 @@ def test_archive_dataset_unpacks_only_what_is_asked_once(tmp_path):
     with pytest.raises(tarfile.OutsideDestinationError):
         runner.fetch_inputs(ds, "X", ["../escape.txt"], cache)
     assert not (tmp_path / "escape.txt").exists()
+
+
+def test_difference_scale_rounds_up_to_a_readable_limit():
+    from fastfuncstuff.demo.figures import nice_limit
+
+    assert [nice_limit(v) for v in (0.0021, 1.0, 1.3, 58.0)] == pytest.approx([0.005, 1, 2, 100])
+    assert nice_limit(0.0) == 1.0  # identical outputs still need a scale
+
+
+def test_rms_difference_does_not_cancel_opposite_misses():
+    from fastfuncstuff.demo.figures import rms_difference
+
+    ref = np.full((2, 2, 1, 2), 100.0, np.float32)
+    ffs = ref + np.array([5.0, -5.0], np.float32)  # the means agree; no volume does
+    np.testing.assert_allclose(rms_difference(ffs, ref, 100.0), 5.0)
+
+
+def test_labels_paint_in_their_colour_and_leave_background_alone():
+    from fastfuncstuff.demo.figures import paint_labels
+
+    grey = np.full((1, 3, 3), 80, np.uint8)
+    out = paint_labels(grey, np.array([[0, 7, 9]]), {7: (200, 0, 0)}, alpha=1.0)
+    assert out.tolist() == [[[80] * 3, [200, 0, 0], [150] * 3]]

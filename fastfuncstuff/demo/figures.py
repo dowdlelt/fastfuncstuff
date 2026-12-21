@@ -101,6 +101,55 @@ def _display_edges(sl: np.ndarray, size: tuple[int, int], threshold: float) -> n
     return e.numpy() > 0
 
 
+def bar_under(panels_row, cmap: str, lo: float, hi: float, unit: str, note: str = ""):
+    """One montage row with its colour scale beneath it, units in the label gutter."""
+    ticks = [lo, (lo + hi) / 2, hi]
+    return render.vstack([
+        render.montage([panels_row], label_w=LABEL_W),
+        render.colorbar(render.lut(cmap), lo, hi, unit, ticks=ticks, note=note, x0=LABEL_W,
+                        fmt="{:.3g}"),
+    ])  # fmt: skip
+
+
+def nice_limit(v: float) -> float:
+    """``v`` rounded up to 1, 2 or 5 times a power of ten, for a scale one can read."""
+    if not np.isfinite(v) or v <= 0:
+        return 1.0
+    p = 10.0 ** np.floor(np.log10(v))
+    return float(next(k * p for k in (1, 2, 5, 10) if v <= k * p * (1 + 1e-9)))
+
+
+def rms_difference(a: np.ndarray, b: np.ndarray, scale: float) -> np.ndarray:
+    """Per voxel, the RMS over volumes of ``a - b`` in % of ``scale``: unlike a difference
+    of means, volumes that miss in opposite directions do not cancel."""
+    if a.ndim == 3:
+        a, b = a[..., None], b[..., None]
+    out = np.empty(a.shape[:3], np.float32)
+    for z in range(a.shape[2]):
+        d = a[:, :, z] - b[:, :, z]
+        out[:, :, z] = np.sqrt(np.mean(np.square(d, dtype=np.float64), axis=-1))
+    return 100 * out / scale
+
+
+def difference_rows(grid, diff_ras, mask, who: str, common: float = 5.0, plane="axial",
+                    unit: str = "% of brain signal") -> list:  # fmt: skip
+    """The same (unsigned) difference map twice: on a scale where a visible difference would
+    matter (0 to ``common``), then on one amplified until its 99th percentile saturates."""
+    v = np.abs(diff_ras[mask])
+    p50, p99 = (float(x) for x in np.nanpercentile(v, (50, 99)))
+    d = np.where(mask, np.abs(diff_ras), np.nan)
+    tight = min(nice_limit(p99), common)
+    pct = "%" if unit.startswith("%") else f" {unit}"
+    out = [bar_under((f"difference\n{who}", row_panels(grid, d, plane, 0, common, "inferno")),
+                     "inferno", 0, common, unit,
+                     f"median {p50:.2g}{pct}, 99% of voxels under {p99:.2g}{pct}")]  # fmt: skip
+    if tight < common:
+        out.append(bar_under((f"amplified {common / tight:,.4g}x\nthe same map",
+                              row_panels(grid, d, plane, 0, tight, "inferno")),
+                             "inferno", 0, tight, unit))  # fmt: skip
+    return out
+
+
 def timing_strip(timings: list[dict], width: int = style.WIDTH):
     """Horizontal wall-time bars: references grey, ffs in colour, bench quotes dark."""
     from matplotlib.figure import Figure
@@ -239,38 +288,26 @@ def _motion_traces(ref_1d: Path, ffs_1d: Path, tr: float | None = None, extra: d
 
 
 def fig_moco(item, r, out: Path) -> list[Path]:
+    """How far ffs's corrected run is from 3dvolreg's, image by image, and both motions."""
     w = Path(r.work)
-    src = _input_series(item, w)
-    raw, aff = load(src)
-    skip = 5 if raw.shape[3] > 40 else 0
-    series = {"raw (uncorrected)": raw}
+    body, cap = [], "ffs_moco alone: 3dvolreg was not run here."
     if (w / "ref" / "moco.nii").exists():
-        series["3dvolreg"] = load(w / "ref" / "moco.nii")[0]
-    series["ffs_moco"] = load(w / "ffs" / "moco.nii")[0]
-    maps = {k: to_ras(tsnr(v, skip), aff)[0] for k, v in series.items()}
-    del series, raw
-    mean_ras, zooms = to_ras(np.asarray(load(w / "ffs" / "mean.nii.gz")[0]), aff)
-    mask = head_mask(mean_ras)
-    grid = render.Grid(mean_ras, zooms, mask, n_cut=7)
-    hi = float(np.percentile(maps["ffs_moco"][mask], 98))
-    rows = [(f"tSNR\n{k}", row_panels(grid, v, "axial", 0, hi, "inferno")) for k, v in maps.items()]
-    if "3dvolreg" in maps:
-        d = maps["ffs_moco"] - maps["3dvolreg"]
-        lim = float(np.percentile(np.abs(d[mask]), 99)) or 1.0
-        d = np.where(mask, d, np.nan)
-        rows.append(
-            ("ffs - 3dvolreg\ntSNR difference", row_panels(grid, d, "axial", -lim, lim, DIVERGING))
-        )
-    body = [render.montage(rows, label_w=LABEL_W)]
+        ffs, aff = load(w / "ffs" / "moco.nii")
+        ref = load(w / "ref" / "moco.nii")[0]
+        mean_ras, zooms = to_ras(ref.mean(-1), aff)
+        mask = head_mask(mean_ras)
+        d = to_ras(rms_difference(ffs, ref, float(np.median(mean_ras[mask]))), aff)[0]
+        n = ffs.shape[3]
+        del ffs, ref
+        grid = render.Grid(mean_ras, zooms, mask, n_cut=7)
+        body += difference_rows(grid, d, mask, "ffs_moco - 3dvolreg")
+        cap = (f"Difference between the two corrected runs: RMS over all {n} volumes, in % of the "
+               "median brain signal. The second row is the first with its colours stretched. "
+               "Below, the motion each tool estimated.")  # fmt: skip
     if (w / "ref" / "motion.1D").exists():
         body.append(_motion_traces(w / "ref" / "motion.1D", w / "ffs" / "motion.1D"))
-    gain = {k: float(np.median(v[mask])) for k, v in maps.items()}
-    cap = ("Temporal SNR (mean over standard deviation, inferno 0 to "
-           f"{hi:.0f}) before and after correction: median in the head {gain['raw (uncorrected)']:.1f} "
-           f"raw, {gain['ffs_moco']:.1f} after ffs_moco"
-           + (f", {gain['3dvolreg']:.1f} after 3dvolreg." if "3dvolreg" in gain else ".")
-           + " The difference row is blue where 3dvolreg's tSNR is higher, red where ffs_moco's is,"
-           " and dark where they agree.")  # fmt: skip
+    if not body:
+        return fig_generic(item, r, out)
     return [_finish(item, r, render.vstack(body), out, cap)]
 
 
@@ -321,7 +358,12 @@ def fig_allineate(item, r, out: Path) -> list[Path]:
         )
     cap = ("Each tool's aligned EPI mean, with the T1w's white-matter boundary in yellow. "
            "A good alignment puts the yellow line on the EPI's own grey/white edge.")  # fmt: skip
-    fig = _finish(item, r, render.montage(rows, label_w=LABEL_W), out, cap)
+    body = render.vstack([
+        render.montage(rows, label_w=LABEL_W),
+        render.colorbar(render.lut("gray"), 0, 100, "EPI signal", ticks=(0, 50, 100), x0=LABEL_W,
+                        note="% of each image's display range (scanner units are arbitrary)"),
+    ])  # fmt: skip
+    fig = _finish(item, r, body, out, cap)
     flick = render.save_apng(frames, out / "figures" / f"{item.name}_flicker.png", 700)
     return [fig, flick]
 
@@ -336,49 +378,26 @@ def _vol(path: Path, index: int | None = None) -> tuple[np.ndarray, np.ndarray]:
 
 
 def fig_pair(item, r, out: Path) -> list[Path]:
-    """The reference's output and ffs's, same cuts and window, and where they differ.
+    """Where ffs's output differs from the reference's, at two scales.
 
-    ``item.pair``: ``ref`` / ``ffs`` (paths in the unit), optional ``index`` (sub-brick),
-    ``edges`` (a volume on the same grid whose edges are drawn on both), ``cmap``, ``what``
-    (a phrase for the caption), ``ref_label`` / ``ffs_label``."""
+    ``item.pair``: ``ref`` / ``ffs`` (paths in the unit), ``what`` (a phrase for the
+    caption), ``ref_label`` / ``ffs_label``."""
     cfg = item.pair
     w = Path(r.work)
-    ref, aff = _vol(w / cfg["ref"], cfg.get("index"))
-    ffs = _vol(w / cfg["ffs"], cfg.get("index"))[0]
-    ref_r, zooms = to_ras(ref, aff)
-    ffs_r = to_ras(ffs, aff)[0]
-    edges = to_ras(_vol(w / cfg["edges"])[0], aff)[0] if cfg.get("edges") else None
+    ref, aff = load(w / cfg["ref"])
+    ffs = load(w / cfg["ffs"])[0]
+    mean = ref.mean(-1) if ref.ndim > 3 else ref
+    ref_r, zooms = to_ras(mean, aff)
     mask = head_mask(np.abs(ref_r))
+    d = to_ras(rms_difference(ffs, ref, float(np.median(np.abs(ref_r[mask])))), aff)[0]
     grid = render.Grid(ref_r, zooms, mask, n_cut=7)
-    lo, hi = render.window(ref_r, mask)
-    cmap = cfg.get("cmap", "gray")
     names = (cfg.get("ref_label", "reference"), cfg.get("ffs_label", "ffs"))
-    rows = []
-    for plane in ("axial", "coronal"):
-        for name, v in zip(names, (ref_r, ffs_r), strict=True):
-            rows.append(
-                (
-                    f"{name}\n{plane}",
-                    row_panels(
-                        grid,
-                        v,
-                        plane,
-                        lo,
-                        hi,
-                        cmap,
-                        edges=edges,
-                        edge_threshold=cfg.get("edge_threshold", 0.3),
-                    ),
-                )
-            )
-    d = np.where(mask, ffs_r - ref_r, np.nan)
-    lim = (hi - lo) * 0.05 or 1.0
-    rows.append(("difference\nffs - ref, +-5% of range",
-                 row_panels(grid, d, "axial", -lim, lim, DIVERGING)))  # fmt: skip
-    cap = (f"{cfg.get('what', 'Output')}: {names[0]} above, {names[1]} below, same cuts and window. "
-           "The last row is their difference, dark where they agree"
-           + (", with edges of the underlying image in yellow." if edges is not None else "."))  # fmt: skip
-    return [_finish(item, r, render.montage(rows, label_w=LABEL_W), out, cap)]
+    cap = (f"{cfg.get('what', 'Output')}. Difference between {names[1]} and {names[0]}"
+           + (f": RMS over {ref.shape[3]} volumes," if ref.ndim > 3 else ",")
+           + " in % of the median brain signal. The second row is the first with its colours "
+           "stretched.")  # fmt: skip
+    rows = difference_rows(grid, d, mask, f"{names[1]} - {names[0]}")
+    return [_finish(item, r, render.vstack(rows), out, cap)]
 
 
 def _cluster_rows(grid: render.Grid, mean, rows: list[tuple[str, np.ndarray, np.ndarray]],
@@ -486,8 +505,18 @@ def fig_firstlevel(item, r, out: Path) -> list[Path]:
         t = to_ras(_vol(w / side / "tstat.nii.gz")[0], aff)[0]
         tmax = max(tmax, float(np.nanpercentile(np.abs(t[cl > 0]), 99)) if (cl > 0).any() else 1.0)
         rows.append((label, t, cl))
-    rows_img = render.montage(_cluster_rows(grid, mean_r, rows, tmax), label_w=LABEL_W)
-    body = render.vstack([rows_img, _firstlevel_plots(w, m)])
+    # one tool's clusters, then how far the other is from them: two alike maps show nothing
+    tmax = nice_limit(tmax)
+    table = render.diverging_overlay_lut()
+    t_diff = rows[1][1] - rows[0][1]
+    split = ((rows[0][2] > 0) != (rows[1][2] > 0)) & mask_r
+    body = render.vstack([
+        render.montage(_cluster_rows(grid, mean_r, rows[1:], tmax), label_w=LABEL_W),
+        render.colorbar(table, -tmax, tmax, "t", ticks=(-tmax, 0, tmax), x0=LABEL_W,
+                        note=f"{int(split.sum())} voxels are in one tool's clusters only"),
+        *difference_rows(grid, t_diff, mask_r, "t, ffs - 3dREMLfit", 1.0, unit="t"),
+        _firstlevel_plots(w, m),
+    ])  # fmt: skip
     dice = m.get("cluster_dice")
     moved = (w / "motion.1D").exists()
     cap = ("The same task run, "
@@ -499,69 +528,85 @@ def fig_firstlevel(item, r, out: Path) -> list[Path]:
            + ") and through ffs_reml with -blur_kernel afni -clustsim_recipe afni; "
            "both maps are cut by 3dClusterize at p = 0.001 with each tool's own table"
            + (f" (Dice {dice:.3f})" if dice is not None else "")
-           + ". The clusters' t is shown on the mean EPI. Below: each tool's smoothness "
+           + ". ffs's clusters are drawn on the mean EPI, then its t minus 3dREMLfit's. Below: each tool's smoothness "
            "estimate on the same residuals, the cluster-size threshold it implies, and the "
            "TENT response ffs_deconvolve and 3dDeconvolve find in AFNI's four largest "
            "clusters (AFNI thick grey, ffs over it).")  # fmt: skip
     return [_finish(item, r, body, out, cap)]
 
 
+def _tsnr_plots(before: np.ndarray, after: np.ndarray, x: str, y: str):
+    """Every brain voxel's tSNR before against after, and the change."""
+    from matplotlib.colors import LogNorm
+    from matplotlib.figure import Figure
+
+    hi = float(np.percentile(np.concatenate([before, after]), 99.8))
+    change = 100 * (after - before) / np.maximum(before, 1e-6)
+    med, up = float(np.median(change)), 100 * float((after > before).mean())
+    with style.mpl_style():
+        fig = Figure(figsize=(style.WIDTH / 100, 6.2), dpi=100)
+        ax, ax_h = fig.subplots(1, 2, width_ratios=(1.15, 1))
+        h = ax.hist2d(before, after, bins=140, range=((0, hi), (0, hi)), cmap="inferno",
+                      norm=LogNorm(vmin=1))  # fmt: skip
+        ax.plot((0, hi), (0, hi), color=style.INK, lw=1.2, ls="--")
+        ax.text(
+            hi * 0.97, hi * 0.90, "no change", color=style.INK, ha="right", va="top", fontsize=10
+        )
+        ax.set_aspect("equal")
+        ax.set_xlabel(x)
+        ax.set_ylabel(y)
+        ax.set_title(f"{up:.0f}% of brain voxels above the line")
+        fig.colorbar(h[3], ax=ax, label="voxels per bin")
+        lo_c, hi_c = np.percentile(change, (0.5, 99.5))
+        ax_h.hist(change, bins=120, range=(lo_c, hi_c), color=FFS_COLOUR)
+        ax_h.axvline(0, color=style.INK, lw=1.2, ls="--")
+        ax_h.axvline(med, color=style.INK, lw=1.6)
+        ax_h.text(med, ax_h.get_ylim()[1], f" median {med:+.1f}%", color=style.INK, va="top")
+        ax_h.set_xlabel("tSNR change per voxel (%)")
+        ax_h.set_ylabel("voxels")
+        ax_h.set_title("How much each voxel gains")
+        fig.tight_layout()
+        return render.figure_image(fig)
+
+
 def fig_locomoco(item, r, out: Path) -> list[Path]:
-    """tSNR after rigid moco and after locomoco, where it changed, and how far voxels moved."""
+    """tSNR voxel by voxel, rigid moco against locomoco; where it changed; how far voxels moved."""
+    from scipy.ndimage import gaussian_filter
+
     w = Path(r.work)
     moco, aff = load(w / "moco.nii.gz")
-    lm = load(w / "ffs" / "lm_locomoco.nii.gz")[0]
     t_moco, zooms = to_ras(tsnr(moco), aff)
-    t_lm = to_ras(tsnr(lm), aff)[0]
-    del moco, lm
-    # the check's FireANTs arm (CUDA only) leaves its resampled volumes one file each
-    fa_vols = sorted((w / "fireants").glob("v[0-9][0-9][0-9][0-9]_w.nii.gz"))
-    t_fa = None
-    if fa_vols:
-        fa = np.stack([load(p)[0] for p in fa_vols], axis=3)
-        t_fa = to_ras(tsnr(fa), aff)[0]
-        del fa
+    del moco
+    t_lm = to_ras(tsnr(load(w / "ffs" / "lm_locomoco.nii.gz")[0]), aff)[0]
     warp = load(w / "ffs" / "lm_warp.nii.gz")[0]  # (x, y, z, t, 3) mm
     move = to_ras(np.sqrt((warp**2).sum(-1)).max(-1), aff)[0]
     del warp
     mask = to_ras(load(w / "mask.nii.gz")[0], aff)[0] > 0
     grid = render.Grid(t_moco, zooms, mask, n_cut=7)
-    hi = float(np.percentile(t_lm[mask], 98))
-    from scipy.ndimage import gaussian_filter
 
     # voxel-wise ratios are speckle; 1.5 voxels of smoothing (inside the brain) shows where
     raw_gain = np.where(mask, 100 * (t_lm - t_moco) / np.maximum(t_moco, 1e-6), 0)
     wsum = gaussian_filter(mask.astype(np.float32), 1.5)
     gain = np.where(mask, gaussian_filter(raw_gain, 1.5) / np.maximum(wsum, 1e-6), np.nan)
-    glim = float(np.nanpercentile(np.abs(gain[mask]), 98)) or 1.0
-    mlim = float(np.percentile(move[mask], 99)) or 1.0
-    rows = [
-        ("tSNR\nrigid moco only", row_panels(grid, t_moco, "axial", 0, hi, "inferno")),
-        *(
-            [("tSNR\n+ FireANTs SyN", row_panels(grid, t_fa, "axial", 0, hi, "inferno"))]
-            if t_fa is not None
-            else []
-        ),
-        ("tSNR\n+ ffs_locomoco", row_panels(grid, t_lm, "axial", 0, hi, "inferno")),
-        (
-            "tSNR change (%)\nsmoothed 1.5 voxels",
-            row_panels(grid, gain, "axial", -glim, glim, DIVERGING),
-        ),
-        (
-            "largest voxel\ndisplacement (mm)",
-            row_panels(grid, np.where(mask, move, np.nan), "axial", 0, mlim, "viridis"),
-        ),
-    ]
+    glim = nice_limit(float(np.percentile(np.abs(gain[mask]), 98)))
+    mlim = nice_limit(float(np.percentile(move[mask], 98)))
     med_m, med_l = float(np.median(t_moco[mask])), float(np.median(t_lm[mask]))
-    r.headline = [{"key": "tsnr_gain_pct", "label": "median tSNR gain (%)",
-                   "value": 100 * (med_l - med_m) / med_m, "line": None, "better": "higher", "ok": None}]  # fmt: skip
-    fa_txt = (f" ({float(np.median(t_fa[mask])):.1f} after FireANTs SyN per volume, the same model "
-              "on the GPU)" if t_fa is not None else "")  # fmt: skip
-    cap = (f"Median tSNR in the brain {med_m:.1f} after rigid motion correction, {med_l:.1f} after "
-           f"ffs_locomoco also removes the nonlinear motion{fa_txt}. Change row: ffs_locomoco against "
-           f"moco only (orange: higher; {glim:.0f}% at full colour). Bottom row: the most "
-           f"any volume moved each voxel, 0 to {mlim:.1f} mm.")  # fmt: skip
-    return [_finish(item, r, render.montage(rows, label_w=LABEL_W), out, cap)]
+    r.headline = [{"key": "tsnr_gain_pct", "label": "median voxel tSNR gain (%)",
+                   "value": float(np.median(raw_gain[mask])), "line": None, "better": "higher", "ok": None}]  # fmt: skip
+    body = [
+        _tsnr_plots(t_moco[mask], t_lm[mask], "tSNR after rigid motion correction",
+                    "tSNR after ffs_locomoco as well"),
+        bar_under(("tSNR change\nsmoothed 1.5 voxels",
+                   row_panels(grid, gain, "axial", -glim, glim, DIVERGING)),
+                  DIVERGING, -glim, glim, "% change", "red: higher after ffs_locomoco"),
+        bar_under(("largest displacement\nof each voxel, any volume",
+                   row_panels(grid, np.where(mask, move, np.nan), "axial", 0, mlim, "viridis")),
+                  "viridis", 0, mlim, "mm"),
+    ]  # fmt: skip
+    cap = (f"Median tSNR in the brain is {med_m:.1f} after rigid motion correction and {med_l:.1f} "
+           "once ffs_locomoco also removes the nonlinear motion. The plots use every brain voxel, "
+           "unsmoothed.")  # fmt: skip
+    return [_finish(item, r, render.vstack(body), out, cap)]
 
 
 # ---------------------------------------------------------------------------
@@ -606,12 +651,15 @@ def fig_tproject(item, r, out: Path) -> list[Path]:
     vol[mask] = removed * 100
     vol_r, zooms = to_ras(vol, aff)
     grid = render.Grid(vol_r, zooms, np.isfinite(vol_r), n_cut=7)
+    level = float(np.median(mu))
+    d = np.full(mask.shape, np.nan, np.float32)
+    d[mask] = 100 * np.sqrt(((ffs[mask] - ref[mask]) ** 2).mean(axis=1)) / level
     rows = [
-        (
-            "variance removed\n0 to 60%",
-            row_panels(grid, vol_r, "axial", 0, 60, "inferno", height=180),
-        )
-    ]
+        *_differences(d, aff, mask, "ffs - 3dTproject"),
+        bar_under(("variance removed\nby the projection",
+                   row_panels(grid, vol_r, "axial", 0, 60, "inferno", height=180)),
+                  "inferno", 0, 60, "% of variance"),
+    ]  # fmt: skip
 
     mot = w / "motion.1D"
     n_ax = len(picks) + (1 if mot.exists() else 0)
@@ -641,7 +689,7 @@ def fig_tproject(item, r, out: Path) -> list[Path]:
         axes[-1].set_xlabel("seconds")
         fig.tight_layout()
         plots = render.figure_image(fig)
-    body = render.vstack([render.montage(rows, label_w=LABEL_W), plots])
+    body = render.vstack([*rows, plots])
     cap = (
         "Projection, one call each: the input timeseries (light grey), 3dTproject's "
         "residual (thick grey) and ffs_util_tproject's drawn over it. The map is the share "
@@ -663,6 +711,20 @@ def _axial_row(label: str, vol_xyz, aff, lo, hi, cmap: str, mask_xyz=None, plane
     m = np.isfinite(vol_r) if mask_xyz is None else to_ras(mask_xyz.astype(np.float32), aff)[0] > 0
     grid = render.Grid(vol_r, zooms, m, n_cut=7)
     return label, row_panels(grid, vol_r, plane, lo, hi, cmap, height=170)
+
+
+def _map(label, vol_xyz, aff, lo, hi, cmap, unit, mask_xyz=None, plane="axial", note=""):
+    """One row of cuts with its scale bar."""
+    row = _axial_row(label, vol_xyz, aff, lo, hi, cmap, mask_xyz, plane)
+    return bar_under(row, cmap, lo, hi, unit, note)
+
+
+def _differences(diff_xyz, aff, mask_xyz, who: str, common=5.0, unit="% of brain signal",
+                 plane="axial") -> list:  # fmt: skip
+    """:func:`difference_rows` for a volume still in file order."""
+    d, zooms = to_ras(diff_xyz, aff)
+    m = to_ras(mask_xyz.astype(np.float32), aff)[0] > 0
+    return difference_rows(render.Grid(d, zooms, m, n_cut=7), d, m, who, common, plane, unit)
 
 
 def fig_slicetime(item, r, out: Path) -> list[Path]:
@@ -690,9 +752,11 @@ def fig_slicetime(item, r, out: Path) -> list[Path]:
     snr = np.where(mask[..., late], mu[..., late] / np.maximum(sd[..., late], 1e-6), np.nan)
     q = np.nanpercentile(snr, 90)
     i, j = np.unravel_index(int(np.nanargmin(np.abs(snr - q))), snr.shape)
+    diff = rms_difference(ffs, ref, float(np.median(mu[mask])))
     rows = [
-        _axial_row("series moved\nRMS / SD, 0 to 1", moved, aff, 0, 1, "inferno", mask, "coronal")
-    ]
+        *_differences(diff, aff, mask, "ffs_slicetime - 3dTshift"),
+        _map("effect of the shift\nRMS change / SD", moved, aff, 0, 1, "inferno", "SD units", mask, "coronal"),
+    ]  # fmt: skip
 
     t = np.arange(nt) * tr
     win = slice(0, min(nt, int(round(24 / tr))))
@@ -718,7 +782,7 @@ def fig_slicetime(item, r, out: Path) -> list[Path]:
         a1.legend(loc="upper right", ncols=1)
         fig.tight_layout()
         plots = render.figure_image(fig)
-    body = render.vstack([render.montage(rows, label_w=LABEL_W), plots])
+    body = render.vstack([*rows, plots])
     cap = (
         "Slice timing, wsinc9, to the start of each TR. Left: the acquisition order the "
         "sidecar gives. Right: one voxel's raw samples where they were taken, 3dTshift's "
@@ -745,8 +809,7 @@ def fig_nordic(item, r, out: Path) -> list[Path]:
     raw, ref, ffs = raw[..., :keep], ref[..., :keep], ffs[..., :keep]
     mu = raw.mean(-1)
     mask = mu > 0.25 * np.percentile(mu[mu > 0], 98)
-    ts = {n: np.where(mask, tsnr(v), np.nan) for n, v in (("raw", raw), ("ref", ref), ("ffs", ffs))}
-    hi = float(np.nanpercentile(ts["ffs"], 99))
+    ts = {n: np.where(mask, tsnr(v), np.nan) for n, v in (("raw", raw), ("ffs", ffs))}
 
     def gmap(path: Path) -> np.ndarray:
         g = np.squeeze(np.asarray(nib_load(path).dataobj, np.float32))
@@ -758,14 +821,15 @@ def fig_nordic(item, r, out: Path) -> list[Path]:
     g_ref = g_ref / max(float(np.median(g_ref[mask])), 1e-12)
     g_ffs = g_ffs / max(float(np.median(g_ffs[mask])), 1e-12)
     g_hi = float(np.nanpercentile(g_ref[mask], 99))
-    rows = [_axial_row(f"tSNR, raw\n0 to {hi:.0f}", ts["raw"], aff, 0, hi, "viridis", mask)]
+    rows = [_tsnr_plots(ts["raw"][mask], ts["ffs"][mask], "tSNR, raw", "tSNR after ffs_nordic")]
     if have_ref:
-        rows.append(_axial_row("tSNR,\nNIFTI_NORDIC", ts["ref"], aff, 0, hi, "viridis", mask))
-    rows.append(_axial_row("tSNR,\nffs_nordic", ts["ffs"], aff, 0, hi, "viridis", mask))
-    g_rows = [("MATLAB", g_ref)] if have_ref else []
-    for who, g in [*g_rows, ("ffs", g_ffs)]:
-        label = f"g-factor, {who}\n/ median, 0 to {g_hi:.1f}"
-        rows.append(_axial_row(label, np.where(mask, g, np.nan), aff, 0, g_hi, "magma", mask))
+        diff = rms_difference(ffs, ref, float(np.median(mu[mask])))
+        rows += _differences(diff, aff, mask, "ffs_nordic - MATLAB")
+    rows.append(_map("g-factor, ffs\nover its median", np.where(mask, g_ffs, np.nan), aff, 0, g_hi,
+                     "magma", "ratio", mask))  # fmt: skip
+    if have_ref:
+        rows += _differences(100 * (g_ffs - g_ref), aff, mask, "g-factor, ffs - MATLAB", 20.0,
+                             "% of median g")  # fmt: skip
     v = np.where(mask, ts["raw"], np.nan)
     med = np.nanmedian(v)
     i, j, z = np.unravel_index(int(np.nanargmin(np.abs(v - med))), v.shape)
@@ -790,7 +854,7 @@ def fig_nordic(item, r, out: Path) -> list[Path]:
         ax.legend(loc="upper right", ncols=3)
         fig.tight_layout()
         plots = render.figure_image(fig)
-    body = render.vstack([render.montage(rows, label_w=LABEL_W), plots])
+    body = render.vstack([*rows, plots])
     i_ = r.metrics.get("intrinsic", {})
     parts = [f"raw {i_['tsnr_raw']:.0f}"] if "tsnr_raw" in i_ else []
     parts += [f"MATLAB {i_['tsnr_ref']:.0f}"] if "tsnr_ref" in i_ else []
@@ -800,7 +864,8 @@ def fig_nordic(item, r, out: Path) -> list[Path]:
     )
     cap = (
         f"NORDIC on magnitude and phase. Median tSNR in the head: {', '.join(parts)}. The "
-        "g-factor maps are each tool's own estimate of the noise amplification."
+        "difference is the RMS over volumes. The g-factor is each tool's own estimate of the "
+        "noise amplification."
     )
     return [_finish(item, r, body, out, cap)]
 
@@ -826,10 +891,8 @@ def fig_physio(item, r, out: Path) -> list[Path]:
     mean = np.asarray(nib_load(_input_series(item, w)).dataobj[..., :10], np.float32).mean(-1)
     mask = mean > 0.25 * np.percentile(mean[mean > 0], 98)
     w_hi = float(np.percentile(np.abs(wmap[mask]), 99.5)) or 1.0
-    rows = [
-        _axial_row("mean EPI", mean, aff, 0, float(np.percentile(mean, 99.5)), "gray", mask),
-        _axial_row("cardiac weight", np.where(mask, np.abs(wmap), np.nan), aff, 0, w_hi, "inferno", mask),
-    ]  # fmt: skip
+    rows = [_map("cardiac weight\nwhere it finds the pulse", np.where(mask, np.abs(wmap), np.nan), aff,
+                 0, w_hi, "inferno", "weight (a.u.)", mask)]  # fmt: skip
     order = np.argsort(times.ravel())
     tt = times.ravel()[order]
     m = r.metrics.get("truth", {})
@@ -941,7 +1004,7 @@ def fig_physio(item, r, out: Path) -> list[Path]:
             ax.legend(loc="upper right", ncols=2)
         fig.tight_layout()
         plots = render.figure_image(fig)
-    body = render.vstack([render.montage(rows, label_w=LABEL_W), plots])
+    body = render.vstack([*rows, plots])
     cap = (
         "ffs_physio reads the cardiac and breathing cycles from the magnitude and phase "
         "images alone; the recording plays no part. The ECG is the judge for the heart. "
@@ -980,38 +1043,125 @@ def fig_blipflip(item, r, out: Path) -> list[Path]:
         "3dQwarp -plusminus": "qwarp",
         "ffs_blipflip": "ffs_workhard",
     }
-    rows = [_axial_row("ffs corrected\nmean", mean, aff, 0, scale, "gray")]
+    rows = []
     for name, pr in pairs:
-        diff = np.where(mask, np.abs(pr[..., 0] - pr[..., 1]) / scale, np.nan)
+        diff = np.where(mask, 100 * np.abs(pr[..., 0] - pr[..., 1]) / scale, np.nan)
         rr = cons.get(f"updown_r_{keys[name]}")
         label = f"{name}\n|up - down|, r {rr:.3f}" if rr is not None else f"{name}\n|up - down|"
-        rows.append(_axial_row(label, diff, aff, 0, 0.5, "inferno", mask))
-    fields = []
+        rows.append(_axial_row(label, diff, aff, 0, 50, "inferno", mask))
+    body = [render.montage(rows, label_w=LABEL_W),
+            render.colorbar(render.lut("inferno"), 0, 50, "% of brain signal", ticks=(0, 25, 50),
+                            x0=LABEL_W, note="all rows above")]  # fmt: skip
+    field = vol(w / "ffs_workhard/dc_field.nii.gz")
+    lim = nice_limit(float(np.percentile(np.abs(field[mask]), 98)))
+    body.append(_map("field\nffs_blipflip", np.where(mask, field, np.nan), aff, -lim, lim, DIVERGING,
+                     "Hz", mask))  # fmt: skip
     if (w / "topup/field.nii.gz").exists():
-        fields.append(("topup", vol(w / "topup/field.nii.gz")))
-    fields.append(("ffs_blipflip", vol(w / "ffs_workhard/dc_field.nii.gz")))
-    lim = float(np.percentile(np.abs(fields[0][1][mask]), 98)) or 1.0
-    for name, f in fields:
-        rows.append(
-            _axial_row(
-                f"field, {name}\n±{lim:.0f} Hz",
-                np.where(mask, f, np.nan),
-                aff,
-                -lim,
-                lim,
-                DIVERGING,
-                mask,
-            )
-        )
-    body = render.montage(rows, label_w=LABEL_W)
+        d = field - vol(w / "topup/field.nii.gz")
+        body += _differences(d, aff, mask, "field, ffs - topup", lim, "Hz")
+    body = render.vstack(body)
     cap = (
         "A reversed phase-encoding pair at 7T. Each row of differences is one tool's two "
-        "corrected images subtracted (a fraction of the brain's intensity; dark is "
-        "agreement). topup and ffs_blipflip also correct the intensity the distortion "
+        "corrected images subtracted (dark is agreement), on one scale. topup and ffs_blipflip also correct the intensity the distortion "
         "piles up or spreads out; 3dQwarp -plusminus, as afni_proc runs it, aligns the "
         "pair without that, which this judge counts against it."
     )
     return [_finish(item, r, body, out, cap)]
+
+
+TISSUES = ((1, "GM", (235, 104, 52)), (2, "WM", (240, 239, 236)), (3, "CSF", (42, 120, 214)))
+
+
+def paint_labels(base_rgb: np.ndarray, lab: np.ndarray, colours: dict, alpha=0.75) -> np.ndarray:
+    """A slice's integer labels in ``colours`` over its grey anatomy."""
+    out = base_rgb.astype(np.float32)
+    for v in np.unique(lab):
+        if v > 0:
+            m = lab == v
+            out[m] = (1 - alpha) * out[m] + alpha * np.array(colours.get(int(v), (150, 150, 150)))
+    return out.astype(np.uint8)
+
+
+def swatches(entries, note: str = ""):
+    """A key for label colours: ``entries`` is ``[(name, rgb)]``."""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (style.WIDTH, 34), style.SURFACE)
+    d, x, font = ImageDraw.Draw(img), LABEL_W, style.pil_font(12)
+    for name, rgb in entries:
+        d.rectangle((x, 9, x + 16, 23), fill=tuple(rgb))
+        d.text((x + 22, 8), name, font=font, fill=style.INK2)
+        x += 40 + int(d.textlength(name, font=font))
+    if note:
+        d.text((x + 10, 8), note, font=font, fill=style.MUTED)
+    return img
+
+
+def fig_segment(item, r, out: Path) -> list[Path]:
+    """Both tools' tissue labels, the ones the Dice is computed from, and where they differ."""
+    from ..benchmark.checks.segment import hard_labels
+
+    w = Path(r.work)
+    t1, aff = load(w / "ref/t1.nii")
+    t1_r, zooms = to_ras(t1, aff)
+    labs = {}
+    ref_c = [w / f"ref/c{k}t1.nii" for k in (1, 2, 3)]
+    if all(p.exists() for p in ref_c):
+        labs["SPM25"] = hard_labels([load(p)[0] for p in ref_c])
+    labs["ffs_segment"] = hard_labels([load(w / f"ffs/t1_c{k}.nii.gz")[0] for k in (1, 2, 3)])
+    labs = {k: np.rint(to_ras(v, aff)[0]).astype(np.int16) for k, v in labs.items()}
+    brain = labs["ffs_segment"] > 0
+    grid = render.Grid(t1_r, zooms, brain, n_cut=6)
+    lo, hi = render.window(t1_r, brain)
+    colours = {k: c for k, _, c in TISSUES}
+    m = r.metrics.get("reference", {})
+    rows = []
+    for name, lab in labs.items():
+        for plane in ("axial",) if len(labs) > 1 else ("axial", "coronal"):
+            asp = grid.aspect(plane)
+            rows.append((f"{name}\ntissue labels", [
+                render.panel(paint_labels(render.colorize(b, lo, hi), x, colours), asp, 260, smooth=False)
+                for b, x in zip(grid.slices(t1_r, plane), grid.slices(lab, plane), strict=True)
+            ]))  # fmt: skip
+    note = ""
+    if len(labs) > 1:
+        a, b = labs["SPM25"], labs["ffs_segment"]
+        off = (a != b) & ((a > 0) | (b > 0))
+        note = f"disagreement row: ffs's label where the two differ ({100 * off.sum() / ((a > 0) | (b > 0)).sum():.1f}% of the head's tissue)"
+        asp = grid.aspect("axial")
+        dice = "\n".join(f"{n} Dice {m[f'{n.lower()}_dice']:.3f}" for _, n, _ in TISSUES
+                         if m.get(f"{n.lower()}_dice") is not None)  # fmt: skip
+        rows.append((f"disagreement\n{dice}", [
+            render.panel(paint_labels(render.colorize(g, lo, hi * 1.6), x, colours, 1.0), asp, 260, smooth=False)
+            for g, x in zip(grid.slices(t1_r, "axial"), grid.slices(np.where(off, b, 0), "axial"), strict=True)
+        ]))  # fmt: skip
+    body = render.vstack([render.montage(rows, label_w=LABEL_W),
+                          swatches([(n, c) for _, n, c in TISSUES], note)])  # fmt: skip
+    cap = ("Each voxel's most probable tissue from each tool, on the T1w. Dice is the overlap of "
+           "these labels: twice the voxels both call a tissue, over the sum of the two counts.")  # fmt: skip
+    return [_finish(item, r, body, out, cap)]
+
+
+def fig_localacf(item, r, out: Path) -> list[Path]:
+    """The local FWHM map, and how far it is from 3dLocalACF's."""
+    w = Path(r.work)
+    ffs, aff = _vol4(w / "ffs/lacf.nii.gz")
+    ffs = ffs.reshape(*ffs.shape[:3], -1)
+    mask = np.squeeze(load(w / "mask.nii.gz")[0]) > 0
+    fwhm = ffs[..., 3]
+    hi = nice_limit(float(np.percentile(fwhm[mask], 98)))
+    rows = [_map("local FWHM\nffs_util_localstat", np.where(mask, fwhm, np.nan), aff, 0, hi,
+                 "viridis", "mm", mask)]  # fmt: skip
+    if (w / "ref/lacf.nii.gz").exists():
+        ref = _vol4(w / "ref/lacf.nii.gz")[0]
+        ref = ref.reshape(*ref.shape[:3], -1)[..., 3]
+        rows += _differences(fwhm - ref, aff, mask, "FWHM, ffs - 3dLocalACF", 1.0, "mm")
+    cap = "Smoothness estimated in a sphere around every voxel, as the FWHM of a fitted ACF."
+    return [_finish(item, r, render.vstack(rows), out, cap)]
+
+
+# Desikan-Killiany colours as FreeSurfer draws them; DKT31 codes are 1000 (left) / 2000 + these
+DKT_RGB = {1: (25, 100, 40), 2: (125, 100, 160), 3: (100, 25, 0), 5: (220, 20, 100), 6: (220, 20, 10), 7: (180, 220, 140), 8: (220, 60, 220), 9: (180, 40, 120), 10: (140, 20, 140), 11: (20, 30, 140), 12: (35, 75, 50), 13: (225, 140, 140), 14: (200, 35, 75), 15: (160, 100, 50), 16: (20, 220, 60), 17: (60, 220, 60), 18: (220, 180, 140), 19: (20, 100, 50), 20: (220, 60, 20), 21: (120, 100, 60), 22: (220, 20, 20), 23: (220, 180, 220), 24: (60, 20, 220), 25: (160, 140, 180), 26: (80, 20, 140), 27: (75, 50, 125), 28: (20, 220, 160), 29: (20, 180, 140), 30: (140, 220, 220), 31: (80, 160, 20), 32: (100, 0, 100), 33: (70, 20, 170), 34: (150, 150, 200), 35: (255, 192, 32)}  # fmt: skip
 
 
 MNI_ROWS = (  # (folder, label, cohort tool key)
@@ -1037,6 +1187,21 @@ def _label_agreement(paths: list[Path]) -> np.ndarray:
     return np.where(seen > 0, agree / np.maximum(seen, 1), np.nan)
 
 
+def _dkt_names() -> dict[int, str]:
+    return dict(enumerate((
+        "", "bankssts", "caudal ACC", "caudal MFG", "", "cuneus", "entorhinal", "fusiform",
+        "inf. parietal", "inf. temporal", "isthmus cing.", "lat. occipital", "lat. orbitofrontal",
+        "lingual", "med. orbitofrontal", "mid. temporal", "parahippocampal", "paracentral",
+        "pars opercularis", "pars orbitalis", "pars triangularis", "pericalcarine", "postcentral",
+        "post. cingulate", "precentral", "precuneus", "rostral ACC", "rostral MFG",
+        "sup. frontal", "sup. parietal", "sup. temporal", "supramarginal", "frontal pole",
+        "temporal pole", "transv. temporal", "insula")))  # fmt: skip
+
+
+def _chunks(x: list, n: int) -> list[list]:
+    return [x[i : i + n] for i in range(0, len(x), n)]
+
+
 def fig_warp_mni(item, r, out: Path) -> list[Path]:
     """Where the subjects' manual labels land on each other in the template, per tool.
 
@@ -1059,36 +1224,49 @@ def fig_warp_mni(item, r, out: Path) -> list[Path]:
     def label(name: str, key: str) -> str:
         here = coh.get(f"pair_dice_mean_{key}")
         b = bench.get(key)
-        lines = [name] + ([f"pair Dice {here:.3f} here"] if here is not None else [])
-        return "\n".join(lines + ([f"bench {b:.3f}"] if b is not None else []))
+        lines = [name] + ([f"Dice {here:.3f}"] if here is not None else [])
+        if (hd := coh.get(f"pair_hd95_mean_{key}")) is not None:
+            lines.append(f"HD95 {hd:.2f} mm")
+        return "\n".join(lines + ([f"bench Dice {b:.3f}"] if b is not None else []))
 
-    rows = [
-        _axial_row(
-            "MNI152 2009\ntemplate", tv, aff, 0, float(np.percentile(tv[tmask], 99)), "gray", tmask
-        )
-    ]
+    base, zooms = to_ras(tv, aff)
+    grid = render.Grid(base, zooms, to_ras(tmask.astype(np.float32), aff)[0] > 0, n_cut=9)
+    cut = 4  # one coronal slice, large: central, Sylvian and temporal sulci all in view
+    asp = grid.aspect("coronal")
+    grey = render.colorize(
+        grid.slices(base, "coronal")[cut], 0, float(np.percentile(tv[tmask], 99))
+    )
+    colours = {h * 1000 + k: c for h in (1, 2) for k, c in DKT_RGB.items()}
+    codes: set[int] = set()
+
+    def label_row(text: str, paths: list[Path]) -> tuple:
+        sl = []
+        for p in paths:
+            lab = to_ras(np.squeeze(np.asarray(nib_load(p).dataobj, np.float32)), aff)[0]
+            sl.append(np.rint(grid.slices(lab, "coronal")[cut]).astype(np.int32))
+            codes.update(int(v) % 1000 for v in np.unique(sl[-1]) if v > 0)
+        share = to_ras(np.nan_to_num(_label_agreement(paths), nan=-1), aff)[0]
+        share = grid.slices(share, "coronal")[cut]
+        agree = render.colorize(np.where(share < 0, np.nan, 100 * share), 0, 100, "inferno")
+        return text, [render.panel(x, asp, 300, smooth=False)
+                      for x in (*(paint_labels(grey, x, colours) for x in sl), agree)]  # fmt: skip
+
+    rows = []
     aff_paths = [u / "ffs_qwarp/labels_affine_mni.nii.gz" for u in units]
     if all(p.exists() for p in aff_paths):
-        rows.append(
-            _axial_row(
-                "affine only\n(ffs_allineate)",
-                _label_agreement(aff_paths),
-                aff,
-                0,
-                1,
-                "inferno",
-                tmask,
-            )
-        )
-    drawn = []
+        rows.append(label_row("affine only\n(ffs_allineate)", aff_paths))
     for folder, name, key in MNI_ROWS:
         paths = [u / folder / "labels_mni.nii.gz" for u in units]
         if all(p.exists() for p in paths):
-            rows.append(
-                _axial_row(label(name, key), _label_agreement(paths), aff, 0, 1, "inferno", tmask)
-            )
-            drawn.append(key)
-    body = [render.montage(rows, label_w=LABEL_W)]
+            rows.append(label_row(label(name, key), paths))
+    names = _dkt_names()
+    body = [
+        render.montage(rows, label_w=LABEL_W),
+        render.colorbar(render.lut("inferno"), 0, 100, "right column", ticks=(0, 50, 100), x0=LABEL_W,
+                        note="% of subject pairs giving the voxel the same label"),
+        *(swatches([(names[c], DKT_RGB[c]) for c in chunk])
+          for chunk in _chunks([c for c in sorted(codes) if c in names and c in DKT_RGB], 8)),
+    ]  # fmt: skip
 
     tools = [("sswarper", "@SSwarper"), ("ants", "ANTs SyN"), ("formwarp", "ffs_formwarp"),
              ("fireants", "FireANTs SyN"), ("qwarp", "ffs_qwarp"), ("optiwarp_hs", "ffs_optiwarp")]  # fmt: skip
@@ -1138,7 +1316,9 @@ def fig_warp_mni(item, r, out: Path) -> list[Path]:
         "Mindboggle-101 heads, each with its brain extraction and manual DKT31 cortical labels "
         "(Klein & Tourville 2012). The labels follow each subject's warp into the template; "
         "where two subjects' labels coincide is anatomy matched, which the warp's own cost "
-        "never sees. Rows: share of subject pairs labelling each voxel alike. @SSwarper and "
+        "never sees. Columns: each subject's labels in one coronal cut, then how many subject "
+        "pairs agree at each voxel. Dice is label overlap, HD95 the distance (95th percentile) "
+        "between label boundaries, both averaged over labels and pairs. @SSwarper and "
         "ANTs take 1.5-2 h and ~20 min a subject on 6 cores, so their times and scores are "
         "the bench's; everything else ran here."
     )
@@ -1158,6 +1338,8 @@ def _vol4(path: Path) -> tuple[np.ndarray, np.ndarray]:
 
 MAKERS = {
     "generic": fig_generic,
+    "segment": fig_segment,
+    "localacf": fig_localacf,
     "moco": fig_moco,
     "allineate": fig_allineate,
     "locomoco": fig_locomoco,
