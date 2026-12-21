@@ -20,7 +20,12 @@ from tqdm.auto import tqdm
 from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.design.builder import legendre_polynomials
 from fastfuncstuff.design.matrices import build_task_design
-from fastfuncstuff.memory import bytes_per_voxel_glm, estimate_chunk_size, make_vram_debugger
+from fastfuncstuff.memory import (
+    bytes_per_voxel_glm,
+    estimate_chunk_size,
+    make_vram_debugger,
+    map_voxels,
+)
 from fastfuncstuff.utils import (
     cpu_if_mps,
     get_device,
@@ -994,14 +999,19 @@ def fit_glm(
         chunk_data = chunk_data_cpu if preload_data_to_device else chunk_data_cpu.to(device)
 
         # Fit this chunk using pre-factored Cholesky (avoids re-factorizing design per chunk)
-        betas_dev, r2_dev, ss_residual_dev, residuals_dev, predicted_dev = fit_glm_chunk(
-            chunk_data,
-            design_concat,
-            want_residuals,
-            want_predicted,
-            cholesky_L=L,
-            pinv_design=pinv_design,
+        betas_dev, r2_dev, ss_residual_dev, residuals_dev, predicted_dev = map_voxels(
+            lambda part, chunk=chunk_data: fit_glm_chunk(
+                chunk[part],
+                design_concat,
+                want_residuals,
+                want_predicted,
+                cholesky_L=L,
+                pinv_design=pinv_design,
+            ),
+            chunk_data.shape[0],
+            device,
         )
+        assert betas_dev is not None and r2_dev is not None and ss_residual_dev is not None
 
         # Extract only task regressors (ignore nuisance)
         betas_task_dev = betas_dev[:, task_beta_indices]

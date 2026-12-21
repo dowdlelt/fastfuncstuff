@@ -44,6 +44,7 @@ from fastfuncstuff.memory import (
     nordic_llr_gpu_budget,
     nordic_llr_host_batch,
     plan_nordic_llr_memory,
+    retry_smaller,
 )
 from fastfuncstuff.utils import linalg_device, std_any, zero_non_finite_
 
@@ -378,7 +379,7 @@ def _apply_temporal_phase_correction(
             mask = mask & (torch.abs(data_z) > sqrt2)
         result_z = torch.where(mask, data_z, dd_z)
         # Write back — handles both GPU and CPU dd_phase
-        dd_phase[:, :, z, :] = result_z.to(dd_phase.device, non_blocking=True)
+        dd_phase[:, :, z, :] = result_z.to(dd_phase.device)
         del dd_z, safe_dd, phase_diff, mask, result_z
     return dd_phase
 
@@ -400,7 +401,7 @@ def _normalize_dd_phase_inplace(dd_phase: torch.Tensor, dev: torch.device) -> No
     for z in range(nz):
         dd_z = dd_phase[:, :, z, :].to(dev, non_blocking=True)
         u_z = _unit_phasor_neg(dd_z)
-        dd_phase[:, :, z, :] = u_z.to(src_dev, non_blocking=True)
+        dd_phase[:, :, z, :] = u_z.to(src_dev)
         del dd_z, u_z
 
 
@@ -2712,21 +2713,33 @@ def _llr_main_pass(
             dev,
         )
 
-    denoised, llr_stats = _llr_denoise(
-        KSP2,
-        kernel_size=kernel_pca,
-        patch_overlap=max(1, cfg.patch_overlap),
-        threshold_mode=prepped.threshold_mode,
-        threshold_value=prepped.threshold_value,
-        verbose=cfg.verbose,
-        svd_batch_size=svd_batch_size,
-        decomp_method=cfg.decomp_method,
-        device=dev,
-        retain_dof=cfg.retain_dof,
-        task_frames=task_frames,
-        task_k_design=task_k_design,
-        task_fdr_q=cfg.task_fdr_q,
+    held = [KSP2]  # one reference, so that offloading it below frees it
+    del KSP2
+
+    def _offload() -> None:
+        held[0] = held[0].cpu()
+
+    denoised, llr_stats = retry_smaller(
+        lambda batch: _llr_denoise(
+            held[0],
+            kernel_size=kernel_pca,
+            patch_overlap=max(1, cfg.patch_overlap),
+            threshold_mode=prepped.threshold_mode,
+            threshold_value=prepped.threshold_value,
+            verbose=cfg.verbose,
+            svd_batch_size=batch,
+            decomp_method=cfg.decomp_method,
+            device=dev,
+            retain_dof=cfg.retain_dof,
+            task_frames=task_frames,
+            task_k_design=task_k_design,
+            task_fdr_q=cfg.task_fdr_q,
+        ),
+        svd_batch_size,
+        dev,
+        before_retry=_offload,
     )
+    KSP2 = held.pop()
 
     residual: torch.Tensor | None = None
     if cfg.save_residual_map or cfg.save_task_loss:
@@ -2886,19 +2899,29 @@ def run_nordic_multiecho(
                   + ("" if fits else " (WARNING: even one patch overruns the RAM budget)"))  # fmt: skip
 
     # 4. Joint multi-echo LLR with cross-echo rescue.
-    results = _llr_denoise_multiecho(
-        data_echoes,
-        kernel_size=prepped[0].kernel_pca,
-        patch_overlap=max(1, cfg.patch_overlap),
-        threshold_mode=prepped[0].threshold_mode,
-        threshold_values=[p.threshold_value for p in prepped],
-        rescue=cfg.rescue,
-        rescue_band=cfg.rescue_band,
-        rescue_alpha=cfg.rescue_alpha,
-        verbose=cfg.verbose,
-        svd_batch_size=svd_batch_size,
-        device=dev,
-        retain_dof=cfg.retain_dof,
+    def _offload_echoes() -> None:
+        for e, p in enumerate(prepped):
+            p.ksp2 = None
+            data_echoes[e] = data_echoes[e].cpu()
+
+    results = retry_smaller(
+        lambda batch: _llr_denoise_multiecho(
+            data_echoes,
+            kernel_size=prepped[0].kernel_pca,
+            patch_overlap=max(1, cfg.patch_overlap),
+            threshold_mode=prepped[0].threshold_mode,
+            threshold_values=[p.threshold_value for p in prepped],
+            rescue=cfg.rescue,
+            rescue_band=cfg.rescue_band,
+            rescue_alpha=cfg.rescue_alpha,
+            verbose=cfg.verbose,
+            svd_batch_size=batch,
+            device=dev,
+            retain_dof=cfg.retain_dof,
+        ),
+        svd_batch_size,
+        dev,
+        before_retry=_offload_echoes,
     )
     # Per-echo residual = original − denoised, computed before the echo data is
     # freed. Each residual goes through the same inverse transforms as the
@@ -2913,7 +2936,7 @@ def run_nordic_multiecho(
             # CPU this keeps E residual volumes off the GPU (the cross-echo QC and
             # _finalize_echo both follow the residual's device).
             residuals[e] = data_echoes[e] - denoised_e.to(data_echoes[e].device)
-    del data_echoes
+    data_echoes.clear()
     for p in prepped:
         p.ksp2 = None
     if dev.type == "cuda":

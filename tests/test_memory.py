@@ -90,7 +90,7 @@ def test_nonlinear_memory_models_scale_and_order_engines():
     syn = estimate_nonlinear_memory_bytes(shape, "formwarp")
     qwarp = estimate_nonlinear_memory_bytes(shape, "qwarp")
     assert opti < syn < qwarp
-    assert opti < estimate_nonlinear_memory_bytes(shape, "optiwarp_gradient") < syn
+    assert opti < syn
     assert estimate_nonlinear_memory_bytes((128, 64, 64), "optiwarp") == 2 * opti
     assert estimate_nonlinear_memory_bytes(shape, "qwarp", n_sources=3) > qwarp
 
@@ -809,7 +809,7 @@ class TestReservedAndAllocated:
 class TestGlmPlannerHelpers:
     """Planners that replaced hand-rolled sizing in glm/arma.py and glm/ridge.py."""
 
-    def test_arma_gls_shrinks_to_budget_and_floors_at_100(self):
+    def test_arma_gls_shrinks_to_budget_below_its_floor_too(self):
         from fastfuncstuff.glm.arma import check_cuda_memory_before_batch
         from fastfuncstuff.memory import bytes_per_voxel_arma_gls
 
@@ -819,7 +819,7 @@ class TestGlmPlannerHelpers:
             assert check_cuda_memory_before_batch(20000, 200, 10, cpu) == 5000
             assert check_cuda_memory_before_batch(3000, 200, 10, cpu) == 3000
         with patch("fastfuncstuff.memory.get_available_memory", return_value=bpv * 10):
-            assert check_cuda_memory_before_batch(20000, 200, 10, cpu) == 100
+            assert check_cuda_memory_before_batch(20000, 200, 10, cpu) == 10
 
     def test_slicetime_row_chunk_matches_its_old_local_model(self):
         """_row_chunk moved onto the planner; sizes must not move with it."""
@@ -967,3 +967,67 @@ def test_nordic_host_batch_fits_long_runs_into_the_ram_budget():
     assert nordic_llr_host_batch(shape, kernel, 512, 8, 4 * gb) == (1, False)
     small = (64, 64, 30, 200)  # a short run fits untouched
     assert nordic_llr_host_batch(small, (11, 11, 11), 512, 8, 64 * gb) == (512, True)
+
+
+def test_the_chunk_floor_never_outgrows_the_memory(monkeypatch):
+    """1000 voxels was the floor whatever they cost: long runs on a small card were handed a
+    chunk that could not fit."""
+    import fastfuncstuff.memory as M
+
+    free = 2 * 1024**3
+    monkeypatch.setattr(
+        M, "get_available_memory", lambda d, safety_factor=0.5, **k: int(free * safety_factor)
+    )
+    big = 4 * 1024**2  # bytes per voxel: 1000 of them are 4 GB
+    n = M._bounded_chunk(int(free * 0.5) // big, 1000, 90000, big, torch.device("cpu"))
+    assert 1 <= n * big <= free
+    assert M._bounded_chunk(400, 1000, 90000, 1024, torch.device("cpu")) == 1000  # it fits
+
+
+def test_map_voxels_halves_until_it_fits_and_keeps_the_order():
+    from fastfuncstuff.memory import map_voxels
+
+    x = torch.arange(1000.0)
+    calls = []
+
+    def fit(part):
+        calls.append(part)
+        if part.stop - part.start > 300:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return x[part] * 2, None
+
+    y, none = map_voxels(fit, 1000, torch.device("cpu"))
+    assert torch.equal(y, x * 2) and none is None
+    assert len(calls) == 7  # 1000, two of 500, four of 250
+
+
+def test_map_voxels_lets_other_errors_and_hopeless_ones_through():
+    from fastfuncstuff.memory import map_voxels
+
+    def wrong(part):
+        raise ValueError("shape")
+
+    def never(part):
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    with pytest.raises(ValueError, match="shape"):
+        map_voxels(wrong, 8, torch.device("cpu"))
+    with pytest.raises(torch.OutOfMemoryError):
+        map_voxels(never, 8, torch.device("cpu"))
+
+
+def test_retry_smaller_restarts_with_half_the_batch():
+    from fastfuncstuff.memory import retry_smaller
+
+    tried, freed = [], []
+
+    def fn(batch):
+        tried.append(batch)
+        if batch > 3:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return "done"
+
+    got = retry_smaller(fn, 12, torch.device("cpu"), before_retry=lambda: freed.append(1))
+    assert got == "done" and tried == [12, 6, 3] and len(freed) == 2
+    with pytest.raises(torch.OutOfMemoryError):
+        retry_smaller(lambda b: fn(99), 4, torch.device("cpu"))

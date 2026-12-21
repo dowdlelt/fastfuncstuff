@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -1514,22 +1515,13 @@ def estimate_nonlinear_memory_bytes(
     spatial neighbourhood and the complete deformation field.
     """
     voxels = int(shape[0] * shape[1] * shape[2])
+    # formwarp and optiwarp: what the allocator reserves, in volumes, constant to 5% from
+    # 96x112x96 to 240x256x240 (2026-12-21): formwarp cc 120-130, lpa 153-168; optiwarp
+    # demons 84-90, hs 78-82, lk and gradient 95-101. About 0.8 of it is live tensors.
     if engine == "formwarp":
-        # Images/weights, four forward/inverse 3-channel fields, best snapshots,
-        # autograd leaves/gradients, warped midpoints, and backend convolution
-        # workspaces. Measured at 193x229x193 on CUDA: packed LPA peaked at 5.82
-        # GiB (183 equivalents) and box CC at 7.66 GiB (241 equivalents). Model
-        # the larger branch with a small margin; tensor-live counts alone badly
-        # underpredict the allocator peak because they omit backend workspaces.
-        volume_equivalents = 250
+        volume_equivalents = 165
     elif engine in ("optiwarp", "optiwarp_gradient"):
-        # Images/weights, forward/best/update fields, gradients, composition,
-        # Jacobian and smoothing scratch. LK is the largest force model.
-        # Gradient flow also holds Hessians, four-channel normal equations and
-        # normalized cofactors. Reserve room for convolution/allocator scratch.
-        # The 193x229x193 gradient-flow CLI peaked at 5.95 GiB allocated on CUDA,
-        # including final interpolation. 220 equivalents provide a margin.
-        volume_equivalents = 220 if engine == "optiwarp_gradient" else 28
+        volume_equivalents = 100
     elif engine == "qwarp":
         # Images/weights/warps plus the full-volume level-0 basis, coordinate,
         # interpolation, correlation, and Jacobian working sets. Measured peaks on
@@ -1596,9 +1588,10 @@ def plan_nonlinear_memory(
     *,
     n_sources: int = 1,
 ) -> tuple[int, int]:
-    """Return ``(predicted_peak, safe_available)`` for nonlinear registration."""
+    """Return ``(predicted_peak, available)`` for nonlinear registration. The predictions are
+    of the allocator's peak, so nearly all of the free memory counts as available."""
     predicted = estimate_nonlinear_memory_bytes(shape, engine, n_sources=n_sources)
-    available = get_available_memory(device, empty_cache=False)
+    available = get_available_memory(device, safety_factor=0.95, empty_cache=False)
     return predicted, available
 
 
@@ -1827,6 +1820,80 @@ def nordic_fits_on_gpu(device: torch.device, n_bytes: int) -> bool:
     if device.type != "cuda":
         return True
     return n_bytes <= _nordic_budget_from_free(get_available_memory(device, safety_factor=1.0))
+
+
+def _bounded_chunk(
+    fitted: int, floor: int, ceiling: int, bytes_per_voxel: float, device: torch.device
+) -> int:
+    """``fitted`` between ``floor`` and ``ceiling``. The floor keeps chunks worth their
+    overhead: it may use up the safety margin, never outgrow the memory itself."""
+    if bytes_per_voxel > 0 and fitted < floor:
+        free = get_available_memory(device, safety_factor=0.9, empty_cache=False)
+        floor = max(1, min(floor, int(free // bytes_per_voxel)))
+    return max(floor, min(fitted, ceiling))
+
+
+def is_out_of_memory(exc: BaseException) -> bool:
+    """Whether ``exc`` is an accelerator (or host) allocation that failed."""
+    return isinstance(exc, (torch.OutOfMemoryError, MemoryError)) or (
+        isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+    )
+
+
+def map_voxels(
+    fn: Callable[[slice], tuple[torch.Tensor | None, ...]], n: int, device: torch.device
+) -> tuple[torch.Tensor | None, ...]:
+    """``fn(slice(0, n))``, and when that runs out of memory, ``fn`` on halves, their results
+    joined along dim 0 (None stays None).
+
+    For a chunk whose size came from an estimate: a wrong one then costs a retry, not the
+    run. ``fn`` must depend on its slice alone, so that a repeat is harmless, and each voxel's
+    result must not depend on the others'."""
+
+    def run(lo: int, hi: int) -> list[tuple[torch.Tensor | None, ...]]:
+        try:
+            return [fn(slice(lo, hi))]
+        except Exception as exc:
+            if not is_out_of_memory(exc) or hi - lo < 2:
+                raise
+        # Outside the except block: the traceback holds the failed attempt's tensors.
+        empty_device_cache(device)
+        mid = (lo + hi) // 2
+        return run(lo, mid) + run(mid, hi)
+
+    parts = run(0, n)
+    if len(parts) == 1:
+        return parts[0]
+    joined: list[torch.Tensor | None] = []
+    for column in zip(*parts, strict=True):
+        tensors = [t for t in column if t is not None]
+        joined.append(torch.cat(tensors) if tensors else None)
+    return tuple(joined)
+
+
+def retry_smaller[T](
+    fn: Callable[[int], T],
+    batch: int,
+    device: torch.device,
+    before_retry: Callable[[], None] | None = None,
+) -> T:
+    """``fn(batch)``, with half the batch each time it runs out of memory.
+
+    For a pass that accumulates into its own buffers, which :func:`map_voxels` cannot split:
+    ``fn`` starts over, so it must leave its inputs as they were. ``before_retry`` may free
+    something first."""
+    while True:
+        try:
+            return fn(batch)
+        except Exception as exc:
+            if not is_out_of_memory(exc) or batch < 2:
+                raise
+        # Outside the except block: the traceback holds the failed attempt's tensors.
+        if before_retry is not None:
+            before_retry()
+        empty_device_cache(device)
+        batch //= 2
+        print(f"  Out of memory on {device}: starting this pass again, {batch} at a time")
 
 
 def dyn_chunk_estimator(
@@ -2078,8 +2145,9 @@ def dyn_chunk_estimator(
     else:
         estimated_chunk = max_chunk_size
 
-    # Apply bounds
-    chunk_size = max(min_chunk_size, min(estimated_chunk, max_chunk_size))
+    chunk_size = _bounded_chunk(
+        estimated_chunk, min_chunk_size, max_chunk_size, bytes_per_voxel, device
+    )
 
     # Sanity check: don't exceed total voxels
     chunk_size = min(chunk_size, n_voxels)
@@ -2332,8 +2400,9 @@ def estimate_chunk_size(
     else:
         estimated_chunk = max_chunk_size
 
-    # Apply bounds
-    chunk_size = max(min_chunk_size, min(estimated_chunk, max_chunk_size))
+    chunk_size = _bounded_chunk(
+        estimated_chunk, min_chunk_size, max_chunk_size, bytes_per_voxel, device
+    )
 
     # Sanity check: don't exceed total voxels
     chunk_size = min(chunk_size, n_voxels)

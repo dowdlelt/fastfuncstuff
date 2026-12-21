@@ -1506,3 +1506,26 @@ def test_llr_partial_eigensolve_matches_full(monkeypatch, mode):
         torch.testing.assert_close(
             getattr(st_sub, name), getattr(st_full, name), rtol=1e-4, atol=1e-4, msg=name
         )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_phase_filter_kept_on_the_host_gives_the_same_series(monkeypatch):
+    """A series too big for the card keeps its phase filter in host RAM. Its unit phasors came
+    back with a non-blocking copy that was read before it landed, so the run was filtered with
+    garbage, silently and differently each time."""
+    from fastfuncstuff.denoise import nordic as N
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(48, 48, 24, 300, dtype=torch.complex64, device="cuda", generator=g) + 3
+
+    def filtered(fits):
+        monkeypatch.setattr(N, "nordic_fits_on_gpu", lambda *a: fits)
+        data = x.clone()
+        dd = _compute_dd_phase(data, 10, False)
+        assert dd.device.type == ("cuda" if fits else "cpu")
+        N._normalize_dd_phase_inplace(dd, data.device)
+        N._dd_phase_multiply_inplace(data, dd, is_unit=True)
+        return data
+
+    torch.testing.assert_close(filtered(False), filtered(True), rtol=0, atol=1e-6)
