@@ -25,13 +25,11 @@ ARMA/REML noise model, which should drop the rows (ffs_reml ``-censor``).
 from __future__ import annotations
 
 import math
-import time
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff._compile import safe_compile
 
 if TYPE_CHECKING:
     import torch
@@ -217,60 +215,29 @@ def _ipm_step_bound(v: torch.Tensor, dv: torch.Tensor) -> torch.Tensor:
     return f.amin(dim=0)
 
 
-def _normal_solve(
-    X: torch.Tensor, q: torch.Tensor, rhs: torch.Tensor, unrolled: bool = False
-) -> torch.Tensor:
-    """``(X' diag(q_v) X) d_v = X' rhs_v`` for every column v.
-
-    Eager, one batched LAPACK solve. ``unrolled`` (for the compiled step) does
-    the per-voxel Cholesky as elementwise ops over (V,) rows -- p is polort + 1,
-    2-4 -- so the whole interior-point step is one fusable graph; it is ~30%
-    slower than LAPACK eagerly. A singular voxel must not fail the run (one did,
-    on a real one): LAPACK falls back to the minimum-norm step, the unrolled
-    form gives non-finite entries that ``l1_detrend`` stops on.
-    """
+def _normal_solve(X: torch.Tensor, q: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    """``(X' diag(q_v) X) d_v = X' rhs_v`` for every column v, one batched LAPACK solve. A
+    singular voxel must not fail the run (one did, on a real one): it takes the
+    minimum-norm step."""
     import torch
 
-    if not unrolled:
-        p = X.shape[1]
-        XX = (X[:, :, None] * X[:, None, :]).reshape(-1, p * p)
-        a, b = (q.T @ XX).reshape(-1, p, p), rhs.T @ X
-        try:
-            return plinalg.solve(a, b).T  # (p, V)
-        except torch.linalg.LinAlgError:
-            return (plinalg.pinv(a) @ b.unsqueeze(-1)).squeeze(-1).T
     p = X.shape[1]
-    A = [[(q * (X[:, i : i + 1] * X[:, j : j + 1])).sum(0) for j in range(i + 1)] for i in range(p)]
-    L: list[list] = [[None] * p for _ in range(p)]
-    for i in range(p):
-        for j in range(i + 1):
-            acc = A[i][j]
-            for k in range(j):
-                acc = acc - L[i][k] * L[j][k]
-            L[i][j] = acc.sqrt() if i == j else acc / L[j][j]
-    fwd: list = []
-    for i in range(p):
-        acc = (rhs * X[:, i : i + 1]).sum(0)
-        for k in range(i):
-            acc = acc - L[i][k] * fwd[k]
-        fwd.append(acc / L[i][i])
-    out: list = [None] * p
-    for i in reversed(range(p)):
-        acc = fwd[i]
-        for k in range(i + 1, p):
-            acc = acc - L[k][i] * out[k]
-        out[i] = acc / L[i][i]
-    return torch.stack(out)  # (p, V)
+    XX = (X[:, :, None] * X[:, None, :]).reshape(-1, p * p)
+    a, b = (q.T @ XX).reshape(-1, p, p), rhs.T @ X
+    try:
+        return plinalg.solve(a, b).T  # (p, V)
+    except torch.linalg.LinAlgError:
+        return (plinalg.pinv(a) @ b.unsqueeze(-1)).squeeze(-1).T
 
 
-def _ipm_step(X, c, x, s, yd, z, w, beta: float, n: float, unrolled: bool = False):
+def _ipm_step(X, x, s, yd, z, w, beta: float, n: float):
     """One Frisch-Newton predictor-corrector step for every column (lp.fnm)."""
     import torch
 
     q = 1.0 / (z / x + w / s)
     r = z - w
     rhs = q * r
-    dy = _normal_solve(X, q, rhs, unrolled)
+    dy = _normal_solve(X, q, rhs)
     dx = q * (X @ dy - r)
     ds = -dx
     dz = -z * (dx / x + 1.0)
@@ -287,7 +254,7 @@ def _ipm_step(X, c, x, s, yd, z, w, beta: float, n: float, unrolled: bool = Fals
     xinv = 1.0 / x
     sinv = 1.0 / s
     xi = mu * (xinv - sinv)
-    dy_c = _normal_solve(X, q, rhs + q * (dxdz - dsdw - xi), unrolled)
+    dy_c = _normal_solve(X, q, rhs + q * (dxdz - dsdw - xi))
     dx_c = q * (X @ dy_c + xi - r - dxdz + dsdw)
     ds_c = -dx_c
     dz_c = mu * xinv - z - xinv * z * dx_c - dxdz
@@ -305,25 +272,11 @@ def _ipm_step(X, c, x, s, yd, z, w, beta: float, n: float, unrolled: bool = Fals
     return x + fp * dx, s + fp * ds, yd + fd * dy, w + fd * dw, z + fd * dz
 
 
-def _ipm_step_unrolled(X, c, x, s, yd, z, w, beta: float, n: float):
-    return _ipm_step(X, c, x, s, yd, z, w, beta, n, True)
-
-
-# Each step is ~170 elementwise passes over a (T, chunk) block, so eager torch
-# is memory-bound and barely threads. Fused, a 1024-voxel chunk took 30 ms
-# against 115 ms on six threads, with identical outlier counts. Compiling costs
-# ~12 s per process (dynamo re-traces; ~30 s the first time on a machine), so
-# outlier_counts asks for it only when the job is big enough to repay it.
-_ipm_step_fused = safe_compile(_ipm_step_unrolled, dynamic=True)
-_FUSE_MIN_SECONDS = 30.0
-
-
 def l1_detrend(
     y: torch.Tensor,
     basis: torch.Tensor,
     max_iter: int = 30,
     rtol: float = 1e-10,
-    fused: bool = False,
 ) -> torch.Tensor:
     """Residuals of a per-column L1 (least absolute deviation) fit, batched.
 
@@ -333,11 +286,26 @@ def l1_detrend(
     iterations), and snapping it onto a vertex stalls on a suboptimal one. This
     is the Frisch-Newton interior point (Portnoy & Koenker 1997; quantreg's
     ``rq.fit.fnb``) on the dual LP at tau = 0.5, every voxel at once: each Newton
-    step is one p x p solve per voxel, and it reaches the optimum in ~20 steps.
+    step is one p x p solve per voxel, and it reaches the optimum in ~20 steps. On the CPU
+    the same iteration runs voxel by voxel (``l1_cpu``), 13x faster than batched.
     """
     import torch
 
-    T, p = basis.shape
+    if y.device.type == "cpu" and y.dtype == torch.float64:
+        from .l1_cpu import l1_residuals
+
+        X = basis.to(dtype=y.dtype)
+        start = plinalg.lstsq(X, -y).solution
+        return torch.from_numpy(l1_residuals(y.numpy(), X.numpy(), start.numpy(), max_iter, rtol))
+    return _l1_detrend_batched(y, basis, max_iter, rtol)
+
+
+def _l1_detrend_batched(
+    y: torch.Tensor, basis: torch.Tensor, max_iter: int, rtol: float
+) -> torch.Tensor:
+    import torch
+
+    T, _ = basis.shape
     X = basis.to(dtype=y.dtype)
     beta = 0.99995
     n = float(T)
@@ -373,8 +341,7 @@ def l1_detrend(
                 w[:, keep],
                 tol[keep],
             )
-        step = _ipm_step_fused if fused else _ipm_step
-        nx, ns, nyd, nw, nz = step(X, c, x, s, yd, z, w, beta, n)
+        nx, ns, nyd, nw, nz = _ipm_step(X, x, s, yd, z, w, beta, n)
         # A voxel whose Newton matrix went singular (one did, on a real run,
         # and the batched solve then failed the whole pipeline) stops at its
         # last finite iterate, which is already close to the optimum.
@@ -423,24 +390,20 @@ def outlier_counts(
         construct_polynomial_matrix(T, polort, device=device, dtype=dtype) if polort > 0 else None
     )
     if chunk_size is None:
-        # The CPU loop is memory-bound: chunks that stay cache-resident ran 6x
-        # faster than one 31k-voxel block (1024 measured best of 256..32768).
+        # The CPU holds each voxel's solve in cache whatever the chunk; the medians after it
+        # are the passes over a whole block.
         chunk_size = estimate_chunk_size(
             V,
             T,
             polort + 1,
             device,
             operation="l1_detrend",
-            max_chunk_size=1024 if device.type == "cpu" else None,
+            max_chunk_size=16384 if device.type == "cpu" else None,
         )
 
     counts = torch.zeros(T, dtype=torch.int64, device=device)
     starts = range(0, V, chunk_size)
-    fused = False
-    for i, s in enumerate(
-        tqdm(starts, desc="outliers", leave=True, disable=not progress or len(starts) < 2)
-    ):
-        t0 = time.perf_counter()
+    for s in tqdm(starts, desc="outliers", leave=True, disable=not progress or len(starts) < 2):
         y = series[:, s : s + chunk_size].to(device=device).to(dtype)
         # A non-finite voxel would not just lose its own count: LAPACK scales
         # the whole least-squares right-hand side by its largest entry, so one
@@ -452,14 +415,11 @@ def outlier_counts(
         if basis is None:
             r = y - afni_median(y, dim=0)
         else:
-            r = l1_detrend(y, basis, fused=fused)
+            r = l1_detrend(y, basis)
         mad = afni_median(r.abs(), dim=0)
         top = alpha * mad
         out = (r.abs() > top) & (mad > 0)
         counts += out.sum(dim=1)
-        if i == 1 and basis is not None and device.type == "cpu":
-            # Chunk 0 carries first-call warm-up; project from chunk 1.
-            fused = (time.perf_counter() - t0) * (len(starts) - 2) > _FUSE_MIN_SECONDS
     return counts
 
 

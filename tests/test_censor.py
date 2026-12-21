@@ -102,47 +102,47 @@ def _l1_case():
     return X, torch.from_numpy(rng.standard_t(1.5, size=(T, V)))
 
 
-def test_unrolled_step_reaches_the_same_optimum(monkeypatch):
-    # The compiled path's elementwise Cholesky, run eagerly (compiling here
-    # would cost the suite ~30 s): same L1 objective as the LAPACK path.
+def test_voxelwise_and_batched_solvers_reach_the_same_optimum():
     X, Y = _l1_case()
-    want = C.l1_detrend(Y, X)
-    monkeypatch.setattr(C, "_ipm_step_fused", C._ipm_step_unrolled)
-    got = C.l1_detrend(Y, X, fused=True)
-    np.testing.assert_allclose(got.abs().sum(0), want.abs().sum(0), rtol=1e-10)
+    Y[:, 2] = 0.0  # a flat voxel has nothing to fit
+    got, want = C.l1_detrend(Y, X), C._l1_detrend_batched(Y, X, 30, 1e-10)
+    assert torch.isfinite(got).all()
+    np.testing.assert_allclose(got.abs().sum(0), want.abs().sum(0), rtol=1e-9, atol=1e-9)
 
 
 def test_lapack_solve_survives_a_singular_matrix(monkeypatch):
     # A singular per-voxel solve once failed a whole autoproc run.
     X, Y = _l1_case()
-    want = C.l1_detrend(Y, X)
+    want = C._l1_detrend_batched(Y, X, 30, 1e-10)
 
     def singular(*a, **k):
         raise torch.linalg.LinAlgError("torch.linalg.solve: (Batch element 3): singular")
 
     monkeypatch.setattr(C.plinalg, "solve", singular)
-    got = C.l1_detrend(Y, X)
+    got = C._l1_detrend_batched(Y, X, 30, 1e-10)
     np.testing.assert_allclose(got.abs().sum(0), want.abs().sum(0), rtol=1e-8)
 
 
 def test_a_non_finite_step_stops_only_that_voxel(monkeypatch):
-    # The unrolled solve gives NaN where LAPACK would raise. Voxel 3's second
+    # Voxel 3's second
     # step goes non-finite: it stops near its optimum, the others don't notice.
     X, Y = _l1_case()
     V = Y.shape[1]
-    want = C.l1_detrend(Y, X)
+    want = C._l1_detrend_batched(Y, X, 30, 1e-10)
     calls = []
 
-    def nan_once(X, c, *rest):
-        out = list(C._ipm_step(X, c, *rest))
-        calls.append(c.shape[1])
-        if len(calls) == 2 and c.shape[1] == V:
+    real = C._ipm_step
+
+    def nan_once(X, x, *rest):
+        out = list(real(X, x, *rest))
+        calls.append(x.shape[1])
+        if len(calls) == 2 and x.shape[1] == V:
             out[2] = out[2].clone()
             out[2][:, 3] = float("nan")
         return tuple(out)
 
-    monkeypatch.setattr(C, "_ipm_step_fused", nan_once)
-    got = C.l1_detrend(Y, X, fused=True)
+    monkeypatch.setattr(C, "_ipm_step", nan_once)
+    got = C._l1_detrend_batched(Y, X, 30, 1e-10)
     assert calls[1] == V  # the NaN really went in
     assert torch.isfinite(got).all()
     others = [v for v in range(V) if v != 3]

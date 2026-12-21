@@ -93,7 +93,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_localstat": "2.1.1",  # 2.1: -global_signal check (report default, opt-in remove); 2.1.1: -stat ACF on the CPU on a Mac
     "ffs_util_mp2rage_denoise": "1.0.0",
     "ffs_util_noiseceiling": "1.0.0",
-    "ffs_util_outcount": "1.0.0",
+    "ffs_util_outcount": "1.0.1",  # 1.0.1: CPU fit solved voxel by voxel (57-130 -> 15 s on a 7T run, same counts)
     "ffs_util_pcwarp": "1.0.0",
     "ffs_util_physio2bids": "1.0.0",
     "ffs_util_presurf": "1.1.0",  # 1.1: -tpm defaults to the configured one
