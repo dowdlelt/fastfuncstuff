@@ -110,9 +110,13 @@ def parity_table(data: dict) -> pd.DataFrame:
             if d.empty:
                 continue
             bad = R.failures(d, m)
-            who = _short(spec.timing.get("ffs"))
-            if spec.timing.get("ref"):
-                who += f" vs {_short(spec.timing['ref'])}"
+            # a check may name its sides by arm (ref_clustsim, ffs_clustsim)
+            side = {p: spec.timing.get(p) or next(
+                (v for k, v in spec.timing.items() if k.startswith(p + "_")), None)
+                for p in ("ffs", "ref")}  # fmt: skip
+            who = _short(side["ffs"]) or check
+            if side["ref"]:
+                who += f" vs {_short(side['ref'])}"
             rule = "" if m.kind == "rate" else f" {'≤' if m.better == 'lower' else '≥'} {m.line:g}"
             rows.append({
                 "check": check, "label": f"{who}: {m.label}{rule}", "n": len(d),
@@ -283,7 +287,10 @@ def fig_variety(acq: pd.DataFrame, cnt: pd.DataFrame, out: Path, stem: str) -> s
     from matplotlib.ticker import FuncFormatter
 
     fig, (ax_a, ax_b, ax_c) = plt.subplots(
-        1, 3, figsize=(10.4, 3.5), gridspec_kw={"width_ratios": [1.15, 1.0, 1.05], "wspace": 0.42}
+        1,
+        3,
+        figsize=(10.4, max(3.5, 0.2 * len(cnt) + 0.6)),
+        gridspec_kw={"width_ratios": [1.15, 1.0, 1.05], "wspace": 0.42},
     )
     marks = {"2D EPI": "o", "multi-echo": "s", "3D EPI": "^"}
     for (field, kind), g in acq.groupby([acq.field.fillna("?"), "kind"]):  # ty: ignore[not-iterable]
@@ -329,12 +336,10 @@ def fig_variety(acq: pd.DataFrame, cnt: pd.DataFrame, out: Path, stem: str) -> s
             color=INK2,
         )
     ax_c.set_yticks(y, cnt.check, fontsize=9.5)
-    ax_c.set(
-        xscale="log", xlim=(XMIN_C, cnt.units.max() * 6), xlabel="units scored on current code"
-    )
+    ax_c.set(xscale="log", xlim=(XMIN_C, cnt.units.max() * 6), xlabel="units scored")
     ax_c.legend(handles=[Patch(color=c, label=GRADE_LABEL[g]) for g, c in GRADE.items()]
                 + ([Patch(color=UNSCORED, label="no pass line")] if cnt.unscored.any() else []),
-                loc="lower right", fontsize=8.5, handlelength=1.0)  # fmt: skip
+                loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=2, fontsize=8.5, handlelength=1.0)  # fmt: skip
     R._grid(ax_c, "x")
     _bold(ax_c, "c", "Units tested, per check")
     R._save(fig, out, stem, acq)
@@ -348,9 +353,13 @@ def fig_agreement(par: pd.DataFrame, jud: pd.DataFrame, out: Path, stem: str) ->
 
     par = par.sort_values("share")
     jud = jud.assign(score=jud.win - jud.loss).sort_values("score")
+    lab_a = [R._wrap(s, 52) for s in par.label]
+    lab_b = [R._wrap(s, 38) for s in jud.label]
+    # a row is as tall as its panel's tallest label (9 pt lines), or neighbours overprint
+    rows = max((max(s.count("\n") + 1 for s in t) * 0.16 + 0.1) * len(t) for t in (lab_a, lab_b))
     fig, (ax_a, ax_b) = plt.subplots(
-        1, 2, figsize=(11.6, max(len(par), 1.25 * len(jud)) * 0.36 + 1.2),
-        gridspec_kw={"width_ratios": [1.0, 1.05], "wspace": 1.15},
+        1, 2, figsize=(12.6, rows + 1.2),
+        gridspec_kw={"width_ratios": [1.0, 1.05], "wspace": 1.3},
     )  # fmt: skip
     y = np.arange(len(par))
     ax_a.hlines(y, 0, par.share * 100, color="#9dc8f7", lw=2.2, zorder=2)
@@ -358,7 +367,7 @@ def fig_agreement(par: pd.DataFrame, jud: pd.DataFrame, out: Path, stem: str) ->
     for yi, (_, r) in zip(y, par.iterrows(), strict=True):
         ax_a.text(103, yi, f"{r.share:.0%}  n={r.n}{' †' if r.unverified > 0.5 else ''}",
                   va="center", fontsize=9, color=INK if r.share >= 0.95 else "#b3261e")  # fmt: skip
-    ax_a.set_yticks(y, [R._wrap(s, 46) for s in par.label], fontsize=9)
+    ax_a.set_yticks(y, lab_a, fontsize=9)
     ax_a.axvline(95, color=INK2, lw=0.6, ls=(0, (3, 3)))
     ax_a.set(xlim=(0, 100), xlabel="units within the reference's tolerance (%)")
     R._grid(ax_a, "x")
@@ -376,14 +385,14 @@ def fig_agreement(par: pd.DataFrame, jud: pd.DataFrame, out: Path, stem: str) ->
                     x * 100, yi, f"{val:.0%}", ha="center", va="center", fontsize=8.5, color="white"
                 )
     ax_b.axvline(0, color=INK, lw=0.6)
-    ax_b.set_yticks(y, [R._wrap(s, 34) for s in jud.label], fontsize=9)
+    ax_b.set_yticks(y, lab_b, fontsize=9)
     ax_b.set_xlim(-100, 100)
     ax_b.set_xticks([-100, -50, 0, 50, 100], ["100", "50", "0", "50", "100"])
     ax_b.set_xlabel("units (%):  ← reference better    ffs better →")
     R._grid(ax_b, "x")
     ax_b.legend(handles=[Patch(color=c, label=k) for c, k in
                          ((LOSS, "reference better"), (TIE, "tie"), (WIN, "ffs better"))],
-                loc="upper center", bbox_to_anchor=(0.5, -0.11), ncol=3, fontsize=9.5)  # fmt: skip
+                loc="upper center", bbox_to_anchor=(0.5, -0.6 / rows), ncol=3, fontsize=9.5)  # fmt: skip
     _bold(ax_b, "b", "Judged independently of both tools")
     keep = ["check", "label", "n"]
     R._save(fig, out, stem, pd.concat([par[keep + ["share"]], jud[keep + ["win", "tie", "loss"]]]))
@@ -1049,7 +1058,7 @@ table{border-collapse:collapse;font-size:.92em}td,th{border-bottom:1px solid #dd
 th{background:#f6f6f6}td.u{font-family:ui-monospace,monospace;font-size:.9em;color:#555}
 </style></head><body>
 <h1>fastfuncstuff against the reference tools</h1>
-<div class="sub">Built {{built}} from {{sources}}. Current tool code only. Every figure has a PDF and a CSV beside it. <a href="explore.html">Interactive explorer</a>: every unit clickable.</div>
+<div class="sub">Built {{built}} from {{sources}}. Each unit counts its latest result. Every figure has a PDF and a CSV beside it. <a href="explore.html">Interactive explorer</a>: every unit clickable.</div>
 <div class="tiles">{% for v, k in tiles %}<div><b>{{v}}</b><span>{{k}}</span></div>{% endfor %}</div>
 <h2>1. Many kinds of data, tested many times</h2>
 <figure><img src="{{variety}}.svg"><figcaption>{{caps[0]}}</figcaption></figure>
@@ -1179,7 +1188,7 @@ def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
         f"TR {a.tr_s.min():g}–{a.tr_s.max():g} s, voxels {a.voxel_mm3.min():.2g}–{a.voxel_mm3.max():.3g} mm³; "
         "marker size grows with the units drawn from the dataset. <b>b</b> The same acquisitions by how much "
         "one run holds. <b>c</b> Units (a run, a session or a subject pair, scored against the reference) "
-        "per check on the current tool code.",
+        "per check, each by its latest result.",
         "<b>a</b> Share of units where ffs matches the reference within the tolerance in each row (the "
         "check's own line). Red: below 95% (dashed). † most runs unverified: tool code changed since, "
         "results version held. <b>b</b> Where a judge exists that neither tool optimises (manual labels, "
