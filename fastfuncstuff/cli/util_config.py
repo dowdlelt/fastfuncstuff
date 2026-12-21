@@ -34,9 +34,11 @@ def _build_parser():
     p = FfsArgumentParser(prog="ffs_util_config", description=__doc__)
     p.add_argument("-show", action="store_true",
                    help="Print each entry, its value and where the value came from. Writes nothing.")  # fmt: skip
-    p.add_argument("-set", nargs="+", metavar="NAME=PATH", default=[],
-                   help="Set entries by hand. Names: " + ", ".join(sc.SETTINGS) + ".")  # fmt: skip
-    p.add_argument("-unset", nargs="+", metavar="NAME", default=[], choices=list(sc.SETTINGS),
+    p.add_argument("-set", nargs="+", metavar="NAME=PATH",
+                   help="Set entries by hand. Either form works: a program inside the folder, or\n"
+                   "the folder holding the program.\n" + "\n".join(
+                       f"  {s.key:<17} {sc.KIND[s.kind]:<8} {s.what}" for s in sc.SETTINGS.values()))  # fmt: skip
+    p.add_argument("-unset", nargs="+", metavar="NAME", choices=list(sc.SETTINGS),
                    help="Leave these entries out of the file.")  # fmt: skip
     p.add_argument("-redetect", action="store_true",
                    help="Replace working entries with what is found now, without asking.")  # fmt: skip
@@ -72,7 +74,7 @@ def _same(a: str, b: str) -> bool:
 
 def _line(key: str, value: str | None, note: str) -> None:
     ver = _version(key, value) if value else ""
-    print(f"  {key:<17} {value or '-'}" + (f"   [{'; '.join(x for x in (ver, note) if x)}]"
+    print(f"  {key:<17} {sc.KIND[sc.SETTINGS[key].kind]:<8} {value or '-'}" + (f"   [{'; '.join(x for x in (ver, note) if x)}]"
                                            if ver or note else ""))  # fmt: skip
 
 
@@ -83,12 +85,11 @@ def _parse_set(pairs: list[str], error) -> dict[str, str]:
         key = key.strip().lower()
         if not eq or key not in sc.SETTINGS:
             error(f"-set takes NAME=PATH, NAME one of {', '.join(sc.SETTINGS)}: got {pair!r}")
-        value = os.path.abspath(os.path.expanduser(value.strip()))
+        value = sc.coerce(key, os.path.abspath(os.path.expanduser(value.strip())))
         if not sc.valid(key, value):
             s = sc.SETTINGS[key]
             need = f" holding {' or '.join(s.signature)}" if s.signature else ""
-            kind = {"dir": "a folder", "exe": "a program", "file": "a file"}[s.kind]
-            error(f"{key}: {value} is not {kind}{need}")
+            error(f"{key} wants a {sc.KIND[s.kind]}{need} ({s.what}); {value} is not one")
         out[key] = value
     return out
 
@@ -167,12 +168,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if sc.config_path() is None:
         p.error("FFS_CONFIG=none: there is no config file to write")
-    chosen = _parse_set(args.set, p.error)
+    chosen = _parse_set(args.set or [], p.error)
     ask = sys.stdin.isatty() and not args.yes and not args.dry_run
 
     if args.set or args.unset:  # a small edit: leave everything else as it is
         values = {**sc.load(), **chosen}
-        for k in args.unset:
+        for k in args.unset or []:
             values.pop(k, None)
         for k in chosen:
             _line(k, values[k], "set")
@@ -180,7 +181,10 @@ def main(argv: list[str] | None = None) -> int:
         print("Looking for the programs and files fastfuncstuff can use")
         values = detect(args.redetect, ask)
         while ask:
-            pair = input("\nSet or correct one (NAME=PATH), or Enter to finish: ").strip()
+            pair = input(
+                "\nSet or correct one (NAME=PATH; the second column says folder, program or file),\n"
+                "or Enter to finish: "
+            ).strip()
             if not pair:
                 break
             try:

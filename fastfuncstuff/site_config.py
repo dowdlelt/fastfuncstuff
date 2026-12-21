@@ -37,6 +37,9 @@ class Setting:
     signature: tuple[str, ...] = ()  # a dir is right when it holds one of these
 
 
+# what to give for each kind, as shown to the user
+KIND = {"dir": "folder", "exe": "program", "file": "file", "place": "folder"}
+
 SETTINGS: dict[str, Setting] = {
     s.key: s
     for s in (
@@ -117,14 +120,14 @@ def render(values: dict[str, str]) -> str:
     lines = [
         "# Where this machine keeps what fastfuncstuff uses. Written by ffs_util_config;",
         "# edit freely, or rerun it when something moves. The environment variable named",
-        "# beside each entry overrides it.",
+        "# beside each entry overrides it. FOLDER, PROGRAM or FILE says what to point at.",
     ]
     section = None
     for s in SETTINGS.values():
         if s.section != section:
             section = s.section
             lines += ["", f"[{section}]"]
-        lines.append(f"# {s.what} (${s.env})")
+        lines.append(f"# {KIND[s.kind].upper()}: {s.what} (${s.env})")
         v = values.get(s.key)
         # JSON's string escapes are a subset of TOML's basic strings
         lines.append(f"{s.key} = {json.dumps(v, ensure_ascii=False)}" if v else f'# {s.key} = ""')
@@ -158,6 +161,22 @@ def valid(key: str, value: str | None) -> bool:
     if s.kind == "exe":
         return p.is_file() and os.access(p, os.X_OK)
     return p.is_dir() and (not s.signature or any((p / f).exists() for f in s.signature))
+
+
+def coerce(key: str, value: str) -> str:
+    """``value`` as the kind of path ``key`` wants: a program given for a folder becomes the
+    folder holding it (``~/abin/afni`` -> ``~/abin``), a folder given for a program or file
+    the one inside it. Unchanged when neither fits, so the caller can refuse it by name."""
+    if valid(key, value):
+        return value
+    s, p = SETTINGS[key], Path(value)
+    if s.kind == "dir":
+        tries = [p.parent, p.parent.parent, *p.parents[2:4]] if p.is_file() else []
+    else:
+        names = {"tpm": ("TPM.nii", "tpm/TPM.nii"), "mni_template": (MNI_TEMPLATE,),
+                 "glmsingle_python": ("bin/python", "python")}  # fmt: skip
+        tries = [p / n for n in names.get(key, (key, f"bin/{key}"))]
+    return next((str(t) for t in tries if valid(key, str(t))), value)
 
 
 def source(key: str) -> tuple[str | None, str]:

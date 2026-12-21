@@ -163,3 +163,26 @@ def test_segment_takes_the_configured_tpm(machine):
     sc.save({"tpm": tpm})
     assert parse_args(["-input", "t1.nii", "-prefix", "o"]).tpm == tpm
     assert parse_args(["-input", "t1.nii", "-prefix", "o", "-tpm", "x.nii"]).tpm == "x.nii"
+
+
+def test_set_takes_the_folder_or_the_program(machine, capsys):
+    """2026-12-21: afni wants its folder and niimath its binary; nobody should have to know."""
+    afni = _exe(machine / "abin/3dinfo")
+    fsl = machine / "fsl"
+    _file(fsl / "etc/fslversion")
+    mcflirt = _exe(fsl / "share/fsl/bin/mcflirt")
+    niimath = _exe(machine / "nii/niimath")
+    tpm = _file(machine / "spm25/tpm/TPM.nii")
+    sets = [
+        f"afni={afni}",
+        f"fsl={mcflirt}",
+        f"niimath={machine / 'nii'}",
+        f"tpm={machine / 'spm25'}",
+    ]
+    assert util_config.main(["-set", *sets]) == 0
+    assert sc.load() == {
+        "afni": str(machine / "abin"), "fsl": str(fsl), "niimath": niimath, "tpm": tpm
+    }  # fmt: skip
+    with pytest.raises(SystemExit):
+        util_config.main(["-set", f"niimath={machine / 'abin'}"])
+    assert "niimath wants a program" in capsys.readouterr().err
