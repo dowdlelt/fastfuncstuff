@@ -53,7 +53,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_motsim": "1.0.0",
     "ffs_nordic": "2.0.0",  # 2.0.0: the phase filter's window sits on the same side of DC as MATLAB's (time-series r .93 -> .996 on ds006947) and empty voxels do not count in the g-factor's noise estimate; 1.0.4: real float32 magnitude path, tile-factored g-factor Gram (r=0.9999981); 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
     "ffs_nwarp": "1.0.3",  # 1.0.3: CPU sharp kernels ~9x faster (vector patch sums, 7th digit); 1.0.2: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 1.0.1: cached interior-tap slopes in the tissue-following sampler
-    "ffs_optiwarp": "2.0.3",  # 2.0.3: its formwarp pass honours -noXdis etc. in every field; 2.0.2: support masks built by the shared warp_support (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: -allineate uses the 3.0 search
+    "ffs_optiwarp": "2.0.4",  # 2.0.4: Horn-Schunck steps 2.4x faster on the CPU (bit-identical); 2.0.3: its formwarp pass honours -noXdis etc. in every field; 2.0.2: support masks built by the shared warp_support (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: -allineate uses the 3.0 search
     "ffs_perm": "1.0.1",  # 1.0.1: fused cluster nulls
     "ffs_phase_unwrap": "1.0.0",
     "ffs_phasedrift": "1.0.0",

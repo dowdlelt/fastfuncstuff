@@ -6520,25 +6520,68 @@ def invert_field_itk_cpu(
     return torch.from_numpy(ex), torch.from_numpy(ey), torch.from_numpy(ez)
 
 
+@njit
+def _blend7(dst, a, b, c, d, e, f, g, w):  # pragma: no cover - compiled
+    """``dst = w[0] a + ... + w[6] g`` over rows, summed in double in that order."""
+    w0, w1, w2, w3, w4, w5, w6 = w[0], w[1], w[2], w[3], w[4], w[5], w[6]
+    for i in range(dst.shape[0]):
+        dst[i] = w0 * a[i] + w1 * b[i] + w2 * c[i] + w3 * d[i] + w4 * e[i] + w5 * f[i] + w6 * g[i]
+
+
 @njit(parallel=True, cache=True)
-def _hs_jacobi_step_kernel(ax, ay, az, gx, gy, gz, diff, inv_denom, dx, dy, dz):
-    nz, ny, nx = ax.shape
-    dt = ax.dtype
-    for z in prange(nz):  # ty: ignore[not-iterable]
-        for y in range(ny):
-            for x in range(nx):
-                gxv = float(gx[z, y, x])
-                gyv = float(gy[z, y, x])
-                gzv = float(gz[z, y, x])
-                axv = float(ax[z, y, x])
-                ayv = float(ay[z, y, x])
-                azv = float(az[z, y, x])
-                resid = (gxv * axv + gyv * ayv + gzv * azv + float(diff[z, y, x])) * float(
-                    inv_denom[z, y, x]
-                )
-                dx[z, y, x] = dt.type(axv - gxv * resid)
-                dy[z, y, x] = dt.type(ayv - gyv * resid)
-                dz[z, y, x] = dt.type(azv - gzv * resid)
+def _hs_sweep(d, w, gx, gy, gz, diff, inv_denom, out):  # pragma: no cover - compiled
+    """One Horn-Schunck Jacobi step from ``d`` into ``out``, (3, nz, ny, nx): the seven-tap
+    Gaussian of ``correlate1d_cpu`` (edges replicated) along z, y and x, then the update, a
+    slice at a time so nothing but the result leaves the cache. Rounds to float32 between
+    axes, as that does."""
+    _, nz, ny, nx = d.shape
+    for k in prange(nz):  # ty: ignore[not-iterable]  # numba prange
+        flat = np.empty((3, ny, nx), d.dtype)
+        rows = np.empty((3, nx), d.dtype)
+        buf = np.empty(nx + 6, d.dtype)
+        z0, z1, z2 = max(k - 3, 0), max(k - 2, 0), max(k - 1, 0)
+        z4, z5, z6 = min(k + 1, nz - 1), min(k + 2, nz - 1), min(k + 3, nz - 1)
+        for c in range(3):
+            v = d[c]
+            for j in range(ny):
+                if nz > 1:
+                    _blend7(
+                        flat[c, j],
+                        v[z0, j], v[z1, j], v[z2, j], v[k, j], v[z4, j], v[z5, j], v[z6, j], w,
+                    )  # fmt: skip
+                else:
+                    flat[c, j] = v[k, j]
+        for j in range(ny):
+            y0, y1, y2 = max(j - 3, 0), max(j - 2, 0), max(j - 1, 0)
+            y4, y5, y6 = min(j + 1, ny - 1), min(j + 2, ny - 1), min(j + 3, ny - 1)
+            for c in range(3):
+                v2, row = flat[c], rows[c]
+                mid = buf[3 : nx + 3]
+                if ny > 1:
+                    _blend7(mid, v2[y0], v2[y1], v2[y2], v2[j], v2[y4], v2[y5], v2[y6], w)
+                else:
+                    mid[:] = v2[j]
+                if nx > 1:
+                    buf[:3] = mid[0]
+                    buf[nx + 3 :] = mid[nx - 1]
+                    _blend7(
+                        row,
+                        buf[: nx], buf[1 : nx + 1], buf[2 : nx + 2], mid,
+                        buf[4 : nx + 4], buf[5 : nx + 5], buf[6 : nx + 6], w,
+                    )  # fmt: skip
+                else:
+                    row[:] = mid
+            ax, ay, az = rows[0], rows[1], rows[2]
+            px, py, pz = gx[k, j], gy[k, j], gz[k, j]
+            e, q = diff[k, j], inv_denom[k, j]
+            ox, oy, oz = out[0, k, j], out[1, k, j], out[2, k, j]
+            for i in range(nx):
+                x, y, z = float(ax[i]), float(ay[i]), float(az[i])
+                u, v1, t = float(px[i]), float(py[i]), float(pz[i])
+                resid = (u * x + v1 * y + t * z + float(e[i])) * float(q[i])
+                ox[i] = x - u * resid
+                oy[i] = y - v1 * resid
+                oz[i] = z - t * resid
 
 
 def flow_hs_cpu(
@@ -6551,7 +6594,7 @@ def flow_hs_cpu(
     n_iter: int,
     kernel_1d: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Fused CPU Horn-Schunck Jacobi loop (reuses buffers across all ``n_iter`` steps)."""
+    """``optiwarp._flow_hs`` on the CPU, two buffers for all ``n_iter`` steps."""
     diff = np.ascontiguousarray((warped - fixed).detach().numpy())
     gxn = np.ascontiguousarray(gx.detach().numpy())
     gyn = np.ascontiguousarray(gy.detach().numpy())
@@ -6560,31 +6603,16 @@ def flow_hs_cpu(
         1.0 / np.maximum(alpha * alpha + gxn * gxn + gyn * gyn + gzn * gzn, 1e-10)
     )
     weights = np.ascontiguousarray(kernel_1d.detach().to(torch.float64).numpy())
+    if weights.shape[0] != 7:
+        raise ValueError(f"flow_hs_cpu smooths with 7 taps, got {weights.shape[0]}")
     nz, ny, nx = diff.shape
     np_dt = diff.dtype
     d3 = np.zeros((3, nz, ny, nx), dtype=np_dt)
-    for _ in range(n_iter):
-        a3 = d3
-        if nz > 1:
-            a3 = correlate1d_cpu(a3, weights, 0, False)
-        if ny > 1:
-            a3 = correlate1d_cpu(a3, weights, 1, False)
-        if nx > 1:
-            a3 = correlate1d_cpu(a3, weights, 2, False)
-        _with_threads(
-            _hs_jacobi_step_kernel,
-            a3[0],
-            a3[1],
-            a3[2],
-            gxn,
-            gyn,
-            gzn,
-            diff,
-            inv_denom,
-            d3[0],
-            d3[1],
-            d3[2],
-        )
+    nxt = np.empty_like(d3)
+    with numba_threads():
+        for _ in range(n_iter):
+            _hs_sweep(d3, weights, gxn, gyn, gzn, diff, inv_denom, nxt)
+            d3, nxt = nxt, d3
     return torch.from_numpy(d3[0]), torch.from_numpy(d3[1]), torch.from_numpy(d3[2])
 
 
