@@ -523,6 +523,23 @@ def _gram_normal_eq(WJ: Tensor, device: torch.device) -> Tensor:
     return plinalg.stable_mm(WJ64, WJ64.t())
 
 
+def _weighted_jacobian(weight: Tensor, derivs: Tensor, base: Tensor) -> Tensor:
+    """``weight * derivs`` with the base image projected out, so a volume's overall
+    brightness is fitted, not read as motion.
+
+    3dvolreg fits ``[base, d1..d6]`` for the same reason. A volume dimmer than the base (T1
+    recovery after the first volumes) otherwise leaks into the motion wherever the weighted
+    base is not orthogonal to the derivatives, as at the cut ends of a slab: 0.12 mm for a 7%
+    drop, 0.03 mm with this. The normal equations weight twice, so the projection does too.
+    """
+    WJ = weight.reshape(1, -1) * derivs  # (6, N)
+    wb = weight.reshape(-1) * base.reshape(-1)
+    energy = torch.dot(wb, wb)
+    if not bool(energy > 0):
+        return WJ
+    return WJ - (WJ @ wb / energy)[:, None] * wb
+
+
 def _prepare_normal_solve(
     JtWJ: Tensor, device: torch.device, dtype: torch.dtype
 ) -> tuple[Tensor, Tensor | None]:
@@ -1781,10 +1798,9 @@ def moco(
                 print(f"  Derivative images: {time.time() - t0:.2f}s")
 
         # Pre-compute normal equations
-        weight_flat = weight.reshape(1, -1)  # (1, N)
         base_flat = base_est.reshape(-1)  # (N,)
 
-        WJ = weight_flat * derivs  # (6, N) — broadcast weight across 6 rows
+        WJ = _weighted_jacobian(weight, derivs, base_flat)  # (6, N)
         # AFNI accumulates the registration normal equations in double
         # (mri_lsqfit.c: "internal calculations are done with doubles"). In
         # float32 the Gram matrix + 6×6 solve lose ~50% of the GN step once JtWJ
@@ -1912,9 +1928,8 @@ def moco(
         derivs_coarse = compute_derivative_images(
             base_coarse, device, verb=config.verb, use_shear=use_shear_est, **deriv_kw_coarse
         )
-        wf_coarse = weight_coarse.reshape(1, -1)
         bf_coarse = base_coarse.reshape(-1)
-        WJ_c = wf_coarse * derivs_coarse
+        WJ_c = _weighted_jacobian(weight_coarse, derivs_coarse, bf_coarse)
         JtWJ_c = _gram_normal_eq(WJ_c, device)  # (6, 6)
         wf1_coarse = weight_coarse.reshape(-1)
         corners_c = _weight_box_corners(weight_coarse) if config.valid_overlap else None

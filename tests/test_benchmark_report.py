@@ -216,6 +216,9 @@ def test_stale_marker_ignores_benchmark_check_modules(tmp_path, monkeypatch):
     files = R.code_files(entries)
     assert files and not any(f.startswith("fastfuncstuff/benchmark/") for f in files)
 
+    from fastfuncstuff import tool_versions as TV
+
+    monkeypatch.setitem(TV.TOOL_VERSIONS, "ffs_moco", "1.0.0")  # toy runs record none
     root = tmp_path / "bench"
     wl = Worklist(root / "worklist.sqlite")
     wl.add_units("moco", "dsA", [({"sub": "01"}, ["x"]), ({"sub": "02"}, ["y"])])
@@ -500,6 +503,7 @@ def test_only_a_major_version_bump_ages_runs_and_revalidation_clears_the_flag(
         if ver:
             wl.record_provenance(uid, "versions", {"ffs_moco": ver})
     wl.close()
+    monkeypatch.setitem(TV.TOOL_VERSIONS, "ffs_moco", "1.0.0")
     monkeypatch.setattr(R, "code_changed", lambda a, b, f: a != b)
     monkeypatch.setattr(R, "repo_head", lambda: "head")
     load = lambda: R.load_check(root, "moco", MocoCheck.report.code, include_stale=True)[1]  # noqa: E731

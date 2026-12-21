@@ -7,6 +7,7 @@ import math
 
 import pytest
 
+from fastfuncstuff import tool_versions
 from fastfuncstuff.benchmark import report as R
 from fastfuncstuff.benchmark import revalidate as V
 from fastfuncstuff.benchmark.checks.moco import MocoCheck
@@ -29,6 +30,12 @@ def test_scores_agree_within_summation_noise_and_never_across_a_verdict():
     assert not V.scores_agree(diff, {"reference.a_abs_diff": 0.02}, {"reference.a_abs_diff": 0.05})[
         0
     ]
+
+
+@pytest.fixture(autouse=True)
+def _toy_runs_are_current(monkeypatch):
+    """The toy runs record no version, which reads as 1.0.0."""
+    monkeypatch.setitem(tool_versions.TOOL_VERSIONS, "ffs_moco", "1.0.0")
 
 
 def _unit(wl, uid, sha, rms, device="cpu"):

@@ -702,6 +702,25 @@ def test_moco_slab_moved_by_slices_recovers_the_shift(twopass):
     assert np.abs(res.params[1:, 3:]).max() < 0.3
 
 
+def test_moco_does_not_read_a_brightness_change_as_motion():
+    """A slab cut through tissue, a volume 10% dimmer than the base and nothing moved: without
+    a brightness term the bright cut ends pulled the fit off (0.12 mm on ds004645)."""
+    rng = np.random.default_rng(0)
+    from scipy.ndimage import gaussian_filter
+
+    vol = gaussian_filter(rng.normal(size=(12, 40, 40)), 1.5)
+    vol = 1000 + 300 * vol / vol.std() + np.linspace(0, 1500, 12)[:, None, None]
+    base = torch.from_numpy(vol.astype(np.float32))
+    res = moco(
+        torch.stack([base, 0.9 * base]),
+        MocoConfig(base_index=0, verb=0, device="cpu", compile=False),
+    )
+    corner = torch.tensor([11.0, 39.0, 39.0, 1.0], dtype=torch.float64)
+    for m in res.matrices_vox.to(torch.float64):
+        moved = (m[:3, :3] - torch.eye(3, dtype=torch.float64)).abs().sum() * corner.max()
+        assert moved + m[:3, 3].abs().max() < 0.01
+
+
 def test_moco_fourier_recovers_subvoxel_inplane_shifts():
     """Band-limited in-plane data shifted by a quarter voxel, the position where
     a polynomial kernel's bias peaks: -interp fourier recovers it exactly."""
