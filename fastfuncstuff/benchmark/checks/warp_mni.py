@@ -167,6 +167,7 @@ class WarpMniCheck(Check):
         judged=(
             ("label_loss.n_labels_lost_{tool}", "formwarp", "ants", 0.0),
         ),
+        info=(("deformation.brain_dice_{tool}", "formwarp", "ants"),),
     )  # fmt: skip
     timeout_s = 4 * 3600.0
     ffs_only_ok = True  # the reference is the slow part; ffs judges need no ref output

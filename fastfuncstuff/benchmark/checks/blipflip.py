@@ -126,6 +126,10 @@ class BlipflipCheck(Check):
         judged=(
             ("consistency.updown_nrms_{tool}", "ffs_workhard", "topup", 0.005),
         ),
+        info=(
+            ("reference.field_r_workhard", "", ""),
+            ("consistency.updown_nrms_{tool}", "ffs_workhard", "topup"),
+        ),
     )  # fmt: skip
 
     def plan(self, manifest, index, n):

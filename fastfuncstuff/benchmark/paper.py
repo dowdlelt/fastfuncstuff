@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 from . import report as R
+from . import rescore
 
 # One hue per device kind (blue CPU, orange CUDA, aqua Metal): three hues validate
 # all-pairs for colour-blind readers, a fourth does not; the two CPUs differ by fill.
@@ -39,7 +40,7 @@ FIELD = {"3 T": "#84b9f3", "7 T": "#2370cd", "≥ 9.4 T": "#0e3d7e"}  # ordinal 
 FAST_TOOLS = ("niimath", "ANTs")
 WHERE = {"warp_mni": "  (to MNI)", "warp_pair": "  (brain to brain)"}  # same pair, two checks
 FAMILIES = {  # panel c, by kind of tool
-    "Preprocessing and registration": ("moco", "slicetime", "blipflip", "allineate", "nwarp",
+    "Preprocessing and registration": ("moco", "slicetime", "blipflip", "crossrun", "allineate", "crossrun_warp", "nwarp",
                                        "warp_pair", "warp_mni", "locomoco"),
     "GLM and statistics": ("reml", "deconvolve", "fc", "group", "group_clustsim", "fwhm", "clustsim", "localacf", "tproject"),
     "Models, segmentation and denoising": ("pyrf", "melodic", "nordic", "glmsingle", "segment"),
@@ -88,7 +89,7 @@ def load_all(root: Path) -> dict:
     for name, c in CHECKS.items():
         spec = getattr(c, "report", None)
         if spec is not None:
-            _, df, tim = R.load_check(
+            runs, df, tim = R.load_check(
                 root,
                 name,
                 spec.code,
@@ -98,7 +99,7 @@ def load_all(root: Path) -> dict:
                 since_device=spec.since_device,
             )
             if len(df):
-                out[name] = (spec, df, tim)
+                out[name] = (spec, rescore.merge(root, name, df, runs), tim)
     return out
 
 
@@ -396,6 +397,142 @@ def fig_agreement(par: pd.DataFrame, jud: pd.DataFrame, out: Path, stem: str) ->
     _bold(ax_b, "b", "Judged independently of both tools")
     keep = ["check", "label", "n"]
     R._save(fig, out, stem, pd.concat([par[keep + ["share"]], jud[keep + ["win", "tie", "loss"]]]))
+    return stem
+
+
+OTHER = "other machine"  # a unit is drawn even when its machine is not one of ARCH
+
+
+def accuracy_table(data: dict) -> pd.DataFrame:
+    """One row per unit per core comparison with the reference: each check's gated headline
+    measure, then its ungated ``info`` measures. ``value`` is the measure itself, or ffs minus
+    the reference where a judge scores the two separately (``paired``)."""
+    rows = []
+    for check, (spec, df, tim) in data.items():
+        ffs = tim[tim.side.str.startswith("ffs")]  # warm-daemon sides included (ffs_x_warm)
+        arch = dict(zip(zip(ffs.host, ffs.unit_id, strict=True), ffs.arch, strict=True))
+        where = pd.Series(
+            [arch.get(k, OTHER) for k in zip(df.host, df.unit_id, strict=True)], index=df.index
+        )
+        by_key = {m.key: m for m in spec.metrics}
+        picks = [(m, "", "") for m in spec.metrics if m.headline and m.kind != "rate"]
+        picks += [(by_key[k], f, r) for k, f, r in spec.info]
+        for m, f, r in picks:
+            cols = [m.key.format(tool=t) for t in (f, r)] if f else [m.key]
+            if not all(c in df for c in cols):
+                continue
+            v = pd.to_numeric(df[cols[0]], errors="coerce")
+            label = m.label
+            if f:
+                v = v - pd.to_numeric(df[cols[1]], errors="coerce")
+                label = f"{m.label}: {_short(spec.tools[f])} minus {_short(spec.tools[r])}"
+            ok = v.notna()
+            rows.append(pd.DataFrame({
+                "check": check, "label": label, "key": m.key, "paired": bool(f),
+                "gate": m.line if m.headline and not f else None, "better": m.better,
+                "unit_id": df.unit_id[ok], "dataset": df.dataset[ok], "ffs_arch": where[ok],
+                "value": v[ok].astype(float),
+            }))  # fmt: skip
+    t = pd.concat([r for r in rows if len(r)], ignore_index=True)
+    return t.astype({"gate": float})
+
+
+def gate_table(acc: pd.DataFrame) -> pd.DataFrame:
+    """Per comparison: the gate as it stands and where the units sit. ``p95`` is the level 95%
+    of units reach or better, so it reads as the gate that would pass 95% of them."""
+    out = []
+    for (check, label), g in acc.groupby(["check", "label"], sort=False):
+        first, v = g.iloc[0], g.value
+        row = {"check": check, "measure": label, "n": len(g), "median": v.median()}
+        if first.paired:  # signed: no better side, so both ends
+            row |= {
+                "p95": np.nan,
+                "worst": np.nan,
+                "low5": v.quantile(0.05),
+                "high5": v.quantile(0.95),
+            }
+        else:
+            low = first.better == "lower"
+            row |= {"p95": v.quantile(0.95 if low else 0.05), "worst": v.max() if low else v.min()}
+        if np.isfinite(first.gate):
+            ok = v <= first.gate if first.better == "lower" else v >= first.gate
+            row |= {"gate": first.gate, "inside": float(ok.mean())}
+        out.append(row)
+    cols = ["check", "measure", "n", "gate", "inside", "median", "p95", "worst", "low5", "high5"]
+    return pd.DataFrame(out).reindex(columns=cols)
+
+
+def fig_accuracy(acc: pd.DataFrame, out: Path, stem: str, ncol: int = 4) -> str:
+    """Every unit's distance from the reference, a panel per comparison, with the gate drawn
+    where there is one: how close, not only whether it passed."""
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator, NullLocator
+
+    look = {**ARCH, OTHER: ("other machine", "#8a8a8a", "x", True)}
+    acc = acc.assign(ffs_arch=acc.ffs_arch.where(acc.ffs_arch.isin(ARCH), OTHER))
+    fam = {c: i for i, c in enumerate(c for cs in FAMILIES.values() for c in cs)}
+    panels = acc.groupby(["check", "label"], sort=False).size().reset_index()
+    panels = panels.assign(o=panels.check.map(fam).fillna(99)).sort_values("o", kind="stable")
+    nrow = -(-len(panels) // ncol)
+    fig, axs = plt.subplots(nrow, ncol, figsize=(13.2, 2.3 * nrow + 0.7), squeeze=False)
+    rng = np.random.default_rng(0)
+    for ax, p in zip(axs.flat, panels.itertuples(), strict=False):
+        g = acc[(acc.check == p.check) & (acc.label == p.label)]
+        first, v = g.iloc[0], g.value.to_numpy()
+        gate = first.gate if np.isfinite(first.gate) else None
+        # a correlation or Dice near 1 is read by what it lacks: 0.99 and 0.999 a decade apart
+        near1 = not first.paired and first.better == "higher"
+        log = not first.paired and v.min() >= 0
+        near1 = near1 and log
+        x = 1 - v if near1 else v
+        if log:
+            floor = max(x[x > 0].min() if (x > 0).any() else 1e-9, 1e-9)
+            x = np.maximum(x, floor)
+        g = g.assign(x=x)
+        lanes = [a for a in look if a in set(g.ffs_arch)]
+        for k, a in enumerate(lanes):
+            _, col, _, filled = look[a]
+            _dist(ax, g.x[g.ffs_arch == a].to_numpy(), -k, col, filled, 0.8, rng)
+        ends = [x.min(), x.max()]
+        if gate is not None:
+            gx = 1 - gate if near1 else gate
+            ends = [min(ends[0], gx), max(ends[1], gx)]
+        if log:
+            ax.set_xscale("log")
+            lim = (ends[0] / 1.5, ends[1] * 1.8)
+            ax.xaxis.set_major_locator(LogLocator(numticks=5))
+            ax.xaxis.set_minor_locator(NullLocator())
+            ax.xaxis.set_major_formatter(
+                FuncFormatter(lambda t, _, n1=near1: f"{1 - t:.10g}" if n1 else f"{t:g}")
+            )
+        else:
+            pad = 0.08 * (ends[1] - ends[0] or 1)
+            ax.xaxis.set_major_locator(MaxNLocator(5))
+            lim = (min(ends[0], 0) - pad, max(ends[1], 0) + pad)
+            ax.axvline(0, color=INK2, lw=0.8, zorder=1)
+        ax.set_xlim(*lim)
+        if gate is not None:
+            ax.axvspan(gx, lim[1], color="#fbe3e1", lw=0, zorder=0)
+            ax.axvline(gx, color="#b3261e", lw=1.1, ls=(0, (4, 2)), zorder=5)
+            ok = v <= gate if first.better == "lower" else v >= gate
+            note = f"gate {gate:g}: {ok.mean():.1%} inside"
+        else:
+            note = "difference, no gate" if first.paired else "no gate"
+        ax.set_ylim(-len(lanes) + 0.45, 0.75)
+        ax.set_yticks([])
+        ax.tick_params(labelsize=8.5)
+        R._grid(ax, "x")
+        ax.set_title(f"{p.check}\n{R._wrap(p.label, 42)}", fontsize=8.8, loc="left")
+        ax.set_xlabel(f"median {_sig(np.median(v))} · n={len(v)} · {note}", fontsize=8,
+                      color="#b3261e" if gate is not None and ok.mean() < 0.95 else INK2)  # fmt: skip
+    for ax in axs.flat[len(panels) :]:
+        ax.set_visible(False)
+    fig.legend(handles=[Line2D([], [], ls="", marker="s", ms=6, color=c, markerfacecolor=c if f else "white",
+                               label=n) for k, (n, c, _, f) in look.items() if (acc.ffs_arch == k).any()],
+               loc="upper center", ncol=5, fontsize=10, frameon=False)  # fmt: skip
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.4 / fig.get_figheight()), h_pad=1.4)
+    R._save(fig, out, stem, acc)
     return stem
 
 
@@ -823,7 +960,7 @@ def fig_threads(tab: pd.DataFrame, out: Path, stem: str) -> str | None:
     return stem
 
 
-# Scores against a judge neither tool optimises: (check, metric keys, title, x label). A
+# Scores from a judge applied the same way to every tool: (check, metric keys, title, x label). A
 # key without {tool} is the ffs tool's alone (physio has no reference tool, the recording is
 # the judge); "cohort:<score>" reads warp_mni's cohort file, which keeps no per-pair scores.
 ORACLE = (
@@ -836,6 +973,9 @@ ORACLE = (
     ("physio", ("truth.resp_plv",), "Respiratory phase, from BOLD alone", "phase locking with the belt"),
     ("blipflip", ("consistency.updown_nrms_{tool}",), "Distortion correction", "corrected up vs down, nRMS"),
     ("moco", ("realdata.motion_r2_{tool}",), "Motion correction", "motion-locked variance left (R²)"),
+    ("crossrun", ("consistency.nrms_{tool}",), "Run to run, rigid", "aligned run vs base run, nRMS"),
+    ("crossrun_warp", ("consistency.nrms_{tool}",), "Run to run, nonlinear", "warped run vs base run, nRMS"),
+    ("crossrun_warp", ("null.disp_rms_{tool}",), "Movement invented where there is none", "mm, two halves of one run"),
     ("locomoco", ("intrinsic.tsnr_median_{tool}",), "Slice-wise motion (locomoco)", "tSNR, brain median"),
     ("allineate", ("truth.edge_r_{tool}",), "EPI to T1", "edge agreement with the T1 (r)"),
     ("melodic", ("reference.matched_r_median_{tool}",), "ICA", "matched |r| with MELODIC, median"),
@@ -1057,25 +1197,29 @@ figure{margin:1em 0}figure img{max-width:100%}figcaption{font-size:.95em;color:#
 table{border-collapse:collapse;font-size:.92em}td,th{border-bottom:1px solid #ddd;padding:4px 8px;text-align:left;vertical-align:top}
 th{background:#f6f6f6}td.u{font-family:ui-monospace,monospace;font-size:.9em;color:#555}
 </style></head><body>
-<h1>fastfuncstuff against the reference tools</h1>
+<h1>fastfuncstuff beside the reference tools</h1>
 <div class="sub">Built {{built}} from {{sources}}. Each unit counts its latest result. Every figure has a PDF and a CSV beside it. <a href="explore.html">Interactive explorer</a>: every unit clickable.</div>
 <div class="tiles">{% for v, k in tiles %}<div><b>{{v}}</b><span>{{k}}</span></div>{% endfor %}</div>
 <h2>1. Many kinds of data, tested many times</h2>
 <figure><img src="{{variety}}.svg"><figcaption>{{caps[0]}}</figcaption></figure>
 <h2>2. The same answers, by the reference's measure and by independent ones</h2>
 <figure><img src="{{agree}}.svg"><figcaption>{{caps[1]}}</figcaption></figure>
-<h2>3. Faster than the established tools and the fast modern ones</h2>
+<h3>How close, measure by measure</h3>
+<figure><img src="{{accuracy}}.svg"><figcaption>{{caps[7]}}</figcaption></figure>
+<table><tr><th>check</th><th>measure</th><th>units</th><th>gate</th><th>inside</th><th>median</th><th>95% of units reach</th><th>worst</th></tr>
+{% for g in gates %}<tr>{% for c in g %}<td>{{c}}</td>{% endfor %}</tr>{% endfor %}</table>
+<h2>3. What it costs in time</h2>
 <figure><img src="{{speed}}.svg"><figcaption>{{caps[2]}}</figcaption></figure>
 <h3>Start-up time: ffs_moco against niimath</h3>
 <p>{{startup_text}}</p>
 <figure><img src="{{startup}}.svg"><figcaption>{{caps[6]}}</figcaption></figure>
-<h2>4. Better by an independent judge</h2>
+<h2>4. Every tool under a judge of its own</h2>
 <figure><img src="{{oracle}}.svg"><figcaption>{{caps[4]}}</figcaption></figure>
 <h2>5. Every unit, tool by tool</h2>
 <figure><img src="{{per_tool}}.svg"><figcaption>{{caps[3]}}</figcaption></figure>
 {% if threads %}<h2>6. How to run it: threads or parallel jobs</h2>
 <figure><img src="{{threads}}.svg"><figcaption>{{caps[5]}}</figcaption></figure>{% endif %}
-<h2>Where ffs still struggles</h2>
+<h2>Where ffs differs most, or takes longer</h2>
 <table><tr><th>check</th><th>what</th><th>units (id, dataset), worst first</th></tr>
 {% for s in struggles %}<tr><td>{{s.check}}</td><td>{{s.what}}</td><td class="u">{{s.units}}</td></tr>{% endfor %}</table>
 </body></html>"""
@@ -1120,6 +1264,28 @@ def threshold_table(data: dict) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _sig(v: float) -> str:
+    """Three figures, or for a correlation just under 1 enough digits to tell it from 1."""
+    if 0.99 < v < 1:
+        return f"{v:.{min(9, 2 - int(np.floor(np.log10(1 - v))))}f}".rstrip("0")
+    return f"{v:.3g}"
+
+
+def gate_rows(gates: pd.DataFrame) -> list[list[str]]:
+    """The gate table as text cells; a signed difference shows its 5th to 95th percentile."""
+
+    def f(v: float) -> str:
+        return _sig(v) if np.isfinite(v) else ""
+
+    rows = []
+    for r in gates.itertuples():
+        reach = f"{r.low5:+.3g} to {r.high5:+.3g}" if np.isfinite(r.low5) else f(r.p95)
+        inside = f"{r.inside:.1%}" if np.isfinite(r.inside) else ""
+        gate = f"{r.gate:g}" if np.isfinite(r.gate) else "none"
+        rows.append([r.check, html.escape(r.measure), str(r.n), gate, inside, f(r.median), reach, f(r.worst)])  # fmt: skip
+    return rows
+
+
 def export_figdata(dest: Path, **tables: pd.DataFrame) -> None:
     """Each figure's inputs as CSV, for notebooks/bench_paper_figures.ipynb."""
     dest.mkdir(parents=True, exist_ok=True)
@@ -1156,6 +1322,10 @@ def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
     build_explorer(root, data, sp, orc, panels, acq, size, out)
     var["stem"] = fig_variety(acq, cnt, out, "fig1_variety")
     agree = fig_agreement(par, jud, out, "fig2_agreement")
+    acc = accuracy_table(data)
+    accuracy = fig_accuracy(acc, out, "fig2s_accuracy")
+    gates = gate_table(acc)
+    gates.to_csv(out / "gates.csv", index=False)
     speed = fig_speed(sp, out, "fig3_speed")
     startup = fig_startup(sp, size, out, "fig3s_startup")
     oracle = fig_oracle(orc, panels, out, "fig4_oracle")
@@ -1173,14 +1343,14 @@ def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
         "process that imports PyTorch, picks a device and, on a GPU, compiles its kernels before the "
         f"first volume moves; fitted against run size, that fixed cost is {fixed}. On the short runs "
         "that fill much of the benchmark (one unit is one run in its own process) the start-up is most "
-        "of ffs_moco's time, so niimath wins them, and on a CPU it wins the median run. That is a real "
+        "of ffs_moco's time, so niimath finishes them first, and on a CPU the median run too. That is a real "
         "cost: a user correcting one short run waits longer with ffs. The cost is per process, not "
         "per run, and in normal processing it is paid once. ffs_moco -batch (likewise ffs_nwarp, "
         "ffs_allineate and the other batchable tools; ffs_autoproc writes its motion and warp stages "
         f"this way) takes a manifest of runs and corrects them in one process: {bd['runs']} short runs "
         f"took {bd['separate_s']:.1f} s as separate calls and {bd['batch_s']:.1f} s as one batch on the "
         f"{bd['machine']}, {(bd['separate_s'] - bd['batch_s']) / bd['runs']:.1f} s saved per run. "
-        "Past the start-up the comparison is the per-volume cost, where ffs wins once runs grow "
+        "Past the start-up the comparison is the per-volume cost, where ffs is quicker once runs grow "
         "(right side of a)."
     )
     caps = [
@@ -1191,7 +1361,7 @@ def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
         "per check, each by its latest result.",
         "<b>a</b> Share of units where ffs matches the reference within the tolerance in each row (the "
         "check's own line). Red: below 95% (dashed). † most runs unverified: tool code changed since, "
-        "results version held. <b>b</b> Where a judge exists that neither tool optimises (manual labels, "
+        "results version held. <b>b</b> Where a judge scores every tool the same way (manual labels, "
         "the tissue judge, agreement of a corrected blip-up/down pair, motion-locked variance left, "
         "MELODIC against itself), the share of units where ffs is better, tied or worse.",
         "<b>a</b> Speed-up of every unit (points) per comparison and hardware class; boxes span the "
@@ -1205,7 +1375,7 @@ def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
         "(bold: niimath, ANTs), each on its own scale; colour and shape are the machine, diagonals 1×, 10×, "
         "100×. Points further right are bigger jobs, so a cloud that bends towards the diagonal is a "
         "speed-up that shrinks with size, one that bends away a speed-up that grows.",
-        "Scores against a judge neither tool optimises, every unit a point (boxes: interquartile range "
+        "Scores from a judge applied the same way to every tool, every unit a point (boxes: interquartile range "
         "and median, whiskers 5th to 95th percentile). Blue ffs, dark gray the reference tools, light "
         "gray no correction (affine only, raw data, headers). Brain to MNI: the Mindboggle101 cohort "
         "keeps only summaries, the median pairwise Dice or HD95 (dot) and its worst 5% (whisker: the 5th percentile of Dice, the 95th of HD95). HD95 is the 95th-percentile distance between matching label boundaries, in mm. Physio: "
@@ -1222,12 +1392,17 @@ def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
         "speed-up crosses 1× where ffs's per-volume advantage pays back its start-up. <b>b</b> Seconds "
         "per run, ffs solid and niimath dashed: ffs's floor is its start-up, niimath's line falls to "
         "fractions of a second.",
+        "Every unit's distance from the reference tool, one panel per comparison, a row per machine "
+        "(boxes: interquartile range and median, whiskers 5th to 95th percentile). Dashed red, the "
+        "gate; shaded, outside it. Correlations and overlaps are spaced by what they lack to 1. "
+        "Panels without a gate are there to be read, not passed: two sound warps or fields can "
+        "differ, so those tools are also scored by judges of their own (labels, up against down).",
     ]
     page = jinja2.Template(PAGE).render(
         built=time.strftime("%Y-%m-%d %H:%M"), sources=html.escape(", ".join(h for h, _ in R.worklist_files(root))),
         tiles=tiles, variety=var["stem"], agree=agree, speed=speed, startup=startup["stem"],
         startup_text=startup_text, per_tool=per_tool, oracle=oracle, threads=threads, caps=caps,
-        struggles=struggles(par, jud, sp),
+        struggles=struggles(par, jud, sp), accuracy=accuracy, gates=gate_rows(gates),
     )  # fmt: skip
     (out / "index.html").write_text(page)
     return out / "index.html"

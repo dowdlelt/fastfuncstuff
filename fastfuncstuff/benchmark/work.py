@@ -843,6 +843,13 @@ def main(argv: list[str] | None = None) -> int:
         help="-cohort: leave out units from these ingested host sets (labels as -hosts lists).",
     )
     act.add_argument(
+        "-rescore",
+        metavar="CHECK",
+        help="Add scores introduced after units ran, from the files they kept (moco: distance "
+        "over the brain; warp_pair: image agreement). Written beside the worklists, which "
+        "are not changed.",
+    )
+    act.add_argument(
         "-cohort",
         metavar="CHECK",
         help="Score a cohort check across its finished units (warp_mni: pairwise label Dice "
@@ -1082,6 +1089,12 @@ def main(argv: list[str] | None = None) -> int:
         from .hostset import ingest
 
         ingest(wl, args.root, args.ingest)
+    elif args.rescore:
+        from .rescore import SCORERS, rescore
+
+        if args.rescore not in SCORERS:
+            p.error(f"-rescore knows {', '.join(SCORERS)}")
+        rescore(args.root, args.rescore)
     elif args.cohort:
         if args.cohort != "warp_mni":
             p.error("-cohort knows warp_mni only")

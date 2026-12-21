@@ -12,7 +12,12 @@ from pathlib import Path
 from ..arms import MCFLIRT, NIIMATH, available
 from ..refstore import file_sha256, get_values, put_values, store_root, timed_ref
 from ..report_spec import Metric, ReportSpec
-from ..validation import compare_1d_params, compare_aff12_series, compare_volumes
+from ..validation import (
+    brain_displacement,
+    compare_1d_params,
+    compare_aff12_series,
+    compare_volumes,
+)
 from .base import (
     Check,
     UnitResult,
@@ -24,6 +29,14 @@ from .base import (
     first_steady_volume,
     timed,
     volume_means,
+)
+
+# validation.brain_displacement's scores
+DISPLACEMENT = (
+    "disp_rms_median_mm",
+    "disp_rms_p95_mm",
+    "disp_rms_max_mm",
+    "disp_voxel_max_mm",
 )
 
 MOTION_PARAM_NAMES = ["roll", "pitch", "yaw", "dS", "dL", "dP"]
@@ -99,6 +112,7 @@ def _score_moco_pair(
         "aff12_max_trans_mm": af.get("max_trans_diff"),
         "aff12_max_rot": af.get("max_rot_diff"),
         "mean_image_r": mv.get("r"),
+        **brain_displacement(ref_aff12, ffs_aff12, ref_mean),
     }
     for name, r in zip(MOTION_PARAM_NAMES, mp.get("per_column_r", []), strict=False):
         m[f"motion_r_{name}"] = r
@@ -168,6 +182,11 @@ class MocoCheck(Check):
             Metric("reference.aff12_max_rot", "Largest rotation-block difference",
                    line=0.05, line_label="gate", log=True,
                    note="Largest element difference of the matrices' 3x3 blocks."),
+            Metric("reference.disp_rms_median_mm", "Distance from 3dvolreg over the brain, typical volume (mm)",
+                   log=True, note="RMS over the brain's voxels of the distance between where the two "
+                   "tools put them; the median over the run's volumes."),
+            Metric("reference.disp_rms_max_mm", "Distance from 3dvolreg over the brain, worst volume (mm)",
+                   log=True),
             Metric("reference.mean_image_r", "Mean corrected image, r with 3dvolreg's",
                    better="higher", line=0.98, line_label="gate"),
             Metric("reference.motion_min_r", "Motion parameters, lowest r over the six",
@@ -185,6 +204,7 @@ class MocoCheck(Check):
             ("realdata.motion_r2_{tool}", "ffs", "volreg", 0.002),
             ("realdata.motion_r2_{tool}", "ffs", "niimath", 0.002),
         ),
+        info=(("reference.disp_rms_max_mm", "", ""),),
     )  # fmt: skip
 
     def unit_inputs(self, files, index):
@@ -298,6 +318,7 @@ class MocoCheck(Check):
                 "aff12_max_trans_mm": _agg("aff12_max_trans_mm", max),
                 "aff12_max_rot": _agg("aff12_max_rot", max),
                 "mean_image_r": _agg("mean_image_r", min),
+                **{k: _agg(k, max) for k in DISPLACEMENT},
                 "old_gate_pass": float(
                     bool(scores["nulled"]["old_gate_pass"])
                     and bool(scores["bold"]["old_gate_pass"])

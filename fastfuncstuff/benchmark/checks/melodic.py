@@ -129,6 +129,7 @@ class MelodicCheck(Check):
         judged=(
             ("reference.matched_r_median_{tool}", "ffs", "ref_repeat", 0.01),
         ),
+        info=(("reference.matched_r_median_{tool}", "ffs", "ref_repeat"),),
     )  # fmt: skip
 
     def unit_inputs(self, files, index):

@@ -250,6 +250,7 @@ class LocomocoCheck(Check):
             ("intrinsic.tsnr_median_{tool}", "ffs", "ants", 0.1),
             ("intrinsic.tsnr_median_{tool}", "ffs", "fireants", 0.1),
         ),
+        info=(("intrinsic.tsnr_median_{tool}", "ffs", "ants"),),
     )  # fmt: skip
 
     def qualifies(self, manifest, acq):

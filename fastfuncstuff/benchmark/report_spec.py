@@ -58,6 +58,10 @@ class ReportSpec:
     # a judge neither optimises (labels, tissue contrast), tallied better/tied/worse by
     # ``work -paper``; the direction is the metric's ``better``, |difference| <= tie ties.
     judged: tuple[tuple[str, str, str, float], ...] = ()
+    # Shown as distributions by ``work -paper``, never graded: (metric key, ffs tool,
+    # reference tool). With {tool} in the key the paired difference ffs - reference is drawn;
+    # a key without it already compares the two and is drawn as it is (tools left "").
+    info: tuple[tuple[str, str, str], ...] = ()
     # Checks this one was split out of: their units that recorded one of this spec's timing
     # sides count here too, until a unit of this check with the same dataset and key
     # replaces them, so a split never shrinks the tested set.

@@ -425,6 +425,7 @@ def test_moco_cbv_unit_uses_vaso_and_never_no_vaso(tmp_path, monkeypatch):
             "aff12_max_trans_mm": 0.05,
             "aff12_max_rot": 0.002,
             "mean_image_r": 0.999,
+            **dict.fromkeys(moco_chk.DISPLACEMENT, 0.02),
             "series_nrmsd": 0.01,
             "old_gate_pass": 1.0,
             **{f"motion_r_{n}": 0.99 for n in moco_chk.MOTION_PARAM_NAMES},

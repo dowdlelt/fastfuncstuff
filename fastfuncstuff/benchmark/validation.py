@@ -512,6 +512,52 @@ def compare_aff12_series(
     }
 
 
+def brain_displacement(
+    a_path: str | Path, b_path: str | Path, image: str | Path, max_points: int = 1500
+) -> dict[str, float]:
+    """How far apart two ``.aff12.1D`` series put the brain of ``image``, in mm.
+
+    :func:`compare_aff12_series` reads the translation column, whose size depends on how far
+    the head sits from the scanner's origin. This moves the brain's own voxels through both
+    matrices: per volume the RMS distance over the brain, summarised over the run as its
+    median, 95th percentile and worst volume, plus the worst single voxel.
+    """
+    import nibabel as nib
+
+    from ..io.dsetinfo import cardinal_affine
+
+    a, b = (np.loadtxt(str(p), comments="#").reshape(-1, 3, 4) for p in (a_path, b_path))
+    if a.shape != b.shape:
+        raise ValueError(f"{a_path} has {len(a)} volumes, {b_path} {len(b)}")
+    img = nib.Nifti1Image.from_filename(str(image))
+    v = np.asarray(img.dataobj, dtype=np.float32).squeeze()
+    ijk = np.argwhere(v > 0.2 * np.percentile(v, 98))
+    ijk = ijk[:: max(1, len(ijk) // max_points)]
+    # AFNI's matrices act in the de-obliqued frame, on DICOM (RAI) mm
+    xyz = np.c_[ijk, np.ones(len(ijk))] @ cardinal_affine(img.affine).T
+    xyz *= np.array([-1.0, -1.0, 1.0, 1.0])
+    d = np.linalg.norm(np.einsum("tij,pj->tpi", a - b, xyz), axis=2)
+    rms = np.sqrt((d**2).mean(1))
+    return {
+        "disp_rms_median_mm": float(np.median(rms)),
+        "disp_rms_p95_mm": float(np.percentile(rms, 95)),
+        "disp_rms_max_mm": float(rms.max()),
+        "disp_voxel_max_mm": float(d.max()),
+    }
+
+
+def image_agreement(ref: str | Path, other: str | Path) -> float:
+    """Correlation of two images on one grid, over the voxels where ``ref`` has signal."""
+    import nibabel as nib
+
+    a, b = (
+        np.asarray(nib.Nifti1Image.from_filename(str(p)).dataobj, dtype=np.float64).squeeze()
+        for p in (ref, other)
+    )
+    m = a > 0.05 * np.percentile(a[a > 0], 98)
+    return float(np.corrcoef(a[m], b[m])[0, 1])
+
+
 def compare_bucket_volumes(
     a_path: str | Path,
     b_path: str | Path,

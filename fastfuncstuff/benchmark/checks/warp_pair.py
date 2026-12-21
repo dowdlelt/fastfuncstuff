@@ -33,6 +33,7 @@ from pathlib import Path
 import numpy as np
 
 from ..report_spec import Metric, ReportSpec
+from ..validation import image_agreement
 from .base import (
     UnitResult,
     _stable_rank,
@@ -55,6 +56,13 @@ ANTS_SYN = ["-t", "SyN[0.1,3,0]", "-c", "[100x70x50x20,1e-6,10]", "-f", "8x4x2x1
 FORMWARP_AS_ANTS = ["-style", "ants", "-grad_step", "0.1", "-update_var", "3", "-total_var", "0",
                     "-metric", "cc", "-cc_radius", "4", "-shrink", "8x4x2x1", "-smooth", "3x2x1x0",
                     "-iters", "100x70x50x20", "-conv_thresh", "1e-6", "-conv_window", "10"]  # fmt: skip
+
+# ffs tool -> the reference whose method it reproduces, for image-to-image agreement:
+# (metric key, ffs image, reference image), in the unit's work folder. Information, not a gate.
+SAME_METHOD = (
+    ("agreement.image_r_qwarp_afni", "ffs_qwarp_afni/qw.nii.gz", "afni_qwarp/qw.nii.gz"),
+    ("agreement.image_r_formwarp", "ffs_formwarp/fw.nii.gz", "ants/ants_warped.nii.gz"),
+)
 
 # name -> (command head, extra args, output stem). Every tool writes STEM.nii.gz (warped
 # source) and STEM_WARP.nii.gz (AFNI-format source->base warp) in its own folder.
@@ -255,6 +263,10 @@ class WarpPairCheck(QwarpCheck):
                    note="How hard the warp deforms: a tool can buy overlap by warping harder."),
             Metric("label_loss.label_vol_ratio_min_{tool}", "Smallest label kept (volume after warp / after affine)",
                    better="higher", line=0.5, line_label="lost"),
+            Metric("agreement.image_r_qwarp_afni", "Warped image, r with 3dQwarp's (ffs_qwarp -qwarp_recipe afni)",
+                   better="higher"),
+            Metric("agreement.image_r_formwarp", "Warped image, r with ANTs SyN's (ffs_formwarp, same settings)",
+                   better="higher"),
             Metric("deformation.frac_det_below_half_{tool}", "Brain squeezed below half its volume (share)"),
         ),
         tradeoff=(("truth.dice_mean_{tool}", "deformation.logjac_sd_{tool}"),
@@ -265,6 +277,12 @@ class WarpPairCheck(QwarpCheck):
         judged=(
             ("truth.dice_mean_{tool}", "formwarp", "ants", 0.005),
             ("truth.dice_mean_{tool}", "optiwarp_hs", "ants", 0.005),
+        ),
+        info=(
+            ("agreement.image_r_qwarp_afni", "", ""),
+            ("truth.dice_mean_{tool}", "qwarp_afni", "3dqwarp"),
+            ("agreement.image_r_formwarp", "", ""),
+            ("truth.dice_mean_{tool}", "formwarp", "ants"),
         ),
     )  # fmt: skip
     timeout_s = 4 * 3600.0
@@ -405,6 +423,11 @@ class WarpPairCheck(QwarpCheck):
         res.metrics["deformation"] = deform
         res.metrics["nwarp"] = nwarp
         res.metrics["label_loss"] = label_loss
+        res.metrics["agreement"] = {
+            key.split(".", 1)[1]: image_agreement(work / ref, work / ffs)
+            for key, ffs, ref in SAME_METHOD
+            if (work / ref).exists() and (work / ffs).exists()
+        }
         res.metrics["reference"] = {
             f"dice_mean_{t}": truth.get(f"dice_mean_{t}")
             for t in ("ants", "formwarp", "qwarp", "qwarp_afni", "optiwarp")
