@@ -29,22 +29,26 @@ CLAIM_ENV = "FFS_BATCH_CLAIM_DIR"
 ALONE_ENV = "FFS_BATCH_CLAIM_LEFT"  # the second pass: take what a dead worker left behind
 MAX_THREADS = 16  # utils.AUTO_THREAD_CEILING; repeated so this module stays torch-free
 
-# Share of one run's work that more threads do not speed up, from the benchmark's thread
-# sweeps (2026-12), start-up taken off because a batch pays it once. 3dvolreg is 5.6 s on
-# 6 threads against 5.8 s on one.
-SERIAL_SHARE = {
-    "ffs_moco": 0.15,
-    "ffs_allineate": 0.10,
-    "ffs_nwarp": 0.05,
-    "ffs_locomoco": 0.25,
-    "ffs_blipflip": 0.30,
-    "ffs_qwarp": 0.10,
-    "ffs_optiwarp": 0.15,
-    "ffs_formwarp": 0.15,
-    "3dvolreg": 0.97,
-    "niimath": 0.10,
+# (serial, start) per program, in units of one run on one thread. serial: the share more
+# threads do not speed up; start: what a new worker spends before its first run (imports,
+# compiled kernels). From the benchmark's thread sweeps (2026-12), whose start-up is taken off
+# `serial` because a batch pays it once. 3dvolreg is 5.6 s on 6 threads, 5.8 s on one.
+SCALING = {
+    "ffs_moco": (0.15, 0.30),
+    "ffs_allineate": (0.10, 0.05),
+    "ffs_nwarp": (0.05, 0.25),
+    "ffs_locomoco": (0.25, 0.05),
+    "ffs_blipflip": (0.30, 0.05),
+    "ffs_qwarp": (0.10, 0.03),
+    "ffs_optiwarp": (0.15, 0.10),
+    "ffs_formwarp": (0.15, 0.10),
+    "3dvolreg": (0.90, 0.30),
+    "3dAllineate": (0.10, 0.05),
+    "3dQwarp": (0.10, 0.05),
+    "ants": (0.10, 0.05),
+    "niimath": (0.10, 0.40),
 }
-DEFAULT_SERIAL_SHARE = 0.20
+DEFAULT_SCALING = (0.20, 0.20)
 
 # Another worker costs RAM, so a wider split has to be worth this much
 MIN_GAIN = 0.10
@@ -75,13 +79,13 @@ def plan_jobs(
     cores: int,
     ram: float,
     bytes_per_job: float,
-    serial_share: float = DEFAULT_SERIAL_SHARE,
+    scaling: tuple[float, float] = DEFAULT_SCALING,
     spec: str | int | None = "auto",
 ) -> JobPlan:
     """The split that finishes ``n_runs`` equal runs soonest.
 
     A run on T threads takes ``s + (1 - s) / T`` of its one-thread time, and ``jobs`` at a
-    time need ``ceil(n_runs / jobs)`` rounds. An explicit count is honoured past the RAM
+    time need ``ceil(n_runs / jobs)`` rounds, plus starting the workers. An explicit count is honoured past the RAM
     estimate (the caller knows their data) but never past the number of runs."""
     n_runs, cores = max(1, n_runs), max(1, cores)
     jobs, threads = parse_jobs(spec)
@@ -94,8 +98,10 @@ def plan_jobs(
         return JobPlan(jobs, width(jobs))
     fit = min(n_runs, cores, max(1, int(ram // max(bytes_per_job, 1))))
 
+    serial, start = scaling
+
     def wall(j: int) -> float:
-        return math.ceil(n_runs / j) * (serial_share + (1 - serial_share) / width(j))
+        return (j > 1) * start + math.ceil(n_runs / j) * (serial + (1 - serial) / width(j))
 
     best = 1
     for j in range(2, fit + 1):
@@ -162,7 +168,7 @@ def plan_batch(tool: str, lines: list[str], spec, cores: int | None = None) -> J
         available_cores(cores),
         host_memory_available() * 7 / 8,
         job_bytes(lines),
-        SERIAL_SHARE.get(tool, DEFAULT_SERIAL_SHARE),
+        SCALING.get(tool, DEFAULT_SCALING),
         spec,
     )
 

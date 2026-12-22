@@ -4808,3 +4808,78 @@ def test_board_groups_shared_references_but_keeps_each_run_selectable(tmp_path):
     assert page.count("<option>") == 3
     assert "xfmap_nl → xfmap_lin → blip_half" in page
     assert "Cortical ribbon" not in page
+
+
+def _lines_for(script: str, needle: str) -> list[str]:
+    return [ln for ln in script.splitlines() if needle in ln]
+
+
+def test_another_programs_engine_reaches_every_stage_it_was_given():
+    opts = Options(
+        ref_ses="01", device="cuda", xses_nonlin=True, moco_backend="3dvolreg",
+        xses_backend="niimath", xses_nl_backend="fireants",
+    )  # fmt: skip
+    script = write_script(build_plan(_two_session_subject(), opts), "wd", bids_root="/bids")
+    assert "-engine 3dvolreg" in "".join(_lines_for(script, '>> "$mocobatch"'))
+    assert "-engine niimath" in script
+    # a program that fits on the CPU takes its stage there, so its runs go side by side
+    (moco,) = _lines_for(script, "ffs_moco -batch")
+    assert '-device "$CPU_DEVICE" -batch_jobs "$JOBS"' in moco
+    (warp,) = _lines_for(script, "ffs_util_extwarp -engine fireants -batch")
+    assert '-device "$DEVICE"' in warp
+    # and is looked for before anything runs
+    (check,) = _lines_for(script, "ffs_util_extwarp -check")
+    assert "3dvolreg niimath fireants" in check
+
+
+def test_our_own_engines_need_no_other_program():
+    opts = Options(ref_ses="01", xses_nonlin=True)
+    script = write_script(build_plan(_two_session_subject(), opts), "wd", bids_root="/bids")
+    assert "-engine" not in script and "ffs_util_extwarp" not in script
+
+
+def test_every_external_default_is_accepted_by_the_tool_that_runs_it():
+    import shlex
+
+    from fastfuncstuff.autoproc import config, optcheck
+    from fastfuncstuff.cli import allineate, moco
+
+    for tool, stages, engines in (
+        (moco, ("moco",), config.MOCO_BACKENDS[1:]),
+        (allineate, config.LIN_BACKEND_STAGES, config.LIN_BACKENDS[1:]),
+    ):
+        for stage in stages:
+            for engine in engines:
+                words = Options(**{f"{stage}_backend": engine}).stage_opts(stage)
+                assert not tool.engine_clashes(tool.parse_args(shlex.split(words))), words
+    for engine in config.EXTERNAL_NL_BACKENDS:
+        words = config.nl_stage_opts(engine, "xrun_nl")
+        assert not optcheck.check_opts("xrun_nl", words, module="util_extwarp")
+
+
+def _backends(*argv):
+    from fastfuncstuff.cli.autoproc import _resolve_nl_backends, build_parser
+
+    return _resolve_nl_backends(build_parser().parse_args(["-bids_dir", "/bids", "-subject", "X", *argv]))
+
+
+def test_an_external_nl_backend_only_takes_the_stages_it_can_do():
+    from fastfuncstuff.autoproc import config
+
+    got = _backends("-nl_backend", "fireants")
+    assert {k for k, v in got.items() if v == "fireants"} == {
+        f"{s}_backend" for s in config.EXTERNAL_NL_STAGES
+    }
+    with pytest.raises(SystemExit, match="along one axis"):
+        _backends("-anat_nl_backend", "ants")
+    with pytest.raises(SystemExit, match="source's frame"):
+        _backends("-xrun_nl_backend", "ants", "-xrun_nonlin_in_source")
+
+
+def test_options_an_engine_cannot_honour_are_caught_before_the_script_is_written():
+    from fastfuncstuff.cli.autoproc import _engine_errors
+
+    bad = Options(moco_backend="3dvolreg", stage_overrides={"moco": "-cost lpa -reweight"})
+    assert "-cost" in _engine_errors(bad)[0] and "-reweight" in _engine_errors(bad)[0]
+    fine = Options(moco_backend="3dvolreg", stage_overrides={"moco": "-engine_opts='-maxite 40'"})
+    assert not _engine_errors(fine)

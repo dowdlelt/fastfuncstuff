@@ -51,7 +51,7 @@ need testing. New tools default to this group.
 | Model fitting and multi-stage workflows. Exercise optional model specifications, plots, caches and calls into other CLIs. | `ffs_deconvolve`, `ffs_fitbasis`, `ffs_hrfopt`, `ffs_hrftdv`, `ffs_librarian`, `ffs_z_pathfinder`, `ffs_reml`, `ffs_ridge`, `ffs_single`, `ffs_z_tps`, `ffs_util_concalc`, `ffs_varpart`, `ffs_xval_r2` |
 | Connectivity, dynamics and topography. Exercise optional fits, worker pools and visualizations. | `ffs_bsds`, `ffs_connfield`, `ffs_dynaica`, `ffs_fc`, `ffs_gradients`, `ffs_plexica`, `ffs_pyrf` |
 | Laminar analysis. Inspect nested process pools, thread limits and model state. | `ffs_laminar`, `ffs_z_laminar_sbi`, `ffs_z_laminar_tdv`, `ffs_laminascope` |
-| Subject-specific inputs and external dependencies. In particular, reface caches a loaded reference by path. Try replacing a file at the same path. | `ffs_medic`, `ffs_phasereg`, `ffs_physio`, `ffs_segment`, `ffs_util_presurf`, `ffs_util_reface`, `ffs_veinmask` |
+| Subject-specific inputs and external dependencies. In particular, reface caches a loaded reference by path. Try replacing a file at the same path. | `ffs_medic`, `ffs_phasereg`, `ffs_physio`, `ffs_segment`, `ffs_util_presurf`, `ffs_util_extwarp`, `ffs_util_reface`, `ffs_veinmask` |
 | Plotting and reports. Check rendering backends, style changes and retained figures. | `ffs_hrftdv_plot`, `ffs_qc_report`, `ffs_qc_stack`, `ffs_qc_table`, `ffs_spatial_xcorr`, `ffs_util_prfplot`, `ffs_util_surfplot` |
 
 ## Run normally (6)

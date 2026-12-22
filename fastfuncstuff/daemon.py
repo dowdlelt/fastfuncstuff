@@ -121,6 +121,7 @@ SCRIPT_TO_MODULE: dict[str, str] = {
     "ffs_util_convert_medic": "fastfuncstuff.cli.util_convert_medic",
     "ffs_util_cost": "fastfuncstuff.cli.util_cost",
     "ffs_util_eventcheck": "fastfuncstuff.cli.util_eventcheck",
+    "ffs_util_extwarp": "fastfuncstuff.cli.util_extwarp",
     "ffs_util_fwhm": "fastfuncstuff.cli.util_fwhm",
     "ffs_util_gmm": "fastfuncstuff.cli.util_gmm",
     "ffs_util_localstat": "fastfuncstuff.cli.util_localstat",

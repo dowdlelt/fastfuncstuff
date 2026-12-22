@@ -1108,6 +1108,13 @@ _IGNORED_BY_ENGINES = frozenset({
 })  # fmt: skip
 
 
+def engine_clashes(args: argparse.Namespace) -> list[str]:
+    """Options set here that -engine's program cannot honour."""
+    allowed = _IGNORED_BY_ENGINES | (set(_AFNI_SPELLED) if args.engine == "3dAllineate" else set())
+    defaults = vars(parse_args([]))
+    return sorted(k for k, v in vars(args).items() if k not in allowed and v != defaults.get(k, v))
+
+
 def _validate_engine_args(args: argparse.Namespace) -> None:
     if args.engine == "ffs":
         if args.engine_opts is not None:
@@ -1115,13 +1122,11 @@ def _validate_engine_args(args: argparse.Namespace) -> None:
         return
     from fastfuncstuff.external import ExternalToolError, require
 
-    allowed = _IGNORED_BY_ENGINES | (set(_AFNI_SPELLED) if args.engine == "3dAllineate" else set())
-    defaults = vars(parse_args([]))
-    clash = [k for k, v in vars(args).items() if k not in allowed and v != defaults.get(k, v)]
+    clash = engine_clashes(args)
     if clash:
         raise SystemExit(
             f"Error: -engine {args.engine} makes the fit itself, so these cannot apply: "
-            + ", ".join(f"-{k}" for k in sorted(clash))
+            + ", ".join(f"-{k}" for k in clash)
             + ". Its own options go in -engine_opts."
         )
     try:

@@ -273,17 +273,26 @@ def _manifest_line(var: str, parts: list[str], indent: str = "  ") -> str:
     return f'{indent}printf \'%s\\n\' "{flat}" >> "${var}"'
 
 
-def _batch_launch(tool: str, var: str, skip_var: str, indent: str = "") -> str:
+def _on(engine: str) -> str:
+    """The device and job flags of a batched stage. A program that fits on the CPU gets the
+    whole stage there, so its runs can go side by side."""
+    device = "$CPU_DEVICE" if engine in config.CPU_ENGINES else "$DEVICE"
+    return f'-device "{device}" -batch_jobs "$JOBS"'
+
+
+def _batch_launch(tool: str, var: str, skip_var: str, indent: str = "", engine: str = "ffs") -> str:
     """One batched launch of ``tool`` over the manifest in ``$var``.
 
     Empty manifest → no call (the tools exit(1) on an empty -batch, and a stage
     can legitimately have nothing to do: single session, or every run its own
     anchor). ``skip_var`` is the stage's skip toggle, passed through as
     -batch_skip so a re-run only pays for jobs that are still missing outputs."""
+    if tool.startswith("ffs_util_extwarp"):
+        engine = tool.split()[-1]
     return (
         f'{indent}if [ -s "${var}" ]; then\n'
         f'{indent}  batch_skip=(); [ "${skip_var}" -eq 1 ] && batch_skip=(-batch_skip)\n'
-        f'{indent}  {tool} -batch "${var}" "${{batch_skip[@]}}" -device "$DEVICE"\n'
+        f'{indent}  {tool} -batch "${var}" "${{batch_skip[@]}}" {_on(engine)}\n'
         f"{indent}fi"
     )
 
@@ -1458,6 +1467,10 @@ set -euo pipefail
 
 OUT={shlex.quote(out_dir)}
 DEVICE={shlex.quote(opt.device)}          # compute device for every ffs stage; -device
+case "$DEVICE" in cpu*) CPU_DEVICE="$DEVICE" ;; *) CPU_DEVICE=cpu ;; esac  # for engines without a GPU
+JOBS={
+        shlex.quote(opt.jobs)
+    }          # runs of a stage side by side, on the CPU only: auto | N | NxT (T threads each); -jobs
 FMT={opt.fmt}           # working intermediates (read many times); -format
 FINAL_FMT={opt.final_fmt}     # final timeseries (portable); -final_format
 GLM_FMT={opt.glm_fmt}       # GLM stat buckets; -glm_format
@@ -1650,6 +1663,16 @@ def _spec_files(plan: Plan, bids_root: str | None) -> list[str]:
     ]
 
 
+def _engines(opt) -> list[str]:
+    """Other people's programs this script will call."""
+    used = [opt.moco_backend]
+    lin = config.LIN_BACKEND_STAGES
+    used += [getattr(opt, f"{s}_backend") for s in lin if s != "xrun" or opt.xrun_method != "moco"]
+    used += [getattr(opt, f"{s}_nl_backend") for s in lin if getattr(opt, f"{s}_nonlin")]
+    known = (*config.MOCO_BACKENDS[1:], *config.LIN_BACKENDS[1:], *config.EXTERNAL_NL_BACKENDS)
+    return list(dict.fromkeys(e for e in used if e in known))
+
+
 def _preflight(plan: Plan, bids_root: str | None = None) -> str:
     inputs = sorted(
         {str(pr.bold.mag_path) for pr in plan.runs}
@@ -1728,6 +1751,8 @@ def _preflight(plan: Plan, bids_root: str | None = None) -> str:
         tools = [*dict.fromkeys([*tools, _nl_tool(opt, "anat_nl").split()[0]])]
     if opt.ref_anat and opt.ref_anat_nonlin_method == "register":
         tools = [*dict.fromkeys([*tools, _nl_tool(opt, "ref_anat_nl").split()[0]])]
+    engines = _engines(opt)
+    engine_check = f"\nffs_util_extwarp -check {' '.join(engines)} || _missing=1" if engines else ""
     return f"""
 # =============================== stage: preflight ===========================
 echo '== preflight: inputs + tools =='
@@ -1737,7 +1762,7 @@ for f in \\
 do [ -f "$f" ] || {{ echo "MISSING INPUT: $f"; _missing=1; }}; done
 for t in {" ".join(tools)}; do
   command -v "$t" >/dev/null 2>&1 || {{ echo "MISSING TOOL: $t"; _missing=1; }}
-done
+done{engine_check}
 [ "$_missing" -eq 0 ] || {{ echo 'preflight failed'; exit 1; }}
 echo '   ok'
 """
@@ -2216,7 +2241,7 @@ for k in "${{RUN_KEYS[@]}}"; do
 {me3d_block}  printf '%s\\n' "-input $ins $base_str {moco_flags}{ts_arg} {_moco_reduction_flags(plan)} -1Dmatrix_save \\"${{mstem}}.aff12.1D\\" -1Dfile \\"${{mstem}}.motion.1D\\"{motsim_arg}{censor_arg}{_tool_qc_flags(plan)}$me_args" >> "$mocobatch"
 done
 batch_skip=(); [ "$skip_moco" -eq 1 ] && batch_skip=(-batch_skip)
-ffs_moco -batch "$mocobatch" "${{batch_skip[@]}}" -device "$DEVICE"
+ffs_moco -batch "$mocobatch" "${{batch_skip[@]}}" {_on(plan.options.moco_backend)}
 {me3d_links}"""
 
 
@@ -2701,7 +2726,9 @@ def _stage_xfmap(plan: Plan, script_stem: str) -> str:
                 )
             )
     if groups:
-        out.append(_batch_launch("ffs_allineate", "albatch", "skip_xfmap"))
+        out.append(
+            _batch_launch("ffs_allineate", "albatch", "skip_xfmap", engine=opt.xfmap_backend)
+        )
         if opt.xfmap_nonlin:
             out.append(_batch_launch(_nl_tool(opt, "xfmap_nl"), "fwbatch", "skip_xfmap"))
     if fmapmean_sessions:
@@ -2794,7 +2821,7 @@ def _stage_xrun(plan: Plan, script_stem: str) -> str:
         lin_append, group_decl, lin_launch = _xrun_moco_stack(src_var, opt)
     else:
         group_decl = ""
-        lin_launch = _batch_launch("ffs_allineate", "albatch", "skip_xrun")
+        lin_launch = _batch_launch("ffs_allineate", "albatch", "skip_xrun", engine=opt.xrun_backend)
         lin_append = _manifest_line(
             "albatch",
             [
@@ -3049,7 +3076,7 @@ def _stage_xses(plan: Plan, script_stem: str) -> str:
                 )
             )
     if nonref:
-        out.append(_batch_launch("ffs_allineate", "albatch", "skip_xses"))
+        out.append(_batch_launch("ffs_allineate", "albatch", "skip_xses", engine=opt.xses_backend))
         if opt.xses_nonlin:
             out.append(_batch_launch(_nl_tool(opt, "xses_nl"), "fwbatch", "skip_xses"))
     out.append(_qc_xses(plan))
@@ -4713,7 +4740,7 @@ for k in "${{RUN_KEYS[@]}}"; do
 {_final_me_jobs(plan, nwarp_flags)}  printf '%s\\n' "-source \\"$raw\\" -nwarp \\"${{CHAIN[$k]}}\\"${{JAC[$k]:+ -jac \\"${{JAC[$k]}}\\"}} -master stage10.warpmaster.nii$FMT -chain_base \\"$MASTER\\" -dxyz \\"$FINAL_DXYZ\\" {nwarp_flags} $st_str -save_mean \\"$meanf\\" -prefix \\"$outf\\"{phase_args}{surf_args}" >> "$nwarpbatch"
 done
 {_numcomps_final_jobs(plan)}{_sbref_final_jobs(plan)}batch_skip=(); [ "$skip_final" -eq 1 ] && batch_skip=(-batch_skip)
-ffs_nwarp -batch "$nwarpbatch" "${{batch_skip[@]}}" -device "$DEVICE"
+ffs_nwarp -batch "$nwarpbatch" "${{batch_skip[@]}}" {_on("ffs")}
 {_final_me_combine(plan)}echo 'done → stage10.final.*'
 {_qc_final(plan)}
 """

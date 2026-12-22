@@ -170,12 +170,36 @@ def nl_backends() -> tuple[str, ...]:
     return tuple(BACKENDS)
 
 
+# Other people's engines (fastfuncstuff/external.py). A nonlinear one goes through
+# ffs_util_extwarp, and only between images of one contrast on one grid: the stages that
+# restrict the warp to an axis or fit in the source's frame need our own.
+EXTERNAL_NL_BACKENDS = ("fireants", "3dQwarp", "ants")
+EXTERNAL_NL_STAGES = ("xrun_nl", "xfmap_nl", "xses_nl")
+MOCO_BACKENDS = ("ffs", "3dvolreg", "niimath")
+# Never offered for EPI to anat, where niimath's cortex boundary score was .55-.61 against
+# our .90 and AFNI's .83 on the same units (benchmark, 2026-12).
+LIN_BACKENDS = ("ffs", "3dAllineate", "niimath", "fireants")
+LIN_BACKEND_STAGES = ("xrun", "xfmap", "xses")
+# these fit on the CPU whatever the device
+CPU_ENGINES = ("3dvolreg", "3dAllineate", "niimath", "3dQwarp", "ants")
+
+
+def engine_opts(backend: str, stage: str) -> str:
+    """The default op string of a moco or linear stage when another program estimates."""
+    if stage == "moco":
+        return ""
+    # 3dAllineate takes our options by the same names
+    return DEFAULT_OPTS[stage] if backend == "3dAllineate" else "-rigid -final wsinc5"
+
+
 def nl_command(backend: str) -> str:
     """The executable for a backend, plus whatever fixes its identity.
 
     ``-force demons`` is not a tunable knob, it is *which engine this is* -- the
     three optical-flow backends are one command told apart by it.
     """
+    if backend in EXTERNAL_NL_BACKENDS:
+        return f"ffs_util_extwarp -engine {backend}"
     from fastfuncstuff.processing.tunespec import BACKEND_FIXED_ARGS, BACKENDS
 
     return " ".join([BACKENDS[backend].command, *BACKEND_FIXED_ARGS.get(backend, [])])
@@ -195,6 +219,8 @@ NL_BACKEND_OPTS: dict[str, str] = {
 
 def nl_stage_opts(backend: str, stage: str) -> str:
     """The default op string for one nonlinear stage under one backend."""
+    if backend in EXTERNAL_NL_BACKENDS:
+        return "-final_interp wsinc5"
     if backend == "formwarp":
         return _FORMWARP_OPTS[stage]
     if backend == "optiwarp_demons" and stage in ("xrun_nl", "xfmap_nl", "xses_nl"):

@@ -46,11 +46,21 @@ class Options:
     stage_overrides: dict[str, str] = field(default_factory=dict)
 
     def stage_opts(self, key: str) -> str:
+        engine = self.engine(key)
+        if engine != "ffs":
+            own = self.stage_overrides.get(key, config.engine_opts(engine, key))
+            return f"-engine {engine} {own}".strip()
         if key in self.stage_overrides:
             return self.stage_overrides[key]
         if key in config.NL_STAGE_KEYS:
             return config.nl_stage_opts(getattr(self, key + "_backend"), key)
         return config.DEFAULT_OPTS[key]
+
+    def engine(self, stage: str) -> str:
+        """Whose program estimates a moco or linear stage: "ffs" unless set."""
+        if stage == "moco" or stage in config.LIN_BACKEND_STAGES:
+            return getattr(self, f"{stage}_backend")
+        return "ffs"
 
     rest_analysis: list[str] = field(default_factory=list)
     rest_tasks: list[str] = field(default_factory=lambda: ["rest", "resting"])
@@ -296,6 +306,14 @@ class Options:
     xrun_nonlin_in_source: bool = False
     xfmap_nonlin_in_source: bool = False
     xses_nonlin_in_source: bool = False
+    # Another program for the motion (3dvolreg, niimath) or the cross-run/fmap/session
+    # matrices (3dAllineate, niimath, fireants). It only estimates; our tool runs it.
+    moco_backend: str = "ffs"
+    xrun_backend: str = "ffs"
+    xfmap_backend: str = "ffs"
+    xses_backend: str = "ffs"
+    # Runs of a stage at a time on the CPU -> JOBS (auto | N | NxT); a GPU goes one by one.
+    jobs: str = "auto"
     # Which engine estimates each nonlinear refinement. Per stage because the
     # stages are different problems: cross-run is a small residual between two
     # images of one head minutes apart, cross-session can be a different day and

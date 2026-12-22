@@ -185,6 +185,12 @@ _ENGINE_CANNOT = (
 )  # fmt: skip
 
 
+def engine_clashes(args: argparse.Namespace) -> list[str]:
+    """Options set here that -engine's program cannot honour."""
+    defaults = vars(parse_args([]))
+    return [k for k in _ENGINE_CANNOT if getattr(args, k, None) != defaults.get(k)]
+
+
 def _validate_engine_args(args: argparse.Namespace) -> None:
     if args.engine == "ffs":
         if args.engine_opts:
@@ -192,8 +198,7 @@ def _validate_engine_args(args: argparse.Namespace) -> None:
         return
     from fastfuncstuff.external import ExternalToolError, require
 
-    defaults = vars(parse_args([]))
-    clash = [k for k in _ENGINE_CANNOT if getattr(args, k, None) != defaults.get(k)]
+    clash = engine_clashes(args)
     if clash:
         sys.exit(
             f"Error: -engine {args.engine} estimates the motion itself, so these cannot apply: "

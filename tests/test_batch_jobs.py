@@ -19,7 +19,7 @@ def test_bad_specs_are_refused(bad):
 
 
 def test_a_tool_that_does_not_thread_gets_one_core_per_job():
-    plan = bj.plan_jobs(12, 10, PLENTY, 1.0, bj.SERIAL_SHARE["3dvolreg"])
+    plan = bj.plan_jobs(12, 10, PLENTY, 1.0, bj.SCALING["3dvolreg"])
     assert plan.jobs >= 6 and plan.jobs * plan.threads <= 10  # 6 to 10 at once: two rounds
 
 
@@ -33,13 +33,18 @@ def test_ram_limits_the_automatic_split_but_not_an_explicit_one():
 @pytest.mark.parametrize("n", [1, 2, 5, 12, 40])
 @pytest.mark.parametrize("share", [0.05, 0.2, 0.97])
 def test_auto_never_oversubscribes_and_never_loses_to_one_by_one(cores, n, share):
-    plan = bj.plan_jobs(n, cores, PLENTY, 1.0, share)
+    plan = bj.plan_jobs(n, cores, PLENTY, 1.0, (share, 0.0))
     assert plan.jobs <= n and plan.jobs * plan.threads <= cores
 
     def wall(j, t):
         return -(-n // j) * (share + (1 - share) / t)
 
     assert wall(plan.jobs, plan.threads) <= wall(1, min(cores, bj.MAX_THREADS)) + 1e-12
+
+
+def test_two_short_runs_are_not_worth_starting_workers_for():
+    assert bj.plan_jobs(2, 6, PLENTY, 1.0, (0.15, 0.30)).jobs == 1
+    assert bj.plan_jobs(12, 6, PLENTY, 1.0, (0.15, 0.30)).jobs > 1
 
 
 # A stand-in tool: the runner's own code path without torch-sized work

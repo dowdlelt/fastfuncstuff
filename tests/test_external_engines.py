@@ -195,3 +195,46 @@ def test_allineate_refuses_fitting_options_the_engine_cannot_honour(tmp_path):
     with pytest.raises(SystemExit, match="-optimizer"):
         allineate(["-base", "b.nii", "-source", "s.nii", "-prefix", str(tmp_path / "o"),
                    "-engine", "3dAllineate", "-optimizer", "adam", "-device", "cpu"])  # fmt: skip
+
+
+@needs("3dvolreg")
+def test_runs_side_by_side_give_what_one_by_one_gives(head, tmp_path, monkeypatch):
+    """ffs_moco itself through -batch_jobs: same numbers, every run written."""
+    import sys
+
+    from fastfuncstuff.cli.moco import main as moco
+
+    aff = oblique_affine()
+    lines = {"solo": [], "wide": []}
+    for i, p in enumerate(POSES):
+        m = afni_motion_to_dicom_matrix(np.array(p) + 0.3, aff, SHAPE)
+        ext.write_plain(torch.stack([head, moved(head, m, aff)]), tmp_path / f"in{i}.nii", aff)
+        for how in lines:
+            o = tmp_path / f"{how}{i}"
+            lines[how].append(f"-input {tmp_path}/in{i}.nii -prefix {o}.nii -1Dfile {o}.1D")
+    for how, jobs in (("solo", "1"), ("wide", "3x1")):
+        (tmp_path / how).write_text("\n".join(lines[how]) + "\n")
+        argv = ["-batch", str(tmp_path / how), "-batch_jobs", jobs, "-engine", "3dvolreg",
+                "-device", "cpu,1", "-verb", "0"]  # fmt: skip
+        monkeypatch.setattr(sys, "argv", ["ffs_moco", *argv])
+        moco(argv)
+    for i in range(3):
+        a, b = (np.loadtxt(tmp_path / f"{how}{i}.1D") for how in lines)
+        assert np.array_equal(a, b)
+        assert (tmp_path / f"wide{i}.nii").exists()
+
+
+@needs("3dQwarp")
+def test_the_warp_tool_writes_the_files_autoproc_expects(head, tmp_path):
+    from fastfuncstuff.cli.util_extwarp import main as extwarp
+
+    aff = oblique_affine()
+    ext.write_plain(head, tmp_path / "b.nii", aff)
+    ext.write_plain(torch.roll(head, 1, 1), tmp_path / "s.nii", aff)
+    args = ["-engine", "3dQwarp", "-base", str(tmp_path / "b.nii"), "-source",
+            str(tmp_path / "s.nii"), "-prefix", str(tmp_path / "nl.nii.gz"), "-save_warp",
+            "-warp_prefix", str(tmp_path / "w"), "-device", "cpu", "-verb", "0"]  # fmt: skip
+    assert extwarp(args) == 0
+    assert (tmp_path / "nl.nii.gz").exists() and (tmp_path / "w_WARP.nii.gz").exists()
+    ext.write_plain(head[1:], tmp_path / "s.nii", aff)
+    assert extwarp(args) == 1  # another grid: refused, not resampled by its header
