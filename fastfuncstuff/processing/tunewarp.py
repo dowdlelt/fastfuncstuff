@@ -44,7 +44,6 @@ from .tuneopt import (
     config_key,
     frontier_hypervolume,
     in_band,
-    maximin,
     propose,
     scalarize_balanced,
     score_bands,
@@ -1445,8 +1444,10 @@ def spread_configs(
     """The defaults, every shipped preset, then settings spread evenly over the ladders.
 
     Laid out before anything is fit, so a dataset held out of the CHOICE was held out of
-    the candidates too. Each is as far as possible from those before it: stopping early
-    leaves a coarser map, not a lopsided one."""
+    the candidates too. Each uses the ladder values least used so far and, among those,
+    is as far as possible from the ones before it: stopping early leaves a coarser map,
+    not a lopsided one. Distance alone only ever picks corners in this many dimensions,
+    and the middle of a ladder is where the regularization optimum was."""
     from .tunespec import PRESETS, RECIPES
 
     space = SearchSpace.from_params(
@@ -1464,13 +1465,19 @@ def spread_configs(
     # Fill from the first config that is not the defaults spelled out in full.
     default = {k: spec.param(k).default for k in space.keys}
     full = [{**default, **c} for c in out]
-    x = space.encode(lattice)
-    picks = maximin(x, n + len(out), rng, space.encode(full))
-    for i in picks:
-        if len(out) >= n:
-            break
-        if {**default, **lattice[i]} not in full:
-            out.append(lattice[i])
+    x, seen = space.encode(lattice), space.encode(full)
+    dist = np.sqrt(((x[:, None] - seen[None]) ** 2).sum(-1)).min(axis=1)
+    level = np.array([[a.values.index(c[a.key]) for a in space.axes] for c in lattice])
+    used = [np.zeros(len(a.values)) for a in space.axes]
+    while len(out) < n and dist.max() > 0:
+        load = sum((u[level[:, j]] for j, u in enumerate(used)), np.zeros(len(lattice)))
+        load[dist <= 0] = np.inf  # already taken
+        least = np.flatnonzero(load == load.min())
+        i = int(least[np.argmax(dist[least])])
+        out.append(lattice[i])
+        for j, u in enumerate(used):
+            u[level[i, j]] += 1
+        dist = np.minimum(dist, np.sqrt(((x - x[i]) ** 2).sum(axis=1)))
     return out[:n]
 
 

@@ -102,6 +102,20 @@ def test_spread_settings_are_fixed_in_advance_and_nested():
     assert len({repr(sorted(c.items())) for c in many}) == 20
 
 
+def test_spread_settings_use_the_middle_of_each_ladder():
+    from collections import Counter
+
+    from fastfuncstuff.processing.tunespec import RECIPES, resolve_tunable
+    from fastfuncstuff.processing.tunewarp import spread_configs
+
+    recipe = RECIPES["datasets_T1"]
+    drawn = [c for c in spread_configs(recipe, "optiwarp_demons", 24) if c]
+    for p in resolve_tunable(recipe, "optiwarp_demons"):
+        n = Counter(c[p.key] for c in drawn if p.key in c)
+        # Farthest-point picks alone gave 0 of 24 to total_sigma 0.75 and 1.0 mm.
+        assert min(n[v] for v in p.values) >= 4, (p.key, n)
+
+
 def test_recipe_ladders_replace_the_general_ones_for_that_recipe_only():
     from fastfuncstuff.processing.tunespec import RECIPES, find_param, resolve_tunable
     from fastfuncstuff.processing.tunewarp import spread_configs
