@@ -170,3 +170,22 @@ def test_travelling_distortion_leaves_change_no_rigid_fit_removes():
     best = [run_arm("moco", "moco", "", build_moco(_parent(), _params("moco", distort=d, **kw), 5, CPU), CPU)[0]["false_best"]
             for d in (0.0, 5.0)]  # fmt: skip
     assert best[1] > 1.1 * best[0]
+
+
+@pytest.mark.parametrize("tool", ["formwarp", "optiwarp"])
+def test_a_warp_arm_gets_the_voxel_size(tool, monkeypatch):
+    """-automask_margin 4mm was applied as 4 voxels: the adapter dropped the grid's size."""
+    from fastfuncstuff import cli_utils
+    from fastfuncstuff.synth import adapters
+
+    seen = {}
+
+    def spy(ns, base, source, weight, device, voxdims=None):
+        seen["voxdims"] = voxdims
+        raise StopIteration
+
+    monkeypatch.setattr(cli_utils, "warp_support", spy)
+    vol = torch.ones(8, 8, 8)
+    with pytest.raises(StopIteration):
+        adapters.fit_warp(tool, vol, vol, "-automask", torch.device("cpu"), (3.0, 3.0, 2.0))
+    assert seen["voxdims"] == (3.0, 3.0, 2.0)

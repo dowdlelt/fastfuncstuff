@@ -84,7 +84,7 @@ def fit_warp(
         return _fit_qwarp(cli, ns, base, source, device, voxdims)
     base = sanitize_volume(base.cpu(), "-base", 0)
     source = sanitize_volume(source.cpu(), "-source", 0)
-    weight, mask, base_cover, src_cover = warp_support(ns, base, source, None, device)
+    weight, mask, base_cover, src_cover = warp_support(ns, base, source, None, device, voxdims)
     engine = getattr(importlib.import_module(f"fastfuncstuff.processing.{tool}"), tool)
     with torch.enable_grad():
         res = engine(
@@ -94,7 +94,7 @@ def fit_warp(
             mask=mask,
             fixed_cover=base_cover,
             moving_cover=src_cover,
-            config=cli._build_config(ns),
+            config=cli._build_config(ns, voxdims),
             device=device,
         )
     return torch.stack([c.detach().cpu().float() for c in res.fwd])
