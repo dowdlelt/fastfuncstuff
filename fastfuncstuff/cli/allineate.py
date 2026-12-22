@@ -409,7 +409,9 @@ Examples:
         "(run to run, session to session). For EPI to anatomy keep ffs: niimath put the "
         "cortex in the right place far less often there (benchmark, 2026-12). fireants is "
         "EXPERIMENTAL and runs on -device; the others run on the CPU. synthmorph is FreeSurfer's "
-        "mri_synthmorph, a trained network: any contrast, -rigid or -affine, about 5 GB of RAM.",
+        "mri_synthmorph, a trained network: -rigid or -affine, about 5 GB of RAM. "
+        "Good for a whole brain to a template: as accurate as ours in a third of the time on "
+        "the CPU (3 brains). Its rigid fits are 1 to 2 mm loose, and it fails on partial slabs.",
     )
     eng_group.add_argument(
         "-engine_opts",

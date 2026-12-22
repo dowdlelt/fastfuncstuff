@@ -4914,3 +4914,16 @@ def test_the_template_warp_can_be_synthmorphs():
     assert "synthmorph" in "".join(_lines_for(s, "ffs_util_extwarp -check"))
     words = Options(mni_backend=backend).stage_opts("mni_nonlin")
     assert not optcheck.check_opts("mni_nonlin", words, module="util_extwarp")
+
+
+def test_synthmorph_can_fit_the_template_affine_through_the_stage_options():
+    from fastfuncstuff.autoproc import optcheck
+    from fastfuncstuff.cli import allineate
+
+    words = "-affine -engine synthmorph"
+    assert not optcheck.check_opts("mni", words)
+    assert not allineate.engine_clashes(allineate.parse_args(words.split()))
+    s = _skull_script(
+        do_mni=True, mni_template="/t/MNI.nii.gz", stage_overrides={"mni": words}
+    )  # fmt: skip
+    assert "-engine synthmorph" in s

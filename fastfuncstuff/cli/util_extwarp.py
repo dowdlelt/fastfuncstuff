@@ -74,7 +74,8 @@ def parse_args(
         help="fireants: FireANTs' SyN, on -device (a GPU, in practice). 3dQwarp and ants "
         "(antsRegistration's SyN) run on the CPU. synthmorph is FreeSurfer's mri_synthmorph "
         "(-m deform), a trained network for whole brains of any contrast: on the CPU, 14 GB "
-        "of RAM; -engine_opts='-r 0.25' warps more freely (0 to 1, its default 0.5).",
+        "of RAM; -engine_opts='-r 0.25' warps more freely (0 to 1, its default 0.5). "
+        "Made for person to template; between two runs it took minutes and gained little.",
     )
     e.add_argument(
         "-engine_opts",

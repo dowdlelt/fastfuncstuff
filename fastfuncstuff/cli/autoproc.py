@@ -438,7 +438,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="optiwarp",
         help="engine for the nonlinear half of -do_mni. A family name picks the "
         "member the -type recipe prefers (optiwarp → optiwarp_hs for MNI_T1a). "
-        "synthmorph is FreeSurfer's mri_synthmorph, on the CPU with 14 GB of RAM. "
+        "synthmorph is FreeSurfer's mri_synthmorph, on the CPU with 14 GB of RAM: a gentler "
+        "warp that lines regions up less closely (Dice .52, ours .60, on 3 labelled brains). For "
+        "the affine half, -mni_opts '-affine -engine synthmorph'. "
         "(default: optiwarp)",
     )
     g.add_argument(
@@ -1114,7 +1116,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=config.LIN_BACKENDS,
         default=None,
         help="Program that fits the cross-run, cross-fmap and cross-session matrices "
-        "(default: ffs). EPI to anat always stays with ffs. fireants is EXPERIMENTAL.",
+        "(default: ffs). EPI to anat always stays with ffs. fireants is EXPERIMENTAL. synthmorph "
+        "was the least accurate between runs (2 pairs).",
     )
     for _stage in config.LIN_BACKEND_STAGES:
         g.add_argument(
