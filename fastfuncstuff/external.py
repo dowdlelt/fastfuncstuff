@@ -502,10 +502,13 @@ def estimate_warp(
 
 
 def _ras_to_afni_warp(field: Path, out: str | Path, affine: np.ndarray) -> None:
-    """SynthMorph's (x, y, z, 3) displacement on the base grid, RAS mm, as AFNI's DICOM mm."""
+    """SynthMorph's displacement on the base grid, RAS mm, as AFNI's DICOM mm. It is stored
+    (x, y, z, 1, 3) in a .nii and (x, y, z, 3) elsewhere."""
     import nibabel as nib
 
     d = np.asarray(nib.Nifti1Image.from_filename(str(field)).dataobj, dtype=np.float32)
+    if d.ndim == 5 and d.shape[3] == 1:
+        d = d[:, :, :, 0]
     if d.ndim != 4 or d.shape[3] != 3:
         raise ExternalToolError(f"synthmorph: expected an (x, y, z, 3) field, got {d.shape}")
     new = nib.Nifti1Image(d * np.array([-1, -1, 1], np.float32), affine)

@@ -147,6 +147,20 @@ def test_a_freesurfer_matrix_is_inverted_into_ours(tmp_path):
         ext.lta_to_aff12(lta, aff, saff)
 
 
+@pytest.mark.parametrize("shape", [(5, 6, 4, 3), (5, 6, 4, 1, 3)])
+def test_a_synthmorph_warp_is_read_in_either_layout(shape, tmp_path):
+    """RAS shifts to DICOM ones: x and y change sign. It writes a .nii as 5-D."""
+    import nibabel as nib
+
+    d = np.random.default_rng(0).normal(size=(5, 6, 4, 3)).astype(np.float32)
+    aff = oblique_affine()
+    nib.save(nib.Nifti1Image(d.reshape(shape), np.eye(4)), str(tmp_path / "f.nii"))
+    ext._ras_to_afni_warp(tmp_path / "f.nii", tmp_path / "w.nii", aff)
+    out = nib.Nifti1Image.from_filename(str(tmp_path / "w.nii"))
+    np.testing.assert_allclose(np.asarray(out.dataobj), d * [-1, -1, 1], rtol=1e-6)
+    np.testing.assert_allclose(out.affine, aff, atol=1e-5)
+
+
 def test_a_program_that_fails_says_why(tmp_path):
     with pytest.raises(ext.ExternalToolError, match="no such luck"):
         ext.run_program(["sh", "-c", "echo no such luck; exit 3"], tmp_path, 1, verb=0)
