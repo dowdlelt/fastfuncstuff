@@ -961,6 +961,28 @@ def qwarp(
     return warped, state.xd, state.yd, state.zd
 
 
+_MIN_BLOK_DATA = 0.1  # share of a blok that must hold data; see _drop_empty_bloks
+
+
+def _drop_empty_bloks(index: Tensor, nblok: int, base: Tensor) -> Tensor:
+    """Blok indices with the nearly empty bloks set to -1 (ignored).
+
+    Masking missing slices leaves bloks at the hole's corners that are all background
+    band but for a few voxels. Their correlation swings on those voxels, so their
+    gradient dwarfs the rest, every step is rejected and the fit returns no warp: seen
+    with 3 data voxels in a blok of 614."""
+    flat = index.reshape(-1).long()
+    used = flat >= 0
+    ids = flat[used]
+    data = (base.reshape(-1)[used] != 0).float()
+    total = torch.zeros(nblok, device=index.device).index_add_(0, ids, torch.ones_like(data))
+    held = torch.zeros(nblok, device=index.device).index_add_(0, ids, data)
+    empty = held < _MIN_BLOK_DATA * total
+    return (
+        torch.where(used & empty[flat.clamp_min(0)], -1, flat).reshape(index.shape).to(index.dtype)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Patch grid and checkerboard decomposition
 # ---------------------------------------------------------------------------
@@ -1561,6 +1583,8 @@ def _warpomatic(
         bs = assign_bloks((nz, ny, nx), (1.0, 1.0, 1.0), "tohd", config.blok_rad, mask=(mask > 0))
         blok_index_vol = bs.index.reshape(nz, ny, nx)
         nblok = bs.nblok
+        if config.coverage:
+            blok_index_vol = _drop_empty_bloks(blok_index_vol, nblok, base_original)
 
     # --- Level 0 bounds (always computed for level 1+ patch sizing) ---
     xwid = (imax - imin) // 8

@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from fastfuncstuff.processing.warp import QwarpConfig, qwarp
+from fastfuncstuff.processing.warp import QwarpConfig, _drop_empty_bloks, qwarp
 from fastfuncstuff.processing.weight import _gaussian_smooth_3d, flatten_brightness
 from fastfuncstuff.synth.acquire import bias_field
 from tests.test_synth import _parent
@@ -68,3 +68,13 @@ def test_coverage_changes_nothing_when_nothing_is_missing():
     )
     for x, y in zip(a, b, strict=True):
         torch.testing.assert_close(x, y, rtol=0, atol=1e-6)
+
+
+def test_a_blok_with_a_few_data_voxels_is_ignored():
+    """3 data voxels in a blok of 614 stopped a whole -coverage -lpa fit from moving."""
+    index = torch.tensor([0] * 100 + [1] * 100 + [-1] * 5)
+    base = torch.zeros(205)
+    base[:3] = 1  # blok 0: 3% data
+    base[100:160] = 1  # blok 1: 60% data
+    out = _drop_empty_bloks(index, 2, base)
+    assert (out[:100] == -1).all() and (out[100:200] == 1).all() and (out[200:] == -1).all()
