@@ -78,3 +78,59 @@ def length_arg(bare: Unit):
             raise argparse.ArgumentTypeError(str(e)) from None
 
     return convert
+
+
+def voxels_arg(text: str) -> Length | float:
+    """argparse ``type=`` for the engines' voxel knobs: a number, unless typed in mm."""
+    v = length_arg("vox")(text)
+    return v if v.unit == "mm" else v.value
+
+
+# --- What the warp engines take -------------------------------------------------------
+# A value that is already a plain number (a default, a preset) is in voxels.
+
+
+def to_voxels(v: Length | float, voxdims: Sequence[float] | None) -> float:
+    return v.voxels(voxdims) if isinstance(v, Length) else v
+
+
+def to_radius(v: Length | float, voxdims: Sequence[float] | None) -> int:
+    """A window half-width: whole voxels, and at least one when stated in mm."""
+    n = round(to_voxels(v, voxdims))
+    return max(1, n) if isinstance(v, Length) and v.unit == "mm" and v.value > 0 else n
+
+
+def to_patch(v: Length | float, voxdims: Sequence[float] | None) -> int:
+    """A patch width. In mm, the nearest odd width the qwarp basis allows (5 or more)."""
+    vox = to_voxels(v, voxdims)
+    if not isinstance(v, Length) or v.unit != "mm" or v.value == 0:
+        return round(vox)
+    return max(5, 2 * round((vox - 1) / 2) + 1)
+
+
+def parse_schedule(spec: str, voxdims: Sequence[float] | None) -> tuple[float, ...]:
+    """Per-level lengths, in voxels: ``3x2x1x0``, ``3x2x1x0vox`` or ``3x2x1x0mm``.
+
+    One unit, at the end, for every level."""
+    m = re.match(r"^\s*([0-9.eE+,x-]*[0-9.])\s*(mm|vox)?\s*$", spec)
+    if m is None:
+        raise ValueError(f"{spec!r} is not a schedule: use 3x2x1x0, or 3x2x1x0mm")
+    unit: Unit = "mm" if m[2] == "mm" else "vox"
+    return tuple(
+        Length(float(p), unit).voxels(voxdims) for p in m[1].replace(",", "x").split("x") if p
+    )
+
+
+def parse_shrink(spec: str, voxdims: Sequence[float] | None) -> tuple[int, ...]:
+    """Per-level shrink factors; in mm, the voxel size each level should work at."""
+    return tuple(max(1, round(f)) for f in parse_schedule(spec, voxdims))
+
+
+def parse_variance(spec: str | float, voxdims: Sequence[float] | None):
+    """ANTs' smoothing VARIANCE in voxels^2, one or per level; in mm, a smoothing SIGMA."""
+    if not isinstance(spec, str):
+        return spec
+    values = parse_schedule(spec, voxdims)
+    if spec.strip().endswith("mm"):
+        values = tuple(v * v for v in values)
+    return values[0] if len(values) == 1 else values

@@ -24,6 +24,7 @@ import argparse
 import shlex
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -67,7 +68,15 @@ from fastfuncstuff.processing.formwarp import (
 )
 from fastfuncstuff.processing.interp import WARP_INTERP_MODES
 from fastfuncstuff.processing.io import load_image, save_image, save_warp_field, save_warp_series
-from fastfuncstuff.units import voxdims_from_affine
+from fastfuncstuff.units import (
+    parse_schedule,
+    parse_shrink,
+    parse_variance,
+    to_radius,
+    to_voxels,
+    voxdims_from_affine,
+    voxels_arg,
+)
 from fastfuncstuff.utils import REGISTRATION_TF32
 
 
@@ -94,32 +103,15 @@ def _int_list(spec: str) -> tuple[int, ...]:
     return tuple(int(p) for p in spec.replace(",", "x").split("x") if p != "")
 
 
-def _float_list(spec: str) -> tuple[float, ...]:
-    """Parse an ANTs-style ``2x1x0`` (or ``2,1,0``) spec into a tuple of floats."""
-    return tuple(float(p) for p in spec.replace(",", "x").split("x") if p != "")
-
-
-def _maybe_list(spec: str | float) -> float | tuple[float, ...]:
-    """A single number stays one, applying to every level; ``4x3x2`` becomes per-level.
-
-    The default comes through as a float (argparse does not run ``type=`` on defaults),
-    so both forms have to be accepted here rather than at the parser.
-    """
-    if not isinstance(spec, str):
-        return spec
-    values = _float_list(spec)
-    return values[0] if len(values) == 1 else values
-
-
-def _style_knobs(args) -> dict:
+def _style_knobs(args, voxdims: Sequence[float] | None = None) -> dict:
     """The style's values for the style-dependent knobs, overridden by explicit flags."""
     knobs = dict(LEGACY_SYN) if args.style == "legacy" else {}
     given = {
-        "grad_step": args.grad_step,
-        "update_var": None if args.update_var is None else _maybe_list(args.update_var),
-        "total_var": None if args.total_var is None else _maybe_list(args.total_var),
-        "shrink_factors": None if args.shrink is None else _int_list(args.shrink),
-        "smoothing_sigmas": None if args.smooth is None else _float_list(args.smooth),
+        "grad_step": None if args.grad_step is None else to_voxels(args.grad_step, voxdims),
+        "update_var": None if args.update_var is None else parse_variance(args.update_var, voxdims),
+        "total_var": None if args.total_var is None else parse_variance(args.total_var, voxdims),
+        "shrink_factors": None if args.shrink is None else parse_shrink(args.shrink, voxdims),
+        "smoothing_sigmas": None if args.smooth is None else parse_schedule(args.smooth, voxdims),
         "iterations": None if args.iters is None else _int_list(args.iters),
         "convergence_window": args.conv_window,
         "convergence_threshold": args.conv_thresh,
@@ -311,16 +303,16 @@ def parse_args(
     p.add_argument(
         "-cc_radius",
         "-cc-radius",
-        type=int,
+        type=voxels_arg,
         default=_D.cc_radius,
-        help="CC neighborhood half-width in voxels (window (2r+1)^3).",
+        help="CC neighborhood half-width in voxels (window (2r+1)^3). Or a length such as 4mm.",
     )
     p.add_argument(
         "-lpa_sigma",
         "-lpa-sigma",
-        type=float,
+        type=voxels_arg,
         default=_D.lpa_sigma,
-        help="Neighborhood size (voxels) for the lpa/lpc metrics.",
+        help="Neighborhood size (voxels) for the lpa/lpc metrics. Or a length such as 3mm.",
     )
     p.add_argument(
         "-lpa_kernel",
@@ -349,10 +341,10 @@ def parse_args(
     p.add_argument(
         "-grad_step",
         "-grad-step",
-        type=float,
+        type=voxels_arg,
         default=None,
         help="Max per-iteration displacement in voxels of each level (ANTs SyN "
-        f"gradientStep; default {_D.grad_step:g}).",
+        f"gradientStep; default {_D.grad_step:g}). Or a length such as 0.1mm.",
     )
     p.add_argument(
         "-update_var",
@@ -361,7 +353,7 @@ def parse_args(
         help="Fluid regularization: update-field Gaussian VARIANCE in voxels^2 of each "
         f"level's grid, exactly ANTs' SyN[,updateFieldVariance] (default {_D.update_var:g}, "
         "i.e. sigma 1.73). Before 2026-11-26 this flag was a sigma: square old values. "
-        "One value for all levels, or one per level, e.g. 16x9x4x4.",
+        "One value for all levels, or one per level, e.g. 16x9x4x4. 1.73mm instead gives the smoothing SIGMA in mm.",
     )
     p.add_argument(
         "-total_var",
@@ -370,7 +362,7 @@ def parse_args(
         help="Elastic regularization: total-field Gaussian VARIANCE (voxels^2; 0=off; "
         "ANTs' SyN[,,totalFieldVariance]). One value for all levels, or one per level. "
         "Applied to the ACCUMULATED field every iteration, so a nonzero value at every "
-        "level decays the warp as it is built.",
+        "level decays the warp as it is built. 0.5mm instead gives the smoothing SIGMA in mm.",
     )
     p.add_argument(
         "-invert_iters",
@@ -385,14 +377,15 @@ def parse_args(
         "-shrink",
         type=str,
         default=None,
-        help=f"Per-level isotropic shrink factors (ANTs -f; default {_fmt_schedule(_D.shrink_factors)}).",
+        help=f"Per-level isotropic shrink factors (ANTs -f; default {_fmt_schedule(_D.shrink_factors)}). "
+        "8x4x2x1mm instead gives the voxel size each level should work at.",
     )
     p.add_argument(
         "-smooth",
         type=str,
         default=None,
         help="Per-level Gaussian pre-smoothing sigmas in voxels (ANTs -s ...vox; "
-        f"default {_fmt_schedule(_D.smoothing_sigmas)}).",
+        f"default {_fmt_schedule(_D.smoothing_sigmas)}). 3x2x1x0mm gives them in mm.",
     )
     p.add_argument(
         "-iters",
@@ -690,8 +683,10 @@ def main(argv: list[str] | None = None) -> int:
     return _dispatch_run(args, _select_device(args))
 
 
-def _build_config(args: argparse.Namespace) -> SynConfig:
-    """The SynConfig a command line asks for (shared with ``synth.adapters``)."""
+def _build_config(args: argparse.Namespace, voxdims: Sequence[float] | None = None) -> SynConfig:
+    """The SynConfig a command line asks for (shared with ``synth.adapters``).
+
+    ``voxdims`` (dx, dy, dz) in mm converts the lengths typed in mm; None = 1 mm."""
     warp_flags = 0
     if args.noXdis:
         warp_flags |= NO_X_DISP
@@ -702,8 +697,8 @@ def _build_config(args: argparse.Namespace) -> SynConfig:
 
     return SynConfig(
         metric=args.metric,
-        cc_radius=args.cc_radius,
-        lpa_sigma=args.lpa_sigma,
+        cc_radius=to_radius(args.cc_radius, voxdims),
+        lpa_sigma=to_voxels(args.lpa_sigma, voxdims),
         lpa_kernel=args.lpa_kernel,
         invert_iters=args.invert_iters,
         best_patience=args.best_patience,
@@ -714,7 +709,7 @@ def _build_config(args: argparse.Namespace) -> SynConfig:
         warp_flags=warp_flags,
         final_interp=args.final_interp,
         verb=args.verb,
-        **_style_knobs(args),
+        **_style_knobs(args, voxdims),
     )
 
 
@@ -804,7 +799,7 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
     voxdims = voxdims_from_affine(out_info["affine"])
     weight, mask, base_cover, src_cover = warp_support(args, base, source, weight, device, voxdims)
 
-    config = _build_config(args)
+    config = _build_config(args, voxdims)
 
     pfx = parse_prefix(args.prefix)
     prefix, nii_ext = pfx.stem, pfx.nifti_ext

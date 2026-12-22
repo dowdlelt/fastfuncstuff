@@ -35,6 +35,7 @@ import argparse
 import shlex
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -81,7 +82,15 @@ from fastfuncstuff.processing.optiwarp import (
     optiwarp,
 )
 from fastfuncstuff.processing.warp import QwarpConfig
-from fastfuncstuff.units import voxdims_from_affine
+from fastfuncstuff.units import (
+    parse_schedule,
+    parse_shrink,
+    to_patch,
+    to_radius,
+    to_voxels,
+    voxdims_from_affine,
+    voxels_arg,
+)
 from fastfuncstuff.utils import REGISTRATION_TF32
 
 
@@ -107,11 +116,6 @@ _D = OptiwarpConfig()
 def _int_list(spec: str) -> tuple[int, ...]:
     """Parse an ANTs-style ``4x2x1`` (or ``4,2,1``) spec into a tuple of ints."""
     return tuple(int(p) for p in spec.replace(",", "x").split("x") if p != "")
-
-
-def _float_list(spec: str) -> tuple[float, ...]:
-    """Parse an ANTs-style ``2x1x0`` (or ``2,1,0``) spec into a tuple of floats."""
-    return tuple(float(p) for p in spec.replace(",", "x").split("x") if p != "")
 
 
 _EPILOG = """\
@@ -388,9 +392,9 @@ def parse_args(
     flow.add_argument(
         "-match_sigma",
         "-match-sigma",
-        type=float,
+        type=voxels_arg,
         default=_D.match_sigma,
-        help="Neighborhood sigma (voxels) for -match localnorm.",
+        help="Neighborhood sigma (voxels) for -match localnorm. Or a length such as 3mm.",
     )
     flow.add_argument(
         "-demons_noise",
@@ -403,9 +407,9 @@ def parse_args(
     flow.add_argument(
         "-lk_radius",
         "-lk-radius",
-        type=int,
+        type=voxels_arg,
         default=_D.lk_radius,
-        help="Lucas-Kanade neighborhood half-width in voxels (window (2r+1)^3).",
+        help="Lucas-Kanade neighborhood half-width in voxels (window (2r+1)^3). Or a length such as 2mm.",
     )
     flow.add_argument(
         "-lk_reg",
@@ -445,16 +449,16 @@ def parse_args(
     reg.add_argument(
         "-max_step",
         "-max-step",
-        type=float,
+        type=voxels_arg,
         default=_D.max_step,
-        help="Cap on the largest per-iteration displacement, in voxels.",
+        help="Cap on the largest per-iteration displacement, in voxels. Or a length such as 1mm.",
     )
     reg.add_argument(
         "-update_sigma",
         "-update-sigma",
-        type=float,
+        type=voxels_arg,
         default=_D.update_sigma,
-        help="Fluid regularization: update-field Gaussian sigma (voxels; 0=off).",
+        help="Fluid regularization: update-field Gaussian sigma (voxels; 0=off). Or a length such as 1mm.",
     )
     reg.add_argument(
         "-jac_floor",
@@ -468,10 +472,10 @@ def parse_args(
     reg.add_argument(
         "-total_sigma",
         "-total-sigma",
-        type=float,
+        type=voxels_arg,
         default=_D.total_sigma,
         help="Elastic/diffusion regularization: total-field Gaussian sigma (voxels; "
-        "0=off, which lets the field get loose at small scales).",
+        "0=off, which lets the field get loose at small scales). Or a length such as 1mm.",
     )
     reg.add_argument(
         "-invert_iters",
@@ -484,13 +488,17 @@ def parse_args(
     # Multiresolution
     mr = p.add_argument_group("multiresolution")
     mr.add_argument(
-        "-shrink", type=str, default="4x2x1", help="Per-level isotropic shrink factors, e.g. 4x2x1."
+        "-shrink",
+        type=str,
+        default="4x2x1",
+        help="Per-level isotropic shrink factors, e.g. 4x2x1. 4x2x1mm instead gives the "
+        "voxel size each level should work at, whatever the data's own.",
     )
     mr.add_argument(
         "-smooth",
         type=str,
         default=_fmt_schedule(_D.smoothing_sigmas),
-        help="Per-level Gaussian pre-smoothing sigmas in voxels, e.g. 2x1x0.",
+        help="Per-level Gaussian pre-smoothing sigmas in voxels, e.g. 2x1x0. 2x1x0mm gives them in mm.",
     )
     mr.add_argument(
         "-iters",
@@ -530,16 +538,16 @@ def parse_args(
     met.add_argument(
         "-cc_radius",
         "-cc-radius",
-        type=int,
+        type=voxels_arg,
         default=_D.cc_radius,
-        help="CC neighborhood half-width in voxels (window (2r+1)^3).",
+        help="CC neighborhood half-width in voxels (window (2r+1)^3). Or a length such as 4mm.",
     )
     met.add_argument(
         "-lpa_sigma",
         "-lpa-sigma",
-        type=float,
+        type=voxels_arg,
         default=_D.lpa_sigma,
-        help="Neighborhood size (voxels) for the lpa/lpc metrics.",
+        help="Neighborhood size (voxels) for the lpa/lpc metrics. Or a length such as 3mm.",
     )
     met.add_argument(
         "-lpa_kernel",
@@ -566,21 +574,21 @@ def parse_args(
     )
     qw.add_argument(
         "-minpatch",
-        type=int,
+        type=voxels_arg,
         default=25,
-        help="-final_qwarp: smallest qwarp patch size in voxels (3dQwarp -minpatch).",
+        help="-final_qwarp: smallest qwarp patch size in voxels (3dQwarp -minpatch). Or a length such as 13mm.",
     )
     qw.add_argument(
         "-qwarp_start_patch",
         "-qwarp-start-patch",
-        type=int,
+        type=voxels_arg,
         default=0,
         help="-final_qwarp: patch width (voxels) the polish starts at, skipping every "
         "coarser level. The ladder normally opens on a whole-volume patch, which "
         "re-solves the global deformation the flow has already found -- and re-solving "
         "it worse is what ends the hand-off before a fine level ever runs. Set this "
         "near -minpatch to spend the polish only where patches beat flow. "
-        "0 = the full ladder.",
+        "0 = the full ladder. Or a length such as 25mm.",
     )
     qw.add_argument(
         "-qwarp_cost",
@@ -657,7 +665,14 @@ def parse_args(
     return args
 
 
-def _build_config(args: argparse.Namespace) -> OptiwarpConfig:
+def _build_config(
+    args: argparse.Namespace, voxdims: Sequence[float] | None = None
+) -> OptiwarpConfig:
+    """``voxdims`` (dx, dy, dz) in mm converts the lengths typed in mm; None = 1 mm."""
+
+    def vox(v):
+        return to_voxels(v, voxdims)
+
     warp_flags = 0
     if args.noXdis:
         warp_flags |= NO_X_DISP
@@ -669,8 +684,8 @@ def _build_config(args: argparse.Namespace) -> OptiwarpConfig:
     qcfg = None
     if args.final_qwarp:
         qcfg = QwarpConfig(
-            minpatch=args.minpatch,
-            start_patch=args.qwarp_start_patch,
+            minpatch=to_patch(args.minpatch, voxdims),
+            start_patch=to_patch(args.qwarp_start_patch, voxdims),
             cost_method=args.qwarp_cost,
             penalty_factor=args.qwarp_penfac,
             warp_flags=warp_flags,
@@ -683,24 +698,24 @@ def _build_config(args: argparse.Namespace) -> OptiwarpConfig:
         force=args.force,
         symmetric_force=not args.asymmetric_force,
         match=args.match,
-        match_sigma=args.match_sigma,
+        match_sigma=vox(args.match_sigma),
         demons_noise=args.demons_noise,
-        lk_radius=args.lk_radius,
+        lk_radius=to_radius(args.lk_radius, voxdims),
         lk_reg=args.lk_reg,
         gradient_weight=args.gradient_weight,
         hs_alpha=args.hs_alpha,
         hs_iters=args.hs_iters,
         step_mode=args.step_mode,
-        max_step=args.max_step,
+        max_step=vox(args.max_step),
         jac_floor=args.jac_floor,
-        update_sigma=args.update_sigma,
-        total_sigma=args.total_sigma,
-        shrink_factors=_int_list(args.shrink),
-        smoothing_sigmas=_float_list(args.smooth),
+        update_sigma=vox(args.update_sigma),
+        total_sigma=vox(args.total_sigma),
+        shrink_factors=parse_shrink(args.shrink, voxdims),
+        smoothing_sigmas=parse_schedule(args.smooth, voxdims),
         iterations=_int_list(args.iters),
         metric=args.metric,
-        cc_radius=args.cc_radius,
-        lpa_sigma=args.lpa_sigma,
+        cc_radius=to_radius(args.cc_radius, voxdims),
+        lpa_sigma=vox(args.lpa_sigma),
         lpa_kernel=args.lpa_kernel,
         convergence_window=args.conv_window,
         convergence_threshold=args.conv_thresh,
@@ -876,7 +891,7 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
     voxdims = voxdims_from_affine(out_info["affine"])
     weight, mask, base_cover, src_cover = warp_support(args, base, source, weight, device, voxdims)
 
-    config = _build_config(args)
+    config = _build_config(args, voxdims)
     pfx = parse_prefix(args.prefix)
     warp_stem, nii_ext = _warp_stem(args, pfx), pfx.nifti_ext
 

@@ -61,3 +61,42 @@ def test_both_warp_tools_reach_past_the_brain():
         assert size["0"] < size["4"] == size["4mm"] == size["2vox"]
         default = warp_support(cli.parse_args(io), vol, vol, None, cpu, (2.0, 2.0, 2.0))[1]
         assert int(default.sum()) == size["4mm"]
+
+
+def test_schedules_in_mm():
+    from fastfuncstuff.units import parse_schedule, parse_shrink, parse_variance, to_patch
+
+    fine = (0.7, 0.7, 0.7)
+    assert parse_schedule("3x2x1x0", fine) == parse_schedule("3x2x1x0vox", fine) == (3, 2, 1, 0)
+    assert parse_schedule("1.4,0.7mm", fine) == pytest.approx((2.0, 1.0))
+    assert parse_shrink("8x4x2x1mm", fine) == (11, 6, 3, 1)
+    assert parse_shrink("4x2x1mm", (2.0, 2.0, 2.0)) == (2, 1, 1)
+    assert parse_variance("16x9x4", fine) == (16, 9, 4)
+    assert parse_variance("1.4mm", fine) == pytest.approx(4.0)  # a sigma, squared
+    assert to_patch(parse_length("13mm", "vox"), fine) == 19
+    assert to_patch(parse_length("13", "vox"), fine) == 13
+
+
+@pytest.mark.parametrize("tool", ["optiwarp", "formwarp"])
+def test_mm_and_voxel_command_lines_agree_at_1mm(tool):
+    """The same numbers in mm are the same fit at 1 mm, and twice the voxels at 0.5 mm."""
+    import importlib
+
+    cli = importlib.import_module(f"fastfuncstuff.cli.{tool}")
+    io = ["-base", "b.nii", "-source", "s.nii", "-prefix", "p", "-verb", "0"]
+    nums = {"-lpa_sigma": "3", "-cc_radius": "4", "-shrink": "4x2x1", "-smooth": "2x1x0"}
+    if tool == "optiwarp":
+        nums |= {"-total_sigma": "1", "-update_sigma": "1.5", "-max_step": "1"}
+        nums |= {"-match_sigma": "3", "-lk_radius": "2", "-iters": "9x9x9"}
+    else:
+        nums |= {"-grad_step": "0.2", "-iters": "9x9x9"}
+
+    def config(suffix, voxdims):
+        argv = [x for k, v in nums.items() for x in (k, v + suffix * (k != "-iters"))]
+        return cli._build_config(cli.parse_args([*io, *argv]), voxdims)
+
+    half = (0.5, 0.5, 0.5)
+    assert config("mm", (1, 1, 1)) == config("", (1, 1, 1)) == config("vox", half)
+    fine = config("mm", half)
+    assert fine.lpa_sigma == 6.0 and fine.cc_radius == 8
+    assert fine.shrink_factors == (8, 4, 2) and fine.smoothing_sigmas == (4.0, 2.0, 0.0)
