@@ -47,6 +47,7 @@ SCALING = {
     "3dQwarp": (0.10, 0.05),
     "ants": (0.10, 0.05),
     "niimath": (0.10, 0.40),
+    "tedana": (1.0, 0.10),  # one thread, by its own default
 }
 DEFAULT_SCALING = (0.20, 0.20)
 

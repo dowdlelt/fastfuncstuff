@@ -104,7 +104,7 @@ Tools marked *(beta)* are working but less tested; exploratory ones are named `f
 
 | command | description |
 |---|---|
-| `ffs_autoproc` | Write a readable, resumable preprocessing script from a BIDS (or BIDS-like) dataset: moco, distortion correction (fieldmaps, blip-up/down, MEDIC), residual nonlinear motion (`ffs_locomoco`), NORDIC, alignment across runs and sessions, single-echo and multi-echo, volume and surface outputs, GLM. Runs of the same step are batched in one Python process, or side by side on a CPU (`-jobs`). Motion and EPI-to-EPI alignment can be handed to 3dvolreg, 3dAllineate, niimath, FireANTs, 3dQwarp or ANTs (`-moco_backend`, `-lin_backend`, `-nl_backend`). |
+| `ffs_autoproc` | Write a readable, resumable preprocessing script from a BIDS (or BIDS-like) dataset: moco, distortion correction (fieldmaps, blip-up/down, MEDIC), residual nonlinear motion (`ffs_locomoco`), NORDIC, alignment across runs and sessions, single-echo and multi-echo, volume and surface outputs, GLM. Runs of the same step are batched in one Python process, or side by side on a CPU (`-jobs`). Motion and EPI-to-EPI alignment can be handed to 3dvolreg, 3dAllineate, niimath, FireANTs, 3dQwarp or ANTs (`-moco_backend`, `-lin_backend`, `-nl_backend`), and multi-echo ICA to tedana (`-micare_backend`). |
 
 ### GLM and design
 

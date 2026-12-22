@@ -1663,13 +1663,21 @@ def _spec_files(plan: Plan, bids_root: str | None) -> list[str]:
     ]
 
 
-def _engines(opt) -> list[str]:
+def _engines(plan: Plan) -> list[str]:
     """Other people's programs this script will call."""
+    opt = plan.options
     used = [opt.moco_backend]
     lin = config.LIN_BACKEND_STAGES
     used += [getattr(opt, f"{s}_backend") for s in lin if s != "xrun" or opt.xrun_method != "moco"]
     used += [getattr(opt, f"{s}_nl_backend") for s in lin if getattr(opt, f"{s}_nonlin")]
-    known = (*config.MOCO_BACKENDS[1:], *config.LIN_BACKENDS[1:], *config.EXTERNAL_NL_BACKENDS)
+    if opt.micare and _any_me(plan):
+        used.append(opt.micare_backend)
+    known = (
+        *config.MICARE_BACKENDS[1:],
+        *config.MOCO_BACKENDS[1:],
+        *config.LIN_BACKENDS[1:],
+        *config.EXTERNAL_NL_BACKENDS,
+    )
     return list(dict.fromkeys(e for e in used if e in known))
 
 
@@ -1751,7 +1759,7 @@ def _preflight(plan: Plan, bids_root: str | None = None) -> str:
         tools = [*dict.fromkeys([*tools, _nl_tool(opt, "anat_nl").split()[0]])]
     if opt.ref_anat and opt.ref_anat_nonlin_method == "register":
         tools = [*dict.fromkeys([*tools, _nl_tool(opt, "ref_anat_nl").split()[0]])]
-    engines = _engines(opt)
+    engines = _engines(plan)
     engine_check = f"\nffs_util_extwarp -check {' '.join(engines)} || _missing=1" if engines else ""
     return f"""
 # =============================== stage: preflight ===========================
@@ -4837,17 +4845,23 @@ def model_input(pr, opt, fmt="$FINAL_FMT"):
 def _stage_micare(plan):
     if not plan.options.micare or not _any_me(plan):
         return ""
+    engine = plan.options.micare_backend
+    tool = "ffs_micare" + ("" if engine == "ffs" else f" -engine {engine}")
     extra = shlex.join(shlex.split(plan.options.micare_opts))
     return f"""
 # Multi-echo ICA on the resampled echoes. Preserve the uncleaned optimal combination.
+mebatch=stage10.micare.runs.txt; : > "$mebatch"
 for k in "${{RUN_KEYS[@]}}"; do
   [ "${{NECHO[$k]:-1}}" -gt 1 ] || continue
   pre="stage10.micare.${{FRAG[$k]}}."
-  if [ "$skip_final" -eq 1 ] && [ -f "${{pre}}desc-denoised_bold.nii$FINAL_FMT" ] && [ -s "${{pre}}rejected.1D" ] && [ -f "${{pre}}desc-tedana_metrics.tsv" ]; then continue; fi
-  ins=()
-  for e in $(seq 1 "${{NECHO[$k]}}"); do ins+=("stage10.final.${{FRAG[$k]}}.echo-$e.nii$FINAL_FMT"); done
-  ffs_micare -input "${{ins[@]}}" -tes ${{TES[$k]}} -prefix "$pre" -out_ext ".nii$FINAL_FMT" -device "$DEVICE" {extra}
+  ins=""
+  for e in $(seq 1 "${{NECHO[$k]}}"); do ins+=" \\"stage10.final.${{FRAG[$k]}}.echo-$e.nii$FINAL_FMT\\""; done
+  printf '%s\\n' "-input$ins -tes ${{TES[$k]}} -prefix \\"$pre\\"" >> "$mebatch"
 done
+if [ -s "$mebatch" ]; then
+  batch_skip=(); [ "$skip_final" -eq 1 ] && batch_skip=(-batch_skip)
+  {tool} -batch "$mebatch" "${{batch_skip[@]}}" -out_ext ".nii$FINAL_FMT" {_on(engine)} {extra}
+fi
 """
 
 

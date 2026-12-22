@@ -181,7 +181,8 @@ MOCO_BACKENDS = ("ffs", "3dvolreg", "niimath")
 LIN_BACKENDS = ("ffs", "3dAllineate", "niimath", "fireants")
 LIN_BACKEND_STAGES = ("xrun", "xfmap", "xses")
 # these fit on the CPU whatever the device
-CPU_ENGINES = ("3dvolreg", "3dAllineate", "niimath", "3dQwarp", "ants")
+CPU_ENGINES = ("3dvolreg", "3dAllineate", "niimath", "3dQwarp", "ants", "tedana")
+MICARE_BACKENDS = ("ffs", "tedana")
 
 
 def engine_opts(backend: str, stage: str) -> str:

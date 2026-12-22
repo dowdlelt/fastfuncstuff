@@ -159,7 +159,9 @@ def describe(plan: Plan, root: str, work_dir: str) -> dict:
         ica_blur_mm=opt.ica_blur,
         fc_atlas=opt.fc_atlas,
         fc_seed=opt.fc_seed_1d,
-        micare=opt.micare_mode if opt.micare else "off",
+        micare=(opt.micare_mode + (" (tedana)" if opt.micare_backend == "tedana" else ""))
+        if opt.micare
+        else "off",
         nordic=opt.want_nordic,
         motsim=opt.motsim,
         physio=opt.physio,

@@ -4696,7 +4696,13 @@ def test_micare_per_run_and_zero_selected_components(tmp_path, monkeypatch):
     opt = Options(micare=True, glm_ortvec=["micare"], device="cpu")
     plan = build_plan(subject, opt)
     script = write_script(plan, "wd", bids_root="/bids")
-    assert 'ffs_micare -input "${ins[@]}"' in script
+    (call,) = _lines_for(script, 'ffs_micare -batch "$mebatch"')
+    assert '-device "$DEVICE" -batch_jobs "$JOBS"' in call
+    opt.micare_backend = "tedana"
+    script = write_script(plan, "wd", bids_root="/bids")
+    (call,) = _lines_for(script, 'ffs_micare -engine tedana -batch "$mebatch"')
+    assert '-device "$CPU_DEVICE" -batch_jobs "$JOBS"' in call
+    assert _lines_for(script, "ffs_util_extwarp -check tedana")
     assert model_input(plan.runs[0], opt).startswith("stage10.final.")
     specs, _ = nuisance_specs("foo", opt, plan.runs)
     for spec, n in zip(specs, [0, 3], strict=True):
@@ -4860,7 +4866,9 @@ def test_every_external_default_is_accepted_by_the_tool_that_runs_it():
 def _backends(*argv):
     from fastfuncstuff.cli.autoproc import _resolve_nl_backends, build_parser
 
-    return _resolve_nl_backends(build_parser().parse_args(["-bids_dir", "/bids", "-subject", "X", *argv]))
+    return _resolve_nl_backends(
+        build_parser().parse_args(["-bids_dir", "/bids", "-subject", "X", *argv])
+    )
 
 
 def test_an_external_nl_backend_only_takes_the_stages_it_can_do():
@@ -4883,3 +4891,10 @@ def test_options_an_engine_cannot_honour_are_caught_before_the_script_is_written
     assert "-cost" in _engine_errors(bad)[0] and "-reweight" in _engine_errors(bad)[0]
     fine = Options(moco_backend="3dvolreg", stage_overrides={"moco": "-engine_opts='-maxite 40'"})
     assert not _engine_errors(fine)
+
+
+def test_quoted_engine_options_are_not_read_as_ours():
+    from fastfuncstuff.autoproc import optcheck
+
+    assert not optcheck.check_opts("moco", "-engine_opts='-heptic -maxite 40'")
+    assert optcheck.check_opts("moco", "-maxite 40")

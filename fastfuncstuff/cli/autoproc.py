@@ -980,9 +980,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fit rejected components in the model or use MICARE's cleaned volume series.",
     )
     g.add_argument(
+        "-micare_backend",
+        choices=config.MICARE_BACKENDS,
+        default="ffs",
+        help="tedana: run tedana itself for the components, on the CPU. ffs_micare starts it and "
+        "the files keep their names; its own report is in stage10.micare.RUN.tedana/.",
+    )
+    g.add_argument(
         "-micare_opts",
         default="",
-        help="Additional ffs_micare settings, e.g. '-tree minimal -seed 42'.",
+        help="Additional ffs_micare settings, e.g. '-tree minimal -seed 42'. With "
+        "-micare_backend tedana, its own options go in as -engine_opts='--tedort'.",
     )
 
     g = p.add_argument_group("cross-run / fmap / session alignment")
@@ -1785,6 +1793,15 @@ def _multiecho_errors(opt: Options, subject) -> list[str]:
             )
         if opt.micare_mode == "clean" and "micare" in opt.glm_ortvec:
             errs.append("Cannot regress MICARE components again after cleaning")
+        if opt.micare_backend != "ffs" and opt.micare_opts:
+            from fastfuncstuff.cli import micare as tool
+
+            if clash := tool.engine_clashes(tool.parse_args(shlex.split(opt.micare_opts))):
+                errs.append(
+                    "-micare_backend tedana cannot take "
+                    + ", ".join(f"-{c}" for c in clash)
+                    + " (-micare_opts)"
+                )
         if opt.micare_opts:
             errs += optcheck.check_opts("micare", opt.micare_opts, module="micare")
             blocked = {
@@ -1797,6 +1814,11 @@ def _multiecho_errors(opt: Options, subject) -> list[str]:
                 "-out_dir",
                 "-out_ext",
                 "-dummy_scans",
+                "-engine",
+                "-batch",
+                "-batch_run",
+                "-batch_skip",
+                "-batch_jobs",
             }
             if any(
                 x.split("=")[0].replace("-", "_").lstrip("_") in {k[1:] for k in blocked}
@@ -1804,7 +1826,8 @@ def _multiecho_errors(opt: Options, subject) -> list[str]:
                 if x.startswith("-")
             ):
                 errs.append(
-                    "-micare_opts cannot override pipeline inputs, outputs, device or trimming"
+                    "-micare_opts cannot override pipeline inputs, outputs, device, batching or "
+                    "trimming (the program is -micare_backend)"
                 )
     no_te = [f"{r.task} run {r.run or '-'}" for r in me if len(r.echo_tes) != r.n_echoes]
     if no_te:
@@ -3463,6 +3486,7 @@ def main(argv: list[str] | None = None) -> int:
         micare=args.micare,
         micare_mode=args.micare_mode,
         micare_opts=args.micare_opts,
+        micare_backend=args.micare_backend,
         want_nordic=eff(args.want_nordic, "want_nordic"),
         physio=eff(args.physio, "physio"),
         physio_mode=eff(args.physio_mode, "physio_mode", "nuisance"),

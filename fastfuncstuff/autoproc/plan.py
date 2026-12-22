@@ -77,6 +77,7 @@ class Options:
     micare: bool = False
     micare_mode: str = "regressors"
     micare_opts: str = ""
+    micare_backend: str = "ffs"  # whose multi-echo ICA: ours or tedana itself
 
     @property
     def micare_nuisance(self):

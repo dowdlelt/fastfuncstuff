@@ -344,3 +344,77 @@ def test_micare_budget_accounts_for_echoes_and_components(monkeypatch):
     assert memory.micare_voxel_chunk(100000, 3, 300, dev, n_components=100) < normal
     assert memory.micare_voxel_chunk(100000, 3, 300, dev, curvefit=True) < normal
     assert not memory.micare_decomposition_fits(100000, 300, dev)
+
+
+_FAKE_TEDANA = """#!{python}
+import sys, json, pathlib, numpy as np, nibabel as nib
+a = sys.argv[1:]
+out = pathlib.Path(a[a.index("--out-dir") + 1])
+echoes = [nib.load(p) for p in a[a.index("-d") + 1 : a.index("-e")]]
+(out / "said.json").write_text(json.dumps(a))
+(out / "tedana_report.html").write_text("report")
+nib.save(echoes[0], out / "desc-denoised_bold.nii.gz")
+nib.save(echoes[1], out / "desc-optcom_bold.nii.gz")
+n = echoes[0].shape[3]
+def tsv(name, scale):
+    rows = [f"{{scale * i}}\\t{{scale * 100 * i}}\\t{{scale * 7}}" for i in range(n)]
+    (out / name).write_text("ICA_00\\tICA_01\\tICA_02\\n" + "\\n".join(rows) + "\\n")
+tsv("desc-ICA_mixing.tsv", 1)
+if "--tedort" in a:
+    tsv("desc-ICAOrth_mixing.tsv", 2)
+(out / "desc-tedana_metrics.tsv").write_text(
+    "Component\\tkappa\\tclassification\\n"
+    "ICA_01\\t9\\trejected\\nICA_00\\t5\\taccepted\\nICA_02\\t1\\taccepted\\n")
+"""
+
+
+@pytest.mark.parametrize("ort", [False, True])
+def test_tedana_engine_keeps_our_names_and_picks_components_by_name(tmp_path, monkeypatch, ort):
+    """tedana may sort its table (here by kappa), so a rejected component is found by its
+    name in the mixing matrix, and it gets seconds, our mask and the run's TR."""
+    import json
+    import sys
+
+    import nibabel as nib
+
+    from fastfuncstuff.cli.micare import main
+
+    exe = tmp_path / "tedana"
+    exe.write_text(_FAKE_TEDANA.format(python=sys.executable))
+    exe.chmod(0o755)
+    monkeypatch.setenv("FFS_TEDANA", str(exe))
+    ball = np.linalg.norm(
+        np.indices((16, 16, 12)) - np.array([8, 8, 6])[:, None, None, None], axis=0
+    )
+    files = []
+    for e in range(3):
+        img = nib.Nifti1Image(
+            np.repeat(((ball < 5) * (900.0 - 200 * e) + 1)[..., None], 8, 3).astype("f4"),
+            np.diag([3, 3, 3, 1]),
+        )
+        img.header.set_zooms((3, 3, 3, 1.7))
+        files.append(str(tmp_path / f"e{e}.nii"))
+        nib.save(img, files[-1])
+    out = tmp_path / "out"
+    argv = ["-input", *files, "-tes", "15", "39", "63", "-out_dir", str(out), "-prefix", "r1.",
+            "-engine", "tedana", "-out_ext", ".nii", "-seed", "7", "-device", "cpu"]  # fmt: skip
+    main(argv + (["-engine_opts=--tedort"] if ort else []))
+    said = json.loads((out / "r1.tedana/said.json").read_text())
+    assert said[said.index("-e") + 1 : said.index("--mask")] == ["0.015", "0.039", "0.063"]
+    assert said[said.index("--seed") + 1] == "7" and "--tree" not in said
+    np.testing.assert_allclose(
+        np.loadtxt(out / "r1.rejected.1D"), (200 if ort else 100) * np.arange(8)
+    )
+    got = nib.load(out / "r1.desc-denoised_bold.nii")
+    np.testing.assert_allclose(got.get_fdata(), nib.load(files[0]).get_fdata())
+    assert got.header.get_zooms()[3] == pytest.approx(1.7)
+    assert (out / "r1.tedana/tedana_report.html").exists()
+    assert not list((out / "r1.tedana").glob("*bold*"))  # the big ones are not kept twice
+
+
+def test_tedana_engine_refuses_what_tedana_has_no_word_for(tmp_path):
+    from fastfuncstuff.cli.micare import main
+
+    argv = ["-input", "a", "b", "c", "-tes", "1", "2", "3", "-engine", "tedana", "-device", "cpu"]
+    with pytest.raises(SystemExit, match="ica_method melodic"):
+        main([*argv, "-ica_method", "melodic"])

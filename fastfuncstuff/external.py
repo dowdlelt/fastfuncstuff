@@ -37,7 +37,7 @@ class ExternalToolError(RuntimeError):
 @dataclass(frozen=True)
 class Engine:
     name: str  # as typed after -engine
-    program: str  # an executable, or a python package when setting is ""
+    program: str  # an executable; for FireANTs a python package
     setting: str  # ffs_util_config entry that locates it
     threads: bool = True  # False: one core however many it is given
 
@@ -50,7 +50,8 @@ ENGINES = {
         Engine("3dQwarp", "3dQwarp", "afni"),
         Engine("niimath", "niimath", "niimath"),
         Engine("ants", "antsRegistration", "ants"),
-        Engine("fireants", "fireants", ""),
+        Engine("fireants", "fireants", "fireants"),
+        Engine("tedana", "tedana", "tedana", threads=False),
     )
 }
 MOTION_ENGINES = ("3dvolreg", "niimath")
@@ -63,16 +64,10 @@ def locate(engine: str) -> str | None:
     from . import site_config
 
     e = ENGINES[engine]
-    if not e.setting:
-        from importlib.util import find_spec
-
-        spec = find_spec(e.program)
-        return (
-            None
-            if spec is None or not spec.submodule_search_locations
-            else str(next(iter(spec.submodule_search_locations)))
-        )
     where = site_config.get(e.setting)
+    if engine == "fireants":
+        ok = where and (Path(where) / "fireants" / "__init__.py").is_file()
+        return str(Path(where) / "fireants") if where and ok else None
     if where:
         p = Path(where)
         for cand in (p, p / e.program, p / "bin" / e.program):
@@ -85,11 +80,9 @@ def require(engine: str) -> str:
     path = locate(engine)
     if path is None:
         e = ENGINES[engine]
-        fix = (
-            f"ffs_util_config -set {e.setting}=/path/to/it"
-            if e.setting
-            else f"install the {e.program} python package beside fastfuncstuff"
-        )
+        fix = f"ffs_util_config -set {e.setting}=/path/to/it"
+        if engine == "fireants":
+            fix = "install that python package beside fastfuncstuff, or " + fix
         raise ExternalToolError(f"-engine {engine}: {e.program} was not found here; {fix}")
     return path
 
@@ -130,7 +123,7 @@ def _made(path: Path, engine: str, said: str) -> Path:
     return path
 
 
-def write_plain(data, path: Path, affine: np.ndarray) -> Path:
+def write_plain(data, path: Path, affine: np.ndarray, tr: float = 1.0) -> Path:
     """(z, y, x) or (t, z, y, x) data as an uncompressed float32 NIfTI."""
     import nibabel as nib
     import torch
@@ -142,8 +135,8 @@ def write_plain(data, path: Path, affine: np.ndarray) -> Path:
     img.set_qform(affine, code=1)
     img.set_sform(affine, code=1)
     img.header.set_xyzt_units("mm", "sec")
-    if arr.ndim == 4:  # no engine here uses the TR, but a 0 one is refused
-        img.header.set_zooms((*img.header.get_zooms()[:3], 1.0))
+    if arr.ndim == 4:  # only tedana's report uses the TR, but a 0 one is refused
+        img.header.set_zooms((*img.header.get_zooms()[:3], tr))
     nib.save(img, str(path))
     return path
 
@@ -328,7 +321,25 @@ def estimate_linear(
         return niimath_json_to_aff12(_made(out, engine, said), base_affine, source_affine)
 
 
+def _import_fireants() -> None:
+    """Make ``import fireants`` find the configured copy, without putting the folder it is in
+    (another environment's site-packages, perhaps) on the path for everything else."""
+    import sys
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    if "fireants" in sys.modules:
+        return
+    pkg = Path(require("fireants"))
+    spec = spec_from_file_location(
+        "fireants", pkg / "__init__.py", submodule_search_locations=[str(pkg)]
+    )
+    assert spec is not None and spec.loader is not None
+    sys.modules["fireants"] = module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+
 def _fireants_images(d: Path, device, *images: Path) -> list:
+    _import_fireants()
     from fireants.io.image import BatchedImages, Image
 
     return [BatchedImages([Image.load_file(str(p), device=device)]) for p in images]
@@ -347,6 +358,8 @@ def _quiet(verb: int):
 
 def _fireants_linear(base, source, base_affine, source_affine, transform, device, verb):
     import torch
+
+    _import_fireants()
     from fireants.registration.affine import AffineRegistration
     from fireants.registration.rigid import RigidRegistration
 
@@ -476,6 +489,7 @@ def _at_least_32(base, source, affine: np.ndarray):
 
 
 def _fireants_syn(d, base: Path, source: Path, itk: str, device: str, verb: int) -> None:
+    _import_fireants()
     from fireants.registration.syn import SyNRegistration
 
     F, M = _fireants_images(d, device, base, source)
@@ -506,3 +520,45 @@ def _qwarp_to_grid(warp: Path, out: str | Path, flat: np.ndarray, affine: np.nda
     new.set_qform(affine, code=1)
     new.set_sform(affine, code=1)
     nib.save(new, str(out))
+
+
+# ------------------------------------------------------------------ multi-echo ICA
+
+# what ffs_micare sets itself
+_TEDANA_OURS = ("-d", "-e", "--out-dir", "--prefix", "--convention", "--mask", "--dummy-scans")
+
+
+def run_tedana(
+    echoes: Sequence,
+    tes_s: Sequence[float],
+    mask,
+    affine: np.ndarray,
+    tr: float,
+    folder: Path,
+    *,
+    opts: Sequence[str] = (),
+    verb: int = 1,
+) -> Path:
+    """tedana on (t, z, y, x) echoes, everything it writes (BIDS names) left in ``folder``.
+    Echo times in seconds."""
+    exe = require("tedana")
+    ours = [o for o in opts if o.split("=")[0].replace("_", "-") in _TEDANA_OURS]
+    if ours:
+        raise ExternalToolError(f"-engine_opts: {', '.join(ours)} is set by ffs_micare itself")
+    threads = 1  # its own default; more tends to slow it down
+    words = [w for o in opts for w in o.split("=", 1)]
+    for flag in ("--n-threads", "--n_threads"):
+        if flag in words[:-1] and words[words.index(flag) + 1].isdigit():
+            threads = int(words[words.index(flag) + 1])
+    with tempfile.TemporaryDirectory(prefix="ffs_engine_") as tmp:
+        d = Path(tmp)
+        files = [write_plain(e, d / f"echo{i}.nii", affine, tr) for i, e in enumerate(echoes, 1)]
+        m = write_plain(mask, d / "mask.nii", affine)
+        said = run_program(
+            [exe, "-d", *files, "-e", *(f"{t:.6g}" for t in tes_s), "--mask", m,
+             "--out-dir", folder, *opts],
+            d, threads, verb,
+        )  # fmt: skip
+    for name in ("desc-ICA_mixing.tsv", "desc-tedana_metrics.tsv", "desc-denoised_bold.nii.gz"):
+        _made(folder / name, "tedana", said)
+    return folder
