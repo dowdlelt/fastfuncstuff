@@ -102,6 +102,33 @@ def test_spread_settings_are_fixed_in_advance_and_nested():
     assert len({repr(sorted(c.items())) for c in many}) == 20
 
 
+def test_recipe_ladders_replace_the_general_ones_for_that_recipe_only():
+    from fastfuncstuff.processing.tunespec import RECIPES, find_param, resolve_tunable
+    from fastfuncstuff.processing.tunewarp import spread_configs
+
+    recipe = RECIPES["datasets_T1"]
+    for name in recipe.ladders:
+        assert name in recipe.tune and find_param(name)  # a typo here would do nothing, silently
+    for backend in ("optiwarp_hs", "optiwarp_demons", "optiwarp_lk", "optiwarp_gradient"):
+        ladder = {p.key: p.values for p in resolve_tunable(recipe, backend)}["total_sigma"]
+        # Presets come along whatever the ladder; everything drawn must stay on it.
+        off = [
+            c for c in spread_configs(recipe, backend, 24) if c.get("total_sigma", 1) not in ladder
+        ]
+        assert len(off) <= 1
+    general = {p.key: p.values for p in resolve_tunable(RECIPES["MNI_T1"], "optiwarp_hs")}
+    assert general["total_sigma"] == find_param("optiwarp.total_sigma").values
+
+
+def test_match_sigma_reaches_the_engine_in_voxels():
+    from fastfuncstuff.processing.optiwarp import OptiwarpConfig
+    from fastfuncstuff.processing.tunespec import config_in_voxel_units
+
+    assert hasattr(OptiwarpConfig(), "match_sigma")
+    vox = config_in_voxel_units("optiwarp_hs", {"match_sigma": 6.0}, (0.5,) * 3)
+    assert vox == {"match_sigma": pytest.approx(12.0)}
+
+
 def _store(tmp_path, dice, margin=None, bending=None):
     """``dice[config][cohort]`` for two pairs per cohort, plus an affine-only row."""
     store = TrialStore(tmp_path / "trials.json")

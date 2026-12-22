@@ -421,6 +421,16 @@ _OW_SHARED = (
         "so this is checked before any regularization knob.",
     ),
     ParamSpec(
+        "optiwarp.match_sigma",
+        "-match_sigma",
+        (3.0, 6.0, 12.0),
+        6.0,
+        "metric",
+        "Neighbourhood the local z-score of -match localnorm is read over, in mm.",
+        units="mm",
+        bounds=(1.0, None),
+    ),
+    ParamSpec(
         "optiwarp.iters",
         "-iters",
         ((100, 70, 40), (300, 210, 120), (600, 420, 240)),
@@ -599,6 +609,9 @@ class Recipe:
     # of the verdict -- a second reading of the jury's own evidence, or the
     # intensity panel kept alongside a label jury so the two can be compared later.
     report: tuple[str, ...] = ()
+    # Ladders that replace a knob's own for this recipe, by dotted name, once earlier
+    # studies have shown which end of the general ladder is wasted on this kind of data.
+    ladders: dict[str, tuple[Any, ...]] = field(default_factory=dict)
     # Metric handed to formwarp/optiwarp when it is not ``optimize``. Without it a recipe
     # whose affine cost is lpa forces lpa on them, and its "defaults" row is not theirs.
     warp_metric: str = ""
@@ -825,12 +838,22 @@ RECIPES: dict[str, Recipe] = {
             "formwarp.coarsest",
             "optiwarp.total_sigma",
             "optiwarp.update_sigma",
-            "optiwarp.lpa_sigma",
+            "optiwarp.max_step",
+            "optiwarp.match_sigma",
             "optiwarp.coarsest",
             "optiwarp.hs_alpha",
+            "optiwarp.hs_iters",
             "optiwarp.demons_noise",
+            "optiwarp.lk_radius",
+            "optiwarp.lk_reg",
+            "optiwarp.gradient_weight",
         ),
-        backends=("qwarp", "formwarp", "optiwarp_demons", "optiwarp_hs"),
+        # Tune halves of six cohorts, 2026-12-22: 0 and 2 mm of total smoothing lost on
+        # every one of them, and the demons force did better damped harder.
+        ladders={
+            "optiwarp.total_sigma": (0.5, 0.75, 1.0, 1.5),
+            "optiwarp.demons_noise": (1.0, 2.0, 4.0),
+        },
         notes=(
             "Labels only mean the same thing within a cohort, so every pair stays inside "
             "one; what is general across them is the setting. Use -search spread, which "
@@ -1181,7 +1204,14 @@ def resolve_tunable(recipe: Recipe, backend: str) -> list[ParamSpec]:
     # optiwarp.* keys apply to all three force-model backends.
     prefix = "optiwarp" if backend.startswith("optiwarp") else backend
     wanted = {k.split(".", 1)[1] for k in recipe.tune if k.split(".", 1)[0] == prefix}
-    return [p for p in spec.params if p.key in wanted]
+    ladders = {
+        k.split(".", 1)[1]: v for k, v in recipe.ladders.items() if k.split(".", 1)[0] == prefix
+    }
+    return [
+        replace(p, values=ladders[p.key]) if p.key in ladders else p
+        for p in spec.params
+        if p.key in wanted
+    ]
 
 
 # ---------------------------------------------------------------------------
