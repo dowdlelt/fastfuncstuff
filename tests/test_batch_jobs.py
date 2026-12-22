@@ -69,6 +69,9 @@ def run(a, device):
     if a.mode == "killed":
         os.kill(os.getpid(), signal.SIGKILL)
     time.sleep(0.05)
+    end = time.time() + 60
+    while a.mode == "wait" and time.time() < end and not Path(a.prefix).with_name("o1").exists():
+        time.sleep(0.05)
     with open(a.prefix, "a") as f:
         f.write(f"{os.getpid()} {torch.get_num_threads()} {a.device}\\n")
 
@@ -106,7 +109,9 @@ def toy(tmp_path, monkeypatch):
 
 def test_every_run_happens_exactly_once_across_the_workers(toy, capsys):
     out, go = toy
-    go(["ok"] * 6)
+    # The first run holds its worker until the second is done, so a slow-starting worker
+    # cannot find the queue already empty.
+    go(["wait"] + ["ok"] * 5)
     rows = [(out / f"o{i}").read_text().splitlines() for i in range(6)]
     assert all(len(r) == 1 for r in rows)
     assert len({r[0].split()[0] for r in rows}) == 2, "both workers should have taken runs"

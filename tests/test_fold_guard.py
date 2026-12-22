@@ -307,6 +307,8 @@ class TestCeilingIsNotSearched:
         from fastfuncstuff.processing.tunespec import RECIPES
 
         for r in RECIPES.values():
+            if r.name == "datasets_T1":  # -search spread: every knob costs a fit on every pair
+                continue
             assert "formwarp.conv_threshold" in r.tune, r.name
             assert "optiwarp.conv_window" in r.tune, r.name
 
