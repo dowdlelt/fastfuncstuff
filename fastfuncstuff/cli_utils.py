@@ -51,6 +51,7 @@ from fastfuncstuff.design.polort import (  # noqa: F401 — re-exported, the CLI
     resolve_polort,
 )
 from fastfuncstuff.design.trim import TrimSpec, TrimTimingReport, shift_onsets_for_trim
+from fastfuncstuff.units import Length, length_arg
 
 # GIfTI counts: surface data go through the same writers (io/gifti.py), and the
 # .func/.shape qualifier stays with the extension so siblings keep it.
@@ -5532,6 +5533,16 @@ def add_coverage_args(parser, automask_help: str | None = None) -> None:
         "then vetoes the other image's good data.",
     )
     g.add_argument(
+        "-automask_margin",
+        type=length_arg("mm"),
+        default=Length(4.0, "mm"),
+        metavar="LENGTH",
+        help="How far past the brain edge the automask reaches: 4mm, 3vox, or a plain "
+        "number in mm. A mask that stops at the edge hides the dark gap between a brain "
+        "and a larger target, so nothing pulls the edge outward. 0 stops at the edge, as "
+        "before 2026-12-22.",
+    )
+    g.add_argument(
         "-nocoverage",
         "-no_coverage",
         "-no-coverage",
@@ -5695,6 +5706,7 @@ def warp_support(
     source: torch.Tensor,
     weight: torch.Tensor | None,
     device: torch.device,
+    voxdims: Sequence[float] | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """``(weight, mask, base_cover, source_cover)`` as ffs_optiwarp and ffs_formwarp
     hand them to their engines, from their shared automask/coverage flags.
@@ -5703,7 +5715,10 @@ def warp_support(
     cross-fill as well as exclude. The source's automask is taken on the temporal mean of
     a 4-D source, not per frame: the brain moves far too little between frames to matter
     and automask is the expensive part. Data coverage IS per frame (each tool's
-    ``_run_timeseries``). Shared so an in-process fit (``synth.adapters``) is the CLI's."""
+    ``_run_timeseries``). ``voxdims`` is the grid's (dx, dy, dz) in mm, for
+    ``-automask_margin``. Shared so an in-process fit (``synth.adapters``) is the CLI's."""
+    from fastfuncstuff.processing.mask import grow_mask
+
     base_brain, base_cover = image_support(
         base, args, device, args.automask or args.automask_base, "base", args.verb
     )
@@ -5714,6 +5729,7 @@ def warp_support(
     brain = combine_brain_masks(base_brain, src_brain, args.automask_intersect)
     mask = None
     if brain is not None:
+        brain = grow_mask(brain, args.automask_margin, voxdims)
         if weight is not None:
             weight = weight * brain.float()
         else:

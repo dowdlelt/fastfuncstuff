@@ -81,6 +81,7 @@ from fastfuncstuff.processing.optiwarp import (
     optiwarp,
 )
 from fastfuncstuff.processing.warp import QwarpConfig
+from fastfuncstuff.units import voxdims_from_affine
 from fastfuncstuff.utils import REGISTRATION_TF32
 
 
@@ -872,7 +873,8 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
             weight, _ = load_image(args.weight, device=torch.device("cpu"))
         weight = weight.float().to(device)
 
-    weight, mask, base_cover, src_cover = warp_support(args, base, source, weight, device)
+    voxdims = voxdims_from_affine(out_info["affine"])
+    weight, mask, base_cover, src_cover = warp_support(args, base, source, weight, device, voxdims)
 
     config = _build_config(args)
     pfx = parse_prefix(args.prefix)

@@ -24,6 +24,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from fastfuncstuff.units import voxel_scale
+
 # ---------------------------------------------------------------------------
 # Parameters
 # ---------------------------------------------------------------------------
@@ -1070,29 +1072,6 @@ def resolve_tunable(recipe: Recipe, backend: str) -> list[ParamSpec]:
 # The search, the trial table and the presets all speak millimetres; the engines
 # all speak voxels. Everything crossing that line goes through here, so there is
 # exactly one place where a study at 0.7 mm and a study at 1 mm are reconciled.
-
-
-def voxel_scale(voxdims: tuple[float, float, float] | None) -> float:
-    """One number for "how big is a voxel", for knobs that are isotropic in them.
-
-    The geometric mean, because these knobs -- a cubic patch size, a spherical
-    Gaussian sigma, a displacement magnitude -- act on a volume rather than along
-    an axis, and the geometric mean is the edge of the cube of equal volume. On
-    the near-isotropic anatomicals this is aimed at, every reasonable choice
-    agrees to within a percent; it matters only if someone tunes on 2 mm-thick
-    slices, where no single number is honest and the mean is at least the one
-    whose error is symmetric.
-
-    ``None`` means "not known", and yields 1.0 -- mm and voxels then coincide,
-    which is exactly the old behaviour and the right fallback for a caller that
-    has no image in hand.
-    """
-    if not voxdims:
-        return 1.0
-    dx, dy, dz = (abs(float(v)) for v in voxdims[:3])
-    if min(dx, dy, dz) <= 0:
-        return 1.0
-    return (dx * dy * dz) ** (1.0 / 3.0)
 
 
 def to_voxel_units(param: ParamSpec, value: Any, voxdims: tuple[float, float, float] | None) -> Any:

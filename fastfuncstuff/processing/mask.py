@@ -16,12 +16,15 @@ Key function:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
 from fastfuncstuff.unique import sorted_unique
+from fastfuncstuff.units import Length
 from fastfuncstuff.utils import replicate_pad_3d
 
 # ---------------------------------------------------------------------------
@@ -182,6 +185,31 @@ def _dilate_6conn(mask: Tensor, iterations: int = 2) -> Tensor:
     for _ in range(iterations):
         x = _dilate_6conn_once(x)
     return x[0, 0] > 0.5
+
+
+def grow_mask(mask: Tensor, margin: Length, voxdims: Sequence[float] | None = None) -> Tensor:
+    """Every voxel within ``margin`` of a (nz, ny, nx) mask.
+
+    ``voxdims`` is (dx, dy, dz) in mm, as in the file header. Distances are physical along
+    each axis, so a mm margin on thick slices takes fewer voxels through them.
+    """
+    if margin.value <= 0 or not mask.any():
+        return mask
+    from scipy.ndimage import distance_transform_edt
+
+    sampling = numpy.ones(3)
+    if margin.unit == "mm" and voxdims is not None:
+        sampling = numpy.abs(numpy.asarray(voxdims[:3], dtype=float))[::-1]
+    m = mask.cpu().numpy().astype(bool)
+    box = []
+    for ax in range(3):
+        hit = numpy.flatnonzero(m.any(axis=tuple(a for a in range(3) if a != ax)))
+        reach = int(margin.value / sampling[ax]) + 1
+        box.append(slice(max(int(hit[0]) - reach, 0), int(hit[-1]) + reach + 1))
+    crop = tuple(box)
+    out = m.copy()
+    out[crop] = distance_transform_edt(~m[crop], sampling=sampling) <= margin.value + 1e-4
+    return torch.from_numpy(out).to(mask.device)
 
 
 def _erode_6conn(mask: Tensor, iterations: int = 1) -> Tensor:
