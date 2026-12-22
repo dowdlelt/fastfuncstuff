@@ -14,18 +14,12 @@ from fastfuncstuff import external as ext
 from fastfuncstuff.processing.affine import apply_affine_interp, dicom_matrix_to_voxel
 from fastfuncstuff.processing.ffs_moco import afni_motion_to_dicom_matrix
 
-SHAPE = (30, 44, 40)  # z y x
+SHAPE = (46, 62, 52)  # z y x, 3.5 x 3 x 3 mm: room for a whole brain
 CPU = torch.device("cpu")
 
 
 def needs(engine):
     return pytest.mark.skipif(ext.locate(engine) is None, reason=f"{engine} is not installed")
-
-
-def on_blobs(engines):
-    """Those that can align the synthetic head. SynthMorph looks for brain anatomy: 3.5 mm off
-    on the blobs, 1.2 mm on a brain, so it has its own tests below."""
-    return [e for e in engines if e != "synthmorph"]
 
 
 def oblique_affine(shift=(0.0, 0.0, 0.0)):
@@ -34,26 +28,33 @@ def oblique_affine(shift=(0.0, 0.0, 0.0)):
     rz = np.array([[np.cos(b), -np.sin(b), 0], [np.sin(b), np.cos(b), 0], [0, 0, 1]])
     m = np.eye(4)
     m[:3, :3] = rx @ rz @ np.diag([-3.0, 3.0, 3.5])
-    m[:3, 3] = np.array([58.0, -70.0, -30.0]) + shift
+    m[:3, 3] = -m[:3, :3] @ [25.5, 30.5, 22.5] + shift
     return m
 
 
 @pytest.fixture(scope="module")
 def head():
-    """A blobby head: smooth outline, structure inside, dark outside."""
-    rng = np.random.default_rng(3)
-    z, y, x = np.meshgrid(*(np.linspace(-1, 1, n) for n in SHAPE), indexing="ij")
-    vol = 600.0 / (
-        1 + np.exp(18 * (np.sqrt((x / 0.72) ** 2 + (y / 0.8) ** 2 + (z / 0.75) ** 2) - 1))
-    )
-    for _ in range(40):
-        c, w = rng.uniform(-0.55, 0.55, 3), rng.uniform(0.08, 0.2)
-        vol += (
-            rng.uniform(-260, 260)
-            * np.exp(-((x - c[0]) ** 2 + (y - c[1]) ** 2 + (z - c[2]) ** 2) / (2 * w**2))
-            * (vol > 100)
-        )
-    return torch.as_tensor(np.clip(vol, 0, None), dtype=torch.float32)
+    """A real brain (the MNI template), so an engine is tested on what it is for: the
+    synthetic blobs used before put SynthMorph 3.5 mm off."""
+    import nibabel as nib
+
+    from fastfuncstuff.site_config import MNI_TEMPLATE, find_afni_file
+
+    path = find_afni_file(MNI_TEMPLATE)
+    if path is None:
+        pytest.skip("no MNI template here (ffs_util_config)")
+    img = nib.Nifti1Image.from_filename(str(path))
+    t1 = torch.as_tensor(np.asarray(img.dataobj[..., 0], np.float32).squeeze().T.copy())
+    # the template's voxel under each of ours, both grids centred, our x axis reversed
+    mm = torch.tensor([3.5, 3.0, 3.0]) / float(img.header.get_zooms()[0])
+    axes = [
+        (torch.arange(n) - (n - 1) / 2) * step / ((full - 1) / 2)
+        for n, step, full in zip(SHAPE, mm, t1.shape, strict=True)
+    ]
+    z, y, x = torch.meshgrid(*axes, indexing="ij")
+    smooth = torch.nn.functional.avg_pool3d(t1[None, None], 3, stride=1, padding=1)
+    grid = torch.stack([-x, y, z], -1)[None].float()
+    return torch.nn.functional.grid_sample(smooth, grid, align_corners=True)[0, 0]
 
 
 def moved(vol, matrix, affine, source_affine=None):
@@ -68,7 +69,7 @@ def worst_mm(got, want, affine):
     """Largest disagreement over the head, mm."""
     from fastfuncstuff.io.dsetinfo import cardinal_affine
 
-    ijk = np.array([[i, j, k, 1] for i in (8, 32) for j in (8, 36) for k in (6, 24)], float)
+    ijk = np.array([[i, j, k, 1] for i in (8, 43) for j in (8, 53) for k in (7, 38)], float)
     xyz = np.diag([-1.0, -1, 1, 1]) @ cardinal_affine(affine) @ ijk.T
     return float(np.linalg.norm(((got - want) @ xyz)[:3], axis=0).max())
 
@@ -87,22 +88,21 @@ def test_motion_comes_back_as_the_matrices_that_made_it(engine, external_base, h
     assert max(worst_mm(g, w, aff) for g, w in zip(got, want, strict=True)) < 0.15
 
 
-@pytest.mark.slow  # 3dAllineate 19s, niimath 23s, fireants 11s on one thread
-@pytest.mark.parametrize(
-    "engine", [pytest.param(e, marks=needs(e)) for e in on_blobs(ext.LINEAR_ENGINES)]
-)
+@pytest.mark.slow  # 33 to 73s each on one thread, on a busy machine
+@pytest.mark.parametrize("engine", [pytest.param(e, marks=needs(e)) for e in ext.LINEAR_ENGINES])
 def test_a_rigid_fit_across_two_grids_recovers_the_pose(engine, head):
     aff, saff = oblique_affine(), oblique_affine((4.0, -3.0, 2.0))
     want = afni_motion_to_dicom_matrix(np.array([2.0, -1.5, 1.0, 1.5, -2.0, 1.0]), aff, SHAPE)
     source = moved(head, want, aff, saff)
     kw = {"cost": "ls"} if engine == "3dAllineate" else {}
     got = ext.estimate_linear(engine, head, source, aff, saff, threads=1, device=CPU, verb=0, **kw)
-    assert worst_mm(got, want, aff) < 0.6  # a sixth of a voxel
+    # a fifth of a voxel; SynthMorph's own precision is no better than 1 to 2 mm
+    assert worst_mm(got, want, aff) < (2.0 if engine == "synthmorph" else 0.6)
 
 
-@pytest.mark.slow  # ants 18s, fireants 12s, 3dQwarp 4s on one thread
+@pytest.mark.slow  # 20 to 95s each on one thread, on a busy machine
 @pytest.mark.parametrize(
-    "engine", [pytest.param(e, marks=needs(e)) for e in on_blobs(ext.WARP_ENGINES)]
+    "engine", [pytest.param(e, marks=needs(e)) for e in ext.WARP_ENGINES if e != "synthmorph"]
 )
 def test_a_warp_is_read_back_in_our_layout(engine, head, tmp_path):
     from fastfuncstuff.cli.nwarp import main as nwarp
@@ -110,7 +110,7 @@ def test_a_warp_is_read_back_in_our_layout(engine, head, tmp_path):
 
     aff = oblique_affine()
     z, y, x = torch.meshgrid(*(torch.arange(n, dtype=torch.float32) for n in SHAPE), indexing="ij")
-    bump = 1.4 * torch.exp(-((x - 20) ** 2 + (y - 24) ** 2 + (z - 15) ** 2) / (2 * 7.0**2))
+    bump = 1.4 * torch.exp(-((x - 26) ** 2 + (y - 32) ** 2 + (z - 24) ** 2) / (2 * 7.0**2))
     grid = torch.stack([2 * (x / (SHAPE[2] - 1)) - 1, 2 * ((y + bump) / (SHAPE[1] - 1)) - 1,
                         2 * (z / (SHAPE[0] - 1)) - 1], -1)  # fmt: skip
     source = torch.nn.functional.grid_sample(
@@ -171,37 +171,8 @@ def test_a_synthmorph_warp_is_read_in_either_layout(shape, tmp_path):
     np.testing.assert_allclose(out.affine, aff, atol=1e-5)
 
 
-@pytest.mark.slow  # 84s on one thread
-@needs("synthmorph")
-def test_synthmorph_recovers_the_pose_of_a_real_brain():
-    import nibabel as nib
-
-    from fastfuncstuff.site_config import MNI_TEMPLATE, find_afni_file
-
-    path = find_afni_file(MNI_TEMPLATE)
-    if path is None:
-        pytest.skip("no MNI template here")
-    t1 = np.asarray(nib.Nifti1Image.from_filename(str(path)).dataobj[..., 0], np.float32).squeeze()
-    # 3 mm voxels under a tilted header whose x axis runs the other way
-    brain = torch.nn.functional.interpolate(
-        torch.as_tensor(t1.T.copy())[None, None], size=(64, 76, 64), mode="trilinear"
-    )[0, 0].flip(2)
-    tilt = oblique_affine()[:3, :3]
-    aff = np.eye(4)
-    aff[:3, :3] = 3.0 * tilt / np.linalg.norm(tilt, axis=0)
-    aff[:3, 3] = -aff[:3, :3] @ [31.5, 37.5, 31.5]
-    saff = aff.copy()
-    saff[:3, 3] += [4.0, -3.0, 2.0]
-    pose = np.array([2.0, -1.5, 1.0, 1.5, -2.0, 1.0])
-    want = afni_motion_to_dicom_matrix(pose, aff, tuple(brain.shape))
-    source = moved(brain, want, aff, saff)
-    got = ext.estimate_linear("synthmorph", brain, source, aff, saff, threads=1, verb=0)
-    assert worst_mm(np.eye(4), want, aff) > 7
-    assert worst_mm(got, want, aff) < 2.0  # measured 1.23: its own precision, not ours
-
-
 def test_a_synthmorph_warp_lands_on_a_tilted_dataset(head, tmp_path, monkeypatch):
-    """The program replaced by one that reports a known shift of the images it was handed."""
+    """A real fit takes minutes on one thread, so the program is replaced by one that reports a known shift of the images it was handed."""
     import nibabel as nib
 
     from fastfuncstuff.cli.nwarp import main as nwarp
