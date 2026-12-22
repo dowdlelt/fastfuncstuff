@@ -17,6 +17,7 @@ from fastfuncstuff.processing.optiwarp import (
     _flow_lk,
     _grad3,
     _resize_flow_field,
+    _squarings,
     _step_with_fold_guard,
     jacobian_determinant,
     optiwarp,
@@ -207,6 +208,14 @@ def test_grad3_matches_analytic_ramp():
     assert torch.allclose(gx[inner], torch.full_like(gx[inner], 3.0))
     assert torch.allclose(gy[inner], torch.full_like(gy[inner], 5.0))
     assert torch.allclose(gz[inner], torch.full_like(gz[inner], -2.0))
+
+
+@pytest.mark.parametrize("cap", [0.5, 1.0, 2.0, 4.0])
+def test_squaring_count_ignores_rounding_at_the_step_cap(cap):
+    """A capped step's norm is the cap give or take a digit; 1.0000001 took two squarings to
+    1.0's one, and the CPU and Metal warps of a brain pair ended up to 10 voxels apart."""
+    counts = {_squarings(cap * (1 + e)) for e in (-3e-7, 0.0, 3e-7)}
+    assert counts == {int(math.log2(cap / 0.5))}
 
 
 def test_exp_field_of_constant_velocity_is_that_displacement():

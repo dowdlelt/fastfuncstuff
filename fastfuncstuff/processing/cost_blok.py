@@ -632,6 +632,38 @@ def local_pearson_value_batched_prepared(
         swyy = _seg_batch(wy * yb)
         swxy = _seg_batch(wy * prepared.base[None, :])
 
+    return _score_blok_sums(prepared, swy, swyy, swxy, ppow)
+
+
+def metal_blok_points(prepared: BatchedLocalPearsonBase, points_xyz: Tensor) -> tuple:
+    """The match points sorted by blok, for :func:`affine_local_pearson_metal`."""
+    lengths = prepared.count.to(torch.int32)  # before the cumsum: float32 ends at 2**24
+    ptr = torch.cat([lengths.new_zeros(1), lengths.cumsum(0).to(torch.int32)])
+    pts = points_xyz.to(torch.float32)[prepared.gather].contiguous()
+    return pts, prepared.weight, prepared.weight * prepared.base, ptr
+
+
+def affine_local_pearson_metal(
+    prepared: BatchedLocalPearsonBase,
+    source: Tensor,
+    matrices: Tensor,
+    metal_points: tuple,
+    ppow: float = 1.0,
+) -> Tensor:
+    """Sample ``source`` at the match points under ``(B, 4, 4)`` candidates and score each,
+    in one Metal pass: no ``(B, M)`` samples, no padding (~6x over torch at a CMA-ES
+    generation's 68 candidates x 600k points). Trilinear, no autograd."""
+    from ..metal_kernels import blok_sums_metal
+
+    sums = blok_sums_metal(source, matrices, *metal_points)
+    return _score_blok_sums(prepared, sums[..., 0], sums[..., 1], sums[..., 2], ppow)
+
+
+def _score_blok_sums(
+    prepared: BatchedLocalPearsonBase, swy: Tensor, swyy: Tensor, swxy: Tensor, ppow: float
+) -> Tensor:
+    """``(B,)`` costs from each candidate's blok sums ``(B, nblok)``."""
+    B = swy.shape[0]
     sw_safe = prepared.weight_sum_safe
     xv = prepared.base_variance
     yv = swyy - swy * swy / sw_safe[None, :]

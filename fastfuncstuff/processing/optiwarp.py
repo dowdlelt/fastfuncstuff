@@ -395,8 +395,14 @@ def _max_norm(v: Field) -> float:
     return (v[0] ** 2 + v[1] ** 2 + v[2] ** 2).max().sqrt().item()
 
 
+# A step capped at ``max_step`` = 1 halves to exactly ``max_norm``, so without slack the last
+# digit of its norm chose one squaring or two, and the CPU and Metal fits parted there.
+_SQUARING_SLACK = 1e-3
+
+
 def _squarings(mag: float, max_norm: float = 0.5, max_squarings: int = 8) -> int:
     n = 0
+    max_norm *= 1.0 + _SQUARING_SLACK
     while mag > max_norm and n < max_squarings:
         mag *= 0.5
         n += 1
@@ -720,6 +726,14 @@ def _flow_hs(
     from .cost import _conv1d_along_axis, _make_kernel_1d
 
     k1d = _make_kernel_1d("gauss", 1.0, warped.device).to(dtype=warped.dtype)
+    if (
+        warped.device.type == "mps"
+        and warped.dtype == torch.float32
+        and not torch.compiler.is_compiling()
+    ):
+        from fastfuncstuff.metal_kernels import horn_schunck_metal
+
+        return horn_schunck_metal(grad, diff, inv_denom, k1d, n_iter)
     g3 = torch.stack((gx, gy, gz), dim=0)[None]
     # The first step starts from no flow, whose neighbourhood average is zero.
     d3 = -g3 * (diff * inv_denom)[None, None] if n_iter > 0 else torch.zeros_like(g3)

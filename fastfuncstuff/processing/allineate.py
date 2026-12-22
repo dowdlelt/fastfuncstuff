@@ -57,6 +57,7 @@ from .cost import (
 )
 from .cost_blok import (
     BlokSet,
+    affine_local_pearson_metal,
     assign_bloks,
     assign_bloks_points,
     local_pearson_value_batched_prepared,
@@ -64,6 +65,7 @@ from .cost_blok import (
     lpa_cost_batched,
     lpc_cost,
     lpc_cost_batched,
+    metal_blok_points,
     prepare_local_pearson_batched,
 )
 from .cost_hist import clip_range
@@ -512,6 +514,43 @@ def _grid_frame(
     nz, ny, nx = shape[-3:]
     centre = torch.tensor([(nx - 1) / 2.0, (ny - 1) / 2.0, (nz - 1) / 2.0], device=device)
     return centre, torch.tensor([float(v) for v in voxdims], device=device)
+
+
+# (base, weight) pairs of the alignment in progress. A re-anchor, a rescued start or
+# -cost auto refits on the same grids, and the weight of a 0.7 mm base is 2 s of median
+# filter and clustering each time.
+_autoweights: ContextVar[list[tuple[Tensor, Tensor]] | None] = ContextVar(
+    "_ffs_allineate_autoweights", default=None
+)
+
+
+@contextmanager
+def _autoweight_scope():
+    """Keep autoweights for one alignment, however many fits it makes."""
+    token = _autoweights.set([])
+    try:
+        yield
+    finally:
+        _autoweights.reset(token)
+
+
+def _autoweight(base: Tensor) -> Tensor:
+    """3dAllineate's autoweight of ``base``; callers must not write to it."""
+    known = _autoweights.get()
+    for seen, weight in known or ():
+        if seen is base or (seen.shape == base.shape and torch.equal(seen, base)):
+            return weight
+    weight = compute_weight_image(
+        base,
+        edge_fraction=0.05,
+        median_radius=2.25,
+        clusterize=True,
+        hist_cliplevel=True,
+    )
+    if known is not None:
+        known.append((base, weight))
+        del known[:-2]  # the work grid's and the base grid's
+    return weight
 
 
 @contextmanager
@@ -1875,6 +1914,12 @@ def _coarse_search_joint(
                 ctx.ppow,
             )
         costs = (-val) if is_lpc else val.abs()
+    elif source_blur.device.type == "mps" and ctx_c.interp == "linear":
+        with torch.no_grad():
+            val = affine_local_pearson_metal(
+                pearson_c, source_blur, matrices, metal_blok_points(pearson_c, pts_xyz), ctx.ppow
+            )
+        costs = (-val) if is_lpc else val.abs()
     else:
         chunk = compute_registration_candidate_batch_size(
             n_coarse,
@@ -2391,6 +2436,9 @@ def _batched_sampled_cost(
         cpu_direct_pts = (
             points_xyz.detach().to(source_stage.dtype).numpy()[pearson_base.cpu_csr[0]]
         ).T.copy()  # (3, M)
+    metal_pts = None
+    if source_stage.device.type == "mps" and ctx.interp == "linear":
+        metal_pts = metal_blok_points(pearson_base, points_xyz)
     micho_prep: cost_hist.PreparedJointHistBase | None = None
     cpu_micho_pts: np.ndarray | None = None
     if ctx.micho is not None:
@@ -2433,6 +2481,41 @@ def _batched_sampled_cost(
         c = (-val) if is_lpc else val.abs()
         if ctx.micho is not None:
             c = c + _micho_terms(ctx, base_pts, warped, weight_s, prepared=micho_prep)
+        if ctx.ov_weight > 0.0 and ctx.src_cov is not None:
+            c = c - ctx.ov_weight * _overlap_penalty(ctx, matrices)
+        return c
+
+    def score_metal(matrices: Tensor) -> Tensor:
+        val = affine_local_pearson_metal(
+            pearson_base, source_stage, onto_stage(matrices), metal_pts, ctx.ppow
+        )
+        c = (-val) if is_lpc else val.abs()
+        if ctx.micho is not None:
+            # the histogram terms read a subset of the points, so only those are sampled
+            idx = ctx.micho_subset(points_xyz.shape[0], points_xyz.device)
+            pick = slice(None) if idx is None else idx
+            pts = points_xyz[pick]
+            step = compute_registration_candidate_batch_size(
+                pts.shape[0],
+                matrices.shape[0],
+                matrices.device,
+                bytes_per_point=batched_sample_bytes_per_point(ctx.interp),
+            )
+            base_m = base_pts.reshape(-1)[pick]
+            weight_m = None if weight_s is None else weight_s.reshape(-1)[pick]
+            terms = [
+                _micho_terms(
+                    ctx,
+                    base_m,
+                    sample_affine_at_points_batched(
+                        source_stage, onto_stage(m), pts, zero_outside=True, interp=ctx.interp
+                    ),
+                    weight_m,
+                    prepared=micho_prep,
+                )
+                for m in matrices.split(step)
+            ]
+            c = c + torch.cat(terms)
         if ctx.ov_weight > 0.0 and ctx.src_cov is not None:
             c = c - ctx.ov_weight * _overlap_penalty(ctx, matrices)
         return c
@@ -2509,6 +2592,8 @@ def _batched_sampled_cost(
             if ctx.ov_weight > 0.0 and ctx.src_cov is not None:
                 c = c - ctx.ov_weight * _overlap_penalty(ctx, matrices)
             return c
+        if metal_pts is not None and no_grad:
+            return score_metal(matrices)
         # CMA-ES hands us population x trials matrices at once (289 of them for a
         # rigid fit at -tbest 16), and M is the full match-point set -- hundreds
         # of millions of sampled points, tens of GiB. Split the candidate axis
@@ -2647,6 +2732,15 @@ def _refine_cmaes_batched(
         (params_phys, costs): (T, 12) refined params and (T,) best costs.
     """
     p2m_b = _p2m_fns()[1]
+    cost_device, on_device_cost = device, batched_cost_fn
+    batch_free = _batch_is_free(cost_device, config.interp)
+    # Everything but the cost is matrices of 12 x 12 or less: only the cost runs on Metal.
+    device = cpu_if_mps(cost_device, "cma_state")
+    if device != cost_device:
+
+        def batched_cost_fn(matrices: Tensor) -> Tensor:
+            return on_device_cost(matrices.to(cost_device)).to(device)
+
     free_mask = _get_free_mask(config.dof)
     free_idx = torch.as_tensor(np.flatnonzero(free_mask), device=device)
     n = int(free_idx.numel())
@@ -2662,11 +2756,7 @@ def _refine_cmaes_batched(
         int(popsize)
         if popsize
         else int(_os.environ.get("FFS_CMA_LAM", "0"))
-        or (
-            max(8, 4 + int(3 * math.log(max(n, 2))) + 8)
-            if _batch_is_free(device, config.interp)
-            else _CPU_CMA_LAM
-        )
+        or (max(8, 4 + int(3 * math.log(max(n, 2))) + 8) if batch_free else _CPU_CMA_LAM)
     )
     sigma_min = float(_os.environ.get("FFS_CMA_SMIN", sigma_min))
     sigma0 = float(_os.environ.get("FFS_CMA_S0", sigma0))
@@ -2756,7 +2846,7 @@ def _refine_cmaes_batched(
     # A stopped trial's samples are never read again (best_c/best_x only move while
     # it is alive), so on the CPU, where each candidate is paid for, they are not
     # scored. On a GPU they ride along for free and the batch shape stays fixed.
-    skip_dead = not _batch_is_free(device, config.interp)
+    skip_dead = not batch_free
 
     def _evaluate(cand_free: Tensor) -> Tensor:
         """(T, L, n) free-subspace points -> (T, L) costs, in one batched call."""
@@ -4320,17 +4410,7 @@ def _prepare_grid(
     # Weight image — AFNI 3dAllineate mri_weightize: histogram clip level, median
     # pre-filter, and the bottom-clip + largest-cluster + erode cleanup that drops
     # the background (otherwise the smoothed weight fills the whole FOV).
-    weight = (
-        compute_weight_image(
-            base,
-            edge_fraction=0.05,
-            median_radius=2.25,
-            clusterize=True,
-            hist_cliplevel=True,
-        )
-        if config.autoweight
-        else None
-    )
+    weight = _autoweight(base) if config.autoweight else None
 
     if config.base_mask is not None:
         if tuple(config.base_mask.shape) != tuple(base.shape):
@@ -4644,7 +4724,11 @@ def allineate(
         config = AffineAlignConfig()
     # The recorder is reached through a ContextVar rather than five more parameters,
     # so it is opened here and the whole alignment runs inside it.
-    with _recording_movie(movie_recorder, _align_device(base, config)), _pivot_scope():
+    with (
+        _recording_movie(movie_recorder, _align_device(base, config)),
+        _pivot_scope(),
+        _autoweight_scope(),
+    ):
         saves = (save_automask_path, save_cmass_path, save_weight_path, save_cost_trace_path)
 
         def fit(cfg):

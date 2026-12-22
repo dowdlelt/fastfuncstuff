@@ -100,6 +100,7 @@ try:
     from fastfuncstuff.processing.roi_collapse import add_roi_args
     from fastfuncstuff.surface.ribbon_args import add_depth_args, depth_requested
     from fastfuncstuff.utils import (
+        cpu_if_mps,
         gaussian_blur_3d,
         scale_to_percent_signal,
     )
@@ -2789,6 +2790,9 @@ def main():
         float64_only="ffs_reml -use_double" if args.use_double else None,
         tf32=False,
     )
+    if cpu_if_mps(device, "reml") != device:
+        print("ffs_reml: the CPU beats Metal on this tool; running there.")
+        device = setup_device("cpu", tf32=False)
 
     if device.type == "cpu":
         from fastfuncstuff.utils import resolve_cpu_threads

@@ -278,6 +278,10 @@ _MPS_CPU_OPS: dict[str, str] = {
     "local_acf": "torch 2.14 M4 Max, 10 threads, 16 bench units (localacf, 2026-12-12): CPU "
     "beats MPS at every size and by more as they grow: 22k mask voxels 1.9 vs 3.2 s "
     "(1.7x), 125k 3.4 vs 9.6 s (2.8x), 338k 7.2 vs 22.3 s (3.1x)",
+    # The whole of ffs_reml's volume fit, not one op: the CPU has the semi-separable kernels
+    # (glm/arma_fast.py), and it keeps the accumulations in float64.
+    "reml": "torch 2.14 M4 Max, warm whole tool: 0.45 s CPU vs 1.84 s MPS (ds000224), 0.99 vs "
+    "2.14 s (192k mask voxels x 2 mm), 9.4 vs 13.6 s (0.8 mm, 2.2M mask voxels x 111 TRs)",
     "locomoco_small_slice": "torch 2.14 M4 Max, 10 CPU threads, ds003427, 29 slices, "
     "single-PE flow with Lanczos-3, two runs per device. At 64x64x6 and 64x64x12 "
     "CPU took 2.45-3.26 s vs Metal 3.67-5.18 s. At 128x128x6 they tied and "
@@ -290,6 +294,9 @@ _MPS_CPU_OPS: dict[str, str] = {
     "inv": "torch 2.14: (100,100) 0.60 ms vs 0.04 ms CPU (14x); (4,4) 33x; batched (1000,12,12) 1.5x",
     "solve_triangular": "torch 2.14: (300,300)x(300,5000) 1.18 ms vs 0.74 ms CPU (1.6x); "
     "batched (2000,32,8) 95.8 ms vs 0.48 ms (200x)",
+    # The CMA-ES bookkeeping of ffs_allineate (not its cost): a dozen ops a generation on
+    # (trials, n, n) with n <= 12, each its own launch, and two host syncs.
+    "cma_state": "torch 2.14 M4 Max, 4 affine trials: 1.50 ms a generation on MPS vs 0.61 ms CPU (2.5x)",
     "cholesky_solve": "torch 2.14: batched (2000,32,8) 182 ms vs 1.12 ms CPU (163x)",
     "cholesky_inverse": "torch 2.14: batched (2000,32,32) 105 ms vs 6.4 ms CPU (16x); "
     "batched (2000,8,8) 23x; (60,60) 68x; (300,300) 3.6x",

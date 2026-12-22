@@ -75,6 +75,13 @@ def _diffuse_series(data, m, fwhm_xyz, voxel_mm, preserve, device, verbose) -> n
         if preserve:
             np.copyto(out, data, where=~m[..., None])
         return out
+    if device.type == "mps":
+        from ..metal_kernels import diffuse_in_mask_metal
+
+        out = diffuse_in_mask_metal(data, m, fwhm_xyz, voxel_mm)
+        if preserve:
+            np.copyto(out, data, where=~m[..., None])
+        return out
     nt = data.shape[3]
     out = np.empty_like(data, order="F" if data.flags.f_contiguous else "C")
     vol_bytes = int(np.prod(data.shape[:3])) * 4
