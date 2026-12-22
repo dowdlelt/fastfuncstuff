@@ -1116,7 +1116,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=config.LIN_BACKENDS,
         default=None,
         help="Program that fits the cross-run, cross-fmap and cross-session matrices "
-        "(default: ffs). EPI to anat always stays with ffs. fireants is EXPERIMENTAL. synthmorph "
+        "(default: ffs). EPI to anat has its own, -anat_backend. fireants is EXPERIMENTAL. synthmorph "
         "was the least accurate between runs (2 pairs).",
     )
     for _stage in config.LIN_BACKEND_STAGES:
@@ -1126,6 +1126,15 @@ def build_parser() -> argparse.ArgumentParser:
             default=None,
             help=f"-lin_backend for the {_stage} step only",
         )
+    g.add_argument(
+        "-anat_backend",
+        choices=config.ANAT_BACKENDS,
+        default="ffs",
+        help="Program that fits the EPI to the anat. synthmorph (FreeSurfer's mri_synthmorph) "
+        "was right on 10 of 10 whole-brain EPIs to a T1, but 1 to 3 mm from ffs, which scored "
+        "better on 9. It fails on partial slabs, so an EPI covering under "
+        f"{config.ANAT_ENGINE_MIN_MM:.0f} mm is refused. An EPI to a T2 is untested.",
+    )
     for _stage, _what in (
         ("xrun", "cross-run"),
         ("xfmap", "cross-fmap-group"),
@@ -1761,7 +1770,7 @@ def _resolve_nl_backends(args) -> dict[str, str]:
 def _engine_errors(opt: Options) -> list[str]:
     """Options another program cannot honour, found now and not hours into the script."""
     errs = []
-    for stage in ("moco", *config.LIN_BACKEND_STAGES):
+    for stage in ("moco", "anat", *config.LIN_BACKEND_STAGES):
         if opt.engine(stage) == "ffs":
             continue
         if stage == "moco":
@@ -1778,6 +1787,25 @@ def _engine_errors(opt: Options) -> list[str]:
     if opt.xrun_method == "moco" and opt.xrun_backend != "ffs":
         errs.append("-xrun_method moco is ffs_moco's own; use it without another -xrun_backend")
     return errs
+
+
+def _slab_errors(opt: Options, subject) -> list[str]:
+    """-anat_backend synthmorph needs most of the head in the picture."""
+    from fastfuncstuff.io.dsetinfo import read_info
+
+    if opt.anat_backend == "ffs":
+        return []
+    for run in (r for s in subject.sessions for r in s.bold_runs):
+        try:
+            mm = min(read_info(str(run.mag_path)).fov)
+        except Exception:  # a missing input is reported by its own check
+            continue
+        if mm < config.ANAT_ENGINE_MIN_MM:
+            return [
+                f"-anat_backend {opt.anat_backend}: {Path(run.mag_path).name} covers only "
+                f"{mm:.0f} mm on one axis, and it fails on partial slabs; leave it at ffs"
+            ]
+    return []
 
 
 def _multiecho_errors(opt: Options, subject) -> list[str]:
@@ -2237,6 +2265,7 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
                 "sidecar. Pass -TR SECONDS (volume TR) or -slicetiming_method none."
             )
     errors += _multiecho_errors(opt, subject)
+    errors += _slab_errors(opt, subject)
     errors += _physio_errors(opt, subject, warnings)
     errors += _medic_errors(opt, subject)
     errors += _locomoco_phase_errors(opt, subject)
@@ -3571,6 +3600,7 @@ def main(argv: list[str] | None = None) -> int:
         xses_nonlin_in_source=eff(args.xses_nonlin_in_source, "xses_nonlin_in_source"),
         **nl_backends,
         moco_backend=args.moco_backend or "ffs",
+        anat_backend=args.anat_backend,
         **{
             f"{s}_backend": getattr(args, f"{s}_backend") or args.lin_backend or "ffs"
             for s in config.LIN_BACKEND_STAGES

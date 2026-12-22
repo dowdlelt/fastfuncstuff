@@ -4927,3 +4927,34 @@ def test_synthmorph_can_fit_the_template_affine_through_the_stage_options():
         do_mni=True, mni_template="/t/MNI.nii.gz", stage_overrides={"mni": words}
     )  # fmt: skip
     assert "-engine synthmorph" in s
+
+
+def test_synthmorph_fits_the_anat_only_when_asked_and_never_a_slab(tmp_path):
+    from types import SimpleNamespace
+
+    import nibabel as nib
+    import numpy as np
+
+    from fastfuncstuff.cli import allineate
+    from fastfuncstuff.cli.autoproc import _engine_errors, _slab_errors
+
+    opts = Options(anat_backend="synthmorph")
+    words = opts.stage_opts("anat")
+    assert "-rigid" in words and "-engine synthmorph" in words
+    assert not allineate.engine_clashes(allineate.parse_args(words.split()))
+    assert not _engine_errors(opts)
+    s = _skull_script(anat_backend="synthmorph")
+    at = s.index('-1Dmatrix_save "stage09.anat.aff12.1D"')
+    call = s[at : s.index("-device", at)]
+    assert "-engine synthmorph" in call and "-tbest" not in call
+    assert "synthmorph" in "".join(_lines_for(s, "ffs_util_extwarp -check"))
+    assert "synthmorph" not in _skull_script()
+
+    def subject(slices):
+        f = tmp_path / f"epi{slices}.nii"
+        nib.save(nib.Nifti1Image(np.zeros((64, 64, slices, 2), np.int16), np.diag([3, 3, 3, 1])), f)
+        return SimpleNamespace(sessions=[SimpleNamespace(bold_runs=[SimpleNamespace(mag_path=f)])])
+
+    assert not _slab_errors(opts, subject(44))
+    assert "42 mm" in _slab_errors(opts, subject(14))[0]
+    assert not _slab_errors(Options(), subject(14))

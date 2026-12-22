@@ -1674,6 +1674,8 @@ def _engines(plan: Plan) -> list[str]:
         used.append(opt.micare_backend)
     if opt.do_mni and _own_anat(opt):
         used.append(opt.mni_backend)
+    if _own_anat(opt):
+        used.append(opt.anat_backend)
     known = (
         *config.MICARE_BACKENDS[1:],
         *config.MOCO_BACKENDS[1:],
@@ -3376,7 +3378,7 @@ def _stage_anat(plan: Plan) -> str:
                 f'-prefix "{_al_anat(plan)}"',
                 '-1Dmatrix_save "stage09.anat.aff12.1D"',
                 *_split_flags(plan.options.stage_opts("anat")),
-                "-tbest 16",
+                *(["-tbest 16"] if opt.anat_backend == "ffs" else []),
                 *([f"-qc {QC_DIR} -qc_label anat"] if _qc_on(plan) else []),
                 '-device "$DEVICE"',
             ],

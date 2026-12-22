@@ -178,10 +178,15 @@ EXTERNAL_NL_STAGES = ("xrun_nl", "xfmap_nl", "xses_nl")
 # Of those, the one fitted to a template: trained on whole heads of many people
 EXTERNAL_MNI_BACKENDS = ("synthmorph",)
 MOCO_BACKENDS = ("ffs", "3dvolreg", "niimath")
-# Never offered for EPI to anat, where niimath's cortex boundary score was .55-.61 against
+# Not offered for EPI to anat, where niimath's cortex boundary score was .55-.61 against
 # our .90 and AFNI's .83 on the same units (benchmark, 2026-12).
 LIN_BACKENDS = ("ffs", "3dAllineate", "niimath", "fireants", "synthmorph")
 LIN_BACKEND_STAGES = ("xrun", "xfmap", "xses")
+# EPI to anat, asked for by name only. SynthMorph passed the tissue-boundary check on all 10
+# whole-brain EPIs tried, 1 to 3 mm from ours, which scored better on 9 (2026-12-22). On thin
+# slabs it was 100 mm off or failed the check, so those are refused.
+ANAT_BACKENDS = ("ffs", "synthmorph")
+ANAT_ENGINE_MIN_MM = 100.0
 # these fit on the CPU whatever the device
 CPU_ENGINES = ("3dvolreg", "3dAllineate", "niimath", "3dQwarp", "ants", "synthmorph", "tedana")
 MICARE_BACKENDS = ("ffs", "tedana")

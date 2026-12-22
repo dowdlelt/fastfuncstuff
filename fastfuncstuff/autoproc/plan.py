@@ -60,7 +60,7 @@ class Options:
 
     def engine(self, stage: str) -> str:
         """Whose program estimates a moco or linear stage: "ffs" unless set."""
-        if stage == "moco" or stage in config.LIN_BACKEND_STAGES:
+        if stage in ("moco", "anat", *config.LIN_BACKEND_STAGES):
             return getattr(self, f"{stage}_backend")
         return "ffs"
 
@@ -315,6 +315,7 @@ class Options:
     xrun_backend: str = "ffs"
     xfmap_backend: str = "ffs"
     xses_backend: str = "ffs"
+    anat_backend: str = "ffs"  # EPI to anat: ffs | synthmorph
     # Runs of a stage at a time on the CPU -> JOBS (auto | N | NxT); a GPU goes one by one.
     jobs: str = "auto"
     # Which engine estimates each nonlinear refinement. Per stage because the
