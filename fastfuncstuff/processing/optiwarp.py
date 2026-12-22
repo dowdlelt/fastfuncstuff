@@ -395,8 +395,14 @@ def _max_norm(v: Field) -> float:
     return (v[0] ** 2 + v[1] ** 2 + v[2] ** 2).max().sqrt().item()
 
 
+# A step capped at ``max_step`` = 1 halves to exactly ``max_norm``, so without slack the last
+# digit of its norm chose one squaring or two, and the CPU and Metal fits parted there.
+_SQUARING_SLACK = 1e-3
+
+
 def _squarings(mag: float, max_norm: float = 0.5, max_squarings: int = 8) -> int:
     n = 0
+    max_norm *= 1.0 + _SQUARING_SLACK
     while mag > max_norm and n < max_squarings:
         mag *= 0.5
         n += 1
