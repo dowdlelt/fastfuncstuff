@@ -1,0 +1,73 @@
+# Which labelled brains choose warp settings, and which only judge them. One rule:
+#
+#     settings are chosen on `tune`; the benchmark scores `test`; nothing seen on `test`
+#     goes back into a setting.
+#
+# Every dataset is on both sides, split by person. Drawn 2026-12-22 by a hash of the names
+# (Mindboggle: within each collection, keeping brains the benchmark had already scored in
+# `test`), before any tuning on it. Do not move a brain from `tune` to `test`, ever. Moving one from
+# `test` to `tune` spends it: say so in the note. ffs_tunewarp refuses the test folders.
+drawn: 2026-12-22
+datasets:
+  NIREP:
+    note: >-
+      0.7 mm, 32 cortical regions. The 2026-09 and 2026-11 presets (MNI_T1a) were tuned on all 16,
+      so a test score of those presets here is not independent.
+    tune:  # 12
+      [na01, na02, na03, na04, na06, na07, na08, na11, na12, na13, na15, na16]
+    test:  # 4
+      [na05, na09, na10, na14]
+  MGH10:
+    note: >-
+      Images re-stripped with SynthStrip (the published masks slice off the cerebellum). A few
+      pairs (g01/g02, g09/g10 among them) were scored on 2026-12-21/22; nothing was set from them.
+    tune:  # 6
+      [g04, g05, g06, g07, g09, g10]
+    test:  # 4
+      [g01, g02, g03, g08]
+  CUMC12:
+    note: >-
+      0.86 x 0.86 x 1.5 mm. Left out: m02 (missing slices), m05 (dropped on inspection). A few
+      pairs were scored on 2026-12-21/22; nothing was set from them.
+    tune:  # 6
+      [m06, m08, m09, m10, m11, m12]
+    test:  # 4
+      [m01, m03, m04, m07]
+  IBSR18:
+    note: >-
+      1.5 mm slices; one cortex label per side plus deep structures: tissue, not gyri.
+    tune:  # 11
+      [i01, i04, i06, i07, i08, i09, i11, i12, i15, i16, i17]
+    test:  # 7
+      [i02, i03, i05, i10, i13, i14, i18]
+  LPBA40:
+    note: >-
+      Native brains on the 1 mm label grid, cerebellum and brainstem included. No redistribution.
+    tune:  # 24
+      [s01, s02, s05, s08, s09, s10, s12, s13, s15, s18, s19, s20, s22, s23, s24, s25, s26, s28,
+       s29, s33, s34, s36, s38, s39]
+    test:  # 16
+      [s03, s04, s06, s07, s11, s14, s16, s17, s21, s27, s30, s31, s32, s35, s37, s40]
+  Mindboggle101:
+    note: >-
+      Afterthought-1, HLN-12-11 and MMRR-21-20 are in tune because the MNI_T1a hs preset was re-tuned
+      on them (2026-11-28). Left out: Colin27-1 (average of 27 scans, skull on), NKI-TRT-20-5 and
+      NKI-TRT-20-14 (the same people as NKI-RS-22-3 and NKI-RS-22-14).
+    tune:  # 32
+      [Afterthought-1, HLN-12-4, HLN-12-8, HLN-12-9, HLN-12-11, MMRR-21-1, MMRR-21-2, MMRR-21-7,
+       MMRR-21-9, MMRR-21-10, MMRR-21-16, MMRR-21-20, MMRR-21-21, NKI-RS-22-1, NKI-RS-22-5,
+       NKI-RS-22-9, NKI-RS-22-11, NKI-RS-22-12, NKI-RS-22-15, NKI-RS-22-17, NKI-TRT-20-1,
+       NKI-TRT-20-4, NKI-TRT-20-6, NKI-TRT-20-8, NKI-TRT-20-17, NKI-TRT-20-18, OASIS-TRT-20-1,
+       OASIS-TRT-20-2, OASIS-TRT-20-8, OASIS-TRT-20-10, OASIS-TRT-20-14, OASIS-TRT-20-19]
+    test:  # 66
+      [HLN-12-1, HLN-12-2, HLN-12-3, HLN-12-5, HLN-12-6, HLN-12-7, HLN-12-10, HLN-12-12,
+       MMRR-3T7T-2-1, MMRR-3T7T-2-2, MMRR-21-3, MMRR-21-4, MMRR-21-5, MMRR-21-6, MMRR-21-8,
+       MMRR-21-11, MMRR-21-12, MMRR-21-13, MMRR-21-14, MMRR-21-15, MMRR-21-17, MMRR-21-18,
+       MMRR-21-19, NKI-RS-22-2, NKI-RS-22-3, NKI-RS-22-4, NKI-RS-22-6, NKI-RS-22-7, NKI-RS-22-8,
+       NKI-RS-22-10, NKI-RS-22-13, NKI-RS-22-14, NKI-RS-22-16, NKI-RS-22-18, NKI-RS-22-19,
+       NKI-RS-22-20, NKI-RS-22-21, NKI-RS-22-22, NKI-TRT-20-2, NKI-TRT-20-3, NKI-TRT-20-7,
+       NKI-TRT-20-9, NKI-TRT-20-10, NKI-TRT-20-11, NKI-TRT-20-12, NKI-TRT-20-13, NKI-TRT-20-15,
+       NKI-TRT-20-16, NKI-TRT-20-19, NKI-TRT-20-20, OASIS-TRT-20-3, OASIS-TRT-20-4,
+       OASIS-TRT-20-5, OASIS-TRT-20-6, OASIS-TRT-20-7, OASIS-TRT-20-9, OASIS-TRT-20-11,
+       OASIS-TRT-20-12, OASIS-TRT-20-13, OASIS-TRT-20-15, OASIS-TRT-20-16, OASIS-TRT-20-17,
+       OASIS-TRT-20-18, OASIS-TRT-20-20, Twins-2-1, Twins-2-2]

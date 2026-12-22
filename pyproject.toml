@@ -239,7 +239,7 @@ exclude = ["tests*", "examples*"]
 "fastfuncstuff.micare" = ["trees/*.json"]
 "fastfuncstuff.benchmark.configs" = ["*.yaml"]
 "fastfuncstuff.demo" = ["*.yaml"]
-"fastfuncstuff.benchmark" = ["assets/*.m", "assets/*.py", "assets/*.html"]
+"fastfuncstuff.benchmark" = ["*.yaml", "assets/*.m", "assets/*.py", "assets/*.html"]
 "fastfuncstuff.viewer.shaders" = ["*.qsb", "*.vert", "*.frag"]
 
 [tool.pytest.ini_options]
