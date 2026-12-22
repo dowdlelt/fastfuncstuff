@@ -5466,7 +5466,9 @@ def run_batch_jobs(
     spec = getattr(defaults, "batch_jobs", "1")
     if claims is None and device.type == "cpu" and len(jobs) > 1 and spec != "1":
         requested = parse_device_arg(getattr(defaults, "device", None))[1]
-        plan = plan_batch(tool, [line for _, line in jobs], spec, requested)
+        engine = getattr(defaults, "engine", "ffs")
+        timed_as = tool if engine == "ffs" else engine
+        plan = plan_batch(timed_as, [line for _, line in jobs], spec, requested)
         if plan.jobs > 1:
             if verb >= 1:
                 print(f"{tool} batch: {len(jobs)} runs on the CPU, {plan}")

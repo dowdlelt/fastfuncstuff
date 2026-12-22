@@ -123,8 +123,10 @@ def _run_estimation(args, data, config, header_info, base_vol, input_file, verb)
 
     When -tpattern is given, resolve the TR (flag > JSON RepetitionTime > header)
     and run the alternating joint slice-timing + motion estimator; otherwise the
-    standard estimator.
+    standard estimator. -engine hands the estimate to another program.
     """
+    if args.engine != "ffs":
+        return _external_estimation(args, data, config, header_info, base_vol, verb)
     if config.slice_times is None:
         return moco(data, config, header_info=header_info, base_vol=base_vol)
 
@@ -155,6 +157,53 @@ def _run_estimation(args, data, config, header_info, base_vol, input_file, verb)
     if verb >= 1:
         print(f"Slice-timing-aware moco: {len(config.slice_times)} slices, TR={tr:.4f}s")
     return moco_spacetime(data, config, header_info=header_info, base_vol=base_vol)
+
+
+def _external_estimation(args, data, config, header_info, base_vol, verb):
+    """-engine: another program finds the motion, everything after that is ours."""
+    from fastfuncstuff.external import estimate_motion
+    from fastfuncstuff.processing.ffs_moco import moco_from_matrices
+
+    mats = estimate_motion(
+        args.engine,
+        data,
+        header_info["affine"],
+        config.base_index if base_vol is None else base_vol,
+        threads=torch.get_num_threads(),
+        twopass=args.twopass,
+        opts=None if args.engine_opts is None else shlex.split(args.engine_opts),
+        verb=verb,
+    )
+    return moco_from_matrices(data, config, mats, header_info, base_vol)
+
+
+# What shapes our own estimate and has no counterpart in another program's
+_ENGINE_CANNOT = (
+    "tpattern", "cost", "reweight", "blur", "slice_lowpass", "automask", "weight_automask",
+    "save_weight", "iterfile", "interp", "maxiter", "dxy_thresh", "dph_thresh", "fast",
+    "workhard", "chain_init", "stack",
+)  # fmt: skip
+
+
+def _validate_engine_args(args: argparse.Namespace) -> None:
+    if args.engine == "ffs":
+        if args.engine_opts:
+            sys.exit("Error: -engine_opts is for -engine 3dvolreg or niimath.")
+        return
+    from fastfuncstuff.external import ExternalToolError, require
+
+    defaults = vars(parse_args([]))
+    clash = [k for k in _ENGINE_CANNOT if getattr(args, k, None) != defaults.get(k)]
+    if clash:
+        sys.exit(
+            f"Error: -engine {args.engine} estimates the motion itself, so these cannot apply: "
+            + ", ".join(f"-{k}" for k in clash)
+            + ". Its own options go in -engine_opts."
+        )
+    try:
+        require(args.engine)
+    except ExternalToolError as exc:
+        sys.exit(f"Error: {exc}")
 
 
 def parse_args(
@@ -953,6 +1002,25 @@ def parse_args(
         "-thresh / -point_frac).",
     )
 
+    eng_group = parser.add_argument_group("Another program's estimate")
+    eng_group.add_argument(
+        "-engine",
+        choices=("ffs", "3dvolreg", "niimath"),
+        default="ffs",
+        help="Which program estimates the motion. 3dvolreg and niimath only estimate: the "
+        "series is still resampled here (-final_interp), and every output of this tool keeps "
+        "its name and meaning. They run on the CPU whatever -device says. 3dvolreg uses one "
+        "core, so give a batch of runs -batch_jobs auto.",
+    )
+    eng_group.add_argument(
+        "-engine_opts",
+        default=None,
+        metavar="'OPTS'",
+        help="Options in the engine's own words, as one string with an = sign, e.g. "
+        "-engine 3dvolreg -engine_opts='-heptic -maxite 40' (-heptic is what it gets without "
+        "this). -twopass is passed on to 3dvolreg; our other estimation options are refused.",
+    )
+
     # --- Hardware ---
     from fastfuncstuff.qc.record import add_qc_args
 
@@ -1587,6 +1655,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
     _validate_shiftcorr_args(args)
     _validate_phase_args(args)
     _validate_censor_args(args)
+    _validate_engine_args(args)
 
     # A bare -save_mean/-save_max/-save_min/-save_weight derives its path from
     # -prefix, and without one the run cannot write what it was asked for. Catch
@@ -2670,7 +2739,10 @@ def _run_multi_echo(
     if verb >= 1:
         print_cli_section("Estimating motion")
     t1 = time.time()
-    result = moco(reg_data, config, header_info=header_info, base_vol=base_vol)
+    if args.engine != "ffs":
+        result = _external_estimation(args, reg_data, config, header_info, base_vol, verb)
+    else:
+        result = moco(reg_data, config, header_info=header_info, base_vol=base_vol)
     _, nz_, ny_, nx_ = reg_data.shape
     vol_shape = (int(nz_), int(ny_), int(nx_))
     if verb >= 1:

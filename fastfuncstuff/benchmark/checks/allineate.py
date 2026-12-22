@@ -60,6 +60,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ...external import niimath_json_to_aff12, world_to_aff12
 from ...processing.edge_agreement import edge_alignment
 from ..arms import NIIMATH, available
 from ..refstore import timed_ref
@@ -132,31 +133,9 @@ def write_aff12(path, m: np.ndarray) -> None:
     Path(path).write_text(" ".join(f"{v:.8g}" for v in m[:3].ravel()) + "\n")
 
 
-def world_to_aff12(m: np.ndarray, base_affine: np.ndarray, source_affine: np.ndarray) -> np.ndarray:
-    """A fixed-world -> moving-world map (NIfTI RAS mm) as AFNI's base -> source aff12, which
-    works in each dataset's cardinal (de-obliqued) frame and in DICOM RAI."""
-    from ...processing.nwarpforge import compute_cardinal_affine
-
-    cb, cs = compute_cardinal_affine(base_affine), compute_cardinal_affine(source_affine)
-    ras = cs @ np.linalg.inv(source_affine) @ m @ base_affine @ np.linalg.inv(cb)
-    flip = np.diag([-1.0, -1.0, 1.0, 1.0])
-    return flip @ ras @ flip
-
-
 def header_aff12(base_affine: np.ndarray, source_affine: np.ndarray) -> np.ndarray:
     """The aff12 of the headers' own placement: both images where their headers put them."""
     return world_to_aff12(np.eye(4), base_affine, source_affine)
-
-
-def niimath_json_to_aff12(path, base_affine: np.ndarray, source_affine: np.ndarray) -> np.ndarray:
-    """niimath -allineate -savemat (fixed world -> moving world, true NIfTI RAS mm) as AFNI's
-    base -> source aff12: the same direction, but AFNI works in each dataset's cardinal
-    (de-obliqued) frame and in DICOM RAI. On an oblique EPI the two differ by the obliquity
-    (37 degrees on ds000030 sub-50056), so a plain axis flip is not enough."""
-    import json
-
-    m = np.asarray(json.loads(Path(path).read_text())["fixed_to_moving"], dtype=float)
-    return world_to_aff12(m, base_affine, source_affine)
 
 
 def epi_in_brain(epi: np.ndarray, brain: np.ndarray, vox_mm, dilate_mm: float = 3.0) -> float:

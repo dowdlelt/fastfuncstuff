@@ -47,6 +47,7 @@ from fastfuncstuff.cli_utils import (
 from fastfuncstuff.processing.affine import (
     apply_affine,
     apply_affine_wsinc5,
+    dicom_matrix_to_voxel,
     grid_from_dxyz,
     load_matrix_1D,
     save_matrix_1D,
@@ -395,6 +396,28 @@ Examples:
         "-shift_rotate_scale",
         action="store_true",
         help="9 DoF: translation + rotation + scale, no shears (AFNI -warp shift_rotate_scale)",
+    )
+
+    # --- Another program's fit ---
+    eng_group = parser.add_argument_group("Another program's fit")
+    eng_group.add_argument(
+        "-engine",
+        choices=("ffs", "3dAllineate", "niimath", "fireants"),
+        default="ffs",
+        help="Which program finds the matrix. The others only fit: the output is still "
+        "resampled here and the matrix written in the same form. For images of one contrast "
+        "(run to run, session to session). For EPI to anatomy keep ffs: niimath put the "
+        "cortex in the right place far less often there (benchmark, 2026-12). fireants is "
+        "EXPERIMENTAL and runs on -device; the other two run on the CPU.",
+    )
+    eng_group.add_argument(
+        "-engine_opts",
+        default=None,
+        metavar="'OPTS'",
+        help="Options in the engine's own words, as one string with an = sign: "
+        "-engine niimath -engine_opts='-cost hel'. -rigid, -cost and, for 3dAllineate, "
+        "-source_automask, -noautoweight, -nocmass, -onepass and -smallrange are passed on; "
+        "our other fitting options are refused.",
     )
 
     # --- Cost function ---
@@ -1072,6 +1095,74 @@ def build_align_config(
     return config, preset, init_path
 
 
+# 3dAllineate spells these as we do; no other engine has them
+_AFNI_SPELLED = ("source_automask", "noautoweight", "nocmass", "smallrange", "onepass")
+_IGNORED_BY_ENGINES = frozenset({
+    # which images, outputs, the resampling and the batch: ours whoever fits
+    "base", "source", "prefix", "base_index", "dxyz", "final_interp", "no_neg", "save_mean",
+    "source_follower", "follower_prefix", "1Dmatrix_save", "1Dmatrix_save_inv", "device", "verb",
+    "batch", "batch_run", "batch_skip", "batch_jobs", "engine", "engine_opts", "cost", "source_mask",
+    "rigid", "affine", "EPI", "shift_rotate_scale", "deterministic", "compile", "qc", "qc_label",
+    # what they already do
+    "autoweight", "twopass", "cmass",
+})  # fmt: skip
+
+
+def _validate_engine_args(args: argparse.Namespace) -> None:
+    if args.engine == "ffs":
+        if args.engine_opts is not None:
+            raise SystemExit("Error: -engine_opts needs -engine 3dAllineate or niimath")
+        return
+    from fastfuncstuff.external import ExternalToolError, require
+
+    allowed = _IGNORED_BY_ENGINES | (set(_AFNI_SPELLED) if args.engine == "3dAllineate" else set())
+    defaults = vars(parse_args([]))
+    clash = [k for k, v in vars(args).items() if k not in allowed and v != defaults.get(k, v)]
+    if clash:
+        raise SystemExit(
+            f"Error: -engine {args.engine} makes the fit itself, so these cannot apply: "
+            + ", ".join(f"-{k}" for k in sorted(clash))
+            + ". Its own options go in -engine_opts."
+        )
+    try:
+        require(args.engine)
+    except ExternalToolError as exc:
+        raise SystemExit(f"Error: {exc}") from None
+
+
+def _external_matrix(args, base, source, base_header, source_header, device) -> np.ndarray:
+    """-engine: another program fits; its base -> source matrix (DICOM mm), saved as asked."""
+    from fastfuncstuff.external import estimate_linear
+
+    transform = (
+        "rigid" if args.rigid else "epi" if args.EPI else "srs" if args.shift_rotate_scale
+        else "affine"
+    )  # fmt: skip
+    # an unspoken -cost is our default, not a request; each engine has its own
+    cost = args.cost if args.cost != "lpa" or args.engine == "3dAllineate" else None
+    shared = [f"-{k}" for k in _AFNI_SPELLED if getattr(args, k)]
+    if args.engine == "3dAllineate" and not args.noautoweight:
+        shared.append("-autoweight")
+    if args.verb >= 1:
+        print_cli_section("Estimating transform")
+    t0 = time.time()
+    m = estimate_linear(
+        args.engine, base, source, base_header["affine"], source_header["affine"],
+        transform=transform, cost=cost,
+        shared=[s for s in shared if s != "-noautoweight"] if args.engine == "3dAllineate" else [],
+        opts=shlex.split(args.engine_opts or ""), threads=torch.get_num_threads(),
+        device=device, verb=args.verb,
+    )  # fmt: skip
+    if args.verb >= 1:
+        print(f"  {args.engine}: {time.time() - t0:.2f}s")
+    saved, inverse = getattr(args, "1Dmatrix_save", None), getattr(args, "1Dmatrix_save_inv", None)
+    if saved is not None:
+        save_matrix_1D(m, saved)
+    if inverse is not None:
+        save_matrix_1D(np.linalg.inv(m), inverse)
+    return m
+
+
 def _dispatch_run(args: argparse.Namespace, device: torch.device) -> None:
     """Align one self-contained base/source pair (the entire per-pair body).
 
@@ -1081,6 +1172,7 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> None:
     if verb >= 1:
         print_cli_header("ffs_allineate", "Affine and rigid-body registration")
 
+    _validate_engine_args(args)
     # Validate follower pairing before the (long) alignment, not after it.
     _follower_pairs(args)
 
@@ -1129,24 +1221,34 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> None:
     if args.dxyz is not None and verb >= 1:
         print(f"Output grid (-dxyz {args.dxyz}): {base.shape} -> {out_shape}")
 
+    # --- Another program's matrix ---
+    external = None
+    if args.engine != "ffs":
+        external = _external_matrix(args, base, source, base_header, source_header, device)
+
     # --- Apply existing matrix ---
-    if getattr(args, "1Dmatrix_apply", None) is not None:
+    if external is not None or getattr(args, "1Dmatrix_apply", None) is not None:
         matrix_path = getattr(args, "1Dmatrix_apply")
-        if verb >= 1:
+        if verb >= 1 and external is None:
             print_cli_section("Applying existing transform")
             print(f"  Matrix: {matrix_path}")
         if args.movie is not None and verb >= 1:
             print("  WARNING: -movie records a search; ignored with -1Dmatrix_apply")
 
-        matrix = load_matrix_1D(
-            matrix_path,
-            base_affine=base_header["affine"],
-            source_affine=source_header["affine"],
-        )
+        if external is not None:
+            matrix = dicom_matrix_to_voxel(
+                torch.as_tensor(external), base_header["affine"], source_header["affine"]
+            ).to(torch.float32)
+        else:
+            matrix = load_matrix_1D(
+                matrix_path,
+                base_affine=base_header["affine"],
+                source_affine=source_header["affine"],
+            )
         matrix = matrix.to(device)
         om = _out_matrix(matrix, base_header["affine"], out_affine, device)
         if source_4d is None:
-            warped = _resample(source, om, out_shape, args.final_interp, args.no_neg)
+            warped = _resample(source_whole, om, out_shape, args.final_interp, args.no_neg)
         else:
             warped = _resample_series(
                 source_4d, om, out_shape, args.final_interp, args.no_neg,
@@ -1169,6 +1271,9 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> None:
                 )
             if verb >= 1:
                 print(f"  Mean: {mean_path}")
+        if external is not None and args.dxyz is None:
+            seen = warped if source_4d is None else warped[0]
+            _write_alignment_qc(args, base, seen.to(device), base_header, verb)
         if verb >= 1:
             print_cli_footer("ffs_allineate", elapsed_seconds=time.time() - t0)
         return
