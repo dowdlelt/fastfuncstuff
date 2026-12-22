@@ -103,11 +103,12 @@ from .formwarp import (
     _shrunk_shape,
     _smooth_field,
     _void_guard_field,
+    _warp_diff,
     image_metric,
     invert_displacement_field,
     jacobian_determinant,
 )
-from .interp import warp_image, warp_image_linear
+from .interp import warp_image
 from .mask import cross_fill_no_data
 from .nwarpforge import NonlinearWarp, compose_warp_then_warp, make_voxel_grid_plan
 
@@ -851,7 +852,9 @@ def _optiflow_level(
 
     with torch.no_grad():
         for _ in range(n_iter):
-            warped = warp_image_linear(moving, fwd[0], fwd[1], fwd[2], voxel_grid=voxel_grid)
+            # Past the edge repeats the edge. Dropping to 0 half a voxel out was a cliff, and
+            # rounding decided which side an outward-pushed edge voxel fell.
+            warped = _warp_diff(moving, fwd[0], fwd[1], fwd[2], voxel_grid=voxel_grid)
 
             if fixed_moments is not None:
                 if cfg.metric == "cc":

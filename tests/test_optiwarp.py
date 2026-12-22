@@ -484,3 +484,20 @@ def test_local_fold_retry_equals_the_whole_volume_one(step_mode, corner, monkeyp
     assert crops and whole[2] == local[2] > 0
     for a, b in zip((*whole[0], whole[1]), (*local[0], local[1]), strict=True):
         torch.testing.assert_close(a, b, rtol=0, atol=2e-5)
+
+
+@pytest.mark.parametrize("force", ["demons", "hs"])
+def test_rounding_at_the_image_edge_does_not_steer_the_fit(force):
+    """Half a voxel past the last slice a sample switched from the edge value to 0, so the
+    last digit of a displacement decided it, and CPU and CUDA warps parted by mm."""
+    from fastfuncstuff.processing.optiwarp import _optiflow_level
+
+    g = torch.Generator().manual_seed(0)
+    fixed, moving = (1 + torch.rand(16, 16, 16, generator=g) for _ in range(2))
+    cfg = OptiwarpConfig(force=force, convergence_window=0, fold_aware_best=False, verb=0)
+    zero = torch.zeros_like(fixed)
+    ends = [
+        _optiflow_level(fixed, moving, zero + 1, (zero, zero, zero + d), 3, cfg)[0]
+        for d in (0.5 - 1e-6, 0.5 + 1e-6)
+    ]
+    assert max(float((a - b).abs().max()) for a, b in zip(*ends, strict=True)) < 1e-3
