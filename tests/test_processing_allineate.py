@@ -2916,3 +2916,21 @@ def test_vector_blok_scorer_matches_the_scalar_one():
         fast = affine_sample_local_pearson_cpu(src, mats, pts, *args, 0.9999, 1.0)
         slow = affine_sample_local_pearson_cpu(src.double(), mats, pts, *args, 0.9999, 1.0)
         np.testing.assert_allclose(fast.numpy(), slow.numpy(), rtol=1e-4, atol=1e-6)
+
+
+def test_autoweight_is_shared_by_the_fits_of_one_alignment(monkeypatch):
+    """A refit on an equal base reuses the weight; another base, or another alignment, does not."""
+    import importlib
+
+    al = importlib.import_module("fastfuncstuff.processing.allineate")
+    calls = []
+    monkeypatch.setattr(al, "compute_weight_image", lambda b, **k: calls.append(1) or b * 2)
+    base = torch.rand(6, 7, 8)
+    with al._autoweight_scope():
+        al._autoweight(base)
+        torch.testing.assert_close(al._autoweight(base.clone()), base * 2)
+        assert len(calls) == 1
+        torch.testing.assert_close(al._autoweight(base + 1), base * 2 + 2)
+        assert len(calls) == 2
+    al._autoweight(base)
+    assert len(calls) == 3

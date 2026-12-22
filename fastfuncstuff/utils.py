@@ -290,6 +290,9 @@ _MPS_CPU_OPS: dict[str, str] = {
     "inv": "torch 2.14: (100,100) 0.60 ms vs 0.04 ms CPU (14x); (4,4) 33x; batched (1000,12,12) 1.5x",
     "solve_triangular": "torch 2.14: (300,300)x(300,5000) 1.18 ms vs 0.74 ms CPU (1.6x); "
     "batched (2000,32,8) 95.8 ms vs 0.48 ms (200x)",
+    # The CMA-ES bookkeeping of ffs_allineate (not its cost): a dozen ops a generation on
+    # (trials, n, n) with n <= 12, each its own launch, and two host syncs.
+    "cma_state": "torch 2.14 M4 Max, 4 affine trials: 1.50 ms a generation on MPS vs 0.61 ms CPU (2.5x)",
     "cholesky_solve": "torch 2.14: batched (2000,32,8) 182 ms vs 1.12 ms CPU (163x)",
     "cholesky_inverse": "torch 2.14: batched (2000,32,32) 105 ms vs 6.4 ms CPU (16x); "
     "batched (2000,8,8) 23x; (60,60) 68x; (300,300) 3.6x",
