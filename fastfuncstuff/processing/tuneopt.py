@@ -536,7 +536,7 @@ def propose(
 
     if len(observations) < min_fit:
         seed = space.encode([o.config for o in observations]) if observations else None
-        return [pool[i] for i in _maximin(xc, n, rng, seed=seed)]
+        return [pool[i] for i in maximin(xc, n, rng, seed=seed)]
 
     xo = space.encode([o.config for o in observations])
 
@@ -836,7 +836,7 @@ def _greedy_batch(acq: np.ndarray, x: np.ndarray, n: int) -> list[int]:
     return picked
 
 
-def _maximin(x: np.ndarray, n: int, rng: np.random.Generator, seed: np.ndarray | None) -> list[int]:
+def maximin(x: np.ndarray, n: int, rng: np.random.Generator, seed: np.ndarray | None) -> list[int]:
     """Greedy maximin subset: each pick is as far as possible from those taken."""
     picked: list[int] = []
     if seed is not None and len(seed):

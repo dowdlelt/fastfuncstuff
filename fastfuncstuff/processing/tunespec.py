@@ -21,6 +21,8 @@ were trying to fix. A recipe encodes that; a default cannot.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -111,6 +113,10 @@ class ParamSpec:
     # "odd" rounds a converted value to the nearest odd integer -- a patch size
     # has a centre voxel, so 12 is not a patch size at any resolution.
     quantize: str = ""
+    # One knob that sets several engine fields together: takes (value, voxdims) and returns
+    # {engine attribute: value}. For the pyramid, whose shrink factors, smoothing and
+    # iterations must have equal lengths and so cannot be searched separately.
+    expand: Callable[[Any, Any], dict[str, tuple]] | None = None
 
     @property
     def config_attr(self) -> str:
@@ -126,6 +132,12 @@ class ParamSpec:
 
     def render(self, value: Any) -> list[str]:
         """This parameter as command-line tokens."""
+        if isinstance(value, dict):  # an expanded pyramid
+            return [
+                tok
+                for attr, v in value.items()
+                for tok in (_PYRAMID_FLAGS[attr], "x".join(f"{x:g}" for x in v))
+            ]
         if isinstance(value, bool):
             return [self.flag] if value else []
         if self.fmt == "x" and isinstance(value, (list, tuple)):
@@ -133,6 +145,61 @@ class ParamSpec:
         if isinstance(value, (list, tuple)):
             return [self.flag, *[str(v) for v in value]]
         return [self.flag, str(value)]
+
+
+_PYRAMID_FLAGS = {
+    "shrink_factors": "-shrink",
+    "smoothing_sigmas": "-smooth",
+    "iterations": "-iters",
+}
+
+
+def pyramid_from(iters: tuple[int, ...]):
+    """``expand`` for a pyramid named by its coarsest voxel size in mm, halving to 1 mm.
+
+    ``iters`` is the engine's default schedule; a deeper pyramid repeats its first entry.
+    At 1 mm the engine's own coarsest size gives back exactly its default pyramid."""
+
+    def expand(coarsest: float, voxdims) -> dict[str, tuple]:
+        n = max(1, round(math.log2(coarsest)) + 1)
+        vox = voxel_scale(voxdims)
+        sizes = [coarsest / 2**k for k in range(n)]
+        return {
+            # The last level is always the data's own grid.
+            "shrink_factors": (*(max(1, round(s / vox)) for s in sizes[:-1]), 1),
+            "smoothing_sigmas": tuple((n - 1 - k) / vox for k in range(n)),
+            "iterations": ((iters[0],) * n + tuple(iters))[-n:],
+        }
+
+    return expand
+
+
+def _coarsest(engine: str, values: tuple[float, ...], default: float, iters: tuple[int, ...]):
+    return ParamSpec(
+        f"{engine}.coarsest",
+        "-shrink",
+        values,
+        default,
+        "schedule",
+        "Voxel size of the coarsest level, in mm; levels halve from there to 1 mm. The "
+        "largest scale the warp can see.",
+        units="mm",
+        bounds=(2.0, 16.0),
+        expand=pyramid_from(iters),
+    )
+
+
+def _lpa_window(engine: str):
+    return ParamSpec(
+        f"{engine}.lpa_sigma",
+        "-lpa_sigma",
+        (2.0, 3.0, 4.0, 6.0),
+        4.0,
+        "metric",
+        "Neighbourhood the local correlation is read over, in mm.",
+        units="mm",
+        bounds=(1.0, None),
+    )
 
 
 @dataclass(frozen=True)
@@ -262,6 +329,15 @@ FORMWARP = BackendSpec(
             units="mm",
         ),
         ParamSpec(
+            "formwarp.metric",
+            "-metric",
+            ("cc", "lpa"),
+            "cc",
+            "metric",
+            "What drives the fit: ANTs' local cross-correlation, or local Pearson.",
+        ),
+        _coarsest("formwarp", (4.0, 8.0, 16.0), 8.0, (100, 70, 50, 20)),
+        ParamSpec(
             "formwarp.iters",
             "-iters",
             ((100, 70, 50, 20), (200, 140, 100, 40), (400, 280, 200, 80)),
@@ -387,6 +463,8 @@ _OW_SHARED = (
         "Cap on the per-iteration displacement, in mm.",
         units="mm",
     ),
+    _lpa_window("optiwarp"),
+    _coarsest("optiwarp", (4.0, 8.0, 16.0), 4.0, (300, 210, 120)),
 )
 
 _OW_FORCE = {
@@ -721,6 +799,40 @@ RECIPES: dict[str, Recipe] = {
             "not saturate the way whole-structure Dice does."
         ),
     ),
+    "datasets_T1": Recipe(
+        name="datasets_T1",
+        describe="Several labelled cohorts, each warped within itself: what suits T1s in general",
+        optimize="lpa",
+        evaluate_exclude=("mind", "mindssc"),
+        contrast="same",
+        pairing="paired",
+        labels=True,
+        # Overlap and edge distance, equally: Dice averages a boundary that is badly
+        # wrong in one place into a good score, and HD95 is that place.
+        judge=("dice", "hd95"),
+        report=("dice_q25", "assd", "avd", "ls", "ngf"),
+        tune=(
+            "qwarp.penfac",
+            "qwarp.minpatch",
+            "formwarp.total_var",
+            "formwarp.update_var",
+            "formwarp.grad_step",
+            "formwarp.metric",
+            "formwarp.coarsest",
+            "optiwarp.total_sigma",
+            "optiwarp.update_sigma",
+            "optiwarp.lpa_sigma",
+            "optiwarp.coarsest",
+            "optiwarp.hs_alpha",
+            "optiwarp.demons_noise",
+        ),
+        backends=("qwarp", "formwarp", "optiwarp_demons", "optiwarp_hs"),
+        notes=(
+            "Labels only mean the same thing within a cohort, so every pair stays inside "
+            "one; what is general across them is the setting. Use -search spread, which "
+            "fits every setting on every pair and reports leave-one-dataset-out."
+        ),
+    ),
     "epi2epi": Recipe(
         name="epi2epi",
         describe="BOLD to BOLD: same modality, same brain",
@@ -954,7 +1066,10 @@ def preset_config_for_cli(
     out: dict[str, Any] = dict(preset.extra)
     for key, value in preset.config.items():
         param = spec.param(key)
-        if param.fmt == "x" and isinstance(value, (list, tuple)):
+        if param.expand is not None:
+            for attr, v in param.expand(value, voxdims).items():
+                out[_PYRAMID_FLAGS[attr].lstrip("-")] = "x".join(f"{x:g}" for x in v)
+        elif param.fmt == "x" and isinstance(value, (list, tuple)):
             out[param.flag.lstrip("-")] = "x".join(f"{v:g}" for v in value)
         else:
             out[param.flag.lstrip("-")] = to_voxel_units(param, value, voxdims)
@@ -1076,6 +1191,8 @@ def resolve_tunable(recipe: Recipe, backend: str) -> list[ParamSpec]:
 
 def to_voxel_units(param: ParamSpec, value: Any, voxdims: tuple[float, float, float] | None) -> Any:
     """One parameter value, converted from what the table stores to what the engine takes."""
+    if param.expand is not None:
+        return param.expand(value, voxdims)
     if param.units != "mm" or not isinstance(value, (int, float)) or isinstance(value, bool):
         return value
     out = float(value) / voxel_scale(voxdims)
@@ -1123,7 +1240,7 @@ def render_command(
     spec = BACKENDS[backend]
     cmd = [spec.command, "-base", base, "-source", source, "-prefix", prefix]
     cmd += BACKEND_FIXED_ARGS.get(backend, [])
-    if recipe is not None and spec.metric_flag:
+    if recipe is not None and spec.metric_flag and "metric" not in config:
         cmd += [spec.metric_flag, _metric_for(spec, recipe)]
     for key in sorted(config):
         cmd += spec.param(key).render(to_voxel_units(spec.param(key), config[key], voxdims))

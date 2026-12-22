@@ -44,6 +44,7 @@ from .tuneopt import (
     config_key,
     frontier_hypervolume,
     in_band,
+    maximin,
     propose,
     scalarize_balanced,
     score_bands,
@@ -129,7 +130,11 @@ class SubjectPair:
 def _apply_config(cfg_obj: Any, backend: str, config: dict[str, Any]) -> None:
     spec = BACKENDS[backend]
     for key, value in config.items():
-        setattr(cfg_obj, spec.param(key).config_attr, value)
+        if isinstance(value, dict):  # a pyramid: several fields that must change together
+            for attr, v in value.items():
+                setattr(cfg_obj, attr, v)
+        else:
+            setattr(cfg_obj, spec.param(key).config_attr, value)
 
 
 def _run_qwarp(base, source, config, recipe, device):
@@ -971,7 +976,11 @@ def score_baseline(
         # The identity "warp" transports the labels unchanged, so the do-nothing
         # row carries the Dice the affine alone already bought -- which is the
         # number every config has to beat to have been worth running.
-        outcome = referee.score(source, None, scored, volumes.source_labels(pair))
+        labels = volumes.source_labels(pair)
+        if labels is not None:
+            # Native labels, as in a trial: one gather through the affine.
+            labels = _affine_only_labels(referee, labels, volumes.source_affine(pair))
+        outcome = referee.score(source, None, scored, labels)
         store.add(
             BASELINE,
             pair.name,
@@ -1420,6 +1429,93 @@ def run_adaptive(
             bar.close()
         store.compute_consensus(panel)
         store.save()
+
+
+def spread_configs(
+    recipe: Recipe,
+    backend: str,
+    n: int,
+    fixed: dict[str, Any] | None = None,
+    seed: int = 0,
+) -> list[dict]:
+    """The defaults, every shipped preset, then settings spread evenly over the ladders.
+
+    Laid out before anything is fit, so a dataset held out of the CHOICE was held out of
+    the candidates too. Each is as far as possible from those before it: stopping early
+    leaves a coarser map, not a lopsided one."""
+    from .tunespec import PRESETS, RECIPES
+
+    space = SearchSpace.from_params(
+        resolve_tunable(recipe, backend), fixed_for(fixed or {}, backend)
+    )
+    rng = np.random.default_rng(seed)
+    spec = BACKENDS[backend]
+    lattice = space.lattice(cap=20000, rng=rng)
+    out: list[dict] = [dict(space.pins)]
+    for (name, owner), p in PRESETS.items():
+        # Presets for another contrast answer another question.
+        same = name in RECIPES and RECIPES[name].contrast == recipe.contrast
+        if owner == backend and same and {**p.config, **space.pins} not in out:
+            out.append({**p.config, **space.pins})
+    # Fill from the first config that is not the defaults spelled out in full.
+    default = {k: spec.param(k).default for k in space.keys}
+    full = [{**default, **c} for c in out]
+    x = space.encode(lattice)
+    picks = maximin(x, n + len(out), rng, space.encode(full))
+    for i in picks:
+        if len(out) >= n:
+            break
+        if {**default, **lattice[i]} not in full:
+            out.append(lattice[i])
+    return out[:n]
+
+
+def run_spread(
+    pairs: list[SubjectPair],
+    recipe: Recipe,
+    store: TrialStore,
+    n_configs: int,
+    backends: list[str] | None = None,
+    fixed: dict[str, Any] | None = None,
+    device: torch.device | None = None,
+    seed: int = 0,
+    verb: int = 1,
+) -> None:
+    """Fit the same settings on every pair. Resuming skips the fits already in the store."""
+    device = device or get_device()
+    volumes = CohortVolumes.open(pairs, device)
+    if store.runs:
+        for k, v in volumes.describe(pairs).items():
+            setattr(store.runs[-1], k, v)
+    have = {t.subject for t in store.trials if t.backend == BASELINE}
+    if fresh := [p for p in pairs if p.name not in have]:
+        score_baseline(fresh, recipe, store, volumes)
+    store.save()
+
+    for backend in backends or list(recipe.backends):
+        configs = spread_configs(recipe, backend, n_configs, fixed, seed)
+        done = {(t.config_id, t.subject) for t in store.trials}
+        todo = [
+            (c, p)
+            for c in configs
+            for p in pairs
+            if (store.config_id(backend, c), p.name) not in done
+        ]
+        if verb >= 1:
+            print(
+                f"\n{backend}: {len(configs)} setting(s) x {len(pairs)} pair(s), "
+                f"{len(todo)} fit(s) to do",
+                flush=True,
+            )
+        bar = _fit_bar(len(todo), backend, verb)
+        for i, (config, pair) in enumerate(todo):
+            run_trial(backend, pair, config, recipe, volumes, store)
+            if bar is not None:
+                bar.update(1)
+            if (i + 1) % len(pairs) == 0 or i + 1 == len(todo):
+                store.save()
+        if bar is not None:
+            bar.close()
 
 
 def evaluate_holdout(

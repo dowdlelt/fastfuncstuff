@@ -29,6 +29,10 @@ from .tunewarp import SubjectPair
 # Extensions the loader understands, longest first so ".nii.gz" wins over ".gz".
 _EXTS = (".nii.gz", ".nii.zst", ".nii", ".HEAD")
 
+# A directory holding this file is for judging finished settings (the benchmark), and no
+# search may read it: a warp tuned on the brains it is then scored on proves nothing.
+SEALED = "SEALED"
+
 TRAIN = "train"
 TEST = "test"
 
@@ -48,6 +52,15 @@ def _strip_ext(name: str) -> str:
         if name.endswith(ext):
             return name[: -len(ext)]
     return Path(name).stem
+
+
+def refuse_sealed(root: str | Path) -> None:
+    """Stop a search from reading brains kept back for judging it."""
+    if (Path(root) / SEALED).exists():
+        raise ValueError(
+            f"{root} is sealed: its brains judge finished settings and may not choose them. "
+            "Tune on another cohort."
+        )
 
 
 def discover_cohort(
@@ -243,6 +256,32 @@ def pairwise(
             )
         )
     return pairs
+
+
+def dataset_panel(
+    roots: Sequence[str | Path], per_dataset: int = 4, label_suffix: str = "_seg", seed: int = 0
+) -> list[SubjectPair]:
+    """The same number of pairs from each of several cohorts, never crossing between them.
+
+    Labels only mean the same thing within a cohort. Subjects are put in a fixed shuffled
+    order first: in a directory listing neighbours are often from one scanner or are repeats
+    of one another, and the first round of pairs is neighbour with neighbour. Pairs are named
+    ``DATASET/source_to_base``, which is how the leave-one-dataset-out report groups them."""
+    names = [Path(r).name for r in roots]
+    if len(set(names)) != len(names):
+        raise ValueError(f"cohort directories must have distinct names, got {', '.join(names)}")
+    out: list[SubjectPair] = []
+    for name, root in zip(names, roots, strict=True):
+        refuse_sealed(root)
+        subjects = discover_cohort(root, label_suffix=label_suffix)
+        missing = [s.name for s in subjects if s.labels is None]
+        if missing:
+            raise ValueError(f"{name}: no segmentation for {', '.join(missing)}")
+        subjects.sort(key=lambda s: _hash_fraction(s.name, seed))
+        for p in pairwise(subjects, per_dataset):
+            p.name = f"{name}/{p.name}"
+            out.append(p)
+    return out
 
 
 def rotation_start(n_run: int, panel: int) -> int:

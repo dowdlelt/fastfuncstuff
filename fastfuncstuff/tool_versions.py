@@ -77,7 +77,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_micare": "0.3.0",  # 0.3: rejected.1D (rejected component time courses for the GLM). 0.2: robustica/melodic/infomax; FastICA in float64 where the device has it
     "ffs_synthbench": "1.3.0",  # 1.3: -distort, -dropout (EPI susceptibility distortion, scaled to the in-brain peak); 1.2: -contrast epi:f flattens the EPI tissue levels (real EPI means are flat); 1.1: head parents (_c1.._c6), -base_noise, -base_strip (generator 4); 1.0: brain mask never from a _seg label map (generator 2); 0.1: allineate and warp suites
     "ffs_t2smap": "1.0.1",  # 1.0.1: all-timepoint loglin fit from the mean of logs (same math, E not E*T obs)
-    "ffs_tunewarp": "2.0.1",  # 2.0.1: its CPU fits and sharp resampling are faster (allineate 5.7.1); 2.0.0: allineate 3.0 search
+    "ffs_tunewarp": "2.1.0",  # 2.1.0: several -cohort datasets, -search spread, leave-one-dataset-out (-lodo), HD95, sealed cohorts; the affine-only row reads native labels through the affine; 2.0.1: its CPU fits and sharp resampling are faster (allineate 5.7.1); 2.0.0: allineate 3.0 search
     "ffs_util_3dmath": "1.0.0",
     "ffs_util_autobox": "1.0.0",
     "ffs_util_automask": "1.0.0",

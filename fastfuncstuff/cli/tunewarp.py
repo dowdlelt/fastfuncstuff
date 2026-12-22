@@ -84,13 +84,16 @@ from fastfuncstuff.cli_utils import (
 from fastfuncstuff.processing.cohort import (
     TEST,
     TRAIN,
+    dataset_panel,
     describe_cohort,
     discover_cohort,
     pairwise,
     panel_size,
+    refuse_sealed,
     rotation_start,
     split_subjects,
 )
+from fastfuncstuff.processing.tunelodo import format_lodo
 from fastfuncstuff.processing.tunespec import (
     BACKENDS,
     RECIPES,
@@ -130,6 +133,7 @@ from fastfuncstuff.processing.tunewarp import (
     reproduce,
     run_adaptive,
     run_search,
+    run_spread,
 )
 from fastfuncstuff.utils import REGISTRATION_TF32
 
@@ -159,9 +163,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     coh = parser.add_argument_group("Cohort (pairwise, judged on segmentations)")
     coh.add_argument(
         "-cohort",
+        nargs="+",
         metavar="DIR",
         default=None,
-        help="A directory of subjects to fit PAIRWISE instead of -base/-source. "
+        help="One or more directories of subjects. Several: -search spread fits the same "
+        "settings on each and reports leave-one-dataset-out (see -lodo); pairs never cross "
+        "between them. One: a directory of subjects to fit PAIRWISE instead of -base/-source. "
         "Each image is paired with its segmentation (see -label_suffix) and every "
         "pair is a real test: subject A's tracing is carried through the warp and "
         "compared against subject B's own tracing, so the referee is a human "
@@ -189,7 +196,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "taste: the search compares settings by z-scoring each fit against the "
         "other fits on the SAME pair, which needs at least two, and total fits "
         "equal the budget -- so a pool above budget/2 makes a growing share of "
-        "your fits invisible to the search. 'all' is every ordered pair.",
+        "your fits invisible to the search. 'all' is every ordered pair. With several "
+        "-cohort directories: pairs from EACH [default: 4].",
     )
     coh.add_argument(
         "-holdout",
@@ -223,12 +231,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     search = parser.add_argument_group("Search strategy")
     search.add_argument(
         "-search",
-        choices=("adaptive", "grid"),
+        choices=("adaptive", "grid", "spread"),
         default="adaptive",
         help="adaptive (default): a surrogate proposes settings, each is screened "
         "on one subject and only survivors are confirmed on more, and a range is "
         "extended when the best setting sits on its end. grid: the full factorial, "
-        "every config on every subject — exhaustive, reproducible, and much slower.",
+        "every config on every subject — exhaustive, reproducible, and much slower. "
+        "spread: the defaults, the shipped presets and a fixed, evenly spread set of others "
+        "(-n_configs), each fit on every pair. Needed for several -cohort directories, "
+        "because nothing about a dataset then influences which settings are tried.",
+    )
+    search.add_argument(
+        "-n_configs",
+        type=int,
+        default=40,
+        help="spread only: settings to try per backend (default: 40). Raising it later "
+        "adds to the same set.",
     )
     search.add_argument(
         "-budget",
@@ -352,6 +370,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     act = parser.add_argument_group("Inspecting results")
     act.add_argument("-list", action="store_true", help="Print the table and exit")
+    act.add_argument(
+        "-lodo",
+        action="store_true",
+        help="Print the leave-one-dataset-out table and exit: for each dataset, how the "
+        "setting the OTHERS chose does on it, beside the affine alone, the defaults, and "
+        "what it would have chosen for itself.",
+    )
     act.add_argument(
         "-reproduce",
         type=int,
@@ -816,7 +841,22 @@ def _build_cohort_pairs(
     args: argparse.Namespace, n_run: int = 0, verb: int = 1, group: bool = False
 ) -> tuple[list[SubjectPair], list[SubjectPair]]:
     """Discover a labelled cohort and split it into training and held-out pairs."""
-    subjects = discover_cohort(args.cohort, label_suffix=args.label_suffix)
+    if len(args.cohort) > 1 or args.search == "spread":
+        if group or args.search != "spread":
+            raise SystemExit("several -cohort directories need -type datasets_T1 -search spread")
+        n = (
+            4
+            if args.pairs is None
+            else int(1e9 if str(args.pairs).lower() == "all" else args.pairs)
+        )
+        pairs = dataset_panel(args.cohort, n, args.label_suffix, args.seed)
+        if verb >= 1:
+            print(f"{len(args.cohort)} dataset(s), {len(pairs)} pair(s):")
+            for p in pairs:
+                print(f"  {p.name}")
+        return pairs, []
+    refuse_sealed(args.cohort[0])
+    subjects = discover_cohort(args.cohort[0], label_suffix=args.label_suffix)
     subjects = split_subjects(subjects, args.holdout, seed=args.seed)
     if verb >= 1:
         print(describe_cohort(subjects, []))
@@ -935,6 +975,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if (
         args.list
+        or args.lodo
         or args.plot is not None
         or args.effects
         or args.bands
@@ -968,6 +1009,8 @@ def main(argv: list[str] | None = None) -> int:
             print(format_iteration_advice(recommend_iterations(store)))
             print()
             print(format_convergence(store))
+        if args.lodo:
+            print(format_lodo(store, RECIPES[args.recipe or "datasets_T1"].panel()))
         if args.list:
             print(format_results_table(store.results(), limit=args.top))
             if any(t.split == TEST for t in store.trials):
@@ -989,7 +1032,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.cohort:
             raise SystemExit("-diag_only needs -cohort DIR: the labels to score")
         subjects = discover_cohort(
-            args.cohort,
+            args.cohort[0],
             label_suffix=args.label_suffix,
             labels_only=True,
             ignore_suffixes=(args.warp_suffix,) if args.warp_suffix else (),
@@ -997,9 +1040,11 @@ def main(argv: list[str] | None = None) -> int:
         target = out / "diag" / _slug(args.diag_only)
         print(f"\nScoring {len(subjects)} pre-warped segmentation(s) as {args.diag_only!r}")
         contrast = RECIPES[args.recipe].contrast if args.recipe else "same"
-        warps = _find_warps(args.cohort, args.warp_suffix, subjects) if args.warp_suffix else None
+        warps = (
+            _find_warps(args.cohort[0], args.warp_suffix, subjects) if args.warp_suffix else None
+        )
         if args.warp_suffix and not warps:
-            raise SystemExit(f"no warp files matching *{args.warp_suffix}* in {args.cohort}")
+            raise SystemExit(f"no warp files matching *{args.warp_suffix}* in {args.cohort[0]}")
         written = diagnose_warped(
             subjects,
             target,
@@ -1112,6 +1157,11 @@ def main(argv: list[str] | None = None) -> int:
                 f"adaptive, <= {total} fits "
                 f"(screen {args.screen}, confirm {args.confirm})"
             )
+        elif args.search == "spread":
+            print(
+                f"  {len(pairs)} pair(s), {len(backends)} backend(s), {args.n_configs} "
+                f"setting(s) each, {len(pairs) * len(backends) * args.n_configs} fits"
+            )
         else:
             total = sum(
                 len(enumerate_configs(recipe, b, args.max_configs, fixed)) * len(pairs)
@@ -1184,6 +1234,18 @@ def main(argv: list[str] | None = None) -> int:
             device=device,
             verb=args.verb,
         )
+    elif args.search == "spread":
+        run_spread(
+            pairs,
+            recipe,
+            store,
+            args.n_configs,
+            backends=backends,
+            fixed=fixed,
+            device=device,
+            seed=args.seed,
+            verb=args.verb,
+        )
     else:
         run_search(
             pairs,
@@ -1198,6 +1260,10 @@ def main(argv: list[str] | None = None) -> int:
 
     store.compute_consensus(recipe.panel())
     store.save()
+
+    if args.search == "spread":
+        print("\n" + format_lodo(store, recipe.panel()))
+        return 0
 
     if held_out:
         evaluate_holdout(

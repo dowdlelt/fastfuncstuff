@@ -209,6 +209,30 @@ _LABEL: list[Metric] = [
         needs_labels=True,
     ),
     Metric(
+        "hd95",
+        "labelHD95",
+        "mean per-label 95th-percentile distance between boundaries, mm",
+        "label",
+        needs_grid=True,
+        needs_labels=True,
+    ),
+    Metric(
+        "assd",
+        "labelSurfaceDistance",
+        "mean per-label average distance between boundaries, mm",
+        "label",
+        needs_grid=True,
+        needs_labels=True,
+    ),
+    Metric(
+        "avd",
+        "labelVolumeDifference",
+        "mean per-label |volume difference| / target volume; blind to position",
+        "label",
+        needs_grid=True,
+        needs_labels=True,
+    ),
+    Metric(
         "xdice",
         "crossSubjectDice",
         "1 - mean pairwise Dice between transported segs in a COMMON space",
@@ -494,6 +518,69 @@ def label_dice(base_labels: Tensor, moving_labels: Tensor) -> Tensor:
     return dice[denom > 0]
 
 
+def _label_boundary(labels: Tensor) -> Tensor:
+    """Voxels with a face neighbour of another label (or on the volume's edge)."""
+    padded = labels.new_full([n + 2 for n in labels.shape], -1)
+    padded[1:-1, 1:-1, 1:-1] = labels
+    edge = torch.zeros_like(labels, dtype=torch.bool)
+    for axis in range(3):
+        for shift in (0, 2):
+            sl = [slice(1, -1)] * 3
+            sl[axis] = slice(shift, shift + labels.shape[axis])
+            edge |= padded[tuple(sl)] != labels
+    return edge & (labels > 0)
+
+
+def _nearest(a: Tensor, b: Tensor, max_queries: int, tile: int = 2**25) -> Tensor:
+    """Distance from points of ``a`` (evenly thinned to ``max_queries``) to the nearest ``b``."""
+    if len(a) > max_queries:
+        a = a[torch.linspace(0, len(a) - 1, max_queries, device=a.device).long()]
+    step = max(1, tile // len(b))
+    # The matrix-product route is off by up to a hundredth of a mm at near-zero distances.
+    exact = "donot_use_mm_for_euclid_dist"
+    return torch.cat([torch.cdist(q, b, compute_mode=exact).amin(1) for q in a.split(step)])
+
+
+def label_surface_summary(
+    base_labels: Tensor,
+    moving_labels: Tensor,
+    voxdims: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    max_queries: int = 20000,
+) -> dict[str, float]:
+    """Mean over labels of HD95 and average surface distance (mm), and of volume difference.
+
+    ``voxdims`` is (dx, dy, dz). Both directions are pooled, as in the benchmark. A label
+    missing on one side has no distance and is left out of the two distances (Dice already
+    scores it 0) but counts as a full miss in the volume difference."""
+    a, b = base_labels.round().int(), moving_labels.round().int()
+    mm = torch.tensor([voxdims[2], voxdims[1], voxdims[0]], device=a.device, dtype=torch.float32)
+
+    def points(lab: Tensor) -> tuple[Tensor, Tensor]:
+        at = _label_boundary(lab).nonzero()
+        ids = lab[at[:, 0], at[:, 1], at[:, 2]].long()
+        order = torch.argsort(ids, stable=True)
+        return at[order].float() * mm, torch.bincount(ids, minlength=n)
+
+    n = int(max(a.max(), b.max())) + 1
+    (pa, ca), (pb, cb) = points(a), points(b)
+    qa, qb = pa.split(ca.tolist()), pb.split(cb.tolist())
+    hd, sd = [], []
+    for k in ((ca > 0) & (cb > 0)).nonzero()[:, 0].tolist():
+        d = torch.cat([_nearest(qa[k], qb[k], max_queries), _nearest(qb[k], qa[k], max_queries)])
+        hd.append(torch.quantile(d, 0.95))
+        sd.append(d.mean())
+    va = torch.bincount(a.reshape(-1), minlength=n)[1:].float()
+    vb = torch.bincount(b.reshape(-1), minlength=n)[1:].float()
+    drawn = va > 0
+    if not hd:
+        return {"hd95": float("nan"), "assd": float("nan"), "avd": float("nan")}
+    return {
+        "hd95": float(torch.stack(hd).mean()),
+        "assd": float(torch.stack(sd).mean()),
+        "avd": float(((vb - va).abs() / va.clamp(min=1))[drawn].mean()),
+    }
+
+
 def label_dice_summary(base_labels: Tensor, moving_labels: Tensor) -> dict[str, float]:
     """Mean and 25th-percentile Dice, the two numbers a label panel is read on.
 
@@ -746,12 +833,18 @@ def _grid_metric(name: str, inp: MetricInputs) -> Tensor:
             f"{name} is a whole-cohort measure and has no per-trial value; it is "
             "computed by the group scorer once every subject has been warped"
         )
-    if name in ("dice", "dice_q25"):
+    if name in ("dice", "dice_q25", "hd95", "assd", "avd"):
         if inp.base_labels is None or inp.moving_labels is None:
             raise ValueError(
                 f"{name} needs base_labels and moving_labels; this run carries no "
                 "segmentation, so the label panel cannot be scored"
             )
+        if name in ("hd95", "assd", "avd"):
+            surface = inp.extra.get("_surface_summary")
+            if surface is None:
+                surface = label_surface_summary(inp.base_labels, inp.moving_labels, inp.voxdims)
+                inp.extra["_surface_summary"] = surface
+            return torch.tensor(surface[name])
         # dice and dice_q25 are two readings of one per-label vector, and both are
         # normally asked for together, so the vector is computed once per call.
         summary = inp.extra.get("_dice_summary")
