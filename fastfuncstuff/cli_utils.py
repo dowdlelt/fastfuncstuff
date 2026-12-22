@@ -5310,6 +5310,26 @@ def add_batch_args(
         "you re-run a manifest and only pay for the jobs that still need work. A "
         "job missing any one of its outputs is run in full.",
     )
+    group.add_argument(
+        "-batch_jobs",
+        default="1",
+        metavar="N",
+        type=_batch_jobs_spec,
+        help="Runs of the batch at the same time, on the CPU only (a GPU batch always goes one "
+        "by one). 1 (default): one by one, each with every thread. auto: as many as the "
+        "cores, free RAM and this tool's thread scaling make worthwhile. N: that many, "
+        "the cores split between them. NxT: N at a time with T threads each, e.g. 2x5.",
+    )
+
+
+def _batch_jobs_spec(text: str) -> str:
+    from fastfuncstuff.batch_jobs import parse_jobs
+
+    try:
+        parse_jobs(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    return text
 
 
 def collect_batch_jobs(
@@ -5324,6 +5344,11 @@ def collect_batch_jobs(
     which source is used), then inline runs. Blank lines and ``#`` comments in
     the manifest are ignored. Exits(1) if a requested source yields nothing.
     """
+    from fastfuncstuff.batch_jobs import Claims
+
+    if (claims := Claims.from_env()) is not None:  # a -batch_jobs worker: the parent read them
+        return claims.read_jobs()
+
     jobs: list[tuple[str, str]] = []
 
     if batch_file is not None:
@@ -5354,7 +5379,7 @@ def collect_batch_jobs(
 # Outer settings that describe the BATCH rather than a run, so a run must not
 # inherit them: -batch/-batch_run would trip the no-nesting guard on every line,
 # and -batch_skip/-device are decided once for the whole batch by the runner.
-_BATCH_ONLY_ARGS = frozenset({"batch", "batch_run", "batch_skip", "device"})
+_BATCH_ONLY_ARGS = frozenset({"batch", "batch_run", "batch_skip", "batch_jobs", "device"})
 
 
 def _run_defaults(defaults) -> argparse.Namespace | None:
@@ -5429,15 +5454,34 @@ def run_batch_jobs(
     import torch
     from tqdm import tqdm
 
+    from fastfuncstuff.batch_jobs import Claims, plan_batch, run_side_by_side
     from fastfuncstuff.io.afni import _history_commandline, deferred_writes, history_commandline
 
     outer_commandline = _history_commandline()
-    if verb >= 1:
-        print(f"{tool} batch: {len(jobs)} runs on device={device}")
-
+    claims = Claims.from_env()
     failures: list[tuple[str, str]] = []
     skipped = 0
     t0 = time.time()
+
+    spec = getattr(defaults, "batch_jobs", "1")
+    if claims is None and device.type == "cpu" and len(jobs) > 1 and spec != "1":
+        requested = parse_device_arg(getattr(defaults, "device", None))[1]
+        plan = plan_batch(tool, [line for _, line in jobs], spec, requested)
+        if plan.jobs > 1:
+            if verb >= 1:
+                print(f"{tool} batch: {len(jobs)} runs on the CPU, {plan}")
+            results = run_side_by_side(tool, jobs, parse_line, plan, verb)
+            for (label, _), res in zip(jobs, results, strict=True):
+                status, detail = res or ("fail", "its worker stopped (out of memory?)")
+                skipped += status == "skip"
+                if status == "fail":
+                    failures.append((label, detail))
+            _batch_summary(tool, len(jobs), skipped, failures, time.time() - t0, verb)
+            return
+
+    if verb >= 1 and claims is None:
+        print(f"{tool} batch: {len(jobs)} runs on device={device}")
+
     desc = f"{tool.removeprefix('ffs_')} batch"
     bar = tqdm(jobs, desc=desc, unit="run", leave=True, disable=len(jobs) == 1)
     # One run's outputs encode and write on a background thread while the next
@@ -5446,7 +5490,10 @@ def run_batch_jobs(
     # own read of a file still being written waits for it.
     writes = contextlib.ExitStack()
     drain = writes.enter_context(deferred_writes()) if len(jobs) > 1 else None
-    for label, line in bar:
+    for i, (label, line) in enumerate(bar):
+        if claims is not None and not claims.take(i):
+            continue
+        status, detail = "ok", ""
         try:
             run_args = parse_line(line, _run_defaults(defaults))
             if is_nested is not None and is_nested(run_args):
@@ -5457,6 +5504,7 @@ def run_batch_jobs(
                 outs = expected_outputs(run_args)
                 if outs and all(os.path.exists(p) for p in outs):
                     skipped += 1
+                    status = "skip"
                     if verb >= 1:
                         tqdm.write(f"[{label}] skip: all {len(outs)} output(s) exist")
                     continue
@@ -5472,8 +5520,15 @@ def run_batch_jobs(
             # already gone to stderr; record the run so the summary is actionable.
             reason = str(exc) if str(exc) not in ("", "1") else exc.__class__.__name__
             failures.append((label, reason))
+            status, detail = "fail", reason
             tqdm.write(f"[{label}] FAILED ({reason}): {line}")
         finally:
+            if claims is not None:
+                # On disk before it counts as done: this worker may be killed on its next run
+                if drain is not None:
+                    for path, exc in drain():
+                        status, detail = "fail", f"write failed: {os.path.basename(path)}: {exc}"
+                claims.finish(i, status, detail)
             # Don't let this run's peak strand VRAM for the next one — the memory
             # module sizes chunks off *free* VRAM, so stale caches shrink them.
             if device.type == "cuda":
@@ -5483,10 +5538,18 @@ def run_batch_jobs(
         for path, exc in drain():
             failures.append((os.path.basename(path), f"write failed: {exc}"))
     writes.close()
+    if claims is None:  # a worker's parent reports for all of them
+        _batch_summary(tool, len(jobs), skipped, failures, time.time() - t0, verb)
+
+
+def _batch_summary(
+    tool: str, n: int, skipped: int, failures: list[tuple[str, str]], seconds: float, verb: int
+) -> None:
+    """The closing lines of a batch; exits 1 when any run failed."""
     if verb >= 1:
-        ok = len(jobs) - len(failures) - skipped
+        ok = n - len(failures) - skipped
         tail = f", {skipped} skipped" if skipped else ""
-        print(f"{tool} batch done: {ok}/{len(jobs)} succeeded{tail} in {time.time() - t0:.2f}s")
+        print(f"{tool} batch done: {ok}/{n} succeeded{tail} in {seconds:.2f}s")
     if failures:
         print(f"Error: {len(failures)} batch run(s) failed:", file=sys.stderr)
         for label, reason in failures:
