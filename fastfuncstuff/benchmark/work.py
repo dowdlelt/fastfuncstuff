@@ -271,44 +271,30 @@ def trim_cache(
     return freed
 
 
-def _start_prefetch(wl, manifests, cache: Path, check, checks, rerun_only, datasets, ids=()):
-    """Download the next unit's inputs in a thread while this one computes.
+AHEAD = 8  # units kept downloaded ahead of the running one; FFS_BENCH_AHEAD
 
-    The runner otherwise alternates download and compute: tonight's physio step spent 59 of
-    180 min in the tools (12-03). The peeked unit stays pending, so pruning keeps its files
-    and the next claim prefers it as cached. Returns the thread, or None."""
-    import threading
 
-    from .fetch import fetch
+def upcoming(wl, manifests: Path, cache: Path, n: int, **selection):
+    """``(id, manifest, inputs)`` of the ``n`` units to run next, for the downloader.
 
-    nxt = wl.claim_next(
-        check=check,
-        known_checks=checks,
-        rerun_only=rerun_only,
-        prefer=cached_units(wl, cache),
-        datasets=datasets,
-        ids=ids,
-        peek=True,
+    Nothing when the disk is short or the cache is near its cap: downloads made early are
+    the first thing a trim would throw away again."""
+    cap = float(os.environ.get("FFS_BENCH_CACHE_GB") or CACHE_CAP_GB) * 1e9
+    needed = wl.inputs_of()
+    held = sum(
+        (cache / ds / rel).stat().st_size
+        for ds, rel in cached_inputs(cache)
+        if (ds, rel) in needed and (cache / ds / rel).exists()
     )
-    if nxt is None:
-        return None
-    try:
-        m = _manifest(manifests, nxt["dataset"])
-    except Exception:
-        return None
-    if m.get("source", {}).get("kind") != "s3":
-        return None
-    rels = json.loads(nxt["inputs"])
-
-    def go() -> None:
+    if n < 1 or held > 0.8 * cap or disk_low(cache):
+        return []
+    out = []
+    for u in wl.peek_next(n, **selection):
         try:
-            fetch(m, rels, cache)
-        except Exception as e:  # the claim fetches again and reports a real failure
-            print(f"    prefetch of unit {nxt['id']} failed: {type(e).__name__}: {e}", flush=True)
-
-    t = threading.Thread(target=go, name=f"prefetch-{nxt['id']}", daemon=True)
-    t.start()
-    return t
+            out.append((u["id"], _manifest(manifests, u["dataset"]), json.loads(u["inputs"])))
+        except Exception:  # noqa: BLE001 - its own claim reports a broken manifest
+            continue
+    return out
 
 
 def stop_requested(until: float | None = None) -> bool:
@@ -402,15 +388,13 @@ def _run_units(
     daemon: _BenchDaemon | None = None,
 ) -> int:
 
-    from .fetch import fetch, sha256
+    from .fetch import Downloader, fetch, sha256
 
     checks: dict = {}
     n_done = 0
-    prefetch = None
+    ahead = int(os.environ.get("FFS_BENCH_AHEAD") or AHEAD)
+    downloads: Downloader | None = None
     while n_done < max_units:
-        if prefetch is not None:  # never two fetches of one file in this process
-            prefetch.join()
-            prefetch = None
         checks = _load_checks(checks)
         if low := disk_low(root):
             print(f"disk low ({low}); leaving the rest pending", flush=True)
@@ -432,7 +416,7 @@ def _run_units(
         # A busy GPU should never hold up a completed queue. Recheck the deadline
         # after sampling utilization because the busy probe itself can take 10 seconds.
         if device.startswith("cuda"):
-            if wl.claim_next(**selection, peek=True) is None:
+            if not wl.peek_next(**selection):
                 break
             busy = gpu_busy(device)
             if busy:
@@ -467,11 +451,19 @@ def _run_units(
                 wl.finish(u["id"], "excluded", why)
                 print(f"    excluded: {why}", flush=True)
                 continue
-            if n_done < max_units and not stop_requested(until):
-                prefetch = _start_prefetch(
-                    wl, manifests, cache, check, checks, rerun_only, datasets, ids
-                )
-            paths, _ = fetch(m, json.loads(u["inputs"]), cache)
+            rels = json.loads(u["inputs"])
+            if downloads is None:
+                cache.mkdir(parents=True, exist_ok=True)
+                downloads = Downloader(cache, lambda: stop_requested(until))
+            # This unit's own inputs first, then the ones after it.
+            waited = time.monotonic()
+            downloads.want([])
+            paths, _ = fetch(m, rels, cache)
+            if (waited := time.monotonic() - waited) > 1.0:
+                print(f"    waited {waited:.0f} s for its inputs", flush=True)
+            downloads.want(
+                upcoming(wl, manifests, cache, min(ahead, max_units - n_done), **selection)
+            )
             # Every cached input, not only the ones this unit downloaded: with parallel
             # workers another unit may have fetched it, and the last user prunes it.
             cached = [p for p in paths.values() if cache in p.parents]
@@ -598,8 +590,8 @@ def _run_units(
                 print(f"    pruned {freed / 1e6:.0f} MB", flush=True)
         if full:
             break
-    if prefetch is not None:  # a daemon thread killed at exit would leave a .part file
-        prefetch.join()
+    if downloads is not None:
+        downloads.close()
     return n_done
 
 

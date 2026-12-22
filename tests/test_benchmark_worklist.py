@@ -117,36 +117,56 @@ def test_local_fetch_never_offers_originals_for_pruning(tmp_path):
     assert paths[rel] == root / rel and downloaded == []
 
 
-def test_two_threads_fetch_a_shared_file(tmp_path, monkeypatch):
-    """The runner's prefetch of the next unit overlaps the current unit's fetch; units that
-    share a file (ds004496's stimulus set) once lost it to one shared .part name."""
+def test_a_file_the_downloader_is_on_is_fetched_once(tmp_path, monkeypatch):
+    """A unit claimed while its input is still downloading waits for it, not a second copy."""
     import threading
 
     from fastfuncstuff.benchmark import fetch as F
 
-    both_writing = threading.Barrier(2)
+    started, calls = threading.Event(), []
 
-    def fake_download(url, dest, parts=0):
+    def slow_download(url, dest, parts=0):
+        calls.append(url)
+        started.set()
+        threading.Event().wait(0.3)
         open(dest, "wb").write(b"stim")
-        both_writing.wait(timeout=10)
 
-    monkeypatch.setattr(F, "download", fake_download)
+    monkeypatch.setattr(F, "download", slow_download)
     m = {"dataset_id": "dsX", "source": {"kind": "s3", "uri": "s3://bucket/dsX"}}
-    errors = []
+    d = F.Downloader(tmp_path / "cache")
+    d.want([(1, m, ["stimuli/a.mat"])])
+    assert started.wait(10)
+    paths, mine = F.fetch(m, ["stimuli/a.mat"], tmp_path / "cache")
+    d.close()
+    assert len(calls) == 1 and mine == []
+    assert open(paths["stimuli/a.mat"], "rb").read() == b"stim"
 
-    def go():
-        try:
-            F.fetch(m, ["stimuli/a.mat"], tmp_path / "cache")
-        except Exception as e:  # noqa: BLE001
-            errors.append(e)
 
-    threads = [threading.Thread(target=go) for _ in range(2)]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join()
-    assert errors == []
-    assert open(tmp_path / "cache/dsX/stimuli/a.mat", "rb").read() == b"stim"
+def test_downloader_keeps_going_past_a_failure_and_other_workers_files(tmp_path, monkeypatch):
+    from fastfuncstuff.benchmark import fetch as F
+
+    got = []
+
+    def download(url, dest, parts=0):
+        if "bad" in url:
+            raise OSError("404")
+        got.append(url.rsplit("/", 1)[1])
+        open(dest, "wb").write(b"x")
+
+    monkeypatch.setattr(F, "download", download)
+    m = {"dataset_id": "dsX", "source": {"kind": "s3", "uri": "s3://bucket/dsX"}}
+    cache = tmp_path / "cache"
+    (cache / "dsX").mkdir(parents=True)
+    (cache / "dsX" / "theirs.nii.gz.part999999-1").write_bytes(b"half")  # another worker's
+    d = F.Downloader(cache)
+    units = [(1, m, ["bad.nii.gz", "a.nii.gz"]), (2, m, ["theirs.nii.gz"]), (3, m, ["b.nii.gz"])]
+    d.want(units)
+    assert d.wait_idle(10)
+    assert got == ["b.nii.gz"]  # a unit missing one input is not worth its others
+    local = {"dataset_id": "dsY", "source": {"kind": "local", "uri": str(tmp_path)}}
+    d.want([(4, local, ["c.nii.gz"])])
+    assert d.wait_idle(10) and got == ["b.nii.gz"]
+    d.close()
 
 
 def test_reml_events_to_stim_times(tmp_path):
@@ -652,39 +672,37 @@ def test_headline_is_the_pair_where_the_time_is():
     assert list(headline_pairs(sp)) == [False, False, True, True, True, True]
 
 
-def test_prefetch_fetches_the_unit_the_next_claim_takes(tmp_path, monkeypatch):
-    """The prefetch must download what the runner claims next and leave it pending, or the
-    download it overlaps is wasted and the unit's inputs get pruned before it runs."""
-    from fastfuncstuff.benchmark import fetch as F
+def test_upcoming_units_are_the_ones_claimed_next(tmp_path, monkeypatch):
+    """Downloads ahead must be for the units the runner then claims, and leave them pending,
+    even while it works through units that were already downloaded."""
     from fastfuncstuff.benchmark import work as W
 
     wl = Worklist(tmp_path / "w.sqlite")
-    wl.add_units("moco", "dsA", [({"sub": f"{i}"}, [f"sub-{i}.nii.gz"]) for i in range(3)])
+    wl.add_units("moco", "dsA", [({"sub": f"{i}"}, [f"sub-{i}.nii.gz"]) for i in range(5)])
     wl.add_units("moco", "dsB", [({"sub": "0"}, ["sub-0.nii.gz"])])
     cache = tmp_path / "cache"
-    fetched = []
+    (cache / "dsA").mkdir(parents=True)
+    monkeypatch.setattr(W, "_manifest", lambda _m, ds: {"dataset_id": ds})
+    monkeypatch.setattr(W, "disk_low", lambda _p: None)
+    wl.claim_next()
+    (cache / "dsA" / "sub-3.nii.gz").write_bytes(b"x")  # already here, so it goes first
+    coming = W.upcoming(wl, tmp_path, cache, 3, prefer=W.cached_units(wl, cache))
+    assert len(coming) == 3 and coming[0][2] == ["sub-3.nii.gz"]
+    claimed = []
+    for _ in range(3):
+        for _, m, rels in coming:
+            for r in rels:
+                (cache / m["dataset_id"]).mkdir(exist_ok=True)
+                (cache / m["dataset_id"] / r).write_bytes(b"x")
+        claimed.append(wl.claim_next(prefer=W.cached_units(wl, cache))["id"])
+    assert set(claimed) == {i for i, _, _ in coming}
 
-    def fake_fetch(m, rels, cache_dir):
-        for r in rels:
-            p = cache_dir / m["dataset_id"] / r
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(b"x")
-        fetched.append((m["dataset_id"], rels))
-        return {}, []
-
-    monkeypatch.setattr(F, "fetch", fake_fetch)
-    monkeypatch.setattr(
-        W,
-        "_manifest",
-        lambda _m, ds: {"dataset_id": ds, "source": {"kind": "s3", "uri": "s3://b/x"}},
-    )
-    first = wl.claim_next()
-    peeked = wl.claim_next(peek=True)
-    assert peeked["status"] == "pending" and peeked["id"] != first["id"]
-    t = W._start_prefetch(wl, tmp_path, cache, None, None, False, ())
-    t.join()
-    assert fetched == [(peeked["dataset"], json.loads(peeked["inputs"]))]
-    assert wl.claim_next(prefer=W.cached_units(wl, cache))["id"] == peeked["id"]
+    monkeypatch.setenv("FFS_BENCH_CACHE_GB", "1e-9")  # one byte: no room to work ahead
+    (cache / "dsA" / "sub-4.nii.gz").write_bytes(b"xx")
+    assert W.upcoming(wl, tmp_path, cache, 3) == []
+    monkeypatch.delenv("FFS_BENCH_CACHE_GB")
+    monkeypatch.setattr(W, "disk_low", lambda _p: "full")
+    assert W.upcoming(wl, tmp_path, cache, 3) == []
 
 
 def test_trim_cache_spares_downloads_in_progress(tmp_path):

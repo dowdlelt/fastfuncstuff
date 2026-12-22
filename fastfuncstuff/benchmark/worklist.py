@@ -232,7 +232,6 @@ class Worklist:
         prefer: Iterable[int] = (),
         datasets: Iterable[str] = (),
         ids: Iterable[int] = (),
-        peek: bool = False,
     ) -> sqlite3.Row | None:
         """Atomically take the next pending unit (optionally of one check / dataset).
 
@@ -243,8 +242,36 @@ class Worklist:
         takes only units that finished before (sent back by ``-redo`` or ``-retry_failed``),
         leaving never-run ones, such as those exported to other hosts, for later.
         ``prefer`` (unit ids: those whose inputs are already downloaded) go before the rest,
-        after a new check's first unit: one download then serves every check of that run.
-        ``peek`` returns the unit that would be taken without taking it (to prefetch it)."""
+        after a new check's first unit: one download then serves every check of that run."""
+        with self._tx():
+            rows = self._pending(1, check, dataset, known_checks, rerun_only, prefer, datasets, ids)
+            if not rows:
+                return None
+            row = rows[0]
+            self.db.execute(
+                "UPDATE units SET status='running', claimed_by=?, claimed_at=?, error=NULL"
+                " WHERE id=?",
+                (worker_id(), time.time(), row["id"]),
+            )
+        return self.db.execute("SELECT * FROM units WHERE id=?", (row["id"],)).fetchone()
+
+    def peek_next(self, n: int = 1, **selection: Any) -> list[sqlite3.Row]:
+        """The next ``n`` units :meth:`claim_next` would take, left pending."""
+        with self._tx():
+            return self._pending(n, **selection)
+
+    def _pending(
+        self,
+        n: int,
+        check: str | None = None,
+        dataset: str | None = None,
+        known_checks: Iterable[str] | None = None,
+        rerun_only: bool = False,
+        prefer: Iterable[int] = (),
+        datasets: Iterable[str] = (),
+        ids: Iterable[int] = (),
+    ) -> list[sqlite3.Row]:
+        """Pending units in claim order. Call inside a transaction."""
         where, args = ["status = 'pending'"], []
         if check:
             where.append("check_name = ?")
@@ -264,30 +291,21 @@ class Worklist:
             names = list(known_checks)
             where.append(f"check_name IN ({','.join('?' * len(names))})")
             args += names
-        with self._tx():
-            self.db.execute("CREATE TEMP TABLE IF NOT EXISTS prefer (id INTEGER PRIMARY KEY)")
-            self.db.execute("DELETE FROM prefer")
-            self.db.executemany("INSERT OR IGNORE INTO prefer VALUES (?)", [(i,) for i in prefer])
-            row = self.db.execute(
-                # Rank over all of a pair's units, not just the pending ones, or the rank
-                # restarts at 1 after every claim and the order collapses back to by-id.
-                # A check's very first unit goes ahead of everything: a newly added check
-                # is smoke-tested at the next unit boundary, not hours into the night.
-                "SELECT * FROM (SELECT *,"
-                " ROW_NUMBER() OVER (PARTITION BY check_name, dataset ORDER BY id) AS rr,"
-                " ROW_NUMBER() OVER (PARTITION BY check_name ORDER BY id) AS cr FROM units)"
-                f" WHERE {' AND '.join(where)}"
-                " ORDER BY priority, cr > 1, id NOT IN (SELECT id FROM prefer), rr, id LIMIT 1",
-                args,
-            ).fetchone()
-            if row is None or peek:
-                return row
-            self.db.execute(
-                "UPDATE units SET status='running', claimed_by=?, claimed_at=?, error=NULL"
-                " WHERE id=?",
-                (worker_id(), time.time(), row["id"]),
-            )
-        return self.db.execute("SELECT * FROM units WHERE id=?", (row["id"],)).fetchone()
+        self.db.execute("CREATE TEMP TABLE IF NOT EXISTS prefer (id INTEGER PRIMARY KEY)")
+        self.db.execute("DELETE FROM prefer")
+        self.db.executemany("INSERT OR IGNORE INTO prefer VALUES (?)", [(i,) for i in prefer])
+        return self.db.execute(
+            # Rank over all of a pair's units, not just the pending ones, or the rank
+            # restarts at 1 after every claim and the order collapses back to by-id.
+            # A check's very first unit goes ahead of everything: a newly added check
+            # is smoke-tested at the next unit boundary, not hours into the night.
+            "SELECT * FROM (SELECT *,"
+            " ROW_NUMBER() OVER (PARTITION BY check_name, dataset ORDER BY id) AS rr,"
+            " ROW_NUMBER() OVER (PARTITION BY check_name ORDER BY id) AS cr FROM units)"
+            f" WHERE {' AND '.join(where)}"
+            " ORDER BY priority, cr > 1, id NOT IN (SELECT id FROM prefer), rr, id LIMIT ?",
+            [*args, n],
+        ).fetchall()
 
     def finish(self, unit_id: int, status: str = "done", error: str | None = None) -> None:
         self.db.execute(
