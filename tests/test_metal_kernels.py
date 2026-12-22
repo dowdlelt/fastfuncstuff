@@ -60,3 +60,17 @@ def test_blok_scores_match_float64(shape):
     got = cb.affine_local_pearson_metal(prep, source.to(MPS), mats.to(MPS), points)
     assert want.abs().max() > 0.3 and want[-1] == 0
     torch.testing.assert_close(got.cpu().double(), want, rtol=0, atol=2e-3)
+
+
+@pytest.mark.parametrize("shape", [(23, 30, 41), (2, 5, 60), (1, 40, 30)])
+@pytest.mark.parametrize("n_iter", [1, 20])
+def test_horn_schunck_matches_cpu(shape, n_iter):
+    """Unequal axes, one shorter than the kernel, and a single slice."""
+    from fastfuncstuff.processing.optiwarp import _flow_hs
+
+    g = torch.Generator().manual_seed(0)
+    warped, fixed, *grad = torch.randn(5, *shape, generator=g)
+    want = _flow_hs(warped, fixed, tuple(grad), 1.0, n_iter)
+    got = _flow_hs(warped.to(MPS), fixed.to(MPS), tuple(c.to(MPS) for c in grad), 1.0, n_iter)
+    for a, b in zip(got, want, strict=True):
+        torch.testing.assert_close(a.cpu(), b, rtol=1e-5, atol=2e-6)

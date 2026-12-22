@@ -97,6 +97,46 @@ kernel void blok_sums(device const float* src [[buffer(0)]],
 }
 """
 
+_HS_SRC = """
+#include <metal_stdlib>
+using namespace metal;
+
+// One axis of the neighbourhood average, edges replicated. n = nx, ny, nz, radius, axis.
+static inline float3 average(device const packed_float3* a, device const float* w,
+                             device const int* n, int3 g, long p) {
+    const int r = n[3], ax = n[4], last = n[ax] - 1, i = g[ax];
+    const long stride = ax == 0 ? 1 : (ax == 1 ? long(n[0]) : long(n[0]) * n[1]);
+    float3 s = w[r] * float3(a[p]);
+    for (int j = 1; j <= r; j++)
+        s += w[r + j] * (float3(a[p + (min(i + j, last) - i) * stride])
+                         + float3(a[p + (max(i - j, 0) - i) * stride]));
+    return s;
+}
+
+kernel void hs_average(device const packed_float3* a [[buffer(0)]],
+                       device packed_float3* b [[buffer(1)]],
+                       device const float* w [[buffer(2)]],
+                       device const int* n [[buffer(3)]],
+                       uint3 g [[thread_position_in_grid]]) {
+    const long p = g.x + long(n[0]) * (g.y + long(n[1]) * g.z);
+    b[p] = packed_float3(average(a, w, n, int3(g), p));
+}
+
+// The last axis, and the step back onto the brightness constraint.
+kernel void hs_relax(device const packed_float3* a [[buffer(0)]],
+                     device packed_float3* b [[buffer(1)]],
+                     device const float* w [[buffer(2)]],
+                     device const int* n [[buffer(3)]],
+                     device const packed_float3* grad [[buffer(4)]],
+                     device const float* diff [[buffer(5)]],
+                     device const float* inv_denom [[buffer(6)]],
+                     uint3 g [[thread_position_in_grid]]) {
+    const long p = g.x + long(n[0]) * (g.y + long(n[1]) * g.z);
+    const float3 m = average(a, w, n, int3(g), p), d = float3(grad[p]);
+    b[p] = packed_float3(m - d * ((dot(d, m) + diff[p]) * inv_denom[p]));
+}
+"""
+
 # Point samples per dispatch: ~40 ms on an M4 Max. One long command buffer would freeze the
 # desktop and can trip macOS's GPU watchdog on a smaller chip.
 _MAX_SAMPLES = 2 * 10**8
@@ -174,3 +214,29 @@ def blok_sums_metal(
         kernel(src, mats[s : s + rows], points, w, wx, bin_ptr, out[s : s + rows], n,
                threads=(nblok, rows))  # fmt: skip
     return out
+
+
+def horn_schunck_metal(
+    grad: tuple[Tensor, Tensor, Tensor],
+    diff: Tensor,
+    inv_denom: Tensor,
+    taps: Tensor,
+    n_iter: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """The Jacobi loop of ``optiwarp._flow_hs`` on ``(nz, ny, nx)`` float32 volumes, three
+    dispatches an iteration. ``taps`` symmetric, odd length."""
+    nz, ny, nx = diff.shape
+    g = torch.stack(grad, dim=-1)  # xyz together: a neighbour is one read, not three
+    diff, inv_denom, taps = diff.contiguous(), inv_denom.contiguous(), taps.contiguous()
+    # The first step starts from no flow, whose neighbourhood average is zero.
+    a = -g * (diff * inv_denom)[..., None] if n_iter > 0 else torch.zeros_like(g)
+    b = torch.empty_like(a)
+    lib, grid = _library(_HS_SRC), (nx, ny, nz)
+    nx_axis, ny_axis, nz_axis = (_ints(*grid, taps.numel() // 2, ax) for ax in range(3))
+    for _ in range(n_iter - 1):
+        lib.hs_average(a, b, taps, nz_axis, threads=grid)
+        lib.hs_average(b, a, taps, ny_axis, threads=grid)
+        lib.hs_relax(a, b, taps, nx_axis, g, diff, inv_denom, threads=grid)
+        a, b = b, a
+    dx, dy, dz = a.movedim(-1, 0).contiguous()
+    return dx, dy, dz

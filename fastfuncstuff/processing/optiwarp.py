@@ -720,6 +720,14 @@ def _flow_hs(
     from .cost import _conv1d_along_axis, _make_kernel_1d
 
     k1d = _make_kernel_1d("gauss", 1.0, warped.device).to(dtype=warped.dtype)
+    if (
+        warped.device.type == "mps"
+        and warped.dtype == torch.float32
+        and not torch.compiler.is_compiling()
+    ):
+        from fastfuncstuff.metal_kernels import horn_schunck_metal
+
+        return horn_schunck_metal(grad, diff, inv_denom, k1d, n_iter)
     g3 = torch.stack((gx, gy, gz), dim=0)[None]
     # The first step starts from no flow, whose neighbourhood average is zero.
     d3 = -g3 * (diff * inv_denom)[None, None] if n_iter > 0 else torch.zeros_like(g3)
