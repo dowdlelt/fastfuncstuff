@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import shlex
+import signal
 import subprocess
+import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -92,6 +96,9 @@ def _gzip_after(paths: list[Path]) -> None:
 
 # Told each command before it runs (seconds None) and after it succeeds (its wall seconds).
 # None in the bench; ffs_demo prints the commands live through it.
+# What each command of the current unit used, for the runner to file (see ``timed``).
+USAGE: list[dict[str, Any]] = []
+
 COMMAND_HOOK: Callable[[list[str], float | None], None] | None = None
 
 
@@ -133,7 +140,7 @@ def timed(
             start_new_session=True,
         )
         try:
-            rc = proc.wait(timeout=timeout_s)
+            rc, used = _wait_usage(proc, timeout_s)
         except subprocess.TimeoutExpired:
             kill_group(proc)
             f.write(f"!! killed after {timeout_s:.0f} s\n")
@@ -149,6 +156,14 @@ def timed(
         raise RuntimeError(f"{cmd[0]} exited {rc}:\n{tail}")
     with open(log, "a") as f:
         f.write(f"# wall {dt:.3f} s\n")
+        if used is not None:
+            cores, gb = used.ru_utime + used.ru_stime, used.ru_maxrss * RSS_UNIT / 1e9
+            cores /= max(dt, 1e-3)
+            f.write(f"# used {cores:.2f} cores, {gb:.2f} GB in its largest process\n")
+            USAGE.append(
+                {"tool": Path(cmd[0]).name, "seconds": round(dt, 2),
+                 "cores": round(cores, 2), "gb": round(gb, 2)}
+            )  # fmt: skip
     if COMMAND_HOOK is not None:
         COMMAND_HOOK(cmd, dt)
     plain = [Path(cwd, g[:-3]) for g in gz]
@@ -165,6 +180,40 @@ def timed(
                 f"# gzipped {len(plain)} outputs after the clock in {time.monotonic() - t:.1f} s\n"
             )
     return dt
+
+
+RSS_UNIT = 1 if sys.platform == "darwin" else 1024  # ru_maxrss: bytes on macOS, KB on Linux
+
+
+def _wait_usage(proc: subprocess.Popen, timeout_s: float):
+    """``(exit code, rusage)`` of ``proc`` and every child it waited for.
+
+    CPU seconds over wall seconds is how many cores a tool really kept busy, whatever it
+    was allowed. A process already reaped elsewhere has no usage: ``None``."""
+    done = threading.Event()
+    late = threading.Event()
+
+    def expire() -> None:
+        if not done.wait(timeout_s):
+            late.set()
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            if not done.wait(10.0):
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+
+    threading.Thread(target=expire, daemon=True).start()
+    try:
+        _, status, used = os.wait4(proc.pid, 0)
+        proc.returncode = os.waitstatus_to_exitcode(status)
+    except ChildProcessError:
+        used = None
+        proc.wait()
+    finally:
+        done.set()
+    if late.is_set():
+        raise subprocess.TimeoutExpired(proc.args, timeout_s)
+    return proc.returncode, used
 
 
 def _nii_mtimes(cwd: Path) -> dict[Path, int]:

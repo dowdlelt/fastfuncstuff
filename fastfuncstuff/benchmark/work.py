@@ -492,8 +492,10 @@ def _run_units(
             os.environ.pop("FFS_BENCH_REFIT", None)
             if u["calibrate"]:
                 os.environ["FFS_BENCH_REFIT"] = "1"
+            from .checks import base  # after the reload above, so this is the live module
             from .readtrace import trace_reads
 
+            base.USAGE.clear()
             with trace_reads(work) as judged:
                 res = chk.run(key, paths, work, device)
             # Warm only if the daemon really served this unit: a client that cannot reach
@@ -531,6 +533,8 @@ def _run_units(
             from .refstore import UNZIPPED
 
             wl.record_provenance(u["id"], "scorer", scorer_version(chk))
+            if base.USAGE:  # cores and memory each command really used, for packing jobs
+                wl.record_provenance(u["id"], "usage", {"commands": list(base.USAGE)})
             if spec is not None:  # the results version of each ffs tool the check runs
                 from ..tool_versions import tool_version, tools_of
 
