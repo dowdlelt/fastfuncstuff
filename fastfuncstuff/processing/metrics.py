@@ -531,14 +531,22 @@ def _label_boundary(labels: Tensor) -> Tensor:
     return edge & (labels > 0)
 
 
-def _nearest(a: Tensor, b: Tensor, max_queries: int, tile: int = 2**25) -> Tensor:
+def _nearest(a: Tensor, b: Tensor, max_queries: int, tile: int = 2**27) -> Tensor:
     """Distance from points of ``a`` (evenly thinned to ``max_queries``) to the nearest ``b``."""
+    from ..utils import full_fp32_matmul
+
     if len(a) > max_queries:
         a = a[torch.linspace(0, len(a) - 1, max_queries, device=a.device).long()]
+    # Which point is nearest comes from one matrix product, fast but only good to ~1e-3 mm^2;
+    # how far it is comes from the coordinates. Boundary voxels are much further apart than
+    # that error, so the choice is right and the distance exact.
+    mid = b.mean(0)
+    qa, qb = a - mid, b - mid
+    half = 0.5 * (qb * qb).sum(1)
     step = max(1, tile // len(b))
-    # The matrix-product route is off by up to a hundredth of a mm at near-zero distances.
-    exact = "donot_use_mm_for_euclid_dist"
-    return torch.cat([torch.cdist(q, b, compute_mode=exact).amin(1) for q in a.split(step)])
+    with full_fp32_matmul():  # the registration tools allow TF32, whose error spans several voxels
+        near = torch.cat([(q @ qb.T).sub_(half).argmax(1) for q in qa.split(step)])
+    return (a - b[near]).norm(dim=1)
 
 
 def label_surface_summary(
