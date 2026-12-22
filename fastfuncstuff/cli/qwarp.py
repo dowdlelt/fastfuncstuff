@@ -1784,6 +1784,89 @@ def _select_device(args: argparse.Namespace) -> torch.device:
     return device
 
 
+def _build_config(args: argparse.Namespace) -> QwarpConfig:
+    """The engine settings a command line means (shared with ``synth.adapters``)."""
+    warp_flags = 0
+    if args.noXdis:
+        warp_flags |= 1
+    if args.noYdis:
+        warp_flags |= 2
+    if args.noZdis:
+        warp_flags |= 4
+
+    axis_weights = (1.0, 1.0, 1.0)
+    if args.axweight is not None:
+        axis_weights = tuple(max(0.0, min(1.0, w)) for w in args.axweight)
+
+    # Auto-size box radius if requested
+    lpa_sigma_val = args.lpa_sigma
+    if args.lpa_kernel == "box" and lpa_sigma_val <= 0:
+        from fastfuncstuff.processing.cost import auto_box_radius
+
+        lpa_sigma_val = float(auto_box_radius(500))
+        if args.verb >= 1:
+            side = 2 * int(lpa_sigma_val) + 1
+            print(f"Auto box radius: {int(lpa_sigma_val)} ({side}³ = {side**3} voxels)")
+
+    config = QwarpConfig(
+        minpatch=args.minpatch,
+        work_margin=args.work_margin,
+        max_level=args.maxlev,
+        start_level=args.inilev,
+        use_quintic=args.quintic,
+        use_lite=not args.nolite,
+        workhard=tuple(args.workhard) if args.workhard else None,
+        cost_method=_resolve_cost(args),
+        penalty_factor=args.penfac,
+        background_band=_recipe_value(args, "background_band", "background_band"),
+        penalty_first_level=args.penalty_first_level,
+        warp_flags=warp_flags,
+        axis_weights=axis_weights,
+        verb=args.verb,
+        optimizer=_recipe_value(args, "optimizer", "optimizer"),
+        polish_grad=_recipe_value(args, "polish_grad", "polish_grad"),
+        gn_stop_rule=_recipe_value(args, "gn_stop", "gn_stop_rule"),
+        gn_iters_lev0=args.gn_iters_lev0,
+        ball_constraint=_recipe_value(args, "ball", "ball_constraint"),
+        lev0_schedule=_recipe_value(args, "lev0", "lev0_schedule"),
+        patch_sweep=_recipe_value(args, "patch_sweep", "patch_sweep"),
+        gn_step_search=args.gn_step_search,
+        incor_afni=_recipe_value(args, "incor_afni", "incor_afni"),
+        weight_afni=_recipe_value(args, "weight_afni", "weight_afni"),
+        batch_optimizer_lr=args.batch_lr,
+        batch_optimizer_iters=args.batch_iters,
+        batch_optimizer_tol=args.batch_tol,
+        batch_optimizer_patience=args.batch_patience,
+        hfactor_q=args.hfactor_q,
+        maxdisp=args.maxdisp,
+        lpa_sigma=lpa_sigma_val,
+        lpa_kernel=args.lpa_kernel,
+        cc_radius=args.cc_radius,
+        mind_radius=args.mind_radius,
+        level_stop_tol=args.level_stop,
+        compile=args.compile,
+        pyramid_factor=args.pyramid,
+        reject_worse_levels=args.early_stop,
+        interp=args.interp,
+        final_interp=args.final,
+    )
+    if args.polish_iters is not None:
+        config = replace(config, hybrid_polish_iters=args.polish_iters)
+    if args.polish_maxlev is not None:
+        config = replace(config, hybrid_polish_maxlev=args.polish_maxlev)
+    if args.gn_iters is not None:  # both ceilings: the coarse taper stays off
+        config = replace(config, gn_iters=args.gn_iters, gn_iters_coarse=args.gn_iters)
+
+    if args.blur is not None:
+        config.blur_base = args.blur[0]
+        config.blur_source = args.blur[-1]
+    if args.pblur is not None:
+        pblur = args.pblur or [0.09]
+        config.pblur_base = min(0.25, max(0.0, pblur[0]))
+        config.pblur_source = min(0.25, max(0.0, pblur[-1]))
+    return config
+
+
 def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
     """Register one self-contained job (the entire per-pair body).
 
@@ -2001,85 +2084,7 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
             f"{available / 2**30:.1f} GiB safe memory budget"
         )
 
-    # Build config
-    warp_flags = 0
-    if args.noXdis:
-        warp_flags |= 1
-    if args.noYdis:
-        warp_flags |= 2
-    if args.noZdis:
-        warp_flags |= 4
-
-    axis_weights = (1.0, 1.0, 1.0)
-    if args.axweight is not None:
-        axis_weights = tuple(max(0.0, min(1.0, w)) for w in args.axweight)
-
-    # Auto-size box radius if requested
-    lpa_sigma_val = args.lpa_sigma
-    if args.lpa_kernel == "box" and lpa_sigma_val <= 0:
-        from fastfuncstuff.processing.cost import auto_box_radius
-
-        lpa_sigma_val = float(auto_box_radius(500))
-        if args.verb >= 1:
-            side = 2 * int(lpa_sigma_val) + 1
-            print(f"Auto box radius: {int(lpa_sigma_val)} ({side}³ = {side**3} voxels)")
-
-    config = QwarpConfig(
-        minpatch=args.minpatch,
-        work_margin=args.work_margin,
-        max_level=args.maxlev,
-        start_level=args.inilev,
-        use_quintic=args.quintic,
-        use_lite=not args.nolite,
-        workhard=tuple(args.workhard) if args.workhard else None,
-        cost_method=_resolve_cost(args),
-        penalty_factor=args.penfac,
-        background_band=_recipe_value(args, "background_band", "background_band"),
-        penalty_first_level=args.penalty_first_level,
-        warp_flags=warp_flags,
-        axis_weights=axis_weights,
-        verb=args.verb,
-        optimizer=_recipe_value(args, "optimizer", "optimizer"),
-        polish_grad=_recipe_value(args, "polish_grad", "polish_grad"),
-        gn_stop_rule=_recipe_value(args, "gn_stop", "gn_stop_rule"),
-        gn_iters_lev0=args.gn_iters_lev0,
-        ball_constraint=_recipe_value(args, "ball", "ball_constraint"),
-        lev0_schedule=_recipe_value(args, "lev0", "lev0_schedule"),
-        patch_sweep=_recipe_value(args, "patch_sweep", "patch_sweep"),
-        gn_step_search=args.gn_step_search,
-        incor_afni=_recipe_value(args, "incor_afni", "incor_afni"),
-        weight_afni=_recipe_value(args, "weight_afni", "weight_afni"),
-        batch_optimizer_lr=args.batch_lr,
-        batch_optimizer_iters=args.batch_iters,
-        batch_optimizer_tol=args.batch_tol,
-        batch_optimizer_patience=args.batch_patience,
-        hfactor_q=args.hfactor_q,
-        maxdisp=args.maxdisp,
-        lpa_sigma=lpa_sigma_val,
-        lpa_kernel=args.lpa_kernel,
-        cc_radius=args.cc_radius,
-        mind_radius=args.mind_radius,
-        level_stop_tol=args.level_stop,
-        compile=args.compile,
-        pyramid_factor=args.pyramid,
-        reject_worse_levels=args.early_stop,
-        interp=args.interp,
-        final_interp=args.final,
-    )
-    if args.polish_iters is not None:
-        config = replace(config, hybrid_polish_iters=args.polish_iters)
-    if args.polish_maxlev is not None:
-        config = replace(config, hybrid_polish_maxlev=args.polish_maxlev)
-    if args.gn_iters is not None:  # both ceilings: the coarse taper stays off
-        config = replace(config, gn_iters=args.gn_iters, gn_iters_coarse=args.gn_iters)
-
-    if args.blur is not None:
-        config.blur_base = args.blur[0]
-        config.blur_source = args.blur[-1]
-    if args.pblur is not None:
-        pblur = args.pblur or [0.09]
-        config.pblur_base = min(0.25, max(0.0, pblur[0]))
-        config.pblur_source = min(0.25, max(0.0, pblur[-1]))
+    config = _build_config(args)
 
     # Load motion parameters for dynamic axis weighting
     motion_params = None
@@ -2120,7 +2125,9 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
         R = _load_affine_rotation(args.affine, invert=args.invert_affine)
         aw = _compute_axis_weights_from_rotation(R, pe_direction)
         # Merge with any user-supplied -axweight (multiplicative)
-        merged = tuple(max(0.0, min(1.0, a * b)) for a, b in zip(aw, axis_weights, strict=True))
+        merged = tuple(
+            max(0.0, min(1.0, a * b)) for a, b in zip(aw, config.axis_weights, strict=True)
+        )
         if args.verb >= 1:
             pe_labels = []
             if pe_direction[0] > 0.5:

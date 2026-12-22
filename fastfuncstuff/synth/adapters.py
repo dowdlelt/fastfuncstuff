@@ -61,7 +61,7 @@ def fit_allineate(
     return matrix.detach().cpu().double().numpy()
 
 
-WARP_TOOLS = ("optiwarp", "formwarp")
+WARP_TOOLS = ("optiwarp", "formwarp", "qwarp")
 
 
 @torch.no_grad()
@@ -75,13 +75,15 @@ def fit_warp(tool: str, base: Tensor, source: Tensor, args, device: torch.device
     if tool not in WARP_TOOLS:
         raise ValueError(f"unknown warp tool {tool!r}; one of {', '.join(WARP_TOOLS)}")
     cli = importlib.import_module(f"fastfuncstuff.cli.{tool}")
-    engine = getattr(importlib.import_module(f"fastfuncstuff.processing.{tool}"), tool)
     ns = cli.parse_args([*_IO, "-verb", "0", *_argv(args)])
     if getattr(ns, "allineate", False) or getattr(ns, "matrix", None) is not None:
         raise ValueError("synthetic warp pairs share one grid: -allineate/-matrix do not apply")
+    if tool == "qwarp":
+        return _fit_qwarp(cli, ns, base, source, device)
     base = sanitize_volume(base.cpu(), "-base", 0)
     source = sanitize_volume(source.cpu(), "-source", 0)
     weight, mask, base_cover, src_cover = warp_support(ns, base, source, None, device)
+    engine = getattr(importlib.import_module(f"fastfuncstuff.processing.{tool}"), tool)
     with torch.enable_grad():
         res = engine(
             base,
@@ -94,3 +96,39 @@ def fit_warp(tool: str, base: Tensor, source: Tensor, args, device: torch.device
             device=device,
         )
     return torch.stack([c.detach().cpu().float() for c in res.fwd])
+
+
+# ffs_qwarp flags whose work happens in its CLI body, outside _build_config
+_QWARP_UNSUPPORTED = ("autoweight", "useweight", "iniwarp", "affine", "motparams")
+
+
+def _fit_qwarp(cli, ns, base: Tensor, source: Tensor, device: torch.device) -> Tensor:
+    from ..processing.warp import _compute_support_padding, _padding_faces, qwarp
+
+    used = [f"-{k}" for k in _QWARP_UNSUPPORTED if getattr(ns, k, None)]
+    if used:
+        raise ValueError(f"synthbench does not run qwarp with {', '.join(used)}")
+    margin = (ns.work_margin,) * 3 if ns.work_margin is not None else None
+    pad = (0, 0, 0) if ns.nopad else _compute_support_padding(base.cpu(), margin_xyz=margin)
+    x0, x1, y0, y1, z0, z1 = _padding_faces(pad)
+    if min(x0, x1, y0, y1, z0, z1) < 0:
+        raise ValueError("synthbench does not run qwarp on a cropped work grid (-work_margin)")
+    with torch.enable_grad():
+        _, xd, yd, zd = qwarp(base.to(device), source.to(device), config=cli._build_config(ns),
+                              device=device, padding=pad, pad=not ns.nopad)  # fmt: skip
+    nz, ny, nx = base.shape
+    box = (slice(z0, z0 + nz), slice(y0, y0 + ny), slice(x0, x0 + nx))
+    return torch.stack([c.detach().cpu().float()[box] for c in (xd, yd, zd)])
+
+
+@torch.no_grad()
+def fit_moco(series: Tensor, header: dict, args, device: torch.device) -> np.ndarray:
+    """(nt, 4, 4) base-voxel -> source-voxel matrices, as ffs_moco would estimate them."""
+    from ..cli.moco import _build_config, parse_args
+    from ..processing.ffs_moco import moco
+
+    ns = parse_args(["-input", "synth.nii", "-prefix", "synth_out.nii", "-verb", "0", *_argv(args)])
+    if ns.engine != "ffs" or ns.tpattern is not None:
+        raise ValueError("synthbench runs ffs_moco without -engine and -tpattern")
+    res = moco(series, _build_config(ns, device, 0, True, 0), header_info=header)
+    return res.matrices_vox.detach().cpu().double().numpy()

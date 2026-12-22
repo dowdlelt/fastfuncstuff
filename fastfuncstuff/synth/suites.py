@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -16,11 +17,28 @@ from typing import Any
 import numpy as np
 import torch
 
-from .acquire import acquire, add_noise, bias_field, recontrast, robust_scale
+from .acquire import (
+    acquire,
+    add_artifacts,
+    add_noise,
+    bias_field,
+    blur_fwhm,
+    recontrast,
+    robust_scale,
+)
+from .adapters import WARP_TOOLS
 from .geometry import Grid, random_direction, random_rigid, rotation_matrix
 from .parents import Parent
-from .score import mask_points, score_field, score_linear, truth_field, truth_matrix
-from .transforms import Affine, EpiDistortion, Sinusoid, VelocityField
+from .score import (
+    mask_points,
+    score_field,
+    score_linear,
+    score_series,
+    truth_field,
+    truth_matrix,
+)
+from .series import acquire_series, load_path
+from .transforms import Affine, Chain, EpiDistortion, Sinusoid, VelocityField
 
 # Bump when the same recipe would build a different pair: results across versions do not compare.
 # 4: head parents (tissue classes), base_noise, base_strip; 3: tissue contrast on the
@@ -69,6 +87,10 @@ ALLINEATE_AXES: dict[str, Axis] = {
                     "stays the undistorted rigid pose"),
     "dropout": Axis([0.0], float, "EPI signal loss where the distortion field varies "
                     "through-slice: exp(-(f * slice mm * gradient)^2); 1-2 is typical"),
+    "artifact": Axis(["none"], str, "what the source has and the base does not, kind[:strength] "
+                     "joined by +: ghost (EPI half-FoV ghost), stripe (odd/even slices), hole "
+                     "(dark ball, radius mm), blob (local activation)"),
+    "blur": Axis([0.0], float, "extra Gaussian blur of the source, FWHM mm"),
 }  # fmt: skip
 
 WARP_AXES: dict[str, Axis] = {
@@ -82,6 +104,32 @@ WARP_AXES: dict[str, Axis] = {
     "bias": Axis([0.0], float, "source multiplicative bias swing (0.3 = 30 percent each way)"),
     "noise": Axis([0.02], float, "noise SD on each image, fraction of the brain p99"),
     "noise_kind": Axis(["gaussian"], str, "gaussian or rician"),
+    "base_noise": ALLINEATE_AXES["base_noise"],
+    "rot": Axis([0.0], float, "leftover rotation on top of the warp, degrees"),
+    "shift": Axis([0.0], float, "leftover translation on top of the warp, mm"),
+    "distort": Axis([0.0], float, "EPI distortion of the source along j on top of the warp, largest "
+                    "in-brain displacement in mm. Part of the truth: the warp should undo it"),
+    "dropout": ALLINEATE_AXES["dropout"],
+    "cover": Axis([1.0], float, "fraction of slices the source covers (the rest are zero); scored "
+                  "where the source has data"),
+    "artifact": ALLINEATE_AXES["artifact"],
+    "blur": ALLINEATE_AXES["blur"],
+}  # fmt: skip
+
+MOCO_AXES: dict[str, Axis] = {
+    "trace": Axis(["random:small"], str, "the head's path: a 3dvolreg/ffs_moco -1Dfile (the volumes "
+                  "around its largest jerk), or random:tiny, random:small, random:large"),
+    "nvol": Axis([20], int, "volumes"),
+    "vox": Axis(["2.4"], str, "voxel size, mm (x or x:y:z); at least 2x the parent's"),
+    "readout": Axis(["box"], str, "box, kspace or gauss: independent ways to read the moved image. "
+                    "Believe a ranking of kernels only if it holds for all three"),
+    "timing": Axis(["volume"], str, "volume: the head holds still during a volume; slice: each slice "
+                   "at its own time along the path (truth: the volume's average pose)"),
+    "gain": Axis([0.0], float, "whole-volume brightness changes, uniform within +-this"),
+    "bias": Axis([0.0], float, "scanner-fixed multiplicative bias swing"),
+    "noise": Axis([0.02], float, "noise SD, fraction of the brain p99"),
+    "noise_kind": Axis(["rician"], str, "gaussian or rician"),
+    "artifact": ALLINEATE_AXES["artifact"],
 }  # fmt: skip
 
 EQUIVARIANCE_AXES: dict[str, Axis] = {
@@ -90,7 +138,36 @@ EQUIVARIANCE_AXES: dict[str, Axis] = {
     "noise": Axis([0.0], float, "noise SD on each image, fraction of the brain p99"),
 }
 
-SUITES = {"allineate": ALLINEATE_AXES, "warp": WARP_AXES, "equivariance": EQUIVARIANCE_AXES}
+SUITES = {
+    "allineate": ALLINEATE_AXES,
+    "warp": WARP_AXES,
+    "moco": MOCO_AXES,
+    "equivariance": EQUIVARIANCE_AXES,
+}
+# What decides the truth, per suite: under -paired only these feed a case's seed, so two
+# noise levels see the same move.
+GEOMETRY = {
+    "allineate": {
+        "move",
+        "rot",
+        "shift",
+        "base_dxyz",
+        "src_dxyz",
+        "oblique",
+        "slab",
+        "slab_plane",
+        "slab_offset",
+    },
+    "warp": {"family", "amp", "scale", "dxyz", "rot", "shift"},
+    "moco": {"trace", "nvol", "vox"},
+    "equivariance": {"rot", "shift"},
+}
+# Axes added after generator 4 leave the seed alone at their defaults, so an old command
+# line still draws the pairs it used to.
+_LATE_AXES = {
+    "allineate": ("artifact", "blur"),
+    "warp": ("base_noise", "rot", "shift", "distort", "dropout", "cover", "artifact", "blur"),
+}
 # Suites whose parents are real (base, source) pairs rather than one image.
 PAIRED = {"equivariance"}
 
@@ -106,14 +183,33 @@ def case_seed(parent_sha: str, params: dict, seed: int) -> int:
     return int(hashlib.sha1(key.encode()).hexdigest()[:8], 16)
 
 
+def seed_params(suite: str, params: dict, paired: bool = False) -> dict:
+    """The part of a recipe that seeds it."""
+    if paired:
+        return {k: v for k, v in params.items() if k in GEOMETRY[suite]}
+    late = _LATE_AXES.get(suite, ())
+    return {k: v for k, v in params.items() if k not in late or v != SUITES[suite][k].default[0]}
+
+
 def draw_cases(axes: dict[str, list], n: int | None, seed: int) -> list[dict]:
-    """The full factorial of the axis values, or ``n`` of it drawn without replacement."""
-    names = list(axes)
-    combos = [dict(zip(names, vals, strict=True)) for vals in itertools.product(*axes.values())]
-    if n is None or n >= len(combos):
-        return combos
-    pick = np.random.default_rng(seed).choice(len(combos), size=n, replace=False)
-    return [combos[i] for i in sorted(pick)]
+    """The full factorial of the axis values, or ``n`` of it drawn without replacement.
+
+    Drawn cases are decoded from their index, never listed: a dozen mixed axes make
+    billions of combinations."""
+    names, sizes = list(axes), [len(v) for v in axes.values()]
+    total = math.prod(sizes)
+    if n is None or n >= total:
+        return [dict(zip(names, vals, strict=True)) for vals in itertools.product(*axes.values())]
+    out = []
+    for i in sorted(
+        int(x) for x in np.random.default_rng(seed).choice(total, size=n, replace=False)
+    ):
+        case = {}
+        for name, size in zip(reversed(names), reversed(sizes), strict=True):
+            i, r = divmod(i, size)
+            case[name] = axes[name][r]
+        out.append({k: case[k] for k in names})
+    return out
 
 
 @dataclass
@@ -147,6 +243,9 @@ def _degrade(img, mask, p: dict, scale: float, seed: int, grid: Grid, device, so
     spec = p.get("contrast", "none") if source else "none"
     if source and p.get("bias", 0) > 0:
         img = img * bias_field(grid, p["bias"], seed + 1, device)
+    if source:
+        img = add_artifacts(img, mask, p.get("artifact", "none"), grid, seed + 4)
+        img = blur_fwhm(img, p.get("blur", 0.0), grid)
     noise_seed = seed + (2 if source else 3)
     sd = p.get("noise", 0.0)
     if not source and str(p.get("base_noise", "same")) != "same":
@@ -263,15 +362,58 @@ def warp_transform(parent: Parent, p: dict, seed: int):
 def build_warp(parent: Parent, p: dict, seed: int, device) -> Pair:
     g = parent.grid.resized(parse_dxyz(p["dxyz"]))
     t = warp_transform(parent, p, seed)
+    rng = np.random.default_rng(seed + 5)
+    rigid = random_rigid(rng, p.get("rot", 0.0), p.get("shift", 0.0), parent.centre)
+    epi = _epi_distortion(parent, g, rigid, p, rng) if p.get("distort", 0) > 0 else None
+    moved = p.get("rot", 0.0) or p.get("shift", 0.0)
+    parts = [x for x in (epi or (Affine(rigid) if moved else None), t) if x is not None]
+    t = Chain(*parts) if len(parts) > 1 else (parts[0] if parts else None)
     base = acquire(parent.image, parent.grid, g, device=device)
     mask = acquire(parent.mask.float(), parent.grid, g, device=device) > 0.5
     src = acquire(_source_tissue(parent, p), parent.grid, g, t, device=device)
     smask = acquire(parent.mask.float(), parent.grid, g, t, device=device) > 0.5
     truth = torch.zeros((3, *g.shape)) if t is None else truth_field(t, g)
+    if epi is not None:
+        src = src * _epi_intensity(epi, g, p, device)
     scale = robust_scale(base, mask)
     base = _degrade(base, mask, p, scale, seed, g, device, source=False)
     src = _degrade(src, smask, p, scale, seed, g, device, source=True)
-    return Pair(base, g.header(), src, g.header(), g, g, mask.cpu(), truth)
+    mask = mask.cpu()
+    if p.get("cover", 1.0) < 1:
+        nz = g.shape[0]
+        keep = max(1, round(nz * p["cover"]))
+        z0 = (nz - keep) // 2
+        src[:z0], src[z0 + keep :] = 0, 0
+        at = torch.arange(nz)[:, None, None] + truth[2]
+        mask = mask & (at >= z0) & (at <= z0 + keep - 1)
+    return Pair(base, g.header(), src, g.header(), g, g, mask, truth)
+
+
+def build_moco(parent: Parent, p: dict, seed: int, device) -> Pair:
+    """``source`` is the series, ``base`` its first volume, ``truth`` a matrix per volume."""
+    rng = np.random.default_rng(seed)
+    path = load_path(p["trace"], int(p["nvol"]), parent.centre, rng)
+    if p["timing"] not in ("volume", "slice"):
+        raise ValueError(f"timing must be volume or slice, not {p['timing']!r}")
+    s = acquire_series(parent, parse_dxyz(p["vox"]), path, p["readout"], p["timing"] == "slice")
+    g, cpu = s.grid, torch.device("cpu")
+    mask = acquire(parent.mask.float(), parent.grid, g, device=cpu) > 0.5
+    scale = robust_scale(s.data[0], mask)
+    gain = 1 + p["gain"] * torch.from_numpy(rng.uniform(-1, 1, len(path))).float()
+    gain[0] = 1
+    x = s.data * gain[:, None, None, None] * bias_field(g, p["bias"], seed + 1, cpu)
+    # Patches of activation or a void belong to some volumes, not to the base.
+    arts = str(p["artifact"]).split("+")
+    fixed = "+".join(a for a in arts if a.partition(":")[0] in ("ghost", "stripe"))
+    local = "+".join(a for a in arts if a.partition(":")[0] not in ("ghost", "stripe"))
+    x = add_artifacts(x, mask, fixed, g, seed + 4)
+    x[1::2] = add_artifacts(x[1::2], mask, local, g, seed + 4)
+    x = add_noise(x, p["noise"], scale, seed + 2, p["noise_kind"])
+    return Pair(
+        base=x[0], base_header=g.header(), source=x, source_header=g.header(), base_grid=g,
+        source_grid=g, mask=mask, truth=np.stack([truth_matrix(g, g, t) for t in s.poses]),
+        info={"left_mm": s.left_mm},
+    )  # fmt: skip
 
 
 @dataclass
@@ -348,13 +490,60 @@ PRESETS: dict[str, tuple[str, dict[str, list[str]], list[tuple[str, str]]]] = {
         [("auto", "allineate -rigid -cost auto"), ("lpc", "allineate -rigid -cost lpc")]),
 }  # fmt: skip
 
-BUILDERS = {"allineate": build_allineate, "warp": build_warp, "equivariance": build_equivariance}
+# "Mess it up": every nuisance at once, one image against itself. Always drawn with -n.
+_MESS = {
+    "bias": ["0", "0.2", "0.5"], "base_noise": ["same", "0.02"], "noise": ["0.02", "0.05", "0.1"],
+    "noise_kind": ["rician"], "blur": ["0", "3"],
+}  # fmt: skip
+_T1_MESS = {**_MESS, "contrast": ["none", "gamma:0.6", "gamma:1.5", "clip:0.8", "shift:0.2"],
+            "artifact": ["none", "hole:10", "hole:20"]}  # fmt: skip
+_EPI_MESS = {**_MESS, "contrast": ["none", "gamma:0.7", "gamma:1.4", "gain:1.3"], "distort": ["0", "3", "6"],
+             "dropout": ["0", "1"], "artifact": ["none", "ghost", "stripe", "blob", "ghost+stripe+blob"]}  # fmt: skip
+_RIGID = {"rot": ["0.5", "3", "10", "25"], "shift": ["0.5", "5", "20"]}
+_WARP = {"family": ["svf", "svf", "svf", "identity"], "amp": ["1", "3", "6"], "scale": ["20", "30", "40"],
+         "rot": ["0", "1"], "shift": ["0", "1"]}  # fmt: skip
+_RIGID_ARMS = [("auto", "allineate -rigid -cost auto"), ("lpa", "allineate -rigid -cost lpa")]
+_WARP_ARMS = [
+    ("hs", "optiwarp -force hs"),
+    ("demons", "optiwarp"),
+    ("syn", "formwarp"),
+    ("qwarp", "qwarp"),
+]
+PRESETS.update({
+    "t1_rigid_mess": ("allineate", {**_T1_MESS, **_RIGID, "slab": ["1", "0.5", "0.3"], "base_dxyz": ["1.5"],
+                                    "src_dxyz": ["1.5", "2", "1:1:3"]}, _RIGID_ARMS),
+    "epi_rigid_mess": ("allineate", {**_EPI_MESS, **_RIGID, "slab": ["1", "0.5", "0.3"], "base_dxyz": ["3"],
+                                     "src_dxyz": ["3", "2.5", "3:3:4"]}, _RIGID_ARMS),
+    "t1_warp_mess": ("warp", {**_T1_MESS, **_WARP, "dxyz": ["2"]}, _WARP_ARMS),
+    "epi_warp_mess": ("warp", {**_EPI_MESS, **_WARP, "dxyz": ["3"], "cover": ["1", "0.6"]}, _WARP_ARMS),
+    "moco_mess": ("moco", {
+        "trace": ["random:tiny", "random:small", "random:large"], "readout": ["box", "kspace", "gauss"],
+        "timing": ["volume", "slice"], "gain": ["0", "0.05"], "bias": ["0", "0.3"], "noise": ["0.01", "0.03", "0.06"],
+        "artifact": ["none", "ghost", "stripe", "blob", "ghost+stripe+blob"]},
+        [("heptic", "moco"), ("wsinc5", "moco -interp wsinc5"), ("fourier", "moco -interp fourier")]),
+})  # fmt: skip
+MAX_FACTORIAL = 2000
+
+BUILDERS = {
+    "allineate": build_allineate,
+    "warp": build_warp,
+    "moco": build_moco,
+    "equivariance": build_equivariance,
+}
+TOOLS = {
+    "allineate": ("allineate",),
+    "warp": WARP_TOOLS,
+    "moco": ("moco",),
+    "equivariance": ("allineate",),
+}
 METRICS = {
     "allineate": ["err_mean_mm", "err_p95_mm", "err_max_mm", "start_mean_mm", "start_p95_mm", "start_max_mm"],
     "equivariance": ["err_mean_mm", "err_p95_mm", "err_max_mm", "start_mean_mm", "start_p95_mm",
                      "start_max_mm", "baseline_from_header_mm"],
     "warp": ["epe_mean_mm", "epe_median_mm", "epe_p95_mm", "epe_rms_mm", "true_mean_mm", "est_mean_mm",
              "recovered", "slope", "folds", "logjac_r", "logjac_err"],
+    "moco": ["err_mean_mm", "err_p95_mm", "err_max_mm", "moved_mean_mm", "step_mean_mm", "fd_ratio", "fd_r",
+             "left_mean_mm", "left_max_mm"],
 }  # fmt: skip
 
 
@@ -377,6 +566,13 @@ def run_arm(
         if keep is not None:
             keep["estimate"] = m
         return score_linear(m, pair.truth, pair.start, pair.source_grid, mask_points(pair.mask)), dt
+    if suite == "moco":
+        mats = adapters.fit_moco(pair.source, pair.source_header, args, device)
+        dt = time.monotonic() - t0
+        if keep is not None:
+            keep["estimate"] = mats
+        pts = mask_points(pair.mask)
+        return score_series(mats, pair.truth, pair.source_grid, pts, pair.info["left_mm"]), dt
     field_est = adapters.fit_warp(tool, pair.base, pair.source, args, device)
     dt = time.monotonic() - t0
     if keep is not None:

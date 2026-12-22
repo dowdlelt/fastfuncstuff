@@ -65,7 +65,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qc_report": "1.0.0",
     "ffs_qc_stack": "1.0.0",
     "ffs_qc_table": "1.0.0",
-    "ffs_qwarp": "3.0.3",  # 3.0.3: CPU sharp-kernel resampling ~4x faster (7th digit); 3.0.2: fused GN no longer overflows shared memory on a 64-column tile over 4096+ voxels; 3.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 3.0.0: -allineate uses the 3.0 search
+    "ffs_qwarp": "3.0.4",  # 3.0.4: config built by its own function (no number change); 3.0.3: CPU sharp-kernel resampling ~4x faster (7th digit); 3.0.2: fused GN no longer overflows shared memory on a 64-column tile over 4096+ voxels; 3.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 3.0.0: -allineate uses the 3.0 search
     "ffs_rbr": "1.0.0",
     "ffs_reml": "2.3.5",  # 2.3.5: a Mac GPU request runs on the CPU, 1.4-4x faster there and float64 (betas r=1.0); 2.3.4: 1 s less start-up on CUDA; 2.3.3: local and tSNR -blur_to 6x faster on CUDA, 8-10x on CPU. 2.3.2: -do_blur 4-6x faster on CPU. 2.3.1: -do_blur 3.5x faster on CUDA. 2.3: -blur_kernel afni (3dmerge's blur), -clustsim_recipe afni (3dClustSim's field). 2.2: design_rank in fit QC. 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
     "ffs_ridge": "4.0.1",  # 4.0.1: run-scoped nuisance assembled unpadded. 4.0.0: truncate numerical null directions in fractional ridge
@@ -75,7 +75,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_slicetime": "1.0.1",  # 1.0.1: detrend slope as a centred matvec (last-bit float32 change)
     "ffs_spatial_xcorr": "1.0.0",
     "ffs_micare": "0.4.0",  # 0.4: -engine tedana; -batch, -batch_jobs. 0.3: rejected.1D (rejected component time courses for the GLM). 0.2: robustica/melodic/infomax; FastICA in float64 where the device has it
-    "ffs_synthbench": "1.3.0",  # 1.3: -distort, -dropout (EPI susceptibility distortion, scaled to the in-brain peak); 1.2: -contrast epi:f flattens the EPI tissue levels (real EPI means are flat); 1.1: head parents (_c1.._c6), -base_noise, -base_strip (generator 4); 1.0: brain mask never from a _seg label map (generator 2); 0.1: allineate and warp suites
+    "ffs_synthbench": "1.4.0",  # 1.4: moco suite, qwarp, *_mess presets (every nuisance mixed), artifacts, blur, distortion/coverage/leftover move in warps, -paired; 1.3: -distort, -dropout (EPI susceptibility distortion, scaled to the in-brain peak); 1.2: -contrast epi:f flattens the EPI tissue levels (real EPI means are flat); 1.1: head parents (_c1.._c6), -base_noise, -base_strip (generator 4); 1.0: brain mask never from a _seg label map (generator 2); 0.1: allineate and warp suites
     "ffs_t2smap": "1.0.1",  # 1.0.1: all-timepoint loglin fit from the mean of logs (same math, E not E*T obs)
     "ffs_tunewarp": "4.0.0",  # 4.0.0: optiwarp 5.0; 3.1.1: datasets_T1 runs the flow tools on their own default metric (cc), label codes above 255 survive; 3.1.0: several -cohort datasets, -search spread, leave-one-dataset-out (-lodo), HD95, sealed cohorts; the affine-only row reads native labels through the affine; 3.0.0: optiwarp 4.0 steps; 2.0.1: its CPU fits and sharp resampling are faster (allineate 5.7.1); 2.0.0: allineate 3.0 search
     "ffs_util_3dmath": "1.0.0",
