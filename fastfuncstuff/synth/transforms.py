@@ -239,3 +239,14 @@ class Chain:
         for t in reversed(self.parts):
             p = t.inverse(p)
         return p
+
+
+def epi_intensity(xf: EpiDistortion, w: Tensor, grid, dropout: float = 0.0) -> Tensor:
+    """What the distortion does to brightness at scanner points ``w`` of ``grid``: pile-up
+    and stretch (the phase-encode Jacobian), and through-slice dephasing."""
+    jac = (1 + xf.derivative(w, grid.affine[:3, 1])).clamp(0.1, 4.0)
+    if dropout > 0:
+        thick = float(np.linalg.norm(grid.affine[:3, 2]))
+        g = xf.derivative(w, grid.affine[:3, 2])
+        jac = jac * torch.exp(-((dropout * thick * g) ** 2))
+    return jac

@@ -4,7 +4,6 @@ import numpy as np
 import pytest
 import torch
 
-from fastfuncstuff.synth.acquire import add_artifacts
 from fastfuncstuff.synth.figures import pull_field
 from fastfuncstuff.synth.geometry import rigid
 from fastfuncstuff.synth.series import READOUTS, load_path, slice_offsets
@@ -40,10 +39,9 @@ def test_a_chain_with_distortion_inverts():
     torch.testing.assert_close(t.inverse(t.forward(p)), p, atol=1e-6, rtol=0)
 
 
-def test_warp_truth_still_aligns_with_distortion_and_a_leftover_move():
+def test_warp_truth_still_aligns_with_distortion():
     par = _parent()
-    pr = build_warp(par, _params("warp", family="svf", amp=2.0, scale=15.0, dxyz="1.5", rot=3.0,
-                                 shift=2.0, distort=4.0, noise=0.0), 7, CPU)  # fmt: skip
+    pr = build_warp(par, _params("warp", family="svf", amp=2.0, scale=15.0, dxyz="1.5", distort=4.0, noise=0.0), 7, CPU)  # fmt: skip
     best = _r(pr.base, pull_field(pr.source, pr.truth), pr.mask)
     assert best > 0.97
     for c in range(3):
@@ -96,7 +94,7 @@ def test_paths_and_slice_times(tmp_path):
     m = np.zeros((50, 6))
     m[30:, 3] = 2.0
     np.savetxt(tmp_path / "t.1D", m)
-    q = load_path(str(tmp_path / "t.1D"), 10, np.zeros(3), np.random.default_rng(0))
+    q = load_path(str(tmp_path / "t.1D"), 10, np.random.default_rng(0))
     assert q.shape == (10, 6) and not q[0].any() and q[-1, 3] == 2.0  # the jerk is inside
     t = slice_offsets(12)
     assert t.mean() == pytest.approx(0) and np.abs(t).max() < 0.5
@@ -121,21 +119,6 @@ def test_seeds_pair_on_geometry_and_old_recipes_keep_theirs():
     assert s(a, False) == case_seed("x", old, 0)
 
 
-def test_artifacts_touch_what_they_say():
-    par = _parent()
-    img, m, g = par.image, par.mask, par.grid
-    assert add_artifacts(img, m, "none", g, 0) is img
-    gh = add_artifacts(img, m, "ghost:0.2", g, 0) - img
-    torch.testing.assert_close(gh, 0.2 * torch.roll(img, img.shape[1] // 2, 1), atol=1e-6, rtol=0)
-    st = add_artifacts(img, m, "stripe:0.1", g, 0)
-    torch.testing.assert_close(st[1], 0.9 * img[1])
-    torch.testing.assert_close(st[2], 1.1 * img[2])
-    lost = (add_artifacts(img, m, "hole:8", g, 0) < 0.1 * img) & m
-    assert 0.2 < float(lost.sum()) * float(np.prod(g.spacing)) / (4 / 3 * np.pi * 8**3) <= 1.05
-    with pytest.raises(ValueError, match="unknown artifact"):
-        add_artifacts(img, m, "gost", g, 0)
-
-
 def test_qwarp_field_is_on_the_grid_and_points_the_right_way():
     """qwarp returns its padded work grid; uncropped or reversed it would score below 0."""
     pr = build_warp(
@@ -146,3 +129,44 @@ def test_qwarp_field_is_on_the_grid_and_points_the_right_way():
     )
     m, _ = run_arm("warp", "qwarp", "", pr, CPU)
     assert m["recovered"] > 0.3
+
+
+@pytest.mark.gpu
+def test_distortion_builds_on_the_default_device():
+    """Metal has no float64: the intensity map asked for it and every -distort case raised."""
+    from fastfuncstuff.utils import get_device
+
+    p = _params("warp", family="svf", dxyz="3", distort=4.0, dropout=1.0)
+    a, b = (build_warp(_parent(), p, 7, d) for d in (get_device(), CPU))
+    torch.testing.assert_close(a.source.cpu(), b.source, atol=2e-3, rtol=0)
+
+
+@pytest.mark.parametrize("timing", ["volume", "slice"])
+def test_a_still_head_never_changes_and_moco_removes_most_false_change(tmp_path, timing):
+    np.savetxt(tmp_path / "still.1D", np.zeros((4, 6)))
+    kw = dict(nvol=4, vox="3", noise=0.0, distort=3.0, dropout=1.0, timing=timing)
+    m, _ = run_arm(
+        "moco",
+        "moco",
+        "",
+        build_moco(_parent(), _params("moco", trace=str(tmp_path / "still.1D"), **kw), 5, CPU),
+        CPU,
+    )
+    assert m["false_raw"] == pytest.approx(0, abs=1e-4) and m["false_moco"] < 0.1
+    m, _ = run_arm(
+        "moco",
+        "moco",
+        "",
+        build_moco(_parent(), _params("moco", trace="random:small", **kw), 5, CPU),
+        CPU,
+    )
+    assert m["false_best"] < 0.7 * m["false_raw"] and m["false_moco"] < 0.7 * m["false_raw"]
+
+
+def test_travelling_distortion_leaves_change_no_rigid_fit_removes():
+    """Rotated, the head's field still pushes along the scanner's axis: with the true motion
+    undone, a distorted series must keep more false change than an undistorted one."""
+    kw = dict(trace="random:large", nvol=4, vox="3", noise=0.0)
+    best = [run_arm("moco", "moco", "", build_moco(_parent(), _params("moco", distort=d, **kw), 5, CPU), CPU)[0]["false_best"]
+            for d in (0.0, 5.0)]  # fmt: skip
+    assert best[1] > 1.1 * best[0]

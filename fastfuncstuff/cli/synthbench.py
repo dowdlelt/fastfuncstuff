@@ -109,7 +109,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Draw N cases per parent from the factorial instead of running all of it.")  # fmt: skip
     p.add_argument("-paired", action="store_true",
                    help="Seed a case by its geometry alone: the same move or warp under every "
-                   "noise, contrast and artifact level, so levels compare like with like.")  # fmt: skip
+                   "noise, contrast and bias level, so levels compare like with like.")  # fmt: skip
     p.add_argument("-repeats", type=int, default=1,
                    help="Independent draws (transform direction, noise) per case.")  # fmt: skip
     p.add_argument(
@@ -336,8 +336,11 @@ def main(argv: list[str] | None = None) -> int:
         total = math.prod(len(v) for v in axes.values())
         if args.n is None and total > MAX_FACTORIAL:
             raise SystemExit(f"{total:,} combinations per parent: give -n to draw some of them")
-        for par in parents:
-            for params in draw_cases(axes, args.n, args.seed):
+        for i, par in enumerate(parents):
+            # A mess is learnt from its spread: every parent draws its own mix. The other
+            # sweeps give all parents the same cases, so parents compare.
+            mix = i if (args.preset or "").endswith("_mess") else 0
+            for params in draw_cases(axes, args.n, args.seed + 1000 * mix):
                 for rep in range(args.repeats):
                     key = seed_params(args.suite, params, args.paired)
                     plan.append((par, params, case_seed(par.sha, key, args.seed + rep)))

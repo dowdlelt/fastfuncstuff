@@ -209,50 +209,6 @@ def recontrast(
     return u * scale
 
 
-ARTIFACT_DEFAULTS = {"ghost": 0.08, "stripe": 0.1, "hole": 10.0, "blob": 0.05}
-
-
-def parse_artifact(spec: str) -> list[tuple[str, float]]:
-    out = []
-    for term in str(spec).split("+"):
-        kind, _, val = term.strip().partition(":")
-        if kind in ("", "none"):
-            continue
-        if kind not in ARTIFACT_DEFAULTS:
-            raise ValueError(f"unknown artifact {kind!r}; one of {', '.join(ARTIFACT_DEFAULTS)}")
-        out.append((kind, float(val) if val else ARTIFACT_DEFAULTS[kind]))
-    return out
-
-
-def add_artifacts(img: Tensor, mask: Tensor, spec: str, grid: Grid, seed: int) -> Tensor:
-    """What one image has and the other does not, terms joined by ``+``. ``img`` is a volume
-    or a series; every volume of a series gets the same.
-
-    ``ghost:f`` (a copy at strength f, half the field of view along j: the EPI Nyquist
-    ghost); ``stripe:f`` (odd and even slices brighter and darker by f: interleaved
-    excitation); ``hole:r`` (a dark ball of radius r mm in the brain: a lesion or void);
-    ``blob:f`` (three 5 mm patches brighter by f: activation)."""
-    rng = np.random.default_rng(seed)
-    for kind, v in parse_artifact(spec):
-        if kind == "ghost":
-            img = img + v * torch.roll(img, img.shape[-2] // 2, dims=-2)
-        elif kind == "stripe":
-            sign = 1 - 2 * (torch.arange(img.shape[-3], device=img.device) % 2).float()
-            img = img * (1 + v * sign)[:, None, None]
-        else:
-            inside = torch.nonzero(mask.cpu())
-            ijk = grid.ijk(0, grid.shape[0], img.device)
-            sp = torch.as_tensor(grid.spacing, dtype=torch.float32, device=img.device)
-            for _ in range(1 if kind == "hole" else 3):
-                c = inside[int(rng.integers(len(inside)))].flip(0).float().to(img.device)
-                r2 = (((ijk - c) * sp) ** 2).sum(-1)
-                if kind == "hole":  # a 1 mm soft edge
-                    img = img * torch.sigmoid(r2.sqrt() - v)
-                else:
-                    img = img * (1 + v * torch.exp(-r2 / (2 * 5.0**2)))
-    return img
-
-
 def blur_fwhm(img: Tensor, fwhm_mm: float, grid: Grid) -> Tensor:
     """Gaussian blur in mm: one image softer than the other."""
     if fwhm_mm <= 0:

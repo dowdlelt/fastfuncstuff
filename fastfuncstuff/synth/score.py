@@ -138,3 +138,15 @@ def score_series(
         "left_mean_mm": float(np.mean(left_mm[1:])),
         "left_max_mm": float(np.max(left_mm[1:])),
     }
+
+
+def false_change(series: Tensor, mask: Tensor) -> float:
+    """How much a series of a still image changes, percent: the RMS over time of each
+    voxel's difference from volume 0, over the brain's mean, averaged over the brain. The
+    mask loses its outer voxel, where a moved field of view has nothing to show."""
+    from scipy.ndimage import binary_erosion
+
+    m = torch.from_numpy(binary_erosion(mask.cpu().numpy(), iterations=1))
+    v = series.cpu().float()[:, m]
+    rms = (v[1:] - v[0]).pow(2).mean(0).sqrt()
+    return float(100 * rms.mean() / v[0].mean())

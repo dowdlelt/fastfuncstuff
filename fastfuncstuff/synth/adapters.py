@@ -132,3 +132,19 @@ def fit_moco(series: Tensor, header: dict, args, device: torch.device) -> np.nda
         raise ValueError("synthbench runs ffs_moco without -engine and -tpattern")
     res = moco(series, _build_config(ns, device, 0, True, 0), header_info=header)
     return res.matrices_vox.detach().cpu().double().numpy()
+
+
+@torch.no_grad()
+def apply_moco(
+    series: Tensor, matrices: np.ndarray, header: dict, args, device: torch.device
+) -> Tensor:
+    """The series corrected by given matrices with the arm's own output kernel. Volume 0
+    goes through the same resampling as the rest, as a scored reference must."""
+    from ..cli.moco import _build_config, parse_args
+    from ..processing.ffs_moco import _resolve_fourier, resample_timeseries
+
+    ns = parse_args(["-input", "synth.nii", "-prefix", "synth_out.nii", "-verb", "0", *_argv(args)])
+    config = _resolve_fourier(_build_config(ns, device, 0, False, 0), device)
+    out, _ = resample_timeseries(series, torch.as_tensor(matrices, dtype=torch.float32), config, device,
+                                 base_copy_idx=-1, base_est=series[0].to(device), disable_pbar=True)  # fmt: skip
+    return out.cpu()

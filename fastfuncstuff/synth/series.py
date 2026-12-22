@@ -5,6 +5,9 @@ So the head is moved once, by a cubic B-spline onto a grid ``FINE`` times finer 
 kernel), and the coarse volume is then read out in one of three independent ways
 (``READOUTS``). A ranking of kernels counts only if it holds for all of them: Fourier
 estimation beats heptic 4x on ``kspace`` series and barely at all on the other two.
+
+The head is one still image, so the ground truth is a series that never changes: whatever
+change is left after correction is false.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from scipy import ndimage as ndi
 
 from .geometry import Grid, rigid
 from .parents import Parent
+from .transforms import EpiDistortion, epi_intensity
 
 FINE = 3
 # (rotation deg, shift mm) scale of independent random poses
@@ -60,7 +64,7 @@ def _read_gauss(f: np.ndarray) -> np.ndarray:
 READOUTS = {"box": _read_box, "kspace": _read_kspace, "gauss": _read_gauss}
 
 
-def load_path(spec: str, nvol: int, centre: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+def load_path(spec: str, nvol: int, rng: np.random.Generator) -> np.ndarray:
     """(nvol, 6) roll pitch yaw (deg) dS dL dP (mm), volume 0 at rest.
 
     ``random:small`` draws independent poses; anything else is a 3dvolreg/ffs_moco -1Dfile,
@@ -109,8 +113,23 @@ class Series:
     the brain's radius): what no rigid correction can undo."""
 
 
+def _turned(epi: EpiDistortion, m: np.ndarray, q: np.ndarray, turn: float) -> EpiDistortion:
+    """The head's field at pose ``m``. The bumps move with the head; ``turn`` also scales
+    them by pitch, and the two ears oppositely by roll."""
+    roll, pitch = q[0], q[1]
+    f = 1 + turn * np.array([pitch, pitch + roll, pitch - roll])[: len(epi.a)]
+    return EpiDistortion(m, epi.c, epi.s, epi.a * f, epi.pe)
+
+
 def acquire_series(
-    parent: Parent, voxel_mm, path: np.ndarray, readout: str, slicewise: bool
+    parent: Parent,
+    voxel_mm,
+    path: np.ndarray,
+    readout: str,
+    slicewise: bool,
+    epi: EpiDistortion | None = None,
+    dropout: float = 0.0,
+    turn: float = 0.0,
 ) -> Series:
     g = parent.grid.resized(voxel_mm)
     nz, ny, nx = (n - n % 2 for n in g.shape)
@@ -118,20 +137,33 @@ def acquire_series(
     to_coarse = np.eye(4)
     to_coarse[:3, :3] /= FINE
     to_coarse[:3, 3] = -(FINE - 1) / (2 * FINE)
-    fine_affine = g.affine @ to_coarse
+    fine = Grid(g.affine @ to_coarse, (nz * FINE, ny * FINE, nx * FINE))
     inv_p = np.linalg.inv(parent.grid.affine)
     coef = ndi.spline_filter(parent.image.numpy(), order=3, output=np.float32)
     read = READOUTS[readout]
     centre, nt = parent.centre, len(path)
     tau = slice_offsets(nz)
+    cpu = torch.device("cpu")
 
-    def sample(t: np.ndarray, k0: int, k1: int) -> np.ndarray:
-        m = inv_p @ t @ fine_affine
-        r = m[:3, :3][::-1, ::-1]
-        o = m[:3, 3][::-1] + r[:, 0] * k0 * FINE
-        shape = ((k1 - k0) * FINE, ny * FINE, nx * FINE)
-        return ndi.affine_transform(coef, r, o, output_shape=shape, order=3, prefilter=False,
-                                    output=np.float32)  # fmt: skip
+    def world(grid: Grid, k0: int, k1: int) -> torch.Tensor:
+        a = torch.as_tensor(grid.affine, dtype=torch.float32)
+        return grid.ijk(k0, k1, cpu) @ a[:3, :3].T + a[:3, 3]
+
+    def sample(q: np.ndarray, k0: int, k1: int) -> np.ndarray:
+        """Slices k0:k1 with the head at ``q``."""
+        t = pose(q, centre)
+        if epi is None:
+            m = inv_p @ t @ fine.affine
+            r = m[:3, :3][::-1, ::-1]
+            o = m[:3, 3][::-1] + r[:, 0] * k0 * FINE
+            f = ndi.affine_transform(coef, r, o, output_shape=((k1 - k0) * FINE, *fine.shape[1:]),
+                                     order=3, prefilter=False, output=np.float32)  # fmt: skip
+            return read(f)
+        e = _turned(epi, t, q, turn)
+        at = e.forward(world(fine, k0 * FINE, k1 * FINE)).numpy() @ inv_p[:3, :3].T + inv_p[:3, 3]
+        f = ndi.map_coordinates(coef, np.moveaxis(at[..., ::-1], -1, 0), order=3, prefilter=False,
+                                output=np.float32)  # fmt: skip
+        return read(f) * epi_intensity(e, world(g, k0, k1), g, dropout).numpy()
 
     def slice_poses(v: int) -> np.ndarray:
         if not slicewise or v == 0 or nt < 2:  # volume 0 is the base: held still
@@ -143,10 +175,8 @@ def acquire_series(
     def one(v: int) -> np.ndarray:
         q = slice_poses(v)
         if np.ptp(q, axis=0).max() == 0:
-            return read(sample(pose(q[0], centre), 0, nz)).astype(np.float32)
-        return np.concatenate(
-            [read(sample(pose(q[k], centre), k, k + 1)) for k in range(nz)]
-        ).astype(np.float32)
+            return sample(q[0], 0, nz).astype(np.float32)
+        return np.concatenate([sample(q[k], k, k + 1) for k in range(nz)]).astype(np.float32)
 
     with ThreadPoolExecutor(4) as ex:
         data = np.stack(list(ex.map(one, range(nt))))
