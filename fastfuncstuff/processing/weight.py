@@ -12,6 +12,7 @@ AFNI's; they are opt-in so the simpler 3dQwarp/moco callers keep their existing
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import torch
 import torch.nn.functional as F
@@ -134,6 +135,25 @@ def _zero_edges(vol: Tensor, fades: tuple[int, int, int]) -> Tensor:
         vol[..., :, :yfade, :] = 0.0
         vol[..., :, -yfade:, :] = 0.0
     return vol
+
+
+def flatten_brightness(vol: Tensor, sigma_mm: float, voxdims: Sequence[float]) -> Tensor:
+    """``vol`` over its own local mean, so a smooth brightness difference between two
+    images is gone before a whole-image correlation has to explain it by bending tissue.
+
+    The mean is a Gaussian of ``sigma_mm`` over the object only (above 20% of the 98th
+    percentile): averaging in the background would brighten the brain's rim. Voxels with
+    no object within reach become 0. ``voxdims`` is (dx, dy, dz) in mm."""
+    if sigma_mm <= 0:
+        return vol
+    v = vol.float().nan_to_num()
+    k = max(1, int(0.98 * v.numel()))
+    top = v.flatten().cpu().kthvalue(k).values.item()
+    obj = (v > 0.2 * top).float()
+    dx, dy, dz = (sigma_mm / float(d) for d in voxdims)
+    share = _gaussian_smooth_3d(obj, (dz, dy, dx))
+    mean = _gaussian_smooth_3d(v * obj, (dz, dy, dx)) / share.clamp_min(0.05)
+    return torch.where(share > 0.05, v / mean.clamp_min(1e-3 * max(top, 1e-12)), 0.0)
 
 
 def add_background_band(
@@ -315,40 +335,32 @@ def _median_filter_ball(vol: Tensor, radius: float) -> Tensor:
     return out
 
 
-def _gaussian_smooth_3d(vol: Tensor, sigma: float) -> Tensor:
-    """Apply 3D Gaussian smoothing using separable convolution."""
-    if sigma <= 0:
+def _gaussian_smooth_3d(vol: Tensor, sigma: float | tuple[float, float, float]) -> Tensor:
+    """Separable 3-D Gaussian, edges repeated. ``sigma`` in voxels: one value, or one per
+    tensor axis (z, y, x)."""
+    sigmas = tuple(sigma) if isinstance(sigma, (tuple, list)) else (sigma,) * 3
+    if max(sigmas) <= 0:
         return vol
-
-    # Kernel radius
-    radius = int(3.0 * sigma + 0.5)
-    if radius < 1:
-        radius = 1
-
-    # 1D Gaussian kernel
-    x = torch.arange(-radius, radius + 1, dtype=torch.float32, device=vol.device)
-    kernel_1d = torch.exp(-0.5 * (x / sigma) ** 2)
-    kernel_1d = kernel_1d / kernel_1d.sum()
-
-    # Apply separable convolution
-    v = vol[None, None, :, :, :]  # (1, 1, D, H, W)
-
-    # Z direction
-    if vol.shape[0] > 1:
-        k = kernel_1d[None, None, :, None, None]  # (1, 1, K, 1, 1)
-        v = replicate_pad_3d(v, (0, 0, 0, 0, radius, radius))
-        v = F.conv3d(v, k)
-
-    # Y direction
-    if vol.shape[1] > 1:
-        k = kernel_1d[None, None, None, :, None]
-        v = F.pad(v, (0, 0, radius, radius, 0, 0), mode="replicate")
-        v = F.conv3d(v, k)
-
-    # X direction
-    if vol.shape[2] > 1:
-        k = kernel_1d[None, None, None, None, :]
-        v = F.pad(v, (radius, radius, 0, 0, 0, 0), mode="replicate")
-        v = F.conv3d(v, k)
-
+    v = vol[None, None]  # (1, 1, D, H, W)
+    for axis, s in enumerate(sigmas):
+        if s <= 0 or vol.shape[axis] <= 1:
+            continue
+        radius = max(1, int(3.0 * s + 0.5))
+        x = torch.arange(-radius, radius + 1, dtype=torch.float32, device=vol.device)
+        k = torch.exp(-0.5 * (x / s) ** 2)
+        k = k / k.sum()
+        if axis == 0:
+            v = F.conv3d(
+                replicate_pad_3d(v, (0, 0, 0, 0, radius, radius)), k[None, None, :, None, None]
+            )
+        elif axis == 1:
+            v = F.conv3d(
+                F.pad(v, (0, 0, radius, radius, 0, 0), mode="replicate"),
+                k[None, None, None, :, None],
+            )
+        else:
+            v = F.conv3d(
+                F.pad(v, (radius, radius, 0, 0, 0, 0), mode="replicate"),
+                k[None, None, None, None, :],
+            )
     return v[0, 0]

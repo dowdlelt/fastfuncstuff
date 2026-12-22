@@ -23,6 +23,7 @@ import shlex
 import sys
 import time
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -74,6 +75,7 @@ from fastfuncstuff.processing.warp import (
     qwarp,
 )
 from fastfuncstuff.processing.weight import _gaussian_smooth_3d
+from fastfuncstuff.units import voxdims_from_affine
 from fastfuncstuff.utils import REGISTRATION_TF32, cpu_if_mps
 
 _EPILOG = """\
@@ -788,6 +790,29 @@ def parse_args(
         help="3D weight image (same grid as base). Voxels with weight=0 "
         "are ignored. If omitted, a weight mask is auto-generated from "
         "the base image (nonzero voxels)",
+    )
+    g_wt.add_argument(
+        "-coverage",
+        action="store_true",
+        help="Treat zero and non-finite voxels as missing data: ignored by the fit, and "
+        "filled from the other image so their edge cannot attract the warp. Use it when "
+        "either image covers only part of the brain; otherwise tissue is stretched into "
+        "the missing slices (3dQwarp does this too). ffs_optiwarp and ffs_formwarp "
+        "always do it. The background of a skull-stripped image still counts as a real "
+        "edge. The output image is never filled.",
+    )
+    g_wt.add_argument(
+        "-flatten",
+        type=float,
+        nargs="?",
+        const=12.0,
+        default=0.0,
+        metavar="MM",
+        help="Fit both images divided by their own local mean (a Gaussian of sigma MM; "
+        "12 if no number is given), so that a smooth brightness difference between them, "
+        "as between sessions or coils, is not mistaken for shape. Use it with -lpa: on its "
+        "own it can do worse than nothing when the contrast itself differs. "
+        "The output image keeps its own brightness. 0: off.",
     )
     g_wt.add_argument(
         "-background_band",
@@ -1784,8 +1809,11 @@ def _select_device(args: argparse.Namespace) -> torch.device:
     return device
 
 
-def _build_config(args: argparse.Namespace) -> QwarpConfig:
-    """The engine settings a command line means (shared with ``synth.adapters``)."""
+def _build_config(
+    args: argparse.Namespace, voxdims: Sequence[float] = (1.0, 1.0, 1.0)
+) -> QwarpConfig:
+    """The engine settings a command line means (shared with ``synth.adapters``).
+    ``voxdims``: (dx, dy, dz) in mm, for lengths given in mm."""
     warp_flags = 0
     if args.noXdis:
         warp_flags |= 1
@@ -1818,6 +1846,8 @@ def _build_config(args: argparse.Namespace) -> QwarpConfig:
         workhard=tuple(args.workhard) if args.workhard else None,
         cost_method=_resolve_cost(args),
         penalty_factor=args.penfac,
+        coverage=args.coverage,
+        flatten_sigma=tuple(args.flatten / d for d in voxdims) if args.flatten > 0 else None,
         background_band=_recipe_value(args, "background_band", "background_band"),
         penalty_first_level=args.penalty_first_level,
         warp_flags=warp_flags,
@@ -2084,7 +2114,7 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
             f"{available / 2**30:.1f} GiB safe memory budget"
         )
 
-    config = _build_config(args)
+    config = _build_config(args, voxdims_from_affine(base_info["affine"]))
 
     # Load motion parameters for dynamic axis weighting
     motion_params = None

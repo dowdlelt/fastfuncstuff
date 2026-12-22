@@ -65,7 +65,9 @@ WARP_TOOLS = ("optiwarp", "formwarp", "qwarp")
 
 
 @torch.no_grad()
-def fit_warp(tool: str, base: Tensor, source: Tensor, args, device: torch.device) -> Tensor:
+def fit_warp(
+    tool: str, base: Tensor, source: Tensor, args, device: torch.device, voxdims=(1.0, 1.0, 1.0)
+) -> Tensor:
     """The tool's moving->fixed field, (dx, dy, dz) in voxels on the (nz, ny, nx) grid,
     exactly as its CLI would fit a pair already on one grid."""
     import importlib
@@ -79,7 +81,7 @@ def fit_warp(tool: str, base: Tensor, source: Tensor, args, device: torch.device
     if getattr(ns, "allineate", False) or getattr(ns, "matrix", None) is not None:
         raise ValueError("synthetic warp pairs share one grid: -allineate/-matrix do not apply")
     if tool == "qwarp":
-        return _fit_qwarp(cli, ns, base, source, device)
+        return _fit_qwarp(cli, ns, base, source, device, voxdims)
     base = sanitize_volume(base.cpu(), "-base", 0)
     source = sanitize_volume(source.cpu(), "-source", 0)
     weight, mask, base_cover, src_cover = warp_support(ns, base, source, None, device)
@@ -102,7 +104,7 @@ def fit_warp(tool: str, base: Tensor, source: Tensor, args, device: torch.device
 _QWARP_UNSUPPORTED = ("autoweight", "useweight", "iniwarp", "affine", "motparams")
 
 
-def _fit_qwarp(cli, ns, base: Tensor, source: Tensor, device: torch.device) -> Tensor:
+def _fit_qwarp(cli, ns, base: Tensor, source: Tensor, device: torch.device, voxdims) -> Tensor:
     from ..processing.warp import _compute_support_padding, _padding_faces, qwarp
 
     used = [f"-{k}" for k in _QWARP_UNSUPPORTED if getattr(ns, k, None)]
@@ -114,7 +116,7 @@ def _fit_qwarp(cli, ns, base: Tensor, source: Tensor, device: torch.device) -> T
     if min(x0, x1, y0, y1, z0, z1) < 0:
         raise ValueError("synthbench does not run qwarp on a cropped work grid (-work_margin)")
     with torch.enable_grad():
-        _, xd, yd, zd = qwarp(base.to(device), source.to(device), config=cli._build_config(ns),
+        _, xd, yd, zd = qwarp(base.to(device), source.to(device), config=cli._build_config(ns, voxdims),
                               device=device, padding=pad, pad=not ns.nopad)  # fmt: skip
     nz, ny, nx = base.shape
     box = (slice(z0, z0 + nz), slice(y0, y0 + ny), slice(x0, x0 + nx))

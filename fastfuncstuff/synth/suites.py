@@ -563,7 +563,9 @@ def run_arm(
             fixed = adapters.apply_moco(clean, m, pair.source_header, args, device)
             out[name] = false_change(fixed, pair.mask)
         return out, dt
-    field_est = adapters.fit_warp(tool, pair.base, pair.source, args, device)
+    field_est = adapters.fit_warp(
+        tool, pair.base, pair.source, args, device, pair.base_grid.spacing
+    )
     dt = time.monotonic() - t0
     if keep is not None:
         keep["estimate"] = field_est

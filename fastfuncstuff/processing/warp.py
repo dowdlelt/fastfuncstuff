@@ -80,6 +80,7 @@ from .interp import (
     trilinear_interpolate,
     warp_image,
 )
+from .mask import cross_fill_no_data, data_coverage_mask, looks_skull_stripped
 from .metrics import PATCH_METRICS, batched_patch_cost
 from .optimizer import (
     BatchOptStats,
@@ -93,7 +94,12 @@ from .penalty import (
     hexahedron_penalty_energy,
     penalty_value_and_grad,
 )
-from .weight import _thd_cliplevel, add_background_band, compute_weight_image
+from .weight import (
+    _thd_cliplevel,
+    add_background_band,
+    compute_weight_image,
+    flatten_brightness,
+)
 
 try:
     from .gn_triton import gn_normal_eqs_triton
@@ -223,6 +229,17 @@ class QwarpConfig:
 
     penalty_factor: float = 0.033
     """Base Jacobian-energy penalty factor. Matches AFNI's Hpen_fbase=0.033."""
+
+    coverage: bool = False
+    """Treat exact-zero and non-finite voxels as missing data: no weight there, and each
+    image's hole filled from the other for the fit (never the output). Without it tissue
+    is stretched into slices the source never acquired, as 3dQwarp also does. A
+    skull-stripped image's background is left alone: that edge is real."""
+
+    flatten_sigma: tuple[float, float, float] | None = None
+    """Fit images divided by their own local mean, a Gaussian of this many voxels along
+    (x, y, z). Pearson allows one gain for the whole image, so a smooth brightness
+    difference is otherwise explained by bending tissue. None: off. Never the output."""
 
     background_band: int = 15
     """Voxels of empty background around a masked (skull-stripped) base that the
@@ -808,10 +825,22 @@ def qwarp(
     ):
         raise ValueError("initial warp components must match the unpadded base shape")
 
+    source_out = source  # what gets resampled; base and source below are only for the fit
+    base_in = base
+    cover = None
+    if config.coverage:
+        covers = [data_coverage_mask(v) for v in (base, source)]
+        covers = [None if looks_skull_stripped(c) else c for c in covers]
+    if config.flatten_sigma is not None:
+        sig = config.flatten_sigma
+        base, source = (flatten_brightness(v, 1.0, [1 / x for x in sig]) for v in (base, source))
+    if config.coverage:
+        base, source, cover = cross_fill_no_data(base, source, *covers)
+
     if padding is None:
         padding = (
             _compute_support_padding(
-                base,
+                base_in,
                 initial_warp=initial_warp,
                 margin_xyz=(config.work_margin,) * 3 if config.work_margin is not None else None,
             )
@@ -864,6 +893,14 @@ def qwarp(
             else mask.byte().to(device)
         )
 
+    if cover is not None:
+        # The padding is not missing data: its weight is the band that keeps tissue in.
+        missing = (~cover).float().to(device)
+        if do_pad:
+            missing = _pad_volume_faces(missing, padding)
+        weight_p = weight_p * (1 - missing)
+        mask_p = mask_p * (missing == 0)
+
     state = WarpState(nx=nx, ny=ny, nz=nz)
 
     if initial_warp is not None:
@@ -907,12 +944,17 @@ def qwarp(
     if level_log is not None:
         level_log.extend(state.level_log)
 
+    source_out_p = source_p
+    if source_out is not source:
+        source_out_p = _pad_volume_faces(source_out, padding) if do_pad else source_out
     # Final warped image: apply warp to unpadded source, crop to original size.
     # Single pass through the total warp; final_interp (wsinc5 by default, like
     # 3dQwarp) is where output sharpness comes from. Keep the gather eager so a
     # one-shot CPU resample never pays a mid-call torch.compile warmup.
     with no_gather_compile():
-        warped_full = warp_image(source_p, state.xd, state.yd, state.zd, mode=config.final_interp)
+        warped_full = warp_image(
+            source_out_p, state.xd, state.yd, state.zd, mode=config.final_interp
+        )
     warped = _crop_padding(warped_full, padding, (nz_orig, ny_orig, nx_orig))
 
     # Return full padded warp field (caller/io.py handles grid info)
