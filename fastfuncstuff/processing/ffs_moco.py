@@ -34,6 +34,7 @@ from .affine import (  # noqa: E402
     apply_affine_interp,
     apply_affine_interp_batched,
     apply_affine_wsinc5,
+    dicom_matrix_to_voxel,
     identity_params,
     params_to_matrix,
     params_to_matrix_batched,
@@ -1639,6 +1640,60 @@ def resample_timeseries(
 # ---------------------------------------------------------------------------
 # Main pipeline
 # ---------------------------------------------------------------------------
+
+
+def moco_from_matrices(
+    timeseries: Tensor,
+    config: MocoConfig,
+    matrices_dicom: np.ndarray,
+    header_info: dict,
+    base_vol: Tensor | None = None,
+) -> MocoResult:
+    """The :class:`MocoResult` of motion somebody else estimated (:mod:`fastfuncstuff.external`).
+
+    ``matrices_dicom``: (nt, 4, 4) base -> source, DICOM mm. The series is resampled here,
+    with this config's kernel, so everything downstream reads as if :func:`moco` had run;
+    only ``n_iters`` is unknown and stays 0.
+    """
+    assert config.device is not None
+    device = torch.device(config.device)
+    nt = timeseries.shape[0]
+    vol_shape = (timeseries.shape[1], timeseries.shape[2], timeseries.shape[3])
+    config = _resolve_fourier(config, device)
+    affine = header_info["affine"]
+    M = torch.as_tensor(np.asarray(matrices_dicom, dtype=np.float64))
+    matrices_vox = dicom_matrix_to_voxel(M, affine, affine).to(torch.float32)
+
+    base = timeseries[config.base_index] if base_vol is None else base_vol
+    base_est = _estimation_view(base.to(device=device, dtype=torch.float32), config)
+    rms_before = np.zeros(nt, dtype=np.float64)
+    for t in range(nt):
+        vol = timeseries[t].to(device=device, dtype=torch.float32)
+        rms_before[t] = _unweighted_rms(base_est, _estimation_view(vol, config))
+
+    aligned, rms_after = timeseries.new_empty(0), np.zeros(nt, dtype=np.float64)
+    if not config.skip_resample:
+        aligned, rms_after = resample_timeseries(
+            timeseries,
+            matrices_vox,
+            config,
+            device,
+            base_copy_idx=config.base_index if base_vol is None else -1,
+            base_est=base_est,
+            disable_pbar=config.verb == 0,
+        )
+    return MocoResult(
+        aligned=aligned,
+        params=afni_motion_params_batched(M, affine, vol_shape),
+        matrices_vox=matrices_vox,
+        matrices_dicom=M.numpy(),
+        max_displacement=compute_max_displacement(
+            matrices_vox, vol_shape, _get_voxel_sizes(affine)
+        ),
+        rms_before=rms_before,
+        rms_after=rms_after,
+        n_iters=np.zeros(nt, dtype=np.int32),
+    )
 
 
 def moco(

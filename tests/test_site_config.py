@@ -28,6 +28,7 @@ def machine(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sc, "_glob", lambda *p: [f for f in real(*p) if f.startswith(str(tmp_path))]
     )
+    monkeypatch.setattr(sc, "_package_parents", lambda name: [])
     monkeypatch.setattr(util_config, "_version", lambda key, path: "")
     return tmp_path
 
@@ -58,6 +59,22 @@ def test_order_is_environment_then_file_then_search(machine, monkeypatch):
     assert sc.source("matlab") == (mine, "config") and sc.configured("matlab") == mine
     monkeypatch.setenv("FFS_MATLAB", "/not/there/matlab")  # fails by name, not silently
     assert sc.source("matlab") == ("/not/there/matlab", "environment")
+
+
+def test_tedana_is_found_in_an_environment_of_its_own(machine):
+    _exe(machine / "env/envs/movies/bin/tedana")
+    own = _exe(machine / "env/envs/py312_tedana/bin/tedana")
+    assert sc.source("tedana") == (own, "search")
+    on_path = _exe(machine / "bin/tedana")
+    assert sc.get("tedana") == on_path
+
+
+def test_a_configured_fireants_is_the_one_used(machine):
+    from fastfuncstuff.external import locate
+
+    _file(machine / "src/fireants/__init__.py")
+    sc.save({"fireants": str(machine / "src")})
+    assert locate("fireants") == str(machine / "src/fireants")
 
 
 def test_a_configured_path_that_is_gone_falls_back_to_the_search(machine):

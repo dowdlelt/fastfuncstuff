@@ -5,7 +5,7 @@ Command: ffs_micare (registered as entry point in pyproject.toml)
 Optimal combination, MA-PCA reduction, FastICA, TE-dependence metrics, a tedana
 decision tree and removal of the rejected components -- tedana's defaults, so the same
 inputs classify the same components -- with tedana's BIDS output names, so the outputs
-drop into anything that reads tedana's.
+drop into anything that reads tedana's. ``-engine tedana`` runs tedana itself instead.
 
 Usage:
     ffs_micare -input echo1.nii.gz echo2.nii.gz echo3.nii.gz \\
@@ -16,6 +16,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shlex
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -25,11 +28,19 @@ import pandas as pd
 import torch
 
 from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter, add_device_arg
-from fastfuncstuff.cli_utils import add_verbose_arg, setup_device
+from fastfuncstuff.cli_utils import (
+    add_batch_args,
+    add_verbose_arg,
+    collect_batch_jobs,
+    run_batch_jobs,
+    setup_device,
+)
 from fastfuncstuff.processing.io import load_image, save_image
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+def parse_args(
+    argv: list[str] | None = None, namespace: argparse.Namespace | None = None
+) -> argparse.Namespace:
     p = FfsArgumentParser(
         formatter_class=FfsHelpFormatter,
         prog="ffs_micare",
@@ -38,18 +49,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "tedana's defaults and output names.",
     )
     p.add_argument(
-        "-input", "-d", nargs="+", required=True, help="Per-echo 4D files, ascending TE."
+        "-input", "-d", nargs="+", default=None, help="Per-echo 4D files, ascending TE [required]."
     )
     p.add_argument(
         "-tes",
         "-e",
         nargs="+",
         type=float,
-        required=True,
-        help="Echo times in seconds (BIDS); millisecond values are detected and converted.",
+        default=None,
+        help="Echo times in seconds (BIDS); millisecond values are detected and converted "
+        "[required].",
     )
     p.add_argument("-out_dir", default=".", help="Output directory (created if missing).")
     p.add_argument("-prefix", default="", help="Filename prefix for every output.")
+    add_batch_args(
+        p,
+        tool="ffs_micare",
+        what="multi-echo runs",
+        example="-input e1.nii e2.nii e3.nii -tes 0.015 0.039 0.063 -prefix run1.",
+        skip_note="-out_dir / -prefix (the denoised series, rejected.1D and the metrics table)",
+    )
     p.add_argument(
         "-mask",
         default=None,
@@ -133,9 +152,95 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip the z-scored component maps (desc-ICA_stat-z_components).",
     )
+    g = p.add_argument_group("Another program's components")
+    g.add_argument(
+        "-engine",
+        choices=("ffs", "tedana"),
+        default="ffs",
+        help="Who does the work. tedana: your own tedana install (found by ffs_util_config) "
+        "with our mask, on the CPU whatever -device says. The files keep their names, and the "
+        "rest of what it writes, its report included, goes to PREFIX + tedana/. It uses one "
+        "core, so give a batch of runs -batch_jobs auto.",
+    )
+    g.add_argument(
+        "-engine_opts",
+        default=None,
+        metavar="'OPTS'",
+        help="More options in tedana's own words, as one string with an = sign, e.g. "
+        "-engine tedana -engine_opts='--tedort --gscontrol mir'.",
+    )
     add_device_arg(p)
     add_verbose_arg(p)
-    return p.parse_args(argv)
+    return p.parse_args(argv, namespace)
+
+
+# ours alone; tedana has no such setting
+_ENGINE_CANNOT = ("ica_fun", "accepted_ts")
+_TEDANA_CHOICES = {"combmode": ("t2s",), "ica_method": ("fastica", "robustica")}
+# handed over only when changed: the defaults are tedana's own
+_TEDANA_FLAGS = {
+    "tedpca": "--tedpca",
+    "tree": "--tree",
+    "fittype": "--fittype",
+    "masktype": "--masktype",
+    "ica_method": "--ica-method",
+    "n_robust_runs": "--n-robust-runs",
+    "seed": "--seed",
+    "maxit": "--maxit",
+    "maxrestart": "--maxrestart",
+    "n_independent_echos": "--n-independent-echos",
+    "mix": "--mix",
+}
+
+
+def engine_clashes(args: argparse.Namespace) -> list[str]:
+    """Options set here that tedana cannot honour."""
+    defaults = vars(parse_args([]))
+    bad = [k for k in _ENGINE_CANNOT if getattr(args, k) != defaults[k]]
+    return bad + [
+        f"{k} {getattr(args, k)}" for k, ok in _TEDANA_CHOICES.items() if getattr(args, k) not in ok
+    ]
+
+
+def _tedana_opts(args: argparse.Namespace) -> list[str]:
+    defaults = vars(parse_args([]))
+    words: list[str] = []
+    for key, flag in _TEDANA_FLAGS.items():
+        value = getattr(args, key)
+        if value == defaults[key]:
+            continue
+        if key in ("tree", "mix") and os.path.exists(value):  # it runs in another folder
+            value = os.path.abspath(value)
+        words += [flag, *(str(v) for v in (value if isinstance(value, list) else [value]))]
+    return words + shlex.split(args.engine_opts or "")
+
+
+def _validate(args: argparse.Namespace) -> None:
+    if not args.input or not args.tes:
+        raise SystemExit("ffs_micare needs -input and -tes (or -batch FILE).")
+    if len(args.input) != len(args.tes):
+        raise SystemExit(f"{len(args.input)} echo files but {len(args.tes)} echo times.")
+    if args.engine == "ffs":
+        if args.engine_opts:
+            raise SystemExit("-engine_opts is for -engine tedana.")
+        return
+    from fastfuncstuff.external import ExternalToolError, require
+
+    if clash := engine_clashes(args):
+        raise SystemExit("-engine tedana cannot take " + ", ".join(f"-{c}" for c in clash))
+    try:
+        require(args.engine)
+    except ExternalToolError as exc:
+        raise SystemExit(str(exc)) from None
+
+
+def _expected_outputs(args: argparse.Namespace) -> list[str]:
+    pre = f"{Path(args.out_dir)}/{args.prefix}"
+    return [
+        f"{pre}desc-denoised_bold{args.out_ext}",
+        f"{pre}rejected.1D",
+        f"{pre}desc-tedana_metrics.tsv",
+    ]
 
 
 def _tes_ms(tes: list[float]) -> torch.Tensor:
@@ -156,11 +261,78 @@ def _tedpca_value(v: str) -> str | int | float:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-    if len(args.input) != len(args.tes):
-        raise SystemExit(f"{len(args.input)} echo files but {len(args.tes)} echo times.")
-    from fastfuncstuff.micare.workflow import run_micare
-
     device = setup_device(args.device)
+    if args.batch is not None or args.batch_run:
+        run_batch_jobs(
+            tool="ffs_micare",
+            jobs=collect_batch_jobs(args.batch, args.batch_run),
+            device=device,
+            parse_line=lambda line, base: parse_args(shlex.split(line), base),
+            defaults=args,
+            dispatch=_run,
+            validate=_validate,
+            is_nested=lambda ra: ra.batch is not None or ra.batch_run is not None,
+            expected_outputs=_expected_outputs,
+            skip_existing=args.batch_skip,
+            verb=args.verb,
+        )
+        return
+    _validate(args)
+    _run(args, device)
+
+
+def _run_tedana(args, echoes, mask, header, out: Path) -> None:
+    """tedana's answer under our file names, the rest of what it wrote in PREFIX + tedana/."""
+    import shutil
+
+    from fastfuncstuff.design.spec import write_component_regressors
+    from fastfuncstuff.external import ExternalToolError, run_tedana
+    from fastfuncstuff.io.dsetinfo import read_info
+
+    pre = f"{out}/{args.prefix}"
+    tr = read_info(args.input[0]).tr
+    tes = [t / 1000 for t in args.tes] if max(args.tes) > 1.0 else args.tes  # as in _tes_ms
+    with tempfile.TemporaryDirectory(prefix=".tedana_", dir=out) as tmp:
+        try:
+            got = run_tedana(
+                echoes, tes, mask, header["affine"], tr or 1.0,
+                Path(tmp).resolve(), opts=_tedana_opts(args), verb=args.verb,
+            )  # fmt: skip
+        except ExternalToolError as exc:
+            raise SystemExit(f"Error: {exc}") from None
+        table = pd.read_table(got / "desc-tedana_metrics.tsv")
+        # with --tedort it removed these, not the ones in the mixing matrix
+        orth = got / "desc-ICAOrth_mixing.tsv"
+        mixing = pd.read_table(orth if orth.exists() else got / "desc-ICA_mixing.tsv")
+        gone = table.loc[table["classification"] == "rejected", "Component"].tolist()
+
+        images = ["desc-denoised_bold", "desc-optcom_bold", "T2starmap", "S0map",
+                  "desc-adaptiveGoodSignal_mask"]  # fmt: skip
+        if not args.no_components:
+            images.append("desc-ICA_stat-z_components")
+        for name in images:
+            src = got / f"{name}.nii.gz"
+            if src.exists():
+                data, _ = load_image(str(src))
+                dtype = np.int16 if name.endswith("_mask") else np.float32
+                save_image(data, f"{pre}{name}{args.out_ext}", header_info=header, dtype=dtype)
+                src.unlink()
+        for name in ("desc-ICA_mixing.tsv", "desc-ICA_status_table.tsv",
+                     "desc-ICACrossComponent_metrics.json"):  # fmt: skip
+            if (got / name).exists():
+                shutil.copyfile(got / name, f"{pre}{name}")
+        rest = Path(f"{pre}tedana")
+        shutil.copytree(got, rest, dirs_exist_ok=True)  # never cleared: it may not be ours
+        write_component_regressors(f"{pre}rejected.1D", mixing[gone].to_numpy())
+        # last: with the denoised series and rejected.1D it marks the run as finished
+        shutil.copyfile(got / "desc-tedana_metrics.tsv", f"{pre}desc-tedana_metrics.tsv")
+    if args.verb >= 1:
+        print(f"  {len(table)} components: {len(table) - len(gone)} accepted, {len(gone)} rejected")
+        if (rest / "tedana_report.html").exists():
+            print(f"  Report: {rest}/tedana_report.html")
+
+
+def _run(args: argparse.Namespace, device: torch.device) -> None:
     verb = args.verb
     t0 = time.perf_counter()
     tes = _tes_ms(args.tes)
@@ -188,6 +360,13 @@ def main(argv: list[str] | None = None) -> None:
         from fastfuncstuff.processing.mask import automask
 
         mask = automask(vols[0].mean(dim=0).to(device), device=device).cpu() > 0
+    if args.engine == "tedana":
+        _run_tedana(args, vols, mask, header, out)
+        if verb >= 1:
+            print(f"Time: {time.perf_counter() - t0:.2f}s")
+        return
+    from fastfuncstuff.micare.workflow import run_micare
+
     data_cat = vols[0].new_empty((int(mask.sum()), len(vols), vols[0].shape[0]))
     for e, v in enumerate(vols):
         data_cat[:, e] = v[:, mask].T

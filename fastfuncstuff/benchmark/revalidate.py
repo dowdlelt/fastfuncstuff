@@ -25,9 +25,9 @@ import shutil
 import sqlite3
 import time
 import uuid
+from pathlib import Path
 
 import numpy as np
-from pathlib import Path
 
 # A score agrees when |new - old| <= RTOL * max(|old|, |new|) + ATOL. Thread-count and
 # summation-order changes move scores ~1e-7 relative; 1e-3 is far above that and far

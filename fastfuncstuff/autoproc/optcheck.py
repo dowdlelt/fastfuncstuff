@@ -17,6 +17,7 @@ import difflib
 import functools
 import importlib
 import re
+import shlex
 
 from fastfuncstuff.cli_help import spelling_variants
 
@@ -151,7 +152,11 @@ def check_opts(key: str, opts: str, module: str | None = None) -> list[str]:
     # Suggestions still come from `known`, which holds just the documented names.
     accepted = known | {v for opt in known for v in spelling_variants(opt)}
     errors = []
-    for token in opts.split():
+    try:  # -engine_opts='-a -b' holds another program's flags: one token, not ours to judge
+        tokens = shlex.split(opts)
+    except ValueError:
+        tokens = opts.split()
+    for token in tokens:
         if not _is_flag(token) or token in accepted:
             continue
         near = difflib.get_close_matches(token, known, n=3, cutoff=0.6)

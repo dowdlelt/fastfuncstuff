@@ -21,19 +21,7 @@ from __future__ import annotations
 
 import sys
 
-
-def itk_to_afni_warp(itk_path: str, out_path: str) -> None:
-    import nibabel as nib
-    import numpy as np
-
-    img = nib.Nifti1Image.from_filename(itk_path)
-    d = np.asarray(img.dataobj, dtype=np.float32)
-    if d.ndim != 5 or d.shape[3:] != (1, 3):
-        raise ValueError(f"{itk_path}: expected an ITK (x, y, z, 1, 3) field, got {d.shape}")
-    out = nib.Nifti1Image(d[:, :, :, 0, :], img.affine)
-    out.header.set_qform(img.affine, code=int(img.header["qform_code"]) or 1)
-    out.header.set_sform(img.affine, code=int(img.header["sform_code"]) or 1)
-    nib.save(out, out_path)
+from fastfuncstuff.external import itk_to_afni_warp
 
 
 def main(base: str, source: str, prefix: str, device: str = "cuda:0") -> None:

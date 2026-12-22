@@ -111,6 +111,8 @@ not reuse old statistics.
   residual degrees of freedom in fit QC. `-micare_mode clean` instead cleans
   volumes up front and excludes MICARE regressors. This mode does not support
   phase regression or surface GLMs.
+  `-micare_backend tedana` runs tedana itself instead of ffs_micare's port. The
+  files keep their names, and its report is in `stage10.micare.RUN.tedana/`.
 - `-hrfopt -denoise` selects HRFs and then noise PCs before REML. A single
   run uses a full-data HRF fit and skips cross-validated denoising. Selection
   needs event designs and does not support continuous stimulus vectors.

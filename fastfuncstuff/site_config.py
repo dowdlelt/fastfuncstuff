@@ -52,6 +52,9 @@ SETTINGS: dict[str, Setting] = {
                 "FreeSurfer's folder", ("SetUpFreeSurfer.sh", "bin/recon-all")),
         Setting("matlab", "programs", "FFS_MATLAB", "exe", "the matlab program"),
         Setting("niimath", "programs", "FFS_BENCH_NIIMATH", "exe", "the niimath program"),
+        Setting("tedana", "programs", "FFS_TEDANA", "exe", "the tedana program"),
+        Setting("fireants", "programs", "FFS_FIREANTS_DIR", "dir",
+                "the folder holding FireANTs' fireants package", ("fireants/__init__.py",)),
         Setting("romeo", "programs", "ROMEO_PATH", "exe", "the ROMEO phase unwrapper"),
         Setting("glmsingle_python", "programs", "FFS_GLMSINGLE_PYTHON", "exe",
                 "a python with GLMsingle installed"),
@@ -229,6 +232,15 @@ def _glob(*patterns: str) -> list[str]:
     return [p for pat in patterns for p in sorted(glob.glob(os.path.expanduser(pat)), reverse=True)]
 
 
+def _package_parents(name: str) -> list[str]:
+    """The folders this python would import package ``name`` from."""
+    from importlib.util import find_spec
+
+    spec = find_spec(name)
+    places = spec.submodule_search_locations if spec is not None else None
+    return [str(Path(d).parent) for d in places or ()]
+
+
 def _toolbox(*names: str) -> list[str]:
     # not resolved: the paths enter the reference store's keys as written
     home = Path.home()
@@ -270,10 +282,16 @@ def _search(key: str) -> list[str]:
         return [str(p) for p in _on_path("matlab")] + _glob(*_MATLAB_INSTALLS)
     if key in ("niimath", "romeo"):
         return [str(p) for p in _on_path(key)]
-    if key == "glmsingle_python":
+    if key in ("glmsingle_python", "tedana"):  # they often live in an environment of their own
         prefix = Path(sys.prefix)
         envs = prefix.parent if prefix.parent.name == "envs" else prefix / "envs"
+        if key == "tedana":
+            return [str(p) for p in _on_path(key)] + _glob(
+                f"{prefix}/bin/tedana", f"{envs}/*tedana*/bin/tedana", f"{envs}/*/bin/tedana"
+            )
         return _glob(f"{envs}/py312_glmsingle/bin/python", f"{envs}/*glmsingle*/bin/python")
+    if key == "fireants":
+        return _package_parents("fireants")
     if key == "spm":
         tpm = configured("tpm")
         return ([str(Path(tpm).parent.parent)] if tpm else []) + _toolbox("spm[0-9]*", "spm")

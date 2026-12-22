@@ -50,6 +50,16 @@ def _opt_help(key: str) -> str:
     return f"(default: {config.DEFAULT_OPTS[key]!r})"
 
 
+def _jobs_spec(value: str) -> str:
+    from fastfuncstuff.batch_jobs import parse_jobs
+
+    try:
+        parse_jobs(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    return value
+
+
 def _fmt_suffix(value: str) -> str:
     """Normalize a user format string to the suffix appended after ``.nii``.
 
@@ -970,9 +980,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fit rejected components in the model or use MICARE's cleaned volume series.",
     )
     g.add_argument(
+        "-micare_backend",
+        choices=config.MICARE_BACKENDS,
+        default="ffs",
+        help="tedana: run tedana itself for the components, on the CPU. ffs_micare starts it and "
+        "the files keep their names; its own report is in stage10.micare.RUN.tedana/.",
+    )
+    g.add_argument(
         "-micare_opts",
         default="",
-        help="Additional ffs_micare settings, e.g. '-tree minimal -seed 42'.",
+        help="Additional ffs_micare settings, e.g. '-tree minimal -seed 42'. With "
+        "-micare_backend tedana, its own options go in as -engine_opts='--tedort'.",
     )
 
     g = p.add_argument_group("cross-run / fmap / session alignment")
@@ -1068,15 +1086,40 @@ def build_parser() -> argparse.ArgumentParser:
             help="Engine for every nonlinear cross-run/fmap/session refinement "
             f"(default: {config.DEFAULT_NL_BACKEND}). One of: "
             + ", ".join(config.nl_backends())
-            + ". These are the same backends ffs_tunewarp measures, under the same "
+            + "; or another program, for the three EPI-to-EPI steps only: "
+            + ", ".join(config.EXTERNAL_NL_BACKENDS)
+            + " (fireants wants a GPU; the other two run on the CPU). Ours are the same backends ffs_tunewarp measures, under the same "
             "names, so a tuning run's conclusion names the thing you set here. The "
             "settings themselves are separate: pass them with -xrun_nl_opts and its "
             "siblings, whose defaults follow the backend you pick.",
         ),
         # The live list, not a copy: a new backend shows up at the shell the day
         # it is registered.
-        config.nl_backends(),
+        [*config.nl_backends(), *config.EXTERNAL_NL_BACKENDS],
     )
+    g.add_argument(
+        "-moco_backend",
+        choices=config.MOCO_BACKENDS,
+        default=None,
+        help="Program that estimates the motion (default: ffs). 3dvolreg and niimath only "
+        "estimate: ffs_moco runs them and writes the same files, so nothing after it changes. "
+        "-moco_opts then replaces an empty default; their own options go in it as "
+        "-engine_opts='...'.",
+    )
+    g.add_argument(
+        "-lin_backend",
+        choices=config.LIN_BACKENDS,
+        default=None,
+        help="Program that fits the cross-run, cross-fmap and cross-session matrices "
+        "(default: ffs). EPI to anat always stays with ffs. fireants is EXPERIMENTAL.",
+    )
+    for _stage in config.LIN_BACKEND_STAGES:
+        g.add_argument(
+            f"-{_stage}_backend",
+            choices=config.LIN_BACKENDS,
+            default=None,
+            help=f"-lin_backend for the {_stage} step only",
+        )
     for _stage, _what in (
         ("xrun", "cross-run"),
         ("xfmap", "cross-fmap-group"),
@@ -1442,6 +1485,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     g = p.add_argument_group("compute device")
+    suggest(
+        g.add_argument(
+            "-jobs",
+            type=_jobs_spec,
+            default=None,
+            metavar="N",
+            help="runs of a stage at the same time → JOBS (default: auto). Only on the CPU: a "
+            "GPU always takes them one by one. auto weighs the cores and free RAM of the "
+            "machine the script runs on against how well each program threads: 3dvolreg gets "
+            "a core a run, the ffs tools a few. N runs at a time; NxT: with T threads each; "
+            "1: one by one.",
+        ),
+        ["auto", "1", "2", "4"],
+    )
     g.add_argument(
         "-device",
         type=_device_spec,
@@ -1667,18 +1724,54 @@ def _resolve_nl_backends(args) -> dict[str, str]:
     half-remembered name than an unsupported engine.
     """
     known = config.nl_backends()
+    theirs = config.EXTERNAL_NL_BACKENDS
     out: dict[str, str] = {}
     for stage in config.NL_STAGE_KEYS:
+        asked = getattr(args, f"{stage}_backend", None)
+        if stage not in config.EXTERNAL_NL_STAGES and (asked or args.nl_backend) in theirs:
+            if asked:
+                raise SystemExit(
+                    f"-{stage}_backend {asked}: this step warps along one axis or in the "
+                    f"source's own frame, which only our engines do: {', '.join(known)}"
+                )
+            # -nl_backend means every step it can run; the others keep the default
+            out[f"{stage}_backend"] = config.DEFAULT_NL_BACKEND
+            continue
         chosen = (
             getattr(args, f"{stage}_backend", None) or args.nl_backend or config.DEFAULT_NL_BACKEND
         )
-        if chosen not in known:
+        if chosen in theirs:
+            if getattr(args, f"{stage.removesuffix('_nl')}_nonlin_in_source", None):
+                raise SystemExit(f"-{stage}_backend {chosen} cannot fit in the source's frame")
+        elif chosen not in known:
             raise SystemExit(
                 f"unknown nonlinear backend {chosen!r}. Known: {', '.join(known)} "
-                "(the same names ffs_tunewarp reports)."
+                f"(the same names ffs_tunewarp reports), and {', '.join(theirs)}."
             )
         out[f"{stage}_backend"] = chosen
     return out
+
+
+def _engine_errors(opt: Options) -> list[str]:
+    """Options another program cannot honour, found now and not hours into the script."""
+    errs = []
+    for stage in ("moco", *config.LIN_BACKEND_STAGES):
+        if opt.engine(stage) == "ffs":
+            continue
+        if stage == "moco":
+            from fastfuncstuff.cli import moco as tool
+        else:
+            from fastfuncstuff.cli import allineate as tool
+        clash = tool.engine_clashes(tool.parse_args(shlex.split(opt.stage_opts(stage))))
+        if clash:
+            errs.append(
+                f"-{stage}_backend {opt.engine(stage)} makes the fit itself and cannot take "
+                + ", ".join(f"-{c}" for c in clash)
+                + f" (-{stage}_opts)"
+            )
+    if opt.xrun_method == "moco" and opt.xrun_backend != "ffs":
+        errs.append("-xrun_method moco is ffs_moco's own; use it without another -xrun_backend")
+    return errs
 
 
 def _multiecho_errors(opt: Options, subject) -> list[str]:
@@ -1700,6 +1793,15 @@ def _multiecho_errors(opt: Options, subject) -> list[str]:
             )
         if opt.micare_mode == "clean" and "micare" in opt.glm_ortvec:
             errs.append("Cannot regress MICARE components again after cleaning")
+        if opt.micare_backend != "ffs" and opt.micare_opts:
+            from fastfuncstuff.cli import micare as tool
+
+            if clash := tool.engine_clashes(tool.parse_args(shlex.split(opt.micare_opts))):
+                errs.append(
+                    "-micare_backend tedana cannot take "
+                    + ", ".join(f"-{c}" for c in clash)
+                    + " (-micare_opts)"
+                )
         if opt.micare_opts:
             errs += optcheck.check_opts("micare", opt.micare_opts, module="micare")
             blocked = {
@@ -1712,6 +1814,11 @@ def _multiecho_errors(opt: Options, subject) -> list[str]:
                 "-out_dir",
                 "-out_ext",
                 "-dummy_scans",
+                "-engine",
+                "-batch",
+                "-batch_run",
+                "-batch_skip",
+                "-batch_jobs",
             }
             if any(
                 x.split("=")[0].replace("-", "_").lstrip("_") in {k[1:] for k in blocked}
@@ -1719,7 +1826,8 @@ def _multiecho_errors(opt: Options, subject) -> list[str]:
                 if x.startswith("-")
             ):
                 errs.append(
-                    "-micare_opts cannot override pipeline inputs, outputs, device or trimming"
+                    "-micare_opts cannot override pipeline inputs, outputs, device, batching or "
+                    "trimming (the program is -micare_backend)"
                 )
     no_te = [f"{r.task} run {r.run or '-'}" for r in me if len(r.echo_tes) != r.n_echoes]
     if no_te:
@@ -1919,6 +2027,7 @@ def preflight(args, opt: Options, anat_path: str | None, subject) -> tuple[list[
         val = getattr(args, f"{key}_opts", None)
         if val:
             errors += optcheck.check_opts(key, val, module=nl_module.get(key))
+    errors += _engine_errors(opt)
 
     needs_anat = opt.go_to_anat and not opt.grand_reference and not opt.ref_file
     if needs_anat and anat_path is None:
@@ -3377,6 +3486,7 @@ def main(argv: list[str] | None = None) -> int:
         micare=args.micare,
         micare_mode=args.micare_mode,
         micare_opts=args.micare_opts,
+        micare_backend=args.micare_backend,
         want_nordic=eff(args.want_nordic, "want_nordic"),
         physio=eff(args.physio, "physio"),
         physio_mode=eff(args.physio_mode, "physio_mode", "nuisance"),
@@ -3454,6 +3564,12 @@ def main(argv: list[str] | None = None) -> int:
         xfmap_nonlin_in_source=eff(args.xfmap_nonlin_in_source, "xfmap_nonlin_in_source"),
         xses_nonlin_in_source=eff(args.xses_nonlin_in_source, "xses_nonlin_in_source"),
         **nl_backends,
+        moco_backend=args.moco_backend or "ffs",
+        **{
+            f"{s}_backend": getattr(args, f"{s}_backend") or args.lin_backend or "ffs"
+            for s in config.LIN_BACKEND_STAGES
+        },
+        jobs=args.jobs or "auto",
         ref_ses=args.ref_ses,
         fmap_ref=args.fmap_ref,
         ref_image=args.ref_image,

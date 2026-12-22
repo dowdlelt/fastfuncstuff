@@ -1456,11 +1456,11 @@ def dicom_matrix_to_voxel(
     from .nwarpforge import compute_cardinal_affine
 
     device = M_dicom.device
-    D = _RAS_TO_DICOM.to(device)
+    D = _RAS_TO_DICOM.to(device).to(M_dicom.dtype)
     base_affine = compute_cardinal_affine(np.asarray(base_affine, dtype=np.float64))
     source_affine = compute_cardinal_affine(np.asarray(source_affine, dtype=np.float64))
-    base_ijk2ras = _ijk2ras_matrix(base_affine).to(device)
-    source_ijk2ras = _ijk2ras_matrix(source_affine).to(device)
+    base_ijk2ras = _ijk2ras_matrix(base_affine).to(device).to(M_dicom.dtype)
+    source_ijk2ras = _ijk2ras_matrix(source_affine).to(device).to(M_dicom.dtype)
     source_ras2ijk = plinalg.inv(source_ijk2ras)
 
     if M_dicom.ndim == 2:
