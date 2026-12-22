@@ -432,10 +432,13 @@ def build_parser() -> argparse.ArgumentParser:
         "-mni-use",
         # Families first, then the individual engines — "qwarp" and "formwarp" are
         # both, so dict.fromkeys keeps each spelling once.
-        choices=list(dict.fromkeys(["optiwarp", *config.nl_backends()])),
+        choices=list(
+            dict.fromkeys(["optiwarp", *config.nl_backends(), *config.EXTERNAL_MNI_BACKENDS])
+        ),
         default="optiwarp",
         help="engine for the nonlinear half of -do_mni. A family name picks the "
         "member the -type recipe prefers (optiwarp → optiwarp_hs for MNI_T1a). "
+        "synthmorph is FreeSurfer's mri_synthmorph, on the CPU with 14 GB of RAM. "
         "(default: optiwarp)",
     )
     g.add_argument(
@@ -1088,7 +1091,7 @@ def build_parser() -> argparse.ArgumentParser:
             + ", ".join(config.nl_backends())
             + "; or another program, for the three EPI-to-EPI steps only: "
             + ", ".join(config.EXTERNAL_NL_BACKENDS)
-            + " (fireants wants a GPU; the other two run on the CPU). Ours are the same backends ffs_tunewarp measures, under the same "
+            + " (fireants wants a GPU; the others run on the CPU). Ours are the same backends ffs_tunewarp measures, under the same "
             "names, so a tuning run's conclusion names the thing you set here. The "
             "settings themselves are separate: pass them with -xrun_nl_opts and its "
             "siblings, whose defaults follow the backend you pick.",
@@ -1702,7 +1705,7 @@ def _resolve_mni(args) -> tuple[str, str | None]:
     from fastfuncstuff.processing.tunespec import preferred_backend
 
     backend = args.mni_use
-    if backend not in config.nl_backends():
+    if backend not in (*config.nl_backends(), *config.EXTERNAL_MNI_BACKENDS):
         backend = preferred_backend(MNI_RECIPE, backend, f"{backend}_demons")
     template = args.mni_template or find_mni_template()
     return backend, template
@@ -3442,7 +3445,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"== MNI ==\n  template:  {mni_template}\n"
             f"  nonlinear: {config.nl_command(mni_backend)} "
-            f"{config.DEFAULT_OPTS['mni_nonlin']}",
+            f"{Options(mni_backend=mni_backend).stage_opts('mni_nonlin')}",
             file=sys.stderr,
         )
     event_cols, event_cols_by_task = _resolve_event_cols(args)

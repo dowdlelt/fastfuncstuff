@@ -4898,3 +4898,19 @@ def test_quoted_engine_options_are_not_read_as_ours():
 
     assert not optcheck.check_opts("moco", "-engine_opts='-heptic -maxite 40'")
     assert optcheck.check_opts("moco", "-maxite 40")
+
+
+def test_the_template_warp_can_be_synthmorphs():
+    from fastfuncstuff.autoproc import optcheck
+    from fastfuncstuff.cli.autoproc import _resolve_mni, build_parser
+
+    argv = ["-bids_dir", "/b", "-subject", "X", "-do_mni", "-mni_use", "synthmorph"]
+    backend, _ = _resolve_mni(build_parser().parse_args([*argv, "-mni_template", "/t/MNI.nii.gz"]))
+    s = _skull_script(do_mni=True, mni_template="/t/MNI.nii.gz", mni_backend=backend)
+    at = s.index("ffs_util_extwarp -engine synthmorph")
+    call = s[at : s.index("\nfi", at)]
+    assert '-device "$CPU_DEVICE"' in call
+    assert "-type" not in call  # MNI_T1a is a preset of our own engines
+    assert "synthmorph" in "".join(_lines_for(s, "ffs_util_extwarp -check"))
+    words = Options(mni_backend=backend).stage_opts("mni_nonlin")
+    assert not optcheck.check_opts("mni_nonlin", words, module="util_extwarp")

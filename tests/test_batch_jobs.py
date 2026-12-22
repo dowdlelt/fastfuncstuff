@@ -148,3 +148,13 @@ def test_skip_works_across_workers(toy, capsys):
     go(["ok"] * 3, "-batch_skip")
     assert (out / "o1").read_text() == "mine\n"
     assert "2/3 succeeded, 1 skipped" in capsys.readouterr().out
+
+
+def test_a_network_of_fixed_size_is_not_run_wider_than_memory_holds(monkeypatch):
+    """Its RAM does not show in the image headers: 14 GB for any pair."""
+    from fastfuncstuff import batch_jobs, utils
+
+    monkeypatch.setattr(utils, "host_memory_available", lambda: 40 * batch_jobs.GB)
+    lines = ["-base a.nii -source b.nii"] * 6
+    assert batch_jobs.plan_batch("synthmorph", lines, "auto", 12).jobs <= 2
+    assert batch_jobs.plan_batch("3dAllineate", lines, "auto", 12).jobs > 2

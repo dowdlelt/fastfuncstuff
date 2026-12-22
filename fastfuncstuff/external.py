@@ -1,7 +1,7 @@
 """Other people's registration programs as engines inside ours.
 
-An engine only *estimates*: 3dvolreg, 3dAllineate, niimath, FireANTs, 3dQwarp or ANTs find
-the motion, the matrix or the warp, and what they report is turned into the one convention
+An engine only *estimates*: 3dvolreg, 3dAllineate, niimath, FireANTs, SynthMorph, 3dQwarp or
+ANTs find the motion, the matrix or the warp, and what they report becomes the one convention
 the rest of the toolbox reads (AFNI's: base -> source, DICOM mm, the de-obliqued frame).
 The images are then resampled by the calling tool. So a step's files keep their names and
 meaning whichever engine ran it, and a matrix from one can sit in a chain with a warp from
@@ -51,12 +51,13 @@ ENGINES = {
         Engine("niimath", "niimath", "niimath"),
         Engine("ants", "antsRegistration", "ants"),
         Engine("fireants", "fireants", "fireants"),
+        Engine("synthmorph", "mri_synthmorph", "freesurfer"),
         Engine("tedana", "tedana", "tedana", threads=False),
     )
 }
 MOTION_ENGINES = ("3dvolreg", "niimath")
-LINEAR_ENGINES = ("3dAllineate", "niimath", "fireants")
-WARP_ENGINES = ("fireants", "3dQwarp", "ants")
+LINEAR_ENGINES = ("3dAllineate", "niimath", "fireants", "synthmorph")
+WARP_ENGINES = ("fireants", "3dQwarp", "ants", "synthmorph")
 
 
 def locate(engine: str) -> str | None:
@@ -103,6 +104,9 @@ def run_program(cmd: Sequence[str | Path], cwd: Path, threads: int, verb: int = 
         "AFNI_AUTOGZIP": "NO",
         "FSLOUTPUTTYPE": "NIFTI",
     }
+    if Path(argv[0]).name == "mri_synthmorph":  # it finds its python and weights by this
+        env["FREESURFER_HOME"] = str(Path(argv[0]).parents[1])
+        env["TF_CPP_MIN_LOG_LEVEL"] = "2"
     r = subprocess.run(
         argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, errors="replace",
@@ -160,6 +164,18 @@ def niimath_json_to_aff12(path, base_affine: np.ndarray, source_affine: np.ndarr
     on ds000030 sub-50056), so a plain axis flip is not enough."""
     m = np.asarray(json.loads(Path(path).read_text())["fixed_to_moving"], dtype=float)
     return world_to_aff12(m, base_affine, source_affine)
+
+
+def lta_to_aff12(path, base_affine: np.ndarray, source_affine: np.ndarray) -> np.ndarray:
+    """A FreeSurfer .lta of the source moved to the base (type 1, RAS mm to RAS mm) as AFNI's
+    base -> source aff12: the other direction, so inverted."""
+    lines = Path(path).read_text().splitlines()
+    kind = next((ln.split("=")[1].split()[0] for ln in lines if ln.startswith("type")), None)
+    at = next((i for i, ln in enumerate(lines) if ln.split() == ["1", "4", "4"]), None)
+    if kind != "1" or at is None:
+        raise ValueError(f"{path}: expected one RAS-to-RAS matrix (LTA type 1), got type {kind}")
+    m = np.array([[float(v) for v in ln.split()] for ln in lines[at + 1 : at + 5]])
+    return world_to_aff12(np.linalg.inv(m), base_affine, source_affine)
 
 
 def itk_to_afni_warp(
@@ -258,6 +274,7 @@ _WARP_WORD = {
         "affine": ["-warp", "affine_general"],
     },
     "niimath": {"rigid": ["-warp", "shr"], "srs": ["-warp", "srs"], "affine": ["-warp", "aff"]},
+    "synthmorph": {"rigid": ["-m", "rigid"], "affine": ["-m", "affine"]},
 }
 _NIIMATH_COSTS = {"ls", "lpa", "lpc", "hel", "nmi"}
 
@@ -292,6 +309,8 @@ def estimate_linear(
     words = _WARP_WORD[engine].get(transform)
     if words is None:
         raise ExternalToolError(f"-engine {engine} has no {transform} transform")
+    if engine == "synthmorph" and cost is not None:
+        raise ExternalToolError("-engine synthmorph is a trained network and has no -cost")
     if engine == "niimath" and cost is not None and cost not in _NIIMATH_COSTS:
         raise ExternalToolError(
             f"-engine niimath has no -cost {cost}; choose {', '.join(sorted(_NIIMATH_COSTS))}, "
@@ -301,6 +320,13 @@ def estimate_linear(
         d = Path(tmp)
         b = write_plain(base, d / "base.nii", base_affine)
         s = write_plain(source, d / "source.nii", source_affine)
+        if engine == "synthmorph":
+            out = d / "al.lta"
+            said = run_program(
+                [exe, "register", *words, "-j", str(threads), *opts, "-t", out, s, b],
+                d, threads, verb,
+            )  # fmt: skip
+            return lta_to_aff12(_made(out, engine, said), base_affine, source_affine)
         cost_words = [] if cost is None else ["-cost", cost]
         if engine == "3dAllineate":
             out = d / "al.aff12.1D"
@@ -410,6 +436,7 @@ def _fireants_linear(base, source, base_affine, source_affine, transform, device
 WARP_DEFAULTS = {
     "fireants": "",
     "3dQwarp": "-minpatch 9 -blur 0 0",
+    "synthmorph": "",
     "ants": "-t SyN[0.1,3,0] -c [70x50x20,1e-6,10] -f 4x2x1 -s 2x1x0vox",
 }
 
@@ -450,6 +477,15 @@ def estimate_warp(
             made = _made(d / "w_WARP.nii", engine, said)
             _qwarp_to_grid(made, out, flat, affine, tuple(base.shape)[::-1])
             return
+        if engine == "synthmorph":
+            # deform: the pair is lined up already, which is what this tool asks of its input
+            field = d / "w.nii"
+            said = run_program(
+                [exe, "register", "-m", "deform", "-j", str(threads), *words, "-t", field, s, b],
+                d, threads, verb,
+            )  # fmt: skip
+            _ras_to_afni_warp(_made(field, engine, said), out, affine)
+            return
         if engine == "ants":
             said = run_program(
                 [exe, "-d", "3", "-o", f"[{d / 'w_'},{d / 'w.nii.gz'}]", "-n", "Linear",
@@ -463,6 +499,19 @@ def estimate_warp(
             with _quiet(verb):
                 _fireants_syn(d, b, s, str(itk), str(device or "cpu"), verb)
         itk_to_afni_warp(str(itk), str(out), affine, crop)
+
+
+def _ras_to_afni_warp(field: Path, out: str | Path, affine: np.ndarray) -> None:
+    """SynthMorph's (x, y, z, 3) displacement on the base grid, RAS mm, as AFNI's DICOM mm."""
+    import nibabel as nib
+
+    d = np.asarray(nib.Nifti1Image.from_filename(str(field)).dataobj, dtype=np.float32)
+    if d.ndim != 4 or d.shape[3] != 3:
+        raise ExternalToolError(f"synthmorph: expected an (x, y, z, 3) field, got {d.shape}")
+    new = nib.Nifti1Image(d * np.array([-1, -1, 1], np.float32), affine)
+    new.set_qform(affine, code=1)
+    new.set_sform(affine, code=1)
+    nib.save(new, str(out))
 
 
 def _at_least_32(base, source, affine: np.ndarray):

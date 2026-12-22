@@ -173,15 +173,17 @@ def nl_backends() -> tuple[str, ...]:
 # Other people's engines (fastfuncstuff/external.py). A nonlinear one goes through
 # ffs_util_extwarp, and only between images of one contrast on one grid: the stages that
 # restrict the warp to an axis or fit in the source's frame need our own.
-EXTERNAL_NL_BACKENDS = ("fireants", "3dQwarp", "ants")
+EXTERNAL_NL_BACKENDS = ("fireants", "3dQwarp", "ants", "synthmorph")
 EXTERNAL_NL_STAGES = ("xrun_nl", "xfmap_nl", "xses_nl")
+# Of those, the one fitted to a template: trained on whole heads of many people
+EXTERNAL_MNI_BACKENDS = ("synthmorph",)
 MOCO_BACKENDS = ("ffs", "3dvolreg", "niimath")
 # Never offered for EPI to anat, where niimath's cortex boundary score was .55-.61 against
 # our .90 and AFNI's .83 on the same units (benchmark, 2026-12).
-LIN_BACKENDS = ("ffs", "3dAllineate", "niimath", "fireants")
+LIN_BACKENDS = ("ffs", "3dAllineate", "niimath", "fireants", "synthmorph")
 LIN_BACKEND_STAGES = ("xrun", "xfmap", "xses")
 # these fit on the CPU whatever the device
-CPU_ENGINES = ("3dvolreg", "3dAllineate", "niimath", "3dQwarp", "ants", "tedana")
+CPU_ENGINES = ("3dvolreg", "3dAllineate", "niimath", "3dQwarp", "ants", "synthmorph", "tedana")
 MICARE_BACKENDS = ("ffs", "tedana")
 
 

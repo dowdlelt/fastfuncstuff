@@ -122,6 +122,31 @@ def test_a_warp_is_read_back_in_our_layout(engine, head, tmp_path):
     assert after < 0.6 * before  # 3dQwarp leaves 0.53; the SyNs far less; a sign error adds
 
 
+def test_a_freesurfer_matrix_is_inverted_into_ours(tmp_path):
+    """An .lta moves the source onto the base; ours reads base -> source."""
+    from fastfuncstuff.io.dsetinfo import cardinal_affine
+
+    aff, saff = oblique_affine(), oblique_affine((4.0, -3.0, 2.0))
+    m = np.eye(4)
+    m[:3, :3] = [[0.99, -0.1, 0.02], [0.1, 0.98, 0.05], [-0.03, -0.04, 1.02]]
+    m[:3, 3] = [3.0, -7.0, 11.0]
+    lta = tmp_path / "a.lta"
+    rows = "\n".join(" ".join(f"{v:.12e}" for v in r) for r in m)
+    lta.write_text(
+        f"type      = 1 # LINEAR_RAS_TO_RAS\nnxforms   = 1\n1 4 4\n{rows}\nsrc volume info\n"
+    )
+    got = ext.lta_to_aff12(lta, aff, saff)
+    ijk = np.array([7.0, 11.0, 5.0, 1.0])  # a source voxel, and the base point it moves to
+    there = np.linalg.inv(aff) @ m @ saff @ ijk
+    flip = np.diag([-1.0, -1, 1, 1])
+    np.testing.assert_allclose(
+        got @ flip @ cardinal_affine(aff) @ there, flip @ cardinal_affine(saff) @ ijk, atol=1e-6
+    )
+    lta.write_text(lta.read_text().replace("= 1 #", "= 0 #"))  # voxel to voxel
+    with pytest.raises(ValueError, match="type 0"):
+        ext.lta_to_aff12(lta, aff, saff)
+
+
 def test_a_program_that_fails_says_why(tmp_path):
     with pytest.raises(ext.ExternalToolError, match="no such luck"):
         ext.run_program(["sh", "-c", "echo no such luck; exit 3"], tmp_path, 1, verb=0)

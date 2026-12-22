@@ -402,13 +402,14 @@ Examples:
     eng_group = parser.add_argument_group("Another program's fit")
     eng_group.add_argument(
         "-engine",
-        choices=("ffs", "3dAllineate", "niimath", "fireants"),
+        choices=("ffs", "3dAllineate", "niimath", "fireants", "synthmorph"),
         default="ffs",
         help="Which program finds the matrix. The others only fit: the output is still "
         "resampled here and the matrix written in the same form. For images of one contrast "
         "(run to run, session to session). For EPI to anatomy keep ffs: niimath put the "
         "cortex in the right place far less often there (benchmark, 2026-12). fireants is "
-        "EXPERIMENTAL and runs on -device; the other two run on the CPU.",
+        "EXPERIMENTAL and runs on -device; the others run on the CPU. synthmorph is FreeSurfer's "
+        "mri_synthmorph, a trained network: any contrast, -rigid or -affine, about 5 GB of RAM.",
     )
     eng_group.add_argument(
         "-engine_opts",
@@ -1118,7 +1119,7 @@ def engine_clashes(args: argparse.Namespace) -> list[str]:
 def _validate_engine_args(args: argparse.Namespace) -> None:
     if args.engine == "ffs":
         if args.engine_opts is not None:
-            raise SystemExit("Error: -engine_opts needs -engine 3dAllineate or niimath")
+            raise SystemExit("Error: -engine_opts needs another program as -engine")
         return
     from fastfuncstuff.external import ExternalToolError, require
 

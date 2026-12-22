@@ -1,4 +1,4 @@
-"""ffs_util_extwarp -- a nonlinear warp by FireANTs, 3dQwarp or ANTs, in our files.
+"""ffs_util_extwarp -- a nonlinear warp by FireANTs, SynthMorph, 3dQwarp or ANTs, in our files.
 
 For two images of one contrast already lined up linearly on one grid (run to run, session to
 session). The engine finds the warp; it is written in AFNI's layout, so ffs_nwarp and
@@ -72,7 +72,9 @@ def parse_args(
         choices=WARP_ENGINES,
         default="fireants",
         help="fireants: FireANTs' SyN, on -device (a GPU, in practice). 3dQwarp and ants "
-        "(antsRegistration's SyN) run on the CPU.",
+        "(antsRegistration's SyN) run on the CPU. synthmorph is FreeSurfer's mri_synthmorph "
+        "(-m deform), a trained network for whole brains of any contrast: on the CPU, 14 GB "
+        "of RAM; -engine_opts='-r 0.25' warps more freely (0 to 1, its default 0.5).",
     )
     e.add_argument(
         "-engine_opts",

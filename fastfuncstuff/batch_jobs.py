@@ -47,9 +47,13 @@ SCALING = {
     "3dQwarp": (0.10, 0.05),
     "ants": (0.10, 0.05),
     "niimath": (0.10, 0.40),
+    "synthmorph": (0.30, 0.30),  # 226 s on 4 threads for 667 s of work; loads TensorFlow
     "tedana": (1.0, 0.10),  # one thread, by its own default
 }
 DEFAULT_SCALING = (0.20, 0.20)
+
+# Programs that hold this much whatever the images: a network of fixed size.
+FIXED_BYTES = {"synthmorph": 16 * GB}
 
 # Another worker costs RAM, so a wider split has to be worth this much
 MIN_GAIN = 0.10
@@ -168,7 +172,7 @@ def plan_batch(tool: str, lines: list[str], spec, cores: int | None = None) -> J
         len(lines),
         available_cores(cores),
         host_memory_available() * 7 / 8,
-        job_bytes(lines),
+        max(job_bytes(lines), FIXED_BYTES.get(tool, 0)),
         SCALING.get(tool, DEFAULT_SCALING),
         spec,
     )

@@ -1672,6 +1672,8 @@ def _engines(plan: Plan) -> list[str]:
     used += [getattr(opt, f"{s}_nl_backend") for s in lin if getattr(opt, f"{s}_nonlin")]
     if opt.micare and _any_me(plan):
         used.append(opt.micare_backend)
+    if opt.do_mni and _own_anat(opt):
+        used.append(opt.mni_backend)
     known = (
         *config.MICARE_BACKENDS[1:],
         *config.MOCO_BACKENDS[1:],
@@ -3812,7 +3814,7 @@ def _mni_estimate(plan: Plan) -> str:
             "-save_warp",
             f'-warp_prefix "{stem(NameKey("mni"))}_nl"',
             *_split_flags(plan.options.stage_opts("mni_nonlin")),
-            '-device "$DEVICE"',
+            f'-device "{"$CPU_DEVICE" if opt.mni_backend in config.CPU_ENGINES else "$DEVICE"}"',
         ],
     )
     warp = _mni_files(opt, "_nl_WARP.nii.gz")[0]

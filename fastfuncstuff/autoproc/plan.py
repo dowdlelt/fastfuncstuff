@@ -54,6 +54,8 @@ class Options:
             return self.stage_overrides[key]
         if key in config.NL_STAGE_KEYS:
             return config.nl_stage_opts(getattr(self, key + "_backend"), key)
+        if key == "mni_nonlin" and self.mni_backend in config.EXTERNAL_MNI_BACKENDS:
+            return config.nl_stage_opts(self.mni_backend, key)
         return config.DEFAULT_OPTS[key]
 
     def engine(self, stage: str) -> str:
