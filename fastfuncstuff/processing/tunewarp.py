@@ -167,7 +167,7 @@ def _run_formwarp(base, source, config, recipe, device):
 
     cfg = SynConfig(verb=0)
     if recipe is not None:
-        cfg.metric = _syn_metric(recipe.optimize)
+        cfg.metric = _syn_metric(recipe.warp_metric or recipe.optimize)
     _apply_config(cfg, "formwarp", config)
     res = formwarp(base, source, config=cfg, device=device)
     return res.warped, res.fwd, res.levels
@@ -179,7 +179,7 @@ def _run_optiwarp(force: str):
 
         cfg = OptiwarpConfig(verb=0, force=force)
         if recipe is not None:
-            cfg.metric = _syn_metric(recipe.optimize)
+            cfg.metric = _syn_metric(recipe.warp_metric or recipe.optimize)
         _apply_config(cfg, f"optiwarp_{force}", config)
         res = optiwarp(base, source, config=cfg, device=device)
         return res.warped, res.fwd, res.levels
@@ -463,12 +463,16 @@ def _score_group_baseline(
     store.add(BASELINE, COHORT, {}, [], seconds=0.0, split=pairs[0].split, scores=scores)
 
 
+# DKT and FreeSurfer codes run past 255 (2035, 14175); uint8 wrapped them to other labels.
+LABEL_DTYPE = torch.int16
+
+
 def _affine_only_labels(
     referee: Referee, labels: torch.Tensor, affine: torch.Tensor | None
 ) -> torch.Tensor:
     """The source segmentation on the base grid with no nonlinear warp."""
     zero = torch.zeros(referee.brain.shape, device=labels.device)
-    return referee.transport_labels_through(labels, (zero, zero, zero), affine).to(torch.uint8)
+    return referee.transport_labels_through(labels, (zero, zero, zero), affine).to(LABEL_DTYPE)
 
 
 class CohortVolumes:
@@ -878,7 +882,7 @@ def run_group_trial(
             if seg is not None and field is not None:
                 segs.append(
                     referee.transport_labels_through(seg, field, volumes.source_affine(pair)).to(
-                        torch.uint8
+                        LABEL_DTYPE
                     )
                 )
             one: dict[str, Any] = referee.score(warped, field, intensity)
@@ -1877,7 +1881,7 @@ def group_diagnostics(
         if seg is not None and field is not None:
             segs.append(
                 referee.transport_labels_through(seg, field, volumes.source_affine(pair)).to(
-                    torch.uint8
+                    LABEL_DTYPE
                 )
             )
             names.append(pair.name)
@@ -2302,7 +2306,7 @@ def diagnose_warped(
         seg, header = load_image(s.labels, device=device)
         if seg.ndim == 4:
             seg = seg[0]
-        segs.append(seg.round().to(torch.uint8))
+        segs.append(seg.round().to(LABEL_DTYPE))
         names.append(s.name)
         # No warp was fitted here, so there is no regularity to report. Left empty
         # rather than filled with a neutral-looking number: a blank reads as

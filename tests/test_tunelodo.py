@@ -202,3 +202,22 @@ def test_whole_study_runs_on_native_grids(tmp_path, monkeypatch):
         assert t.scores["dice"] == pytest.approx(base.scores["dice"]) and t.scores["dice"] < 0.2
     n = len(store.trials)
     assert cli.main(args) == 0 and len(TrialStore(store.path).trials) == n  # nothing refit
+
+
+def test_datasets_recipe_default_row_is_the_tools_own_metric():
+    # It forced lpa on formwarp, so "beats the default" compared against nobody's default.
+    from fastfuncstuff.processing.formwarp import SynConfig
+    from fastfuncstuff.processing.tunespec import BACKENDS, RECIPES, _metric_for
+
+    assert _metric_for(BACKENDS["formwarp"], RECIPES["datasets_T1"]) == SynConfig().metric
+
+
+def test_affine_only_labels_keep_codes_above_255():
+    # Mindboggle's 2035 wrapped to 243, and its affine-only Dice read 0.
+    from types import SimpleNamespace
+
+    from fastfuncstuff.processing.tunewarp import _affine_only_labels
+
+    lab = torch.full((4, 4, 4), 2035.0)
+    ref = SimpleNamespace(brain=lab, transport_labels_through=lambda seg, field, aff: seg)
+    assert _affine_only_labels(ref, lab, None).unique().tolist() == [2035]

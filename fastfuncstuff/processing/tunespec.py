@@ -599,6 +599,9 @@ class Recipe:
     # of the verdict -- a second reading of the jury's own evidence, or the
     # intensity panel kept alongside a label jury so the two can be compared later.
     report: tuple[str, ...] = ()
+    # Metric handed to formwarp/optiwarp when it is not ``optimize``. Without it a recipe
+    # whose affine cost is lpa forces lpa on them, and its "defaults" row is not theirs.
+    warp_metric: str = ""
     # Whether trials carry a segmentation on both sides. Gates the label metrics
     # out of every derived panel, because a run without one cannot score them.
     labels: bool = False
@@ -803,6 +806,7 @@ RECIPES: dict[str, Recipe] = {
         name="datasets_T1",
         describe="Several labelled cohorts, each warped within itself: what suits T1s in general",
         optimize="lpa",
+        warp_metric="cc",  # what both tools run by default
         evaluate_exclude=("mind", "mindssc"),
         contrast="same",
         pairing="paired",
@@ -1268,6 +1272,5 @@ def _metric_for(spec: BackendSpec, recipe: Recipe) -> str:
     """
     if spec.name == "qwarp":
         return qwarp_cost_for(recipe.optimize)
-    if recipe.optimize in ("lpa", "lpc"):
-        return recipe.optimize
-    return "cc"
+    metric = recipe.warp_metric or recipe.optimize
+    return metric if metric in ("lpa", "lpc") else "cc"
