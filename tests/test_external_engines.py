@@ -22,6 +22,12 @@ def needs(engine):
     return pytest.mark.skipif(ext.locate(engine) is None, reason=f"{engine} is not installed")
 
 
+def on_blobs(engines):
+    """Those that can align the synthetic head. SynthMorph looks for brain anatomy: 3.5 mm off
+    on the blobs, 1.2 mm on a brain, so it has its own tests below."""
+    return [e for e in engines if e != "synthmorph"]
+
+
 def oblique_affine(shift=(0.0, 0.0, 0.0)):
     a, b = np.deg2rad(20), np.deg2rad(-8)
     rx = np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
@@ -82,7 +88,9 @@ def test_motion_comes_back_as_the_matrices_that_made_it(engine, external_base, h
 
 
 @pytest.mark.slow  # 3dAllineate 19s, niimath 23s, fireants 11s on one thread
-@pytest.mark.parametrize("engine", [pytest.param(e, marks=needs(e)) for e in ext.LINEAR_ENGINES])
+@pytest.mark.parametrize(
+    "engine", [pytest.param(e, marks=needs(e)) for e in on_blobs(ext.LINEAR_ENGINES)]
+)
 def test_a_rigid_fit_across_two_grids_recovers_the_pose(engine, head):
     aff, saff = oblique_affine(), oblique_affine((4.0, -3.0, 2.0))
     want = afni_motion_to_dicom_matrix(np.array([2.0, -1.5, 1.0, 1.5, -2.0, 1.0]), aff, SHAPE)
@@ -93,7 +101,9 @@ def test_a_rigid_fit_across_two_grids_recovers_the_pose(engine, head):
 
 
 @pytest.mark.slow  # ants 18s, fireants 12s, 3dQwarp 4s on one thread
-@pytest.mark.parametrize("engine", [pytest.param(e, marks=needs(e)) for e in ext.WARP_ENGINES])
+@pytest.mark.parametrize(
+    "engine", [pytest.param(e, marks=needs(e)) for e in on_blobs(ext.WARP_ENGINES)]
+)
 def test_a_warp_is_read_back_in_our_layout(engine, head, tmp_path):
     from fastfuncstuff.cli.nwarp import main as nwarp
     from fastfuncstuff.processing.io import load_image
@@ -159,6 +169,63 @@ def test_a_synthmorph_warp_is_read_in_either_layout(shape, tmp_path):
     out = nib.Nifti1Image.from_filename(str(tmp_path / "w.nii"))
     np.testing.assert_allclose(np.asarray(out.dataobj), d * [-1, -1, 1], rtol=1e-6)
     np.testing.assert_allclose(out.affine, aff, atol=1e-5)
+
+
+@pytest.mark.slow  # 84s on one thread
+@needs("synthmorph")
+def test_synthmorph_recovers_the_pose_of_a_real_brain():
+    import nibabel as nib
+
+    from fastfuncstuff.site_config import MNI_TEMPLATE, find_afni_file
+
+    path = find_afni_file(MNI_TEMPLATE)
+    if path is None:
+        pytest.skip("no MNI template here")
+    t1 = np.asarray(nib.Nifti1Image.from_filename(str(path)).dataobj[..., 0], np.float32).squeeze()
+    # 3 mm voxels under a tilted header whose x axis runs the other way
+    brain = torch.nn.functional.interpolate(
+        torch.as_tensor(t1.T.copy())[None, None], size=(64, 76, 64), mode="trilinear"
+    )[0, 0].flip(2)
+    tilt = oblique_affine()[:3, :3]
+    aff = np.eye(4)
+    aff[:3, :3] = 3.0 * tilt / np.linalg.norm(tilt, axis=0)
+    aff[:3, 3] = -aff[:3, :3] @ [31.5, 37.5, 31.5]
+    saff = aff.copy()
+    saff[:3, 3] += [4.0, -3.0, 2.0]
+    pose = np.array([2.0, -1.5, 1.0, 1.5, -2.0, 1.0])
+    want = afni_motion_to_dicom_matrix(pose, aff, tuple(brain.shape))
+    source = moved(brain, want, aff, saff)
+    got = ext.estimate_linear("synthmorph", brain, source, aff, saff, threads=1, verb=0)
+    assert worst_mm(np.eye(4), want, aff) > 7
+    assert worst_mm(got, want, aff) < 2.0  # measured 1.23: its own precision, not ours
+
+
+def test_a_synthmorph_warp_lands_on_a_tilted_dataset(head, tmp_path, monkeypatch):
+    """The program replaced by one that reports a known shift of the images it was handed."""
+    import nibabel as nib
+
+    from fastfuncstuff.cli.nwarp import main as nwarp
+
+    aff = oblique_affine()
+
+    def fake(cmd, cwd, threads, verb=1):
+        base = nib.Nifti1Image.from_filename(str(cmd[-1]))
+        step = base.affine[:3, 1]  # one voxel along y, in the RAS mm of that image
+        field = np.broadcast_to(step.astype(np.float32), (*base.shape, 3))[:, :, :, None]
+        nib.save(nib.Nifti1Image(field, base.affine), str(cmd[cmd.index("-t") + 1]))
+        return ""
+
+    monkeypatch.setattr(ext, "run_program", fake)
+    monkeypatch.setattr(ext, "require", lambda e: "mri_synthmorph")
+    source = torch.roll(head, 1, 1)
+    ext.estimate_warp("synthmorph", head, source, aff, tmp_path / "w_WARP.nii", verb=0)
+    ext.write_plain(source, tmp_path / "s.nii", aff)
+    nwarp(["-nwarp", str(tmp_path / "w_WARP.nii"), "-source", str(tmp_path / "s.nii"), "-master",
+           str(tmp_path / "s.nii"), "-prefix", str(tmp_path / "o.nii"), "-interp", "linear",
+           "-device", "cpu", "-verb", "0"])  # fmt: skip
+    out = np.asarray(nib.Nifti1Image.from_filename(str(tmp_path / "o.nii")).dataobj).squeeze().T
+    inner = (slice(4, -4),) * 3
+    np.testing.assert_allclose(out[inner], head.numpy()[inner], atol=0.5)  # of ~600
 
 
 def test_a_program_that_fails_says_why(tmp_path):
