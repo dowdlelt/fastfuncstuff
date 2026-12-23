@@ -19,6 +19,8 @@ import torch
 from numba import prange
 from torch import Tensor
 
+from .prefiltered_interp import PREFILTERED, prefilter_bands, tap_polynomials
+
 # Python's division rules put a zero check, hence a branch that can raise, inside every
 # loop that divides, and LLVM will not vectorise those. NumPy's rules give inf/nan instead.
 njit = functools.partial(numba.njit, error_model="numpy")
@@ -3970,7 +3972,7 @@ def _poly_block(nt: int, lanes: int, nc: int):
             bx, by, bz = math.floor(x), math.floor(y), math.floor(z)
             fx, fy, fz = x - bx, y - by, z - bz
             ix, iy, iz = int(bx), int(by), int(bz)
-            if zero_outside and fx < 1e-4 and fy < 1e-4 and fz < 1e-4:  # on a node
+            if zero_outside == 1 and fx < 1e-4 and fy < 1e-4 and fz < 1e-4:  # on a node
                 out[p] = vol[iz * sz + iy * nx + ix]
                 continue
             tx = np.float32(2.0 * fx - 1.0)
@@ -4036,6 +4038,12 @@ def _spread_planes(src, sz, out):  # pragma: no cover - compiled
         out[k * sz : k * sz + ny * nx] = src[k].reshape(-1)
 
 
+def _friendly_stride(sz: int) -> int:
+    """``sz`` float32, with a gap added if that is within 256 bytes of a multiple of 4 KB."""
+    near = abs((sz + 512) % 1024 - 512) < 64
+    return sz + (400 - sz) % 1024 if near else sz
+
+
 def _cache_friendly_planes(vol: np.ndarray, n_points: int) -> tuple[np.ndarray, int]:
     """``(flat volume, samples from one plane to the next)``. A plane of a 64, 128, 256 or
     320 square grid is a whole number of 4 KB, so the ten planes under a wsinc5 patch
@@ -4043,13 +4051,80 @@ def _cache_friendly_planes(vol: np.ndarray, n_points: int) -> tuple[np.ndarray, 
     with a gap after each plane, unless too few points are wanted to repay it."""
     nz, ny, nx = vol.shape
     sz = ny * nx
-    off = (sz + 512) % 1024 - 512  # from the nearest multiple of 4 KB, in float32
-    if nz == 1 or abs(off) >= 64 or n_points < vol.size // 8:
+    gapped = _friendly_stride(sz)
+    if nz == 1 or gapped == sz or n_points < vol.size // 8:
         return vol.reshape(-1), sz
-    gapped = sz + (400 - sz) % 1024
     out = np.empty(gapped * nz, np.float32)
     _with_threads(_spread_planes, vol, gapped, out)
     return out, gapped
+
+
+@njit(inline="always")
+def _band_solve(buf, n, m, b):  # pragma: no cover - compiled
+    """``prefiltered_interp.prefilter_bands`` along the first axis of ``buf`` ``(n, m)``."""
+    for i in range(1, n):
+        q = i * m
+        b0, b1 = b[i, 0], b[i, 1]
+        if i == 1 or b1 == _f32(0):
+            for l in range(m):
+                buf[q + l] -= b0 * buf[q - m + l]
+        else:
+            for l in range(m):
+                buf[q + l] -= b0 * buf[q - m + l] + b1 * buf[q - 2 * m + l]
+    for i in range(n - 1, -1, -1):
+        q = i * m
+        b2, b3, b4 = b[i, 2], b[i, 3], b[i, 4]
+        if i == n - 1:
+            for l in range(m):
+                buf[q + l] = b4 * buf[q + l]
+        elif i == n - 2 or b3 == _f32(0):
+            for l in range(m):
+                buf[q + l] = b4 * buf[q + l] - b2 * buf[q + m + l]
+        else:
+            for l in range(m):
+                buf[q + l] = b4 * buf[q + l] - b2 * buf[q + m + l] - b3 * buf[q + 2 * m + l]
+
+
+@njit(parallel=True, cache=True)
+def _prefilter_kernel(src, sz, bz, by, bx, out):  # pragma: no cover - compiled
+    nz, ny, nx = src.shape
+    for k in prange(nz):  # ty: ignore[not-iterable]  # numba prange
+        # x: 32 rows side by side, since a sweep along a row cannot be vectorised
+        buf = np.empty(nx * _STRIP, np.float32)
+        plane = out[k * sz : k * sz + ny * nx]
+        for j0 in range(0, ny, _STRIP):
+            m = min(_STRIP, ny - j0)
+            buf[:] = _f32(0)
+            for l in range(m):
+                for i in range(nx):
+                    buf[i * _STRIP + l] = src[k, j0 + l, i]
+            _band_solve(buf, nx, _STRIP, bx)
+            for l in range(m):
+                q = (j0 + l) * nx
+                for i in range(nx):
+                    plane[q + i] = buf[i * _STRIP + l]
+        _band_solve(plane, ny, nx, by)
+    if nz == 1:
+        return
+    for j in prange(ny):  # ty: ignore[not-iterable]  # numba prange
+        buf = np.empty(nz * nx, np.float32)
+        for k in range(nz):
+            q = k * sz + j * nx
+            buf[k * nx : (k + 1) * nx] = out[q : q + nx]
+        _band_solve(buf, nz, nx, bz)
+        for k in range(nz):
+            q = k * sz + j * nx
+            out[q : q + nx] = buf[k * nx : (k + 1) * nx]
+
+
+def prefilter_cpu(vol: np.ndarray, name: str) -> tuple[np.ndarray, int]:
+    """float32 samples ``(nz, ny, nx)`` to coefficients, ``(flat, plane stride)`` laid out
+    as :func:`_cache_friendly_planes` would."""
+    nz, ny, nx = vol.shape
+    sz = _friendly_stride(ny * nx) if nz > 1 else ny * nx
+    out = np.empty(sz * nz, np.float32)
+    _with_threads(_prefilter_kernel, vol, sz, *(prefilter_bands(name, n) for n in vol.shape), out)
+    return out, sz
 
 
 @njit(cache=True)
@@ -4100,13 +4175,26 @@ def separable_resample_cpu(
     out = np.empty((src.shape[0], xs.shape[0]), dtype=src.dtype)
     irad, wrad, wcut, hamming = wsinc5
     pts = [t.detach().contiguous().numpy() for t in (xs, ys, zs)]
+    if kernel_name in PREFILTERED:
+        nt = tap_polynomials(kernel_name).shape[1]
+        coef = np.zeros((nt, _POLY_LANES[nt]), np.float32)
+        coef[:, :nt] = tap_polynomials(kernel_name)
+        for ch in range(src.shape[0]):
+            vol, plane = prefilter_cpu(src[ch], kernel_name)
+            # 2: a coefficient is not the sample, so no shortcut on the grid nodes
+            _with_threads(
+                _poly_resample_kernel, vol, *src.shape[1:], plane, *pts,
+                nt, coef.reshape(-1), 2 * zero_outside, out[ch],
+            )  # fmt: skip
+        res = torch.from_numpy(out)
+        return res if batched else res[0]
     if src.dtype == np.float32 and (kernel_name != "wsinc5" or (irad == 5 and wcut == 0.0)):
         nt, coef = _tap_polynomials(SEPARABLE_KERNEL_IDS[kernel_name], float(wrad), bool(hamming))
         for ch in range(src.shape[0]):
             vol, plane = _cache_friendly_planes(src[ch], xs.shape[0])
             _with_threads(
                 _poly_resample_kernel, vol, *src.shape[1:], plane, *pts,
-                nt, coef, zero_outside, out[ch],
+                nt, coef, int(zero_outside), out[ch],
             )  # fmt: skip
         res = torch.from_numpy(out)
         return res if batched else res[0]

@@ -28,6 +28,8 @@ from torch import Tensor
 
 from fastfuncstuff.utils import cpu_if_mps
 
+from .prefiltered_interp import PREFILTERED, prefilter, tap_weights
+
 try:
     from .interp_triton import separable_resample_3d_triton
 except Exception:  # pragma: no cover - Triton is optional and CUDA-only
@@ -370,7 +372,7 @@ def warp_image_wsinc5(
 # Selectable warp interpolation kernels, in increasing cost order. "linear" is
 # the fast grid_sample path; the rest are AFNI's separable Lagrange / windowed-
 # sinc interpolants (see _KERNELS below).
-WARP_INTERP_MODES = ("nearest", "linear", "cubic", "quintic", "heptic", "wsinc5")
+WARP_INTERP_MODES = ("nearest", "linear", "cubic", "quintic", "heptic", "wsinc5", *PREFILTERED)
 
 # Accept AFNI's "NN" spelling for nearest-neighbor.
 _INTERP_ALIASES = {"nn": "nearest"}
@@ -812,6 +814,9 @@ _KERNELS = {
     "cubic": (_cubic_kernel, 2, True),  # floor convention
     "quintic": (_quintic_kernel, 3, True),  # floor convention
     "heptic": (_heptic_kernel, 4, True),  # floor convention
+    # These read coefficients, not samples: prefiltered_interp.prefilter comes first
+    "omoms3": (functools.partial(tap_weights, "omoms3"), 2, True),
+    "omoms5": (functools.partial(tap_weights, "omoms5"), 3, True),
 }
 
 
@@ -1268,7 +1273,7 @@ def _separable_resample_3d(
             and only the gather+contract repeats per channel. Output gains the same
             leading ``C`` axis then.
         x_coords, y_coords, z_coords: output sample locations in index space.
-        kernel_name: one of "wsinc5", "cubic", "quintic", "heptic".
+        kernel_name: one of "wsinc5", "cubic", "quintic", "heptic", "omoms3", "omoms5".
 
     Returns:
         Resampled volume with same shape as coordinate arrays (a leading ``C`` axis
@@ -1305,6 +1310,7 @@ def _separable_resample_3d(
         and x_coords.numel() >= 65536
         and not needs_grad
         and default_wsinc
+        and kernel_name not in PREFILTERED
         and not _already_compiling()
         and os.environ.get("FFS_INTERP_NO_TRITON") != "1"
     ):
@@ -1358,6 +1364,9 @@ def _separable_resample_3d(
         return out.reshape((n_ch, *out_shape) if batched else out_shape)
 
     result = torch.zeros((n_ch, N) if batched else (N,), dtype=dtype, device=device)
+    samples = source
+    if kernel_name in PREFILTERED:
+        source = prefilter(source, kernel_name)
 
     # Per-point bases (cheap elementwise) for the OOB and grid-node masks below.
     if use_floor:
@@ -1400,7 +1409,7 @@ def _separable_resample_3d(
         tiny = torch.zeros_like(in_bounds)
     if bool(tiny.any()):
         ti = tiny.nonzero(as_tuple=True)[0]
-        node = source[
+        node = samples[
             ...,
             zb_all[ti].long().clamp(0, nz - 1),
             yb_all[ti].long().clamp(0, ny - 1),

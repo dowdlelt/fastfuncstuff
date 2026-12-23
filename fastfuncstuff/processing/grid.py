@@ -36,6 +36,7 @@ from .interp import (
     _separable_resample_3d,
     trilinear_interpolate_multi,
 )
+from .prefiltered_interp import PREFILTERED, prefilter_matrix
 
 # AFNI orientation letters name the side each axis *starts* from, so they are the
 # opposite of nibabel's axcodes (which name the side an axis points toward):
@@ -62,6 +63,8 @@ RMODES = {
     "quintic": "quintic",
     "heptic": "heptic",
     "wsinc5": "wsinc5",
+    "omoms3": "omoms3",
+    "omoms5": "omoms5",
 }
 
 
@@ -501,6 +504,8 @@ def _axis_matrix(kernel_name: str, step: float, start: float, n_in: int, n_out: 
     w = kernel_fn(x - base)
     idx = (base.long()[:, None] + torch.arange(-(half - 1), half + 1)).clamp(0, n_in - 1)
     m = torch.zeros(n_out, n_in, dtype=torch.float64).scatter_add_(1, idx, w)
+    if kernel_name in PREFILTERED:
+        m = m @ torch.from_numpy(prefilter_matrix(kernel_name, n_in))
     m[(x < -0.5) | (x > n_in - 0.5)] = 0.0
     return m
 
