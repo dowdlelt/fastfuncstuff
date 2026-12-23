@@ -31,6 +31,7 @@ from tqdm import tqdm
 
 from ..utils import full_fp32_matmul, get_device
 from .interp import (
+    _KERNELS,
     _separable_resample_3d,
     normalize_interp_mode,
     trilinear_interpolate,
@@ -1471,8 +1472,7 @@ def _apply_affine_chain_batched(
     M_grid = torch.from_numpy((np.linalg.inv(src_card) @ out_card).astype(np.float32)).to(device)
 
     onz, ony, onx = output_shape
-    # apply_affine_interp_batched supports linear/cubic/quintic/heptic/wsinc5.
-    interp_k = interp if interp in ("cubic", "quintic", "heptic", "wsinc5") else "linear"
+    interp_k = interp if interp in _KERNELS else "linear"
 
     def compose_at(t: int) -> Tensor:
         A_c = torch.eye(4, device=device)
