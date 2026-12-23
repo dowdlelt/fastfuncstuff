@@ -30,11 +30,11 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_dataviz": "1.0.0",
     "ffs_decompose": "2.0.0",  # 2.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_deconvolve": "2.0.0",  # 1.0.1: LORO -cv_metric corr/corr2/sse scored as COD; 2.0: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_denoise": "5.0.1",  # 5.0.1: -cv_blur stays on the device (30x on CUDA, 3x CPU). 5.0: -save_model_fit betas no longer bent by zero-padded nuisance columns (fit_glm orthogonalization), no duplicate global polynomials, padding not counted in the dof; -selection_spec, per-run -ortvec_run blocks unpadded. 4.0.4: stream single-trial PC scoring in voxel batches
+    "ffs_denoise": "5.0.2",  # 5.0.2: leave-one-run-out PC chunks follow one run, not the series (was 2x under with -clean_reference); 5.0.1: -cv_blur stays on the device (30x on CUDA, 3x CPU). 5.0: -save_model_fit betas no longer bent by zero-padded nuisance columns (fit_glm orthogonalization), no duplicate global polynomials, padding not counted in the dof; -selection_spec, per-run -ortvec_run blocks unpadded. 4.0.4: stream single-trial PC scoring in voxel batches
     "ffs_design_spec": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_dynaica": "1.0.1",  # 1.0.1: task-FC via the shared ffs_fc path; outputs named _taskfc_<A>_vs_<B>
     "ffs_fc": "1.1.2",  # 1.1.2: run-scoped nuisance assembled unpadded (identical cleaner). 1.1.1: guard nuisance SVD on long censored passbands. 1.1.0: -events task-weighted FC matrices & within-subject permutation contrasts
-    "ffs_fitbasis": "2.0.0",  # 2.0.0: fractional ridge rank fix
+    "ffs_fitbasis": "2.0.1",  # 2.0.1: ridge and LSS chunks sized from measured memory (ridge was up to 10x under); 2.0.0: fractional ridge rank fix
     "ffs_formwarp": "3.1.0",  # 3.1.0: voxel settings also take mm (-lpa_sigma 3mm, -shrink 8x4x2x1mm), plain numbers unchanged; 3.0.0: -automask reaches 4 mm past the brain edge (-automask_margin; 0 is the old mask), no change without -automask; 2.0.5: CPU sharp-kernel resampling ~4x faster (7th digit), CUDA smoothing 3x; 2.0.4: -noXdis/-noYdis/-noZdis hold for the inverse halves and the saved warp (they leaked under the compose rule); 2.0.3: help steers EPI-to-anat to ngf/mind, warns on -metric lpc (measured runaway); 2.0.2: support masks and SynConfig built by shared helpers (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: exclude nonpositive local variances from LNCC
     "ffs_gradients": "1.1.1",  # 1.1.1: streamed products bounded in memory; 1.1.0: within-subject connectopic & gradient permutation testing
     "ffs_group": "1.0.1",  # 1.0.1: fused cluster and ETAC nulls
@@ -68,15 +68,15 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_qwarp": "3.1.0",  # 3.1.0: -coverage (missing data ignored and cross-filled) and -flatten (local-mean brightness), both off by default; 3.0.4: config built by its own function (no number change); 3.0.3: CPU sharp-kernel resampling ~4x faster (7th digit); 3.0.2: fused GN no longer overflows shared memory on a 64-column tile over 4096+ voxels; 3.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 3.0.0: -allineate uses the 3.0 search
     "ffs_rbr": "1.0.0",
     "ffs_reml": "2.3.5",  # 2.3.5: a Mac GPU request runs on the CPU, 1.4-4x faster there and float64 (betas r=1.0); 2.3.4: 1 s less start-up on CUDA; 2.3.3: local and tSNR -blur_to 6x faster on CUDA, 8-10x on CPU. 2.3.2: -do_blur 4-6x faster on CPU. 2.3.1: -do_blur 3.5x faster on CUDA. 2.3: -blur_kernel afni (3dmerge's blur), -clustsim_recipe afni (3dClustSim's field). 2.2: design_rank in fit QC. 2.0: voxels constant in every run written as 0 even under -no_guard; 2.1: late events dropped with a warning; 2.1.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range); 2.1.2: O(T) semiseparable ARMA(1,1) whitener outside -afni_mode
-    "ffs_ridge": "4.0.1",  # 4.0.1: run-scoped nuisance assembled unpadded. 4.0.0: truncate numerical null directions in fractional ridge
+    "ffs_ridge": "4.0.2",  # 4.0.2: larger leave-one-run-out chunks: no per-fraction timeseries is held; 4.0.1: run-scoped nuisance assembled unpadded. 4.0.0: truncate numerical null directions in fractional ridge
     "ffs_single": "4.0.1",  # 4.0.1: bounded PC scoring in ffs_denoise
-    "ffs_segment": "2.1.0",  # 2.1: -tpm defaults to the configured one. 2.0: fused EM/PCG/warp prior (tissue maps r>=0.99993, warp <=0.0046 mm)
+    "ffs_segment": "2.1.1",  # 2.1.1: full-resolution pass sized from measured memory (was up to 2.9x under); 2.1: -tpm defaults to the configured one. 2.0: fused EM/PCG/warp prior (tissue maps r>=0.99993, warp <=0.0046 mm)
     "ffs_simulate": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_slicetime": "1.0.1",  # 1.0.1: detrend slope as a centred matvec (last-bit float32 change)
     "ffs_spatial_xcorr": "1.0.0",
     "ffs_micare": "1.0.0",  # 1.0.0: CUDA in full float32, not TF32: same components as tedana and the CPU (borderline ones flipped). 0.4: -engine tedana; -batch, -batch_jobs. 0.3: rejected.1D (rejected component time courses for the GLM). 0.2: robustica/melodic/infomax; FastICA in float64 where the device has it
     "ffs_synthbench": "1.4.1",  # 1.4.1: lengths in mm in a warp arm (-automask_margin) use the pair's voxel size, not 1 mm; 1.4: moco suite (distortion that travels with the head, false change left after correction), qwarp, *_mess presets (every nuisance mixed), blur, distortion and coverage in warps, -paired; 1.3: -distort, -dropout (EPI susceptibility distortion, scaled to the in-brain peak); 1.2: -contrast epi:f flattens the EPI tissue levels (real EPI means are flat); 1.1: head parents (_c1.._c6), -base_noise, -base_strip (generator 4); 1.0: brain mask never from a _seg label map (generator 2); 0.1: allineate and warp suites
-    "ffs_t2smap": "1.0.1",  # 1.0.1: all-timepoint loglin fit from the mean of logs (same math, E not E*T obs)
+    "ffs_t2smap": "1.0.2",  # 1.0.2: curvefit chunks sized from measured memory (was 3x under); 1.0.1: all-timepoint loglin fit from the mean of logs (same math, E not E*T obs)
     "ffs_tunewarp": "5.0.0",  # 5.0.0: datasets_T1 searches more optiwarp knobs (match_sigma, max_step, hs_iters, lk, gradient) on ladders narrowed by the first study; 4.0.0: optiwarp 5.0; 3.1.1: datasets_T1 runs the flow tools on their own default metric (cc), label codes above 255 survive; 3.1.0: several -cohort datasets, -search spread, leave-one-dataset-out (-lodo), HD95, sealed cohorts; the affine-only row reads native labels through the affine; 3.0.0: optiwarp 4.0 steps; 2.0.1: its CPU fits and sharp resampling are faster (allineate 5.7.1); 2.0.0: allineate 3.0 search
     "ffs_util_3dmath": "1.0.0",
     "ffs_util_autobox": "1.0.0",
@@ -113,14 +113,14 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_tproject": "2.0.1",  # 2.0.1: run-scoped nuisance assembled unpadded (identical output). 2.0: reject silent non-orthogonal nuisance SVD results. 1.1: -recipe afni (damped psinv parity); 1.1.1: SVD fallback
     "ffs_util_updatedof": "1.0.0",
     "ffs_util_warpqc": "1.0.0",
-    "ffs_varpart": "1.0.0",
+    "ffs_varpart": "1.0.1",  # 1.0.1: chunks sized from measured memory (was 7-9x under)
     "ffs_veinmask": "1.0.0",
     "ffs_viewer": "1.2.0",
     "ffs_xval_r2": "1.0.1",  # 1.0.1: LORO -metric corr/corr2 scored as COD
-    "ffs_z_blind_denoise": "1.0.1",  # 1.0.1: create -out folder before training
-    "ffs_z_complex_me": "1.1.0",  # 1.1.0: BIDS sidecar TE discovery, phase auto-scaling, automask, surface projection
+    "ffs_z_blind_denoise": "1.0.2",  # 1.0.2: batch sized from measured memory (was 200x under); a memory-bound run trains on smaller batches; 1.0.1: create -out folder before training
+    "ffs_z_complex_me": "1.1.1",  # 1.1.1: fit and unmixing chunks sized from measured memory (fit was 6-7x under); 1.1.0: BIDS sidecar TE discovery, phase auto-scaling, automask, surface projection
     "ffs_z_denoisatorial": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
-    "ffs_z_laminar_sbi": "1.1.0",
+    "ffs_z_laminar_sbi": "1.1.1",  # 1.1.1: column chunks sized from measured memory (was 29-79x under)
     "ffs_z_laminar_tdv": "1.0.0",
     "ffs_z_otalign": "1.0.0",
     "ffs_z_pathfinder": "3.0.0",  # 3.0: short-run noise PCs (ffs_denoise 4.0)

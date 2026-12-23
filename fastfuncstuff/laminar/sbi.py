@@ -45,7 +45,7 @@ from fastfuncstuff._compile import safe_compile
 from fastfuncstuff.laminar.forward import ForwardCache, build_cache, g_obs, rhs
 from fastfuncstuff.laminar.integrate import build_input, delay_bins, integrate, sample_indices
 from fastfuncstuff.laminar.params import P0, ModelSpec, zero_params
-from fastfuncstuff.memory import estimate_chunk_size
+from fastfuncstuff.memory import bytes_per_column_flow_posterior, estimate_chunk_size
 
 # ---------------------------------------------------------------------------
 # Prior & LBR-DCM Batched Simulator Bridge
@@ -1262,15 +1262,18 @@ def infer_columns(
     estimator.flow.eval()
 
     if chunk_size is None:
-        # Use centralized memory planner; scale effective regressors by n_samples * D
-        # so posterior sample tensors fit comfortably inside the safety factor.
         chunk_size = estimate_chunk_size(
             n_voxels=n_columns,
             n_timepoints=K * T,
             n_regressors=max(1, n_samples * estimator.prior.dim // 4),
             device=dev,
-            operation="glm",
             min_chunk_size=100,
+            bytes_per_item=bytes_per_column_flow_posterior(
+                n_samples,
+                estimator.flow.hidden_dim,
+                estimator.flow.context_dim,
+                estimator.prior.dim,
+            ),
         )
     chunk_size = max(1, min(int(chunk_size), n_columns))
 

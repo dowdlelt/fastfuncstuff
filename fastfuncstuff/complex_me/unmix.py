@@ -36,7 +36,7 @@ from fastfuncstuff.complex_me.physics import (
     fit_complex_me_parameters,
     normalize_tes_seconds,
 )
-from fastfuncstuff.memory import estimate_chunk_size
+from fastfuncstuff.memory import bytes_per_patch_complex_svd, estimate_chunk_size
 
 
 @dataclass
@@ -217,7 +217,7 @@ def denoise_complex_5d_nordic(
         n_timepoints=m * n,
         n_regressors=k_sv,
         device=dev,
-        operation="denoise",
+        bytes_per_item=bytes_per_patch_complex_svd(m, n),
         min_chunk_size=100,
         max_chunk_size=512,
         empty_cache=False,

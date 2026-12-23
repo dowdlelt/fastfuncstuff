@@ -1879,6 +1879,7 @@ def cross_validate_noise_pcs(
                 data_location="cpu",  # Data stays on CPU, chunks stream to GPU
                 streaming_stats=True,  # LORO uses streaming stats
                 verbose=verbose,
+                per_component_actuals=clean_reference,
             )
         else:
             # Split-half or other CV: Use new dynamic chunk estimator

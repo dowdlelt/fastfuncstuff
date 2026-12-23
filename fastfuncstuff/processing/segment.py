@@ -2696,10 +2696,16 @@ def segment_apply(
 
     n_vox = nz * ny * nx
     if chunk is None:
-        from ..memory import estimate_chunk_size
+        from ..memory import bytes_per_voxel_segment_apply, estimate_chunk_size
 
+        n_gauss = int(tissue_of.numel())
         chunk = estimate_chunk_size(
-            n_vox, 1, 2 * (tissue_of.numel() + n_tissue), device, operation="glm", use_double=True
+            n_vox,
+            1,
+            n_gauss,
+            device,
+            use_double=True,
+            bytes_per_item=bytes_per_voxel_segment_apply(n_chan, n_gauss, n_tissue),
         )
     chunk = max(1, min(chunk, n_vox))
 
