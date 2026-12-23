@@ -23,7 +23,7 @@ from .locomoco import LocomocoCheck
 from .melodic import MelodicCheck
 from .micare import MicareCheck
 from .moco import MocoCheck
-from .nordic import NordicCheck
+from .nordic import NordicCheck, NordicMagCheck
 from .nwarp import NwarpCheck
 from .outcount import OutcountCheck
 from .physio import PhysioCheck
@@ -51,6 +51,7 @@ CHECKS: dict[str, type[Check]] = {
         CrossrunCheck,
         CrossrunWarpCheck,
         NordicCheck,
+        NordicMagCheck,
         FcCheck,
         SegmentCheck,
         WarpPairCheck,

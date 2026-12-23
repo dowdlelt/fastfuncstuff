@@ -43,7 +43,7 @@ FAMILIES = {  # panel c, by kind of tool
     "Preprocessing and registration": ("moco", "slicetime", "blipflip", "crossrun", "allineate", "crossrun_warp", "nwarp",
                                        "warp_pair", "warp_mni", "locomoco"),
     "GLM and statistics": ("reml", "deconvolve", "fc", "group", "group_clustsim", "fwhm", "clustsim", "localacf", "tproject", "outcount"),
-    "Models, segmentation and denoising": ("pyrf", "melodic", "micare", "nordic", "glmsingle", "segment"),
+    "Models, segmentation and denoising": ("pyrf", "melodic", "micare", "nordic", "nordic_mag", "glmsingle", "segment"),
 }  # fmt: skip
 # Categorical slots in their validated order; at most eight tools a panel (FAMILIES)
 TOOL_COLORS = (

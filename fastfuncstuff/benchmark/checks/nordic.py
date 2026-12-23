@@ -16,12 +16,17 @@ Judges:
 MATLAB holds the complex series in double, about 16 bytes x voxels x volumes several times
 over. A run whose estimate exceeds MATLAB_MAX_GB fails the unit before MATLAB starts, so
 an overnight run under a MemoryMax cap is never killed whole.
+
+``nordic_mag`` is the same comparison without phase, which most shared data lacks: MATLAB's
+``magnitude_only`` (its phase argument must be given but is never opened) against
+``-magnitude-only``.
 """
 
 from __future__ import annotations
 
 import os
 import shlex
+from dataclasses import replace
 
 import numpy as np
 
@@ -97,6 +102,7 @@ class NordicCheck(Check):
         code=("fastfuncstuff.cli.nordic", "fastfuncstuff.benchmark.checks.nordic"),
     )  # fmt: skip
     timeout_s = 4 * 3600.0
+    magnitude_only = False
 
     def unit_inputs(self, files, index):
         mags = [f for f in files if not _is_phase(f)]
@@ -104,6 +110,8 @@ class NordicCheck(Check):
         echo = first.ent.get("echo", "1")
         phase = [f for f in files if _is_phase(f) and f.ent.get("echo", "1") == echo]
         rels = [first.rel] + [m.rel for m in index.matching(first, ".json")]
+        if self.magnitude_only:
+            return rels
         return rels + [p.rel for p in phase[:1]]
 
     def run(self, key, inputs, work, device):
@@ -114,9 +122,10 @@ class NordicCheck(Check):
             (r for r in imgs if "part-phase" in r or r.endswith("_phase.nii.gz")), None
         )
         mag_rel = next(r for r in imgs if r != phase_rel)
-        if phase_rel is None:
+        if phase_rel is None and not self.magnitude_only:
             raise ValueError("no phase image among the inputs")
-        mag, phase = inputs[mag_rel], inputs[phase_rel]
+        mag = inputs[mag_rel]
+        phase = None if self.magnitude_only else inputs[phase_rel]
         shape = nib.Nifti1Image.from_filename(str(mag)).shape
         if self.with_reference and matlab_gb(shape) > MATLAB_MAX_GB:
             raise ValueError(
@@ -138,8 +147,8 @@ class NordicCheck(Check):
             for side, extra in FFS_VARIANTS.items():
                 d = work / side
                 d.mkdir(exist_ok=True)
-                cmd = ["ffs_nordic", "-input-magn", str(mag), "-input-phase", str(phase),
-                       "-prefix", str(d / "nordic"), "-noise-volume-last", str(k),
+                source = ["-magnitude-only"] if phase is None else ["-input-phase", str(phase)]
+                cmd = ["ffs_nordic", "-input-magn", str(mag), *source, "-prefix", str(d / "nordic"), "-noise-volume-last", str(k),
                        "-save-gfactor-map", *extra, "-device", device]  # fmt: skip
                 t = timed_cached(cmd, d / "stamp.json", [d / "nordic.nii.gz"], work, log,
                                  timeout_s=self.timeout_s)  # fmt: skip
@@ -157,6 +166,8 @@ class NordicCheck(Check):
         ref.mkdir(exist_ok=True)
         ext = ".nii.gz" if str(mag).endswith(".gz") else ".nii"
         for name, src in (("mag", mag), ("phase", phase)):
+            if src is None:
+                continue
             dst = ref / f"{name}{ext}"
             dst.unlink(missing_ok=True)
             dst.symlink_to(src)
@@ -181,10 +192,16 @@ class NordicCheck(Check):
         if self.with_reference and toolbox is None:
             raise RuntimeError("no NIFTI_NORDIC toolbox: run ffs_util_config")
         arga = {**REF_ARGA, "noise_volume_last": k}
+        phase_arg, phase_sha = f"phase{ext}", ""
+        if phase is None:
+            arga["magnitude_only"] = 1
+            phase_arg = "unused"
+        else:
+            phase_sha = f" phase:{sha256(phase)}"
         script = (
             f"maxNumCompThreads({threads}); addpath(genpath('{toolbox}')); "
             + " ".join(f"ARGA.{a} = {v};" for a, v in arga.items())
-            + f" NIFTI_NORDIC('mag{ext_mag}', 'phase{ext}', 'nordic', ARGA);"
+            + f" NIFTI_NORDIC('mag{ext_mag}', '{phase_arg}', 'nordic', ARGA);"
         )
         out_ref, gf_ref = ref / "nordic.nii", ref / "gfactor_nordic.nii"
         matlab = matlab_exe()
@@ -194,7 +211,7 @@ class NordicCheck(Check):
         # 'mag.nii' inside one string, which the store's path hashing cannot see, so
         # their bytes go into the version or every unit would share one key.
         prov: dict = {}
-        version = f"NIFTI_NORDIC {toolbox} mag:{sha256(mag)} phase:{sha256(phase)}"
+        version = f"NIFTI_NORDIC {toolbox} mag:{sha256(mag)}{phase_sha}"
         t_ref = timed_ref(
             [matlab, "-batch", script], [out_ref, gf_ref], ref, log,
             version=version, threads=threads, provenance=prov, timeout_s=self.timeout_s,
@@ -245,3 +262,15 @@ class NordicCheck(Check):
         res.provenance["ffs"] = {"tool": "ffs_nordic", **ffs_version(), "device": device,
                                  "variants": {s: shlex.join(a) for s, a in FFS_VARIANTS.items()}}  # fmt: skip
         return res
+
+
+class NordicMagCheck(NordicCheck):
+    name = "nordic_mag"
+    description = "NORDIC without phase: ffs_nordic -magnitude-only vs MATLAB NIFTI_NORDIC"
+    needs = [["epi_2d"], ["epi_3d"]]
+    magnitude_only = True
+    report = replace(
+        NordicCheck.report,
+        summary="NORDIC on magnitude alone: ffs_nordic -magnitude-only (parity, default) "
+        "against MATLAB NIFTI_NORDIC with magnitude_only.",
+    )
