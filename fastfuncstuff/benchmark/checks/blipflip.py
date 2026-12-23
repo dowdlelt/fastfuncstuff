@@ -9,6 +9,10 @@ Judges:
 - consistency: after correction the two polarities should be the same image. Each tool's
   corrected up vs down (r, and RMS difference over mean intensity) against the uncorrected
   pair's, scored identically for both tools, so this judge can say which is better.
+- warp: the same, from each tool's displacement alone, put through one resampler that also
+  rescales brightness by the stretch. The delivered images cannot compare geometry across
+  tools: topup and blipflip rescale and 3dQwarp does not, and without it even topup's own
+  warp scores no better than no correction (0.64 against 0.64, ds003787, 2026-12-23).
 """
 
 from __future__ import annotations
@@ -75,6 +79,17 @@ def _r(a: np.ndarray, b: np.ndarray) -> float:
     return float((a * b).sum() / d) if d > 0 else float("nan")
 
 
+def pull_along_pe(img: np.ndarray, shift: np.ndarray, axis: int) -> np.ndarray:
+    """``img`` sampled ``shift`` voxels further along ``axis``, times the local stretch: the
+    signal a distorted voxel holds is spread over the tissue it came from."""
+    from scipy.ndimage import map_coordinates
+
+    at = np.indices(img.shape, dtype=np.float64)
+    at[axis] += shift
+    stretch = (1.0 + np.gradient(shift, axis=axis)).clip(0.0, None)
+    return map_coordinates(img, at, order=3, mode="nearest") * stretch
+
+
 def _is_phase_image(meta: dict, data: np.ndarray) -> bool:
     """Detect mislabelled phase images (e.g. ds001499 sub-CSI1 ses-16 run-03 fmap-epi,
     which carries Siemens wrapped phase [-4096, 4092] and ImageType ['ORIGINAL','PRIMARY','P','ND']
@@ -119,6 +134,10 @@ class BlipflipCheck(Check):
             Metric("consistency.updown_r_{tool}", "Corrected up vs down, r", better="higher",
                    note="The two corrected images should be one image; raw shows the start."),
             Metric("consistency.updown_nrms_{tool}", "Corrected up vs down, normalised RMS"),
+            Metric("warp.updown_r_{tool}", "Up vs down from each tool's warp alone, r",
+                   better="higher",
+                   note="Every warp through one resampler that rescales brightness by the "
+                   "stretch. Head motion the tool also fitted is not applied."),
             Metric("reference.field_r_workhard", "Field, r with topup's (default)",
                    better="higher"),
             Metric("reference.field_median_abs_diff_hz_workhard",
@@ -298,6 +317,19 @@ class BlipflipCheck(Check):
         if wh_unw.ndim == 4 and wh_unw.shape[-1] != 2 and wh_unw.shape[0] == 2:
             wh_unw = np.moveaxis(wh_unw, 0, -1)
         r_wh, nrms_wh = consistency(wh_unw)
+        pe_ax = {"i": 0, "j": 1, "k": 2}[pes[0][0]]
+        up_sign = -1.0 if pes[0].endswith("-") else 1.0
+
+        def warp_r(shift_up: np.ndarray, shift_down: np.ndarray) -> float:
+            a = pull_along_pe(raw[..., 0], shift_up, pe_ax)
+            return _r(a[mask], pull_along_pe(raw[..., 1], shift_down, pe_ax)[mask])
+
+        def field_r(field_hz: np.ndarray) -> float:  # topup's sign: along the PE polarity
+            shift = up_sign * readout * field_hz
+            return warp_r(shift, -shift)
+
+        warp = {"updown_r_raw": r_raw, "updown_r_ffs": field_r(ff_field),
+                "updown_r_ffs_workhard": field_r(wh_field)}  # fmt: skip
         cons: dict[str, float] = {
             "updown_r_raw": r_raw, "updown_r_ffs": r_ff,
             "updown_nrms_raw": nrms_raw, "updown_nrms_ffs": nrms_ff,
@@ -307,6 +339,7 @@ class BlipflipCheck(Check):
             r_tu, nrms_tu = consistency(tu_unw)
             cons["updown_r_topup"] = r_tu
             cons["updown_nrms_topup"] = nrms_tu
+            warp["updown_r_topup"] = field_r(tu_field)
             fdiff = (ff_field - tu_field)[mask]
             res.metrics["reference"] = {
                 "field_r": _r(ff_field[mask], tu_field[mask]),
@@ -332,6 +365,8 @@ class BlipflipCheck(Check):
             qw_unw = np.stack([load(qw_dir / "up_dc.nii.gz"), load(qw_dir / "down_dc.nii.gz")], -1)
             cons["updown_r_qwarp_pe"], cons["updown_nrms_qwarp_pe"] = consistency(qw_unw)
             qw_field = _pe_field_hz(qw_dir / "blip_warp_For_WARP.nii.gz", up, pes[0], readout)
+            qw_rev = _pe_field_hz(qw_dir / "blip_warp_Rev_WARP.nii.gz", up, pes[0], readout)
+            warp["updown_r_qwarp_pe"] = warp_r(qw_field * readout, qw_rev * readout)
             ref_m = res.metrics["reference"]
             if self.with_reference:
                 r_q = _r(qw_field[mask], tu_field[mask])
@@ -347,6 +382,7 @@ class BlipflipCheck(Check):
                                            "recipe": "afni_proc.py -blip_reverse_dset, "
                                            "-minpatch 7, PE axis only"}  # fmt: skip
         res.metrics["consistency"] = cons
+        res.metrics["warp"] = warp
 
         for p in (both, up, down, ffs / "dc_unwarped.nii.gz",
                   ffs / "dc_warp.nii.gz", ffs / "dc_invwarp.nii.gz",
