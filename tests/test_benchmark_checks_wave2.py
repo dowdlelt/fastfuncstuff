@@ -408,6 +408,24 @@ def test_deconvolve_design_gate_and_ffs_only(tmp_path, monkeypatch):
     assert [t[0] for t in res.timings] == ["ffs"]
     assert res.metrics["reference"]["n_conditions"] == 2.0
 
+    # 3dDeconvolve ignores OMP_NUM_THREADS: without -jobs the reference is timed on one core
+    monkeypatch.setenv("OMP_NUM_THREADS", "5")
+    monkeypatch.setattr(dec_mod, "afni_version", lambda _: "x")
+    chk.with_reference = True
+    seen = {}
+
+    def stop_at_reference(cmd, cwd, log, **kw):
+        if cmd[0] == "3dDeconvolve":
+            seen["jobs"] = cmd[cmd.index("-jobs") + 1]
+            raise RuntimeError("GOFORIT")
+        return fake_timed(cmd, cwd, log, **kw)
+
+    monkeypatch.setattr(dec_mod, "timed", stop_at_reference)
+    with pytest.raises(NotApplicableError):
+        chk.run({}, {"bold.nii.gz": bold, "bold.json": bjson, "good_events.tsv": ev_good},
+                tmp_path / "dec_ref", "cpu")  # fmt: skip
+    assert seen["jobs"] == "5"
+
 
 def test_group_plan_and_ffs_only_run(tmp_path, monkeypatch):
     from fastfuncstuff.benchmark.checks import group as grp_mod
