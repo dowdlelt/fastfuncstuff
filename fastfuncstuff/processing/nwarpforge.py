@@ -1002,6 +1002,17 @@ def prepare_warp_for_grid(
     return result
 
 
+def _matrix_of_displaced(
+    warp: NonlinearWarp, matrix: Tensor, grid_plan: VoxelGridPlan | None, displacement: bool
+) -> tuple[Tensor, ...] | None:
+    """:func:`compose_cpu.matrix_of_displaced`, unless the plan's points are not a grid."""
+    from .compose_cpu import matrix_of_displaced
+
+    if grid_plan is not None and grid_plan.points:
+        return None
+    return matrix_of_displaced((warp.xd, warp.yd, warp.zd), matrix, displacement)
+
+
 def compose_warp_then_matrix(
     warp: NonlinearWarp,
     matrix: Tensor,
@@ -1022,9 +1033,12 @@ def compose_warp_then_matrix(
     nz, ny, nx = warp.shape
     device = warp.xd.device
 
-    grid_plan = grid_plan or make_voxel_grid_plan(warp.shape, device)
-    if grid_plan.shape != warp.shape:
+    if grid_plan is not None and grid_plan.shape != warp.shape:
         raise ValueError("Grid plan shape does not match warp")
+    fused = _matrix_of_displaced(warp, matrix, grid_plan, displacement=True)
+    if fused is not None:
+        return NonlinearWarp(*fused, header_info=warp.header_info)
+    grid_plan = grid_plan or make_voxel_grid_plan(warp.shape, device)
     ii, jj, kk = grid_plan.ii, grid_plan.jj, grid_plan.kk
     coords = grid_plan.coords.clone()
     coords[0].add_(warp.xd.reshape(-1))
@@ -1415,14 +1429,13 @@ def apply_composed_warp_multi(
     plan = plan or make_warp_apply_plan(warp.shape, source_affine, output_affine, device)
     if plan.grid.shape != warp.shape or plan.grid.coords.device != _resolved_device(device):
         raise ValueError("Warp application plan does not match warp shape and device")
-    coords = plan.grid.coords.clone()
-    coords[0].add_(warp.xd.reshape(-1))
-    coords[1].add_(warp.yd.reshape(-1))
-    coords[2].add_(warp.zd.reshape(-1))
-    src_coords = plan.source_from_output @ coords
-    src_x = src_coords[0].reshape(nz, ny, nx)
-    src_y = src_coords[1].reshape(nz, ny, nx)
-    src_z = src_coords[2].reshape(nz, ny, nx)
+    src = _matrix_of_displaced(warp, plan.source_from_output, plan.grid, displacement=False)
+    if src is None:
+        coords = plan.grid.coords.clone()
+        coords[0].add_(warp.xd.reshape(-1))
+        coords[1].add_(warp.yd.reshape(-1))
+        coords[2].add_(warp.zd.reshape(-1))
+        src = (plan.source_from_output @ coords)[:3].reshape(3, nz, ny, nx).unbind(0)
 
     warped = warp_image_multi(
         sources,
@@ -1430,7 +1443,7 @@ def apply_composed_warp_multi(
         warp.yd,
         warp.zd,
         mode=interp,
-        sample_coords=(src_x, src_y, src_z),
+        sample_coords=src,
     )
     if no_neg:
         warped = [vol.clamp_min(0.0) for vol in warped]
@@ -1665,6 +1678,9 @@ def _output_to_source_voxel_coords(
         output_affine
     )
     M_t = torch.from_numpy(M.astype(np.float32)).to(device)
+    fused = _matrix_of_displaced(warp, M_t, grid_plan, displacement=False)
+    if fused is not None:
+        return fused[0], fused[1], fused[2]
     coords = grid_plan.coords.clone()
     coords[0].add_(warp.xd.reshape(-1))
     coords[1].add_(warp.yd.reshape(-1))
