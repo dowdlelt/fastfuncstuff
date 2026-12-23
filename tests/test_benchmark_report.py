@@ -705,3 +705,21 @@ def test_run_on_a_rebased_commit_is_not_unknown_code(monkeypatch):
     finally:
         report.contains.cache_clear()
         report.code_changed.cache_clear()
+
+
+def test_reference_times_taken_on_one_core_are_left_out():
+    """3dDeconvolve ran without -jobs until 12-23: its old times would flatter ffs."""
+    import pandas as pd
+
+    from fastfuncstuff.benchmark.report import fair_timings
+
+    tim = pd.DataFrame(
+        {
+            "side": ["ref", "ref", "ffs", "ref_x"],
+            "seconds": [90.0, 20.0, 5.0, 7.0],
+            "protocol": [None, "gz-after-clock jobs", None, None],
+        }
+    )
+    kept = fair_timings(tim, (("ref", "jobs"),))
+    assert sorted(kept.seconds) == [5.0, 7.0, 20.0]
+    assert len(fair_timings(tim, ())) == 4

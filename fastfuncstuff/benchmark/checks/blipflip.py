@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -56,6 +58,20 @@ def qwarp_args(pe: str) -> list[str]:
     """3dQwarp's x, y, z are the dataset's own axes in storage order, as BIDS i, j, k are."""
     keep = {"i": "X", "j": "Y", "k": "Z", "x": "X", "y": "Y", "z": "Z"}[pe[0]]
     return [*QWARP_ARGS, *(f"-no{a}dis" for a in "XYZ" if a != keep)]
+
+
+@cache
+def _topup_help() -> str:
+    try:
+        r = subprocess.run(["topup", "--help"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout + r.stderr
+
+
+def topup_threads(threads: int) -> list[str]:
+    """topup runs on one core unless told otherwise; FSL before 6.0.6 has no such flag."""
+    return [f"--nthr={threads}"] if "--nthr" in _topup_help() else []
 
 
 def _pe_vector(pe: str) -> list[int]:
@@ -149,6 +165,7 @@ class BlipflipCheck(Check):
                    better="higher"),
         ),
         speedup=(("ffs_workhard", "ref"), ("ffs", "ref"), ("ffs_workhard", "ref_qwarp_pe")),
+        timing_marks=(("ref", "nthr"),),  # one core before 12-23
         code=("fastfuncstuff.cli.blipflip", "fastfuncstuff.benchmark.checks.blipflip"),
         judged=(
             ("consistency.updown_nrms_{tool}", "ffs_workhard", "topup", 0.005),
@@ -269,6 +286,7 @@ class BlipflipCheck(Check):
         if self.with_reference:
             t_ref = timed(
                 ["topup", f"--imain={both}", f"--datain={acqp}", f"--config={TOPUP_CONFIG}",
+                 *topup_threads(threads),
                  f"--out={ref / 'tu'}", f"--fout={ref / 'field'}", f"--iout={ref / 'unwarped'}"],
                 work, log, timeout_s=self.timeout_s,
             )  # fmt: skip

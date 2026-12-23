@@ -557,7 +557,9 @@ def _run_units(
                     side += WARM
                 from .refstore import UNZIPPED
 
-                wl.record_timing(u["id"], side, dev, sec, thr, UNZIPPED)
+                mark = dict(spec.timing_marks).get(side) if spec is not None else None
+                proto = f"{UNZIPPED} {mark}" if mark else UNZIPPED
+                wl.record_timing(u["id"], side, dev, sec, thr, proto)
             for path, retention in res.artifacts:
                 wl.record_artifact(u["id"], path, retention)
             # What the judges read, kept for a rescore. A check's own word wins: an input

@@ -97,8 +97,10 @@ def _read_db(path: Path, check: str, host: str) -> tuple[pd.DataFrame, pd.DataFr
         met = pd.read_sql(
             q.format(cols="judge || '.' || metric AS key, value", t="metrics"), db, params=(check,)
         )
+        has_proto = any(r[1] == "protocol" for r in db.execute("PRAGMA table_info(timings)"))
+        proto = "protocol" if has_proto else "NULL AS protocol"
         tim = pd.read_sql(
-            q.format(cols="side, device, seconds, threads, recorded_at", t="timings"),
+            q.format(cols=f"side, device, seconds, threads, recorded_at, {proto}", t="timings"),
             db,
             params=(check,),
         )
@@ -388,6 +390,15 @@ def _carry_split_units(
     return runs, tims
 
 
+def fair_timings(tim: pd.DataFrame, marks: tuple[tuple[str, str], ...]) -> pd.DataFrame:
+    """Drop times of a marked side recorded without its mark (``ReportSpec.timing_marks``)."""
+    for side, mark in marks:
+        if not tim.empty:
+            has = tim.protocol.fillna("").astype(str).str.split().map(lambda w, m=mark: m in w)
+            tim = tim[(tim.side != side) | has]
+    return tim
+
+
 def newest_timings(tim: pd.DataFrame) -> pd.DataFrame:
     """One time per machine, unit, side and device: the newest. Each host set is a host of
     its own, so without this a rerun is drawn beside the run it replaced. The rows take the
@@ -416,6 +427,7 @@ def load_check(
     since: str | None = None,
     stale_scope: str = "imports",
     since_device: tuple[tuple[str, str], ...] = (),
+    timing_marks: tuple[tuple[str, str], ...] = (),
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """(all runs wide, one row per unit (latest run), timings long over the runs kept).
 
@@ -453,7 +465,7 @@ def load_check(
     if not runs:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     allruns = pd.concat(runs, ignore_index=True).copy()
-    tim = pd.concat(tims, ignore_index=True)
+    tim = fair_timings(pd.concat(tims, ignore_index=True), timing_marks)
     if "run.sides" not in allruns:
         allruns = allruns.assign(**{"run.sides": None})
     # Stale: the run's tool code differs from the newest code any run used (commit date
@@ -1916,6 +1928,7 @@ def build_section(
         spec.since,
         stale_scope,
         since_device=spec.since_device,
+        timing_marks=spec.timing_marks,
     )
     if df.empty:
         return None

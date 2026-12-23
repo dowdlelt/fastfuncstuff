@@ -58,6 +58,10 @@ class ReportSpec:
     # a judge neither optimises (labels, tissue contrast), tallied better/tied/worse by
     # ``work -paper``; the direction is the metric's ``better``, |difference| <= tie ties.
     judged: tuple[tuple[str, str, str, float], ...] = ()
+    # (reference timing side, mark): times of that side count only when recorded with the
+    # mark, for a reference that used to run on one core because its own threads flag was
+    # not passed. Its accuracy stays; its old times would flatter ffs.
+    timing_marks: tuple[tuple[str, str], ...] = ()
     # Shown as distributions by ``work -paper``, never graded: (metric key, ffs tool,
     # reference tool). With {tool} in the key the paired difference ffs - reference is drawn;
     # a key without it already compares the two and is drawn as it is (tools left "").

@@ -112,6 +112,7 @@ class DeconvolveCheck(Check):
                    better="lower", line=0.01, line_label="1%", headline=True),
         ),
         speedup=(("ffs", "ref"),),
+        timing_marks=(("ref", "jobs"),),  # one core before 12-23: 3dDeconvolve ignores OMP
         difficulty=("reference.n_regressors", "TENT regressors"),
         code=("fastfuncstuff.cli.deconvolve", "fastfuncstuff.design.matrices", "fastfuncstuff.benchmark.checks.deconvolve"),
     )  # fmt: skip
@@ -186,7 +187,7 @@ class DeconvolveCheck(Check):
                     [
                         "3dDeconvolve", "-overwrite", "-force_TR", f"{tr_f:g}",
                         "-input", str(image), "-mask", str(mask), "-polort", str(design.polort),
-                        "-float", "-noFDR", *stim_args, *iresp_args,
+                        "-float", "-noFDR", "-jobs", str(threads), *stim_args, *iresp_args,
                         "-bucket", str(ref_dir / "stats.nii.gz"),
                     ],
                     work, log, timeout_s=self.timeout_s,
