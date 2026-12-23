@@ -45,8 +45,7 @@ from fastfuncstuff.cli_utils import (
     spinner,
 )
 from fastfuncstuff.processing.affine import (
-    apply_affine,
-    apply_affine_wsinc5,
+    apply_affine_interp,
     dicom_matrix_to_voxel,
     grid_from_dxyz,
     load_matrix_1D,
@@ -110,10 +109,7 @@ def _resample(
     no_neg: bool = False,
 ) -> torch.Tensor:
     """Pull-resample a source volume through ``matrix`` onto ``out_shape`` (final interp)."""
-    if final_interp == "wsinc5":
-        warped = apply_affine_wsinc5(source_vol, matrix, out_shape)
-    else:
-        warped = apply_affine(source_vol, matrix, out_shape, zero_outside=True)
+    warped = apply_affine_interp(source_vol, matrix, final_interp, out_shape, zero_outside=True)
     return warped.clamp_min(0.0) if no_neg else warped
 
 
