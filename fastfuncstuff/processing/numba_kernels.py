@@ -12,6 +12,7 @@ import functools
 import math
 import platform
 
+import llvmlite.binding
 import numba
 import numpy as np
 import torch
@@ -3637,209 +3638,269 @@ def _contract_point(src, p, yb, zb, lo, wx, wy, wz, ix, x0, nt, out):
         out[ch, p] = acc
 
 
-def _patch_sum(nt: int, lanes: int):
-    """Compiled ``sum_tuv wz[t] wy[u] wx[v] vol[base + zo[t] + yo[u] + v]`` over an ``nt``**3
-    patch, ``lanes`` samples of a row at a time (``wx`` zero-padded to ``lanes``; the rows
-    must be readable that far).
+def _point_sum(nt: int, lanes: int, nc: int, strided: bool, folded: bool = False):
+    """Compiled ``sum_tuv wz[t] wy[u] wx[v] vol[row(t, u) + v]`` over an ``nt``**3 patch, its
+    3 ``nt`` weights evaluated on the way as polynomials in ``tx, ty, tz``.
 
-    Vector IR because no spelling of the loop made LLVM keep the partial sums in registers:
-    slices cost more than their taps, and indexing left it at half this speed."""
+    ``coef`` is ``(nc, lanes)`` flattened, lowest power first, one lane per tap and zeros
+    past ``nt``. ``row(t, u)`` is ``base + t sz + u sy`` when ``strided``, else
+    ``base + zo[t] + yo[u]``. ``folded``: ``tx`` is an array of ``lanes`` x weights instead.
+    Rows must be readable for ``lanes`` samples.
+
+    Vector IR because no spelling of the loop made LLVM keep the partial sums in registers.
+    The weights stay in registers too: evaluated beforehand and copied in per point they
+    cost as much as the 1000 taps of a wsinc5 sum."""
     import llvmlite.ir as ir
     from numba import types
     from numba.extending import intrinsic
 
     flags = ("contract", "reassoc", "nsz")
-    i32, i64 = ir.IntType(32), ir.IntType(64)
-    vec = ir.VectorType(ir.FloatType(), lanes)
+    f32, i32, i64 = ir.FloatType(), ir.IntType(32), ir.IntType(64)
+    vec = ir.VectorType(f32, lanes)
+    und = ir.Constant(vec, ir.Undefined)
 
     @intrinsic
-    def patch_sum(typingctx, vol, base, yo, zo, wy, wz, wx):
+    def point_sum(typingctx, vol, base, sy, sz, coef, tx, ty, tz):
         def codegen(context, b, sig, args):
             def data(k):
                 return context.make_array(sig.args[k])(context, b, args[k]).data
 
-            def at(ptr, k):
-                return b.load(b.gep(ptr, [ir.Constant(i64, k)]))
-
-            def splat(x):
-                und = ir.Constant(vec, ir.Undefined)
-                one = b.insert_element(und, x, ir.Constant(i32, 0))
-                return b.shuffle_vector(
-                    one, und, ir.Constant(ir.VectorType(i32, lanes), [0] * lanes)
-                )
+            def lane(v, k):
+                return b.shuffle_vector(v, und, ir.Constant(ir.VectorType(i32, lanes), [k] * lanes))
 
             def row(ptr):
                 return b.load(b.bitcast(ptr, vec.as_pointer()), align=4)
 
-            def add(x, y):
-                return y if x is None else b.fadd(x, y, flags=flags)
+            def fma(x, y, z):
+                xy = b.fmul(x, y, flags=flags)
+                return xy if z is None else b.fadd(xy, z, flags=flags)
 
-            vol_, yo_, zo_, wy_, wz_, wx_ = (data(k) for k in (0, 2, 3, 4, 5, 6))
-            y_off = [at(yo_, k) for k in range(nt)]
-            y_w = [splat(at(wy_, k)) for k in range(nt)]
+            def offsets(k):
+                if strided:
+                    return [b.mul(args[k], ir.Constant(i64, u)) for u in range(nt)]
+                ptr = data(k)
+                return [b.load(b.gep(ptr, [ir.Constant(i64, u)])) for u in range(nt)]
+
+            vol_, coef_ = data(0), data(4)
+            powers = [row(b.gep(coef_, [ir.Constant(i64, k * lanes)])) for k in range(nc)]
+
+            def weights(x):
+                x = lane(b.insert_element(und, x, ir.Constant(i32, 0)), 0)
+                r = powers[-1]
+                for c in reversed(powers[:-1]):
+                    r = fma(r, x, c)
+                return r
+
+            wx = row(data(5)) if folded else weights(args[5])
+            wy, wz = weights(args[6]), weights(args[7])
+            yo, zo = offsets(2), offsets(3)
             acc = None
             for t in range(nt):
-                plane = b.gep(vol_, [b.add(args[1], at(zo_, t))])
+                plane = b.gep(vol_, [b.add(args[1], zo[t])])
                 part = None
                 for u in range(nt):
-                    part = add(part, b.fmul(row(b.gep(plane, [y_off[u]])), y_w[u], flags=flags))
-                acc = add(acc, b.fmul(part, splat(at(wz_, t)), flags=flags))
-            r, n = b.fmul(acc, row(wx_), flags=flags), lanes
-            while n > 1:
-                n //= 2
-                und, half = ir.Constant(r.type, ir.Undefined), ir.VectorType(i32, n)
-                lo = b.shuffle_vector(r, und, ir.Constant(half, list(range(n))))
-                hi = b.shuffle_vector(r, und, ir.Constant(half, list(range(n, 2 * n))))
-                r = b.fadd(lo, hi, flags=flags)
-            return b.extract_element(r, ir.Constant(i32, 0))
+                    part = fma(row(b.gep(plane, [yo[u]])), lane(wy, u), part)
+                acc = fma(part, lane(wz, t), acc)
+            name = f"llvm.vector.reduce.fadd.v{lanes}f32"
+            fn = b.module.globals.get(name) or ir.Function(
+                b.module, ir.FunctionType(f32, [f32, vec]), name
+            )
+            r = fma(acc, wx, None)
+            return b.call(fn, [ir.Constant(f32, 0.0), r], fastmath=flags)
 
-        return types.float32(vol, types.int64, yo, zo, wy, wz, wx), codegen
+        off = types.int64 if strided else sy
+        return types.float32(
+            vol,
+            types.int64,
+            off,
+            off,
+            coef,
+            tx if folded else types.float32,
+            types.float32,
+            types.float32,
+        ), codegen
 
-    return patch_sum
+    return point_sum
 
 
-_patch_sum_4 = _patch_sum(4, 4)
-_patch_sum_6 = _patch_sum(6, 8)
-_patch_sum_8 = _patch_sum(8, 8)
-_patch_sum_10 = _patch_sum(10, 16)
-_PATCH_PAD = 5, 16  # samples a patch row may read before / after the image
+def _poly_block(nt: int, lanes: int, nc: int):
+    """Resample points ``p0 .. p1`` with an ``nt``-tap kernel. One loop per tap count, with
+    the point inlined: choosing the kernel per point cost 13 ns, three cubic sums."""
+    inside, listed = _point_sum(nt, lanes, nc, True), _point_sum(nt, lanes, nc, False)
+    folded = _point_sum(nt, lanes, nc, False, folded=True)
+    lo = 1 - nt // 2
 
-# Taylor coefficients in x**2 of cos(x) for |x| <= pi/2, and of cos(x), sin(x)/x for |x| <= 0.63:
-# exact to float64 there, and unlike the libm calls they vectorise.
-_COS_HALF_PI = (
-    1.0,
-    -0.5,
-    0.041666666666666664,
-    -0.001388888888888889,
-    2.48015873015873e-05,
-    -2.755731922398589e-07,
-    2.08767569878681e-09,
-    -1.1470745597729725e-11,
-    4.779477332387385e-14,
-    -1.5619206968586225e-16,
+    @njit(inline="always")
+    def border(
+        vol, nz, ny, nx, sz, x0, y0, z0, coef, tx, ty, tz, yo, zo, w, wf, patch
+    ):  # pragma: no cover - compiled
+        for j in range(nt):
+            yo[j] = min(max(y0 + j, 0), ny - 1) * nx
+            zo[j] = min(max(z0 + j, 0), nz - 1) * sz
+        if x0 >= 0 and x0 + lanes <= nx:
+            return listed(vol, x0, yo, zo, coef, tx, ty, tz)
+        if nx >= lanes:
+            # Every row clamps alike in x: move the window inside and give the edge voxel
+            # the weights of the taps beyond it. Copying the patch out costs 3x the sum.
+            for v in range(lanes):
+                w[v] = coef[(nc - 1) * lanes + v]
+                wf[v] = 0.0
+            for k in range(nc - 2, -1, -1):
+                for v in range(lanes):
+                    w[v] = w[v] * tx + coef[k * lanes + v]
+            s = min(max(x0, 0), nx - lanes)
+            for v in range(nt):
+                wf[min(max(x0 + v, 0), nx - 1) - s] += w[v]
+            return folded(vol, s, yo, zo, coef, wf, ty, tz)
+        for t in range(nt):
+            for u in range(nt):
+                row = zo[t] + yo[u]
+                q = (t * nt + u) * lanes
+                for v in range(nt):
+                    patch[q + v] = vol[row + min(max(x0 + v, 0), nx - 1)]
+        return inside(patch, 0, lanes, nt * lanes, coef, tx, ty, tz)
+
+    @njit
+    def block(
+        p0, p1, vol, nz, ny, nx, sz, xs, ys, zs, coef, zero_outside, out
+    ):  # pragma: no cover - compiled
+        yo = np.empty(nt, np.int64)
+        zo = np.empty(nt, np.int64)
+        w = np.empty(lanes, np.float32)
+        wf = np.empty(lanes, np.float32)
+        patch = np.zeros(nt * nt * lanes, np.float32)
+        for p in range(p0, p1):
+            x, y, z = xs[p], ys[p], zs[p]
+            if zero_outside and not (
+                -0.5 <= x <= nx - 0.5 and -0.5 <= y <= ny - 0.5 and -0.5 <= z <= nz - 0.5
+            ):
+                out[p] = 0.0
+                continue
+            bx, by, bz = math.floor(x), math.floor(y), math.floor(z)
+            fx, fy, fz = x - bx, y - by, z - bz
+            ix, iy, iz = int(bx), int(by), int(bz)
+            if zero_outside and fx < 1e-4 and fy < 1e-4 and fz < 1e-4:  # on a node
+                out[p] = vol[iz * sz + iy * nx + ix]
+                continue
+            tx = np.float32(2.0 * fx - 1.0)
+            ty = np.float32(2.0 * fy - 1.0)
+            tz = np.float32(2.0 * fz - 1.0)
+            x0, y0, z0 = ix + lo, iy + lo, iz + lo
+            if (
+                x0 >= 0 and x0 + lanes <= nx and y0 >= 0 and y0 + nt <= ny
+                and z0 >= 0 and z0 + nt <= nz
+            ):  # fmt: skip
+                out[p] = inside(vol, x0 + y0 * nx + z0 * sz, nx, sz, coef, tx, ty, tz)
+            else:
+                out[p] = border(
+                    vol, nz, ny, nx, sz, x0, y0, z0, coef, tx, ty, tz, yo, zo, w, wf, patch
+                )
+
+    return block
+
+
+# taps -> lanes: ten taps in three NEON registers (four cost 15% more) or an AVX2 one and a
+# half; one register where AVX-512 has sixteen
+_POLY_LANES = {
+    4: 4,
+    6: 8,
+    8: 8,
+    10: 16 if llvmlite.binding.get_host_cpu_features().get("avx512f") else 12,
+}
+_POLY_DEGREE = {4: 3, 6: 5, 8: 7, 10: 11}
+_poly_block_4, _poly_block_6, _poly_block_8, _poly_block_10 = (
+    _poly_block(nt, _POLY_LANES[nt], _POLY_DEGREE[nt] + 1) for nt in (4, 6, 8, 10)
 )
-_COS_SMALL = (
-    1.0,
-    -0.5,
-    0.041666666666666664,
-    -0.001388888888888889,
-    2.48015873015873e-05,
-    -2.755731922398589e-07,
-    2.08767569878681e-09,
-    -1.1470745597729725e-11,
-)
-_SINC_SMALL = (
-    1.0,
-    -0.16666666666666666,
-    0.008333333333333333,
-    -0.0001984126984126984,
-    2.7557319223985893e-06,
-    -2.505210838544172e-08,
-    1.6059043836821613e-10,
-    -7.647163731819816e-13,
-)
-
-
-@njit(inline="always")
-def _even_poly(c, x2):  # pragma: no cover - compiled
-    r = c[-1]
-    for k in range(len(c) - 2, -1, -1):
-        r = r * x2 + c[k]
-    return r
-
-
-@njit(fastmath=True)
-def _wsinc5_block(f, wrad, hamming, ck, sk, W, tmp):  # pragma: no cover - compiled
-    """``_separable_taps``' ten wsinc5 weights for a block of fractions, tap-major."""
-    n = f.shape[0]
-    for i in range(n):
-        t = math.pi * (f[i] - 0.5)
-        a = math.pi * f[i] / wrad
-        tmp[0, i] = _even_poly(_COS_HALF_PI, t * t)  # sin(pi f)
-        tmp[1, i] = _even_poly(_COS_SMALL, a * a)
-        tmp[2, i] = a * _even_poly(_SINC_SMALL, a * a)
-        tmp[3, i] = 0.0
-    for j in range(10):
-        k = j - 4
-        sign = -1.0 if k & 1 else 1.0
-        cj, sj = ck[j], sk[j]
-        for i in range(n):
-            u = f[i] - k
-            c = tmp[1, i] * cj + tmp[2, i] * sj
-            win = 0.53836 + 0.46164 * c if hamming else _wsinc_window(c)
-            q = sign * tmp[0, i] * win / (math.pi * u) if abs(u) >= 1e-7 else 1.0
-            W[j, i] = q
-            tmp[3, i] += q
-    for j in range(10):
-        for i in range(n):
-            W[j, i] /= tmp[3, i]
 
 
 @njit(parallel=True, cache=True)
-def _patch_resample_kernel(
-    vol, nz, ny, nxp, xs, ys, zs, kid, wrad, hamming, ck, sk, out
+def _poly_resample_kernel(
+    vol, nz, ny, nx, sz, xs, ys, zs, nt, coef, zero_outside, out
 ):  # pragma: no cover - compiled
     npt = xs.shape[0]
-    blk = 512
-    nt = 10 if kid == 0 else 2 + 2 * kid
-    lo = 1 - nt // 2
-    for bi in prange((npt + blk - 1) // blk):  # ty: ignore[not-iterable]  # numba prange
-        p0 = bi * blk
-        m = min(npt, p0 + blk) - p0
-        f = np.empty(blk)
-        tmp = np.empty((4, blk))
-        w1 = np.empty(42)
-        W = np.empty((3, 10, blk))
-        B = np.empty((3, blk), np.int64)
-        for a in range(3):
-            pts = xs if a == 0 else ys if a == 1 else zs
-            for i in range(m):
-                b = math.floor(pts[p0 + i])
-                B[a, i] = int(b)
-                f[i] = pts[p0 + i] - b
-            if kid == 0:
-                _wsinc5_block(f[:m], wrad, hamming, ck, sk, W[a], tmp)
-            else:
-                for i in range(m):
-                    _separable_taps(f[i], kid, 5, wrad, 0.0, False, ck, sk, w1)
-                    for j in range(nt):
-                        W[a, j, i] = w1[j]
-        wx = np.zeros(16, np.float32)
-        wy = np.zeros(10, np.float32)
-        wz = np.zeros(10, np.float32)
-        yo = np.empty(10, np.int64)
-        zo = np.empty(10, np.int64)
-        for i in range(m):
-            for j in range(nt):
-                wx[j] = W[0, j, i]
-                wy[j] = W[1, j, i]
-                wz[j] = W[2, j, i]
-                yo[j] = min(max(B[1, i] + lo + j, 0), ny - 1) * nxp
-                zo[j] = min(max(B[2, i] + lo + j, 0), nz - 1) * ny * nxp
-            base = min(max(B[0, i] + lo + _PATCH_PAD[0], 0), nxp - 16)
-            if nt == 10:
-                out[p0 + i] = _patch_sum_10(vol, base, yo, zo, wy, wz, wx)
-            elif nt == 8:
-                out[p0 + i] = _patch_sum_8(vol, base, yo, zo, wy, wz, wx)
-            elif nt == 6:
-                out[p0 + i] = _patch_sum_6(vol, base, yo, zo, wy, wz, wx)
-            else:
-                out[p0 + i] = _patch_sum_4(vol, base, yo, zo, wy, wz, wx)
+    blk = 2048
+    nb = (npt + blk - 1) // blk
+    # Deal the blocks out in strides: points outside the volume cost nothing and come in
+    # runs, so contiguous shares would leave some threads idle.
+    step = max(1, int(nb * 0.381966))
+    while math.gcd(step, nb) != 1:
+        step += 1
+    for bi in prange(nb):  # ty: ignore[not-iterable]  # numba prange
+        p0 = (bi * step) % nb * blk
+        a = (p0, min(npt, p0 + blk), vol, nz, ny, nx, sz, xs, ys, zs, coef, zero_outside, out)
+        if nt == 10:
+            _poly_block_10(*a)
+        elif nt == 8:
+            _poly_block_8(*a)
+        elif nt == 6:
+            _poly_block_6(*a)
+        else:
+            _poly_block_4(*a)
+
+
+@njit(parallel=True, cache=True)
+def _spread_planes(src, sz, out):  # pragma: no cover - compiled
+    nz, ny, nx = src.shape
+    for k in prange(nz):  # ty: ignore[not-iterable]  # numba prange
+        out[k * sz : k * sz + ny * nx] = src[k].reshape(-1)
+
+
+def _cache_friendly_planes(vol: np.ndarray, n_points: int) -> tuple[np.ndarray, int]:
+    """``(flat volume, samples from one plane to the next)``. A plane of a 64, 128, 256 or
+    320 square grid is a whole number of 4 KB, so the ten planes under a wsinc5 patch
+    compete for the same few cache sets and the sum takes twice as long. Those are copied
+    with a gap after each plane, unless too few points are wanted to repay it."""
+    nz, ny, nx = vol.shape
+    sz = ny * nx
+    off = (sz + 512) % 1024 - 512  # from the nearest multiple of 4 KB, in float32
+    if nz == 1 or abs(off) >= 64 or n_points < vol.size // 8:
+        return vol.reshape(-1), sz
+    gapped = sz + (400 - sz) % 1024
+    out = np.empty(gapped * nz, np.float32)
+    _with_threads(_spread_planes, vol, gapped, out)
+    return out, gapped
+
+
+@njit(cache=True)
+def _taps_table(f, kid, wrad, hamming, ck, sk):  # pragma: no cover - compiled
+    out = np.empty((f.shape[0], 10 if kid == 0 else 2 + 2 * kid))
+    w = np.empty(42)
+    for i in range(f.shape[0]):
+        _separable_taps(f[i], kid, 5, wrad, 0.0, hamming, ck, sk, w)
+        out[i] = w[: out.shape[1]]
+    return out
+
+
+@functools.lru_cache(maxsize=16)
+def _tap_polynomials(kid: int, wrad: float, hamming: bool) -> tuple[int, np.ndarray]:
+    """``(taps, coef)`` for ``_poly_resample_kernel``: :func:`_separable_taps` as one
+    polynomial per tap in ``2 f - 1``, exact but for wsinc5, where a fit of degree 11 is
+    within 4e-8 of the windowed sinc (float32 rounding)."""
+    angle = np.pi * np.arange(-4, 6) / wrad
+    t = np.cos(np.pi * (np.arange(64) + 0.5) / 64)
+    y = _taps_table((t + 1) / 2, kid, wrad, hamming, np.cos(angle), np.sin(angle))
+    nt = y.shape[1]
+    deg = _POLY_DEGREE[nt]
+    cheb = np.polynomial.chebyshev.chebfit(t, y, deg)
+    coef = np.zeros((deg + 1, _POLY_LANES[nt]), np.float32)
+    for j in range(nt):
+        coef[:, j] = np.polynomial.chebyshev.cheb2poly(cheb[:, j])
+    return nt, coef.reshape(-1)
 
 
 def separable_resample_cpu(
     source: Tensor, xs: Tensor, ys: Tensor, zs: Tensor, kernel_name: str,
-    wsinc5: tuple[int, float, float, bool],
+    wsinc5: tuple[int, float, float, bool], zero_outside: bool = False,
 ) -> Tensor:  # fmt: skip
     """``interp._separable_resample_3d``'s gather on the CPU without autograd, in one
     pass per point: floor, tap weights, clamped taps and the three-pass contraction
     (X, then Y, then accumulate Z, AFNI's wsinc5p order). The torch route builds
     (points, ntaps) weight and index tables and either materialises an (ntaps, ntaps)
     plane per z-tap (eager) or pays seconds of compile warm-up per process; this does
-    neither. Weights and sums in float64, so it differs from the float32 torch route
-    at the 1e-6 relative level. float32 sources take the vector patch kernel (sums in
-    float32, ~9x faster on 6 cores); a non-default wsinc5 radius or taper cut, or another
-    dtype, takes the general one. ``wsinc5`` is interp's (irad, wrad, wcut, hamming).
+    neither. float32 sources take :func:`_poly_resample_kernel` (within 2e-6 of float64); a
+    non-default wsinc5 radius or taper cut, or another dtype, takes the general one, in
+    float64. ``wsinc5`` is interp's (irad, wrad, wcut, hamming). ``zero_outside`` (float32
+    kernel only): 0 beyond half a voxel outside, and the voxel itself on a grid node.
     ``source`` (nz, ny, nx) or (C, nz, ny, nx); returns (M,) or (C, M)."""
     batched = source.dim() == 4
     src = source.detach().contiguous().numpy()
@@ -3847,22 +3908,21 @@ def separable_resample_cpu(
         src = src[None]
     out = np.empty((src.shape[0], xs.shape[0]), dtype=src.dtype)
     irad, wrad, wcut, hamming = wsinc5
-    angle = np.pi * np.arange(-(int(irad) - 1), int(irad) + 1) / float(wrad)
+    pts = [t.detach().contiguous().numpy() for t in (xs, ys, zs)]
     if src.dtype == np.float32 and (kernel_name != "wsinc5" or (irad == 5 and wcut == 0.0)):
-        pts = [t.detach().contiguous().numpy() for t in (xs, ys, zs)]
-        nz, ny, nx = src.shape[1:]
+        nt, coef = _tap_polynomials(SEPARABLE_KERNEL_IDS[kernel_name], float(wrad), bool(hamming))
         for ch in range(src.shape[0]):
-            vol = np.pad(src[ch], ((0, 0), (0, 0), _PATCH_PAD), mode="edge").reshape(-1)
+            vol, plane = _cache_friendly_planes(src[ch], xs.shape[0])
             _with_threads(
-                _patch_resample_kernel, vol, nz, ny, nx + sum(_PATCH_PAD), *pts,
-                SEPARABLE_KERNEL_IDS[kernel_name], float(wrad), bool(hamming),
-                np.cos(angle), np.sin(angle), out[ch],
+                _poly_resample_kernel, vol, *src.shape[1:], plane, *pts,
+                nt, coef, zero_outside, out[ch],
             )  # fmt: skip
         res = torch.from_numpy(out)
         return res if batched else res[0]
+    assert not zero_outside, "only the float32 kernel tests the bounds itself"
+    angle = np.pi * np.arange(-(int(irad) - 1), int(irad) + 1) / float(wrad)
     _with_threads(
-        _separable_resample_kernel, src,
-        *(t.detach().contiguous().numpy() for t in (xs, ys, zs)),
+        _separable_resample_kernel, src, *pts,
         SEPARABLE_KERNEL_IDS[kernel_name], int(irad), float(wrad), float(wcut), bool(hamming),
         np.cos(angle), np.sin(angle), out,
     )  # fmt: skip
