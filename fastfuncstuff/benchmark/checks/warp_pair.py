@@ -239,6 +239,7 @@ class WarpPairCheck(QwarpCheck):
     description = "Nonlinear warp family on one pair: ANTs SyN / 3dQwarp vs every ffs warp tool"
     reference = "antsRegistration SyN (every pair), AFNI 3dQwarp (every 4th)"
     report = ReportSpec(
+        judged_brains=("src", "base"),
         # e494c2ac: formwarp's arm became ANTs' SyN flags; older runs timed the legacy engine
         since="e494c2ac",
         # ecb7d972: qwarp/optiwarp/formwarp off the Metal-slow ops; older Mac runs timed those

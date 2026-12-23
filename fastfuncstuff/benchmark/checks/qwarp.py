@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..label_split import may_judge
 from .base import (
     Check,
     UnitResult,
@@ -95,7 +96,8 @@ class QwarpCheck(Check):
 
     def plan(self, manifest, index, n):
         """``n`` ordered pairs, spread so sources and bases repeat as little as possible."""
-        cohort = manifest.get("cohort") or []
+        # Brains a setting was chosen on cannot judge it: draw from the held-out ones.
+        cohort = [s for s in manifest.get("cohort") or [] if may_judge([s["id"]])]
         ds = manifest["dataset_id"]
         pairs = [(s, b) for s in cohort for b in cohort if s["id"] != b["id"]]
         pairs.sort(key=lambda p: _stable_rank(ds, p[0]["id"], p[1]["id"]))

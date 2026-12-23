@@ -38,6 +38,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..label_split import may_judge
 from ..report_spec import Metric, ReportSpec
 from .base import (
     Check,
@@ -135,6 +136,7 @@ class WarpMniCheck(Check):
     sampling = "depth"
     reference = "AFNI @SSwarper; antsRegistration rigid+affine+SyN"
     report = ReportSpec(
+        judged_brains=("subject",),
         # e494c2ac: formwarp's arm became ANTs' SyN flags; older runs timed the legacy engine
         since="e494c2ac",
         summary="Subject T1 to the MNI152 2009 template: @SSwarper and ANTs SyN against the ffs chain "
@@ -178,6 +180,8 @@ class WarpMniCheck(Check):
         ds = manifest["dataset_id"]
         by_group: dict[str, list[dict]] = {}
         for s in sorted(manifest.get("cohort") or [], key=lambda s: _stable_rank(ds, s["id"])):
+            if not may_judge([s["id"]]):
+                continue
             by_group.setdefault(_group(s["id"]), []).append(s)
         picked: list[dict] = []
         for depth in itertools.count():

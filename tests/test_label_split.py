@@ -25,3 +25,18 @@ def test_no_brain_both_chooses_and_judges():
         assert not SPENT.get(name, set()) & test, name
         for a, b in SAME_PERSON:
             assert not ({a, b} & tune and {a, b} & test), name
+
+
+def test_pairs_are_drawn_from_brains_that_never_chose_a_setting():
+    from fastfuncstuff.benchmark.checks.warp_pair import WarpPairCheck
+    from fastfuncstuff.benchmark.label_split import may_judge
+
+    cohort = [
+        {"id": f"na{i:02d}", "image": f"{i}.nii.gz", "labels": f"{i}_seg.nii.gz"}
+        for i in range(1, 17)
+    ]
+    units = WarpPairCheck().plan({"dataset_id": "NIREP16", "cohort": cohort}, None, 48)
+    held = {b for b in SPLIT["NIREP"]["test"]}
+    assert len(units) == len(held) * (len(held) - 1)
+    assert all({k["src"], k["base"]} <= held for k, _ in units)
+    assert not may_judge(["na05", "na01"]) and may_judge(["na05", "a brain nobody tuned on"])

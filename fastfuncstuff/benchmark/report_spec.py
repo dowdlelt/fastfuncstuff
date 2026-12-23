@@ -70,6 +70,9 @@ class ReportSpec:
     # sides count here too, until a unit of this check with the same dataset and key
     # replaces them, so a split never shrinks the tested set.
     carried_from: tuple[str, ...] = ()
+    # Unit keys naming the labelled brains a unit scores. Accuracy counts only units whose
+    # brains never chose a setting (label_split.yaml); times count from every unit.
+    judged_brains: tuple[str, ...] = ()
     extra: dict[str, str] = field(default_factory=dict)  # free notes for the section
 
 
