@@ -620,3 +620,31 @@ def test_export_refs_on_keeps_units_whose_references_that_machine_stored(tmp_pat
             for r in wl.db.execute("SELECT id FROM units WHERE check_name='physio'")
         ),
     }
+
+
+def test_a_unit_ruled_out_on_one_host_is_not_sent_to_another(tmp_path):
+    """Half of a small export were files already known to be broken (2026-12-23)."""
+    from fastfuncstuff.benchmark.hostset import export_hostset, ingest
+
+    root, man = tmp_path / "bench", tmp_path / "bench" / "manifests"
+    man.mkdir(parents=True)
+    _manifest(man, "dsA", "s3")
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("moco", "dsA", [({"sub": s}, ["x"]) for s in ("01", "02", "03")])
+    kw = {"include_pending": True}
+    a = export_hostset(wl, man, tmp_path / "a", ["moco"], 2, "epyc", **kw)
+    hs = Worklist(a / "worklist.sqlite")
+    done, bad = hs.claim_next()["id"], hs.claim_next()["id"]
+    hs.finish(done, "done")
+    hs.finish(bad, "excluded", "truncated upstream")
+    hs.close()
+    ingest(wl, root, a)
+
+    def sent(name, **more):
+        out = export_hostset(wl, man, tmp_path / name, ["moco"], 9, "mac", **kw, **more)
+        rows = Worklist(out / "worklist.sqlite").db.execute("SELECT id FROM units")
+        return {r[0] for r in rows}
+
+    new = {1, 2, 3} - {done, bad}
+    assert sent("b") == new
+    assert sent("c", repeat_elsewhere=True) == new | {done}

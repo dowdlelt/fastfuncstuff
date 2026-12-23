@@ -114,7 +114,8 @@ def export_hostset(
     manifests = {m["dataset_id"]: m for m in load_manifests(manifests_dir, curated=False)}
     # A unit another host already finished adds nothing on the next one: sets grow by new units.
     # A new architecture is the exception: re-timing the same units is what it is for.
-    elsewhere = set() if repeat_elsewhere else done_on_hosts(wl)
+    # One another host found not applicable (a broken file, too few volumes) never helps.
+    elsewhere = seen_on_hosts(wl, ("excluded",) if repeat_elsewhere else ("done", "excluded"))
     units, skipped = select_units(
         wl,
         checks,
@@ -275,14 +276,16 @@ def units_with_refs(wl: Worklist, machine: str) -> tuple[set[int], set[str]]:
     return ids, checks
 
 
-def done_on_hosts(wl: Worklist) -> set[int]:
-    """Ids of units finished in any ingested host set."""
+def seen_on_hosts(wl: Worklist, statuses: tuple[str, ...]) -> set[int]:
+    """Ids of units that ended in one of ``statuses`` in any ingested host set."""
     ids: set[int] = set()
     for h in hostsets(wl):
         f = Path(h["path"]) / "worklist.sqlite"
         if f.exists():
             hs = Worklist(f)
-            ids |= {r[0] for r in hs.db.execute("SELECT id FROM units WHERE status='done'")}
+            marks = ",".join("?" * len(statuses))
+            rows = hs.db.execute(f"SELECT id FROM units WHERE status IN ({marks})", statuses)
+            ids |= {r[0] for r in rows}
             hs.close()
     return ids
 
