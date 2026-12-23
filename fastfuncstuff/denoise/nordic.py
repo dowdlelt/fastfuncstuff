@@ -508,6 +508,24 @@ def _mp_hard_index_batch(
     return cuts, noise_est
 
 
+def _gfactor_from_noise(noise_map: torch.Tensor) -> torch.Tensor:
+    """g-factor from the averaged noise variance, repaired the way MATLAB does it.
+
+    The map is in units of the dimmest nonzero voxel of the first volume, so a value
+    below 1 is ordinary, and often the whole map is. MATLAB overwrites values below 1
+    with the median only when some voxel has no noise at all (empty patches). Doing it
+    always flattened the map wherever noise is lower than that dimmest voxel.
+    """
+    gfactor = torch.sqrt(noise_map.clamp(min=0))
+    failed = ~(torch.isfinite(gfactor) & (gfactor > 0))
+    if bool(failed.all()):
+        return torch.ones_like(gfactor)
+    if bool(failed.any()):
+        median = torch.median(gfactor[~failed])
+        gfactor = torch.where(failed | (gfactor < 1.0), median, gfactor)
+    return gfactor
+
+
 def _optimal_shrinkage_weights(
     s: torch.Tensor,
     sigma: float,
@@ -2364,21 +2382,7 @@ def _prepare_echo(
         del g_data
 
         # MATLAB: gfactor = sqrt(NOISE./KSP_weight)  (already averaged in stats)
-        gfactor = torch.sqrt(torch.clamp(g_stats.noise_map, min=1e-8))
-        gvals = gfactor[torch.isfinite(gfactor) & (gfactor > 0)]
-        if gvals.numel() > 0:
-            med = torch.median(gvals)
-            gfactor = torch.where(gfactor <= 0, med, gfactor)
-            gfactor = torch.where(torch.isfinite(gfactor), gfactor, med)
-        else:
-            gfactor = torch.ones_like(gfactor)
-
-        # MATLAB: gfactor(gfactor<1) = median(gfactor(gfactor~=0)) when zero elements
-        bad = gfactor < 1.0
-        if bad.any():
-            gvals2 = gfactor[gfactor > 0]
-            if gvals2.numel() > 0:
-                gfactor[bad] = torch.median(gvals2)
+        gfactor = _gfactor_from_noise(g_stats.noise_map)
 
     if cfg.mp_mode == 2:
         gfactor = torch.ones_like(gfactor)

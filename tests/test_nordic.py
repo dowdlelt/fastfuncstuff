@@ -141,6 +141,39 @@ def test_run_nordic_magnitude_only(tmp_path):
     # After absolute_scale normalization, exact equality is extremely unlikely.
 
 
+@pytest.mark.parametrize("empty_corner", [False, True])
+def test_gfactor_below_one_is_kept_unless_the_estimate_failed(tmp_path, empty_corner):
+    """The map's unit is the dimmest voxel of volume 1, so bright data sits below 1. It
+    was all replaced by its median: ds003427 came back with one value for the whole brain
+    (r 0.60 with MATLAB, which does that only when some voxel has no noise at all)."""
+    rng = np.random.default_rng(7)
+    sd = np.ones((24, 20, 4, 1))
+    sd[12:] = 3.0
+    magn = (200 + sd * rng.normal(size=(24, 20, 4, 40))).astype(np.float32)
+    if empty_corner:
+        magn[:8, :8] = 0
+    _write_nifti(tmp_path / "m.nii.gz", magn)
+    out = run_nordic(
+        magnitude_file=str(tmp_path / "m.nii.gz"),
+        phase_file=None,
+        output_prefix=str(tmp_path / "out"),
+        config=NordicConfig(
+            temporal_phase=0,
+            magnitude_only=True,
+            kernel_size_gfactor=(6, 6, 1),
+            save_gfactor_map=True,
+            verbose=False,
+        ),
+        device=torch.device("cpu"),
+    )
+    g = nib.load(out.gfactor_file).get_fdata(dtype=np.float32)
+    assert (g < 1).all() and (g > 0).all()
+    if empty_corner:
+        assert np.unique(g).size == 1
+    else:
+        assert np.median(g[18:]) / np.median(g[:6]) == pytest.approx(3, rel=0.15)
+
+
 def test_add_mean_lifts_residual_to_raw_temporal_mean_floor(tmp_path):
     """-add_mean adds the raw magnitude's per-voxel temporal mean onto the saved
     residual. Since |residual| >= 0, the raw temporal mean becomes an exact
