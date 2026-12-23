@@ -332,6 +332,13 @@ def submit(root: Path, out: Path, checks: tuple[str, ...] = ()) -> Path:
     out.mkdir(parents=True, exist_ok=True)
     dst = sqlite3.connect(out / "worklist.sqlite")
     src.db.backup(dst)  # consistent even while a runner writes
+    if src.meta("keep") == "scores":  # an endless queue: only what ran, and no lists of files
+        dst.execute("DELETE FROM units WHERE finished_at IS NULL")
+        dst.execute(
+            "DELETE FROM artifacts WHERE pruned_at IS NOT NULL OR path NOT LIKE '%/units/%'"
+        )
+        dst.commit()
+        dst.execute("VACUUM")
     dst.close()
     if (root / "manifests").is_dir():
         shutil.copytree(root / "manifests", out / "manifests", dirs_exist_ok=True)

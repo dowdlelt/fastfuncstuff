@@ -20,7 +20,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_autoproc": "2.3.0",  # 2.3.0: synthmorph as -lin_backend, -nl_backend, -mni_use and -anat_backend; 2.2.0: -moco_backend, -lin_backend, -micare_backend, external -nl_backend; -jobs (CPU stages side by side, auto); 2.1.1: templates also from ffs_util_config. 2.1: -physio_opts. 2.0: adaptive recipes (default standard), gzip intermediates, optiwarp_demons nonlinear backend; -config, -show_plan, -micare/-hrfopt/-denoise/-rest_analysis. 1.1: -use_daemon
     "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
-    "ffs_bigbench": "1.1.0",  # 1.1: -warm
+    "ffs_bigbench": "1.2.0",  # 1.2: -endless; 1.1: -warm
     "ffs_blipflip": "3.0.2",  # 3.0.2: fused CG scratch zeroed (stale NaN crashed EPYC); 3.0.1: fused CG / Kronecker penalty (field r=0.99999988); 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
     "ffs_bsds": "1.0.0",
     "ffs_build_design": "1.0.0",

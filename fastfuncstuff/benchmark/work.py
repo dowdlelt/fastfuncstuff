@@ -168,6 +168,35 @@ def _load_checks(previous: dict) -> dict:
 
 
 CACHE_CAP_GB = 150.0  # FFS_BENCH_CACHE_GB; atlas01 had 749 GB free on 2026-12-02
+FAILS_TO_PAUSE = 8  # with -balance: failures in a row before a check is left alone
+SAMPLE_UNITS = 3  # units per check whose files stay when only scores are kept
+
+
+def cache_cap_bytes() -> float:
+    return float(os.environ.get("FFS_BENCH_CACHE_GB") or CACHE_CAP_GB) * 1e9
+
+
+def keep_scores_only(wl, unit_id: int, check: str, work: Path) -> int:
+    """Delete a finished unit's files: its scores, times and versions are in the worklist. The
+    check's first SAMPLE_UNITS keep what any host set keeps, to look at or rescore; a failed
+    unit keeps its logs. Returns bytes freed."""
+    import shutil
+
+    status = wl.db.execute("SELECT status FROM units WHERE id=?", (unit_id,)).fetchone()[0]
+    if not work.is_dir():
+        return 0
+    if status == "pending":  # sent back after running out of space
+        return wl.sweep(unit_id, work, set())
+    done = "SELECT COUNT(*) FROM units WHERE check_name=? AND status='done' AND id!=?"
+    n_before = wl.db.execute(done, (check, unit_id)).fetchone()[0]
+    if status == "failed" or (status == "done" and n_before < SAMPLE_UNITS):
+        freed = wl.prune(unit_id, under=work)
+        return freed + wl.sweep(unit_id, work, set())
+    freed = sum(p.lstat().st_size for p in work.rglob("*") if p.is_file())
+    shutil.rmtree(work)
+    with wl._tx():
+        wl.db.execute("DELETE FROM artifacts WHERE unit_id=?", (unit_id,))
+    return freed
 
 
 def disk_reserve_bytes(path: Path) -> float:
@@ -237,11 +266,16 @@ def cached_units(wl, cache: Path) -> list[int]:
 
 
 def trim_cache(
-    cache: Path, cap_bytes: float, needed: set[tuple[str, str]], reserve_bytes: float = 0.0
+    cache: Path,
+    cap_bytes: float,
+    needed: set[tuple[str, str]],
+    reserve_bytes: float = 0.0,
+    unneeded: bool = False,
 ) -> int:
     """Delete downloads until ``cache`` is under ``cap_bytes``: first those no unit still
     needs, then the least recently used. Returns bytes freed. With ``reserve_bytes`` the cap
-    also shrinks so the filesystem keeps that much free (other files grow on the same disk)."""
+    also shrinks so the filesystem keeps that much free (other files grow on the same disk).
+    ``unneeded`` deletes every download no unit still needs, cap or not."""
     files = []
     for dirpath, _, names in os.walk(cache):
         for n in names:
@@ -260,8 +294,8 @@ def trim_cache(
 
         cap_bytes = min(cap_bytes, total + shutil.disk_usage(cache).free - reserve_bytes)
     freed = 0
-    for _, _, size, p in sorted(files, key=lambda f: (f[0], f[1])):
-        if total - freed <= cap_bytes:
+    for wanted, _, size, p in sorted(files, key=lambda f: (f[0], f[1])):
+        if total - freed <= cap_bytes and (wanted or not unneeded):
             break
         try:
             p.unlink()
@@ -279,7 +313,7 @@ def upcoming(wl, manifests: Path, cache: Path, n: int, **selection):
 
     Nothing when the disk is short or the cache is near its cap: downloads made early are
     the first thing a trim would throw away again."""
-    cap = float(os.environ.get("FFS_BENCH_CACHE_GB") or CACHE_CAP_GB) * 1e9
+    cap = cache_cap_bytes()
     needed = wl.inputs_of()
     held = sum(
         (cache / ds / rel).stat().st_size
@@ -386,12 +420,17 @@ def _run_units(
     datasets: tuple[str, ...] = (),
     ids: tuple[int, ...] = (),
     daemon: _BenchDaemon | None = None,
+    balance: bool = False,
+    only_checks: tuple[str, ...] = (),
 ) -> int:
 
     from .fetch import Downloader, fetch, sha256
 
     checks: dict = {}
     n_done = 0
+    run_start = time.time()
+    paused: set[str] = set()
+    scores_only = wl.meta("keep") == "scores"  # ffs_bigbench -endless
     ahead = int(os.environ.get("FFS_BENCH_AHEAD") or AHEAD)
     downloads: Downloader | None = None
     while n_done < max_units:
@@ -405,9 +444,18 @@ def _run_units(
         from .refstore import cache_dir
 
         cache = cache_dir(root)
+        known = [c for c in checks if not only_checks or c in only_checks]
+        if balance:
+            # A check that fails at once (no MATLAB here) looks cheap, so time-sharing would
+            # hand it unit after unit.
+            for c in sorted(wl.failing_checks(run_start, FAILS_TO_PAUSE) - paused):
+                print(f"{c}: {FAILS_TO_PAUSE} failures in a row, left alone from here", flush=True)
+                paused.add(c)
+            known = [c for c in known if c not in paused]
         selection = dict(
             check=check,
-            known_checks=checks,
+            known_checks=known,
+            balance=balance,
             rerun_only=rerun_only,
             prefer=cached_units(wl, cache),
             datasets=datasets,
@@ -574,7 +622,13 @@ def _run_units(
                     u["id"], "failed", f"{type(e).__name__}: {e}\n{traceback.format_exc()[-2000:]}"
                 )
                 print(f"    FAILED: {type(e).__name__}: {str(e).rstrip()[-300:]}", flush=True)
-        if not keep:
+        if scores_only:
+            freed = keep_scores_only(wl, u["id"], u["check_name"], work)
+            freed += trim_cache(
+                cache, cache_cap_bytes(), wl.inputs_of(), disk_reserve_bytes(cache), unneeded=True
+            )
+            print(f"    freed {freed / 1e6:.0f} MB", flush=True)
+        elif not keep:
             # A host set prunes like this machine (regenerable outputs go once scored) unless
             # exported with -keep_outputs; keep and host files always stay.
             # Downloaded inputs stay for the next check, a -redo or the next night: the cap
@@ -583,9 +637,10 @@ def _run_units(
             freed = 0 if keep_out else wl.prune(u["id"], skip_under=cache)
             if sweep is not None and not keep_out:
                 freed += wl.sweep(u["id"], work, sweep)
-            cap = float(os.environ.get("FFS_BENCH_CACHE_GB") or CACHE_CAP_GB) * 1e9
             if cache.is_dir():
-                freed += trim_cache(cache, cap, wl.inputs_of(), disk_reserve_bytes(cache))
+                freed += trim_cache(
+                    cache, cache_cap_bytes(), wl.inputs_of(), disk_reserve_bytes(cache)
+                )
             if freed:
                 print(f"    pruned {freed / 1e6:.0f} MB", flush=True)
         if full:
@@ -867,7 +922,8 @@ def main(argv: list[str] | None = None) -> int:
         "-checks",
         nargs="+",
         default=[],
-        help="Checks for -export_hostset or -report; with -submit, send only their files.",
+        help="Checks for -export_hostset or -report; with -submit, send only their files; with "
+        "-run, only these.",
     )
     p.add_argument(
         "-tools",
@@ -952,6 +1008,12 @@ def main(argv: list[str] | None = None) -> int:
         help="With -run: rebuild the short report and explorer in DIR when the run ends.",
     )
     p.add_argument("-check", help="Only run units of this check (with -run).")
+    p.add_argument(
+        "-balance",
+        action="store_true",
+        help="-run: next is the check that has had the least time so far, so a long queue "
+        "covers every tool evenly (by number of units until times are known).",
+    )
     p.add_argument("-max_units", type=int, default=10**9, help="Stop after this many units.")
     # The pool's own: a worker that reruns, alone, the units it stopped for memory.
     p.add_argument("-unit_ids", type=int, nargs="+", help=argparse.SUPPRESS)
@@ -1128,6 +1190,8 @@ def main(argv: list[str] | None = None) -> int:
         child += [] if args.warm else ["-cold"]
         child += ["-rerun_only"] if args.rerun_only else []
         child += ["-datasets", *args.datasets] if args.datasets else []
+        child += ["-balance"] if args.balance else []
+        child += ["-checks", *args.checks] if args.checks else []
         wl.close()
         return launch(
             child, args.workers or None, args.threads, args.device, args.max_units,
@@ -1164,6 +1228,8 @@ def main(argv: list[str] | None = None) -> int:
             datasets=tuple(args.datasets),
             ids=tuple(args.unit_ids or ()),
             warm=args.warm,
+            balance=args.balance,
+            only_checks=tuple(args.checks),
         )
         if args.paper_after:
             from .paper import build_paper

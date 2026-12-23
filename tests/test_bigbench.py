@@ -293,3 +293,95 @@ def test_plan_quotes_environment_and_paths(tmp_path, monkeypatch, capsys):
     words = shlex.split(cmd)
     assert words[:2] == [f"FFS_BENCH_ROOT={root}", f"FFS_TPM={tmp_path}/TPM.nii"]
     assert words[words.index("-root") + 1] == str(root)
+
+
+def _run_for(wl, unit, seconds, status="done"):
+    wl.db.execute(
+        "UPDATE units SET status=?, claimed_at=1000, finished_at=? WHERE id=?",
+        (status, 1000 + seconds, unit["id"]),
+    )
+
+
+def test_balance_shares_time_not_units(tmp_path):
+    """An hour-long tool and a ten-minute one: six of the short for each of the long."""
+    wl = Worklist(tmp_path / bb.WORKLIST)
+    cost = {"glmsingle": 3600.0, "moco": 600.0}
+    for c in cost:
+        wl.add_units(c, "demo", [({"sub": str(i)}, []) for i in range(100)])
+    spent = dict.fromkeys(cost, 0.0)
+    for _ in range(35):
+        u = wl.claim_next(balance=True)
+        _run_for(wl, u, cost[u["check_name"]])
+        spent[u["check_name"]] += cost[u["check_name"]]
+    assert abs(spent["glmsingle"] - spent["moco"]) <= 3600
+
+
+def test_balance_counts_units_until_times_are_known(tmp_path):
+    """Workers claiming at once, nothing finished yet: they spread over the checks."""
+    wl = Worklist(tmp_path / bb.WORKLIST)
+    for c in ("a", "b", "c"):
+        wl.add_units(c, "demo", [({"sub": str(i)}, []) for i in range(9)])
+    got = [wl.claim_next(balance=True)["check_name"] for _ in range(9)]
+    assert sorted(got) == sorted("abc" * 3)
+
+
+def test_a_check_that_only_fails_is_noticed(tmp_path):
+    wl = Worklist(tmp_path / bb.WORKLIST)
+    for c in ("broken", "fine"):
+        wl.add_units(c, "demo", [({"sub": str(i)}, []) for i in range(4)])
+    for u in wl.db.execute("SELECT * FROM units").fetchall():
+        ok = u["check_name"] == "fine" and u["id"] % 2
+        _run_for(wl, u, 10, "done" if ok else "failed")
+    assert wl.failing_checks(0, 3) == {"broken"}
+    assert wl.failing_checks(5000, 3) == set()  # failures of an earlier run
+
+
+def test_endless_keeps_scores_and_files_of_the_first_units_only(tmp_path):
+    from fastfuncstuff.benchmark import work
+    from fastfuncstuff.benchmark.hostset import submit
+
+    root = host(tmp_path / "a", ("moco",))
+    wl = Worklist(root / bb.WORKLIST)
+    wl.set_meta(keep="scores")
+    wl.add_units("moco", "demo", [({"sub": str(i)}, []) for i in range(2, 8)])
+    for i in range(5):
+        u = wl.claim_next()
+        d = root / "units" / "moco" / "demo" / f"unit{u['id']:06d}"
+        d.mkdir(parents=True)
+        (d / "params.1D").write_text("0 1 2")
+        (d / "series.nii").write_bytes(b"0" * 2_000_000)
+        wl.record_artifact(u["id"], d / "params.1D", "keep")
+        wl.record_artifact(u["id"], d / "series.nii", "regenerable")
+        wl.record_metrics(u["id"], "truth", {"err": float(i)})
+        wl.finish(u["id"])
+        assert work.keep_scores_only(wl, u["id"], "moco", d) >= 2_000_000
+    assert len(list(root.rglob("params.1D"))) == work.SAMPLE_UNITS
+    assert not list(root.rglob("series.nii"))
+    out = submit(root, tmp_path / "sent")
+    sent = Worklist(out / bb.WORKLIST)
+    assert sent.db.execute("SELECT COUNT(*) FROM metrics").fetchone()[0] == 5
+    assert sent.db.execute("SELECT COUNT(*) FROM units").fetchone()[0] == 5  # not the queued two
+    assert sent.db.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == work.SAMPLE_UNITS
+    assert len(list(out.rglob("params.1D"))) == work.SAMPLE_UNITS
+    assert wl.db.execute("SELECT COUNT(*) FROM units WHERE status='pending'").fetchone()[0] == 2
+
+
+def test_endless_runs_every_check_in_one_pool(tmp_path, monkeypatch):
+    a = host(tmp_path / "a")
+    seen = []
+
+    def fake(cmd, root, log, jobs, check, every=None):
+        seen.append(cmd)
+        assert every[0] > 0 and bb.os.environ["FFS_BENCH_REFSTORE"] == "off"
+        w = Worklist(root / bb.WORKLIST)
+        w.finish(w.claim_next(balance=True)["id"])
+        w.close()
+        bb.refresh(jobs)
+
+    monkeypatch.setenv("FFS_BENCH_REFSTORE", "")
+    monkeypatch.setenv("FFS_BENCH_CACHE_GB", "1")
+    monkeypatch.setattr(bb, "launch", fake)
+    assert main([str(a), "-endless", "-device", "cpu", "-max_units", "1"]) == 0
+    assert len(seen) == 1 and "-balance" in seen[0] and "-check" not in seen[0]
+    sub = next(tmp_path.glob("a-submit-*"))
+    assert sum(r["done"] for r in bb.snapshot(sub)[1].values()) == 1

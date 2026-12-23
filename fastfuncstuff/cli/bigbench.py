@@ -25,6 +25,15 @@ def build_parser():
     add_device_arg(p)
     p.add_argument("-workers", type=int, help="CPU pool size (0 = automatic). GPUs use one worker.")
     p.add_argument("-threads", type=int, help="Threads per worker (CPU pool defaults to four).")
+    p.add_argument(
+        "-endless",
+        action="store_true",
+        help="For a queue too long to finish: every check gets about the same share of the time, "
+        "instead of one check after another, and the disk stays level. Scores, times and "
+        "versions are kept, files only for the first 3 units of each check. The reference "
+        "store is not used. The submit folder is refreshed every 30 minutes. Stop with "
+        "-until or Ctrl-C and start again any time.",
+    )
     p.add_argument("-until", help="Stop claiming at local HH:MM or ISO date and time.")
     p.add_argument(
         "-max_units", type=int, help="Limit the whole queue for a short test, using one worker."

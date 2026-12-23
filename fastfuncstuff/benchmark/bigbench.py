@@ -218,7 +218,8 @@ def command_line(root, cmd):
     return f"{assignments} {shlex.join(cmd)}"
 
 
-def launch(cmd, root, log, jobs, check):
+def launch(cmd, root, log, jobs, check, every=None):
+    """``every``: (seconds, function) to call that often while the workers run."""
     if "-run" in cmd:
         print(f"\n▶ {root.name} / {check}   log {log}", flush=True)
     with log.open("ab") as out:
@@ -232,8 +233,12 @@ def launch(cmd, root, log, jobs, check):
             start_new_session=True,
         )
         display = Display()
+        called = time.time()
         try:
             while child.poll() is None:
+                if every is not None and time.time() - called >= every[0]:
+                    every[1]()
+                    called = time.time()
                 # A temporary read lock on a reporting connection must never kill a fit.
                 with suppress(sqlite3.OperationalError):
                     refresh(jobs)
@@ -388,7 +393,76 @@ def execute(args):
                     raise ValueError(
                         f"{root} has running units. Verify all workers exited before using -reset_running."
                     )
-        return run_queue(jobs, args, flags, stop, stamp)
+        run = run_endless if args.endless else run_queue
+        return run(jobs, args, flags, stop, stamp)
+
+
+SUBMIT_EVERY_S = 1800.0
+ENDLESS_CACHE_GB = 60.0
+
+
+def run_endless(jobs, args, flags, stop, stamp):
+    """One pool over every check of a folder at once, sharing the time between them, and a
+    disk that stays level: no reference store (new units never meet a stored reference), a
+    cache of the folder's own that drops each input after its last use, and unit files
+    deleted once scored. The submit folder is refreshed as it goes."""
+    from .worklist import Worklist
+
+    os.environ["FFS_BENCH_REFSTORE"] = "off"
+    os.environ.setdefault("FFS_BENCH_CACHE_GB", f"{ENDLESS_CACHE_GB:g}")
+    failed = False
+    remaining = args.max_units
+    for root, rows in jobs.items():
+        base = [sys.executable, "-u", "-m", "fastfuncstuff.benchmark.work", "-root", str(root)]
+        cmds = []
+        if args.reset_running and any(r["running"] for r in rows.values()):
+            cmds += [
+                [*base, "-reset_running", "-check", c] for c, r in rows.items() if r["running"]
+            ]
+        if args.retry_failed:
+            cmds += [[*base, "-retry_failed", "-check", c] for c, r in rows.items() if r["failed"]]
+        cmd = [*base, "-run", "-balance", *flags]
+        cmd += ["-checks", *args.checks] if args.checks else []
+        cmd += ["-max_units", str(remaining)] if remaining is not None else []
+        cmds.append(cmd)
+        if args.plan:
+            for c in cmds:
+                print(command_line(root, c))
+            continue
+        if stop_requested(stop) or remaining == 0:
+            break
+        (root / "cache").mkdir(exist_ok=True)
+        wl = Worklist(root / WORKLIST)
+        wl.set_meta(keep="scores")
+        wl.close()
+        out = root.with_name(f"{root.name}-submit-{stamp}")
+
+        def refresh_submit(root=root, out=out):
+            try:  # a busy database, or a unit's file deleted under it: next time
+                _submit(root, out)
+            except (sqlite3.OperationalError, OSError) as exc:
+                print(f"Submit folder not refreshed: {exc}", flush=True)
+
+        before = {c: dict(r) for c, r in rows.items()}
+        for c in cmds:
+            launch(c, root, root / f"bigbench-{stamp}-endless.log", jobs, "every check",
+                   every=None if args.no_submit else (SUBMIT_EVERY_S, refresh_submit))  # fmt: skip
+        if not args.no_submit:
+            _submit(root, out)
+        ran = {c: sum(r[k] - before[c][k] for k in ("done", "failed", "excluded")) for c, r in rows.items()}  # fmt: skip
+        if remaining is not None:
+            remaining = max(0, remaining - sum(ran.values()))
+        for c, r in rows.items():
+            if (n := r["failed"] - before[c]["failed"]) > 0:
+                print(f"{n} failed in {c}")
+                failed = True
+        if not args.no_submit:
+            print(f"SYNC {out}", flush=True)
+        if low := disk_low(root):
+            raise RuntimeError(f"{root} disk low ({low}). Remaining work stays pending.")
+        left = sum(r["pending"] for r in rows.values())
+        print(f"{root.name}: {sum(ran.values())} units run, {left} still queued")
+    return int(failed)
 
 
 def run_queue(jobs, args, flags, stop, stamp):

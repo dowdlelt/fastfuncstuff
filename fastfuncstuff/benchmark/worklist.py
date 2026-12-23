@@ -27,6 +27,7 @@ from typing import Any
 
 # A finished unit keeps smaller undeclared files (logs, JSON, .1D, stamps): see sweep.
 SWEEP_MIN_BYTES = 1 << 20
+BALANCE_STEP_S = 300.0  # checks within this much time of each other take turns by unit
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS units (
@@ -232,6 +233,7 @@ class Worklist:
         prefer: Iterable[int] = (),
         datasets: Iterable[str] = (),
         ids: Iterable[int] = (),
+        balance: bool = False,
     ) -> sqlite3.Row | None:
         """Atomically take the next pending unit (optionally of one check / dataset).
 
@@ -242,9 +244,11 @@ class Worklist:
         takes only units that finished before (sent back by ``-redo`` or ``-retry_failed``),
         leaving never-run ones, such as those exported to other hosts, for later.
         ``prefer`` (unit ids: those whose inputs are already downloaded) go before the rest,
-        after a new check's first unit: one download then serves every check of that run."""
+        after a new check's first unit: one download then serves every check of that run.
+        ``balance`` puts the check this worklist has spent the least time on first."""
         with self._tx():
-            rows = self._pending(1, check, dataset, known_checks, rerun_only, prefer, datasets, ids)
+            rows = self._pending(1, check, dataset, known_checks, rerun_only, prefer, datasets, ids,
+                                 balance)  # fmt: skip
             if not rows:
                 return None
             row = rows[0]
@@ -270,6 +274,7 @@ class Worklist:
         prefer: Iterable[int] = (),
         datasets: Iterable[str] = (),
         ids: Iterable[int] = (),
+        balance: bool = False,
     ) -> list[sqlite3.Row]:
         """Pending units in claim order. Call inside a transaction."""
         where, args = ["status = 'pending'"], []
@@ -294,6 +299,14 @@ class Worklist:
         self.db.execute("CREATE TEMP TABLE IF NOT EXISTS prefer (id INTEGER PRIMARY KEY)")
         self.db.execute("DELETE FROM prefer")
         self.db.executemany("INSERT OR IGNORE INTO prefer VALUES (?)", [(i,) for i in prefer])
+        self.db.execute("CREATE TEMP TABLE IF NOT EXISTS turn (name TEXT PRIMARY KEY, n INTEGER)")
+        self.db.execute("DELETE FROM turn")
+        if balance:
+            # In steps, so that among checks about level a unit already downloaded goes first
+            self.db.executemany(
+                "INSERT INTO turn VALUES (?, ?)",
+                [(c, int(s // BALANCE_STEP_S)) for c, s in self.time_spent().items()],
+            )
         return self.db.execute(
             # Rank over all of a pair's units, not just the pending ones, or the rank
             # restarts at 1 after every claim and the order collapses back to by-id.
@@ -303,9 +316,42 @@ class Worklist:
             " ROW_NUMBER() OVER (PARTITION BY check_name, dataset ORDER BY id) AS rr,"
             " ROW_NUMBER() OVER (PARTITION BY check_name ORDER BY id) AS cr FROM units)"
             f" WHERE {' AND '.join(where)}"
-            " ORDER BY priority, cr > 1, id NOT IN (SELECT id FROM prefer), rr, id LIMIT ?",
+            " ORDER BY priority, cr > 1,"
+            " COALESCE((SELECT n FROM turn WHERE name = check_name), 0),"
+            " id NOT IN (SELECT id FROM prefer), rr, id LIMIT ?",
             [*args, n],
         ).fetchall()
+
+    def time_spent(self) -> dict[str, float]:
+        """Seconds each check has taken here: finished units at their wall time, running ones
+        at their check's mean so far. Where no unit of a check has finished, a running one
+        counts as an average unit of any check, or, before anything has finished, as one
+        step each, which shares by number of units."""
+        rows = self.db.execute(
+            "SELECT check_name, SUM(status='running'), SUM(finished_at IS NOT NULL AND"
+            " status!='running' AND claimed_at IS NOT NULL), SUM(CASE WHEN finished_at IS NOT NULL"
+            " AND status!='running' THEN MAX(finished_at - claimed_at, 0) END)"
+            " FROM units GROUP BY check_name"
+        ).fetchall()
+        n_all = sum(r[2] or 0 for r in rows)
+        any_unit = sum(r[3] or 0.0 for r in rows) / n_all if n_all else BALANCE_STEP_S
+        return {
+            name: (wall or 0.0) + (run or 0) * ((wall or 0.0) / n if n else any_unit)
+            for name, run, n, wall in rows
+        }
+
+    def failing_checks(self, since: float, in_a_row: int) -> set[str]:
+        """Checks whose last ``in_a_row`` units finished after ``since`` all failed."""
+        out = set()
+        for (name,) in self.db.execute("SELECT DISTINCT check_name FROM units").fetchall():
+            last = self.db.execute(
+                "SELECT status FROM units WHERE check_name=? AND finished_at>=? AND status IN"
+                " ('done', 'failed') ORDER BY finished_at DESC LIMIT ?",
+                (name, since, in_a_row),
+            ).fetchall()
+            if len(last) == in_a_row and all(r[0] == "failed" for r in last):
+                out.add(name)
+        return out
 
     def finish(self, unit_id: int, status: str = "done", error: str | None = None) -> None:
         self.db.execute(
