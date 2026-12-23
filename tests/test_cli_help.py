@@ -204,3 +204,11 @@ def test_the_default_formatter_is_the_shared_one():
     """A new tool gets the house style without having to remember it."""
     assert FfsArgumentParser(prog="demo").formatter_class is FfsHelpFormatter
     assert argparse.ArgumentParser(prog="demo").formatter_class is not FfsHelpFormatter
+
+
+def test_negative_values_survive_a_flag_that_starts_with_a_digit():
+    p = FfsArgumentParser(prog="toy")
+    p.add_argument("-1Dfile")
+    p.add_argument("-blur", nargs="+", type=float)
+    a = p.parse_args(["-blur", "-1", "-2.5e0", "-1Dfile", "m.1D"])
+    assert a.blur == [-1.0, -2.5] and vars(a)["1Dfile"] == "m.1D"

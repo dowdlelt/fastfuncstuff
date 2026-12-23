@@ -337,6 +337,18 @@ class FfsArgumentParser(argparse.ArgumentParser):
             out.append(tup)
         return out
 
+    def _parse_optional(self, arg_string):
+        """A negative number is a value. argparse stops believing that once any flag starts
+        like one, and ``-1Dfile`` does: ``-blur -1`` then said it had no argument."""
+        if arg_string.startswith("-") and arg_string not in self._option_string_actions:
+            try:
+                float(arg_string)
+            except ValueError:
+                pass
+            else:
+                return None
+        return super()._parse_optional(arg_string)
+
     def _ffs_glue_option_string_values(self, args: list[str]) -> list[str]:
         """``-x_opts VALUE`` -> ``-x_opts=VALUE`` for flags marked by option_string_value."""
         glued = {
