@@ -92,11 +92,21 @@ def one(path):
         full[keep] = y
         return full
 
-    for arm in ARMS:
-        y = np.stack([pull(data[t], mats[t], arm, pts[:, keep], torch.as_tensor(keep)).numpy()
-                      for t in range(n)], 1).astype(np.float32)  # fmt: skip
-        level = y.mean(1, keepdims=True)
-        y = residual(qd, 100 * y / np.maximum(level, 1e-3)).astype(np.float32)
+    # One scale per voxel, the same for every arm. An arm's own mean can pass through zero
+    # beside a dark edge (negative lobes): round 1 lost its mean to one such run.
+    level = None
+    for arm in sorted(ARMS, key=lambda a: a != "linear"):
+        y = np.stack(
+            [
+                pull(data[t], mats[t], arm, pts[:, keep], torch.as_tensor(keep)).numpy()
+                for t in range(n)
+            ],
+            1,
+        ).astype(np.float32)
+        if level is None:
+            level = y.mean(1, keepdims=True)
+            level = np.maximum(level, 0.05 * level.mean())
+        y = residual(qd, 100 * y / level).astype(np.float32)
         series[arm] = y
         rough[arm] = spread(residual(qm, y)[:, :: max(1, n // 60)])
     native = {a: volume_fwhm(rough[a], mask, vox) for a in ARMS}

@@ -18,6 +18,18 @@ Background: the wiki note *Prefiltered interpolation*.
    that ends at or below 1.02.
 5. Otherwise it is dropped. No setting is retuned on the real runs.
 
+**Round 1 (34 runs, 27 datasets) and why it does not count.** The primary measure was the
+brain *mean* of motion-locked variance, each arm in % of its own voxel mean. Beside a dark edge
+that mean can pass through zero; one run (ds002295 sub-06) came out 2.5e7 times worse for four
+kernels. Fourier was not seen to be worse (1.002 [0.993, 1.011]), so rule 1 voids the verdict.
+
+**Round 2, written 2026-12-23 before any of its runs was scored.** Every arm is divided by the
+same voxel mean (the trilinear arm's, which cannot be negative), and the primary measure is the
+*median* voxel. In round 1 the median did see Fourier (1.022 [1.009, 1.035]); choosing it is
+hindsight, so it is judged only on runs round 1 never used: up to two per dataset, picked by a
+seeded shuffle. Rules 1 to 5 stand as written, with the median in rules 1 to 4, and rule 4 also
+wants the mean's interval to end at or below 1.02.
+
 | script | question | data |
 |---|---|---|
 | `speed.py` | how long, filter and resampling apart | none |

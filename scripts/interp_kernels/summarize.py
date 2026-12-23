@@ -19,7 +19,7 @@ def gather(pattern):
 def ratios(d, column):
     """log(arm / wsinc5) per dataset: runs of one dataset averaged first."""
     w = d.pivot_table(index=["ds", "run"], columns="arm", values=column)
-    w = w[(w > 0).all(1)]
+    w = w[(w > 0).all(axis=1)]
     return np.log(w.div(w["wsinc5"], axis=0)).groupby("ds").mean()
 
 
@@ -54,7 +54,7 @@ if sim is not None:
 if real is not None:
     rng = np.random.default_rng(0)
     print(f"\n## Real runs: {real.run.nunique()} runs, {real.ds.nunique()} datasets")
-    verdict = {}
+    verdict = second = pd.DataFrame()
     for level in ("matched", "native"):
         d = real[real.level == level]
         for col in ("locked_mean", "locked_median", "noise"):
@@ -63,8 +63,10 @@ if real is not None:
             tab.columns = ["ratio", "low", "high"]
             tab["worse in"] = [f"{int((r[a] > 0).sum())}/{len(r)}" for a in ARMS]
             print(f"\n{level}, {col}, ratio to wsinc5\n", tab.round(4).to_string())
-            if (level, col) == ("matched", "locked_mean"):
+            if (level, col) == ("matched", "locked_median"):
                 verdict = tab
+            if (level, col) == ("matched", "locked_mean"):
+                second = tab
     f = real[real.level == "native"].pivot_table(index="run", columns="arm", values="fwhm_native")
     print("\nnative smoothness / wsinc5:", f.div(f.wsinc5, axis=0).mean().round(3).to_dict())
     print("\n## Verdict")
@@ -75,7 +77,7 @@ if real is not None:
         fast = slower.get(a, np.nan)
         if q.ratio <= 1 and q.high <= 1.01 and sim_ok.get(a) and fast >= 1:
             say = "may replace wsinc5"
-        elif fast >= 1.5 and q.high <= 1.02:
+        elif fast >= 1.5 and q.high <= 1.02 and second.loc[a, "high"] <= 1.02:
             say = "worth offering"
         else:
             say = "drop"
