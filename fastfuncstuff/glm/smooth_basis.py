@@ -439,7 +439,7 @@ def fit_smooth_selected(
         )
 
     n_lam = int(lams.numel()) if rule == "loro" else 1
-    chunk = estimate_chunk_size(n_vox, n_t, n_task * (1 + n_pen * n_lam), device, operation="glm")
+    chunk = estimate_chunk_size(n_vox, n_t, n_task * (1 + n_pen * n_lam), device, use_double=True)
     choice_pen = torch.zeros(n_vox, dtype=torch.long)
     choice_lam = torch.ones(n_vox, dtype=torch.float64)
     ss_best = torch.zeros(n_vox, dtype=torch.float64)
@@ -612,7 +612,7 @@ def choose_global_lambda(
     r2_ols = torch.zeros(n_vox, dtype=torch.float32)
     r2_rule = torch.zeros(n_vox, dtype=torch.float32)
     live_all = torch.zeros(n_vox, dtype=torch.bool)
-    chunk = estimate_chunk_size(n_vox, n_t, n_task * (n_lam + 2), device, operation="glm")
+    chunk = estimate_chunk_size(n_vox, n_t, n_task * (n_lam + 2), device, use_double=True)
     starts = range(0, n_vox, chunk)
     for a in tqdm(
         starts,
@@ -709,7 +709,7 @@ def _residual_autocorr(
     rho1 = torch.zeros(n_vox, dtype=torch.float64)
     rho2 = torch.zeros(n_vox, dtype=torch.float64)
     r2 = torch.zeros(n_vox, dtype=torch.float32)
-    chunk = estimate_chunk_size(n_vox, n_t, n_task, device, operation="glm")
+    chunk = estimate_chunk_size(n_vox, n_t, n_task, device, use_double=True)
     for a in range(0, n_vox, chunk):
         b = min(a + chunk, n_vox)
         y = data[a:b].to(device=device).to(torch.float64)

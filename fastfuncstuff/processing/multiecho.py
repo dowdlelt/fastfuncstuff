@@ -27,7 +27,7 @@ import torch
 from torch import Tensor
 from tqdm.auto import tqdm
 
-from fastfuncstuff.memory import estimate_chunk_size
+from fastfuncstuff.memory import bytes_per_voxel_t2s_curvefit, estimate_chunk_size
 from fastfuncstuff.utils import warn_mps_float32_precision, widest_float_dtype
 
 # ---------------------------------------------------------------------------
@@ -345,8 +345,8 @@ def fit_curvefit_gpu(
         n_timepoints=m,
         n_regressors=2,
         device=device,
-        operation="glm",
         use_double=True,
+        bytes_per_item=bytes_per_voxel_t2s_curvefit(m),
     )
     outs = [torch.empty(b, dtype=y.dtype, device=device) for _ in range(5)]
     failures = torch.empty(b, dtype=torch.bool, device=device)

@@ -839,14 +839,15 @@ class TestGlmPlannerHelpers:
         without = bytes_per_voxel_arma_gls(200, 10, has_glts=False)
         assert with_glts - without == pytest.approx(10 * 10 * 4 / 0.85, abs=2)
 
-    def test_ridge_cv_charges_per_fraction_timeseries(self):
-        """The per-fraction prediction accumulators dominate: n_fracs x T."""
+    def test_ridge_cv_keeps_a_timeseries_per_fraction_only_when_folds_overlap(self):
         from fastfuncstuff.memory import bytes_per_voxel_ridge_cv
 
-        small = bytes_per_voxel_ridge_cv(300, 20, n_fractions=1)
-        large = bytes_per_voxel_ridge_cv(300, 20, n_fractions=21)
-        assert large - small >= 20 * 2 * 300 * 4
-        assert large > bytes_per_voxel_ridge(300, 20, n_fractions=21)
+        def per_fraction(partition):
+            lo, hi = (bytes_per_voxel_ridge_cv(300, 20, f, partition) for f in (1, 21))
+            return (hi - lo) / 20
+
+        assert per_fraction(False) >= 300 * 4
+        assert per_fraction(True) < 300
 
 
 class TestNordicBudgetSharedCard:

@@ -1154,8 +1154,10 @@ def fit_ridge_single_trial(
     if chunk_size is None:
         # Per-voxel designs: size for the max trials across voxels.
         n_regressors = n_trials if per_voxel_design else design_matrix.shape[1]
-        # "ridge_cv", not "ridge": each chunk holds a full-length prediction
-        # timeseries per fraction until every fold has landed in it.
+        # "ridge_cv", not "ridge": unless the folds test every run exactly once, a
+        # chunk holds a full-length prediction timeseries per fraction.
+        tested = sorted(r for _, te in cv_splits for r in te)
+        partition = tested == list(range(len(run_starts)))
         chunk_size = estimate_chunk_size(
             n_voxels=n_voxels,
             n_timepoints=n_timepoints,
@@ -1163,6 +1165,8 @@ def fit_ridge_single_trial(
             device=device,
             operation="ridge_cv",
             n_fractions=n_fracs,
+            n_runs=len(run_starts),
+            n_splits=len(run_starts) if partition else 0,
         )
         if verbose:
             print(f"  Auto-determined chunk size: {chunk_size:,} voxels")

@@ -60,7 +60,7 @@ from torch import Tensor
 from tqdm import tqdm
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.memory import estimate_chunk_size
+from fastfuncstuff.memory import bytes_per_voxel_varpart, estimate_chunk_size
 from fastfuncstuff.unique import sorted_unique
 from fastfuncstuff.utils import get_device, pinv_f64
 
@@ -794,7 +794,15 @@ def partition_variance(
             n_timepoints=n_trials,
             n_regressors=off + 1,
             device=device,
-            operation="xval",
+            bytes_per_item=bytes_per_voxel_varpart(
+                n_trials,
+                n_bands,
+                len(folds),
+                n_pairs=len(pair_bands),
+                max_rank=max(pair_rank.values(), default=0),
+                n_taus=n_nuclear_taus,
+                nested=nested_gamma,
+            ),
         )
 
     r2_out = {m: torch.zeros(n_vox) for m in models}
@@ -1900,7 +1908,9 @@ def permutation_test(
             n_timepoints=design.n_trials,
             n_regressors=ops.n_cells,
             device=device,
-            operation="xval",
+            bytes_per_item=bytes_per_voxel_varpart(
+                design.n_trials, len(ops.band_order), len(folds), nested=nested_gamma
+            ),
         )
 
     if nested_gamma:

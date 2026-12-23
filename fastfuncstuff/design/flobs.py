@@ -2525,19 +2525,16 @@ def fit_basis_fracridge(
     # of free VRAM.
     n_features = design_clean.shape[1]
     n_tp_test_max = max(n_tp_per_run)
-    # Chunk size via the memory module — the "ridge" operation's
-    # bytes_per_voxel formula scales linearly with n_fractions, which
-    # captures both the SVD-pass coefs tensor and the prediction
-    # pass's per-frac materialisation.
-    from fastfuncstuff.memory import estimate_chunk_size
+    from fastfuncstuff.memory import bytes_per_voxel_basis_fracridge, estimate_chunk_size
 
     v_chunk = estimate_chunk_size(
         n_voxels=n_voxels,
         n_timepoints=n_tp_test_max,
         n_regressors=n_features,
         device=device,
-        operation="ridge",
-        n_fractions=n_fracs,
+        bytes_per_item=bytes_per_voxel_basis_fracridge(
+            sum(n_tp_per_run), n_features, n_fracs, n_tp_test_max
+        ),
     )
     v_chunk = min(v_chunk, n_voxels)
     if verbose:

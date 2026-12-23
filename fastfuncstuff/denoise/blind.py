@@ -43,7 +43,7 @@ from tqdm.auto import tqdm
 from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.design.builder import legendre_polynomials
 from fastfuncstuff.glm.xval import project_out_nuisance_per_run
-from fastfuncstuff.memory import estimate_chunk_size
+from fastfuncstuff.memory import bytes_per_voxel_blindspot, estimate_chunk_size
 from fastfuncstuff.processing.mask import automask
 from fastfuncstuff.utils import get_device
 
@@ -1119,19 +1119,19 @@ def _choose_chunk_size(
     n_voxels: int,
     n_timepoints: int,
     hidden_channels: int,
+    n_blocks: int,
     device: torch.device,
     override: int | None,
 ) -> int:
     """Use ``fastfuncstuff.memory.estimate_chunk_size`` to size voxel mini-batches/chunks."""
     if override is not None:
         return max(1, min(int(override), n_voxels))
-    # Approximate activation footprint in terms of GLM regressors proxy
     est = estimate_chunk_size(
         n_voxels=n_voxels,
         n_timepoints=n_timepoints,
-        n_regressors=max(16, hidden_channels * 4),
+        n_regressors=hidden_channels,
         device=device,
-        operation="denoise",
+        bytes_per_item=bytes_per_voxel_blindspot(n_timepoints, hidden_channels, n_blocks),
         min_chunk_size=min(256, n_voxels),
         max_chunk_size=min(4096, n_voxels),
     )
@@ -1231,6 +1231,7 @@ def _train_model_on_pairs(
         n_voxels=n_vox_ref,
         n_timepoints=t_len,
         hidden_channels=config.hidden_channels,
+        n_blocks=config.n_temporal_blocks,
         device=device,
         override=config.batch_voxels,
     )
@@ -1365,6 +1366,7 @@ def _infer_volume_chunked(
         n_voxels=n_v,
         n_timepoints=t_len,
         hidden_channels=config.hidden_channels,
+        n_blocks=config.n_temporal_blocks,
         device=device,
         override=config.batch_voxels,
     )

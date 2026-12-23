@@ -856,7 +856,7 @@ def _cap_batch_to_free_vram(
     this moment, so it adapts to whatever else is already resident (the data
     itself, when it lives on the GPU).
     """
-    if device.type != "cuda":
+    if device.type == "cpu":
         return effective_batch_size
 
     max_train_tps = 0

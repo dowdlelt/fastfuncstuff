@@ -1112,7 +1112,9 @@ def bytes_per_voxel_cross_run_combos(
     per_combo = 3 * n_combos * n_conditions * 8
     # Running sums, plus the solve's own workspace.
     scratch = n_combos * 8 + n_other_runs * n_conditions * 8 + n_combos * n_conditions * 8
-    return data + per_combo + scratch
+    # One run promoted to float64 while it is projected.
+    promote = 3 * n_timepoints_run * 8
+    return data + per_combo + scratch + promote
 
 
 def bytes_per_voxel_ica_varnorm(
@@ -1196,12 +1198,13 @@ def bytes_per_voxel_lss(
     count being batched in the current solve.
 
     Per voxel during a chunk:
-    - y_chunk slice (float32 on device)        : n_timepoints * 4
+    - y_chunk slice, its bin's rows and their
+      float64 copy's float32 source            : n_timepoints * 12
     - batched X.T @ y RHS (float64)            : n_trials * K_total * 8
     - batched β result (float64)               : n_trials * K_total * 8
     - transient (resid scratch, etc.)          : n_trials * K_total * 8
     """
-    return n_timepoints * 4 + 3 * n_trials * n_regressors_total * 8
+    return n_timepoints * 12 + 3 * n_trials * n_regressors_total * 8
 
 
 def bytes_per_voxel_arma(
@@ -1264,13 +1267,13 @@ def bytes_per_voxel_arma_dsort(
     ``p_ext = p + q``):
     - extended whitened design X_ext : n_timepoints * p_ext
     - X'X, Cholesky factor, inverse  : 3 * p_ext^2
-    - whitened Y row + dsort cols    : (1 + q) * n_timepoints
-    - residual / prediction scratch  : 2 * n_timepoints
+    - Y rows and dsort columns, raw and whitened, with the prediction and
+      residual in both spaces        : (7 + 2q) * n_timepoints
 
     Returned in float32 bytes; ``estimate_chunk_size`` scales for float64.
     """
     p_ext = n_regressors + n_dsort
-    return (n_timepoints * p_ext + 3 * p_ext * p_ext + (3 + n_dsort) * n_timepoints) * 4
+    return (n_timepoints * p_ext + 3 * p_ext * p_ext + (7 + 2 * n_dsort) * n_timepoints) * 4
 
 
 def bytes_per_voxel_arma_gls(
@@ -1307,25 +1310,22 @@ def bytes_per_voxel_ridge_cv(
     n_timepoints: int,
     n_regressors: int,
     n_fractions: int,
+    folds_partition: bool = False,
 ) -> int:
     """Memory per voxel for one chunk of ``glm.ridge``'s cross-validated fit.
 
-    :func:`bytes_per_voxel_ridge` charges ``n_fractions`` only for betas, but the
-    CV chunk keeps a whole held-out prediction timeseries *per fraction* for
-    every fold to land in, so the dominant term is ``n_fractions x
-    n_timepoints``. Per voxel:
-    - GLM working set (data, cleaned data, projections): see
-      :func:`bytes_per_voxel_glm`
-    - per-fraction prediction accumulators: n_fractions x n_timepoints
-    - one fold's (n_test, n_fractions) prediction before the scatter: bounded
-      by n_fractions x n_timepoints
-    - train/final coefficient stacks and condition-average betas:
-      3 x n_fractions x n_regressors
-    - CV R² per fraction: n_fractions
+    What dominates depends on the folds. When the test sets split the series
+    exactly once (leave-one-run-out, ``folds_partition``), each fold's error is
+    summed as it is made and nothing is kept per fraction but that sum.
+    Otherwise a whole held-out prediction timeseries *per fraction* waits for
+    every fold to land in it, plus one for the data it is scored against.
+    Common to both: the data's cleaned, fold and residual copies, and the
+    rotated coefficients, which are formed one fraction at a time.
     """
-    base = bytes_per_voxel_glm(n_timepoints, n_regressors)
-    per_frac = 2 * n_timepoints + 3 * n_regressors + 1
-    return base + n_fractions * per_frac * 4
+    elems = 7 * n_timepoints + 8 * n_regressors + 2 * n_fractions
+    if not folds_partition:
+        elems += (n_fractions + 1) * n_timepoints
+    return elems * 4
 
 
 def bytes_per_row_slicetime(n_timepoints: int) -> int:
@@ -2041,7 +2041,7 @@ def dyn_chunk_estimator(
 
     if safety_factor is None:
         safety_factor = (
-            config.gpu_safety_factor if device.type == "cuda" else config.cpu_safety_factor
+            config.cpu_safety_factor if device.type == "cpu" else config.gpu_safety_factor
         )
 
     # Auto-detect data location
@@ -2089,15 +2089,15 @@ def dyn_chunk_estimator(
 
     if operation == "denoise" and streaming_stats:
         # LORO denoising with streaming statistics
-        # GPU memory per voxel:
-        # - Train data chunk: n_train_tps × 4 bytes
-        # - Test data chunk: n_test_tps × 4 bytes
-        # - Streaming stats accumulators: (max_components + 1) × 3 × 8 bytes (negligible)
-        # - Design matrices and pinv: shared across voxels (overhead)
-        bytes_per_voxel = (n_train_tps + n_test_tps) * 4
-
-        # Add small overhead for intermediate arrays
-        bytes_per_voxel = int(bytes_per_voxel * 1.15)
+        # Runs are streamed one at a time, so this follows ONE run, not the series:
+        # - the run uploaded, projected, predicted and scored: 6 copies, or 9 when
+        #   the scoring reference is itself projected per count (clean_reference)
+        # - per component count: X'y sums and betas, one value per task column
+        # - per component count: 3 float64 streaming sums
+        n_copies = 9 if per_component_actuals else 6
+        n_counts = max_components + 1
+        bytes_per_voxel = 4 * (n_copies * n_test_tps + 3 * n_counts * n_task_regressors)
+        bytes_per_voxel += 24 * n_counts
 
     elif operation == "denoise" and not streaming_stats:
         # Split-half or other CV with full prediction accumulators
@@ -2207,6 +2207,86 @@ def bytes_per_voxel_interp_triton(ntaps: int) -> int:
     return (ntaps + 4) * 4
 
 
+def bytes_per_voxel_decay_fit(n_timepoints: int, n_echoes: int) -> int:
+    """Complex per-timepoint echo fit (``complex_me/physics.py``), float32 bytes.
+
+    Every (voxel, timepoint) is its own small solve, so the solver's per-echo
+    workspace is multiplied by T; a GLM model misses it and ran 6-7x under.
+    """
+    return n_timepoints * (25 * n_echoes + 29) * 4
+
+
+def bytes_per_voxel_t2s_curvefit(n_echoes: int) -> int:
+    """Levenberg-Marquardt T2*/S0 fit (``multiecho.fit_curvefit_gpu``), float32 bytes."""
+    return (11 * n_echoes + 27) * 4
+
+
+def bytes_per_voxel_basis_fracridge(
+    n_timepoints: int, n_regressors: int, n_fractions: int, n_test: int
+) -> int:
+    """FLOBS basis ridge, one fold: fit all fractions, then predict the held-out run.
+
+    The rotated and final coefficient stacks (one of them float64) coexist, and the
+    prediction, residual and its square are each ``n_test`` long per fraction.
+    ``n_timepoints`` is the whole series: the clean data and its fold slice.
+    """
+    per_fraction = 3 * max(n_test, n_regressors) + n_regressors
+    return 4 * (n_fractions * per_fraction + 4 * n_test + 2 * n_timepoints)
+
+
+def bytes_per_voxel_varpart(
+    n_trials: int,
+    n_bands: int,
+    n_folds: int,
+    n_pairs: int = 0,
+    max_rank: int = 1,
+    n_taus: int = 0,
+    nested: bool = True,
+) -> int:
+    """Variance partitioning with per-voxel gammas (``stats/variance_partition.py``).
+
+    Nested gamma selection keeps every outer fold's inner predictions alive at once --
+    ``n_folds x n_train x (n_bands + 1)`` -- which dwarfs the betas themselves. The rest
+    is the partials and their active-band copies, and the rank/threshold sweeps.
+    """
+    n_train = n_trials * max(n_folds - 1, 1) // max(n_folds, 1)
+    width = 5 + 2 * max(n_bands - 1, 0)
+    elems = (3 * n_bands + 2) * n_trials
+    elems += n_pairs * n_folds * (max_rank + 1) * width
+    elems += 2 * n_folds * n_taus * width if n_pairs else 0
+    if nested:
+        elems += n_folds * n_train * (n_bands + 1)
+    return 4 * elems
+
+
+def bytes_per_patch_complex_svd(n_rows: int, n_cols: int) -> int:
+    """One complex64 patch through SVD, shrinkage and rebuild (``complex_me/unmix.py``)."""
+    k = min(n_rows, n_cols)
+    return 8 * (2 * n_rows * n_cols + 2 * n_rows * k + n_cols * k)
+
+
+def bytes_per_column_flow_posterior(
+    n_samples: int, hidden_dim: int, context_dim: int, param_dim: int
+) -> int:
+    """Posterior sampling through a coupling flow: every sample is a network row."""
+    return 4 * n_samples * (2 * hidden_dim + context_dim + 5 * param_dim)
+
+
+def bytes_per_voxel_blindspot(n_timepoints: int, hidden_channels: int, n_blocks: int) -> int:
+    """One training step of the blind-spot denoiser: activations kept for backward."""
+    return 4 * n_timepoints * hidden_channels * (28 + 17 * n_blocks)
+
+
+def bytes_per_voxel_segment_apply(n_channels: int, n_gaussians: int, n_tissues: int) -> int:
+    """Full-resolution posterior pass of the tissue segmentation, float32 bytes.
+
+    Coordinates, warp and bias take ~22 values; on top sits either the resampled
+    prior or the Gaussian likelihood's per-channel work, whichever is larger.
+    """
+    likelihood = (3 * n_channels + 1) * n_gaussians + n_tissues
+    return 4 * (22 + max(6 * n_tissues, likelihood))
+
+
 def estimate_chunk_size(
     n_voxels: int,
     n_timepoints: int,
@@ -2224,6 +2304,7 @@ def estimate_chunk_size(
     n_splits: int = 1,
     verbose: bool = False,
     empty_cache: bool = True,
+    bytes_per_item: int | None = None,
 ) -> int:
     """
     Estimate optimal chunk size for memory-efficient processing.
@@ -2257,6 +2338,9 @@ def estimate_chunk_size(
         Passed to :func:`get_available_memory`. Pass False when planning
         inside a loop: a flush there is a device sync per iteration and hands
         back blocks the caching allocator is about to reuse anyway.
+    bytes_per_item : int, optional
+        Per-voxel float32 bytes from a ``bytes_per_*`` model, used in place of the
+        one ``operation`` selects. For work no operation name describes.
 
     Returns
     -------
@@ -2305,7 +2389,9 @@ def estimate_chunk_size(
 
     # Get per-voxel memory requirement
     operation = operation.lower()
-    if operation == "glm":
+    if bytes_per_item is not None:
+        bytes_per_voxel = bytes_per_item
+    elif operation == "glm":
         bytes_per_voxel = bytes_per_voxel_glm(n_timepoints, n_regressors)
     elif operation == "xval":
         bytes_per_voxel = bytes_per_voxel_xval(n_timepoints, n_regressors)
@@ -2384,7 +2470,10 @@ def estimate_chunk_size(
         bytes_per_voxel = bytes_per_voxel_glm(n_timepoints, n_trials)
         bytes_per_voxel += 4 * n_designs * (8 * n_trials + 4 * n_runs * n_regressors)
     elif operation == "ridge_cv":
-        bytes_per_voxel = bytes_per_voxel_ridge_cv(n_timepoints, n_regressors, n_fractions)
+        # n_splits == n_runs flags folds that partition the series (LORO).
+        bytes_per_voxel = bytes_per_voxel_ridge_cv(
+            n_timepoints, n_regressors, n_fractions, folds_partition=n_splits == n_runs > 1
+        )
     elif operation == "slicetime":
         bytes_per_voxel = bytes_per_row_slicetime(n_timepoints)
     elif operation == "lss":

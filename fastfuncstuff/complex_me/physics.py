@@ -28,7 +28,7 @@ import numpy as np
 import torch
 
 from fastfuncstuff._compile import safe_compile
-from fastfuncstuff.memory import estimate_chunk_size
+from fastfuncstuff.memory import bytes_per_voxel_decay_fit, estimate_chunk_size
 from fastfuncstuff.utils import linalg_device
 
 TWO_PI = 2.0 * math.pi
@@ -530,9 +530,9 @@ def fit_complex_me_parameters(
             n_timepoints=n_echoes * n_time,
             n_regressors=4,
             device=work_device,
-            operation="glm",
             use_double=use_double,
             empty_cache=False,
+            bytes_per_item=bytes_per_voxel_decay_fit(n_time, n_echoes),
         )
     chunk_size = max(1, min(int(chunk_size), max(n_vox, 1)))
 
