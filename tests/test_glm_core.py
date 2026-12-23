@@ -1465,3 +1465,31 @@ def test_regressor_of_one_run_matches_the_block_diagonal_design():
     assert fit.betas is not None and fit.tstats is not None
     np.testing.assert_allclose(fit.betas[0, 0].item(), beta, rtol=1e-6)
     np.testing.assert_allclose(fit.tstats[0, 0].item(), t, rtol=1e-6)
+
+
+def test_fit_glm_solves_a_crowded_tent_design_exactly():
+    """Events far closer than the TR leave 13 TENT knots nearly collinear. Solved from a
+    float32 X'y the betas of a real run were 9% off, where 3dDeconvolve is exact."""
+    from fastfuncstuff.glm.core import fit_glm
+
+    rng = np.random.default_rng(0)
+    n_t, tr, step = 1700, 0.556, 0.033
+    on = np.convolve(rng.random(int(n_t * tr / step) // 300 + 2) > 0.3, [1], "same")
+    onsets = np.flatnonzero(np.repeat(on, 300)) * step
+    lag = np.arange(n_t)[:, None] * tr - onsets[None, :]
+    knots = np.arange(13) * tr
+    tent = np.stack([np.clip(1 - np.abs(lag - k) / tr, 0, None).sum(1) for k in knots], 1)
+    drift = np.polynomial.legendre.legvander(np.linspace(-1, 1, n_t), 7)
+    design = np.concatenate([tent, drift], 1).astype(np.float32)
+    data = (1000 + 20 * rng.normal(size=(60, n_t))).astype(np.float32)
+    exact = np.linalg.lstsq(design.astype(np.float64), data.T.astype(np.float64), rcond=None)[0].T
+    fit = fit_glm(
+        torch.from_numpy(data),
+        torch.from_numpy(design),
+        tr=tr,
+        max_poly_degree=-1,
+        device=torch.device("cpu"),
+        verbose=False,
+    )
+    err = np.asarray(fit.betas)[:, :13] - exact[:, :13]
+    assert np.linalg.norm(err) < 1e-3 * np.linalg.norm(exact[:, :13])

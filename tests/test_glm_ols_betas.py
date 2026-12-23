@@ -1,4 +1,4 @@
-"""design_cholesky / ols_betas: the same betas lstsq gives, without re-factoring.
+"""design_solve_matrix / ols_betas: the same betas lstsq gives, without re-factoring.
 
 These exist because a voxel-chunk loop that calls lstsq per chunk re-factors a
 design that never changes. The contract is that hoisting the factorization does
@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import torch
 
-from fastfuncstuff.glm.core import design_cholesky, ols_betas
+from fastfuncstuff.glm.core import design_cholesky, design_solve_matrix, ols_betas
 
 CPU = torch.device("cpu")
 
@@ -22,10 +22,10 @@ def _problem(n_tp=120, p=8, n_vox=50, seed=0):
     return design, data
 
 
-def test_cholesky_betas_match_lstsq():
+def test_betas_match_lstsq():
     design, data = _problem()
     expected = torch.linalg.lstsq(design, data.T).solution.T
-    got = ols_betas(design, data, cholesky_L=design_cholesky(design))
+    got = ols_betas(design, data, pinv_design=design_solve_matrix(design))
     assert torch.allclose(got, expected, rtol=1e-8, atol=1e-8)
 
 
@@ -38,10 +38,10 @@ def test_betas_do_not_depend_on_how_the_voxels_are_chunked():
     loop this replaces.
     """
     design, data = _problem(n_vox=64)
-    chol = design_cholesky(design)
-    whole = ols_betas(design, data, cholesky_L=chol)
+    solve = design_solve_matrix(design)
+    whole = ols_betas(design, data, pinv_design=solve)
     chunked = torch.cat(
-        [ols_betas(design, data[i : i + 7], cholesky_L=chol) for i in range(0, 64, 7)]
+        [ols_betas(design, data[i : i + 7], pinv_design=solve) for i in range(0, 64, 7)]
     )
     assert torch.allclose(whole, chunked, rtol=1e-13, atol=1e-13)
 
@@ -49,8 +49,8 @@ def test_betas_do_not_depend_on_how_the_voxels_are_chunked():
 def test_rank_deficient_design_declines_the_factor_and_still_solves():
     design, data = _problem(p=6)
     design[:, 5] = design[:, 2]  # exact collinearity: X'X is singular
-    assert design_cholesky(design) is None
-    betas = ols_betas(design, data, cholesky_L=None)
+    assert design_cholesky(design) is None and design_solve_matrix(design) is None
+    betas = ols_betas(design, data, pinv_design=None)
     assert betas.shape == (data.shape[0], design.shape[1])
     assert torch.isfinite(betas).all()
 
@@ -60,7 +60,7 @@ def test_a_fit_is_actually_recovered():
     design, _ = _problem(p=4, n_vox=1)
     true_betas = torch.tensor([[1.5, -2.0, 0.25, 3.0]], dtype=torch.float64)
     data = (design @ true_betas.T).T
-    got = ols_betas(design, data, cholesky_L=design_cholesky(design))
+    got = ols_betas(design, data, pinv_design=design_solve_matrix(design))
     assert torch.allclose(got, true_betas, rtol=1e-8, atol=1e-8)
 
 
@@ -68,5 +68,5 @@ def test_float32_path_matches_lstsq_to_single_precision():
     design, data = _problem()
     design, data = design.float(), data.float()
     expected = torch.linalg.lstsq(design, data.T).solution.T
-    got = ols_betas(design, data, cholesky_L=design_cholesky(design))
+    got = ols_betas(design, data, pinv_design=design_solve_matrix(design))
     assert torch.allclose(got, expected, rtol=1e-4, atol=1e-5)
