@@ -687,6 +687,20 @@ def _take_out_lead(mats: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torc
     return q, y, ok
 
 
+def _to_unit_trace(gram: torch.Tensor) -> torch.Tensor:
+    """Scale each matrix of ``gram`` (B, N, N) in place to a trace between 0.5 and 1, and
+    return the factors (B, 1) that undo it on the eigenvalues.
+
+    A patch that was one component and nothing else is left with rounding, ~1e-14, and
+    cuSOLVER's float32 solver underflows on that and fails the whole batch (ds006206's
+    masked background, 2026-12-23). Powers of two, so no other result changes a digit."""
+    trace = torch.diagonal(gram, dim1=-2, dim2=-1).real.sum(-1)
+    exponent = torch.frexp(trace).exponent
+    one = torch.ones_like(trace)
+    gram *= torch.ldexp(one, -exponent)[:, None, None]
+    return torch.ldexp(one, exponent)[:, None]
+
+
 def _put_lead_first(
     s: torch.Tensor, v: torch.Tensor | None, q: torch.Tensor, y: torch.Tensor, ok: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -873,8 +887,12 @@ def _llr_denoise(
         n_bx = nx_p + kx_tiles - 1
         n_by = ny_p + ky_tiles - 1
         nx_used, ny_used = n_bx * sx, n_by * sy
-        # Keep tile Grams L3/GPU-resident: 1 slice per chunk on CPU, up to 4 on GPU.
-        z_chunk = 1 if device.type == "cpu" else 4
+        # Keep tile Grams L3/GPU-resident: 1 slice per chunk on CPU, up to 4 on GPU, where
+        # two sets of them coexist beside whatever volumes the caller holds.
+        z_chunk = 1
+        if device.type != "cpu":
+            slice_bytes = 2 * n_bx * n_by * nt * nt * data.element_size()
+            z_chunk = max(1, min(4, get_available_memory(device) // slice_bytes))
         idx_range_K = torch.arange(K, device=device).unsqueeze(0)
         for z0 in range(0, nz, z_chunk):
             z1 = min(nz, z0 + z_chunk)
@@ -1143,6 +1161,7 @@ def _llr_denoise(
                     act = active_idx_cpu.to(q1.device)
                     lead = (q1[act], y1[act], has1[act])
                 return True, [(batch_start, B, flat_b, g_trace, job, active_idx_cpu, lead)]
+            scale = _to_unit_trace(G)
             if return_recon:
                 eigvals, V = plinalg.eigh(G)  # ascending
                 del G
@@ -1153,7 +1172,7 @@ def _llr_denoise(
                 del G
                 mats = None
             # Flip to descending order (SVD convention)
-            s0 = torch.sqrt(torch.clamp(eigvals.flip(1), min=0))  # (B, K)
+            s0 = torch.sqrt(torch.clamp(eigvals.flip(1) * scale, min=0))  # (B, K)
             del eigvals
             if V is not None:
                 V = V.flip(2)  # columns now match descending eigenvalue order
