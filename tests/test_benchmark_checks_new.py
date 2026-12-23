@@ -368,6 +368,32 @@ def test_3dqwarp_blip_arm_moves_only_along_the_phase_encoding_axis():
                       "k": {"-noXdis", "-noYdis"}}  # fmt: skip
 
 
+def test_warp_score_sees_a_true_correction_that_plain_images_hide():
+    """Distort one head both ways and undo it: the score must return to ~1, and the wrong
+    direction must not."""
+    from scipy.ndimage import gaussian_filter
+
+    from fastfuncstuff.benchmark.checks.blipflip import pull_along_pe
+
+    rng = np.random.default_rng(0)
+    head = gaussian_filter(rng.random((24, 48, 24)), 1.5) - 0.4
+    y = np.arange(48)[None, :, None]
+    shift = np.broadcast_to(2.0 * np.exp(-((y - 24) ** 2) / 60.0), head.shape)
+
+    def undone(sign):  # invert x + s(x) by iteration, so each scan is a true distortion
+        inv = np.zeros_like(shift)
+        for _ in range(60):
+            inv = -np.interp(y + inv, np.arange(48.0), sign * shift[0, :, 0])
+        return pull_along_pe(head, inv, 1)
+
+    up, down = undone(1.0), undone(-1.0)
+    c = (slice(4, -4),) * 3
+    r = lambda a, b: np.corrcoef(a[c].ravel(), b[c].ravel())[0, 1]  # noqa: E731
+    right = r(pull_along_pe(up, shift, 1), pull_along_pe(down, -shift, 1))
+    wrong = r(pull_along_pe(up, -shift, 1), pull_along_pe(down, shift, 1))
+    assert right > 0.99 and right > r(up, down) + 0.1 > wrong
+
+
 def test_blipflip_detects_mislabelled_phase_images():
     """ds001499 sub-CSI1 ses-16 run-03 stores wrapped Siemens phase as _epi."""
     from fastfuncstuff.benchmark.checks.blipflip import _is_phase_image
@@ -867,3 +893,35 @@ def test_ffs_timing_honours_explicit_cpu_threads(monkeypatch):
     assert ffs_threads("cpu") == 12
     assert ffs_threads("cpu,3") == 3
     assert ffs_threads("cuda,3") is None
+
+
+def test_micare_pairs_components_by_time_course_and_counts_relabelled_ones():
+    from fastfuncstuff.benchmark.checks.micare import component_agreement, t2star_agreement
+
+    rng = np.random.default_rng(0)
+    data = rng.normal(size=(30, 80)).astype(np.float32)
+    ref = {
+        "t2s": np.linspace(0.02, 0.06, 30),
+        "optcom": data,
+        "denoised": data,
+        "mixing": rng.normal(size=(80, 4)),
+        "label": np.array(["accepted", "rejected", "accepted", "rejected"]),
+        "varex": np.array([40.0, 30.0, 20.0, 10.0]),
+    }
+    order = [2, 0, 3, 1]  # the same components, shuffled and sign-flipped
+    ffs = {**ref, "mixing": -ref["mixing"][:, order], "label": ref["label"][order]}
+    assert component_agreement(ref, ffs)["labels_changed"] == 0
+    ffs["label"] = np.where(np.arange(4) == 1, "rejected", ffs["label"])  # component 0
+    got = component_agreement(ref, ffs)
+    assert got["labels_changed"] == 1 and got["labels_changed_varex"] == 40.0
+    fewer = {**ref, "mixing": ref["mixing"][:, :3], "label": ref["label"][:3],
+             "varex": ref["varex"][:3]}  # fmt: skip
+    assert component_agreement(ref, fewer)["labels_changed"] == 1
+    assert component_agreement(fewer, ref)["labels_changed"] == 1
+    off = {**ref, "t2s": ref["t2s"] * np.where(np.arange(30) == 5, 1.02, 1.0)}
+    tes = [0.015, 0.035, 0.055]
+    got = t2star_agreement(ref, off, tes)
+    assert abs(got["t2star_max_rel_diff"] - 0.02) < 1e-9 and got["echo_weight_max_diff"] > 1e-3
+    # no decay at all: T2* is arbitrary there and the weights do not care
+    flat = [{**ref, "t2s": np.where(np.arange(30) == 5, t, ref["t2s"])} for t in (617.0, 610.0)]
+    assert t2star_agreement(*flat, tes)["echo_weight_max_diff"] < 1e-5

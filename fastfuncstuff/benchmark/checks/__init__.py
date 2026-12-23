@@ -21,6 +21,7 @@ from .group import GroupCheck, GroupClustsimCheck
 from .localacf import LocalAcfCheck
 from .locomoco import LocomocoCheck
 from .melodic import MelodicCheck
+from .micare import MicareCheck
 from .moco import MocoCheck
 from .nordic import NordicCheck
 from .nwarp import NwarpCheck
@@ -56,6 +57,7 @@ CHECKS: dict[str, type[Check]] = {
         WarpMniCheck,
         LocomocoCheck,
         MelodicCheck,
+        MicareCheck,
         FwhmCheck,
         ClustsimCheck,
         LocalAcfCheck,
