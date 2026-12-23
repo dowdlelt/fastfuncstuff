@@ -40,10 +40,18 @@ FFS_ARGS = ["-config", "standard", "-estmov"]  # b02b0 estimates movement at coa
 # "ffs" is the -fast tier ("standard" is its old name), kept because its smoothness sits on
 # topup b02b0's scale. The metric keys keep their old names so stored units still count.
 FFS_VARIANTS = {"ffs": FFS_ARGS, "ffs_workhard": ["-config", "workhard", "-estmov"]}
-# AFNI's arm, as afni_proc.py -blip_reverse_dset runs it (afnipy/db_mod.py): each image
-# automasked, the midpoint warp from 3dQwarp -plusminus, each image taken through its half
+# AFNI's arm: afni_proc.py -blip_reverse_dset's steps (afnipy/db_mod.py) as they are used in
+# practice, with a finer patch (its default is 9) and no motion off the phase-encoding axis,
+# which is all blipflip and topup allow. Runs at afni_proc's own settings were the arm
+# "qwarp"; the new key keeps the two apart.
 QWARP_ARGS = ["-plusminus", "-pmNAMES", "Rev", "For", "-pblur", "0.05", "0.05",
-              "-blur", "-1", "-1", "-noweight", "-minpatch", "9"]  # fmt: skip
+              "-blur", "-1", "-1", "-noweight", "-minpatch", "7"]  # fmt: skip
+
+
+def qwarp_args(pe: str) -> list[str]:
+    """3dQwarp's x, y, z are the dataset's own axes in storage order, as BIDS i, j, k are."""
+    keep = {"i": "X", "j": "Y", "k": "Z", "x": "X", "y": "Y", "z": "Z"}[pe[0]]
+    return [*QWARP_ARGS, *(f"-no{a}dis" for a in "XYZ" if a != keep)]
 
 
 def _pe_vector(pe: str) -> list[int]:
@@ -102,11 +110,11 @@ class BlipflipCheck(Check):
     report = ReportSpec(
         summary="Field from a blip-up/blip-down pair: ffs_blipflip (default, -fast) against "
         "topup b02b0; judged by how well the corrected pair agrees and by the field itself.",
-        tools={"raw": "uncorrected", "topup": "topup", "qwarp": "3dQwarp -plusminus",
+        tools={"raw": "uncorrected", "topup": "topup", "qwarp_pe": "3dQwarp -plusminus",
                "ffs_workhard": "ffs_blipflip (default)", "ffs": "ffs_blipflip -fast"},
-        timing={"ref": "topup", "ref_qwarp": "3dQwarp -plusminus",
+        timing={"ref": "topup", "ref_qwarp_pe": "3dQwarp -plusminus",
                 "ffs_workhard": "ffs_blipflip (default)", "ffs": "ffs_blipflip -fast"},
-        references=("raw", "topup", "ref", "qwarp", "ref_qwarp"),
+        references=("raw", "topup", "ref", "qwarp_pe", "ref_qwarp_pe"),
         metrics=(
             Metric("consistency.updown_r_{tool}", "Corrected up vs down, r", better="higher",
                    note="The two corrected images should be one image; raw shows the start."),
@@ -118,10 +126,10 @@ class BlipflipCheck(Check):
             Metric("reference.field_r", "Field, r with topup's (-fast)", better="higher"),
             Metric("reference.field_median_abs_diff_hz",
                    "Field, median |difference| from topup (Hz, -fast)"),
-            Metric("reference.field_r_qwarp", "3dQwarp's field (PE displacement), r with topup's",
+            Metric("reference.field_r_qwarp_pe", "3dQwarp's field (PE displacement), r with topup's",
                    better="higher"),
         ),
-        speedup=(("ffs_workhard", "ref"), ("ffs", "ref"), ("ffs_workhard", "ref_qwarp")),
+        speedup=(("ffs_workhard", "ref"), ("ffs", "ref"), ("ffs_workhard", "ref_qwarp_pe")),
         code=("fastfuncstuff.cli.blipflip", "fastfuncstuff.benchmark.checks.blipflip"),
         judged=(
             ("consistency.updown_nrms_{tool}", "ffs_workhard", "topup", 0.005),
@@ -248,7 +256,7 @@ class BlipflipCheck(Check):
             res.timings.append(("ref", "cpu", t_ref, threads))
         qw_dir = None
         if self.with_reference and self.qwarp_arm and available(QWARP_PM):
-            qw_dir = self._run_qwarp(up, down, work, log, res, threads)
+            qw_dir = self._run_qwarp(up, down, pes[0], work, log, res, threads)
         for side, args in FFS_VARIANTS.items():
             out = work / side
             out.mkdir(exist_ok=True)
@@ -322,21 +330,22 @@ class BlipflipCheck(Check):
             res.metrics["reference"] = {"mask_voxels": float(mask.sum())}
         if qw_dir is not None:
             qw_unw = np.stack([load(qw_dir / "up_dc.nii.gz"), load(qw_dir / "down_dc.nii.gz")], -1)
-            cons["updown_r_qwarp"], cons["updown_nrms_qwarp"] = consistency(qw_unw)
+            cons["updown_r_qwarp_pe"], cons["updown_nrms_qwarp_pe"] = consistency(qw_unw)
             qw_field = _pe_field_hz(qw_dir / "blip_warp_For_WARP.nii.gz", up, pes[0], readout)
             ref_m = res.metrics["reference"]
             if self.with_reference:
                 r_q = _r(qw_field[mask], tu_field[mask])
                 # the warp's sign convention is AFNI's own: score the field's shape
-                ref_m["field_r_qwarp"] = abs(r_q)
-                ref_m["field_sign_qwarp"] = float(np.sign(r_q))
-                ref_m["corrected_mean_r_qwarp"] = _r(qw_unw.mean(-1)[mask], mean_tu[mask])
+                ref_m["field_r_qwarp_pe"] = abs(r_q)
+                ref_m["field_sign_qwarp_pe"] = float(np.sign(r_q))
+                ref_m["corrected_mean_r_qwarp_pe"] = _r(qw_unw.mean(-1)[mask], mean_tu[mask])
             res.artifacts += [(qw_dir / "up_dc.nii.gz", "regenerable"),
                               (qw_dir / "down_dc.nii.gz", "regenerable"),
                               (qw_dir / "blip_warp_For_WARP.nii.gz", "keep")]  # fmt: skip
-            res.provenance["ref_qwarp"] = {"tool": "3dQwarp -plusminus", "args": QWARP_ARGS,
+            res.provenance["ref_qwarp_pe"] = {"tool": "3dQwarp -plusminus", "args": qwarp_args(pes[0]),
                                            "version": QWARP_PM.version(),
-                                           "recipe": "afni_proc.py -blip_reverse_dset"}  # fmt: skip
+                                           "recipe": "afni_proc.py -blip_reverse_dset, "
+                                           "-minpatch 7, PE axis only"}  # fmt: skip
         res.metrics["consistency"] = cons
 
         for p in (both, up, down, ffs / "dc_unwarped.nii.gz",
@@ -358,8 +367,10 @@ class BlipflipCheck(Check):
         }  # fmt: skip
         return res
 
-    def _run_qwarp(self, up: Path, down: Path, work: Path, log: Path, res, threads) -> Path:
-        """afni_proc's blip step on the frozen pair, timed whole: automask both, the
+    def _run_qwarp(
+        self, up: Path, down: Path, pe: str, work: Path, log: Path, res, threads
+    ) -> Path:
+        """afni_proc's blip steps on the frozen pair, timed whole: automask both, the
         midpoint warp, each image through its half (``up`` is the forward/base)."""
         d = work / "qwarp"
         d.mkdir(exist_ok=True)
@@ -368,14 +379,14 @@ class BlipflipCheck(Check):
         cmds = [
             ["3dAutomask", "-overwrite", "-prefix", str(d / "mask_up.nii.gz"), "-apply_prefix", str(mu), str(up)],
             ["3dAutomask", "-overwrite", "-prefix", str(d / "mask_down.nii.gz"), "-apply_prefix", str(md), str(down)],
-            ["3dQwarp", "-overwrite", *QWARP_ARGS, "-source", str(md), "-base", str(mu), "-prefix", str(warp)],
+            ["3dQwarp", "-overwrite", *qwarp_args(pe), "-source", str(md), "-base", str(mu), "-prefix", str(warp)],
             ["3dNwarpApply", "-overwrite", "-quintic", "-nwarp", str(d / "blip_warp_For_WARP.nii.gz"),
              "-source", str(up), "-prefix", str(d / "up_dc.nii.gz")],
             ["3dNwarpApply", "-overwrite", "-quintic", "-nwarp", str(d / "blip_warp_Rev_WARP.nii.gz"),
              "-source", str(down), "-prefix", str(d / "down_dc.nii.gz")],
         ]  # fmt: skip
         t = sum(timed(c, work, log, timeout_s=self.timeout_s) for c in cmds)
-        res.timings.append(("ref_qwarp", "cpu", t, threads))
+        res.timings.append(("ref_qwarp_pe", "cpu", t, threads))
         return d
 
     @staticmethod

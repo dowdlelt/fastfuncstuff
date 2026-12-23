@@ -360,6 +360,14 @@ def test_ffs_only_flag_reaches_only_checks_that_can_skip_their_reference():
     assert not can & {"melodic", "moco", "slicetime", "fc", "reml", "fwhm", "deconvolve", "nwarp"}
 
 
+def test_3dqwarp_blip_arm_moves_only_along_the_phase_encoding_axis():
+    from fastfuncstuff.benchmark.checks.blipflip import qwarp_args
+
+    locked = {pe: {a for a in qwarp_args(pe) if a.endswith("dis")} for pe in ("i", "j-", "k")}
+    assert locked == {"i": {"-noYdis", "-noZdis"}, "j-": {"-noXdis", "-noZdis"},
+                      "k": {"-noXdis", "-noYdis"}}  # fmt: skip
+
+
 def test_blipflip_detects_mislabelled_phase_images():
     """ds001499 sub-CSI1 ses-16 run-03 stores wrapped Siemens phase as _epi."""
     from fastfuncstuff.benchmark.checks.blipflip import _is_phase_image
