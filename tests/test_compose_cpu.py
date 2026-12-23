@@ -56,3 +56,22 @@ def test_blocked_lucas_kanade_matches_double_precision(gradient_weight, shape):
 
     for a, b in zip(flow(lambda t: t), flow(lambda t: t.double()), strict=True):
         torch.testing.assert_close(a.double(), b, rtol=0, atol=2e-5)
+
+
+def test_matrix_of_displaced_matches_the_plain_sum():
+    from fastfuncstuff.processing.compose_cpu import matrix_of_displaced
+
+    g = torch.Generator().manual_seed(5)
+    d = [torch.randn(7, 40, 33, generator=g) * 4 for _ in range(3)]
+    m = torch.eye(4) + 0.05 * torch.randn(4, 4, generator=g)
+    kk, jj, ii = torch.meshgrid(*(torch.arange(n).double() for n in d[0].shape), indexing="ij")
+    p = torch.stack([ii, jj, kk])
+    want = torch.einsum("ab,bkji->akji", m[:3, :3].double(), p + torch.stack(d).double())
+    want += m[:3, 3].double()[:, None, None, None]
+    for displacement in (False, True):
+        got = matrix_of_displaced(tuple(d), m, displacement)
+        assert got is not None
+        torch.testing.assert_close(
+            torch.stack(got), (want - displacement * p).float(), atol=1e-5, rtol=0
+        )
+    assert matrix_of_displaced(tuple(f.double() for f in d), m, True) is None
