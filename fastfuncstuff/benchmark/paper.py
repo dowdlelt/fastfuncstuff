@@ -97,6 +97,7 @@ def load_all(root: Path) -> dict:
                 tuple(spec.references),
                 spec.since,
                 since_device=spec.since_device,
+                judged_brains=spec.judged_brains,
             )
             if len(df):
                 out[name] = (spec, rescore.merge(root, name, df, runs), tim)

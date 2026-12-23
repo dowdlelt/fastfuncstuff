@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import html
+import json
 import re
 import sqlite3
 import subprocess
@@ -416,6 +417,7 @@ def load_check(
     since: str | None = None,
     stale_scope: str = "imports",
     since_device: tuple[tuple[str, str], ...] = (),
+    judged_brains: tuple[str, ...] = (),
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """(all runs wide, one row per unit (latest run), timings long over the runs kept).
 
@@ -541,6 +543,11 @@ def load_check(
     )
     if ref_tools:
         latest = _fill_reference_columns(latest, everything, ref_tools)
+    if judged_brains:
+        from .label_split import may_judge
+
+        keys = latest.unit_key.map(json.loads)
+        latest = latest[[may_judge(k.get(b) for b in judged_brains) for k in keys]]
     return allruns, latest.sort_values("unit_id").reset_index(drop=True), tim
 
 
@@ -1916,6 +1923,7 @@ def build_section(
         spec.since,
         stale_scope,
         since_device=spec.since_device,
+        judged_brains=spec.judged_brains,
     )
     if df.empty:
         return None
