@@ -1529,3 +1529,80 @@ def test_phase_filter_kept_on_the_host_gives_the_same_series(monkeypatch):
         return data
 
     torch.testing.assert_close(filtered(False), filtered(True), rtol=0, atol=1e-6)
+
+
+def _bright_patches(n_equal=1):
+    """Two patches of a long bright run: steady brightness ~300x the noise threshold, a few
+    signals, and noise whose singular values crowd the threshold."""
+    gen = torch.Generator().manual_seed(1)
+
+    def cplx(*shape):
+        return torch.complex(torch.randn(*shape, generator=gen), torch.randn(*shape, generator=gen))
+
+    m, n = 1500, 240
+    x = cplx(2, m, n)
+    if n_equal == 2:  # two nearly as strong as each other, the search's start halfway between
+        t = torch.arange(n) / n
+        for f, size in ((0.5, 1.0), (-0.5, 0.99)):  # (equal ones are one plane: any pick does)
+            along = cplx(2, m, 1)
+            along = (
+                along / torch.linalg.vector_norm(along, dim=1, keepdim=True) * 30 * size * m**0.5
+            )
+            x = x + along * torch.exp(2j * torch.pi * f * t).to(torch.complex64)
+        return x
+    steady = torch.ones(n, dtype=torch.complex64)[None, None] + 0.01 * cplx(2, 1, n)
+    return x + 30 * (1 + 0.3 * cplx(2, m, 1)) * steady
+
+
+def test_singular_values_at_the_threshold_survive_float32_squaring():
+    """The Gram's rounding error scales with the brightest component; it moved values at the
+    noise threshold by several times their spacing (ds006947, r with MATLAB .996 -> .99998)."""
+    from fastfuncstuff.denoise.nordic import _put_lead_first, _take_out_lead
+
+    x = _bright_patches() * 40
+    exact = torch.linalg.svdvals(x.to(torch.complex128))
+    mid = slice(100, 140)
+
+    plain = torch.linalg.eigvalsh(x.mH @ x).flip(1).clamp_min(0).sqrt()
+    y = x.clone()
+    q, along, ok = _take_out_lead(y)
+    assert bool(ok.all())
+    w, v = torch.linalg.eigh(y.mH @ y)
+    s, v = _put_lead_first(w.flip(1).clamp_min(0).sqrt(), v.flip(2), q, along, ok)
+    err = (s[:, :-1] - exact)[:, mid].abs().max()
+    assert err < 0.1 * (plain - exact)[:, mid].abs().max()
+    kept = v[:, :, :120]
+    torch.testing.assert_close(
+        kept.mH @ kept, torch.eye(120, dtype=v.dtype).expand(2, -1, -1), atol=2e-4, rtol=0
+    )
+    torch.testing.assert_close(y + along @ q.mH, x, rtol=0, atol=1e-6 * float(x.abs().max()))
+
+
+def test_a_patch_without_one_dominant_component_is_left_whole():
+    from fastfuncstuff.denoise.nordic import _put_lead_first, _take_out_lead
+
+    x = _bright_patches(n_equal=2)
+    x[0] = _bright_patches()[0]
+    y = x.clone()
+    q, along, ok = _take_out_lead(y)
+    assert ok.tolist() == [True, False] and torch.equal(y[1], x[1])
+    w, v = torch.linalg.eigh(y.mH @ y)
+    s, v = _put_lead_first(w.flip(1).clamp_min(0).sqrt(), v.flip(2), q, along, ok)
+    assert bool((s.diff(dim=1) <= 0).all())
+    exact = torch.linalg.svdvals(x.to(torch.complex128)).float()
+    torch.testing.assert_close(s[:, :2], exact[:, :2], rtol=1e-4, atol=1e-2 * 76)
+
+
+def test_nordic_runs_at_full_float32_precision(monkeypatch):
+    from fastfuncstuff.cli import nordic
+
+    seen = {}
+
+    def stop(spec, **kw):
+        seen.update(kw)
+        raise SystemExit
+
+    monkeypatch.setattr(nordic, "setup_device", stop)
+    with pytest.raises(SystemExit):
+        nordic.main(["-input-magn", "m.nii", "-input-phase", "p.nii", "-prefix", "x"])
+    assert seen == {"tf32": False}

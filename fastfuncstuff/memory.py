@@ -1601,6 +1601,24 @@ def plan_nonlinear_memory(
     return predicted, available
 
 
+NORDIC_REBUILD_BYTES = 2 * 1024**3
+
+
+def nordic_rebuild_patches(m: int, n: int, dtype_bytes: int) -> int:
+    """Patches of (m voxels, n frames) that the LLR pass rebuilds at a time.
+
+    A rebuild holds a copy of its patches, the product with the kept vectors and the result:
+    up to 2.5 times the patches themselves. On a whole batch of long-run patches (0.2 GiB
+    each) that was more than the decomposition, and more than the estimate below counted
+    (20 runs of 1649 frames ran out on a 16 GB card, 2026-12-20). The pass and the estimate
+    both ask here."""
+    return max(1, int(NORDIC_REBUILD_BYTES // _nordic_rebuild_bytes(m, n, dtype_bytes)))
+
+
+def _nordic_rebuild_bytes(m: int, n: int, dtype_bytes: int) -> int:
+    return (5 * m * n // 2 + 3 * n * n) * dtype_bytes
+
+
 def estimate_nordic_llr_memory(
     shape: tuple[int, int, int, int],
     kernel_size: tuple[int, int, int],
@@ -1655,11 +1673,20 @@ def estimate_nordic_llr_memory(
     diag_bytes = (5 if E == 1 else 1 + 2 * E) * n_spatial * 4  # float32
 
     # Peak batch working set.
-    #  single-echo (eigh path, worst case): 3*(B,M,N) + (B,N,N)
+    #  single-echo, M >= 2N (eigh): the patches throughout, with either the Gram, its
+    #    vectors and the solver's workspace (measured: 6.1 to 6.4 of (B,N,N)), or the vectors and one piece of
+    #    the rebuild (nordic_rebuild_patches)
+    #  single-echo, else (svd): 3*(B,M,N) + (B,N,N)
     #  multi-echo: all E temporal vectors vh(B,K,N) live at once for the
     #    cross-echo test, plus one echo's transient mats/proj/recon
     #    (2*(B,M,N) + (B,N,N)) during pass-3 reconstruction.
-    if E == 1:
+    if E == 1 and M >= 2 * N:
+        batch_bytes = B * (M * N + 7 * N * N) * dtype_bytes
+        if return_recon:
+            piece = min(B, nordic_rebuild_patches(M, N, dtype_bytes))
+            rebuild = piece * _nordic_rebuild_bytes(M, N, dtype_bytes)
+            batch_bytes = max(batch_bytes, B * (M * N + N * N) * dtype_bytes + rebuild)
+    elif E == 1:
         batch_bytes = (3 * B * M * N + B * N * N) * dtype_bytes
     else:
         batch_bytes = (E * B * K * N + 2 * B * M * N + B * N * N) * dtype_bytes
@@ -1671,6 +1698,15 @@ def estimate_nordic_llr_memory(
         "batch_working": batch_bytes,
         "total": data_bytes + recon_bytes + diag_bytes + batch_bytes,
     }
+
+
+def _largest_nordic_batch(limit: int, working: Callable[[int], int], budget: float) -> int:
+    """Largest batch up to ``limit`` whose ``working`` bytes fit ``budget``; 0 if none does."""
+    lo, hi = 0, limit
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        lo, hi = (mid, hi) if working(mid) <= budget else (lo, mid - 1)
+    return lo
 
 
 def plan_nordic_llr_memory(
@@ -1688,9 +1724,9 @@ def plan_nordic_llr_memory(
     The recon accumulator and diagnostic maps must stay resident on the GPU for
     the whole pass (they receive scattered per-batch reconstructions), so the
     only two knobs are: keep vs. offload the input volume, and how many patches
-    to decompose per batch. The per-batch working set scales linearly with the
-    batch size, so once the input is offloaded we can always shrink the batch to
-    fit whatever budget remains after the fixed accumulators.
+    to decompose per batch. The working set grows with the batch size, so once the
+    input is offloaded the batch shrinks to fit whatever budget remains after the
+    fixed accumulators.
 
     Offloading the input is *not* sufficient on its own: when the working set —
     not the input — is what overflows (large patch M×N, big batch), the batch
@@ -1702,9 +1738,7 @@ def plan_nordic_llr_memory(
     dict with keys:
         offload_data : bool  — move the input volume to CPU and stream patches.
         svd_batch_size : int — batch size that fits the budget (>= ``min_batch``).
-        fits : bool          — False if even ``min_batch`` overruns the budget
-                               (the resident accumulators alone exceed ``avail``);
-                               caller should proceed as best-effort and expect
+        fits : bool          — False if even ``min_batch`` overruns the budget; caller should proceed as best-effort and expect
                                memory pressure.
         est : dict           — the estimate at the *original* batch size.
     """
@@ -1721,24 +1755,18 @@ def plan_nordic_llr_memory(
         }
 
     # Doesn't fit: offload the input and size the batch to the remaining budget.
-    per_batch = est["batch_working"] / max(1, svd_batch_size)  # bytes / batch-unit
     fixed_resident = est["recon_acc"] + est["diag_maps"]  # must stay on GPU
-    budget = avail_bytes - fixed_resident
-    if budget <= 0 or per_batch <= 0:
-        # Even the accumulators don't fit; run at min_batch and warn upstream.
-        return {
-            "offload_data": True,
-            "svd_batch_size": max(1, min_batch),
-            "fits": False,
-            "est": est,
-        }
 
-    fitted = int(budget // per_batch)
-    fitted = max(min_batch, min(svd_batch_size, fitted))
+    def working(batch: int) -> int:
+        return estimate_nordic_llr_memory(
+            shape, kernel_size, batch, dtype_bytes, return_recon, n_echoes
+        )["batch_working"]
+
+    fitted = _largest_nordic_batch(svd_batch_size, working, avail_bytes - fixed_resident)
     return {
         "offload_data": True,
-        "svd_batch_size": fitted,
-        "fits": fitted >= min_batch and budget > 0,
+        "svd_batch_size": max(1, min_batch, fitted),
+        "fits": fitted >= max(1, min_batch),
         "est": est,
     }
 
@@ -1763,11 +1791,15 @@ def nordic_llr_host_batch(
     )
     if est["total"] <= avail_bytes:
         return svd_batch_size, True
-    per_batch = est["batch_working"] / max(1, svd_batch_size)
+
+    def working(batch: int) -> int:
+        return estimate_nordic_llr_memory(shape, kernel_size, batch, dtype_bytes, True, n_echoes)[
+            "batch_working"
+        ]
+
     budget = avail_bytes - est["data"] - est["recon_acc"] - est["diag_maps"]
-    if budget < per_batch:
-        return 1, False
-    return max(1, min(svd_batch_size, int(budget // per_batch))), True
+    fitted = _largest_nordic_batch(svd_batch_size, working, budget)
+    return max(1, fitted), fitted > 0
 
 
 # NORDIC LLR budgets an *itemized* footprint (estimate_nordic_llr_memory counts

@@ -43,6 +43,7 @@ from fastfuncstuff.memory import (
     nordic_fits_on_gpu,
     nordic_llr_gpu_budget,
     nordic_llr_host_batch,
+    nordic_rebuild_patches,
     plan_nordic_llr_memory,
     retry_smaller,
 )
@@ -650,6 +651,64 @@ def _bh_qvalues(p: torch.Tensor) -> torch.Tensor:
     return q
 
 
+LEAD_TOL = 1e-5  # how far from an exact component the split-off one may be, relative
+
+
+def _take_out_lead(mats: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Remove each patch's largest component, in place, before the patch is squared.
+
+    That is the tissue's steady brightness: a singular value ~300 times the noise threshold
+    on a 7T run, so ~1e5 times in the Gram matrix, whose float32 rounding (1e-7 of the
+    largest entry) then moved the singular values at the threshold by several times their
+    spacing. NORDIC kept 275 components where double precision keeps 284, and which ones
+    changed from run to run (ds006947, 2026-12-23). With it out, float32 is enough.
+
+    ``mats`` (B, M, N). Returns ``(q, y, ok)``: its time course (B, N, 1), ``mats @ q``
+    (B, M, 1) and which patches had one to take out; the others are left whole, with zeros.
+    ``mats += y @ q^H`` puts it back. Dropping its coupling to the rest costs the square of
+    LEAD_TOL, relative to its own energy."""
+    b, _, n = mats.shape
+    q = torch.full((b, n, 1), n**-0.5, dtype=mats.dtype, device=mats.device)
+    ok = torch.zeros(b, dtype=torch.bool, device=mats.device)
+    y = mats @ q
+    for step in range(32):
+        back = (y.mH @ mats).mH  # mats.mH @ y would first write out a conjugate of mats
+        energy = (y.abs() ** 2).sum((1, 2))
+        if step % 4 == 3:
+            left = (back - q * energy[:, None, None]).abs().square().sum((1, 2)).sqrt()
+            ok = (energy > 0) & (left <= LEAD_TOL * energy)
+            if bool(ok.all()):
+                break
+        q = back / torch.linalg.vector_norm(back, dim=(1, 2), keepdim=True).clamp_min(1e-30)
+        y = mats @ q
+    keep = ok[:, None, None]
+    q, y = q * keep, y * keep
+    mats.baddbmm_(y, q.mH, alpha=-1)
+    return q, y, ok
+
+
+def _put_lead_first(
+    s: torch.Tensor, v: torch.Tensor | None, q: torch.Tensor, y: torch.Tensor, ok: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Join the component :func:`_take_out_lead` removed to the rest's singular values ``s``
+    (B, k) and vectors ``v`` (B, N, k), both descending. One column more comes back; it is
+    zero for a patch that had nothing taken out."""
+    lead = torch.linalg.vector_norm(y, dim=(1, 2))[:, None].to(s.dtype)
+    pad = torch.zeros_like(lead)
+    s = torch.where(ok[:, None], torch.cat([lead, s], 1), torch.cat([s, pad], 1))
+    if v is not None:
+        full = torch.empty(*v.shape[:2], v.shape[2] + 1, dtype=v.dtype, device=v.device)
+        full[:, :, :1], full[:, :, 1:] = q, v
+        for i in torch.nonzero(~ok).flatten().tolist():
+            full[i, :, :-1], full[i, :, -1] = v[i], 0
+        v = full
+    if bool((s.diff(dim=1) > 0).any()):  # it was not the largest after all
+        s, order = s.sort(dim=1, descending=True)
+        if v is not None:
+            v = v.gather(2, order[:, None, :].expand_as(v))
+    return s, v
+
+
 def _llr_denoise(
     data: torch.Tensor,
     kernel_size: tuple[int, int, int],
@@ -732,6 +791,7 @@ def _llr_denoise(
 
     K = min(n_patch_voxels, nt)
     M, N = n_patch_voxels, nt
+    rebuild_at_once = nordic_rebuild_patches(M, N, data.element_size())
 
     # -retain_dof: minimum components each patch must keep (remove at most K-floor).
     # int (>=1) = absolute; float in (0,1) = fraction of timepoints. Bounds the
@@ -1027,6 +1087,7 @@ def _llr_denoise(
             # eigenvalues = σ² (ascending) and eigenvectors = right
             # singular vectors V.  Cheaper than full SVD when M >> N
             # because the Gram is only (N×N) vs the (M×N) patch matrix.
+            q1, y1, has1 = _take_out_lead(mats)
             G = mats.mH @ mats  # (B, N, N) — cuBLAS batched matmul
             if use_subset and plinalg.eigh_above_native(G):
                 # Only the pairs that can be kept: every weight is zero at or under
@@ -1037,6 +1098,8 @@ def _llr_denoise(
                 g_trace = (
                     torch.diagonal(G, dim1=-2, dim2=-1).real.to("cpu").to(torch.float64).sum(-1)
                 )
+                lead_energy = (y1.abs() ** 2).sum((1, 2)).to("cpu").to(torch.float64)
+                g_trace += lead_energy
                 # Exact Frobenius + Gershgorin upper bound: any patch with trace(G) < subset_cut
                 # or max_i sum_j |G_ij| < subset_cut has every eigenvalue strictly below
                 # subset_cut, so 0 components are kept and LAPACK can skip it completely.
@@ -1044,7 +1107,7 @@ def _llr_denoise(
                 if bool(active_cpu.any()):
                     act_idx_dev = torch.nonzero(active_cpu, as_tuple=False).squeeze(-1).to(G.device)
                     gersh = G[act_idx_dev].abs().sum(-1).amax(-1).to("cpu")
-                    keep_sub = gersh >= subset_cut
+                    keep_sub = gersh + lead_energy[active_cpu] >= subset_cut
                     if not bool(keep_sub.all()):
                         active_cpu[torch.nonzero(active_cpu, as_tuple=False).squeeze(-1)] = keep_sub
                 n_act = int(active_cpu.sum().item())
@@ -1075,11 +1138,16 @@ def _llr_denoise(
                     active_idx_cpu = torch.nonzero(active_cpu, as_tuple=False).squeeze(-1)
                     job = plinalg.EighAbove(G[active_idx_cpu.to(G.device)], subset_cut)
                 del G, mats
-                return True, [(batch_start, B, flat_b, g_trace, job, active_idx_cpu)]
+                lead = (q1, y1, has1)
+                if active_idx_cpu is not None:
+                    act = active_idx_cpu.to(q1.device)
+                    lead = (q1[act], y1[act], has1[act])
+                return True, [(batch_start, B, flat_b, g_trace, job, active_idx_cpu, lead)]
             if return_recon:
                 eigvals, V = plinalg.eigh(G)  # ascending
                 del G
-                # Keep mats alive for projection-based reconstruction
+                # Keep mats alive for projection-based reconstruction, whole again
+                mats.baddbmm_(y1, q1.mH)
             else:
                 eigvals = plinalg.eigvalsh(G)  # ascending, no eigvecs
                 del G
@@ -1089,6 +1157,10 @@ def _llr_denoise(
             del eigvals
             if V is not None:
                 V = V.flip(2)  # columns now match descending eigenvalue order
+            # The removed one left a zero eigenvalue behind: drop that last column
+            s0, V = _put_lead_first(s0, V, q1, y1, has1)
+            s0 = s0[:, :-1]
+            V = V[:, :, :-1] if V is not None else None
         elif return_recon:
             # Full SVD needed for reconstruction
             u, s, vh = plinalg.svd(mats, full_matrices=False)
@@ -1104,10 +1176,15 @@ def _llr_denoise(
 
     def _finish(item):
         """A queued batch's result, extracting patches only when reconstruction needs them."""
-        batch_start, B, flat_b, g_trace, job, active_idx_cpu = item
+        batch_start, B, flat_b, g_trace, job, active_idx_cpu, lead = item
         eigvals_kept, V_act, n_ret_act = job.result()
         s0_act = torch.sqrt(torch.clamp(eigvals_kept, min=0))  # (B_act, kmax) descending
         del eigvals_kept
+        s0_act, V_act = _put_lead_first(s0_act, V_act, *lead)
+        assert V_act is not None
+        n_ret_act = n_ret_act + lead[2].to(n_ret_act)
+        if s0_act.shape[1] > K:
+            s0_act, V_act = s0_act[:, :K], V_act[:, :, :K]
         if active_idx_cpu is None:
             s0 = s0_act
             V = V_act
@@ -1249,28 +1326,30 @@ def _llr_denoise(
                         bmask_cpu = (n_kept_cpu >= lo_k) & (n_kept_cpu <= hi_k)
                         if not bool(bmask_cpu.any()):
                             continue
-                        b_idx_cpu = torch.nonzero(bmask_cpu, as_tuple=False).squeeze(-1)
-                        b_idx_dev = b_idx_cpu.to(device)
-                        bk = int(n_kept_cpu[b_idx_cpu].max().item())
-                        if mats is not None:
-                            m_sub = mats[b_idx_dev]
-                        else:
-                            m_sub = _extract_indices(b_idx_cpu + batch_start)
-                        V_k = V[b_idx_dev, :, :bk]
-                        w_k = weights[b_idx_dev, :bk].unsqueeze(1)
-                        if bk > N // 2:
-                            proj = (V_k * w_k) @ V_k.mH
-                            rec_sub = m_sub @ proj
-                            del proj
-                        else:
-                            coeff = (m_sub @ V_k) * w_k
-                            rec_sub = coeff @ V_k.mH
-                            del coeff
-                        del m_sub, V_k, w_k
-                        recon_flat.index_add_(
-                            0, flat_b_2d[b_idx_dev].reshape(-1), rec_sub.reshape(-1, nt)
-                        )
-                        del rec_sub
+                        in_bucket = torch.nonzero(bmask_cpu, as_tuple=False).squeeze(-1)
+                        # A few patches at a time: whole-batch copies were the memory peak
+                        for b_idx_cpu in in_bucket.split(rebuild_at_once):
+                            b_idx_dev = b_idx_cpu.to(device)
+                            bk = int(n_kept_cpu[b_idx_cpu].max().item())
+                            if mats is not None:
+                                m_sub = mats[b_idx_dev]
+                            else:
+                                m_sub = _extract_indices(b_idx_cpu + batch_start)
+                            V_k = V[b_idx_dev, :, :bk]
+                            w_k = weights[b_idx_dev, :bk].unsqueeze(1)
+                            if bk > N // 2:
+                                proj = (V_k * w_k) @ V_k.mH
+                                rec_sub = m_sub @ proj
+                                del proj
+                            else:
+                                coeff = (m_sub @ V_k) * w_k
+                                rec_sub = coeff @ V_k.mH
+                                del coeff
+                            del m_sub, V_k, w_k
+                            recon_flat.index_add_(
+                                0, flat_b_2d[b_idx_dev].reshape(-1), rec_sub.reshape(-1, nt)
+                            )
+                            del rec_sub
                 del V, mats
             else:
                 max_k = max(1, max_k_all)

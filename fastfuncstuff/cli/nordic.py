@@ -1267,7 +1267,8 @@ def main(argv: list[str] | None = None) -> None:
     prefix_info = parse_prefix(args.prefix)
     prefix = prefix_info.stem
 
-    device = setup_device(args.device)
+    # TF32 loses the components at the noise threshold; full float32 costs ~10% of a run
+    device = setup_device(args.device, tf32=False)
 
     print_cli_header("ffs_nordic", "NORDIC-style denoising")
     print(f"Input magnitude: {magn_files}")

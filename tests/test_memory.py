@@ -1039,3 +1039,19 @@ def test_mixture_tile_stays_worth_launching_when_memory_is_short(monkeypatch):
     monkeypatch.setattr(M, "get_available_memory", lambda *a, **k: 200 * 1024**2)
     tile = M.mixture_voxel_chunk(340_000, 90, torch.device("cpu"))
     assert 1000 < tile < 340_000  # was 1
+
+
+def test_nordic_plan_covers_the_rebuild_of_long_runs():
+    """1649 frames on a 16 GB card: the plan said 12 patches needed 11.2 GiB, the rebuild took
+    12.5 and the run died (20 units, 2026-12-20). Measured since: 11.4 GiB at 24 patches."""
+    from fastfuncstuff.memory import nordic_rebuild_patches
+
+    shape, kernel, gb = (96, 96, 28, 1649), (26, 26, 26), 1024**3
+    m, n = 26**3, 1649
+    plan = plan_nordic_llr_memory(shape, kernel, 512, 8, int(11.93 * gb))
+    b = plan["svd_batch_size"]
+    est = estimate_nordic_llr_memory(shape, kernel, b, 8)
+    held = est["recon_acc"] + est["diag_maps"] + b * (m * n + n * n) * 8
+    copies = nordic_rebuild_patches(m, n, 8) * 2.5 * m * n * 8
+    assert plan["fits"] and held + copies <= 11.93 * gb
+    assert b > 12  # and more of them than when a whole batch was rebuilt at once
