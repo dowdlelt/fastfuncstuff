@@ -1606,3 +1606,32 @@ def test_nordic_runs_at_full_float32_precision(monkeypatch):
     with pytest.raises(SystemExit):
         nordic.main(["-input-magn", "m.nii", "-input-phase", "p.nii", "-prefix", "x"])
     assert seen == {"tf32": False}
+
+
+def test_unit_trace_scaling_undoes_exactly():
+    from fastfuncstuff.denoise.nordic import _to_unit_trace
+
+    x = torch.randn(4, 30, 6, generator=torch.Generator().manual_seed(0))
+    x *= torch.tensor([1e-7, 1.0, 300.0, 0.0])[:, None, None]
+    gram = x.mT @ x
+    scaled = gram.clone()
+    back = _to_unit_trace(scaled)
+    trace = scaled.diagonal(dim1=-2, dim2=-1).sum(-1)
+    assert ((trace[:3] >= 0.49) & (trace[:3] <= 1.01)).all() and trace[3] == 0
+    assert torch.equal(scaled * back[:, :, None], gram)  # powers of two: not a digit lost
+
+
+@pytest.mark.gpu
+def test_a_patch_of_one_component_does_not_fail_the_batch():
+    """Masked background with one live voxel: what is left of it once the component is out is
+    ~1e-14, and cuSOLVER gave up on it (three ds006206 runs)."""
+    torch.manual_seed(1)
+    data = torch.randn(24, 24, 24, 40, dtype=torch.complex64) * 0.7 + 50
+    data[:12] = 0
+    data[5, 6, 6] = 0.15 * torch.exp(1j * torch.linspace(0, 6, 40))
+    run = dict(kernel_size=(6, 6, 6), patch_overlap=2, threshold_mode="nordic", verbose=False)
+    out, _ = _llr_denoise(data.cuda(), threshold_value=20.0, decomp_method="eigh", **run)
+    ref, _ = _llr_denoise(
+        data, threshold_value=20.0, decomp_method="svd", device=torch.device("cpu"), **run
+    )
+    torch.testing.assert_close(out.cpu(), ref, rtol=1e-4, atol=1e-3)
