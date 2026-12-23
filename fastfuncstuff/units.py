@@ -86,6 +86,15 @@ def voxels_arg(text: str) -> Length | float:
     return v if v.unit == "mm" else v.value
 
 
+def blur_arg(text: str) -> Length | float:
+    """:func:`voxels_arg`, plus the negative voxel counts AFNI reads as a median filter."""
+    try:
+        v = float(text)
+    except ValueError:
+        return voxels_arg(text)
+    return v
+
+
 # --- What the warp engines take -------------------------------------------------------
 # A value that is already a plain number (a default, a preset) is in voxels.
 

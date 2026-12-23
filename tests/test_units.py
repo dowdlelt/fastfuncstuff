@@ -100,3 +100,21 @@ def test_mm_and_voxel_command_lines_agree_at_1mm(tool):
     fine = config("mm", half)
     assert fine.lpa_sigma == 6.0 and fine.cc_radius == 8
     assert fine.shrink_factors == (8, 4, 2) and fine.smoothing_sigmas == (4.0, 2.0, 0.0)
+
+
+def test_qwarp_takes_lengths_in_mm():
+    from fastfuncstuff.cli import qwarp as cli
+
+    io = ["-base", "b.nii", "-source", "s.nii", "-prefix", "p", "-verb", "0"]
+    nums = {"-minpatch": "25", "-blur": "3", "-maxdisp": "10", "-lpa_sigma": "4", "-cc_radius": "4"}
+
+    def config(suffix, voxdims):
+        argv = [x for k, v in nums.items() for x in (k, v + suffix)]
+        return cli._build_config(cli.parse_args([*io, *argv]), voxdims)
+
+    assert config("mm", (1, 1, 1)) == config("", (1, 1, 1)) == config("", (2, 2, 2))
+    at_2mm = config("mm", (2, 2, 2))
+    assert at_2mm.minpatch == 13 and at_2mm.blur_base == at_2mm.blur_source == 1.5
+    assert at_2mm.maxdisp == 5 and at_2mm.lpa_sigma == 2 and at_2mm.cc_radius == 2
+    median = cli._build_config(cli.parse_args([*io, "-blur", "-1", "3mm"]), (2, 2, 2))
+    assert (median.blur_base, median.blur_source) == (-1, 1.5)  # AFNI's median filter, in voxels

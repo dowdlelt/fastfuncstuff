@@ -75,7 +75,14 @@ from fastfuncstuff.processing.warp import (
     qwarp,
 )
 from fastfuncstuff.processing.weight import _gaussian_smooth_3d
-from fastfuncstuff.units import voxdims_from_affine
+from fastfuncstuff.units import (
+    blur_arg,
+    to_patch,
+    to_radius,
+    to_voxels,
+    voxdims_from_affine,
+    voxels_arg,
+)
 from fastfuncstuff.utils import REGISTRATION_TF32, cpu_if_mps
 
 _EPILOG = """\
@@ -415,10 +422,10 @@ def parse_args(
     )
     g_reg.add_argument(
         "-minpatch",
-        type=int,
+        type=voxels_arg,
         default=25,
         metavar="SIZE",
-        help="Minimum patch size in voxels (must be odd, >= 5). "
+        help="Minimum patch size in voxels (must be odd, >= 5), or a length such as 25mm. "
         "Smaller values allow finer warp detail but take longer. "
         "For fMRI timeseries, 35-75 is often sufficient "
         "[default: %(default)s]",
@@ -599,10 +606,10 @@ def parse_args(
     )
     g_disp.add_argument(
         "-maxdisp",
-        type=float,
+        type=voxels_arg,
         default=0.0,
         metavar="VOXELS",
-        help="Hard limit on maximum displacement in voxels. 0 = no limit [default: %(default)s]",
+        help="Hard limit on maximum displacement in voxels, or a length such as 10mm. 0 = no limit [default: %(default)s]",
     )
     g_disp.add_argument(
         "-motparams",
@@ -696,10 +703,10 @@ def parse_args(
     )
     g_cost.add_argument(
         "-lpa_sigma",
-        type=float,
+        type=voxels_arg,
         default=4.0,
         metavar="VOXELS",
-        help="Kernel parameter for LPA local neighborhoods. "
+        help="Kernel parameter for LPA local neighborhoods, in voxels or a length such as 4mm. "
         "For gauss: sigma (effective radius ~3x). "
         "For box: half-width radius (cube side = 2r+1). "
         "Use 0 with -lpa_kernel box to auto-size to ~500 voxels "
@@ -715,10 +722,10 @@ def parse_args(
     )
     g_cost.add_argument(
         "-cc_radius",
-        type=int,
+        type=voxels_arg,
         default=4,
         metavar="VOXELS",
-        help="Neighborhood half-width for -cost lncc. Clamped per level so the "
+        help="Neighborhood half-width for -cost lncc, in voxels or a length such as 4mm. Clamped per level so the "
         "window fits inside the patch -- an oversized window makes every voxel "
         "see the same whole-patch statistics, silently turning the local "
         "metric into a global one [default: %(default)s]",
@@ -759,10 +766,10 @@ def parse_args(
     g_blur.add_argument(
         "-blur",
         nargs="+",
-        type=float,
+        type=blur_arg,
         default=None,
         metavar="FWHM",
-        help="Registration-only blur FWHM in voxels. One value applies to both base "
+        help="Registration-only blur FWHM in voxels, or a length such as 3mm. One value applies to both base "
         "and source; two set them separately. Negative values select AFNI's median "
         "filter [default: 2.345 2.345]",
     )
@@ -1827,7 +1834,7 @@ def _build_config(
         axis_weights = tuple(max(0.0, min(1.0, w)) for w in args.axweight)
 
     # Auto-size box radius if requested
-    lpa_sigma_val = args.lpa_sigma
+    lpa_sigma_val = to_voxels(args.lpa_sigma, voxdims)
     if args.lpa_kernel == "box" and lpa_sigma_val <= 0:
         from fastfuncstuff.processing.cost import auto_box_radius
 
@@ -1837,7 +1844,7 @@ def _build_config(
             print(f"Auto box radius: {int(lpa_sigma_val)} ({side}³ = {side**3} voxels)")
 
     config = QwarpConfig(
-        minpatch=args.minpatch,
+        minpatch=to_patch(args.minpatch, voxdims),
         work_margin=args.work_margin,
         max_level=args.maxlev,
         start_level=args.inilev,
@@ -1868,10 +1875,10 @@ def _build_config(
         batch_optimizer_tol=args.batch_tol,
         batch_optimizer_patience=args.batch_patience,
         hfactor_q=args.hfactor_q,
-        maxdisp=args.maxdisp,
+        maxdisp=to_voxels(args.maxdisp, voxdims),
         lpa_sigma=lpa_sigma_val,
         lpa_kernel=args.lpa_kernel,
-        cc_radius=args.cc_radius,
+        cc_radius=to_radius(args.cc_radius, voxdims),
         mind_radius=args.mind_radius,
         level_stop_tol=args.level_stop,
         compile=args.compile,
@@ -1888,8 +1895,8 @@ def _build_config(
         config = replace(config, gn_iters=args.gn_iters, gn_iters_coarse=args.gn_iters)
 
     if args.blur is not None:
-        config.blur_base = args.blur[0]
-        config.blur_source = args.blur[-1]
+        config.blur_base = to_voxels(args.blur[0], voxdims)
+        config.blur_source = to_voxels(args.blur[-1], voxdims)
     if args.pblur is not None:
         pblur = args.pblur or [0.09]
         config.pblur_base = min(0.25, max(0.0, pblur[0]))
