@@ -5,6 +5,7 @@ mapping as resample_affine_fast for small rigid rotations + shifts, which is
 the regime motion correction operates in.
 """
 
+import numpy as np
 import pytest
 import torch
 
@@ -665,3 +666,26 @@ def test_wsinc_row_weights_match_raw_taps_at_sinc_transition():
     for fraction, row in zip(x.tolist(), weights, strict=True):
         _shear_row_weights(fraction, SHEAR_MODE_ID["wsinc5"], row.numpy())
     torch.testing.assert_close(weights, torch.stack(reference, dim=1), rtol=0, atol=2e-15)
+
+
+@pytest.mark.parametrize("mode", ["cubic", "quintic", "heptic", "wsinc5"])
+@pytest.mark.parametrize("axis", [1, 2])
+def test_strided_shears_by_strip_match_row_by_row(mode, axis):
+    """32 columns at a time against one: lanes whose whole-voxel shift differs, a width
+    that is not a multiple of 32, shifts past the end of the volume, exact whole shifts."""
+    from fastfuncstuff.processing import numba_kernels as nk
+
+    rng = np.random.default_rng(4)
+    vol = rng.standard_normal((18, 21, 77)).astype(np.float32)
+    kid = nk.SHEAR_MODE_ID[mode]
+    for a, b, s in ((0.02, -0.03, 0.4), (0.9, 0.1, -3.7), (0.0, 0.0, 2.0), (3.0, 0.5, 40.0)):
+        rows, strips = vol.copy(), vol.copy()
+        rin, rout, w = np.zeros(77 + 32, np.float32), np.empty(77, np.float32), np.empty(10)
+        buf, W, tail = (np.zeros(n * 32, np.float32) for n in (77 + 9, 10, 1))
+        for outer in range(vol.shape[1] if axis == 2 else vol.shape[0]):
+            nk._shear_plane(rows, axis, a, b, s, kid, outer, rin, rout, w)
+            nk._shear_strips(strips, axis, a, b, s, kid, outer, buf, W, tail)
+        np.testing.assert_allclose(strips, rows, atol=3e-6)
+        assert np.abs(rows).max() > 0.5
+        if a == b == 0:
+            np.testing.assert_array_equal(strips, rows)

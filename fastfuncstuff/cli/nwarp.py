@@ -17,7 +17,7 @@ import time
 
 import torch
 
-from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter
+from fastfuncstuff.cli_help import OMOMS_HELP, FfsArgumentParser, FfsHelpFormatter
 from fastfuncstuff.cli_utils import (
     add_batch_args,
     add_device_arg,
@@ -417,10 +417,20 @@ Examples:
     interp_group = parser.add_argument_group("Interpolation")
     interp_group.add_argument(
         "-interp",
-        choices=["NN", "nearest", "linear", "cubic", "quintic", "heptic", "wsinc5"],
+        choices=[
+            "NN",
+            "nearest",
+            "linear",
+            "cubic",
+            "quintic",
+            "heptic",
+            "wsinc5",
+            "omoms3",
+            "omoms5",
+        ],
         default="wsinc5",
         help="Final interpolation for source data (default: wsinc5). Use NN for "
-        "atlas/label data (only mode that preserves integer labels).",
+        "atlas/label data (only mode that preserves integer labels). " + OMOMS_HELP,
     )
     interp_group.add_argument(
         "-ainterp",

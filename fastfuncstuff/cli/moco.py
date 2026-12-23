@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter, suggest
+from fastfuncstuff.cli_help import OMOMS_HELP, FfsArgumentParser, FfsHelpFormatter, suggest
 from fastfuncstuff.cli_utils import (
     add_batch_args,
     add_device_arg,
@@ -502,13 +502,22 @@ def parse_args(
     )
     interp_group.add_argument(
         "-final",
-        choices=["linear", "cubic", "quintic", "heptic", "wsinc5", "fourier", "fourier3d"],
+        choices=[
+            "linear",
+            "cubic",
+            "quintic",
+            "heptic",
+            "wsinc5",
+            "omoms3",
+            "omoms5",
+            "fourier",
+            "fourier3d",
+        ],
         default="wsinc5",
         dest="final_interp",
         help=(
-            "For the output (default: wsinc5; same choices as -interp). On real runs "
-            "wsinc5 left the least motion-locked variance; the Fourier modes "
-            "(EXPERIMENTAL) left 3-4%% more."
+            "For the output (default: wsinc5). On real runs the Fourier modes "
+            "(EXPERIMENTAL) left 3-4%% more motion-locked variance than wsinc5. " + OMOMS_HELP
         ),
     )
     interp_group.add_argument(

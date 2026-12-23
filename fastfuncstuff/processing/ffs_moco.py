@@ -43,6 +43,7 @@ from .affine import (  # noqa: E402
 )
 from .cost import _separable_smooth_3d, lpa_correlation  # noqa: E402
 from .interp import _separable_resample_3d, no_gather_compile, warp_image  # noqa: E402
+from .prefiltered_interp import PREFILTERED  # noqa: E402
 from .shear import (  # noqa: E402
     FOURIER_POLY,
     batched_shear_available,
@@ -1522,6 +1523,9 @@ def resample_timeseries(
         nz, ny, nx, nt, device, interp=config.final_interp
     )
     poly_final = split_fourier_mode(config.final_interp)[1]  # for the gather fallbacks
+    # A shear passes over the volume four times and an o-Moms pass must filter first; read
+    # directly, omoms3 costs what four wsinc5 shears do.
+    use_shear = config.use_shear and config.final_interp not in PREFILTERED
     if config.verb >= 1:
         print(f"  Resampling batch size: {batch_size} volumes")
 
@@ -1566,10 +1570,8 @@ def resample_timeseries(
         # det still 1).
         det = plinalg.det(matrices_batch[:, :3, :3].cpu().double())
         rigid = (det - 1).abs() < 1e-6
-        use_batched_shear = config.use_shear and batched_shear_available(
-            device, config.final_interp
-        )
-        if config.use_shear and not bool(rigid.all()):
+        use_batched_shear = use_shear and batched_shear_available(device, config.final_interp)
+        if use_shear and not bool(rigid.all()):
             aligned_batch = apply_affine_interp_batched(
                 sources_batch, matrices_batch, poly_final, vol_shape, zero_outside=True
             )
@@ -1598,7 +1600,7 @@ def resample_timeseries(
                             zero_outside=True,
                         )
                     aligned_batch[j] = w
-        elif config.use_shear:
+        elif use_shear:
             # MPS / Fourier shear path: per-volume shears.
             outs = []
             for j in range(len(resample_indices)):

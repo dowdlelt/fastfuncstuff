@@ -100,6 +100,22 @@ def _warp_kernel(src, dims, ax, ay, az, out):  # pragma: no cover - compiled
                 out[k, j, i] *= keep[i]
 
 
+@njit(parallel=True, fastmath=_SUM)
+def _matrix_kernel(dx, dy, dz, m, own, out):  # pragma: no cover - compiled
+    nz, ny, nx = dx.shape
+    for k in prange(nz):  # ty: ignore[not-iterable]  # numba prange
+        for a in range(3):  # one output at a time: a store stream each, and it vectorises
+            sx = np.float32(m[a, 0] - (own if a == 0 else 0.0))
+            mx, my, mz = np.float32(m[a, 0]), np.float32(m[a, 1]), np.float32(m[a, 2])
+            jj = m[a, 1] - (own if a == 1 else 0.0)
+            kk = m[a, 2] - (own if a == 2 else 0.0)
+            for j in range(ny):
+                start = np.float32(jj * j + kk * k + m[a, 3])
+                x, y, z, o = dx[k, j], dy[k, j], dz[k, j], out[a, k, j]
+                for i in range(nx):
+                    o[i] = start + sx * np.float32(i) + mx * x[i] + my * y[i] + mz * z[i]
+
+
 def _plain_float32(*fields: Tensor) -> bool:
     return not (
         any(f.device.type != "cpu" or f.dtype != torch.float32 for f in fields)
@@ -142,3 +158,21 @@ def compose_linear(a: tuple[Tensor, ...], b: tuple[Tensor, ...]) -> tuple[Tensor
     with numba_threads():
         _compose_kernel(*av, *bv, *out)
     return tuple(torch.from_numpy(o) for o in out)
+
+
+def matrix_of_displaced(
+    fields: tuple[Tensor, ...], matrix: Tensor, displacement: bool
+) -> tuple[Tensor, ...] | None:
+    """``M (p + d(p))`` at every voxel ``p`` of the (x, y, z) fields' grid, less ``p`` itself
+    when ``displacement``. None when the fields are not float32 CPU volumes without autograd."""
+    if not _plain_float32(*fields) or matrix.requires_grad:
+        return None
+    from .numba_kernels import numba_threads
+
+    out = np.empty((3, *fields[0].shape), np.float32)
+    with numba_threads():
+        _matrix_kernel(
+            *(f.detach().contiguous().numpy() for f in fields),
+            matrix.detach().cpu().double().numpy(), float(displacement), out,
+        )  # fmt: skip
+    return torch.from_numpy(out).unbind(0)
