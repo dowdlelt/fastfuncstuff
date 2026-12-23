@@ -1129,7 +1129,12 @@ def main():
         # so in-sample R² is a fair comparison metric.
         from tqdm import tqdm
 
-        from fastfuncstuff.glm.core import design_cholesky, ols_betas, ols_explained_ss
+        from fastfuncstuff.glm.core import (
+            design_cholesky,
+            design_solve_matrix,
+            ols_betas,
+            ols_explained_ss,
+        )
         from fastfuncstuff.glm.ridge import create_single_trial_design
         from fastfuncstuff.glm.xval import _cod_ratio, compute_qr_projectors, compute_r2_metric
 
@@ -1236,15 +1241,15 @@ def main():
         canonical_betas = torch.zeros(n_voxels, n_trials)
         canonical_full_r2 = torch.zeros(n_voxels)
         canonical_design_dev = canonical_design.to(device)
-        canonical_chol = design_cholesky(canonical_design_dev)
+        canonical_pinv = design_solve_matrix(canonical_design_dev)
         for c0 in range(0, n_voxels, chunk_size):
             c1 = min(c0 + chunk_size, n_voxels)
             chunk_data = projected_data[c0:c1].to(device)
-            chunk_betas = ols_betas(canonical_design_dev, chunk_data, cholesky_L=canonical_chol)
+            chunk_betas = ols_betas(canonical_design_dev, chunk_data, pinv_design=canonical_pinv)
             chunk_pred = (canonical_design_dev @ chunk_betas.T).T
             canonical_full_r2[c0:c1] = compute_r2_metric(chunk_data, chunk_pred, metric="cod").cpu()
             canonical_betas[c0:c1] = chunk_betas[:, :n_trials].cpu()
-        del canonical_design, canonical_design_dev, canonical_chol
+        del canonical_design, canonical_design_dev, canonical_pinv
 
         # The data's own sums of squares do not change with the HRF: once, so each HRF needs only b'X'y (no prediction, no full pass
         # over the data per HRF; ~1 s of every 2 s per HRF on the CPU, 12-07).
@@ -1308,13 +1313,13 @@ def main():
                 continue
             vox_indices = vox_mask.nonzero(as_tuple=True)[0]
             proj_design_dev = projected_designs_cache[hrf_idx].to(device)
-            chol_L = design_cholesky(proj_design_dev)
+            proj_pinv = design_solve_matrix(proj_design_dev)
 
             for c0 in range(0, len(vox_indices), chunk_size):
                 c1 = min(c0 + chunk_size, len(vox_indices))
                 idx = vox_indices[c0:c1]
                 chunk_data = projected_data[idx].to(device)
-                chunk_betas = ols_betas(proj_design_dev, chunk_data, cholesky_L=chol_L)
+                chunk_betas = ols_betas(proj_design_dev, chunk_data, pinv_design=proj_pinv)
                 best_betas[idx] = chunk_betas[:, :n_trials].cpu()
 
         del projected_designs_cache  # Free ~240 MB

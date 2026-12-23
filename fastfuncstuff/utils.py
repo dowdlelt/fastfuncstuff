@@ -1003,7 +1003,7 @@ def full_fp32_matmul() -> Generator[None]:
 
 
 def configure_torch_backends(
-    device: torch.device, n_threads: int | None = None, *, tf32: bool = True
+    device: torch.device, n_threads: int | None = None, *, tf32: bool = False
 ) -> None:
     """Configure PyTorch backends for optimal performance.
 
@@ -1020,12 +1020,11 @@ def configure_torch_backends(
         short and THP would compact synchronously
         (:func:`memory.configure_numpy_hugepages`).
 
-    Pass ``tf32=False`` from the registration tools. They are gather- and
-    grid_sample-bound rather than GEMM-bound, so TF32 buys them almost nothing,
-    while their cost functions (lpc/lpa and friends) key on small float32
-    differences that a 10-bit mantissa would blur. ``warp.py`` still opts into
-    ``allow_tf32`` deliberately and narrowly where it does pay. The thread count
-    is the part every CLI needs either way.
+    TF32 is off unless a tool asks. Twelve tools timed on real data (RTX 5070 Ti,
+    2026-12-23) ran no faster with it, and against the CPU it changed the best HRF in 243
+    voxels instead of 11, the ridge fraction in 55 instead of 2 and the brain mask in 3,522
+    instead of 6. A tool that wants it should show both: time saved and an unmoved answer.
+    ``warp.py`` opts into ``allow_tf32`` narrowly where it does pay.
     """
     # Set both ways: the switch is process-global, so tf32=False must undo an
     # earlier in-process caller's "high" rather than inherit it.

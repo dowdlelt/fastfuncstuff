@@ -109,7 +109,7 @@ class DeconvolveCheck(Check):
             Metric("reference.iresp_spatial_mid_r_min", "Mid-lag HRF spatial map, lowest r across conditions",
                    better="higher", line=0.95, line_label="0.95"),
             Metric("reference.iresp_nrms_max", "Estimated HRF NRMS difference (max over conditions)",
-                   better="lower", line=0.05, line_label="5%"),
+                   better="lower", line=0.01, line_label="1%", headline=True),
         ),
         speedup=(("ffs", "ref"),),
         difficulty=("reference.n_regressors", "TENT regressors"),

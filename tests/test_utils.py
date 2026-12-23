@@ -754,8 +754,11 @@ class TestParallelCpuHelpers:
 
 class TestConfigureTorchBackends:
     def test_sets_matmul_precision(self):
-        configure_torch_backends(torch.device("cpu"))
+        """Reduced precision only for a tool that asks: twelve tools gained no time from it."""
+        configure_torch_backends(torch.device("cpu"), tf32=True)
         assert torch.get_float32_matmul_precision() == "high"
+        configure_torch_backends(torch.device("cpu"))
+        assert torch.get_float32_matmul_precision() == "highest"
 
 
 class TestScaleToPercentSignal:

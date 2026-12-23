@@ -3637,7 +3637,7 @@ def resolve_microtime_dt(tr: float, requested_dt: float, verbose: bool = True) -
 def setup_device(
     device_spec: str | None,
     *,
-    tf32: bool = True,
+    tf32: bool = False,
     float64_only: str | None = None,
 ) -> torch.device:
     """Resolve ``-device`` and configure the torch backends in one step.

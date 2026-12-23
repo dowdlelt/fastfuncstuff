@@ -250,10 +250,22 @@ def design_cholesky(design: torch.Tensor) -> torch.Tensor | None:
     Returns None for a design whose normal matrix is not positive definite, so
     the caller can fall back to ``lstsq``, which handles rank deficiency.
     """
-    ld = _linalg_device(design.device)
-    X = to_factor_f64(design)
+    L = _cholesky_f64(to_factor_f64(design))
+    if L is None:
+        return None
+    return L.to(device=_linalg_device(design.device), dtype=design.dtype)
+
+
+def _cholesky_f64(X: torch.Tensor, empty_cols: list[int] | None = None) -> torch.Tensor | None:
+    """Lower factor of ``X'X`` for a float64 ``X``, or None when it is singular.
+
+    ``empty_cols`` are all-zero columns to solve as beta 0: their row and column of X'X are
+    exactly zero, so a unit diagonal touches nothing else."""
+    xtx = plinalg.stable_mm(X.T, X)
+    if empty_cols:
+        xtx[empty_cols, empty_cols] = 1.0
     try:
-        L = plinalg.cholesky(plinalg.stable_mm(X.T, X))
+        L = plinalg.cholesky(xtx)
     except torch.linalg.LinAlgError:
         return None
     # An exactly singular X'X does not reliably raise: rounding can leave a tiny
@@ -263,10 +275,34 @@ def design_cholesky(design: torch.Tensor) -> torch.Tensor | None:
     # float64 because a float32 one leaves an ill-conditioned but full-rank
     # design at the same pivot ratio as a singular one.
     d = L.diagonal()
-    tol = max(design.shape) * torch.finfo(torch.float64).eps
+    tol = max(X.shape) * torch.finfo(torch.float64).eps
     if not bool(torch.isfinite(d).all()) or float((d.min() / d.max()) ** 2) < tol:
         return None
-    return L.to(device=ld, dtype=design.dtype)
+    return L
+
+
+@torch.inference_mode()
+def design_solver(
+    design: torch.Tensor, empty_cols: list[int] | None = None
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """``(X⁺, (X'X)⁻¹)`` of a full-rank design, both float64 on :func:`factor_device`, or
+    None when it is singular (:func:`design_pinv` handles that).
+
+    Voxels then need only ``X⁺ @ y`` in float32. Solving from a float32 ``X'y`` loses the
+    square of the design's condition number instead: at 1,100 (13 TENT knots, an event every
+    33 ms) the betas were 9% off, against 2e-6 this way at the same speed, and 23% of the
+    deconvolve bench was over 1% off."""
+    X = to_factor_f64(design)
+    L = _cholesky_f64(X, empty_cols)
+    if L is None:
+        return None
+    return plinalg.cholesky_solve(X.T, L), plinalg.cholesky_inverse(L)
+
+
+def design_solve_matrix(design: torch.Tensor) -> torch.Tensor | None:
+    """:func:`design_solver`'s ``X⁺`` in the design's own dtype and device."""
+    solver = design_solver(design)
+    return None if solver is None else solver[0].to(device=design.device, dtype=design.dtype)
 
 
 @torch.inference_mode()
@@ -299,19 +335,18 @@ def design_pinv(design: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int]:
 
 
 def ols_betas(
-    design: torch.Tensor, data: torch.Tensor, cholesky_L: torch.Tensor | None = None
+    design: torch.Tensor, data: torch.Tensor, pinv_design: torch.Tensor | None = None
 ) -> torch.Tensor:
     """OLS betas ``(n_voxels, n_regressors)`` for ``data`` ``(n_voxels, n_timepoints)``.
 
     Just the solve -- no R², residuals or predictions -- for callers that want
-    the betas and compute their own metric. Pass ``cholesky_L`` from
-    :func:`design_cholesky`, hoisted out of the chunk loop; without it this falls
+    the betas and compute their own metric. Pass the solve matrix from
+    :func:`design_solve_matrix`, hoisted out of the chunk loop; without it this falls
     back to ``lstsq``.
     """
+    if pinv_design is not None:
+        return plinalg.stable_mm(data, pinv_design.T)
     ld = _linalg_device(data.device)
-    if cholesky_L is not None:
-        xty = plinalg.xt_y(design.to(ld), data.to(ld))  # (n_regressors, n_voxels)
-        return plinalg.cholesky_solve(xty, cholesky_L.to(ld)).to(data.device).T
     return linalg_lstsq(design.to(ld), data.T.to(ld)).solution.T.to(data.device)
 
 
@@ -368,9 +403,9 @@ def fit_glm_chunk(
         ``lstsq`` on CUDA because the expensive factorization is done once
         outside the voxel loop.  If None, falls back to ``lstsq``.
     pinv_design : torch.Tensor, optional
-        (n_regressors, n_timepoints) rank-truncated pseudo-inverse from
-        :func:`design_pinv`, for a rank-deficient design.  Gives the
-        minimum-norm betas; ``lstsq`` on CUDA does not.
+        (n_regressors, n_timepoints) solve matrix: :func:`design_solver` for a
+        full-rank design, :func:`design_pinv` for a deficient one (minimum-norm
+        betas; ``lstsq`` on CUDA does not give them).
 
     Returns
     -------
@@ -397,7 +432,7 @@ def fit_glm_chunk(
         xty = plinalg.xt_y(design.to(ld), data.to(ld))  # (n_regressors, n_voxels)
         betas = plinalg.cholesky_solve(xty, cholesky_L.to(ld)).to(device).T
     elif pinv_design is not None:
-        betas = data @ pinv_design.T
+        betas = plinalg.stable_mm(data, pinv_design.T)
     else:
         try:
             betas = linalg_lstsq(design.to(ld), data.T.to(ld)).solution.T.to(device)
@@ -790,22 +825,6 @@ def fit_glm(
 
     n_chunks = (n_voxels + chunk_size - 1) // chunk_size
 
-    # Pre-compute matrices for statistics
-    xtx = plinalg.stable_mm(design_concat.T, design_concat)
-    if zero_nuisance_cols:
-        # The column's row and column of X'X are exactly zero and so is its X'y:
-        # a unit diagonal makes X'X positive definite, leaves every other beta
-        # untouched and solves the column's own beta to exactly 0.
-        zi = torch.tensor(zero_nuisance_cols, device=xtx.device)
-        xtx[zi, zi] = 1.0
-    # MPS lacks LAPACK; factor on CPU for these small square matrices.
-    ld = _linalg_device(design_concat.device)
-    xtx_ld = xtx.to(ld)
-    # ``L`` is the lower Cholesky factor of X'X, used by fit_glm_chunk
-    # to solve per-chunk normal equations in O(p²) instead of O(p³).
-    # If Cholesky fails (non-PD or singular), we set L=None and the
-    # chunk solver falls back to lstsq, which is robust to rank
-    # deficiency.
     if debug_design:
         # Up-front inspection: rank, conditioning, null-space directions.
         # Helps diagnose "should-not-be-singular" failures before they
@@ -814,54 +833,49 @@ def fit_glm(
             print("\n[debug-design] inspecting concatenated design before GLM fit:")
         inspect_design(design_concat, near_zero_eps=1e-10)
 
-    L = None
-    pinv_design = None
-    try:
-        L = plinalg.cholesky(xtx_ld)
-        xtx_inv = plinalg.cholesky_inverse(L).to(design_concat.device)
-    except torch.linalg.LinAlgError:
-        # Cholesky requires positive-definite; fall through to inv.
-        L = None
-        try:
-            xtx_inv = plinalg.inv(xtx_ld).to(design_concat.device)
-        except torch.linalg.LinAlgError as exc:
-            # Genuinely singular — at least one design column is a
-            # linear combination of the others.  Common causes:
-            #   • event timing that perfectly aliases with one of the
-            #     block-diagonal polynomial regressors;
-            #   • a stim_times file that produced an all-zero FIR lag
-            #     column for some lag (events crowded too close to the
-            #     end of every run);
-            #   • duplicated nuisance columns added externally on top
-            #     of fit_glm's automatic polynomials.
-            # Falling back to the Moore-Penrose pseudo-inverse lets the
-            # fit complete (with a least-norm solution) rather than
-            # crashing; we surface the rank deficit so the analyst
-            # knows the design is degenerate.
-            pinv_design, xtx_inv, rank = design_pinv(design_concat)
-            n_reg = xtx_ld.shape[0]
-            # Always print the design inspection on a singular path —
-            # the user needs to see WHICH columns are degenerate, not
-            # just that something is.  Costs an extra SVD but only
-            # fires once per fit and only when something went wrong.
-            print(
-                "\n[fit_glm] X'X is singular — running design inspection "
-                "to identify the degenerate column(s):"
-            )
-            inspect_design(design_concat)
-            warnings.warn(
-                f"fit_glm: X'X is singular (rank {rank} / {n_reg}); "
-                f"falling back to pseudo-inverse so the fit can complete. "
-                f"The design has {n_reg - rank} redundant column(s); check "
-                "for: (a) all-zero FIR/TENT lag columns from events "
-                "crowded against run boundaries; (b) polynomial nuisance "
-                "regressors that were appended externally AND duplicated "
-                "by max_poly_degree; (c) collinear external regressors "
-                "from -ortvec.  Standard errors and t-stats may be "
-                "misleading.  Original error: " + str(exc),
-                RuntimeWarning,
-                stacklevel=2,
-            )
+    solver = design_solver(design_concat, zero_nuisance_cols)
+    if solver is not None:
+        pinv_design, xtx_inv_f64 = solver
+        pinv_design = pinv_design.to(device=device, dtype=dtype)
+    else:
+        # Genuinely singular — at least one design column is a
+        # linear combination of the others.  Common causes:
+        #   • event timing that perfectly aliases with one of the
+        #     block-diagonal polynomial regressors;
+        #   • a stim_times file that produced an all-zero FIR lag
+        #     column for some lag (events crowded too close to the
+        #     end of every run);
+        #   • duplicated nuisance columns added externally on top
+        #     of fit_glm's automatic polynomials.
+        # Falling back to the Moore-Penrose pseudo-inverse lets the
+        # fit complete (with a least-norm solution) rather than
+        # crashing; we surface the rank deficit so the analyst
+        # knows the design is degenerate.
+        pinv_design, xtx_pinv, rank = design_pinv(design_concat)
+        xtx_inv_f64 = to_factor_f64(xtx_pinv)
+        n_reg = design_concat.shape[1]
+        # Always print the design inspection on a singular path —
+        # the user needs to see WHICH columns are degenerate, not
+        # just that something is.  Costs an extra SVD but only
+        # fires once per fit and only when something went wrong.
+        print(
+            "\n[fit_glm] X'X is singular — running design inspection "
+            "to identify the degenerate column(s):"
+        )
+        inspect_design(design_concat)
+        warnings.warn(
+            f"fit_glm: X'X is singular (rank {rank} / {n_reg}); "
+            f"falling back to pseudo-inverse so the fit can complete. "
+            f"The design has {n_reg - rank} redundant column(s); check "
+            "for: (a) all-zero FIR/TENT lag columns from events "
+            "crowded against run boundaries; (b) polynomial nuisance "
+            "regressors that were appended externally AND duplicated "
+            "by max_poly_degree; (c) collinear external regressors "
+            "from -ortvec.  Standard errors and t-stats may be "
+            "misleading.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     # Determine which columns are "task" vs "nuisance"
     # If task_indices provided (from AFNI StimBots/StimTops), use those
@@ -886,6 +900,8 @@ def fit_glm(
         raise ValueError("No task regressors detected; cannot compute GLM statistics")
 
     task_idx_tensor = torch.tensor(task_beta_indices, device=device, dtype=torch.long)
+    # Everything the statistics need comes from the float64 inverse and is cast once here
+    xtx_inv = xtx_inv_f64.to(device=device, dtype=dtype)
     xtx_inv_task = xtx_inv.index_select(0, task_idx_tensor).index_select(1, task_idx_tensor)
     xtx_inv_task_diag = torch.diagonal(xtx_inv_task, dim1=0, dim2=1)
 
@@ -904,24 +920,17 @@ def fit_glm(
     # Precompute inverse for F-stat (no ridge - match AFNI behavior)
     # For Full_Fstat: need (X'X) for ALL regressors
     # For task F-stats: need (X'X) for task regressors only
-    # MPS lacks cholesky/inv — use ld (cpu on mps, device otherwise)
-    # When X'X was singular above we already substituted the
-    # pseudo-inverse for xtx_inv; here we invert *back* to recover the
-    # original X'X.  Both Cholesky and plain inv can fail in that
-    # branch, so fall through to pinv as well (in float64 for numerical
-    # stability) and skip noisy intermediate warnings.
-    def _safe_invert(M, ld_dev, target_dev):
+    def _invert_back(m: torch.Tensor) -> torch.Tensor:
+        """The X'X behind an inverse block; pinv where the design was singular."""
         try:
-            L_ = plinalg.cholesky(M.to(ld_dev))
-            return plinalg.cholesky_inverse(L_).to(target_dev)
+            inverse = plinalg.cholesky_inverse(plinalg.cholesky(m))
         except torch.linalg.LinAlgError:
-            try:
-                return plinalg.inv(M.to(ld_dev)).to(target_dev)
-            except torch.linalg.LinAlgError:
-                return plinalg.pinv(M.to(ld_dev).to(torch.float64)).to(M.dtype).to(target_dev)
+            inverse = plinalg.pinv(m)
+        return inverse.to(device=device, dtype=dtype)
 
-    _xtx_inv_full_inv = _safe_invert(xtx_inv, ld, device)
-    xtx_inv_task_inv = _safe_invert(xtx_inv_task, ld, device)
+    task_f64 = task_idx_tensor.to(xtx_inv_f64.device)
+    _xtx_inv_full_inv = _invert_back(xtx_inv_f64)
+    xtx_inv_task_inv = _invert_back(xtx_inv_f64[task_f64][:, task_f64])
     n_task_params = xtx_inv_task.shape[0]
 
     # Setup GLT contrasts (if present) - compute in-loop like ARMA
@@ -998,14 +1007,12 @@ def fit_glm(
         chunk_data_cpu = data_concat[start_idx:end_idx]
         chunk_data = chunk_data_cpu if preload_data_to_device else chunk_data_cpu.to(device)
 
-        # Fit this chunk using pre-factored Cholesky (avoids re-factorizing design per chunk)
         betas_dev, r2_dev, ss_residual_dev, residuals_dev, predicted_dev = map_voxels(
             lambda part, chunk=chunk_data: fit_glm_chunk(
                 chunk[part],
                 design_concat,
                 want_residuals,
                 want_predicted,
-                cholesky_L=L,
                 pinv_design=pinv_design,
             ),
             chunk_data.shape[0],
