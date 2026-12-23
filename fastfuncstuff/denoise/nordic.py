@@ -2305,7 +2305,9 @@ def _prepare_echo(
 
     # Kernel sizes
     if cfg.kernel_size_pca is None:
-        kernel_pca = _default_kernel_size_pca(nt_keep, n_slices=nz)
+        # Noise volumes count, as in MATLAB, though they are trimmed before the denoising:
+        # 221 + 3 volumes is a 14-voxel patch there and was 13 here (r .973 on that run).
+        kernel_pca = _default_kernel_size_pca(nt, n_slices=nz)
     else:
         kernel_pca = cfg.kernel_size_pca
 

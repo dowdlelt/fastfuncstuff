@@ -1655,3 +1655,17 @@ def test_gfactor_slice_solves_every_patch_as_its_own_svd():
             # squared: the solver's rounding is relative to the largest eigenvalue
             top = max(float(want[0]) ** 2, 1.0)
             torch.testing.assert_close(got[i, j] ** 2, want**2, atol=2e-6 * top, rtol=0)
+
+
+def test_default_patch_counts_the_noise_volumes(tmp_path):
+    """MATLAB sizes the patch before anything is dropped: 11 volumes give 5, the 8 left 4."""
+    rng = np.random.default_rng(5)
+    magn = np.abs(rng.normal(size=(12, 12, 10, 11))).astype(np.float32)
+    f = tmp_path / "m.nii.gz"
+    _write_nifti(f, magn)
+    cfg = NordicConfig(temporal_phase=0, magnitude_only=True, noise_volume_last=3,
+                       kernel_size_gfactor=(3, 3, 1), gfactor_nvols=8, verbose=False)  # fmt: skip
+    out = run_nordic(str(f), None, str(tmp_path / "n"), cfg)
+    meta = json.loads(Path(out.metadata_file).read_text())
+    assert meta["config"]["kernel_size_pca"] == [5, 5, 5]
+    assert meta["output_shape"][3] == 8
