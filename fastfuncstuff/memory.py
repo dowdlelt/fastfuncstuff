@@ -1871,6 +1871,20 @@ def _bounded_chunk(
     return max(floor, min(fitted, ceiling))
 
 
+def offload_to_host(x: torch.Tensor) -> torch.Tensor:
+    """``x.cpu()`` for a tensor being moved because the card is short of memory.
+
+    ``.cpu()`` on a view with gaps (a series cut in time) first packs a full copy of it on
+    the card: a 4.2 GiB NORDIC input ran out while making room. Packed here a slab at a time."""
+    if x.device.type == "cpu" or x.is_contiguous():
+        return x.cpu()
+    host = torch.empty(x.shape, dtype=x.dtype)
+    step = max(1, x.shape[0] * 2**26 // max(1, x.numel() * x.element_size()))
+    for a in range(0, x.shape[0], step):
+        host[a : a + step] = x[a : a + step].cpu()
+    return host
+
+
 def is_out_of_memory(exc: BaseException) -> bool:
     """Whether ``exc`` is an accelerator (or host) allocation that failed."""
     return isinstance(exc, (torch.OutOfMemoryError, MemoryError)) or (
@@ -1957,6 +1971,7 @@ def dyn_chunk_estimator(
     safety_factor: float | None = None,
     verbose: bool = False,
     per_component_actuals: bool = False,
+    longest_run: int | None = None,
 ) -> int:
     """
     Dynamic chunk size estimator with operation-specific memory modeling.
@@ -1998,6 +2013,9 @@ def dyn_chunk_estimator(
         For denoising without streaming stats: the held-out data being scored
         against differs per component count, so it is stored once per count
         rather than once. Doubles the accumulator term.
+    longest_run : int, optional
+        Timepoints in the longest run, for work that streams one run at a time.
+        Default: the mean run length, too small when runs differ.
     data_location : str, default="auto"
         Where full data lives: "cpu", "gpu", or "auto" (detect from device)
         "cpu" = data on CPU, chunks stream to GPU (lower GPU memory)
@@ -2128,7 +2146,8 @@ def dyn_chunk_estimator(
         # - per component count: 3 float64 streaming sums
         n_copies = 9 if per_component_actuals else 6
         n_counts = max_components + 1
-        bytes_per_voxel = 4 * (n_copies * n_test_tps + 3 * n_counts * n_task_regressors)
+        run_tps = n_test_tps if longest_run is None else longest_run
+        bytes_per_voxel = 4 * (n_copies * run_tps + 3 * n_counts * n_task_regressors)
         bytes_per_voxel += 24 * n_counts
 
     elif operation == "denoise" and not streaming_stats:
@@ -2289,6 +2308,22 @@ def bytes_per_voxel_varpart(
     if nested:
         elems += n_folds * n_train * (n_bands + 1)
     return 4 * elems
+
+
+def bytes_per_voxel_trial_cv(
+    n_variants: int, n_trials: int, n_conditions: int, n_test: int, n_runs: int, sse: bool
+) -> int:
+    """Beta-space cross-validation (``xval.single_trial_cv_helper``), float32 bytes.
+
+    ``n_test`` is the largest fold's held-out trials. SSE sums betas and their squares on
+    a run x condition grid; the other metrics hold the held-out betas, their prediction
+    and residual, and a product that the float64 sum copies.
+    """
+    if sse:
+        grid = n_runs * n_conditions
+        elems = n_variants * (2 * n_trials + 3 * grid + 5 * n_conditions)
+        return 4 * (elems + n_trials + 2 * grid + 2 * n_conditions)
+    return 4 * n_variants * (n_trials + 6 * n_test + 4 * n_conditions)
 
 
 def bytes_per_patch_complex_svd(n_rows: int, n_cols: int) -> int:

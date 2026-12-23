@@ -1031,7 +1031,13 @@ def restrict_voxels(
     # less than that slack (bug-of-record: 1.44 GiB stranded in the cache, a
     # 2.84 GiB request, 2.85 GiB reported free).
     if data.is_cuda:
-        torch.cuda.empty_cache()
+        from fastfuncstuff.memory import get_available_memory
+
+        needed = int(keep_np.sum()) * data[0].numel() * data.element_size()
+        if needed > get_available_memory(data.device, safety_factor=0.9):
+            # No room for both: the result stays on the host, as for a series that never
+            # fitted, and callers stream it.
+            data = data.cpu()
 
     data = data[torch.as_tensor(keep_np, device=data.device)]
     return data, new_mask, new_flat, int(new_flat.sum())

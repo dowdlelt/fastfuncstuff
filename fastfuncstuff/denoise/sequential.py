@@ -1880,6 +1880,7 @@ def cross_validate_noise_pcs(
                 streaming_stats=True,  # LORO uses streaming stats
                 verbose=verbose,
                 per_component_actuals=clean_reference,
+                longest_run=int(np.diff([*run_starts, n_timepoints]).max()),
             )
         else:
             # Split-half or other CV: Use new dynamic chunk estimator

@@ -42,6 +42,7 @@ import torch
 from torch import Tensor
 
 from fastfuncstuff import policy_linalg as plinalg
+from fastfuncstuff.memory import estimate_chunk_size
 from fastfuncstuff.utils import widest_float_dtype
 
 # Max correlation allowed before the Fisher stretch blows up (mri_genalign.c).
@@ -235,33 +236,43 @@ def _assign_xyz_to_bloks(
     lat = torch.tensor(lat_list, dtype=cdt, device=device)  # (3,3)
     invlat = plinalg.inv(lat)
 
-    # In lattice coordinates a cube extends 1/2 from its centre. RHDD
-    # extends at most 3/4: p=(x+y-z)/2 in radius units and each pair of
-    # signed coordinates sums to at most one. For TOHD p=(y+z)/2 and
-    # |y|+|z| <= 1.5. Thus only floor and floor+1 can contain the point
-    # along each axis. Keep the original lexicographic tie order.
-    pqr = xyz @ invlat.T
-    lower = torch.floor(pqr)
-    base_lat = torch.floor(pqr + 0.499)  # legacy id for unassigned points
+    def nearest(pts: Tensor) -> tuple[Tensor, Tensor]:
+        # In lattice coordinates a cube extends 1/2 from its centre. RHDD
+        # extends at most 3/4: p=(x+y-z)/2 in radius units and each pair of
+        # signed coordinates sums to at most one. For TOHD p=(y+z)/2 and
+        # |y|+|z| <= 1.5. Thus only floor and floor+1 can contain the point
+        # along each axis. Keep the original lexicographic tie order.
+        pqr = pts @ invlat.T
+        lower = torch.floor(pqr)
+        base_lat = torch.floor(pqr + 0.499)  # legacy id for unassigned points
 
-    best_d2 = torch.full((xyz.shape[0],), float("inf"), dtype=cdt, device=device)
-    best_lat = base_lat.clone()
-    found = torch.zeros(xyz.shape[0], dtype=torch.bool, device=device)
-    for dp in (0, 1):
-        for dq in (0, 1):
-            for dr in (0, 1):
-                cand = lower + torch.tensor([dp, dq, dr], dtype=cdt, device=device)
-                centre = cand @ lat.T  # (N, 3)
-                off = xyz - centre
-                ins = _inside(off, bloktype, siz)
-                d2 = (off * off).sum(dim=1)
-                take = ins & (d2 < best_d2)
-                best_d2 = torch.where(take, d2, best_d2)
-                best_lat = torch.where(take[:, None], cand, best_lat)
-                found = found | ins
+        best_d2 = torch.full((pts.shape[0],), float("inf"), dtype=cdt, device=device)
+        best_lat = base_lat.clone()
+        found = torch.zeros(pts.shape[0], dtype=torch.bool, device=device)
+        for dp in (0, 1):
+            for dq in (0, 1):
+                for dr in (0, 1):
+                    cand = lower + torch.tensor([dp, dq, dr], dtype=cdt, device=device)
+                    centre = cand @ lat.T  # (N, 3)
+                    off = pts - centre
+                    ins = _inside(off, bloktype, siz)
+                    d2 = (off * off).sum(dim=1)
+                    take = ins & (d2 < best_d2)
+                    best_d2 = torch.where(take, d2, best_d2)
+                    best_lat = torch.where(take[:, None], cand, best_lat)
+                    found = found | ins
+        return best_lat.round().to(torch.int64), found
+
+    # Eleven working copies of the points, so a piece at a time: a 20M-voxel head needed 4 GB.
+    step = xyz.shape[0]
+    if step > 10**6:  # sampled points are assigned inside the search: no memory query there
+        step = estimate_chunk_size(
+            step, 3, 1, device, bytes_per_item=11 * 3 * xyz.element_size(), max_chunk_size=step
+        )
+    pieces = [nearest(part) for part in xyz.split(max(1, step))]
+    chosen, found = (torch.cat(x) for x in zip(*pieces, strict=True))
 
     # Map chosen lattice triples to contiguous blok ids.
-    chosen = best_lat.round().to(torch.int64)  # (N, 3)
     # Scalar keys preserve the lexicographic order of unique(dim=0) without
     # materialising a Tensor object per row on CPU or transferring MPS rows.
     radix = 1 << 21

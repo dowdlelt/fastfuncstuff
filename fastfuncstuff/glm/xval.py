@@ -17,7 +17,11 @@ import torch
 
 from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff._compile import compile_after_eager_time
-from fastfuncstuff.memory import estimate_chunk_size, get_available_memory
+from fastfuncstuff.memory import (
+    bytes_per_voxel_trial_cv,
+    estimate_chunk_size,
+    get_available_memory,
+)
 from fastfuncstuff.utils import accum_dtype, cpu_if_mps, factor_device
 
 
@@ -1978,16 +1982,29 @@ def single_trial_cv_helper(
     trial_run_ids = trial_run_ids.to(device)
 
     if chunk_size is None:
-        if device is not None and device.type == "cuda":
-            # Auto-size chunks to fit in ~2GB GPU working memory.
-            # Per chunk: betas (n_variants * chunk * n_trials * 4B)
-            #          + condition_avg (n_variants * chunk * n_conditions * 4B)
-            #          + predicted (n_variants * chunk * n_test * 4B)
-            # Rough: 3 * n_variants * chunk * n_trials * 4
-            bytes_per_voxel = 3 * n_variants * n_trials * 4
-            target_bytes = 2 * 1024**3  # 2 GB
-            chunk_size = max(1000, int(target_bytes / max(bytes_per_voxel, 1)))
-            chunk_size = min(chunk_size, n_voxels)
+        if device is not None and device.type != "cpu":
+            n_test = max(
+                (
+                    int(torch.isin(trial_run_ids, trial_run_ids.new_tensor(te)).sum())
+                    for _, te in cv_splits
+                ),
+                default=n_trials,
+            )
+            chunk_size = estimate_chunk_size(
+                n_voxels,
+                n_trials,
+                n_conditions,
+                device,
+                bytes_per_item=bytes_per_voxel_trial_cv(
+                    n_variants,
+                    n_trials,
+                    n_conditions,
+                    n_test,
+                    int(trial_run_ids.unique().numel()),
+                    metric == "sse",
+                ),
+                max_chunk_size=n_voxels,
+            )
         else:
             chunk_size = n_voxels
 
@@ -2000,32 +2017,27 @@ def single_trial_cv_helper(
     if metric == "sse" and test_variant_idx is None:
         test_variant_idx = 0
 
-    if metric == "sse":
-        # GLMsingle calcbadness: ALWAYS z-score per session (all runs pooled).
-        # This is unconditional in GLMsingle — part of the calcbadness algorithm,
-        # not a user option. mu/sigma from variant 0 (unregularized).
-        # Clone to avoid inplace update on inference-mode tensors.
-        beta_variants = beta_variants.clone()
-        ref_betas = beta_variants[reference_variant_idx]  # (n_vox, n_trials)
-        mu = ref_betas.mean(dim=1, keepdim=True)  # (n_vox, 1)
-        sigma = ref_betas.std(dim=1, keepdim=True)  # (n_vox, 1)
-        sigma = sigma.clamp(min=1e-10)
-        for v in range(n_variants):
-            beta_variants[v] = (beta_variants[v] - mu) / sigma
-    elif zscore_by_run:
-        # Optional per-run z-scoring for non-SSE metrics.
-        # Clone to avoid inplace update on inference-mode tensors.
-        beta_variants = beta_variants.clone()
-        beta_device = beta_variants.device
-        unique_runs = torch.unique(trial_run_ids).tolist()
-        for run_id in unique_runs:
-            run_mask = (trial_run_ids == run_id).to(beta_device)
-            ref_betas = beta_variants[reference_variant_idx, :, run_mask]  # (n_vox, n_run_trials)
-            mu = ref_betas.mean(dim=1, keepdim=True)  # (n_vox, 1)
-            sigma = ref_betas.std(dim=1, keepdim=True)  # (n_vox, 1)
-            sigma = sigma.clamp(min=1e-10)
+    run_masks = [trial_run_ids == r for r in torch.unique(trial_run_ids).tolist()]
+
+    def normalized(betas: torch.Tensor) -> torch.Tensor:
+        """Z-scored copy of (n_variants, some voxels, n_trials) by the reference variant.
+
+        SSE is GLMsingle's calcbadness, which always pools the runs; otherwise per run on
+        request. Taken a voxel chunk at a time: a copy of every beta ran out on small cards."""
+        if metric == "sse":
+            masks = [slice(None)]
+        elif zscore_by_run:
+            masks = [m.to(betas.device) for m in run_masks]
+        else:
+            return betas
+        out = betas.clone()
+        for m in masks:
+            ref = betas[reference_variant_idx][:, m]
+            mu = ref.mean(dim=1, keepdim=True)
+            sigma = ref.std(dim=1, keepdim=True).clamp(min=1e-10)
             for v in range(n_variants):
-                beta_variants[v, :, run_mask] = (beta_variants[v, :, run_mask] - mu) / sigma
+                out[v][:, m] = (betas[v][:, m] - mu) / sigma
+        return out
 
     # =========================================================================
     # Chunk-outer fast path
@@ -2113,7 +2125,7 @@ def single_trial_cv_helper(
             n_chunk = chunk_end - chunk_start
 
             # Uploaded once per chunk instead of once per (fold, chunk)
-            betas_chunk = beta_variants[:, chunk_slice, :].to(device)
+            betas_chunk = normalized(beta_variants[:, chunk_slice, :]).to(device)
 
             if is_sse:
                 shape4 = (n_variants, n_chunk, n_runs_cv, n_conditions)
@@ -2297,7 +2309,7 @@ def single_trial_cv_helper(
                 n_chunk = chunk_end - chunk_start
 
                 # (n_variants, n_chunk, n_trials)
-                betas_chunk = beta_variants[:, chunk_start:chunk_end, :].to(device)
+                betas_chunk = normalized(beta_variants[:, chunk_start:chunk_end, :]).to(device)
 
                 # Test betas from selected reference variant: (n_chunk, n_test)
                 # test_variant_idx is guaranteed non-None by the block above.
@@ -2376,7 +2388,7 @@ def single_trial_cv_helper(
             n_chunk = chunk_end - chunk_start
 
             # (n_variants, n_chunk, n_trials)
-            betas_chunk = beta_variants[:, chunk_start:chunk_end, :].to(device)
+            betas_chunk = normalized(beta_variants[:, chunk_start:chunk_end, :]).to(device)
 
             # Condition averages from train trials: (n_variants, n_chunk, n_conditions)
             condition_avg = torch.zeros(n_variants, n_chunk, n_conditions, device=device)

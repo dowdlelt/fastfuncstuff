@@ -2669,14 +2669,11 @@ def fit_basis_fracridge(
     n_total_tp = data_clean.shape[1]
     dof = max(1, n_total_tp - n_task_cols)
     sigma2_sum = 0.0
-    betas_ols_t = torch.from_numpy(betas_ols).to(
-        device=device,
-        dtype=design_clean.dtype,
-    )
+    betas_ols_t = torch.from_numpy(betas_ols).to(design_clean.dtype)
     Xt = design_clean.T  # (n_task, n_t)
     for v0 in range(0, n_voxels, v_chunk):
         v1 = min(v0 + v_chunk, n_voxels)
-        y_pred_chunk = betas_ols_t[v0:v1] @ Xt  # (V_c, n_t)
+        y_pred_chunk = betas_ols_t[v0:v1].to(device) @ Xt  # (V_c, n_t)
         resid_chunk = data_clean[v0:v1].to(device) - y_pred_chunk
         sigma2_sum += float((resid_chunk**2).sum().item()) / dof
         del y_pred_chunk, resid_chunk

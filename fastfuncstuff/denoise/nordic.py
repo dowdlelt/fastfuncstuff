@@ -44,6 +44,7 @@ from fastfuncstuff.memory import (
     nordic_llr_gpu_budget,
     nordic_llr_host_batch,
     nordic_rebuild_patches,
+    offload_to_host,
     plan_nordic_llr_memory,
     retry_smaller,
 )
@@ -2328,13 +2329,12 @@ def _prepare_echo(
         gfactor = gfactor_override.to(dev)
     elif cfg.save_gfactor_map or cfg.nordic or cfg.mp_mode == 1:
         g_nvol = min(max(1, cfg.gfactor_nvols), nt_keep)
+        g_data = II[..., :g_nvol]
+        # In place: step 4 zeroes these samples of II anyway, and two spare copies of 90
+        # volumes ran a 6 GB card out before the denoising, which can offload, began.
+        zero_non_finite_(g_data)
         if cfg.use_magn_for_gfactor:
-            g_data = torch.abs(II[..., :g_nvol])
-        else:
-            g_data = II[..., :g_nvol]
-
-        # Clean nan/inf
-        g_data = torch.where(torch.isfinite(g_data), g_data, torch.zeros_like(g_data))
+            g_data = torch.abs(g_data)
 
         _, g_stats = _llr_denoise(
             g_data,
@@ -2790,7 +2790,7 @@ def _llr_main_pass(
                         "  WARNING: resident accumulators alone exceed the memory "
                         "budget; running at minimum batch — may still OOM."
                     )
-            KSP2 = KSP2.cpu()
+            KSP2 = offload_to_host(KSP2)
             torch.cuda.empty_cache()
     else:
         svd_batch_size, fits = nordic_llr_host_batch(
@@ -2815,7 +2815,7 @@ def _llr_main_pass(
     del KSP2
 
     def _offload() -> None:
-        held[0] = held[0].cpu()
+        held[0] = offload_to_host(held[0])
 
     denoised, llr_stats = retry_smaller(
         lambda batch: _llr_denoise(
@@ -2983,7 +2983,7 @@ def run_nordic_multiecho(
                         "  WARNING: resident accumulators alone exceed the memory "
                         "budget; running at minimum batch — may still OOM."
                     )
-            data_echoes = [d.cpu() for d in data_echoes]
+            data_echoes = [offload_to_host(d) for d in data_echoes]
             for p in prepped:
                 p.ksp2 = None
             torch.cuda.empty_cache()
@@ -3000,7 +3000,7 @@ def run_nordic_multiecho(
     def _offload_echoes() -> None:
         for e, p in enumerate(prepped):
             p.ksp2 = None
-            data_echoes[e] = data_echoes[e].cpu()
+            data_echoes[e] = offload_to_host(data_echoes[e])
 
     results = retry_smaller(
         lambda batch: _llr_denoise_multiecho(

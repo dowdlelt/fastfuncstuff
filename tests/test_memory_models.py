@@ -143,6 +143,19 @@ def _ridge(splits):
     return make
 
 
+def _trial_cv(metric):
+    def make(n):
+        from fastfuncstuff.glm.xval import single_trial_cv_helper
+
+        betas = torch.randn(4, n, 120)
+        cond, run = torch.arange(120) % 20, torch.arange(120) // 40
+        return lambda: single_trial_cv_helper(
+            betas, cond, run, LORO, metric=metric, device=CPU, chunk_size=n, verbose=False
+        )
+
+    return make
+
+
 LORO = [([1, 2], [0]), ([0, 2], [1]), ([0, 1], [2])]
 REPEATED = [([0], [1, 2]), ([1], [0, 2]), ([2], [0, 1])]
 
@@ -159,6 +172,17 @@ CASES = {
     "varpart pooled": (
         _varpart(False),
         mem.bytes_per_voxel_varpart(120, 3, 6, n_pairs=1, max_rank=3, n_taus=11, nested=False),
+        False,
+    ),
+    # On the CPU the betas are not uploaded, and SSE's z-scoring clone is a host copy too.
+    "trial cv cod": (
+        _trial_cv("cod"),
+        mem.bytes_per_voxel_trial_cv(4, 120, 20, 40, 3, False) - 4 * 4 * 120,
+        False,
+    ),
+    "trial cv sse": (
+        _trial_cv("sse"),
+        mem.bytes_per_voxel_trial_cv(4, 120, 20, 40, 3, True),
         False,
     ),
     "ridge loro": (_ridge(LORO), mem.bytes_per_voxel_ridge_cv(300, 24, 20, True), False),
@@ -200,3 +224,66 @@ def test_xval_batch_is_capped_on_metal(monkeypatch):
     capped = xval._cap_batch_to_free_vram(500_000, device=torch.device("mps"), **kw)
     assert capped < 10_000
     assert xval._cap_batch_to_free_vram(500_000, device=CPU, **kw) == 500_000
+
+
+def test_loro_pc_chunks_follow_the_longest_run():
+    """One long run among short ones peaked well past a plan made from the mean length."""
+    kw = {
+        "n_voxels": 10**7,
+        "n_timepoints": 1000,
+        "n_task_regressors": 2,
+        "device": CPU,
+        "operation": "denoise",
+        "cv_strategy": 1,
+        "n_runs": 5,
+        "max_components": 1,
+        "max_chunk_size": 10**7,
+    }
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(mem, "get_available_memory", lambda *a, **k: 10**9)
+        even = mem.dyn_chunk_estimator(**kw, longest_run=200)
+        uneven = mem.dyn_chunk_estimator(**kw, longest_run=600)
+        assert mem.dyn_chunk_estimator(**kw) == even
+    assert uneven * 6 * 600 * 4 <= 10**9
+
+
+def test_blok_assignment_does_not_depend_on_the_piece_size(monkeypatch):
+    from fastfuncstuff.processing import cost_blok
+
+    def index(step):
+        monkeypatch.setattr(cost_blok, "estimate_chunk_size", lambda *a, **k: step)
+        return cost_blok.assign_bloks((101, 100, 100), bloktype="tohd", blokrad=4.0, device=CPU)
+
+    whole, pieces = index(10**9), index(300_007)
+    assert torch.equal(whole.index, pieces.index) and whole.nblok == pieces.nblok
+
+
+@pytest.mark.parametrize("kw", [{"metric": "sse"}, {"metric": "cod", "zscore_by_run": True}])
+def test_trial_scores_do_not_depend_on_the_chunk(kw):
+    """The normalization moved inside the chunk loop, so no copy of every beta is made."""
+    from fastfuncstuff.glm.xval import single_trial_cv_helper
+
+    betas = 5 + torch.randn(3, 50, 24, generator=torch.Generator().manual_seed(2))
+    cond, run = torch.arange(24) % 4, torch.arange(24) // 8
+    before = betas.clone()
+    whole, pieces = (
+        single_trial_cv_helper(
+            betas, cond, run, LORO, device=CPU, chunk_size=c, verbose=False, **kw
+        )["r2"]
+        for c in (50, 7)
+    )
+    torch.testing.assert_close(whole, pieces, rtol=1e-6, atol=1e-6)
+    assert torch.equal(betas, before)
+
+
+@pytest.mark.gpu
+def test_offloading_a_cut_series_packs_nothing_on_the_card():
+    from fastfuncstuff.memory import offload_to_host
+
+    x = torch.randn(64, 64, 64, 40, device="cuda")
+    view = x[..., :37]
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    host = offload_to_host(view)
+    assert torch.cuda.max_memory_allocated() - before < view.numel() * 4 / 2 + 2**26
+    assert torch.equal(host, view.cpu())
