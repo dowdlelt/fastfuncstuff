@@ -115,3 +115,38 @@ def score_field(est: Tensor, truth: Tensor, mask: Tensor, grid: Grid) -> dict[st
         out["logjac_r"] = float(torch.corrcoef(torch.stack((lj_e, lj_t)))[0, 1])
     out["logjac_err"] = float((lj_e - lj_t).abs().mean()) if ok.any() else float("nan")
     return out
+
+
+def score_series(
+    m_est: np.ndarray, truths, grid: Grid, points: np.ndarray, left_mm
+) -> dict[str, float]:
+    """Motion error over the volumes after the first. ``fd_ratio``: estimated over true
+    volume-to-volume movement; ``left``: slice displacement no rigid fit can remove."""
+    nt = len(truths)
+    pts = points[:: max(1, len(points) // 5000)]
+    mean = lambda a, b: float(linear_error_mm(a, b, grid, pts).mean())  # noqa: E731
+    err = np.array([mean(m_est[i], truths[i]) for i in range(1, nt)])
+    step = np.array([mean(truths[i], truths[i - 1]) for i in range(1, nt)])
+    fd = np.array([mean(m_est[i], m_est[i - 1]) for i in range(1, nt)])
+    ok = fd.std() > 0 and step.std() > 0
+    return {
+        **_stats(err, "err_"),
+        "moved_mean_mm": float(np.mean([mean(np.eye(4), t) for t in truths[1:]])),
+        "step_mean_mm": float(step.mean()),
+        "fd_ratio": float(fd.mean() / step.mean()) if step.mean() > 0 else float("nan"),
+        "fd_r": float(np.corrcoef(fd, step)[0, 1]) if ok else float("nan"),
+        "left_mean_mm": float(np.mean(left_mm[1:])),
+        "left_max_mm": float(np.max(left_mm[1:])),
+    }
+
+
+def false_change(series: Tensor, mask: Tensor) -> float:
+    """How much a series of a still image changes, percent: the RMS over time of each
+    voxel's difference from volume 0, over the brain's mean, averaged over the brain. The
+    mask loses its outer voxel, where a moved field of view has nothing to show."""
+    from scipy.ndimage import binary_erosion
+
+    m = torch.from_numpy(binary_erosion(mask.cpu().numpy(), iterations=1))
+    v = series.cpu().float()[:, m]
+    rms = (v[1:] - v[0]).pow(2).mean(0).sqrt()
+    return float(100 * rms.mean() / v[0].mean())

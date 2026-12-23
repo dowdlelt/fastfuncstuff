@@ -18,6 +18,13 @@ Usage:
     # Nonlinear recovery: amplitude x spatial scale, random velocity fields, noise control
     ffs_synthbench -suite warp -parent na01.nii.gz -family svf,identity -amp 1,3,6 \\
         -scale 10,20,40 -arm hs "optiwarp -force hs" -arm syn "formwarp" -out warp.tsv
+
+    # Mess it up: every nuisance mixed at random, an EPI mean against itself
+    ffs_synthbench -preset epi_warp_mess -parent epi_mean.nii.gz -n 20 -out mess.tsv
+
+    # Motion along a real path, three independent readouts, slices timed one by one
+    ffs_synthbench -suite moco -parent epi_08mm.nii.gz -trace motion.1D -nvol 40 \\
+        -readout box,kspace,gauss -timing slice -out moco.tsv
 """
 
 from __future__ import annotations
@@ -37,6 +44,7 @@ from fastfuncstuff.cli_help import FfsArgumentParser, add_device_arg
 DEFAULT_ARMS = {
     "allineate": [("rigid", "allineate -rigid")],
     "warp": [("hs", "optiwarp -force hs"), ("demons", "optiwarp"), ("syn", "formwarp")],
+    "moco": [("heptic", "moco")],
     "equivariance": [("rigid", "allineate -rigid")],
 }
 
@@ -64,7 +72,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=sorted(PRESETS),
         help="A tier's axis grid and arms: anat_rigid, anat_warp, epi_t1 (EPI-like "
         "source made from the T1), epi_t1_hard (plus oblique, partial FoV, "
-        "histogram). Axis flags and -arm override it.",
+        "histogram). The *_mess presets mix every nuisance at once, one image against "
+        "itself, and need -n. Axis flags and -arm override it.",
     )
     p.add_argument(
         "-cases",
@@ -98,6 +107,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                            f"{','.join(str(v) for v in ax.default)}]")  # fmt: skip
     p.add_argument("-n", type=int, default=None,
                    help="Draw N cases per parent from the factorial instead of running all of it.")  # fmt: skip
+    p.add_argument("-paired", action="store_true",
+                   help="Seed a case by its geometry alone: the same move or warp under every "
+                   "noise, contrast and bias level, so levels compare like with like.")  # fmt: skip
     p.add_argument("-repeats", type=int, default=1,
                    help="Independent draws (transform direction, noise) per case.")  # fmt: skip
     p.add_argument(
@@ -137,16 +149,14 @@ def _axis_values(args, suite: str) -> dict[str, list]:
 
 def _arms(args) -> list[tuple[str, str, str]]:
     """(name, tool, tool args)."""
-    from fastfuncstuff.synth.adapters import WARP_TOOLS
-    from fastfuncstuff.synth.suites import PRESETS
+    from fastfuncstuff.synth.suites import PRESETS, TOOLS
 
     arms = args.arm or (PRESETS[args.preset][2] if args.preset else DEFAULT_ARMS[args.suite])
     out = []
     for name, cmd in arms:
         tool, _, rest = cmd.strip().partition(" ")
         tool = tool.removeprefix("ffs_")
-        ok = tool in WARP_TOOLS if args.suite == "warp" else tool == "allineate"
-        if not ok:
+        if tool not in TOOLS[args.suite]:
             raise SystemExit(f"-arm {name}: {tool!r} is not a tool of the {args.suite} suite")
         out.append((name, tool, rest))
     return out
@@ -161,7 +171,7 @@ def _save_case(root: Path, tag: str, pair, recipe: dict) -> None:
     save_image(pair.source.cpu(), d / "source.nii.gz", header_info=pair.source_header)
     save_image(pair.mask.float(), d / "mask.nii.gz", header_info=pair.base_header)
     if isinstance(pair.truth, np.ndarray):
-        np.savetxt(d / "truth_ijk.txt", pair.truth, fmt="%.10f")
+        np.savetxt(d / "truth_ijk.txt", pair.truth.reshape(-1, 4), fmt="%.10f")
     elif pair.truth is not None:  # equivariance: the truth is the arm's baseline fit
         np.save(d / "truth_field.npy", pair.truth.numpy())
     (d / "recipe.json").write_text(json.dumps(recipe, indent=1, default=str))
@@ -196,7 +206,7 @@ def _summary(rows: list[dict], axes: dict[str, list], suite: str, ok_mm: float) 
         sub = [r for r in rows if r["arm"] == arm]
         lines.append(f"{arm:>10s}  {stats(sub)}")
         for k in varying:
-            for v in axes[k]:
+            for v in dict.fromkeys(axes[k]):
                 part = [r for r in sub if r[k] == v]
                 if part:
                     lines.append(f"{'':>10s}    {k}={v!s:<8} {stats(part)}")
@@ -261,6 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     from fastfuncstuff.synth.suites import (
         BUILDERS,
         GENERATOR_VERSION,
+        MAX_FACTORIAL,
         METRICS,
         PAIRED,
         SUITES,
@@ -269,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
         case_seed,
         draw_cases,
         run_arm,
+        seed_params,
     )
     from fastfuncstuff.tool_versions import TOOL_VERSIONS
     from fastfuncstuff.utils import REGISTRATION_TF32
@@ -302,6 +314,8 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"-suite {args.suite} needs -parent")
         parents = [load_parent(p) for p in args.parent]
     if args.replay:
+        if args.suite == "moco":
+            raise SystemExit("-replay draws no panels for moco; rerun rows with -cases")
         return _replay(args, parents, device)
     baselines: dict = {}  # (pair, arm) -> (matrix, how far it moved from the headers, mm)
     plan = []
@@ -319,10 +333,17 @@ def main(argv: list[str] | None = None) -> int:
                 row_arm[len(plan)] = (r["arm"], r["tool"].removeprefix("ffs_"), r["args"])
             plan.append((par, params, int(r["seed"])))
     else:
-        for par in parents:
-            for params in draw_cases(axes, args.n, args.seed):
+        total = math.prod(len(v) for v in axes.values())
+        if args.n is None and total > MAX_FACTORIAL:
+            raise SystemExit(f"{total:,} combinations per parent: give -n to draw some of them")
+        for i, par in enumerate(parents):
+            # A mess is learnt from its spread: every parent draws its own mix. The other
+            # sweeps give all parents the same cases, so parents compare.
+            mix = i if (args.preset or "").endswith("_mess") else 0
+            for params in draw_cases(axes, args.n, args.seed + 1000 * mix):
                 for rep in range(args.repeats):
-                    plan.append((par, params, case_seed(par.sha, params, args.seed + rep)))
+                    key = seed_params(args.suite, params, args.paired)
+                    plan.append((par, params, case_seed(par.sha, key, args.seed + rep)))
 
     out = open(args.out, "w", newline="") if args.out else sys.stdout  # noqa: SIM115
     writer = None

@@ -196,6 +196,15 @@ class EpiDistortion:
             out = out + float(a) * torch.exp(-((p - ct) ** 2).sum(-1) / (2 * float(s) ** 2))
         return out
 
+    def inverse(self, p: Tensor, iters: int = 60) -> Tensor:
+        """Solves w + d(M w) pe = M^-1 p. Converges while the field's slope along pe stays
+        under 1; past that the EPI itself folds and no inverse exists."""
+        target = self.rigid.inverse(p)
+        w = target
+        for _ in range(iters):
+            w = target - self.field(self.rigid.forward(w))[..., None] * self._pe(p)
+        return w
+
     def _pe(self, p: Tensor) -> Tensor:
         return torch.as_tensor(self.pe, dtype=p.dtype, device=p.device)
 
@@ -212,3 +221,32 @@ class EpiDistortion:
         )
         f = lambda x: self.field(self.rigid.forward(x))  # noqa: E731
         return (f(w + h * u) - f(w - h * u)) / (2 * h)
+
+
+class Chain:
+    """Several maps in a row, the first one nearest the scanner: forward applies them in
+    order (source world -> parent world), inverse undoes them from the last."""
+
+    def __init__(self, *parts):
+        self.parts = parts
+
+    def forward(self, p: Tensor) -> Tensor:
+        for t in self.parts:
+            p = t.forward(p)
+        return p
+
+    def inverse(self, p: Tensor) -> Tensor:
+        for t in reversed(self.parts):
+            p = t.inverse(p)
+        return p
+
+
+def epi_intensity(xf: EpiDistortion, w: Tensor, grid, dropout: float = 0.0) -> Tensor:
+    """What the distortion does to brightness at scanner points ``w`` of ``grid``: pile-up
+    and stretch (the phase-encode Jacobian), and through-slice dephasing."""
+    jac = (1 + xf.derivative(w, grid.affine[:3, 1])).clamp(0.1, 4.0)
+    if dropout > 0:
+        thick = float(np.linalg.norm(grid.affine[:3, 2]))
+        g = xf.derivative(w, grid.affine[:3, 2])
+        jac = jac * torch.exp(-((dropout * thick * g) ** 2))
+    return jac

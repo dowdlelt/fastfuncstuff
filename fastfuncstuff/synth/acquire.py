@@ -207,3 +207,13 @@ def recontrast(
             n = max(2.0, v)
             u = torch.round(u.clamp(0, 1) * (n - 1)) / (n - 1)
     return u * scale
+
+
+def blur_fwhm(img: Tensor, fwhm_mm: float, grid: Grid) -> Tensor:
+    """Gaussian blur in mm: one image softer than the other."""
+    if fwhm_mm <= 0:
+        return img
+    from scipy.ndimage import gaussian_filter
+
+    sig = fwhm_mm / 2.3548 / np.asarray(grid.spacing)[::-1]
+    return torch.from_numpy(gaussian_filter(img.cpu().numpy(), sig)).to(img.device)
