@@ -418,3 +418,16 @@ def test_tedana_engine_refuses_what_tedana_has_no_word_for(tmp_path):
     argv = ["-input", "a", "b", "c", "-tes", "1", "2", "3", "-engine", "tedana", "-device", "cpu"]
     with pytest.raises(SystemExit, match="ica_method melodic"):
         main([*argv, "-ica_method", "melodic"])
+
+
+def test_metrics_run_at_full_float32_precision(monkeypatch):
+    """TF32 products moved kappa by up to 7 on a real run and flipped components on CUDA
+    that the CPU and tedana agreed on (ds003823, 2026-12-23)."""
+    from fastfuncstuff.cli import micare
+
+    seen = []
+    monkeypatch.setattr(
+        micare, "_run", lambda args, device: seen.append(torch.get_float32_matmul_precision())
+    )
+    micare.main(["-input", "a.nii", "b.nii", "-tes", "0.01", "0.03", "-device", "cpu"])
+    assert seen == ["highest"]

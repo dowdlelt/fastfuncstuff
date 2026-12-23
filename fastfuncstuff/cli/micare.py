@@ -261,7 +261,8 @@ def _tedpca_value(v: str) -> str | int | float:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-    device = setup_device(args.device)
+    # TF32 moved kappa by up to 7 on a real run and flipped components; it saves no time
+    device = setup_device(args.device, tf32=False)
     if args.batch is not None or args.batch_run:
         run_batch_jobs(
             tool="ffs_micare",
