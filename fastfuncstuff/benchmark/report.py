@@ -8,8 +8,7 @@ with a ``report`` spec (``report_spec.ReportSpec``) that names its headline metr
 
 Accuracy reads one row per unit: when a unit ran on several hosts, the latest finished run
 counts (latest code), and the code versions behind each section are printed with it, so a
-section mixing old and new code says so. Timing reads every run, since each host is its own
-architecture.
+section mixing old and new code says so. Timing keeps the newest run per machine.
 """
 
 from __future__ import annotations
@@ -99,7 +98,9 @@ def _read_db(path: Path, check: str, host: str) -> tuple[pd.DataFrame, pd.DataFr
             q.format(cols="judge || '.' || metric AS key, value", t="metrics"), db, params=(check,)
         )
         tim = pd.read_sql(
-            q.format(cols="side, device, seconds, threads", t="timings"), db, params=(check,)
+            q.format(cols="side, device, seconds, threads, recorded_at", t="timings"),
+            db,
+            params=(check,),
         )
         prov = pd.read_sql(q.format(cols="side, key, value", t="provenance"), db, params=(check,))
     finally:
@@ -387,6 +388,25 @@ def _carry_split_units(
     return runs, tims
 
 
+def newest_timings(tim: pd.DataFrame) -> pd.DataFrame:
+    """One time per machine, unit, side and device: the newest. Each host set is a host of
+    its own, so without this a rerun is drawn beside the run it replaced. The rows take the
+    label of the unit's newest host set there, so a rerun of ours alone still finds the
+    reference time that machine measured earlier."""
+    if tim.empty:
+        return tim
+    t = tim.assign(_m=tim["host.cpu_model"].fillna(tim.host)).sort_values(
+        "recorded_at", kind="stable"
+    )
+    t["host"] = t.groupby(["_m", "unit_id"]).host.transform("last")
+    return (
+        t.drop_duplicates(["_m", "unit_id", "side", "device"], keep="last")
+        .drop(columns="_m")
+        .sort_index()
+        .reset_index(drop=True)
+    )
+
+
 def load_check(
     root: Path,
     check: str,
@@ -404,7 +424,8 @@ def load_check(
     (a unit with only such runs drops out until it is rerun), and so are timings from
     workers that straddled an L3 domain. Runs on changed code of the current major stay,
     flagged ``unverified`` until a revalidation covers them.
-    ``include_stale`` keeps every run, old ones flagged ``stale`` (drawn hollow).
+    ``include_stale`` keeps every run, old ones flagged ``stale`` (drawn hollow); without
+    it a machine's rerun of a unit replaces its earlier time (:func:`newest_timings`).
 
     A reference tool's results do not age with our code, so ``ref_tools`` (the spec's
     references) carry over: an ffs-only run (``-sides ffs``) takes its reference columns
@@ -504,6 +525,7 @@ def load_check(
              tim[is_ref].merge(unsplit, on=["host", "unit_id"])],
             ignore_index=True,
         )  # fmt: skip
+        tim = newest_timings(tim)
         allruns = allruns[~allruns.stale].copy()
         if allruns.empty:
             return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
@@ -611,6 +633,8 @@ def speedups(tim: pd.DataFrame, spec: ReportSpec) -> pd.DataFrame:
     if warm.empty:
         return cold
     warm["pair"] = warm.pair.str.replace(" (warm)", "", regex=False)
+    if cold.empty:  # every run was warm
+        return warm
     key = ["host", "unit_id", "pair", "ffs_arch", "estimated"]
     has_warm = cold[key].merge(warm[key].drop_duplicates(), how="left", indicator=True)
     cold = cold[(has_warm["_merge"] == "left_only").to_numpy()]

@@ -103,7 +103,7 @@ def test_report_latest_run_per_unit_and_chain_speedup(tmp_path):
     assert "agree" in s and "truth.err_ffs" in s["agree"]  # unit 1 ran on two hosts
 
 
-def test_revalidation_sets_sharing_a_label_stay_separate_hosts(tmp_path):
+def test_revalidation_sets_sharing_a_label_are_not_added_up(tmp_path):
     """Every -revalidate set is labelled reval-<check>. Merged as one host, two reruns of a
     unit multiplied each other's timings in the (host, unit) joins and the chain sum added
     them up: fwhm on Chronos read 0.49x for a tie (12-11)."""
@@ -134,7 +134,8 @@ def test_revalidation_sets_sharing_a_label_stay_separate_hosts(tmp_path):
     assert not tim.duplicated(["host", "unit_id", "side", "device"]).any()
     sp = speedups(tim, SPEC)
     cpu = sp[sp.ffs_arch == "Xeon W-2133 (CPU)"]
-    assert len(cpu) == 2 and (cpu.speedup == 10.0).all()  # 50 / (2 + 3) on each rerun
+    # 50 / (2 + 3), once: the newer rerun on that machine replaces the older
+    assert len(cpu) == 1 and (cpu.speedup == 10.0).all()
 
 
 def test_arch_labels_are_short():
@@ -652,6 +653,40 @@ def test_a_warm_time_stands_in_for_the_cold_one_where_a_unit_has_it():
     assert set(sp.pair) == {"ffstool vs reftool"}
     table = paper.speed_table({"toy": (spec, None, tim.assign(arch=next(iter(paper.ARCH))))})
     assert table.headline.all() and len(table) == 2
+
+
+def test_a_check_with_only_warm_times_has_speedups():
+    """moco 2.0's first runs were all warm, and the report crashed on them (2026-12-23)."""
+    import pandas as pd
+
+    spec = ReportSpec(summary="t", tools={}, timing={"ref": "reftool", "ffs": "ffstool"},
+                      references=("ref",), speedup=(("ffs", "ref"),))  # fmt: skip
+    tim = pd.DataFrame(
+        [{"host": "h", "unit_id": 1, "dataset": "d", "side": s, "device": dev, "seconds": sec,
+          "arch": "x86", "host.cpu_model": "cpu"}
+         for s, dev, sec in (("ref", "cpu", 30.0), ("ffs_warm", "mps", 1.5))]
+    )  # fmt: skip
+    sp = report.speedups(tim, spec)
+    assert list(sp.speedup) == [20.0] and sp.warm.all() and list(sp.pair) == ["ffstool vs reftool"]
+
+
+def test_a_rerun_on_a_machine_replaces_its_earlier_time():
+    """The Mac ran slow units, got speed-ups and ran them again as another host set."""
+    import pandas as pd
+
+    spec = ReportSpec(summary="t", tools={}, timing={"ref": "reftool", "ffs": "ffstool"},
+                      references=("ref",), speedup=(("ffs", "ref"),))  # fmt: skip
+    rows = [("mac1", "M4", 1, "ref", 10.0, 1), ("mac1", "M4", 1, "ffs", 20.0, 2),
+            ("mac2", "M4", 1, "ffs", 5.0, 3),  # ours alone, against mac1's reference
+            ("mac1", "M4", 2, "ref", 10.0, 1), ("mac1", "M4", 2, "ffs", 10.0, 2),
+            ("epyc", "EPYC", 1, "ref", 8.0, 1), ("epyc", "EPYC", 1, "ffs", 8.0, 2)]  # fmt: skip
+    tim = pd.DataFrame(
+        [{"host": h, "host.cpu_model": m, "unit_id": u, "side": s, "device": "cpu", "seconds": sec,
+          "recorded_at": at, "dataset": "d", "arch": m} for h, m, u, s, sec, at in rows]
+    )  # fmt: skip
+    sp = report.speedups(report.newest_timings(tim), spec)
+    got = {(r.ffs_arch, r.unit_id): r.speedup for r in sp.itertuples()}
+    assert got == {("M4", 1): 2.0, ("M4", 2): 1.0, ("EPYC", 1): 1.0}
 
 
 def test_run_on_a_rebased_commit_is_not_unknown_code(monkeypatch):
