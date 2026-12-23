@@ -205,6 +205,21 @@ def _modes(inference: bool, grad: bool):
         yield
 
 
+def map_lanes(fn, items: list) -> list:
+    """``[fn(x) for x in items]`` over the lane pool, each call on one single-threaded lane.
+    For work whose data only stays in a core's cache when one core sees it through."""
+    lanes = torch.get_num_threads()
+    if lanes < 2 or len(items) < 2 or getattr(_in_lane, "active", False):
+        return [fn(x) for x in items]
+    inference, grad = torch.is_inference_mode_enabled(), torch.is_grad_enabled()
+
+    def lane(x):
+        with _modes(inference, grad):
+            return fn(x)
+
+    return list(_lane_pool(lanes).map(lane, items))
+
+
 def _stack_like(items: list):
     """``torch.stack`` that keeps LAPACK's column-major matrices column-major (see _gather)."""
     first = items[0]
