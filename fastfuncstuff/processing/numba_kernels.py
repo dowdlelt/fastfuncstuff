@@ -1252,6 +1252,183 @@ def _shear_plane(v, ax, a, b, s, mode, outer, rin, rout, w):
                 v[t, outer, r] = rout[t]
 
 
+_STRIP = 32  # float32 samples in an Apple cache line, two of an x86 one
+
+
+def _strip_sum(nt: int):
+    """Compiled ``out[o + l] = sum_t W[t * 32 + l] buf[(p + t) * 32 + l]`` for 32 lanes."""
+    import llvmlite.ir as ir
+    from numba import types
+    from numba.extending import intrinsic
+
+    flags = ("contract", "reassoc", "nsz")
+    i64, vec = ir.IntType(64), ir.VectorType(ir.FloatType(), _STRIP)
+
+    @intrinsic
+    def strip_sum(typingctx, buf, p, W, out, o):
+        def codegen(context, b, sig, args):
+            def at(k, offset):
+                ptr = context.make_array(sig.args[k])(context, b, args[k]).data
+                return b.bitcast(b.gep(ptr, [offset]), vec.as_pointer())
+
+            acc = None
+            for t in range(nt):
+                row = b.mul(b.add(args[1], ir.Constant(i64, t)), ir.Constant(i64, _STRIP))
+                term = b.fmul(
+                    b.load(at(0, row), align=4),
+                    b.load(at(2, ir.Constant(i64, t * _STRIP)), align=4),
+                    flags=flags,
+                )
+                acc = term if acc is None else b.fadd(acc, term, flags=flags)
+            b.store(acc, at(3, args[4]), align=4)
+            return context.get_dummy_value()
+
+        return types.void(buf, types.int64, W, out, types.int64), codegen
+
+    return strip_sum
+
+
+@functools.cache
+def _strip_weights(nt: int, nc: int):
+    """Compiled ``W[t * 32 + l] = sum_k coef[k, t] x[l]**k`` for ``nt`` taps, 32 lanes;
+    ``coef`` flat with 10 taps per power. LLVM left the plain loop scalar."""
+    import llvmlite.ir as ir
+    from numba import types
+    from numba.extending import intrinsic
+
+    flags = ("contract", "reassoc", "nsz")
+    i32, i64, vec = ir.IntType(32), ir.IntType(64), ir.VectorType(ir.FloatType(), _STRIP)
+    und, same = ir.Constant(vec, ir.Undefined), ir.Constant(ir.VectorType(i32, _STRIP), None)
+
+    @intrinsic
+    def strip_weights(typingctx, coef, x, W):
+        def codegen(context, b, sig, args):
+            ptr = [
+                context.make_array(ty)(context, b, v).data
+                for ty, v in zip(sig.args, args, strict=True)
+            ]
+
+            def power(k, t):
+                c = b.load(b.gep(ptr[0], [ir.Constant(i64, 10 * k + t)]))
+                return b.shuffle_vector(b.insert_element(und, c, i32(0)), und, same)
+
+            xv = b.load(b.bitcast(ptr[1], vec.as_pointer()), align=4)
+            for t in range(nt):
+                r = power(nc - 1, t)
+                for k in range(nc - 2, -1, -1):
+                    r = b.fadd(b.fmul(r, xv, flags=flags), power(k, t), flags=flags)
+                at = b.bitcast(b.gep(ptr[2], [ir.Constant(i64, t * _STRIP)]), vec.as_pointer())
+                b.store(r, at, align=4)
+            return context.get_dummy_value()
+
+        return types.void(coef, x, W), codegen
+
+    return strip_weights
+
+
+_strip_weights_4, _strip_weights_6, _strip_weights_8, _strip_weights_10 = (
+    _strip_weights(nt, nc) for nt, nc in ((4, 4), (6, 6), (8, 8), (10, 12))
+)
+_strip_sum_4, _strip_sum_6, _strip_sum_8, _strip_sum_10 = map(_strip_sum, (4, 6, 8, 10))
+
+
+def _shear_tap_polynomials() -> np.ndarray:
+    """:func:`_shear_row_weights` for cubic, quintic, heptic and wsinc5 as one polynomial
+    per tap in ``2 x - 1``: ``[kernel, power, tap]`` (within 4e-8, float32 rounding)."""
+    out = np.zeros((4, 12, 10), np.float32)
+    x = np.cos(np.pi * (np.arange(64) + 0.5) / 64)
+    for m, (mode, nt, deg) in enumerate(((2, 4, 3), (4, 6, 5), (5, 8, 7), (72, 10, 11))):
+        w = np.empty((64, 10))
+        for i in range(64):
+            _shear_row_weights.py_func((x[i] + 1) / 2, mode, w[i])
+        cheb = np.polynomial.chebyshev.chebfit(x, w[:, :nt], deg)
+        for j in range(nt):
+            out[m, : deg + 1, j] = np.polynomial.chebyshev.cheb2poly(cheb[:, j])
+    return out
+
+
+_SHEAR_POLY = _shear_tap_polynomials()
+
+
+@njit(cache=True)
+def _shear_strips(v, ax, a, b, s, mode, outer, buf, W, tail):
+    """One y- or z-shear (``ax`` 1 or 2) on the rows of float32 ``v`` that share ``outer``,
+    32 x-neighbours at a time.
+
+    A row at a time loads a cache line per sample and uses one float of it, 32 times
+    over; when the planes are a whole number of 4 KB apart (64 or 128 square EPI) the
+    lines do not even survive until the next row, and z-shears took 8x as long. Each lane
+    is copied in at its own whole-voxel shift, zeros past the ends, so that one set of tap
+    rows serves all 32.
+    """
+    nz, ny, nx = v.shape
+    n = ny if ax == 1 else nz
+    c0 = 0.5 * (nx - 1)
+    af0 = b * (outer - 0.5 * ((nz if ax == 1 else ny) - 1)) + s
+    flat = v.reshape(-1)
+    start, step = (outer * ny * nx, nx) if ax == 1 else (outer * nx, ny * nx)
+    m = 3 if mode == 72 else 2 if mode == 5 else 1 if mode == 4 else 0
+    nt = 4 + 2 * m
+    klo = 1 - nt // 2
+    x = np.empty(_STRIP, np.float32)
+    whole = np.empty(_STRIP, np.int64)
+    for x0 in range(0, nx, _STRIP):
+        width = min(_STRIP, nx - x0)
+        for l in range(_STRIP):
+            nsh = -(a * (x0 + l - c0) + af0)
+            fl = math.floor(nsh)
+            # wholly outside, or non-finite: AFNI's zero-fill
+            whole[l] = int(fl) if abs(fl) < n + 16 else 2 * n + 64
+            x[l] = 2.0 * (nsh - fl) - 1.0 if abs(fl) < n + 16 else -1.0
+        coef = _SHEAR_POLY[m].reshape(-1)
+        if m == 3:
+            _strip_weights_10(coef, x, W)
+        elif m == 2:
+            _strip_weights_8(coef, x, W)
+        elif m == 1:
+            _strip_weights_6(coef, x, W)
+        else:
+            _strip_weights_4(coef, x, W)
+        for l in range(_STRIP):
+            if x[l] == _f32(-1):  # a whole-voxel shift moves samples, exactly
+                for t in range(nt):
+                    W[t * _STRIP + l] = _f32(1) if t == -klo else _f32(0)
+        l0 = 0
+        while l0 < width:
+            l1 = l0 + 1
+            while l1 < width and whole[l1] == whole[l0]:
+                l1 += 1
+            first = klo + whole[l0]
+            for t in range(n + nt - 1):
+                q = t + first
+                d = t * _STRIP
+                i = start + q * step + x0
+                if q < 0 or q >= n:
+                    for l in range(l0, l1):
+                        buf[d + l] = _f32(0)
+                elif l1 - l0 == _STRIP:
+                    for l in range(_STRIP):
+                        buf[d + l] = flat[i + l]
+                else:
+                    for l in range(l0, l1):
+                        buf[d + l] = flat[i + l]
+            l0 = l1
+        for p in range(n):
+            i = start + p * step + x0
+            o, out = (i, flat) if width == _STRIP else (0, tail)
+            if nt == 8:
+                _strip_sum_8(buf, p, W, out, o)
+            elif nt == 10:
+                _strip_sum_10(buf, p, W, out, o)
+            elif nt == 6:
+                _strip_sum_6(buf, p, W, out, o)
+            else:
+                _strip_sum_4(buf, p, W, out, o)
+            if width < _STRIP:
+                for l in range(width):
+                    flat[i + l] = tail[l]
+
+
 @njit(cache=True)
 def _shear4_volume(v, ax, a, b, s, mode, bi):
     """The four steps of plan ``bi`` applied to ``v`` in place."""
@@ -1260,13 +1437,19 @@ def _shear4_volume(v, ax, a, b, s, mode, bi):
     rin = np.zeros(nmax + 2 * _ROW_PAD, dtype=v.dtype)
     rout = np.empty(nmax, dtype=v.dtype)
     w = np.empty(10, dtype=np.float64)
+    buf = np.zeros((nmax + 9) * _STRIP, np.float32)
+    W = np.zeros(10 * _STRIP, np.float32)
+    tail = np.empty(_STRIP, np.float32)
     for step in range(4):
         if a[bi, step] == 0.0 and b[bi, step] == 0.0 and s[bi, step] == 0.0:
             continue  # identity step (a padded 3-shear plan)
         axs = ax[bi, step]
         nouter = ny if axs == 2 else nz
         for o in range(nouter):
-            _shear_plane(v, axs, a[bi, step], b[bi, step], s[bi, step], mode, o, rin, rout, w)
+            if axs == 0 or mode < 2:
+                _shear_plane(v, axs, a[bi, step], b[bi, step], s[bi, step], mode, o, rin, rout, w)
+            else:
+                _shear_strips(v, axs, a[bi, step], b[bi, step], s[bi, step], mode, o, buf, W, tail)
 
 
 @njit(parallel=True, cache=True)
@@ -1325,7 +1508,15 @@ def _shear_step_rows(out, ax, a, b, s, mode, valid, step):
         rin = np.zeros(nmax + 2 * _ROW_PAD, dtype=out.dtype)
         rout = np.empty(nmax, dtype=out.dtype)
         w = np.empty(10, dtype=np.float64)
-        _shear_plane(out[bi], axs, a[bi, step], b[bi, step], s[bi, step], mode, o, rin, rout, w)
+        if axs == 0 or mode < 2:
+            _shear_plane(out[bi], axs, a[bi, step], b[bi, step], s[bi, step], mode, o, rin, rout, w)
+        else:
+            buf = np.zeros((nmax + 9) * _STRIP, np.float32)
+            W = np.zeros(10 * _STRIP, np.float32)
+            tail = np.empty(_STRIP, np.float32)
+            _shear_strips(
+                out[bi], axs, a[bi, step], b[bi, step], s[bi, step], mode, o, buf, W, tail
+            )
 
 
 def shear4_batched_cpu(
