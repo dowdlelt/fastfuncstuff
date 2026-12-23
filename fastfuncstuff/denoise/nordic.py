@@ -39,6 +39,7 @@ from fastfuncstuff.cli_utils import spinner
 from fastfuncstuff.io.afni import load_nifti, save_nifti
 from fastfuncstuff.memory import (
     estimate_chunk_size,
+    estimate_nordic_llr_memory,
     get_available_memory,
     nordic_fits_on_gpu,
     nordic_llr_gpu_budget,
@@ -2187,6 +2188,7 @@ def _prepare_echo(
     *,
     gfactor_override: torch.Tensor | None = None,
     echo_label: str = "",
+    phase_on_device: bool = False,
 ) -> _PreppedEcho:
     """NORDIC preprocessing for one echo: load -> phase -> g-factor -> threshold.
 
@@ -2197,6 +2199,9 @@ def _prepare_echo(
     measured per echo (own noise volume, else 1.0): it is not shared, because
     each echo's threshold is its own keep/kill decision and the cross-echo rescue
     compares unit-norm temporal vectors (scale-invariant).
+
+    ``phase_on_device`` lets the low-pass phase come back on the card if it stayed there;
+    the caller then moves it off when its own pass needs the room.
     """
     # ------------------------------------------------------------------
     # 1. Load data, form complex, apply ABSOLUTE_SCALE
@@ -2313,9 +2318,17 @@ def _prepare_echo(
         # Apply dd_phase in-place for g-factor pass (per z-slice)
         _dd_phase_multiply_inplace(II, dd_phase, is_unit=dd_is_unit)
 
-        # Move dd_phase to CPU — frees ~2.5 GiB GPU during g-factor LLR.
-        # It will be transferred back per z-slice when needed.
-        dd_phase = dd_phase.cpu()
+        # The g-factor pass needs room of its own. Without it the phase waits on the host and
+        # comes back a z-slice at a time; each trip is ~1 s for a 3 GiB series.
+        g_need = estimate_nordic_llr_memory(
+            (nx, ny, nz, min(max(1, cfg.gfactor_nvols), nt_keep)),
+            cfg.kernel_size_gfactor,
+            cfg.svd_batch_size,
+            II.element_size(),
+            return_recon=False,
+        )
+        if not nordic_fits_on_gpu(dev, g_need["batch_working"] + g_need["diag_maps"]):
+            dd_phase = dd_phase.cpu()
 
     # ------------------------------------------------------------------
     # 3. G-factor estimation  (MP-PCA pass on first N volumes)
@@ -2467,6 +2480,9 @@ def _prepare_echo(
         )
         if cfg.verbose:
             print(f"  NORDIC lambda: {threshold_value:.6g}")
+
+    if dd_phase is not None and not phase_on_device:
+        dd_phase = offload_to_host(dd_phase)
 
     return _PreppedEcho(
         ksp2=KSP2,
@@ -2765,14 +2781,26 @@ def _llr_main_pass(
     svd_batch_size = cfg.svd_batch_size
     if dev.type == "cuda":
         avail = nordic_llr_gpu_budget(dev)
-        plan = plan_nordic_llr_memory(
-            shape=KSP2.shape,
-            kernel_size=kernel_pca,
-            svd_batch_size=cfg.svd_batch_size,
-            dtype_bytes=KSP2.element_size(),
-            avail_bytes=avail,
-            return_recon=True,
-        )
+
+        shape, element_bytes = tuple(KSP2.shape), KSP2.element_size()
+
+        def _plan(budget: int) -> dict:
+            return plan_nordic_llr_memory(
+                shape=shape,
+                kernel_size=kernel_pca,
+                svd_batch_size=cfg.svd_batch_size,
+                dtype_bytes=element_bytes,
+                avail_bytes=budget,
+                return_recon=True,
+            )
+
+        dd = prepped.dd_phase
+        if dd is not None and dd.is_cuda:
+            # Stay on the card only beside a pass that keeps its input there too.
+            if _plan(avail - dd.untyped_storage().nbytes())["offload_data"]:
+                prepped.dd_phase = offload_to_host(dd)
+        del dd
+        plan = _plan(avail)
         mem_est = plan["est"]
         if plan["offload_data"]:
             svd_batch_size = int(plan["svd_batch_size"])
@@ -2816,6 +2844,8 @@ def _llr_main_pass(
 
     def _offload() -> None:
         held[0] = offload_to_host(held[0])
+        if prepped.dd_phase is not None:
+            prepped.dd_phase = offload_to_host(prepped.dd_phase)
 
     denoised, llr_stats = retry_smaller(
         lambda batch: _llr_denoise(
@@ -2879,7 +2909,7 @@ def run_nordic(
         else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     )
 
-    prepped = _prepare_echo(magnitude_file, phase_file, cfg, dev)
+    prepped = _prepare_echo(magnitude_file, phase_file, cfg, dev, phase_on_device=True)
     denoised, llr_stats, residual, mean_removed = _llr_main_pass(prepped, cfg, dev)
     return _finalize_echo(
         prepped,
