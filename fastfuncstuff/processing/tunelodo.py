@@ -181,7 +181,13 @@ def format_lodo(store: TrialStore, panel: Sequence[str]) -> str:
     for b in backends:
         rows = leave_one_out(store, b, panel)
         if not rows:
-            lines.append(f"\n{b}: no setting has been fit on every pair yet")
+            done = _complete([t for t in store.trials if t.backend == b])
+            why = (
+                f"all {len(done)} settings fit on every pair fold tissue somewhere"
+                if done
+                else "no setting has been fit on every pair yet"
+            )
+            lines.append(f"\n{b}: {why}")
             continue
         n = len(_complete([t for t in store.trials if t.backend == b]))
         lines.append(f"\n{b} ({n} settings on every pair)")
