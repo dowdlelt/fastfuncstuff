@@ -725,6 +725,47 @@ def _put_lead_first(
     return s, v
 
 
+_TILE_ROWS = 4  # patches whose Grams are summed and solved together: ~1 MB at 90 volumes
+
+
+def _slice_singular_values(
+    sl: torch.Tensor, wx: int, wy: int, sx: int, sy: int, nx_p: int, ny_p: int
+) -> torch.Tensor:
+    """Singular values (nx_p * ny_p, nt), descending, of every (wx, wy) patch of one slice
+    ``sl`` (nx, ny, nt), patches ``sx``, ``sy`` apart; CPU only.
+
+    Each lane walks one column of patches: the Gram of every ``sx``-row strip once, then the
+    sum over the strips a patch covers, solved while it is still in the core's own cache.
+    Holding a slice's Grams at once is ~700 MB for a 210 x 210 slice of 90 volumes, and
+    passing over them a dozen times took longer than the eigenvalues (2026-12-23)."""
+    nt = sl.shape[-1]
+    kx = wx // sx
+    n_strips = nx_p + kx - 1
+    out = torch.zeros((ny_p, nx_p, nt), dtype=torch.float32)
+
+    def column(j: int) -> None:
+        strips = sl[: n_strips * sx, j * sy : j * sy + wy].reshape(n_strips, sx * wy, nt)
+        held = strips.new_empty((_TILE_ROWS + kx - 1, nt, nt))
+        fresh = strips[: kx - 1]
+        torch.matmul(fresh.mH, fresh, out=held[: kx - 1])
+        for i0 in range(0, nx_p, _TILE_ROWS):
+            n = min(_TILE_ROWS, nx_p - i0)
+            fresh = strips[i0 + kx - 1 : i0 + kx - 1 + n]
+            torch.matmul(fresh.mH, fresh, out=held[kx - 1 : kx - 1 + n])
+            gram = held[:n].clone()
+            for k in range(1, kx):
+                gram += held[k : k + n]
+            held[: kx - 1] = held[n : n + kx - 1].clone()
+            some = torch.diagonal(gram, dim1=-2, dim2=-1).real.sum(-1) > 0
+            if not bool(some.any()):
+                continue
+            ev = plinalg.eigvalsh(gram if bool(some.all()) else gram[some])
+            out[j, i0 : i0 + n][some] = ev.flip(1).clamp(min=0).sqrt().float()
+
+    plinalg.map_lanes(column, list(range(ny_p)))
+    return out.transpose(0, 1).reshape(nx_p * ny_p, nt)
+
+
 def _llr_denoise(
     data: torch.Tensor,
     kernel_size: tuple[int, int, int],
@@ -889,8 +930,8 @@ def _llr_denoise(
         n_bx = nx_p + kx_tiles - 1
         n_by = ny_p + ky_tiles - 1
         nx_used, ny_used = n_bx * sx, n_by * sy
-        # Keep tile Grams L3/GPU-resident: 1 slice per chunk on CPU, up to 4 on GPU, where
-        # two sets of them coexist beside whatever volumes the caller holds.
+        # One slice at a time on the CPU (_slice_singular_values), up to 4 on a GPU, where two
+        # sets of tile Grams coexist beside whatever volumes the caller holds.
         z_chunk = 1
         if device.type != "cpu":
             slice_bytes = 2 * n_bx * n_by * nt * nt * data.element_size()
@@ -902,44 +943,47 @@ def _llr_denoise(
             v_sl = data[:nx_used, :ny_used, z0:z1, :]
             if cross_device:
                 v_sl = v_sl.to(device)
-            vt = (
-                v_sl.reshape(n_bx, sx, n_by, sy, dz_c, nt)
-                .permute(4, 0, 2, 1, 3, 5)
-                .reshape(dz_c, n_bx, n_by, sx * sy, nt)
-            )
-            T = vt.mH @ vt  # (dz_c, n_bx, n_by, nt, nt)
-            del vt, v_sl
-            S = T[:, :, :ny_p].clone()
-            for k_off in range(1, ky_tiles):
-                S.add_(T[:, :, k_off : k_off + ny_p])
-            del T
-            G = S[:, :nx_p].clone()
-            for k_off in range(1, kx_tiles):
-                G.add_(S[:, k_off : k_off + nx_p])
-            del S
             B_sl = dz_c * nx_p * ny_p
-            G_flat = G.reshape(B_sl, nt, nt)
-            del G
-            # Compute eigenvalues in svd_batch_size chunks, skipping zero-energy patches.
-            s0_chunks = []
-            for b0 in range(0, B_sl, svd_batch_size):
-                b1 = min(B_sl, b0 + svd_batch_size)
-                gb = G_flat[b0:b1]
-                tr = torch.diagonal(gb, dim1=-2, dim2=-1).real.sum(-1)
-                nz_mask = tr > 0
-                if bool(nz_mask.all()):
-                    ev = plinalg.eigvalsh(gb)
-                    s0_b = torch.sqrt(torch.clamp(ev.flip(1), min=0))
-                elif bool(nz_mask.any()):
-                    s0_b = torch.zeros((b1 - b0, K), dtype=torch.float32, device=device)
-                    ev = plinalg.eigvalsh(gb[nz_mask])
-                    s0_b[nz_mask] = torch.sqrt(torch.clamp(ev.flip(1), min=0))
-                else:
-                    s0_b = torch.zeros((b1 - b0, K), dtype=torch.float32, device=device)
-                s0_chunks.append(s0_b)
-            del G_flat
-            s0 = torch.cat(s0_chunks, dim=0)
-            del s0_chunks
+            if device.type == "cpu":
+                s0 = _slice_singular_values(v_sl[:, :, 0], wx, wy, sx, sy, nx_p, ny_p)
+            else:
+                vt = (
+                    v_sl.reshape(n_bx, sx, n_by, sy, dz_c, nt)
+                    .permute(4, 0, 2, 1, 3, 5)
+                    .reshape(dz_c, n_bx, n_by, sx * sy, nt)
+                )
+                T = vt.mH @ vt  # (dz_c, n_bx, n_by, nt, nt)
+                del vt, v_sl
+                S = T[:, :, :ny_p].clone()
+                for k_off in range(1, ky_tiles):
+                    S.add_(T[:, :, k_off : k_off + ny_p])
+                del T
+                G = S[:, :nx_p].clone()
+                for k_off in range(1, kx_tiles):
+                    G.add_(S[:, k_off : k_off + nx_p])
+                del S
+                G_flat = G.reshape(B_sl, nt, nt)
+                del G
+                # Compute eigenvalues in svd_batch_size chunks, skipping zero-energy patches.
+                s0_chunks = []
+                for b0 in range(0, B_sl, svd_batch_size):
+                    b1 = min(B_sl, b0 + svd_batch_size)
+                    gb = G_flat[b0:b1]
+                    tr = torch.diagonal(gb, dim1=-2, dim2=-1).real.sum(-1)
+                    nz_mask = tr > 0
+                    if bool(nz_mask.all()):
+                        ev = plinalg.eigvalsh(gb)
+                        s0_b = torch.sqrt(torch.clamp(ev.flip(1), min=0))
+                    elif bool(nz_mask.any()):
+                        s0_b = torch.zeros((b1 - b0, K), dtype=torch.float32, device=device)
+                        ev = plinalg.eigvalsh(gb[nz_mask])
+                        s0_b[nz_mask] = torch.sqrt(torch.clamp(ev.flip(1), min=0))
+                    else:
+                        s0_b = torch.zeros((b1 - b0, K), dtype=torch.float32, device=device)
+                    s0_chunks.append(s0_b)
+                del G_flat
+                s0 = torch.cat(s0_chunks, dim=0)
+                del s0_chunks
 
             if threshold_mode == "optimal":
                 weights = _optimal_shrinkage_weights(s0, noise_sigma, M, N)

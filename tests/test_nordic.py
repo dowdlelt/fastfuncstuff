@@ -1635,3 +1635,23 @@ def test_a_patch_of_one_component_does_not_fail_the_batch():
         data, threshold_value=20.0, decomp_method="svd", device=torch.device("cpu"), **run
     )
     torch.testing.assert_close(out.cpu(), ref, rtol=1e-4, atol=1e-3)
+
+
+def test_gfactor_slice_solves_every_patch_as_its_own_svd():
+    """The CPU pass sums strips shared between patches: each patch must still come out as if
+    it had been cut out and decomposed alone, all-zero ones included."""
+    from fastfuncstuff.denoise.nordic import _slice_singular_values
+
+    g = torch.Generator().manual_seed(3)
+    nt, (wx, wy), (sx, sy) = 12, (6, 6), (2, 2)
+    sl = torch.view_as_complex(torch.randn(26, 20, nt, 2, generator=g))
+    sl[:9] = 0
+    nx_p, ny_p = (26 - wx) // sx + 1, (20 - wy) // sy + 1
+    got = _slice_singular_values(sl, wx, wy, sx, sy, nx_p, ny_p).reshape(nx_p, ny_p, nt)
+    for i in range(nx_p):
+        for j in range(ny_p):
+            patch = sl[i * sx : i * sx + wx, j * sy : j * sy + wy].reshape(-1, nt)
+            want = torch.linalg.svdvals(patch.to(torch.complex128)).float()
+            # squared: the solver's rounding is relative to the largest eigenvalue
+            top = max(float(want[0]) ** 2, 1.0)
+            torch.testing.assert_close(got[i, j] ** 2, want**2, atol=2e-6 * top, rtol=0)
