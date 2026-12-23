@@ -134,6 +134,7 @@ class MicareCheck(Check):
         "ffs_micare against tedana, same echoes, mask and seed.",
         tools={"ffs": "ffs_micare"},
         timing={"ref": "tedana", "ffs": "ffs_micare"},
+        timing_marks=(("ref", "n-threads"),),  # one thread before 12-24; six are 13% faster
         references=("ref",),
         metrics=(
             Metric("reference.echo_weight_max_diff", "Echo weight from T2*, largest difference",
@@ -230,7 +231,8 @@ class MicareCheck(Check):
         store = res.provenance.setdefault("ref_store", {})
         t_ref = timed_ref(
             [exe, "-d", *map(str, echoes), "-e", *te_words, "--mask", str(mask_p),
-             "--no-reports", "--overwrite", "--out-dir", str(ref_dir)],
+             "--no-reports", "--overwrite", "--n-threads", str(cpu_threads()),
+             "--out-dir", str(ref_dir)],
             [ref_dir / n for n in OUTPUTS], work, log, version=_tedana_version(exe),
             threads=cpu_threads(), provenance=store, timeout_s=self.timeout_s,
         )  # fmt: skip
