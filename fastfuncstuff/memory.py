@@ -1856,18 +1856,24 @@ def map_voxels(
     run. ``fn`` must depend on its slice alone, so that a repeat is harmless, and each voxel's
     result must not depend on the others'."""
 
-    def run(lo: int, hi: int) -> list[tuple[torch.Tensor | None, ...]]:
+    # A stack, not a recursive inner function: that one refers to itself, and the cycle kept
+    # ``fn`` and the chunk it closes over on the card until Python's collector next ran, so
+    # a streamed fit piled up its whole dataset.
+    parts: list[tuple[torch.Tensor | None, ...]] = []
+    todo = [(0, n)]
+    while todo:
+        lo, hi = todo.pop()
         try:
-            return [fn(slice(lo, hi))]
+            parts.append(fn(slice(lo, hi)))
+            continue
         except Exception as exc:
             if not is_out_of_memory(exc) or hi - lo < 2:
                 raise
         # Outside the except block: the traceback holds the failed attempt's tensors.
         empty_device_cache(device)
         mid = (lo + hi) // 2
-        return run(lo, mid) + run(mid, hi)
+        todo += [(mid, hi), (lo, mid)]
 
-    parts = run(0, n)
     if len(parts) == 1:
         return parts[0]
     joined: list[torch.Tensor | None] = []

@@ -1016,6 +1016,25 @@ def test_map_voxels_lets_other_errors_and_hopeless_ones_through():
         map_voxels(never, 8, torch.device("cpu"))
 
 
+def test_map_voxels_lets_go_of_each_chunk():
+    """fit_glm streams chunks through a closure; a reference cycle in map_voxels kept every
+    one of them alive, so a 144 MB dataset in 7 MB chunks peaked at 173 MB."""
+    import gc
+    import weakref
+
+    from fastfuncstuff.memory import map_voxels
+
+    chunk = torch.ones(8, 4)
+    ref = weakref.ref(chunk)
+    gc.disable()
+    try:
+        map_voxels(lambda part, c=chunk: (c[part].sum(1),), 8, torch.device("cpu"))
+        del chunk
+        assert ref() is None
+    finally:
+        gc.enable()
+
+
 def test_retry_smaller_restarts_with_half_the_batch():
     from fastfuncstuff.memory import retry_smaller
 
