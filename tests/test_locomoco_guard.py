@@ -149,6 +149,18 @@ def test_brake_solves_two_encode_axes_in_3d():
         assert 0.85 < _slope(est[inner], tr[inner]) < 1.1
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("mode", ["brake", "groups", "blend"])
+def test_guard_with_brain_mask_on_the_accelerator(mode):
+    """The soft mask is built on the CPU; it once met device frames unmoved."""
+    from fastfuncstuff.utils import get_device
+
+    data = _run([np.zeros((48, 40, 3, 64))], noise=20.0)
+    kw = KW | {"automask": True, "device": get_device()}
+    res = estimate_residual_flow(data, 1, 2, guard=GuardOptions(mode, patches=(24,)), **kw)
+    assert bool(torch.isfinite(res.pe_displacement()).all())
+
+
 def test_guard_refuses_what_it_does_not_cover():
     data = _run([np.zeros((48, 40, 3, 40))], noise=10.0)
     with pytest.raises(ValueError, match="only wired for 2-D"):

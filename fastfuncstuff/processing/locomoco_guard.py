@@ -552,7 +552,7 @@ def estimate_guarded_flow(
             coverage_erode=coverage_erode,
             in_plane=not is_3dacq,
         )
-        gate = soft.permute(_inv_perm([shown, a0, a1])).contiguous()
+        gate = soft.to(device).permute(_inv_perm([shown, a0, a1])).contiguous()
     trust_box: dict[str, torch.Tensor | None] = {"trust": None}
 
     def _estimate(ref):
