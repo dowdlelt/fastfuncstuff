@@ -752,8 +752,12 @@ def wiki(datasets: list[dict], acqs: list[dict], out: Path) -> None:
     func = [a for a in acqs if a["suffix"] in FUNC_SUFFIX - {"sbref"} and a["study"] not in dropped]
     text = f"""---
 generated: {time.strftime("%Y-%m-%d %H:%M")}
+type: note
+tags: [data, census, generated]
 ---
 # Local data census
+
+**Big picture:** [[How we know it's right]]
 
 **Generated** by `scripts/data_census.py` from `{CENSUS}/datasets.csv` and
 `{CENSUS}/acquisitions.csv` — edit the CSVs (columns {", ".join(HAND)}), not this page; rerun
@@ -773,6 +777,10 @@ the script to refresh. Rows with `useful=no` are left out below; `?` means not y
 
 ## Functional acquisitions
 {table(func, ["study", "ses_label", "task", "acq", "suffix", "n_sub", "n_runs", "tr_s", "te_ms", "echoes", "parts", "vox_mm", "matrix", "vols_median", "mb", "field_T", "events_files", "physio_files"])}
+
+## Related
+
+[[OpenNeuro 7T MP2RAGE datasets]] · [[Identical-repeat datasets]] · [[ffs_bigbench]]
 """
     out.write_text(text)
 
