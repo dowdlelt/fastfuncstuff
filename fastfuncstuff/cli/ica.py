@@ -835,12 +835,12 @@ def _run_single_ica(
 
     _vprint(
         args.verb >= 1,
-        f"IC explained-share: top3 = {explained_share[0] * 100:.2f}%, {explained_share[1] * 100:.2f}%, {explained_share[2] * 100:.2f}% "
+        f"IC explained-share: top = {', '.join(f'{x * 100:.2f}%' for x in explained_share[:3])} "
         f"(sorted by explained-share)",
     )
     _vprint(
         args.verb >= 1,
-        f"IC total-share: top3 = {total_share[0] * 100:.2f}%, {total_share[1] * 100:.2f}%, {total_share[2] * 100:.2f}% "
+        f"IC total-share: top = {', '.join(f'{x * 100:.2f}%' for x in total_share[:3])} "
         f"(retained PCA variance={retained_frac * 100:.2f}%)",
     )
     components = components[sort_idx, :]

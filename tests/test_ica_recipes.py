@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 
+import numpy as np
 import pytest
 
 from fastfuncstuff.decomposition.recipes import (
@@ -48,3 +49,24 @@ def test_cli_divisor_follows_the_recipe_and_varnorm_rank_overrides_it():
         None,
         None,
     )
+
+
+def test_a_two_component_run_finishes(tmp_path, monkeypatch):
+    # The summary line printed three shares, so a run with an order of 2 died after its fit
+    # (ds003469 sub-127, EPYC endless 12-24).
+    import nibabel as nib
+    from scipy.ndimage import gaussian_filter
+
+    from fastfuncstuff.cli import ica
+
+    rng = np.random.default_rng(0)
+    t = np.stack([np.sin(np.arange(60) / 4), rng.laplace(size=60)])
+    maps = rng.laplace(size=(12, 12, 10, 2))
+    # smoothed in space: the CLI's smoothness estimate refuses white maps
+    y = 100 + gaussian_filter(30 * maps @ t + rng.normal(size=(12, 12, 10, 60)), (1, 1, 1, 0))
+    src = tmp_path / "bold.nii.gz"
+    nib.save(nib.Nifti1Image(y.astype(np.float32), np.eye(4) * 3), src)
+    argv = ["ffs_ica", "-input", str(src), "-no_auto_mask", "-tr", "2", "-num_comps", "2",
+            "-prefix", str(tmp_path / "ica"), "-device", "cpu"]  # fmt: skip
+    monkeypatch.setattr("sys.argv", argv)
+    assert not ica.main()

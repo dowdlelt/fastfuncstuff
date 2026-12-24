@@ -41,7 +41,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_hrfopt": "3.0.2",  # 3.0.2: no TF32 on CUDA: same speed, closer to the CPU; betas from a float64 solve matrix; 3.0.1: -cv_blur stays on the device (30x on CUDA, 3x CPU). 3.0: full-data stats no longer bent by zero-padded -ortvec_run columns, nor charged dof for them; -selection_spec. 2.0.2: LORO -metric corr/corr2 scored as COD
     "ffs_hrftdv": "2.0.0",
     "ffs_hrftdv_plot": "1.0.0",
-    "ffs_ica": "1.0.6",  # 1.0.6: no longer fits its mixture one voxel at a time when memory is short; loading, smoothness and map writing 2-10x faster (26 -> 11 s on a 7T run, CUDA); 1.0.5: -do_blur 5x faster on CPU. 1.0.4: -do_blur 3.5x faster on CUDA. 1.0.3: InfoMax loop off Metal (5x), converged restarts leave the batch
+    "ffs_ica": "1.0.7",  # 1.0.7: a run with fewer than 3 components no longer dies at its summary line; 1.0.6: no longer fits its mixture one voxel at a time when memory is short; loading, smoothness and map writing 2-10x faster (26 -> 11 s on a 7T run, CUDA); 1.0.5: -do_blur 5x faster on CPU. 1.0.4: -do_blur 3.5x faster on CUDA. 1.0.3: InfoMax loop off Metal (5x), converged restarts leave the batch
     "ffs_info": "1.0.0",
     "ffs_laminar": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_laminascope": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
