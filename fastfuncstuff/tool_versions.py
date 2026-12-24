@@ -47,7 +47,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_laminascope": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_librarian": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_locomoco": "1.1.3",  # 1.1.3: fused scaled echo sampling in the multi-echo qwarp polish (CUDA); 1.1.2: multi-echo qwarp polish builds its normal equations from the shared qwarp ones; 1.1.1: 3-D and multi-echo flow solves batch frames on the GPU; 1.1.0: -pe_dir A B implies 3-D, -not_slicewise; 1.0.3: one transposing copy of the input series; 1.0.2: fused Lanczos-3 pulls, single-reference LK pyramid
-    "ffs_medic": "1.0.0",
+    "ffs_medic": "1.0.1",  # 1.0.1: runs on warpkit 2; refuses echoes out of order
     "ffs_megre": "1.0.0",
     "ffs_moco": "2.2.0",  # 2.2.0: -final omoms3/omoms5; 2.1.1: on the CPU, 64 and 128 square EPI shear 2x faster (6th digit); 2.1.0: -engine 3dvolreg/niimath (their estimate, our resampling), -batch_jobs; 2.0.0: each volume's overall brightness is fitted with its motion, as 3dvolreg does (0.12 -> 0.03 mm error on a slab 7% dimmer than its base); 1.0.3: reused warps in the two-pass fit, batched CPU blur, shear plan search and faster wsinc5; 1.0.1: -cost quad rigid in mm (default wls unchanged); 1.0.2: shear plan factored on CPU float64; CPU -tpattern uses the fused shear
     "ffs_motsim": "2.0.0",  # 2.0.0: its re-registration fits brightness with motion (ffs_moco 2.0)
@@ -55,7 +55,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_nwarp": "1.1.0",  # 1.1.0: -interp omoms3/omoms5; 1.0.4: on the CPU, a warp plus per-volume motion 3x faster end to end, wsinc5/heptic/quintic 2x and cubic 4x (6th digit); 1.0.3: on the CPU, sharp kernels ~9x and warp composition 6x faster (7th digit); 1.0.2: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 1.0.1: cached interior-tap slopes in the tissue-following sampler
     "ffs_optiwarp": "5.1.0",  # 5.1.0: -final_interp omoms3/omoms5; 5.0.0: samples past the image edge repeat it while fitting; dropping to 0 half a voxel out let rounding steer the fit (CPU and CUDA up to 7.5 mm apart) and made demons bounce; 4.1.0: voxel settings also take mm (-total_sigma 1mm, -shrink 4x2x1mm), plain numbers unchanged; 4.0.0: a step at the size cap always takes the same number of squarings, where rounding used to choose, so CPU and Metal warps agree; 3.0.1: on Metal, hs 2.3x faster (6th digit); 3.0.0: -automask reaches 4 mm past the brain edge (-automask_margin; 0 is the old mask), no change without -automask; 2.0.4: on the CPU, Horn-Schunck and Lucas-Kanade solves 2-3x, image warping 11x and warp composition 6x faster; on CUDA, hs 2.6x and the other forces ~1.4x (7th digit); anti-fold retries redo only the patch they changed, sharp resampling ~4x (7th digit); 2.0.3: its formwarp pass honours -noXdis etc. in every field; 2.0.2: support masks built by the shared warp_support (no number change); 2.0.1: faster wsinc5 resampling (CPU unrolled rows, CUDA paired planes); 2.0.0: -allineate uses the 3.0 search
     "ffs_perm": "1.0.1",  # 1.0.1: fused cluster nulls
-    "ffs_phase_unwrap": "1.0.0",
+    "ffs_phase_unwrap": "1.0.1",  # 1.0.1: runs on warpkit 2
     "ffs_phasedrift": "1.0.0",
     "ffs_phasereg": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_physio": "1.1.0",  # MRI waveforms, respiratory weighting and cardiac smoothing
@@ -85,7 +85,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_blursurf": "1.0.0",
     "ffs_util_complex": "1.0.0",
     "ffs_util_concalc": "1.0.0",
-    "ffs_util_convert_medic": "1.0.0",
+    "ffs_util_convert_medic": "1.0.1",  # 1.0.1: says that -displacement_map signs changed in warpkit 1.4.1
     "ffs_util_cost": "1.0.0",
     "ffs_util_eventcheck": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_util_extwarp": "0.2.0",  # 0.2.0: -engine synthmorph. FireANTs, SynthMorph, 3dQwarp or ANTs behind our warp-tool flags
