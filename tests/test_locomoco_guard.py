@@ -120,6 +120,20 @@ def test_guard_follows_a_shared_shift(mode):
     assert after < 0.6 * before
 
 
+@pytest.mark.parametrize("mode", ["brake", "groups", "blend"])
+def test_guard_ignores_the_image_units(mode):
+    """ds006206 stores brain at 0.004, where a fixed regulariser swallows the whole signal."""
+    true = 0.5 * np.ones((48, 40, 2, 1)) * np.sign(np.sin(np.pi * (np.arange(64) + 0.5)))
+    data = _run([true], noise=20.0)
+    a, b = (
+        estimate_residual_flow(
+            x, 1, 2, guard=GuardOptions(mode, patches=()), **KW
+        ).pe_displacement()
+        for x in (data, data * 1e-6)
+    )
+    assert float((a - b).abs().max()) < 0.02
+
+
 def test_brake_lets_a_local_shift_through():
     """A distortion narrower than the widest window must survive to the output."""
     x, y = np.meshgrid(np.arange(60), np.arange(48), indexing="ij")

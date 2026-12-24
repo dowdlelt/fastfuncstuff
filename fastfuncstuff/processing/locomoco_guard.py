@@ -293,7 +293,7 @@ def shared_patterns(
     fades in from zero at that floor rather than jumping to full.
     """
     e, u = plinalg.eigh(cross.cpu().double())
-    floor = (-e[0]).clamp_min(1e-12)
+    floor = (-e[0]).clamp_min(1e-12 * float(e.abs().max()) + 1e-300)
     keep = e > floor
     if not bool(keep.any()):
         return None
@@ -347,6 +347,11 @@ def shared_flow(
     ns, nc, npe, nt = vol.shape
     refs = ref.to(device).float().permute(*perm)
     wts = torch.ones_like(refs) if weight is None else weight.to(device).float().permute(*perm)
+    # The LK solver adds a fixed 1e-3 to its denominator, which freezes it on images stored
+    # with tiny values (ds006206: brain at 0.004). Work in ordinary scanner units.
+    lit = refs[wts > 0.5]
+    gain = 1000.0 / max(float(lit.abs().mean()) if lit.numel() else 0.0, 1e-20)
+    refs = gain * refs
     grads = torch.zeros_like(refs)
     grads[..., 1:-1] = 0.5 * (refs[..., 2:] - refs[..., :-2])
     halves = [h[:, None] for h in column_halves(nc, device)]
@@ -355,7 +360,7 @@ def shared_flow(
     every = max(1, int(window // 2))
 
     def frames(s):
-        return vol[s].to(device).float().permute(2, 0, 1).contiguous()
+        return gain * vol[s].to(device).float().permute(2, 0, 1).contiguous()
 
     def shift(img, d):
         if warp_interp == "lanczos":
