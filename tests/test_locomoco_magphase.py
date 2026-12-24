@@ -532,3 +532,10 @@ def test_converge_stops_the_refine_rounds_early(capsys):
     assert out_early.count("refine pass") == 1 and "converged" in out_early
     assert out_full.count("refine pass") == 3 and "converged" not in out_full
     assert early.w_field.shape == full.w_field.shape
+
+
+def test_answer_does_not_depend_on_magnitude_units():
+    """The plain solve once ignored images stored near 0.004 (tests/test_locomoco_units.py)."""
+    mags, phs, _, _ = _scene()
+    big, dim = (_run([m * np.float32(k) for m in mags], phs).w_field for k in (1.0, 2.0**-18))
+    torch.testing.assert_close(dim, big, atol=2e-3, rtol=0)

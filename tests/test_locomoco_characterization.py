@@ -26,6 +26,10 @@ from fastfuncstuff.processing import locomoco as L
 # fractional-shift correlation) and (b) the first-peak finder replacing argmax (no-shift
 # biased, no railing — fields come out tighter). The recovery tests confirmed accuracy
 # held throughout. 2-D xcorr still uses the linear shift + argmax (untouched), unchanged.
+#
+# The two flow baselines were re-captured 2026-12-24, when the estimators stopped depending on
+# image units. This phantom's values are ~2, low enough for the solver's fixed 1e-3 to touch
+# the weakest-texture voxels; the new numbers are what the old code gives on the phantom x 512.
 ATOL = 6e-3
 
 # Where one seed's tail statistics cannot be pinned at ATOL. Measured on an M4: rescaling the
@@ -89,12 +93,12 @@ def test_char_2d_flow():
     _assert_stats(
         r.pe_displacement(),
         {
-            "mean": -0.001030,
-            "std": 0.411161,
-            "q05": -0.527366,
-            "q50": -0.058987,
-            "q95": 0.675630,
-            "absmax": 0.844810,
+            "mean": -0.001084,
+            "std": 0.411059,
+            "q05": -0.527664,
+            "q50": -0.059507,
+            "q95": 0.675652,
+            "absmax": 0.907870,
         },
     )
 
@@ -152,12 +156,12 @@ def test_char_3d_flow():
     _assert_stats(
         r.pe_displacement(),
         {
-            "mean": -0.000821,
-            "std": 0.409817,
-            "q05": -0.522195,
-            "q50": -0.071100,
-            "q95": 0.669497,
-            "absmax": 0.756710,
+            "mean": -0.000819,
+            "std": 0.410204,
+            "q05": -0.522694,
+            "q50": -0.062900,
+            "q95": 0.670174,
+            "absmax": 0.801228,
         },
     )
 

@@ -34,11 +34,13 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import inspect
+import math
 import os
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 import numpy as np
 import torch
@@ -1574,6 +1576,93 @@ class LocomocoResult:
         return np.stack(frames, 0)
 
 
+# ── image units ───────────────────────────────────────────────────────────────
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+# Below this brain level the solvers' fixed constants start to count. Measured on a real
+# run rescaled from 1000 down: no brain voxel's flow moves by 1e-4 voxels at 100, one moves
+# 0.004 at 10, a third of the shift is lost at 0.1 and all of it at 0.004.
+_ORDINARY_LEVEL = 100.0
+
+
+def image_unit_gain(data: np.ndarray) -> float:
+    """Power of two that brings a dim ``(X,Y,Z,T)`` series to ordinary scanner values, else 1.
+
+    The estimators guard their divisions with fixed constants (Lucas-Kanade 1e-3 on the
+    squared gradient, xcorr 1e-4 on the local variance), sized for images in the hundreds.
+    A series stored near 0.004 (ds006206) is all below them: flow recovered 3% of a known
+    shift there, and 89% once scaled up. A power of two is exact in floating point, so
+    scaling in and back out changes no digit of anything that is only passed through.
+    """
+    pick = np.unique(np.linspace(0, data.shape[3] - 1, 8).astype(int))
+    mean = np.abs(data[::2, ::2, ::2][..., pick]).mean(axis=-1)
+    lit = mean[mean > mean.mean()]
+    level = float(np.median(lit)) if lit.size else 0.0
+    if not math.isfinite(level) or level <= 0 or level >= _ORDINARY_LEVEL:
+        return 1.0
+    return 2.0 ** round(math.log2(1000.0 / level))
+
+
+def _in_ordinary_units(*image_args: str) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
+    """Run an estimator on a scaled copy of dim images, and hand its images back unscaled.
+
+    At the entrance rather than in each solver, so a constant added later is covered too.
+    One gain for every image argument and echo: the multi-echo solves weigh echoes by their
+    relative brightness. Ordinary images take the undecorated path, untouched.
+    """
+
+    def wrap(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+        signature = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        def run(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            bound = signature.bind(*args, **kwargs)
+            first = bound.arguments[image_args[0]]
+            gain = image_unit_gain(first[0] if isinstance(first, (list, tuple)) else first)
+            if gain == 1.0:
+                return fn(*args, **kwargs)
+            if bound.arguments.get("verbose", True):
+                print(f"   🔎 very small image values: estimating on a copy scaled by {gain:g}")
+            for name in image_args:
+                x = bound.arguments[name]
+                many = isinstance(x, (list, tuple))
+                up = [
+                    np.asarray(v, dtype=np.float32) * np.float32(gain) for v in (x if many else [x])
+                ]
+                bound.arguments[name] = up if many else up[0]
+            return _scale_result_images(fn(*bound.args, **bound.kwargs), 1.0 / gain)
+
+        return run
+
+    return wrap
+
+
+def _scale_result_images(result, factor: float):
+    """``result`` with every image it carries multiplied by ``factor``; fields are in voxels."""
+    if isinstance(result, MultiEchoLocomocoResult):
+        return replace(result, per_echo=[_scale_result_images(r, factor) for r in result.per_echo])
+
+    def scaled(x):
+        # An all-zero placeholder is one element with every stride 0; scaling would
+        # allocate it in full (see _zeros_like_view).
+        return x if x is None or not any(x.stride()) else x * factor
+
+    make = result.corrected_fn
+    templates = result.refine_templates
+    return replace(
+        result,
+        corrected_canon=scaled(result.corrected_canon),
+        corrected_nifti=scaled(result.corrected_nifti),
+        corrected_fn=None if make is None else (lambda: make() * factor),
+        refine_templates=(
+            None
+            if templates is None
+            else [{k: v * factor for k, v in t.items()} for t in templates]
+        ),
+    )
+
+
 def _temporal_coverage(data: np.ndarray, erode: int, device: torch.device) -> torch.Tensor:
     """Voxels holding real data in **every** frame, as a (nz, ny, nx) bool tensor.
 
@@ -2001,6 +2090,7 @@ def _build_flow_fn(
     return flow_fn
 
 
+@_in_ordinary_units("data")
 def estimate_residual_flow(
     data: np.ndarray,
     pe_axis: int,
@@ -2515,7 +2605,6 @@ def detask_result(
     is the trap :doc:`the interpolation-stacking audit </locomoco>` already caught once
     in the qwarp polish.
     """
-    from dataclasses import replace
 
     from fastfuncstuff.stats.task_coupling import project_task_out
 
@@ -2579,7 +2668,6 @@ def pc_reconstruct_result(
     the PCs, the flow maps, the movie -- inherits the rebuilt field with no second code
     path to keep in sync.
     """
-    from dataclasses import replace
 
     if rebuilt is None:
         comps = [(ax, f) for _, ax, f in result.pe_displacements()]
@@ -2638,7 +2726,6 @@ def resample_from_raw(
     warping a warped series stacks a second interpolation, which is the trap the
     interpolation-stacking audit caught in the qwarp polish.
     """
-    from dataclasses import replace
 
     if device is None:
         device = torch.device("cpu")
@@ -2815,6 +2902,7 @@ def _warp3d_pull(
     return out[0, 0].permute(2, 1, 0).contiguous()
 
 
+@_in_ordinary_units("raw_data", "moco_data")
 def estimate_residual_flow_rotaware(
     raw_data: np.ndarray,
     moco_data: np.ndarray,
@@ -5932,6 +6020,7 @@ def _rank1_factor_echoes(disps: torch.Tensor, alpha_init: torch.Tensor, n_iter: 
     return alpha / a0, w
 
 
+@_in_ordinary_units("datas")
 def estimate_residual_flow_multiecho(
     datas: list[np.ndarray],
     echo_times: list[float],
@@ -7161,6 +7250,7 @@ def polish_me_result(
     )
 
 
+@_in_ordinary_units("datas")
 def estimate_residual_flow_me_interecho(
     datas: list[np.ndarray],
     echo_times: list[float],
