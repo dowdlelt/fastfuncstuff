@@ -9,10 +9,20 @@ from __future__ import annotations
 from ..refstore import timed_ref
 from ..report_spec import Metric, ReportSpec
 from ..validation import compare_timeseries_4d
-from .base import Check, UnitResult, afni_version, cpu_threads, ffs_threads, ffs_version, timed
+from .base import (
+    Check,
+    NotApplicableError,
+    UnitResult,
+    afni_version,
+    cpu_threads,
+    ffs_threads,
+    ffs_version,
+    timed,
+)
 
 REF_ARGS = ["-tzero", "0", "-wsinc9"]
 FFS_ARGS = ["-tzero", "0", "-wsinc9"]
+MIN_VOLUMES = 5  # 3dTshift refuses fewer ("-ignore value 0 is too large")
 
 
 class SlicetimeCheck(Check):
@@ -43,6 +53,8 @@ class SlicetimeCheck(Check):
         return [first.rel] + [m.rel for m in index.matching(first, ".json")]
 
     def run(self, key, inputs, work, device):
+        import nibabel as nib
+
         image = next(p for rel, p in inputs.items() if not rel.endswith(".json"))
         meta = self.read_meta(inputs)
         st = meta.get("SliceTiming")
@@ -55,6 +67,9 @@ class SlicetimeCheck(Check):
         ref_out, ffs_out = work / "ref_tshift.nii", work / "ffs_tshift.nii"
         res = UnitResult()
         image, _ = self.trim_noise(image, work, log, res)
+        n_use = nib.Nifti1Image.from_filename(str(image)).shape[3]
+        if n_use < MIN_VOLUMES:
+            raise NotApplicableError(f"only {n_use} volumes (< {MIN_VOLUMES})")
 
         threads = cpu_threads()
         if self.with_reference:

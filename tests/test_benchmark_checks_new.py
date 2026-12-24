@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 
 def test_grid_rois_tile_the_mask_and_drop_slivers():
@@ -560,6 +561,11 @@ def test_core_checks_support_ffs_only(tmp_path, monkeypatch):
     assert all(c[0] != "3dTshift" for c in cmds)
     assert [t[0] for t in res_st.timings] == ["ffs"]
     assert res_st.metrics["reference"]["n_slices"] == 4
+    # A 3-volume run (ds003950 wholebrain) is not a failure: 3dTshift refuses it.
+    short = tmp_path / "short.nii.gz"
+    nib.save(nib.Nifti1Image(np.ones((4, 4, 4, 3), np.float32), np.eye(4)), short)
+    with pytest.raises(st_mod.NotApplicableError):
+        chk_st.run({}, {"short.nii.gz": short, "bold.json": st_json}, tmp_path / "st3", "cuda")
 
     # 2. FcCheck with_reference=False
     from fastfuncstuff.benchmark.checks import fc as fc_mod
