@@ -378,7 +378,7 @@ def create_parser() -> argparse.ArgumentParser:
         "arrangement of tissue is refereed, not where the head sits. Keep the skull and "
         "scalp in it: an edge stuck to cortex in one blip and spaced off it in the other "
         "is what it can settle and the pair alone cannot. Result: it helps on exact "
-        "synthetic pairs but not on HiHiFaces ses-fine (pair r 0.870 -> 0.853, the midline "
+        "synthetic pairs but not on a real 0.8 mm 7T pair (pair r 0.870 -> 0.853, the midline "
         "defect unchanged); that defect turned out to be the data smoothing, now removed.",
     )
     anat.add_argument(

@@ -174,7 +174,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="dof",
         help="What -shrink lw counts as its sample size. dof: the residual degrees of\n"
         "freedom -- after a passband far fewer independent samples than TRs, so the\n"
-        "shrinkage is larger (0.058 vs 0.009 on one TASKFORCE run, which predicted the\n"
+        "shrinkage is larger (0.058 vs 0.009 on one resting-state run, which predicted the\n"
         "held-out run better; one subject, one split). tr: the textbook formula with\n"
         "n = TRs, as scikit-learn / nilearn compute it, for comparison with them.",
     )

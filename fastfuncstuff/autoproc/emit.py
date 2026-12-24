@@ -2027,7 +2027,7 @@ def _stage_physio(plan: Plan) -> str:
 # out of the raw slices with drift (mean and drift kept), as afni_proc's ricor block
 # does; slice timing, moco and the final resample read stage00.physio.<frag>. The 13
 # dof per voxel go uncharged in the GLM. _physio_removed = variance taken per voxel.
-# On ImaginationStimulation this order lowered held-out R2; nuisance did not."""
+# In one task dataset this order lowered held-out R2; nuisance did not."""
     else:
         what = """# The GLM gets cardiac + respiratory RETROICOR and RVT (5 lags) evaluated at
 # tzero (.regs.nuisance.1D, -glm_ortvec physio) -- the instant every voxel stands
@@ -2043,7 +2043,7 @@ def _stage_physio(plan: Plan) -> str:
 {what}
 # Per-slice regressors in .regs.slibase.1D (afni_proc -ricor_regs layout); also
 # .regs.qc.png (spectrogram + tracked rates), .regs.rates.tsv, .regs.json.
-# Validated against belt + pulse RETROICOR on TASKFORCE (docs/physio.md).
+# Validated against belt + pulse RETROICOR (docs/physio.md).
 echo '== stage00: physio =='
 for k in "${{RUN_KEYS[@]}}"; do
   outf="{_physio_clean_out() if clean else _physio_out()}"

@@ -122,7 +122,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="auto",
         help="Trace to read cardiac from. weighted (= auto): rebuilt from the voxels "
         "that carry the heartbeat (the vessels, ~1 %% of the brain), starting from the "
-        "magnitude trace -- against a pulse oximeter on TASKFORCE, phase locking "
+        "magnitude trace -- against a pulse oximeter, phase locking "
         "0.95-0.99 vs 0.88-0.91 for magnitude; ~5 s per run. It also tests whether a "
         "heartbeat was found (two halves of the brain must agree) and writes "
         "PREFIX.cardiac_weight (where it was found). magnitude: the mean over the brain.",
@@ -184,7 +184,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "respiratory RETROICOR to 2nd order -- the slibase columns, as physio_calc.py "
         "writes them. tapas (20): PhysIO's default -- cardiac 3rd, respiratory 4th, "
         "cardiac x respiratory 1st order (Harvey 2008), HRV*CRF (Chang 2009), RVT*RRF "
-        "(Birn 2008). On TASKFORCE the interaction and HRV terms were significant in "
+        "(Birn 2008). In one validation dataset the interaction and HRV terms were significant in "
         "1-2 %% of voxels (p < 0.001), against ~15 %% for cardiac.",
     )
     parser.add_argument(
@@ -192,7 +192,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Also write the magnitude (multi-echo: each echo, as OUT.echo-N) with each voxel's physiological fit removed "
         "(its own slice's regressors, fitted jointly with drift; mean and drift kept), "
-        "as afni_proc's ricor block does. CAUTION: on ImaginationStimulation this, done "
+        "as afni_proc's ricor block does. CAUTION: in one task dataset this, done "
         "before motion correction and slice timing, LOWERED held-out task R2 in all four "
         "subjects (cause not established; breathing there is task-locked, and cleaning "
         "first gives shared variance to the noise). -tzero and a GLM nuisance after the "

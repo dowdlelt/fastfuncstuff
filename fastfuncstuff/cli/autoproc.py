@@ -550,7 +550,7 @@ def build_parser() -> argparse.ArgumentParser:
         "is shared with the task rather than given to the noise, and the GLM counts the "
         "dof. clean: each voxel's own-slice regressors (RVT x5, cardiac and respiratory "
         "RETROICOR x4 each) are regressed out of the raw slices before slice timing, "
-        "moco and the final resample -- afni_proc's ricor order. On ImaginationStimulation "
+        "moco and the final resample -- afni_proc's ricor order. In one task dataset "
         "clean lowered held-out task R2 in all four subjects where nuisance raised it in "
         "one and left three unchanged; it spends 13 dof per voxel the GLM does not charge.",
     )
