@@ -332,3 +332,17 @@ def test_zero_sform_falls_back_with_warning(tmp_path):
         img = load_nifti(path)
     assert np.allclose(np.abs(np.diag(img.affine))[:3], 2.0)
     assert np.allclose(img.affine, info.affine)
+
+
+def test_a_slice_code_without_a_duration_gives_an_order_not_times(tmp_path, capsys):
+    # ds000117: slice_code alt+z, slice_duration 0. nibabel turns that into a time of 0 for every slice.
+    img = nib.Nifti1Image(np.zeros((4, 4, 6, 5), np.int16), np.eye(4))
+    img.header["pixdim"][4] = 2.0
+    img.header.set_xyzt_units("mm", "sec")
+    img.header.set_dim_info(slice=2)
+    img.header["slice_code"] = 3
+    path = tmp_path / "r.nii.gz"
+    nib.save(img, path)
+    assert main([str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "slice order alt+z" in out and "slice timing" not in out

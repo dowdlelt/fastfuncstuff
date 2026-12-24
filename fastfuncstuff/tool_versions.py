@@ -42,7 +42,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_hrftdv": "2.0.0",
     "ffs_hrftdv_plot": "1.0.0",
     "ffs_ica": "1.0.7",  # 1.0.7: a run with fewer than 3 components no longer dies at its summary line; 1.0.6: no longer fits its mixture one voxel at a time when memory is short; loading, smoothness and map writing 2-10x faster (26 -> 11 s on a 7T run, CUDA); 1.0.5: -do_blur 5x faster on CPU. 1.0.4: -do_blur 3.5x faster on CUDA. 1.0.3: InfoMax loop off Metal (5x), converged restarts leave the batch
-    "ffs_info": "1.0.0",
+    "ffs_info": "1.0.1",
     "ffs_laminar": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_laminascope": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_librarian": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)

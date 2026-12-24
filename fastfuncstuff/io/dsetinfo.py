@@ -314,6 +314,9 @@ def _slice_timing_from(header: Any, ext_text: str, n_slices: int) -> list[float]
         if vals:
             return vals
     try:
+        # A slice code with no duration names an order, not times: nibabel answers all zeros.
+        if not float(header["slice_duration"]) > 0:
+            return None
         times = header.get_slice_times()
     except Exception:  # nibabel raises for the (common) unset case
         return None
