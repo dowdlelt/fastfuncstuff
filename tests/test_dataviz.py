@@ -7,12 +7,16 @@ pooling and salience exist for.
 
 from __future__ import annotations
 
+import errno
+import shutil
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
+from fastfuncstuff.cli.dataviz import render_movie
 from fastfuncstuff.processing.temporal_filter import apply_temporal_filter
 from fastfuncstuff.viz.dataviz.drives import Drives, top_two, uniform_disc
 from fastfuncstuff.viz.dataviz.engine import PARAM_BY_NAME, Visualizer, default_params
@@ -833,3 +837,16 @@ def test_shoal_wraps_and_chunks_share_one_density_field(run):
         assert torch.all(scene.pos[0] < 0.02)
     torch.testing.assert_close(split.pos, whole.pos)
     torch.testing.assert_close(split.render(), whole.render(), atol=1, rtol=0)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_silent_movie_is_written_when_tmp_is_another_disk(run, tmp_path, monkeypatch):
+    """A rename cannot cross file systems, and /tmp is often its own."""
+
+    def cross_device(self, target):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(Path, "replace", cross_device)
+    out = tmp_path / "m.mp4"
+    render_movie(run[0], str(out), size=(64, 36), params={}, duration=0.2, fps=10, sound=False)
+    assert out.stat().st_size > 0

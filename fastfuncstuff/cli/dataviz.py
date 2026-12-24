@@ -6,6 +6,7 @@ or render a movie headless.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -332,7 +333,7 @@ def render_movie(
         if proc.wait() != 0:
             raise SystemExit("ffs_dataviz: ffmpeg failed writing video")
         if not sound:
-            Path(video).replace(path)
+            shutil.move(video, path)  # not a rename: /tmp is often another disk
             return
         import scipy.io.wavfile
 
