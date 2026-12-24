@@ -476,9 +476,6 @@ def timed_ref(
     if gz or fsl:
         # times stored before compression left the clock include it: never reuse them
         cls += f" {UNZIPPED}"
-    if root is None:
-        return timed(cmd, cwd, log, env=env, timeout_s=timeout_s)
-    key, norm = ref_key(cmd, outputs, work, version, cwd, env)
     derived, maker = derive if derive is not None else ([], None)
     refit = refit or os.environ.get("FFS_BENCH_REFIT") == "1"
 
@@ -490,6 +487,12 @@ def timed_ref(
         if maker is not None:
             maker()
 
+    if root is None:
+        sec = timed(cmd, cwd, log, env=env, timeout_s=timeout_s)
+        if all(Path(o).is_file() for o in outputs):
+            make()  # the caller scores from the derived files, store or not
+        return sec
+    key, norm = ref_key(cmd, outputs, work, version, cwd, env)
     meta = None if refit else lookup(root, key)
     if meta is not None:
         restore(root, key, meta, outputs, derived)

@@ -476,6 +476,16 @@ def test_by_value_reference_stores_params_and_derived_files_not_the_series(unit)
     assert refstore.get_values(root, key, "realdata|s1") == {"motion_r2_volreg": 0.1}
 
 
+def test_derived_files_are_made_with_the_store_off(unit, monkeypatch):
+    # Endless runs turn the store off; moco scores from the derived mean, so all failed.
+    work, tool, src, counter = unit
+    tool.write_text(TOOL2)
+    monkeypatch.setenv(refstore.ENV, "off")
+    run, series, params, mean = _by_value_run(work, tool, src)
+    assert run() is not None
+    assert series.exists() and params.exists() and mean.read_text() == "mean of ABC"
+
+
 def test_an_old_full_entry_is_slimmed_on_its_first_by_value_hit(unit, monkeypatch):
     work, tool, src, counter = unit
     tool.write_text(TOOL2)
