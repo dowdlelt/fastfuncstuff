@@ -135,7 +135,9 @@ def main(argv: list[str] | None = None) -> int:
         site_config.configured("demo_cache") or Path.home() / ".cache" / "ffs_demo"
     )
     out = args.out or Path.cwd() / f"ffs_demo_{time.strftime('%Y%m%d_%H%M')}"
-    out.mkdir(parents=True, exist_ok=True)
+    # Absolute: the comparisons run in their own folders, where a relative path is another place.
+    out, cache = Path(out).resolve(), Path(cache).resolve()
+    (out / "figures").mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
     say()
     say(f"{DIM}outputs in {out}; downloads cached in {cache}{RESET}")
