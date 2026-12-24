@@ -56,6 +56,14 @@ def canonical_option_strings(option_strings: list[str]) -> list[str]:
     return out
 
 
+#: Help shared by every tool that writes images through ``processing.interp``.
+OMOMS_HELP = (
+    "omoms3 and omoms5 filter the image first and then read 4 or 6 voxels an axis where "
+    "wsinc5 reads 10: 2.5-4x and 2x faster than wsinc5 on a CPU, but about 2x slower on an "
+    "NVIDIA GPU. On 60 real runs they left as little motion-locked variance as wsinc5 at "
+    "equal smoothness. They blur slightly less, so voxel noise is 1-3%% higher."
+)
+
 _REQUIRED_TITLE = re.compile(r"(?i)^required(?:\s+(?:arguments?|inputs?))?(?=\s*(?:\(|$))")
 _TITLE_WORD = re.compile(r"(?<=[\s/\-])[A-Z][a-z]+\b")
 

@@ -64,6 +64,7 @@ from fastfuncstuff.processing.io import (
 )
 from fastfuncstuff.processing.mask import automask
 from fastfuncstuff.processing.nwarpforge import _regrid_to_dxyz, load_warp, prepare_warp_for_grid
+from fastfuncstuff.processing.prefiltered_interp import PREFILTERED
 from fastfuncstuff.processing.warp import (
     QWARP_RECIPES,
     Padding3D,
@@ -569,7 +570,8 @@ def parse_args(
     )
     g_interp.add_argument(
         "-interp",
-        choices=list(WARP_INTERP_MODES),
+        # an o-Moms source would be filtered again at every cost evaluation
+        choices=[m for m in WARP_INTERP_MODES if m not in PREFILTERED],
         default="linear",
         help="Interpolation used while sampling the source during "
         "optimization (cost evaluation). [default: linear, like "

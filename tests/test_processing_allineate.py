@@ -2934,3 +2934,17 @@ def test_autoweight_is_shared_by_the_fits_of_one_alignment(monkeypatch):
         assert len(calls) == 2
     al._autoweight(base)
     assert len(calls) == 3
+
+
+@pytest.mark.parametrize("mode", ["linear", "cubic", "wsinc5"])
+def test_final_mode_is_the_one_asked_for(mode):
+    """``ffs_allineate -final cubic`` wrote trilinear output until 5.10.0."""
+    from fastfuncstuff.cli.allineate import _resample
+    from fastfuncstuff.processing.affine import apply_affine_interp
+
+    vol = torch.randn(12, 20, 20, generator=torch.Generator().manual_seed(0))
+    m = torch.eye(4)
+    m[0, 3], m[1, 3] = 0.4, 0.3
+    out = _resample(vol, m, (12, 20, 20), mode)
+    want = apply_affine_interp(vol, m, mode, zero_outside=True)
+    torch.testing.assert_close(out, want, atol=1e-6, rtol=0)

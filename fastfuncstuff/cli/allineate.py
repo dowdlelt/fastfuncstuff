@@ -25,7 +25,7 @@ import torch
 from tqdm import tqdm
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter, suggest
+from fastfuncstuff.cli_help import OMOMS_HELP, FfsArgumentParser, FfsHelpFormatter, suggest
 from fastfuncstuff.cli_utils import (
     add_batch_args,
     add_deterministic_arg,
@@ -45,8 +45,7 @@ from fastfuncstuff.cli_utils import (
     spinner,
 )
 from fastfuncstuff.processing.affine import (
-    apply_affine,
-    apply_affine_wsinc5,
+    apply_affine_interp,
     dicom_matrix_to_voxel,
     grid_from_dxyz,
     load_matrix_1D,
@@ -110,10 +109,7 @@ def _resample(
     no_neg: bool = False,
 ) -> torch.Tensor:
     """Pull-resample a source volume through ``matrix`` onto ``out_shape`` (final interp)."""
-    if final_interp == "wsinc5":
-        warped = apply_affine_wsinc5(source_vol, matrix, out_shape)
-    else:
-        warped = apply_affine(source_vol, matrix, out_shape, zero_outside=True)
+    warped = apply_affine_interp(source_vol, matrix, final_interp, out_shape, zero_outside=True)
     return warped.clamp_min(0.0) if no_neg else warped
 
 
@@ -521,10 +517,11 @@ Examples:
     )
     interp_group.add_argument(
         "-final",
-        choices=["linear", "cubic", "wsinc5"],
+        choices=["linear", "cubic", "wsinc5", "omoms3", "omoms5"],
         default="wsinc5",
         dest="final_interp",
-        help="For output image (default: wsinc5). Use linear for compatibility/speed",
+        help="For output image (default: wsinc5). Use linear for compatibility/speed. "
+        + OMOMS_HELP,
     )
     interp_group.add_argument(
         "-no_neg",

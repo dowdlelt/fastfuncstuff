@@ -78,7 +78,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         metavar="RESAM",
         help="Interpolation: NN, Li, Cu, Bk (3dresample's set) or quintic, "
-        "heptic, wsinc5 (sharper, ours). Default wsinc5, except that label-like "
+        "heptic, wsinc5, omoms3, omoms5 (sharper, ours). Default wsinc5, except that label-like "
         "input (integral, few distinct values) falls back to NN unless you name a "
         "mode yourself. Ignored when the grids differ only by axis order or whole "
         "voxels — that path is exact.",
