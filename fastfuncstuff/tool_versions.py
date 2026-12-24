@@ -48,7 +48,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_librarian": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_locomoco": "1.1.3",  # 1.1.3: fused scaled echo sampling in the multi-echo qwarp polish (CUDA); 1.1.2: multi-echo qwarp polish builds its normal equations from the shared qwarp ones; 1.1.1: 3-D and multi-echo flow solves batch frames on the GPU; 1.1.0: -pe_dir A B implies 3-D, -not_slicewise; 1.0.3: one transposing copy of the input series; 1.0.2: fused Lanczos-3 pulls, single-reference LK pyramid
     "ffs_medic": "1.0.1",  # 1.0.1: runs on warpkit 2; refuses echoes out of order
-    "ffs_megre": "1.0.0",
+    "ffs_megre": "1.0.1",  # 1.0.1: runs the ROMEO set in ffs_util_config
     "ffs_moco": "2.2.0",  # 2.2.0: -final omoms3/omoms5; 2.1.1: on the CPU, 64 and 128 square EPI shear 2x faster (6th digit); 2.1.0: -engine 3dvolreg/niimath (their estimate, our resampling), -batch_jobs; 2.0.0: each volume's overall brightness is fitted with its motion, as 3dvolreg does (0.12 -> 0.03 mm error on a slab 7% dimmer than its base); 1.0.3: reused warps in the two-pass fit, batched CPU blur, shear plan search and faster wsinc5; 1.0.1: -cost quad rigid in mm (default wls unchanged); 1.0.2: shear plan factored on CPU float64; CPU -tpattern uses the fused shear
     "ffs_motsim": "2.0.0",  # 2.0.0: its re-registration fits brightness with motion (ffs_moco 2.0)
     "ffs_nordic": "4.0.0",  # 4.0.0: g-factor values below 1 are kept (they were all replaced by the median, flattening the map wherever noise is lower than the dimmest voxel of volume 1); 3.0.4: the default patch size counts the noise volumes, as MATLAB does (changes only runs where they tip the rounding, 2 of 89 on the bench); the CPU g-factor pass sums and solves patches inside each core's cache (same maps to float32 rounding); 3.0.3: the phase filter stays on the card while there is room (5% faster, same output); 3.0.2: moving the series off a full card no longer makes a copy on it first; 3.0.1: a patch that is one component and nothing else no longer fails the CUDA solver; g-factor slices sized from free memory. 3.0.0: components at the noise threshold are told apart exactly (the steady brightness is taken out before the patch is squared, and no TF32): r with MATLAB .996 -> 1.000 on a 1649-volume run, and reruns agree; long runs no longer run out of memory first. 2.0.0: a phase filter kept in host RAM (series too big for the card, or -temporal-phase 3) no longer reads a copy still in flight; the phase filter's window sits on the same side of DC as MATLAB's (time-series r .93 -> .996 on ds006947) and empty voxels do not count in the g-factor's noise estimate; 1.0.4: real float32 magnitude path, tile-factored g-factor Gram (r=0.9999981); 1.0.3: auto device takes Metal on a Mac (was CPU). 1.0.2: Mac partial eigensolve (Accelerate heevr), pipelined; Linux/CUDA unchanged. 1.0.1: noise sigma on MPS
@@ -81,7 +81,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_3dmath": "1.0.0",
     "ffs_util_autobox": "1.0.0",
     "ffs_util_automask": "1.0.0",
-    "ffs_util_b0fmap": "3.0.1",  # 3.0.1: its CPU fits and sharp resampling are faster (allineate 5.7.1); 3.0.0: allineate 3.0 search
+    "ffs_util_b0fmap": "3.0.2",  # 3.0.2: runs the ROMEO set in ffs_util_config; 3.0.1: its CPU fits and sharp resampling are faster (allineate 5.7.1); 3.0.0: allineate 3.0 search
     "ffs_util_blursurf": "1.0.0",
     "ffs_util_complex": "1.0.0",
     "ffs_util_concalc": "1.0.0",

@@ -72,9 +72,18 @@ __all__ = [
 # ---------------------------------------------------------------------------
 # ROMEO
 # ---------------------------------------------------------------------------
+def find_romeo(romeo_bin: str = "romeo") -> str:
+    """The ROMEO to run: one the user named, else ``ffs_util_config``'s, else whatever is on ``PATH``."""
+    if romeo_bin != "romeo":
+        return romeo_bin
+    from ..site_config import get
+
+    return get("romeo") or romeo_bin
+
+
 def romeo_available(romeo_bin: str = "romeo") -> bool:
-    """True if the ROMEO binary is on ``PATH`` (or is a path to an executable)."""
-    return shutil.which(romeo_bin) is not None
+    """True if there is a ROMEO binary to run (see :func:`find_romeo`)."""
+    return shutil.which(find_romeo(romeo_bin)) is not None
 
 
 @dataclass
@@ -134,10 +143,10 @@ def run_romeo(
     """
     if not romeo_available(romeo_bin):
         raise RuntimeError(
-            f"ROMEO binary {romeo_bin!r} not found on PATH. It ships with MRItools "
-            "(https://github.com/korbinian90/MRItools/releases); ffs_autoproc's phase "
-            "unwrapping stage needs it too."
+            f"ROMEO binary {romeo_bin!r} not found on PATH or in ffs_util_config. It ships with "
+            "mritools (https://github.com/korbinian90/CompileMRI.jl/releases)."
         )
+    romeo_bin = find_romeo(romeo_bin)
     phase = np.asarray(phase, dtype=np.float32)
     magnitude = np.asarray(magnitude, dtype=np.float32)
     if phase.ndim == 3:

@@ -363,3 +363,16 @@ def test_sign_flag_parses_both_forced_values():
 
     for v in ("auto", "keep", "flip"):
         assert create_parser().parse_args(["-prefix", "x", "-sign", v]).sign == v
+
+
+def test_the_configured_romeo_is_used_unless_one_is_named(monkeypatch, tmp_path):
+    # ffs_util_config's romeo entry was read by nothing: only a romeo on PATH ever ran.
+    from fastfuncstuff.processing.b0fmap import find_romeo, romeo_available
+
+    exe = tmp_path / "romeo"
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
+    monkeypatch.setenv("ROMEO_PATH", str(exe))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert find_romeo() == str(exe) and romeo_available()
+    assert find_romeo("/other/romeo") == "/other/romeo"
