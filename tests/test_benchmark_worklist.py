@@ -715,6 +715,23 @@ def test_trim_cache_spares_downloads_in_progress(tmp_path):
     assert (tmp_path / "ds" / "a.nii.gz.part123").exists()
 
 
+def test_trim_cache_never_deletes_a_running_units_inputs(tmp_path):
+    import os
+
+    # EPYC endless 12-24: over the cap, the oldest file went first even though another
+    # worker was reading it (a sidecar the whole dataset shares).
+    from fastfuncstuff.benchmark.work import trim_cache
+
+    (tmp_path / "ds").mkdir()
+    shared, later = tmp_path / "ds" / "task_bold.json", tmp_path / "ds" / "b.nii.gz"
+    for p in (shared, later):
+        p.write_bytes(b"x" * 100)
+    os.utime(shared, (1, 1))
+    needed = {("ds", "task_bold.json"), ("ds", "b.nii.gz")}
+    assert trim_cache(tmp_path, 0, needed, in_use={("ds", "task_bold.json")}) == 100
+    assert shared.exists() and not later.exists()
+
+
 def test_prune_leaves_the_input_cache_to_the_cap(tmp_path):
     """Inputs outlive their unit (the next check, a -redo, the next night); outputs go."""
     wl = Worklist(tmp_path / "w.sqlite")

@@ -271,11 +271,13 @@ def trim_cache(
     needed: set[tuple[str, str]],
     reserve_bytes: float = 0.0,
     unneeded: bool = False,
+    in_use: set[tuple[str, str]] = frozenset(),  # type: ignore[assignment]
 ) -> int:
     """Delete downloads until ``cache`` is under ``cap_bytes``: first those no unit still
     needs, then the least recently used. Returns bytes freed. With ``reserve_bytes`` the cap
     also shrinks so the filesystem keeps that much free (other files grow on the same disk).
-    ``unneeded`` deletes every download no unit still needs, cap or not."""
+    ``unneeded`` deletes every download no unit still needs, cap or not. ``in_use`` (inputs
+    of units running now, in any worker) always stays, over the cap if need be."""
     files = []
     for dirpath, _, names in os.walk(cache):
         for n in names:
@@ -295,6 +297,9 @@ def trim_cache(
         cap_bytes = min(cap_bytes, total + shutil.disk_usage(cache).free - reserve_bytes)
     freed = 0
     for wanted, _, size, p in sorted(files, key=lambda f: (f[0], f[1])):
+        ds, _, rel = p.relative_to(cache).as_posix().partition("/")
+        if (ds, rel) in in_use:
+            continue
         if total - freed <= cap_bytes and (wanted or not unneeded):
             break
         try:
@@ -627,7 +632,12 @@ def _run_units(
         if scores_only:
             freed = keep_scores_only(wl, u["id"], u["check_name"], work)
             freed += trim_cache(
-                cache, cache_cap_bytes(), wl.inputs_of(), disk_reserve_bytes(cache), unneeded=True
+                cache,
+                cache_cap_bytes(),
+                wl.inputs_of(),
+                disk_reserve_bytes(cache),
+                unneeded=True,
+                in_use=wl.inputs_of(("running",)),
             )
             print(f"    freed {freed / 1e6:.0f} MB", flush=True)
         elif not keep:
@@ -641,7 +651,11 @@ def _run_units(
                 freed += wl.sweep(u["id"], work, sweep)
             if cache.is_dir():
                 freed += trim_cache(
-                    cache, cache_cap_bytes(), wl.inputs_of(), disk_reserve_bytes(cache)
+                    cache,
+                    cache_cap_bytes(),
+                    wl.inputs_of(),
+                    disk_reserve_bytes(cache),
+                    in_use=wl.inputs_of(("running",)),
                 )
             if freed:
                 print(f"    pruned {freed / 1e6:.0f} MB", flush=True)
