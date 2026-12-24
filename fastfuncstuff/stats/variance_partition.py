@@ -853,6 +853,9 @@ def partition_variance(
         disable=not verbose or n_chunks < 2,
     ):
         c1 = min(c0 + chunk_size, n_vox)
+        nested_inner = (
+            None  # else the last chunk's lives on while this one's is built: twice the plan
+        )
         y = betas_t[c0:c1].to(device)
         nvc = c1 - c0
 

@@ -113,7 +113,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_tproject": "2.0.1",  # 2.0.1: run-scoped nuisance assembled unpadded (identical output). 2.0: reject silent non-orthogonal nuisance SVD results. 1.1: -recipe afni (damped psinv parity); 1.1.1: SVD fallback
     "ffs_util_updatedof": "1.0.0",
     "ffs_util_warpqc": "1.0.0",
-    "ffs_varpart": "1.0.1",  # 1.0.1: chunks sized from measured memory (was 7-9x under)
+    "ffs_varpart": "1.0.2",  # 1.0.2: designs with many repeats no longer need twice the planned memory; 1.0.1: chunks sized from measured memory (was 7-9x under)
     "ffs_veinmask": "1.0.0",
     "ffs_viewer": "1.2.0",
     "ffs_xval_r2": "1.0.1",  # 1.0.1: LORO -metric corr/corr2 scored as COD

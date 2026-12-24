@@ -1476,3 +1476,28 @@ def test_anova_needs_replicates():
     y = synth_betas(factors, a=np.random.default_rng(0).normal(size=(2, 4)), noise=1.0)
     with pytest.raises(ValueError, match="replicate trials"):
         anova_partition(y, factors, device=torch.device("cpu"), verbose=False)
+
+
+def test_a_chunk_frees_the_last_ones_nested_predictions(monkeypatch):
+    """Holding them while the next chunk's are built needs twice the memory planned."""
+    import weakref
+
+    from fastfuncstuff.stats import variance_partition as vp
+
+    factors, rep, run = make_crossed_table()
+    betas = synth_betas(factors, a=np.random.default_rng(1).normal(size=(6, N_STIM)))
+    n_folds = len(np.unique(rep))
+    seen, alive = [], []
+    original = vp._nested_partials
+
+    def spy(*args):
+        if len(seen) >= n_folds:  # second chunk: the first chunk's must be gone
+            alive.append(sum(r() is not None for r in seen[:n_folds]))
+        out = original(*args)
+        seen.append(weakref.ref(out[0]))
+        return out
+
+    monkeypatch.setattr(vp, "_nested_partials", spy)
+    half = (len(betas) + 1) // 2
+    partition_variance(betas, factors, repeat=rep, run=run, chunk_size=half, verbose=False)
+    assert alive and max(alive) == 0
