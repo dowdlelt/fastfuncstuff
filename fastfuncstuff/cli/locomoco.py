@@ -4184,7 +4184,9 @@ def _magphase_arg_error(args, *, dual: bool, slicewise: bool) -> str | None:
         return "-phase_weight romeo scores echo agreement and needs 2+ echoes."
     if args.phase_weight == "romeo":
         try:  # say so before loading the data, not after
-            import warpkit.warpkit_cpp  # noqa: F401
+            from fastfuncstuff.processing.phase_unwrap import warpkit_core
+
+            warpkit_core()
         except ImportError:
             return "-phase_weight romeo needs warpkit (ROMEO's voxel quality)."
     if n == 1 and args.phase_field_nuisance != "auto":
