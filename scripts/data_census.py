@@ -538,7 +538,7 @@ def apply_aliases(row: dict, names: dict[str, str]) -> dict:
     return row
 
 
-# -- OpenNeuro (bench census manifests + sampled events from the public bucket) ----------
+# -- Public S3 datasets: OpenNeuro, NSD (bench census manifests + sampled events) ----------
 
 EVENTS_PER_TASK = 12  # events files fetched per task: spread over subjects, a few kB each
 
@@ -572,14 +572,14 @@ def bench_use(worklist: Path) -> dict[str, str]:
     return {k: ";".join(v) for k, v in out.items()}
 
 
-def _sample_events(ds_id: str, cache: Path) -> dict[tuple, list[str]]:
+def _sample_events(ds_id: str, uri: str, cache: Path) -> dict[tuple, list[str]]:
     """(ses_label, task, acq) -> events texts, EVENTS_PER_TASK per task, cached on disk."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from fastfuncstuff.benchmark.census import S3Source
+    from fastfuncstuff.benchmark.census import open_source
 
     d = cache / ds_id
     listing = d / "listing.json"
-    src = S3Source(ds_id)
+    src = open_source(uri)
     if listing.exists():
         names = json.loads(listing.read_text())
     else:
@@ -614,8 +614,12 @@ def scan_openneuro(
 
     use = bench_use(worklist)
     datasets, acqs = [], []
-    for mf in sorted(manifests.glob("ds[0-9]*.yaml")):
+    for mf in sorted(manifests.glob("*.yaml")):
         m = yaml.safe_load(mf.read_text())
+        source = m.get("source") or {}
+        if source.get("kind") != "s3":  # a local tree: scanned from its own root
+            continue
+        host = "openneuro" if source["uri"].startswith("s3://openneuro.org/") else "aws"
         ds_id = m.get("dataset_id", mf.stem)
         if only and only.lower() not in ds_id.lower():
             continue
@@ -623,7 +627,7 @@ def scan_openneuro(
         sampled: dict[tuple, list[str]] = {}
         if fetch:
             try:
-                sampled = _sample_events(ds_id, CENSUS / "openneuro_events")
+                sampled = _sample_events(ds_id, source["uri"], CENSUS / "openneuro_events")
             except Exception as e:  # offline or throttled: the manifest facts still stand
                 print(f"     events not fetched: {e}", file=sys.stderr)
         func, mods, fields = [], set(), set()
@@ -636,8 +640,8 @@ def scan_openneuro(
             if a.get("field_T"):
                 fields.add(a["field_T"])
             row = {
-                "key": f"openneuro:{ds_id}|{a.get('id')}",
-                "study": ds_id, "host": "openneuro", "ses_label": ses, "datatype": "func",
+                "key": f"{host}:{ds_id}|{a.get('id')}",
+                "study": ds_id, "host": host, "ses_label": ses, "datatype": "func",
                 "suffix": suffix, "task": task, "acq": acqn, "dir": ent.get("dir", ""),
                 "n_sub": a.get("n_subjects"), "n_runs": a.get("n_runs"),
                 "echoes": len(a.get("te_ms") or []) if len(a.get("te_ms") or []) > 1 else "",
@@ -668,8 +672,8 @@ def scan_openneuro(
             acqs.append(row)
         cur = m.get("curated") or {}
         datasets.append({
-            "key": f"openneuro:{ds_id}", "name": ds_id, "host": "openneuro",
-            "path": (m.get("source") or {}).get("uri", ""), "level": "raw",
+            "key": f"{host}:{ds_id}", "name": ds_id, "host": host,
+            "path": source["uri"], "level": "raw",
             "title": m.get("name", ""), "license": m.get("license", ""),
             "n_sub": m.get("n_subjects"), "size_gb": m.get("gb_total"),
             "n_func_runs": sum(int(r["n_runs"] or 0) for r in func),
@@ -683,8 +687,8 @@ def scan_openneuro(
             "physio": any(r["physio_files"] for r in func),
             "derivatives_online": m.get("derivatives"),
             "bench_use": use.get(ds_id, ""),
-            "curated_exclusions": ";".join(str(x) for x in (cur.get("exclude") or [])) if isinstance(cur, dict) else "",
-            "origin": "openneuro", "useful": "yes",
+            "curated_exclusions": str(cur.get("exclude") or "") if isinstance(cur, dict) else "",
+            "origin": host, "useful": "yes",
             "newest": m.get("census_date", ""),
         })  # fmt: skip
     return datasets, acqs
@@ -824,8 +828,6 @@ def main(argv=None) -> int:
                     print(f"fs   {study}", file=sys.stderr, flush=True)
                     datasets.append(row)
         if level == "openneuro":
-            if args.only and not args.only.lower().startswith("ds"):
-                continue
             rows_ds, rows_acq = scan_openneuro(
                 root, root.parent / "worklist.sqlite", not args.no_fetch, args.only
             )

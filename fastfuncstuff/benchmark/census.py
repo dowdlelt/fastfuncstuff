@@ -83,7 +83,7 @@ class LocalSource:
 
 
 class S3Source:
-    """An OpenNeuro dataset on the public S3 bucket, read anonymously."""
+    """A BIDS dataset in a public S3 bucket (OpenNeuro by default), read anonymously."""
 
     kind = "s3"
 
@@ -92,8 +92,13 @@ class S3Source:
         self.bucket = bucket
         self.prefix = dataset_id.rstrip("/") + "/"
         self.uri = f"s3://{bucket}/{dataset_id}"
-        # Path-style: the bucket name has a dot, which breaks virtual-host TLS.
-        self._host = f"https://s3.amazonaws.com/{bucket}"
+        # A bucket name with a dot breaks virtual-host TLS, so it needs the path style; that
+        # style only answers for us-east-1 (NSD's bucket, us-east-2: 301), so others avoid it.
+        self._host = (
+            f"https://s3.amazonaws.com/{bucket}"
+            if "." in bucket
+            else f"https://{bucket}.s3.amazonaws.com"
+        )
 
     def _list(self, prefix: str, delimiter: str | None = None) -> tuple[dict[str, int], list[str]]:
         files: dict[str, int] = {}
@@ -869,7 +874,12 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m fastfuncstuff.benchmark.census",
         description="Census BIDS datasets (local path or OpenNeuro dsNNNNNN) into benchmark manifests.",
     )
-    p.add_argument("-datasets", nargs="*", default=[], help="Local paths, dsNNNNNN, or s3:// URIs.")
+    p.add_argument(
+        "-datasets",
+        nargs="*",
+        default=[],
+        help="Local paths, dsNNNNNN, or s3:// URIs; NAME=SPEC names the dataset (NSD=s3://...).",
+    )
     p.add_argument("-out", type=Path, required=True, help="Manifest directory.")
     p.add_argument(
         "-gaps", action="store_true", help="Print the coverage report for every manifest in -out."
@@ -878,8 +888,11 @@ def main(argv: list[str] | None = None) -> int:
 
     for spec in args.datasets:
         try:
-            src = open_source(spec)
-            m = census(src)
+            name, eq, rest = spec.partition("=")
+            named = bool(eq) and "/" not in name
+            m = census(open_source(rest if named else spec))
+            if named:
+                m["dataset_id"] = name
         except Exception as e:  # one bad tree must not stop a batch census
             print(f"FAILED {spec}: {type(e).__name__}: {e}")
             continue

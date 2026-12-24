@@ -162,3 +162,27 @@ def test_physio_named_without_acq_pairs_with_its_one_run_and_never_two():
 
     exact = C.parse_name(d + "sub-1_ses-1_task-rest_acq-EO_run-01_recording-ppu_physio.tsv.gz")
     assert physio_for(eo1, [*phys, exact], [eo1, ec1, ec2]) == [exact]
+
+
+def test_s3_host_works_for_buckets_outside_us_east_1():
+    # The path style answers 301 for NSD's bucket (us-east-2); virtual-host TLS fails for
+    # a bucket name with a dot (openneuro.org).
+    from fastfuncstuff.benchmark.census import open_source
+
+    nsd = open_source("s3://natural-scenes-dataset/nsddata_rawdata")
+    assert nsd._host == "https://natural-scenes-dataset.s3.amazonaws.com"
+    assert nsd.prefix == "nsddata_rawdata/"
+    assert open_source("ds000030")._host == "https://s3.amazonaws.com/openneuro.org"
+
+
+def test_a_dataset_can_be_named_on_the_command_line(tmp_path, monkeypatch):
+    from fastfuncstuff.benchmark import census as c
+
+    seen = []
+    monkeypatch.setattr(c, "open_source", lambda spec: seen.append(spec))
+    monkeypatch.setattr(
+        c, "census",
+        lambda src: {"dataset_id": "nsddata_rawdata", "census_date": "x", "acquisitions": [], "n_subjects": 8},
+    )  # fmt: skip
+    c.main(["-datasets", "NSD=s3://b/nsddata_rawdata", "-out", str(tmp_path)])
+    assert seen == ["s3://b/nsddata_rawdata"] and (tmp_path / "NSD.yaml").exists()
