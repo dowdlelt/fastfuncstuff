@@ -21,7 +21,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_bbr": "2.0.0",  # 2.0: transform rigid/affine in mm on anisotropic EPI voxels
     "ffs_benchmark": "1.0.0",
     "ffs_bigbench": "1.2.0",  # 1.2: -endless; 1.1: -warm
-    "ffs_blipflip": "3.0.2",  # 3.0.2: fused CG scratch zeroed (stale NaN crashed EPYC); 3.0.1: fused CG / Kronecker penalty (field r=0.99999988); 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
+    "ffs_blipflip": "3.0.3",  # 3.0.3: the CPU solve 2-3x faster (coefficients expanded along x first, the penalty as bands); fields differ as two runs on inputs 2e-7 apart do; 3.0.2: fused CG scratch zeroed (stale NaN crashed EPYC); 3.0.1: fused CG / Kronecker penalty (field r=0.99999988); 3.0: estmov motion rigid in mm (centre pivot) on anisotropic voxels
     "ffs_bsds": "1.0.0",
     "ffs_build_design": "1.0.0",
     "ffs_clustsim": "1.0.3",  # 1.0.3: the CPU takes 1 GB a batch, not half the free memory (95 -> 1.5 GB), and is 25% faster; 1.0.2: fused CPU extent nulls
