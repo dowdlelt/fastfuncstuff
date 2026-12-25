@@ -485,7 +485,9 @@ def fig_accuracy(acc: pd.DataFrame, out: Path, stem: str, ncol: int = 4) -> str:
         gate = first.gate if np.isfinite(first.gate) else None
         # a correlation or Dice near 1 is read by what it lacks: 0.99 and 0.999 a decade apart
         near1 = not first.paired and first.better == "higher"
-        log = not first.paired and v.min() >= 0
+        # A gate of exactly 0 counts mistakes: a log axis has no 0, and drew the runs with
+        # none at the smallest count that was not (78 of 79 tedana runs at "7").
+        log = not first.paired and v.min() >= 0 and gate != 0
         near1 = near1 and log
         x = 1 - v if near1 else v
         if log:
@@ -1204,7 +1206,7 @@ table{border-collapse:collapse;font-size:.92em}td,th{border-bottom:1px solid #dd
 th{background:#f6f6f6}td.u{font-family:ui-monospace,monospace;font-size:.9em;color:#555}
 </style></head><body>
 <h1>fastfuncstuff beside the reference tools</h1>
-<div class="sub">Built {{built}} from {{sources}}. Each unit counts its latest result. Every figure has a PDF and a CSV beside it. <a href="explore.html">Interactive explorer</a>: every unit clickable.</div>
+<div class="sub">Built {{built}} from {{n_sources}} sets of runs. Each unit counts its latest result. Every figure has a PDF and a CSV beside it. <a href="explore.html">Interactive explorer</a>: every unit clickable.</div>
 <div class="tiles">{% for v, k in tiles %}<div><b>{{v}}</b><span>{{k}}</span></div>{% endfor %}</div>
 <h2>1. Many kinds of data, tested many times</h2>
 <figure><img src="{{variety}}.svg"><figcaption>{{caps[0]}}</figcaption></figure>
@@ -1408,7 +1410,7 @@ def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
         "differ, so those tools are also scored by judges of their own (labels, up against down).",
     ]
     page = jinja2.Template(PAGE).render(
-        built=time.strftime("%Y-%m-%d %H:%M"), sources=html.escape(", ".join(h for h, _ in R.worklist_files(root))),
+        built=time.strftime("%Y-%m-%d %H:%M"), n_sources=len(R.worklist_files(root)),
         tiles=tiles, variety=var["stem"], agree=agree, speed=speed, startup=startup["stem"],
         startup_text=startup_text, per_tool=per_tool, oracle=oracle, threads=threads, caps=caps,
         struggles=struggles(par, jud, sp), accuracy=accuracy, gates=gate_rows(gates),

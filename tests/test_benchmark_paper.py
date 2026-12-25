@@ -59,3 +59,18 @@ def test_mni_tool_time_counts_shared_affine_once_per_run():
     )
     assert paper.recorded_seconds("warp_mni", t) == 20 + 26 + 23 + 100 + 12 + 9
     assert t.seconds.tolist() == [20, 46, 43, 100, 12, 21]
+
+
+def test_a_count_with_a_zero_gate_is_drawn_at_zero(monkeypatch, tmp_path):
+    """78 of 79 tedana runs had no component labelled differently and were drawn at 7, the
+    one run's count: the log axis lifted every 0 to the smallest value above it."""
+    acc = pd.DataFrame(
+        dict(check="micare", label="Components labelled differently", value=[0.0] * 9 + [7.0],
+             gate=0.0, better="lower", paired=False, ffs_arch=next(iter(paper.ARCH)))
+    )  # fmt: skip
+    figs = []
+    monkeypatch.setattr(paper.R, "_save", lambda fig, *a: figs.append(fig))
+    paper.fig_accuracy(acc, tmp_path, "x")
+    ax = figs[0].axes[0]
+    assert ax.get_xscale() == "linear"
+    assert ax.get_xlim()[0] <= 0
