@@ -170,13 +170,13 @@ def _afni_delta_signs(directions: np.ndarray) -> np.ndarray:
     """Sign of AFNI's ``xxdel``/``yydel``/``zzdel`` for each index axis.
 
     Positive means the axis is oriented R2L, A2P or I2S — AFNI's dataxes run in
-    DICOM/LPS, so the sign is that of the dominant LPS component. Only the
+    DICOM/LPS, so the sign is that of the nearest LPS direction. Only the
     ``CENT`` bound type reads this (it truncates toward R/A/I), but it is what
     makes "which end gets trimmed" well defined.
     """
-    lps = directions * _RAS_TO_LPS[:, None]
-    dominant = np.argmax(np.abs(lps), axis=0)
-    return np.sign(lps[dominant, np.arange(3)])
+    from fastfuncstuff.io.dsetinfo import nearest_axes
+
+    return nearest_axes(directions * _RAS_TO_LPS[:, None])[1]
 
 
 def _daxis_resam_preserve(dold: float, dnew: float, nold: int, btype: int) -> tuple[int, float]:

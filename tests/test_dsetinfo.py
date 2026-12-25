@@ -346,3 +346,40 @@ def test_a_slice_code_without_a_duration_gives_an_order_not_times(tmp_path, caps
     assert main([str(path)]) == 0
     out = capsys.readouterr().out
     assert "slice order alt+z" in out and "slice timing" not in out
+
+
+def test_a_slab_tilted_45_degrees_keeps_three_different_axes():
+    """ds004943 sub-08 ses-05: both slice and phase axes point most along z, by a hair. AFNI
+    reads RIA (x, z, y); taking each column's largest entry gave x, z, z, and ffs_moco died
+    on a matrix with no inverse."""
+    from fastfuncstuff.io.dsetinfo import afni_orient_code, cardinal_affine, nearest_axes
+
+    a = np.eye(4)
+    a[:3] = [
+        [-8.94718528e-01, -3.62484008e-02, 7.58379400e-02, 73.865181],
+        [-7.92235434e-02, 6.32764697e-01, -6.34120226e-01, -73.250183],
+        [2.77797040e-02, 6.37074769e-01, 6.34145200e-01, -15.450012],
+    ]
+    rows, signs = nearest_axes(a)
+    assert rows.tolist() == [0, 2, 1] and signs.tolist() == [-1, 1, -1]
+    assert afni_orient_code(a) == "RIA"
+    card = cardinal_affine(a)
+    assert np.linalg.norm(card[:3, :3], axis=0) == pytest.approx([0.8986486, 0.8986486, 0.9])
+    assert np.linalg.det(card[:3, :3]) == pytest.approx(np.linalg.det(a[:3, :3]), rel=0.02)
+
+
+def test_nearest_axes_is_the_largest_entry_away_from_a_tie():
+    from scipy.spatial.transform import Rotation
+
+    from fastfuncstuff.io.dsetinfo import nearest_axes
+
+    rng = np.random.default_rng(0)
+    for flip in ([1, 1, 1], [-1, 1, 1]):
+        for r in Rotation.random(200, random_state=1).as_matrix():
+            tilt = Rotation.from_rotvec(rng.uniform(-0.4, 0.4, 3)).as_matrix()
+            snapped = np.round(np.eye(3)[:, np.argsort(r[0])]) * flip
+            m = tilt @ snapped * [2.0, 2.0, 3.0]
+            rows, signs = nearest_axes(m)
+            want = np.argmax(np.abs(m), axis=0)
+            assert rows.tolist() == want.tolist()
+            assert signs.tolist() == np.sign(m[want, range(3)]).tolist()

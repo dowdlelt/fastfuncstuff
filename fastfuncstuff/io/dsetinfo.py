@@ -17,6 +17,7 @@ why the conversion lives in exactly one place.
 
 from __future__ import annotations
 
+import itertools
 import os
 import subprocess
 from collections.abc import Generator, Iterator
@@ -223,15 +224,33 @@ def obliquity_deg(affine: np.ndarray) -> float:
     return float(np.degrees(np.arccos(min(fig_merit, 1.0))))
 
 
+def nearest_axes(affine: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The world axis (0-2) nearest each voxel axis, and its sign: three different axes.
+
+    AFNI's rule (``nifti_mat44_to_orientation``): of all signed permutations with the
+    affine's handedness, the one with the smallest rotation to it. Taking each column's
+    largest entry agrees with it except near 45 degrees, where two columns can pick the same
+    axis (ds004943 sub-08: x, z, z) and the snapped matrix has no inverse."""
+    r = np.asarray(affine, dtype=np.float64)[:3, :3]
+    norms = np.linalg.norm(r, axis=0)
+    q = r / np.where(norms > 0, norms, 1.0)
+    hand = np.sign(np.linalg.det(q))
+    best, rows, signs = -np.inf, np.arange(3), np.ones(3)
+    for perm in itertools.permutations(range(3)):
+        parity = np.linalg.det(np.eye(3)[:, list(perm)])
+        for sgn in itertools.product((1.0, -1.0), repeat=3):
+            if parity * np.prod(sgn) * hand < 0:
+                continue
+            trace = sum(sgn[c] * q[perm[c], c] for c in range(3))
+            if trace > best + 1e-12:
+                best, rows, signs = trace, np.array(perm), np.array(sgn)
+    return rows, signs
+
+
 def _signed_steps(afni_affine: np.ndarray) -> tuple[float, float, float]:
-    """Voxel step along each axis, signed by its dominant AFNI-frame direction."""
-    out = []
-    for col in range(3):
-        vec = afni_affine[:3, col]
-        norm = float(np.linalg.norm(vec))
-        sign = float(np.sign(vec[int(np.argmax(np.abs(vec)))])) or 1.0
-        out.append(sign * norm)
-    return (out[0], out[1], out[2])
+    """Voxel step along each axis, signed by its nearest AFNI-frame direction."""
+    out = nearest_axes(afni_affine)[1] * np.linalg.norm(afni_affine[:3, :3], axis=0)
+    return (float(out[0]), float(out[1]), float(out[2]))
 
 
 def cardinal_affine(affine: np.ndarray) -> np.ndarray:
@@ -245,10 +264,8 @@ def cardinal_affine(affine: np.ndarray) -> np.ndarray:
     out = np.zeros((4, 4), dtype=np.float64)
     out[3, 3] = 1.0
     out[:3, 3] = np.asarray(affine, dtype=np.float64)[:3, 3]
-    for col in range(3):
-        vec = r[:, col]
-        dominant = int(np.argmax(np.abs(vec)))
-        out[dominant, col] = np.sign(vec[dominant]) * float(np.linalg.norm(vec))
+    rows, signs = nearest_axes(r)
+    out[rows, np.arange(3)] = signs * np.linalg.norm(r, axis=0)
     return out
 
 
