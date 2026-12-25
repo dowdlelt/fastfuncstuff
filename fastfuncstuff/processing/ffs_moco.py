@@ -535,11 +535,17 @@ def _weighted_jacobian(weight: Tensor, derivs: Tensor, base: Tensor) -> Tensor:
     drop, 0.03 mm with this. The normal equations weight twice, so the projection does too.
     """
     WJ = weight.reshape(1, -1) * derivs  # (6, N)
-    wb = weight.reshape(-1) * base.reshape(-1)
-    energy = torch.dot(wb, wb)
+    wb = (weight.reshape(-1) * base.reshape(-1))[None]  # (1, N)
+    # Sums over the whole volume: in float32 their last bits followed the thread count.
+    if WJ.device.type == "cpu":
+        wb64 = wb.to(torch.float64)
+        energy = plinalg.stable_mm(wb64, wb64.t())
+        along = plinalg.stable_mm(WJ.to(torch.float64), wb64.t())
+    else:
+        energy, along = wb @ wb.t(), WJ @ wb.t()
     if not bool(energy > 0):
         return WJ
-    return WJ - (WJ @ wb / energy)[:, None] * wb
+    return WJ - (along / energy).to(WJ.dtype) * wb
 
 
 def _prepare_normal_solve(
@@ -1302,11 +1308,6 @@ def _blur_volume(vol: Tensor, fwhm: float) -> Tensor:
     return _separable_smooth_3d(vol, sigma)
 
 
-# The last iterations of a batch hold one or two unconverged volumes, a thread each, so
-# batches of two a thread left most cores idle: 3.4 s against 2.5 s on 243 volumes.
-_ESTIMATION_PER_THREAD = 16
-
-
 def _run_batched_estimation(
     timeseries,
     base_flat,
@@ -1361,7 +1362,8 @@ def _run_batched_estimation(
         interp=config.interp,
         twopass=coarse is not None,
         smoothed=_estimation_smoothed(config),
-        per_thread=_ESTIMATION_PER_THREAD,
+        # Small batches end on one or two unconverged volumes, a thread each, and save little.
+        whole_run=True,
     )
     chunk = max(1, chunk)
 
@@ -2040,7 +2042,7 @@ def moco(
                 config.interp,
                 twopass=_tp,
                 smoothed=_sm,
-                per_thread=_ESTIMATION_PER_THREAD,
+                whole_run=True,
             ),
         )
         _reg_bytes = moco_resample_bytes(

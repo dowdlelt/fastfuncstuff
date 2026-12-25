@@ -222,7 +222,9 @@ def _run(tool: str, argv: list[str], out: Path, n: int) -> subprocess.CompletedP
     from fastfuncstuff.benchmark.workers import thread_env
 
     out.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, **thread_env(n)}
+    # The installed command would run the main checkout, whatever worktree this test is in.
+    here = str(Path(__file__).resolve().parents[1])
+    env = {**os.environ, **thread_env(n), "PYTHONPATH": here}
     exe = shutil.which(tool)
     cmd = [exe] if exe else [sys.executable, "-m", f"fastfuncstuff.cli.{tool.removeprefix('ffs_')}"]
     args = [a.replace("{out}", str(out)) for a in argv] + ["-device", f"cpu,{n}"]
