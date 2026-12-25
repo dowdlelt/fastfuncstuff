@@ -314,7 +314,12 @@ def main(argv: list[str] | None = None) -> None:
         )
 
     # (E, T, nz, ny, nx) -> masked (V, E, T), gathered on the host, then moved over.
-    data_cat = data[:, :, mask.cpu()].permute(2, 0, 1).contiguous().to(device)  # (V, E, T)
+    # Echo by echo: one gather of the whole stack held the masked series twice.
+    data_cat = torch.empty((n_vox, n_echos, n_t), dtype=data.dtype)  # (V, E, T)
+    keep = mask.cpu()
+    for e in range(n_echos):
+        data_cat[:, e] = data[e][:, keep].T
+    data_cat = data_cat.to(device)
     field_hz = None
     if phases is not None:
         with spinner("Fitting the frequency shift from every echo's phase"):

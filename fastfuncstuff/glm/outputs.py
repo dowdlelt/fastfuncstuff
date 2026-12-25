@@ -17,7 +17,7 @@ except ImportError as exc:  # pragma: no cover - nibabel should be installed alo
         "nibabel is required to write GLM results as NIfTI files. Install it with `pip install nibabel`."
     ) from exc
 
-from fastfuncstuff.io.afni import save_nifti
+from fastfuncstuff.io.afni import from_voxel_major, save_nifti
 
 from .arma import ARMA11Results
 from .core import GLMResults
@@ -1746,15 +1746,9 @@ def save_single_trial_results(
 
     def to_volume_4d(data_2d: torch.Tensor) -> np.ndarray:
         """Reshape 2D data to 4D volume, applying mask if present."""
-        data_np = data_2d.cpu().numpy().astype(np.float32)
-        n_vols = data_np.shape[1]
-        if voxel_mask is not None:
-            full = np.zeros((np.prod(volume_shape), n_vols), dtype=np.float32)
-            mask_np = voxel_mask.cpu().numpy()
-            full[mask_np, :] = data_np
-        else:
-            full = data_np
-        return full.reshape((*volume_shape, n_vols))
+        data_np = data_2d.cpu().numpy().astype(np.float32, copy=False)
+        mask_np = None if voxel_mask is None else voxel_mask.cpu().numpy()
+        return from_voxel_major(data_np, volume_shape, mask_np)
 
     # 1. Single-trial betas (4D)
     betas_path = f"{output_prefix}_single_trial_betas{nii_ext}"

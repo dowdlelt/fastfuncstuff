@@ -1524,17 +1524,18 @@ def from_voxel_major(
     mask_flat: np.ndarray | None = None,
     n_threads: int | None = None,
 ) -> np.ndarray:
-    """Inverse of :func:`to_voxel_major`: ``(n_voxels, t)`` to a 4D volume in file order.
+    """Inverse of :func:`to_voxel_major`: ``(n_voxels, t)`` to a 4D volume to save.
 
     With ``mask_flat`` the rows are the in-mask voxels (boolean C-order mask or
     integer index, as the loader takes it) and everything else is 0. The
     result is F-contiguous, so ``save_nifti`` writes it without a reorder; the
     usual route (scatter into a C-order volume, then reorder for the write)
     costs two full passes over the grid where this is one over the mask.
+    Without a mask it is ``data`` itself, reshaped: ``save_nifti`` turns that as it writes.
     """
     nt = data.shape[1]
     if mask_flat is None:
-        return _to_file_order(np.asarray(data).reshape(*shape3d, nt), n_threads)
+        return np.asarray(data).reshape(*shape3d, nt)
     if n_threads is None:
         n_cpu, _ = resolve_cpu_threads()
         n_threads = max(1, min(8, n_cpu))
