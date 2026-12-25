@@ -1535,7 +1535,7 @@ def from_voxel_major(
     """
     nt = data.shape[1]
     if mask_flat is None:
-        return np.asarray(data).reshape(*shape3d, nt)
+        return np.asarray(data, dtype=np.float32).reshape(*shape3d, nt)
     if n_threads is None:
         n_cpu, _ = resolve_cpu_threads()
         n_threads = max(1, min(8, n_cpu))
