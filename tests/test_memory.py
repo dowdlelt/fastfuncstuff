@@ -1081,13 +1081,20 @@ def test_nordic_plan_covers_the_rebuild_of_long_runs():
     assert b > 12  # and more of them than when a whole batch was rebuilt at once
 
 
-def test_motion_batches_keep_every_thread_busy_without_holding_the_run(monkeypatch):
-    """Two volumes a thread left cores idle at the end of each estimation batch; the whole
-    run at once held it five times over."""
-    from fastfuncstuff.memory import compute_moco_resample_batch_size
+def test_cpu_batches_do_not_follow_the_core_count(monkeypatch):
+    """Batches of so many volumes a thread moved ffs_moco's last digits with the machine."""
+    from fastfuncstuff.memory import compute_moco_resample_batch_size, nordic_llr_host_batch
 
-    monkeypatch.setattr(memory_module, "CPU_BATCH_BYTES", 1)  # the per-thread floor alone
-    threads = torch.get_num_threads()
     size = (30, 64, 64, 1000, torch.device("cpu"))
-    assert compute_moco_resample_batch_size(*size) == 2 * threads
-    assert compute_moco_resample_batch_size(*size, per_thread=16) == 16 * threads
+    got = []
+    for n in (1, 6, 64):
+        monkeypatch.setattr(torch, "get_num_threads", lambda n=n: n)
+        got.append(
+            (
+                compute_moco_resample_batch_size(*size),
+                compute_moco_resample_batch_size(*size, whole_run=True),
+                nordic_llr_host_batch((64, 64, 30, 900), (11, 11, 11), 512, 8, 64 * GB)[0],
+            )
+        )
+    assert got[0] == got[1] == got[2]
+    assert got[0][0] < got[0][1] == 1000  # the estimate takes the run, the resampling a batch

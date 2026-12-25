@@ -1362,19 +1362,18 @@ def _moco_per_volume(interp: str, twopass: bool, smoothed: bool = False) -> int:
 # Working memory of one CPU batch. "Whatever fits" on a 64 GB machine is the whole run,
 # held two to five times over, and no faster: a core gains nothing from a longer queue.
 CPU_BATCH_BYTES = 512 * 2**20
+CPU_BATCH_ITEMS = 32  # enough for 16 threads to take two each
 
 
-def cap_cpu_batch(
-    n_items: int, item_bytes: float, device: torch.device, per_thread: int = 2
-) -> int:
+def cap_cpu_batch(n_items: int, item_bytes: float, device: torch.device) -> int:
     """``n_items``, or on the CPU no more than :data:`CPU_BATCH_BYTES` holds.
 
-    At least ``per_thread`` items a thread, for loops that share a batch out by item. Only
-    for batches whose size does not change the answer.
+    At least :data:`CPU_BATCH_ITEMS`, for loops that share a batch out by item. Fixed, not a
+    number per thread: a batch can move the last bit, and the core count must not.
     """
     if device.type != "cpu":
         return n_items
-    fast = max(int(CPU_BATCH_BYTES // max(1, item_bytes)), per_thread * torch.get_num_threads())
+    fast = max(int(CPU_BATCH_BYTES // max(1, item_bytes)), CPU_BATCH_ITEMS)
     return max(1, min(n_items, fast))
 
 
@@ -1408,7 +1407,7 @@ def compute_moco_resample_batch_size(
     interp: str = "wsinc5",
     twopass: bool = False,
     smoothed: bool = False,
-    per_thread: int = 2,
+    whole_run: bool = False,
 ) -> int:
     """Compute batch size for Pass 2 motion-correction resampling.
 
@@ -1436,8 +1435,8 @@ def compute_moco_resample_batch_size(
     interp : str
         Interpolation method; determines ntaps (wsinc5→11, heptic→8,
         quintic→6, cubic→4, linear→1).
-    per_thread : int
-        Fewest volumes a CPU thread is given (see :func:`cap_cpu_batch`).
+    whole_run : bool
+        As many volumes as memory holds, also on the CPU (see :func:`cap_cpu_batch`).
 
     Returns
     -------
@@ -1456,7 +1455,7 @@ def compute_moco_resample_batch_size(
         return 1
 
     batch_size = max(1, min(nt, usable // per_vol_bytes))
-    return cap_cpu_batch(batch_size, per_vol_bytes, device, per_thread)
+    return batch_size if whole_run else cap_cpu_batch(batch_size, per_vol_bytes, device)
 
 
 # Points in flight needed to keep one streaming multiprocessor at its peak
@@ -1811,7 +1810,7 @@ def nordic_llr_host_batch(
     """
     patch_bytes = math.prod(min(k, n) for k, n in zip(kernel_size, shape[:3], strict=True))
     patch_bytes *= shape[3] * dtype_bytes * n_echoes
-    svd_batch_size = cap_cpu_batch(svd_batch_size, patch_bytes, torch.device("cpu"), per_thread=4)
+    svd_batch_size = cap_cpu_batch(svd_batch_size, patch_bytes, torch.device("cpu"))
     est = estimate_nordic_llr_memory(
         shape, kernel_size, svd_batch_size, dtype_bytes, True, n_echoes
     )
