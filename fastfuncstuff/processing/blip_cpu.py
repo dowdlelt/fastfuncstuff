@@ -18,8 +18,9 @@ import numba
 import numpy as np
 from numba import prange
 
-# Fused multiply-adds, but no reordering of sums.
-njit = functools.partial(numba.njit, cache=True, error_model="numpy", fastmath={"contract", "nsz"})
+# No fastmath, not even fused multiply-adds: the copy of a parallel kernel that numba caches is
+# optimised once more than the one that runs right after compiling, and fused differently.
+njit = functools.partial(numba.njit, cache=True, error_model="numpy")
 
 
 @njit(inline="always")

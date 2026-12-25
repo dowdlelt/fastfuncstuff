@@ -4696,18 +4696,20 @@ def _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz):
     return c0 * (1.0 - fz) + c1 * fz
 
 
-# No inline="always" on a kernel with its own fastmath: numba would compile the body under
-# the caller's flags. LLVM inlines the call and keeps them.
-_SUM = {"reassoc", "contract", "nsz"}
-_PTS = 256  # points per pass of _affine_blok_sums
+# No fastmath here. A parallel kernel runs one copy of itself in the process that compiles it
+# and another, optimised twice, once loaded from numba's cache; allowed to reorder a sum or to
+# fuse a product into it, LLVM did so differently in the two (3e-9, but a run must repeat to
+# the byte). So the order that vectorises is written out: 16 running sums a pass.
+_LANES = 16
+_PTS = 256  # points per pass, a multiple of _LANES
 
 
-@njit(fastmath=_SUM | {"nnan"})
+@njit(inline="always")
 def _affine_cells(dims, m, pts, start, n, pos, cell, frac):  # pragma: no cover - compiled
     """The source cell and the fractions inside it of ``n`` points taken through ``m``;
-    ``frac[3]`` is 1 inside the field of view and 0 outside. Coordinates are finite, which
-    the clamps need to be told before they vectorise; so do the int32 products, which numba
-    widens to int64 (8.4 -> 3.1 ns a point)."""
+    ``frac[3]`` is 1 inside the field of view and 0 outside. Clamps are written as selects
+    and products kept in int32, which numba widens to int64: neither vectorises otherwise
+    (8.4 -> 3.1 ns a point)."""
     i32, f32 = np.int32, np.float32
     nx, ny, nz = i32(dims[0]), i32(dims[1]), i32(dims[2])
     f0, f1, h = f32(0.0), f32(1.0), f32(0.5)
@@ -4726,13 +4728,29 @@ def _affine_cells(dims, m, pts, start, n, pos, cell, frac):  # pragma: no cover 
         qx[i], qy[i], qz[i] = x, y, z
         held = (x >= -h) & (x <= tx + h) & (y >= -h) & (y <= ty + h) & (z >= -h) & (z <= tz + h)
         inside[i] = f1 if held else f0
-        x, y, z = min(max(x, f0), tx), min(max(y, f0), ty), min(max(z, f0), tz)
-        ix, iy, iz = i32(min(x, lx)), i32(min(y, ly)), i32(min(z, lz))
+        x, y, z = x if x > f0 else f0, y if y > f0 else f0, z if z > f0 else f0
+        x, y, z = x if x < tx else tx, y if y < ty else ty, z if z < tz else tz
+        ix, iy, iz = i32(x if x < lx else lx), i32(y if y < ly else ly), i32(z if z < lz else lz)
         fx[i], fy[i], fz[i] = x - f32(ix), y - f32(iy), z - f32(iz)
         cell[i] = i32(i32(i32(i32(iz * ny) + iy) * nx) + ix)
 
 
-@njit(fastmath=_SUM)
+@njit(inline="always")
+def _lane_sum(v, n):
+    """Sum of ``v[:n]``, a pass's scratch, which it overwrites."""
+    top = (n + _LANES - 1) // _LANES * _LANES
+    for i in range(n, top):
+        v[i] = 0
+    for a in range(_LANES, top, _LANES):
+        for k in range(_LANES):
+            v[k] += v[a + k]
+    s = 0.0
+    for k in range(_LANES if n else 0):
+        s += float(v[k])
+    return s
+
+
+@njit(inline="always")
 def _corner_values(src, dims, cell, n, c):  # pragma: no cover - compiled
     """The 8 source voxels of each cell into ``c`` (8, n), x fastest. On its own, because one
     scattered read in a loop keeps all of its arithmetic from vectorising."""
@@ -4745,7 +4763,7 @@ def _corner_values(src, dims, cell, n, c):  # pragma: no cover - compiled
         c[4, i], c[5, i], c[6, i], c[7, i] = src[q], src[q + one], src[q + row], src[q + row + one]
 
 
-@njit(fastmath=_SUM)
+@njit(inline="always")
 def _affine_blok_sums(src, dims, m, pts, w, wb, start, end, pos, cell, frac, c):  # pragma: no cover
     """Sums of w*y, w*y*y and wb*y over points ``start:end``, y the source at ``m @ pt``
     (_affine_trilinear_oob0's rule) less its value at the first point: a variance or covariance is unchanged, and float32 does not cancel where the mean is
@@ -4771,21 +4789,19 @@ def _affine_blok_sums(src, dims, m, pts, w, wb, start, end, pos, cell, frac, c):
             frac[3, i] *= c0 + (c1 - c0) * fz
         if first:
             y0, first = frac[3, 0], False
-        s0 = s1 = s2 = np.float32(0.0)
         for i in range(n):
             y = frac[3, i] - y0
-            wy = w[start + i] * y
-            s0 += wy
-            s1 += wy * y
-            s2 += wb[start + i] * y
-        swy += s0
-        swyy += s1
-        swxy += s2
+            c[0, i] = w[start + i] * y
+            c[1, i] = w[start + i] * y * y
+            c[2, i] = wb[start + i] * y
+        swy += _lane_sum(c[0], n)
+        swyy += _lane_sum(c[1], n)
+        swxy += _lane_sum(c[2], n)
         start += n
     return swy, swyy, swxy
 
 
-@njit(fastmath=_SUM)
+@njit(inline="always")
 def _affine_blok_pull(src, dims, m, pts, w, wb, start, end, pull, pos, cell, frac, c, slope, g):
     """Add to ``g`` (3, 4) the gradient over ``m`` of a function of :func:`_affine_blok_sums`'s
     three sums, ``pull`` its gradient over them. The function must not change when all of a
@@ -4821,17 +4837,14 @@ def _affine_blok_pull(src, dims, m, pts, w, wb, start, end, pull, pos, cell, fra
         for i in range(n):
             frac[3, i] = w[start + i] * (p0 + f2 * p1 * (frac[3, i] - y0)) + wb[start + i] * p2
         for axis in range(3):
-            g0 = g1 = g2 = g3 = f0
             for i in range(n):
-                s = slope[axis, i] * frac[3, i]
-                g0 += s * pts[0, start + i]
-                g1 += s * pts[1, start + i]
-                g2 += s * pts[2, start + i]
-                g3 += s
-            g[axis, 0] += g0
-            g[axis, 1] += g1
-            g[axis, 2] += g2
-            g[axis, 3] += g3
+                v = slope[axis, i] * frac[3, i]
+                c[0, i] = v * pts[0, start + i]
+                c[1, i] = v * pts[1, start + i]
+                c[2, i] = v * pts[2, start + i]
+                c[3, i] = v
+            for k in range(4):
+                g[axis, k] += _lane_sum(c[k], n)
         start += n
 
 
