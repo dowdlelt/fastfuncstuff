@@ -1373,7 +1373,9 @@ def build_paper(root: Path, out: Path, font_scale: float = 1.0) -> Path:
         "MELODIC against itself), the share of units where ffs is better, tied or worse.",
         "<b>a</b> Speed-up of every unit (points) per comparison and hardware class; boxes span the "
         "interquartile range with the median marked, whiskers the 5th to 95th percentile. The "
-        "reference runs on the same host. FireANTs uses CUDA. Each check's longest-running comparison plus every one "
+        "reference runs on the same host's processor, "
+        "so a GPU point is ffs on the graphics card against the reference on the processor; only FireANTs "
+        "uses CUDA itself. Each check's longest-running comparison plus every one "
         "against niimath or ANTs; fewer than three units on a machine are left out. ffs_moco against "
         "niimath has its own section below (start-up time). <b>b</b> Median time per unit of each check's headline comparison, by tool family: colour is the "
         "tool, shape the machine; diagonals mark 1×, 10×, 100×. A speed-up matters where the reference "
