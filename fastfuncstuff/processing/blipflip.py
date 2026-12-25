@@ -3246,14 +3246,7 @@ def _prepare_level_scans(
     subsamp: int,
 ) -> list[ScanSpec]:
     """Smooth (FWHM mm) and optionally subsample each scan for one level."""
-    # Every level brings a new kernel width, so a benchmarking cuDNN autotunes each blur
-    # afresh: ~1.1 s of tuning for 11 ms of convolution over a 12-level schedule.
-    benchmark = torch.backends.cudnn.benchmark
-    torch.backends.cudnn.benchmark = False
-    try:
-        return [_prepare_level_scan(sc, voxel_sizes, fwhm_mm, subsamp) for sc in scans]
-    finally:
-        torch.backends.cudnn.benchmark = benchmark
+    return [_prepare_level_scan(sc, voxel_sizes, fwhm_mm, subsamp) for sc in scans]
 
 
 def _prepare_level_scan(
