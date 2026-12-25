@@ -47,6 +47,7 @@ import numpy as np
 from ..report_spec import Metric, ReportSpec
 from .base import (
     Check,
+    NotApplicableError,
     UnitResult,
     cpu_threads,
     ffs_threads,
@@ -286,7 +287,7 @@ class LocomocoCheck(Check):
         start = first_steady_volume(means)
         indices = select_volume_indices(start, len(means), N_VOLUMES)
         if len(indices) < 10:
-            raise ValueError(f"only {len(indices)} steady volumes")
+            raise NotApplicableError(f"only {len(indices)} steady volumes")
         block = work / "block.nii.gz"
         sel = ",".join(str(i) for i in indices)
         timed(["3dTcat", "-overwrite", "-prefix", str(block), f"{src}[{sel}]"],
