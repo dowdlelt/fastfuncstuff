@@ -38,6 +38,26 @@ class DeconvDesign:
     polort: int
 
 
+def design_is_solvable(
+    onsets: list[list[float]], tr: float, nt: int, window: float, knots: int, polort: int
+) -> bool:
+    """Whether the volumes sample enough lags to fix every ``TENT(0, W, K)`` knot of a design.
+
+    Events that all fall at one phase of the TR sample one lag per step: 8 lags for the 9
+    knots of ds000030's breath hold. 3dDeconvolve rates that matrix GOOD and returns knots of
+    +-7,700,000, ffs_deconvolve warns and takes the smallest solution; neither is the HRF.
+    Of 86 such runs the unsolvable ones sit at 1e-12 here and the others at 0.018 or more."""
+    t = np.arange(nt) * tr
+    cols = [np.polynomial.legendre.legvander(np.linspace(-1, 1, nt), polort)]
+    for ev in onsets:
+        lag = np.subtract.outer(t, np.round(ev, 3))[..., None]  # as written for both tools
+        tent = np.clip(1 - np.abs(lag / (window / (knots - 1)) - np.arange(knots)), 0, None)
+        cols.append((tent * ((lag >= 0) & (lag <= window))).sum(1))
+    x = np.hstack(cols)
+    norm = np.linalg.norm(x, axis=0)
+    return bool(norm.all() and np.linalg.svd(x / norm, compute_uv=False)[-1] > 1e-6)
+
+
 def select_deconv_design(
     events: Path, tr: float | None, nt: int, curated: dict | None = None
 ) -> DeconvDesign:
@@ -74,6 +94,9 @@ def select_deconv_design(
             f"too many TENT regressors ({len(kept)}x{n_knots}) for {nt} time points"
         )
     polort = 1 + int((nt * tr_f) // 150.0)
+    onsets = [[o for o, _ in ev] for ev in kept.values()]
+    if not design_is_solvable(onsets, tr_f, nt, window_s, n_knots, polort):
+        raise NotApplicableError(f"events sample too few lags to solve {n_knots} TENT knots")
 
     labels: list[str] = []
     used: set[str] = set()

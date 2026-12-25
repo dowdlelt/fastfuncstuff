@@ -366,7 +366,8 @@ def test_deconvolve_design_gate_and_ffs_only(tmp_path, monkeypatch):
     rows = ["onset\tduration\ttrial_type"]
     for i in range(6):
         rows.append(f"{10 + i * 24}\t1.0\tface")
-        rows.append(f"{22 + i * 24}\t1.0\thouse")
+        # jittered: a house every 12 s after a face tiles the run, and nothing is solvable
+        rows.append(f"{20 + i * 24 + 2 * (i % 3)}\t1.0\thouse")
     ev_good.write_text("\n".join(rows) + "\n")
 
     with pytest.raises(NotApplicableError):
@@ -670,3 +671,14 @@ def test_physio_judge_scores_a_heart_rate_that_changes_mid_scan():
     r = read_beats([("PULSE", t, x)], "cardiac", CARDIAC_BAND, 0, 480)
     assert r["verdict"] in ("clean", "messy")
     assert abs(len(r["peaks"]) - len(beats)) <= 3
+
+
+def test_events_at_one_phase_of_the_tr_cannot_fix_every_tent_knot():
+    """ds000030 breath hold: five events 30 s apart, TR 2 s. 8 lags for 9 knots; 3dDeconvolve
+    called the matrix GOOD, returned +-7.7 million, and ffs was scored as wrong."""
+    from fastfuncstuff.benchmark.checks.deconvolve import design_is_solvable
+
+    locked = [21.7701 + 30 * k for k in range(5)]
+    assert not design_is_solvable([locked], 2.0, 79, 16.0, 9, 2)
+    jittered = [o + d for o, d in zip(locked, (0, 0.5, 1.0, 1.5, 0.3), strict=True)]
+    assert design_is_solvable([jittered], 2.0, 79, 16.0, 9, 2)
