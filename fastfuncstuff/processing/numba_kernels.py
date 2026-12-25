@@ -5623,6 +5623,99 @@ def _affine_blok_sums(src, dims, m, pts, w, wb, start, end, pos, cell, frac):  #
     return swy, swyy, swxy
 
 
+@njit(fastmath=_SUM)
+def _affine_blok_pull(src, dims, m, pts, w, wb, start, end, pull, pos, cell, frac, slope, g):
+    """Add to ``g`` (3, 4) the gradient over ``m`` of a function of :func:`_affine_blok_sums`'s
+    three sums, ``pull`` its gradient over them. Clamped along an axis, a sample does not
+    move with the point, so its slope there is 0. ``slope`` is (3, _PTS) scratch."""
+    nx, ny, nz = dims
+    row, plane, one = np.uint64(nx), np.uint64(nx * ny), np.uint64(1)
+    f0, f1, f2 = np.float32(0.0), np.float32(1.0), np.float32(2.0)
+    p0, p1, p2 = np.float32(pull[0]), np.float32(pull[1]), np.float32(pull[2])
+    top = (np.float32(nx - 1), np.float32(ny - 1), np.float32(nz - 1))
+    while start < end:
+        n = min(_PTS, end - start)
+        _affine_cells(dims, m, pts, start, n, pos, cell, frac)
+        for i in range(n):
+            q = np.uint64(cell[i])
+            fx, fy, fz = frac[0, i], frac[1, i], frac[2, i]
+            q1, q2 = q + row, q + plane
+            q3 = q2 + row
+            a, b, c, d = src[q], src[q1], src[q2], src[q3]
+            ax, bx = src[q + one] - a, src[q1 + one] - b
+            cx, ex = src[q2 + one] - c, src[q3 + one] - d
+            a, b, c, d = a + ax * fx, b + bx * fx, c + cx * fx, d + ex * fx
+            lo, hi = a + (b - a) * fy, c + (d - c) * fy
+            lox, hix = ax + (bx - ax) * fy, cx + (ex - cx) * fy
+            y = (lo + (hi - lo) * fz) * frac[3, i]
+            t = (w[start + i] * (p0 + f2 * p1 * y) + wb[start + i] * p2) * frac[3, i]
+            x_, y_, z_ = pos[0, i], pos[1, i], pos[2, i]
+            slope[0, i] = t * (lox + (hix - lox) * fz) * (f1 if 0 <= x_ <= top[0] else f0)
+            slope[1, i] = t * (b - a + (d - c - b + a) * fz) * (f1 if 0 <= y_ <= top[1] else f0)
+            slope[2, i] = t * (hi - lo) * (f1 if 0 <= z_ <= top[2] else f0)
+        for axis in range(3):
+            g0 = g1 = g2 = g3 = 0.0
+            for i in range(n):
+                s = float(slope[axis, i])
+                g0 += s * pts[0, start + i]
+                g1 += s * pts[1, start + i]
+                g2 += s * pts[2, start + i]
+                g3 += s
+            g[axis, 0] += g0
+            g[axis, 1] += g1
+            g[axis, 2] += g2
+            g[axis, 3] += g3
+        start += n
+
+
+@njit(parallel=True, cache=True)
+def _blok_sums_kernel(src, dims, mats, pts, w, wb, ptr, out):
+    nblok = ptr.size - 1
+    for k in prange(mats.shape[0] * nblok):
+        t, b = k // nblok, k % nblok
+        pos, cell = np.empty((3, _PTS), np.float32), np.empty(_PTS, np.int32)
+        frac = np.empty((4, _PTS), np.float32)
+        out[t, b, 0], out[t, b, 1], out[t, b, 2] = _affine_blok_sums(
+            src, dims, mats[t], pts, w, wb, ptr[b], ptr[b + 1], pos, cell, frac
+        )
+
+
+@njit(parallel=True, cache=True)
+def _blok_pull_kernel(src, dims, mats, pts, w, wb, ptr, pull, out):
+    nblok = ptr.size - 1
+    for k in prange(mats.shape[0] * nblok):
+        t, b = k // nblok, k % nblok
+        pos, cell = np.empty((3, _PTS), np.float32), np.empty(_PTS, np.int32)
+        frac, slope = np.empty((4, _PTS), np.float32), np.empty((3, _PTS), np.float32)
+        _affine_blok_pull(
+            src, dims, mats[t], pts, w, wb, ptr[b], ptr[b + 1], pull[t, b],
+            pos, cell, frac, slope, out[t, b],
+        )  # fmt: skip
+
+
+def _blok_args(source: Tensor, matrices: Tensor, points: np.ndarray, *rest):
+    nz, ny, nx = source.shape
+    flat = np.ascontiguousarray(source.detach().numpy()).reshape(-1)
+    mats = np.ascontiguousarray(matrices.detach().numpy(), dtype=np.float32)
+    return flat, (nx, ny, nz), mats, points, *rest
+
+
+def blok_sums_cpu(source, matrices, points, w, wx, bin_ptr) -> Tensor:
+    """:func:`.blok_triton.blok_sums_cuda` on the CPU, in float64 and not shifted. ``points``
+    is (3, M); every axis of ``source`` at least 2 long."""
+    out = np.empty((matrices.shape[0], bin_ptr.size - 1, 3))
+    _with_threads(_blok_sums_kernel, *_blok_args(source, matrices, points, w, wx, bin_ptr), out)
+    return torch.from_numpy(out)
+
+
+def blok_pull_cpu(source, matrices, points, w, wx, bin_ptr, pull: Tensor) -> Tensor:
+    """:func:`.blok_triton.blok_pull_cuda` on the CPU."""
+    out = np.zeros((matrices.shape[0], bin_ptr.size - 1, 3, 4))
+    p = pull.detach().contiguous().numpy()
+    _with_threads(_blok_pull_kernel, *_blok_args(source, matrices, points, w, wx, bin_ptr), p, out)
+    return torch.from_numpy(out.sum(axis=1))
+
+
 @njit(parallel=True, cache=True)
 def _affine_sample_local_pearson_batch_kernel(
     src,

@@ -35,6 +35,8 @@ fraction of voxels.
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -434,6 +436,13 @@ class BatchedLocalPearsonBase:
     cpu_csr: tuple | None = None
     mps_padded: tuple | None = None
 
+    @functools.cached_property
+    def on_host(self) -> BatchedLocalPearsonBase:
+        """The per-blok tensors :func:`_score_blok_sums` reads, on the CPU."""
+        names = ("weight_sum", "weight_sum_safe", "weighted_base_sum", "base_variance", "count")
+        host = {n: getattr(self, n).cpu() for n in (*names, "score_weight")}
+        return dataclasses.replace(self, **host)
+
 
 def _segment_sum(vals: Tensor, lengths: Tensor) -> Tensor:
     """Sums of consecutive runs of ``lengths`` along the last axis of ``vals``."""
@@ -646,27 +655,77 @@ def local_pearson_value_batched_prepared(
     return _score_blok_sums(prepared, swy, swyy, swxy, ppow)
 
 
-def metal_blok_points(prepared: BatchedLocalPearsonBase, points_xyz: Tensor) -> tuple:
-    """The match points sorted by blok, for :func:`affine_local_pearson_metal`."""
+def fused_blok_kernels(volume: Tensor):
+    """``(sums, pull)`` for ``volume``'s device: the one-pass sample-and-sum kernel and its
+    gradient over the matrices (None on Metal, which has only the first), or None."""
+    if volume.dtype != torch.float32:
+        return None
+    if volume.device.type == "mps":
+        from ..metal_kernels import blok_sums_metal
+
+        return blok_sums_metal, None
+    if volume.device.type == "cuda":
+        try:
+            from .blok_triton import blok_pull_cuda, blok_sums_cuda
+        except ImportError:  # Triton is optional
+            return None
+        return blok_sums_cuda, blok_pull_cuda
+    if volume.device.type == "cpu" and min(volume.shape) >= 2:
+        from .numba_kernels import blok_pull_cpu, blok_sums_cpu
+
+        return blok_sums_cpu, blok_pull_cpu
+    return None
+
+
+def sorted_blok_points(prepared: BatchedLocalPearsonBase, points_xyz: Tensor) -> tuple:
+    """The match points sorted by blok, for :func:`affine_local_pearson_fused`."""
+    if prepared.cpu_csr is not None:
+        gather, w, wx, ptr = prepared.cpu_csr[:4]
+        return points_xyz.detach().to(torch.float32).numpy()[gather].T.copy(), w, wx, ptr
     lengths = prepared.count.to(torch.int32)  # before the cumsum: float32 ends at 2**24
     ptr = torch.cat([lengths.new_zeros(1), lengths.cumsum(0).to(torch.int32)])
     pts = points_xyz.to(torch.float32)[prepared.gather].contiguous()
     return pts, prepared.weight, prepared.weight * prepared.base, ptr
 
 
-def affine_local_pearson_metal(
+class _BlokSums(torch.autograd.Function):
+    """A device's fused blok sums, differentiable in the matrices. The score needs only the
+    sums, so its gradient takes one more pass over the points and no stored samples."""
+
+    @staticmethod
+    def forward(ctx, matrices, source, points, sums, pull):
+        ctx.held = matrices.detach(), source, points, pull
+        return sums(source, matrices.detach(), *points)
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        matrices, source, points, pull = ctx.held
+        rows = pull(source, matrices, *points, grad_outputs[0]).to(matrices.dtype)
+        return torch.nn.functional.pad(rows, (0, 0, 0, 1)), None, None, None, None
+
+
+# Sums small enough to score on the CPU: ~25 elementwise steps (and as many back) are each a
+# launch on the device, against one short copy.
+_HOST_SCORE_MAX = 300_000
+
+
+def affine_local_pearson_fused(
     prepared: BatchedLocalPearsonBase,
     source: Tensor,
     matrices: Tensor,
-    metal_points: tuple,
+    blok_points: tuple,
     ppow: float = 1.0,
 ) -> Tensor:
     """Sample ``source`` at the match points under ``(B, 4, 4)`` candidates and score each,
-    in one Metal pass: no ``(B, M)`` samples, no padding (~6x over torch at a CMA-ES
-    generation's 68 candidates x 600k points). Trilinear, no autograd."""
-    from ..metal_kernels import blok_sums_metal
-
-    sums = blok_sums_metal(source, matrices, *metal_points)
+    in one pass on the device: no ``(B, M)`` samples. A CMA-ES generation of 68 candidates x
+    1.2M points takes 2.6 ms on CUDA, 28 through torch; ~6x on Metal. Trilinear;
+    differentiable in ``matrices`` but not on Metal."""
+    kernels = fused_blok_kernels(source)
+    assert kernels is not None
+    sums = _BlokSums.apply(matrices, source, blok_points, *kernels)
+    if sums.device.type != "cpu" and sums.numel() <= _HOST_SCORE_MAX:
+        val = _score_blok_sums(prepared.on_host, *sums.cpu().unbind(-1), ppow)
+        return val.to(sums.device)
     return _score_blok_sums(prepared, sums[..., 0], sums[..., 1], sums[..., 2], ppow)
 
 

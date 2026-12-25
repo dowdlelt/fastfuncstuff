@@ -56,8 +56,8 @@ def test_blok_scores_match_float64(shape):
         sample_affine_at_points_batched(source.double(), mats.double(), pts.double()),
     )
     prep = cb.prepare_local_pearson_batched(base.reshape(-1).to(MPS), weight.to(MPS), bloks)
-    points = cb.metal_blok_points(prep, pts.to(MPS))
-    got = cb.affine_local_pearson_metal(prep, source.to(MPS), mats.to(MPS), points)
+    points = cb.sorted_blok_points(prep, pts.to(MPS))
+    got = cb.affine_local_pearson_fused(prep, source.to(MPS), mats.to(MPS), points)
     assert want.abs().max() > 0.3 and want[-1] == 0
     torch.testing.assert_close(got.cpu().double(), want, rtol=0, atol=2e-3)
 

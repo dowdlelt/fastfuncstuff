@@ -2984,3 +2984,17 @@ def test_a_thin_base_slab_is_searched_over_the_whole_source(cost):
     assert st.search_shape == (40, 24, 24)
     assert st.bounds[2, 1] == pytest.approx(0.321 * 39)
     assert st.bounds[1, 1] == pytest.approx(0.321 * (st.base_opt.shape[1] - 1))
+
+
+def test_our_adam_takes_torchs_steps():
+    from fastfuncstuff.processing.allineate import _Adam
+
+    x = torch.randn(4, 12, generator=torch.Generator().manual_seed(0))
+    a, b = x.clone().requires_grad_(), x.clone().requires_grad_()
+    ours, theirs = _Adam(a, 0.03), torch.optim.Adam([b], lr=0.03)
+    for _ in range(30):
+        for p, opt in ((a, ours), (b, theirs)):
+            opt.zero_grad()
+            ((p**2).sum() + torch.cos(3 * p).sum()).backward()
+            opt.step()
+    torch.testing.assert_close(a, b, rtol=1e-6, atol=1e-6)
