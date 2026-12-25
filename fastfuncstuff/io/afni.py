@@ -1524,17 +1524,18 @@ def from_voxel_major(
     mask_flat: np.ndarray | None = None,
     n_threads: int | None = None,
 ) -> np.ndarray:
-    """Inverse of :func:`to_voxel_major`: ``(n_voxels, t)`` to a 4D volume in file order.
+    """Inverse of :func:`to_voxel_major`: ``(n_voxels, t)`` to a 4D volume to save.
 
     With ``mask_flat`` the rows are the in-mask voxels (boolean C-order mask or
     integer index, as the loader takes it) and everything else is 0. The
     result is F-contiguous, so ``save_nifti`` writes it without a reorder; the
     usual route (scatter into a C-order volume, then reorder for the write)
     costs two full passes over the grid where this is one over the mask.
+    Without a mask it is ``data`` itself, reshaped: ``save_nifti`` turns that as it writes.
     """
     nt = data.shape[1]
     if mask_flat is None:
-        return _to_file_order(np.asarray(data).reshape(*shape3d, nt), n_threads)
+        return np.asarray(data, dtype=np.float32).reshape(*shape3d, nt)
     if n_threads is None:
         n_cpu, _ = resolve_cpu_threads()
         n_threads = max(1, min(8, n_cpu))
@@ -3954,15 +3955,42 @@ class _StreamWriter(_ChunkedFileWriter):
         return self._pos
 
 
+def _file_order_blocks(data: np.ndarray, block_bytes: int = 256 * 2**20):
+    """``data``'s voxels in file (x-fastest) order, as 1-D blocks of about ``block_bytes``.
+
+    Reordering a C-order volume whole held a second copy of it through every write; a
+    block at a time costs the same work, and the compressor starts on the first block
+    while the next is being turned.
+    """
+    if data.flags["F_CONTIGUOUS"]:
+        yield data.ravel(order="F")
+        return
+    # Walk in from the slowest axis until one step along it fits in a block.
+    axis = data.ndim - 1
+    step = data.nbytes // max(1, data.shape[axis])
+    while axis > 0 and step > block_bytes:
+        axis -= 1
+        step //= max(1, data.shape[axis])
+    n = max(1, block_bytes // max(1, step))
+    for slower in np.ndindex(*data.shape[:axis:-1]):  # slowest axis outermost
+        part = data[(..., *slower[::-1])]
+        for lo in range(0, part.shape[axis], n):
+            src = part[..., lo : lo + n]
+            out = np.empty(src.shape, dtype=data.dtype, order="F")
+            fill_layout(out, src)
+            yield out.ravel(order="F")
+
+
 def _write_nifti_without_copying(img, fileobj) -> bool:
     """Write ``img`` as nibabel would, but hand it the voxels' own memory. False if unsafe.
 
     nibabel writes each slice along the last axis with ``slice.tobytes()``. For a
     (160, 160, 114, 100, 3) warp that is three 1.2 GB allocations and copies, and 2.1 s of
-    a 4.4 s write, to produce bytes the array already holds in that order. Only an
-    F-contiguous array stored as its own dtype with no scaling qualifies; anything else
-    returns False before touching ``fileobj``, and nibabel writes it. The header still
-    comes from nibabel, and ``TestZeroCopyWrites`` holds the output to ``nib.save``'s bytes.
+    a 4.4 s write, to produce bytes the array already holds in that order. An array in
+    another order is turned a block at a time (:func:`_file_order_blocks`). Only one
+    stored as its own dtype with no scaling qualifies; anything else returns False before
+    touching ``fileobj``, and nibabel writes it. The header still comes from nibabel, and
+    ``TestZeroCopyWrites`` holds the output to ``nib.save``'s bytes.
     """
     from nibabel.arraywriters import get_slope_inter, make_array_writer
     from nibabel.volumeutils import seek_tell
@@ -3972,7 +4000,7 @@ def _write_nifti_without_copying(img, fileobj) -> bool:
     if (
         getattr(img, "_dtype_alias", None) is not None
         or not isinstance(data, np.ndarray)
-        or not data.flags["F_CONTIGUOUS"]
+        or data.ndim < 1
         or data.dtype.kind not in "fiu"
         or data.dtype != img.get_data_dtype()
     ):
@@ -3993,10 +4021,19 @@ def _write_nifti_without_copying(img, fileobj) -> bool:
     hdr.set_slope_inter(slope, inter)
     hdr.write_to(fileobj)
     seek_tell(fileobj, hdr.get_data_offset(), write0=True)
-    # An F-contiguous array ravels in F order to a view, and memoryview can only cast a
-    # view that is contiguous in C order, which one dimension always is.
-    fileobj.write(data.ravel(order="F"))
+    # One-dimensional blocks: memoryview can only cast a view contiguous in C order.
+    for block in _file_order_blocks(data):
+        fileobj.write(block)
     return True
+
+
+def _in_file_order(img):
+    """``img`` holding its voxels in file order, for the writes nibabel does itself: from
+    any other layout it makes one single-threaded strided pass."""
+    data = img.dataobj
+    if not isinstance(data, np.ndarray) or data.flags["F_CONTIGUOUS"]:
+        return img
+    return type(img)(_to_file_order(data), img.affine, header=img.header)
 
 
 def _write_image_to_stream(img, sink, name: str) -> None:
@@ -4005,6 +4042,7 @@ def _write_image_to_stream(img, sink, name: str) -> None:
 
     wrapped = _StreamWriter(sink)
     if not _write_nifti_without_copying(img, wrapped):
+        img = _in_file_order(img)
         img.to_file_map({k: FileHolder(filename=name, fileobj=wrapped) for k in img.file_map})
 
 
@@ -4085,6 +4123,7 @@ def _nib_save_chunked(img, path: str) -> None:
     with open(path, "w+b") as raw:
         wrapped = _ChunkedFileWriter(raw)
         if not _write_nifti_without_copying(img, wrapped):
+            img = _in_file_order(img)
             img.to_file_map({k: FileHolder(filename=path, fileobj=wrapped) for k in img.file_map})
 
 
@@ -4306,7 +4345,7 @@ def _finish_nifti_write(cls, data, affine, header, scode, qcode, tr, output_path
     """Build the image from a prepared header and write it: save_nifti's second half."""
     import nibabel as nib
 
-    img = cls(_to_file_order(data), affine, header=header)
+    img = cls(data, affine, header=header)
 
     # Write BOTH forms from the affine we were handed. nibabel only touches the
     # s/qform when the affine differs from the header's best affine -- and when
@@ -4348,7 +4387,7 @@ def _finish_nifti_write(cls, data, affine, header, scode, qcode, tr, output_path
             _nib_save_chunked(img, out_str)
         else:
             # .nii.gz with neither ISA-L nor pigz: nibabel's gzip stream chunks internally.
-            nib.save(img, str(out))
+            nib.save(_in_file_order(img), str(out))
 
     # Big writes can otherwise look wedged. This goes through the SAME spinner every
     # other write in the toolbox uses, so one run does not print three flavours of "I

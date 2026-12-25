@@ -143,6 +143,15 @@ def _single_echo_mask(mag_mean: np.ndarray, dilation: int, device: torch.device)
     return m.cpu().numpy().transpose(2, 1, 0).copy()
 
 
+def warpkit_core():
+    """warpkit's compiled module: ``_core`` since 2.0, ``warpkit_cpp`` before (all Python 3.11 can get)."""
+    try:
+        from warpkit import _core as core
+    except ImportError:
+        from warpkit import warpkit_cpp as core
+    return core
+
+
 def _romeo_volume(
     phase: np.ndarray, mag: np.ndarray, tes: np.ndarray, se_mask: np.ndarray | None, dilation: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -166,10 +175,8 @@ def _romeo_volume(
         offset = np.angle(np.exp(1j * (phase[..., 0] - u[..., 0]))).astype(np.float32)
         offset[mask == 0] = 0
         return u.astype(np.float32), mask.astype(np.int8), offset
-    from warpkit.warpkit_cpp import romeo_unwrap3d
-
     assert se_mask is not None
-    u = romeo_unwrap3d(
+    u = warpkit_core().romeo_unwrap3d(
         phase=np.ascontiguousarray(phase[..., 0], np.float32),
         weights="romeo",
         mag=np.ascontiguousarray(mag[..., 0], np.float32),
@@ -193,14 +200,12 @@ def romeo_voxel_quality(
     dephasing, partial volume or a steep field leave it incoherent -- exactly where a
     phase gradient cannot be trusted to say how the phase moves when the tissue does.
     """
-    from warpkit.warpkit_cpp import romeo_voxelquality
-
     if len(mags) < 2:
         raise ValueError("ROMEO's voxel quality needs 2+ echoes.")
     mag = np.stack([np.asarray(m, np.float32).mean(axis=3) for m in mags], axis=3)
     ph = np.stack([np.asarray(p, np.float32).mean(axis=3) for p in phases_rad], axis=3)
     ph = np.angle(np.exp(1j * ph)).astype(np.float32)
-    q = romeo_voxelquality(
+    q = warpkit_core().romeo_voxelquality(
         np.ascontiguousarray(ph), np.asarray(tes, np.float32), np.ascontiguousarray(mag)
     )
     return np.clip(np.nan_to_num(np.asarray(q, np.float32)), 0.0, 1.0)

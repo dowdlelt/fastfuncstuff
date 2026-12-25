@@ -3283,20 +3283,13 @@ def _save_volume_4d(
     nifti_header: object | None = None,
 ):
     """Helper to save a 2D tensor (n_voxels, n_volumes) as a 4D NIfTI volume."""
-    from fastfuncstuff.io.afni import save_nifti
+    from fastfuncstuff.io.afni import from_voxel_major, save_nifti
 
     data_np = data.cpu().numpy()  # (n_voxels, n_volumes)
-    n_volumes = data_np.shape[1]
 
     if volume_shape is not None:
-        if voxel_mask is not None:
-            # Unmask data: create (x, y, z, n_volumes) array
-            mask_np = voxel_mask.cpu().numpy()
-            full_volume = np.zeros((np.prod(volume_shape), n_volumes), dtype=np.float32)
-            full_volume[mask_np, :] = data_np
-            volume_data = full_volume.reshape((*volume_shape, n_volumes))
-        else:
-            volume_data = data_np.reshape((*volume_shape, n_volumes))
+        mask_np = None if voxel_mask is None else voxel_mask.cpu().numpy()
+        volume_data = from_voxel_major(data_np, volume_shape, mask_np)
     else:
         # Save as 2D (voxels x volumes)
         volume_data = data_np
@@ -3305,7 +3298,10 @@ def _save_volume_4d(
         affine = np.eye(4)
 
     save_nifti(
-        volume_data.astype(np.float32), output_path=filepath, affine=affine, header=nifti_header
+        volume_data.astype(np.float32, copy=False),
+        output_path=filepath,
+        affine=affine,
+        header=nifti_header,
     )
 
 

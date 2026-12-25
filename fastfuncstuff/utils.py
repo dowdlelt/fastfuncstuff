@@ -1566,7 +1566,7 @@ def gaussian_blur_3d(
     """
     from tqdm import tqdm
 
-    from fastfuncstuff.memory import get_available_memory
+    from fastfuncstuff.memory import cap_cpu_batch, get_available_memory
 
     if device is None:
         device = get_device()
@@ -1620,6 +1620,8 @@ def gaussian_blur_3d(
     slab_bytes = data.nbytes // max(n_cut, 1)
     # The slab on the device plus the two arrays each axis pass ping-pongs.
     chunk = max(1, min(n_cut, get_available_memory(device) // max(3 * slab_bytes, 1) - 2 * halo))
+    # A halo is work done twice, so a slab stays well over its width.
+    chunk = max(cap_cpu_batch(chunk, 3 * slab_bytes, device), min(chunk, 16 * halo))
     starts = range(0, n_cut, chunk)
     for a0 in tqdm(
         starts, desc="  Blurring", unit="block", leave=True, disable=not verbose or len(starts) < 2

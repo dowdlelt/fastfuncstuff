@@ -955,18 +955,22 @@ def test_configure_numpy_hugepages_applies_decision(monkeypatch, capsys):
     assert calls == []
 
 
-def test_nordic_host_batch_fits_long_runs_into_the_ram_budget():
+def test_nordic_host_batch_fits_long_runs_into_the_ram_budget(monkeypatch):
     """A 1766-frame run on CPU took >60 GB under FFS_MAX_RAM_GB=6 (EPYC 12-05): the
     batch must shrink until the itemized footprint fits the host budget."""
     from fastfuncstuff.memory import estimate_nordic_llr_memory, nordic_llr_host_batch
 
+    small = (64, 64, 30, 200)
+    capped, _ = nordic_llr_host_batch(small, (11, 11, 11), 512, 8, 64 * 1024**3)
+    assert capped * 11**3 * 200 * 8 <= memory_module.CPU_BATCH_BYTES < 512 * 11**3 * 200 * 8
+    monkeypatch.setattr(memory_module, "CPU_BATCH_BYTES", 1 << 60)  # memory alone from here
     shape, kernel, gb = (96, 96, 28, 1766), (27, 27, 27), 1024**3
     b, fits = nordic_llr_host_batch(shape, kernel, 512, 8, 12 * gb)
     assert fits and 1 <= b < 512
     assert estimate_nordic_llr_memory(shape, kernel, b, 8)["total"] <= 12 * gb
     assert estimate_nordic_llr_memory(shape, kernel, b + 1, 8)["total"] > 12 * gb
     assert nordic_llr_host_batch(shape, kernel, 512, 8, 4 * gb) == (1, False)
-    small = (64, 64, 30, 200)  # a short run fits untouched
+    # a short run fits untouched
     assert nordic_llr_host_batch(small, (11, 11, 11), 512, 8, 64 * gb) == (512, True)
 
 
@@ -1075,3 +1079,15 @@ def test_nordic_plan_covers_the_rebuild_of_long_runs():
     copies = nordic_rebuild_patches(m, n, 8) * 2.5 * m * n * 8
     assert plan["fits"] and held + copies <= 11.93 * gb
     assert b > 12  # and more of them than when a whole batch was rebuilt at once
+
+
+def test_motion_batches_keep_every_thread_busy_without_holding_the_run(monkeypatch):
+    """Two volumes a thread left cores idle at the end of each estimation batch; the whole
+    run at once held it five times over."""
+    from fastfuncstuff.memory import compute_moco_resample_batch_size
+
+    monkeypatch.setattr(memory_module, "CPU_BATCH_BYTES", 1)  # the per-thread floor alone
+    threads = torch.get_num_threads()
+    size = (30, 64, 64, 1000, torch.device("cpu"))
+    assert compute_moco_resample_batch_size(*size) == 2 * threads
+    assert compute_moco_resample_batch_size(*size, per_thread=16) == 16 * threads

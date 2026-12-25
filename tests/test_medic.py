@@ -582,6 +582,41 @@ def test_medic_warp_extra_components_survive_both_formats(tmp_path):
         assert np.abs(got[..., 0]).max() < 1e-6, (as_5d, "unwritten axis polluted")
 
 
+def test_medic_fieldmaps_warpkit_recovers_field(capsys):
+    """The default route, progress bars on: they hook a warpkit internal whose arguments changed in 2.0."""
+    import pytest
+
+    pytest.importorskip("warpkit")
+    from fastfuncstuff.processing.medic import medic_fieldmaps
+    from tests.test_phase_unwrap import _scene
+
+    ph, mag, field, head, _blob = _scene([5.0, 12.0, 19.0])
+    res = medic_fieldmaps(
+        phase=ph / np.pi * 4096,
+        mag=mag,
+        tes=[5.0, 12.0, 19.0],
+        affine=np.diag([2.0, 2.0, 2.0, 1.0]),
+        total_readout_time=0.03,
+        pe_dir="j",
+        device=torch.device("cpu"),
+        verbose=True,
+    )
+    core = head & (res.masks[..., 0].numpy() == 2)
+    assert np.mean(np.abs(res.field_native.numpy() - field)[core] < 5.0) > 0.98
+    bars = capsys.readouterr().err
+    assert all(stage in bars for stage in ("ROMEO unwrap", "temporal consistency", "field map"))
+
+
+def test_cli_refuses_echoes_out_of_order(capsys):
+    """ds006926: echoes given as 3, 1, 2 moved the field by up to 147 Hz without a word."""
+    from fastfuncstuff.cli.medic import main
+
+    files = ["-magnitude", "a.nii", "b.nii", "-phase", "c.nii", "d.nii"]
+    rest = ["-total_readout_time", "0.03", "-pe_dir", "j", "-prefix", "x"]
+    assert main([*files, "-tes", "34", "17", *rest]) == 1
+    assert "shortest first" in capsys.readouterr().err
+
+
 def test_medic_fieldmaps_gpu_unwrap_recovers_field():
     """-unwrap gpu: anchored unwrap + SVD denoising end to end (on the CPU here)."""
     import pytest

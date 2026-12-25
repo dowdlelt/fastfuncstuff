@@ -973,12 +973,27 @@ class TestZeroCopyWrites:
         nib.save(nib.Nifti1Image(data, np.eye(4)), str(plain))
         assert fast == plain.read_bytes()
 
-    def test_a_c_order_array_is_left_to_nibabel(self, tmp_path):
-        """A C-order array in memory is not in file order: raw bytes would scramble it."""
-        data = np.arange(120, dtype=np.float32).reshape(4, 5, 6)
+    @pytest.mark.parametrize("shape", [(4, 5, 6), (4, 5, 6, 7), (4, 5, 6, 2, 3), (4, 5, 1, 6)])
+    @pytest.mark.parametrize("block_bytes", [1, 100, 1000, 10**9])
+    def test_other_layouts_are_turned_a_block_at_a_time(self, shape, block_bytes):
+        """However small the block, C-order and strided arrays come out in file order."""
+        from fastfuncstuff.io.afni import _file_order_blocks
+
+        c = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+        strided = np.repeat(c, 2, axis=1)[:, ::2]
+        for data in (c, strided, np.moveaxis(c, 0, -1)):
+            blocks = list(_file_order_blocks(data, block_bytes))
+            np.testing.assert_array_equal(np.concatenate(blocks), data.ravel(order="F"))
+            row = data.itemsize * data.shape[0]
+            assert max(b.nbytes for b in blocks) <= max(block_bytes, row)
+
+    def test_a_c_order_array_matches_nib_save(self, tmp_path):
+        data = np.arange(840, dtype=np.float32).reshape(4, 5, 6, 7)
         assert not data.flags["F_CONTIGUOUS"]
         taken, fast = self._write(nib.Nifti1Image(data, np.eye(4)), tmp_path)
-        assert not taken and fast == b""
+        plain = tmp_path / "plain.nii"
+        nib.save(nib.Nifti1Image(data, np.eye(4)), str(plain))
+        assert taken and fast == plain.read_bytes()
 
     def test_a_dtype_change_is_left_to_nibabel(self, tmp_path):
         """float32 stored as int16 needs nibabel's scaling, and raw bytes would be garbage."""

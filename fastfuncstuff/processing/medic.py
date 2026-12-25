@@ -22,6 +22,7 @@ Design notes live in the wiki: ``concepts/MEDIC.md``.
 
 from __future__ import annotations
 
+import inspect
 import time
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -62,10 +63,10 @@ def rescale_phase_to_radians(data: np.ndarray, lo: float, hi: float) -> np.ndarr
 
 
 # ----------------------------------------------------------------------------
-# Estimation: delegated to warpkit (their C++ ROMEO unwrap + field map)
+# Estimation: delegated to warpkit (their ROMEO unwrap + field map)
 # ----------------------------------------------------------------------------
 def warpkit_available() -> bool:
-    """True if the warpkit package (with its compiled C++ ROMEO) is importable."""
+    """True if the warpkit package (with its compiled ROMEO) is importable."""
     import importlib.util
 
     return importlib.util.find_spec("warpkit") is not None
@@ -158,8 +159,10 @@ def unwrapped_phase_to_field_hz(unwrapped_rad: Tensor, tes_ms: Sequence[float]) 
 # pipeline, so we temporarily wrap that symbol to drive a tqdm bar per stage.
 _WARPKIT_STAGE_DESC = {
     "unwrap_phase": "ROMEO unwrap",
-    "check_temporal_consistency_corr": "temporal consistency",
+    "check_temporal_consistency_corr": "temporal consistency",  # to 1.4
+    "check_frame": "temporal consistency",
     "compute_field_map": "field map",
+    "fit_frame": "field map",
 }
 
 
@@ -174,8 +177,14 @@ def _warpkit_progress(n_frames: int, *, enabled: bool):
 
     orig = _wku.run_executor
 
-    def run_executor_with_bar(ncpus, type, fn, iterator, initializer=None, post_fn=None):
-        desc = _WARPKIT_STAGE_DESC.get(getattr(fn, "__name__", ""), "warpkit")
+    signature = inspect.signature(orig)
+
+    def run_executor_with_bar(*args, **kwargs):
+        # bound by name: warpkit has changed this internal function's arguments before (2.0)
+        call = signature.bind(*args, **kwargs)
+        post_fn = call.arguments.get("post_fn")
+        name = getattr(call.arguments.get("fn"), "__name__", "")
+        desc = _WARPKIT_STAGE_DESC.get(name, "warpkit")
         bar = tqdm(total=n_frames, desc=f"    {desc}", unit="frame", leave=True)
 
         def wrapped_post(idx, result):
@@ -184,7 +193,8 @@ def _warpkit_progress(n_frames: int, *, enabled: bool):
             bar.update(1)
 
         try:
-            orig(ncpus, type, fn, iterator, initializer=initializer, post_fn=wrapped_post)
+            call.arguments["post_fn"] = wrapped_post
+            orig(*call.args, **call.kwargs)
         finally:
             bar.close()
 

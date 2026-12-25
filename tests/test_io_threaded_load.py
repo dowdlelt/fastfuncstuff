@@ -228,8 +228,12 @@ def test_from_voxel_major_inverts_the_masked_gather(masked):
     expected = arr.copy()
     if mask is not None:
         expected[~mask.reshape(arr.shape[:3])] = 0
-    assert got.flags["F_CONTIGUOUS"]
+    if masked:
+        assert got.flags["F_CONTIGUOUS"]
+    else:  # the caller's own rows: a run saved whole is not held twice
+        assert np.shares_memory(got, rows)
     assert np.array_equal(got, expected)
+    assert from_voxel_major(rows.astype(np.float64), arr.shape[:3], mask).dtype == np.float32
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

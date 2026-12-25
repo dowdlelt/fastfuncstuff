@@ -17,10 +17,10 @@ Two input options (give exactly one):
 
   -displacement_map FILE warpkit displacement map (mm, undistorted space, 4D
                          scalar along the PE axis). More direct (reuses
-                         warpkit's ITK inversion) but carries warpkit's
-                         DICOM/ITK sign conventions — verify on your data and
-                         add -flip if the warp doubles distortion instead of
-                         removing it.
+                         warpkit's inversion) but its sign depends on the warpkit
+                         that wrote it: 1.4.1 reversed it for PE along i and j,
+                         and the file does not say. Add -flip if the warp doubles
+                         the distortion instead of removing it.
 
 EXAMPLE
   ffs_util_convert_medic -fieldmap sub_medic_fieldmap_native.nii.gz \\
@@ -63,7 +63,8 @@ def create_parser() -> argparse.ArgumentParser:
         "-displacement-map",
         dest="displacement_map",
         metavar="FILE",
-        help="warpkit displacement map (mm, undistorted, 4D scalar along PE).",
+        help="warpkit displacement map (mm, undistorted, 4D scalar along PE). Its sign "
+        "changed in warpkit 1.4.1 and the file does not record it: prefer -fieldmap.",
     )
 
     req = parser.add_argument_group("Required")
@@ -199,8 +200,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.displacement_map:
             print(
-                "NOTE: verify the sign on your data (apply + check it REMOVES "
-                "distortion). If it doubles distortion, re-run with -flip."
+                "NOTE: warpkit 1.4.1 reversed the sign of these maps and the file does not "
+                "say which version wrote it. Check that the warp REMOVES distortion; if it "
+                "doubles it, re-run with -flip, or use -fieldmap, which has no such doubt."
             )
     return 0
 

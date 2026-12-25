@@ -1287,14 +1287,13 @@ def _voxels_to_4d_volume(data_2d, volume_shape, voxel_mask) -> np.ndarray:
     flattening used by the fitter. Shared by -Rfitts / -Rerrts / -Oerrts so the
     no-mask case can't fall through to a 2D array (which nibabel rejects).
     """
-    arr = np.ascontiguousarray(data_2d)
-    n_time = arr.shape[1]
-    vol = np.zeros((*volume_shape, n_time), dtype=np.float32)
-    if voxel_mask is not None:
-        vol[np.asarray(voxel_mask).reshape(volume_shape)] = arr
-    else:
-        vol[...] = arr.reshape(*volume_shape, n_time)
-    return vol
+    from fastfuncstuff.io.afni import from_voxel_major
+
+    mask = None if voxel_mask is None else np.asarray(voxel_mask).reshape(-1)
+    arr = np.asarray(data_2d)
+    if mask is None:
+        arr = arr.astype(np.float32, copy=False)
+    return from_voxel_major(arr, volume_shape, mask)
 
 
 def _resolve_xval_prefix(args) -> str:

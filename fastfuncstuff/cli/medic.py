@@ -629,6 +629,10 @@ def main(argv: list[str] | None = None) -> int:
     if len(tes) != len(args.magnitude):
         print(f"ERROR: {len(tes)} echo times but {len(args.magnitude)} echoes.", file=sys.stderr)
         return 1
+    # out of order the field is wrong by up to 150 Hz, and nothing says so
+    if not args.fieldmap and any(np.diff(tes) <= 0):
+        print("ERROR: list the echoes shortest first, in every option.", file=sys.stderr)
+        return 1
     if pe_dir not in PE_AXIS_MAP:
         print(f"ERROR: phase-encoding dir must be one of {sorted(PE_AXIS_MAP)}", file=sys.stderr)
         return 1

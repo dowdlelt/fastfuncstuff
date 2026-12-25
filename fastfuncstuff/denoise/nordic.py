@@ -255,7 +255,11 @@ def _phase_to_radians(phase_raw: np.ndarray) -> np.ndarray:
     if range_norm <= 0:
         return np.zeros_like(phase_raw, dtype=np.float32)
     range_center = (phase_max + phase_min) / range_norm * 0.5
-    return (phase_raw.astype(np.float32) / range_norm - range_center) * (2.0 * np.pi)
+    out = phase_raw.astype(np.float32)
+    out /= range_norm  # in place: the one-line form holds two spare copies of the series
+    out -= range_center
+    out *= 2.0 * np.pi
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2273,16 +2277,18 @@ def _prepare_echo(
     # seconds at startup. `copy=False` on both: get_fdata already returns float32 here,
     # and .astype() copies by default, so this was a spare gigabyte apiece.
     with spinner(f"Reading {Path(magnitude_file).name}"):
-        mag_img = load_nifti(magnitude_file)
-        mag_np = np.abs(mag_img.get_fdata(dtype=np.float32)).astype(np.float32, copy=False)
+        # caching="unchanged": the image object would keep a copy of its own.
+        mag_np = load_nifti(magnitude_file).get_fdata(dtype=np.float32, caching="unchanged")
+        if mag_np.min() < 0:
+            mag_np = np.abs(mag_np)
 
     phase_np: np.ndarray | None = None
     phase_in_used = phase_file is not None and not cfg.magnitude_only
     if phase_in_used:
         with spinner(f"Reading {Path(phase_file).name}"):
-            phase_img = load_nifti(phase_file)
-            phase_raw = phase_img.get_fdata(dtype=np.float32).astype(np.float32, copy=False)
-            phase_np = _phase_to_radians(phase_raw)
+            phase_np = _phase_to_radians(
+                load_nifti(phase_file).get_fdata(dtype=np.float32, caching="unchanged")
+            )
 
     is_complex = not cfg.magnitude_only and phase_np is not None
 
@@ -2302,6 +2308,7 @@ def _prepare_echo(
         II = _complex_volume(mag_np, phase_np, absolute_scale, dev)
     else:
         II = _real_volume(mag_np, absolute_scale, dev)
+    del phase_np, tempvol
     nx, ny, nz, nt = II.shape
 
     # Trailing noise-only volumes calibrate the threshold but must not enter
@@ -2320,6 +2327,7 @@ def _prepare_echo(
     raw_temporal_mean = (
         mag_np[..., :nt_keep].mean(axis=-1).astype(np.float32) if cfg.add_mean else None
     )
+    del mag_np
 
     # Kernel sizes
     if cfg.kernel_size_pca is None:
