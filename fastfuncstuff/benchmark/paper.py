@@ -101,6 +101,9 @@ def load_all(root: Path) -> dict:
                 judged_brains=spec.judged_brains,
             )
             if len(df):
+                # Old timings stay only where that machine never reran the unit: drawn beside
+                # their reruns, November's 6-thread runs put ffs_formwarp at 4x and at 30x.
+                tim = R.newest_timings(tim)
                 out[name] = (spec, rescore.merge(root, name, df, runs), tim)
     return out
 
