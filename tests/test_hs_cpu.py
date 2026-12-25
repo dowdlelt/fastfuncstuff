@@ -1,12 +1,12 @@
-"""The CPU Horn-Schunck solve: same bytes however its tiles are cut, fast on faint tails."""
+"""The CPU Horn-Schunck solve: same bytes however its tiles are cut, quick on faint tails."""
 
-import subprocess
-import sys
-
+import numba
 import numpy as np
 import pytest
+import torch
 
-from fastfuncstuff.processing.hs_cpu import _sweep, _tiles
+from fastfuncstuff.processing.hs_cpu import _denormals_as_zero, _sweep, _tiles
+from fastfuncstuff.processing.numba_kernels import numba_threads
 
 
 @pytest.mark.parametrize("shape", [(1, 40, 20), (37, 41, 23), (20, 3, 17)])
@@ -26,14 +26,25 @@ def test_sweep_does_not_depend_on_the_tiles(shape):
         np.testing.assert_array_equal(out, whole, err_msg=str(cut))
 
 
-def test_tools_count_denormals_as_zero_on_every_thread():
-    """In a process of its own, because the setting stays. Workers that exist before it never
-    get it, so the results would follow the thread count."""
-    code = """
-import torch
-from fastfuncstuff.cli_utils import setup_device
-setup_device("cpu,3")
-x = torch.full((3_000_000,), 2e-39)
-assert torch.get_num_threads() == 3 and int((x * 0.5 != 0).sum()) == 0
-"""
-    subprocess.run([sys.executable, "-c", code], check=True)
+def test_denormals_are_zero_inside_the_solve_only():
+    """On every worker, also those that ran before, or the bytes would follow the thread
+    count; and not after it, where ``clamp_min(1e-40)`` has to stay above zero."""
+    faint = torch.full((3_000_000,), 2e-39).numpy()
+
+    def left():
+        out = np.ones_like(faint)
+        with numba_threads():
+            _halve(faint, out)
+        return int((out != 0).sum())
+
+    assert left() == faint.size
+    with _denormals_as_zero():
+        assert left() == 0
+    assert left() == faint.size
+    assert float(torch.zeros(1).clamp_min(1e-40)) > 0
+
+
+@numba.njit(parallel=True)
+def _halve(x, out):
+    for i in numba.prange(x.size):
+        out[i] = x[i] * np.float32(0.5)

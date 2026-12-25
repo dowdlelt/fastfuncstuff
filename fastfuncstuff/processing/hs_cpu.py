@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
 
@@ -145,6 +146,21 @@ def _by_component(flow, out):
                     out[a, k, j, i] = flow[k, j, a, i]
 
 
+@contextlib.contextmanager
+def _denormals_as_zero():
+    """Floats below 1.2e-38 count as zero in the compiled kernels called inside.
+
+    A flow smoothed again and again fades through them into the empty background, and Intel
+    cores spend ~150 cycles on each: 0.6% of the values doubled the time of a solve. Never for
+    a whole process: ``clamp_min(1e-40)``, a guard ``ffs_segment`` relies on, becomes 0."""
+    already = np.float32(1e-39) == 0
+    torch.set_flush_denormal(True)
+    try:
+        yield
+    finally:
+        torch.set_flush_denormal(bool(already))
+
+
 @functools.lru_cache(maxsize=64)
 def _tiles(nz: int, ny: int, threads: int) -> tuple[int, int]:
     """(strips of rows, blocks of slices) with the least work on the busiest thread. The
@@ -177,7 +193,7 @@ def flow_hs_cpu(
     coef = np.empty((nz, ny, 5, nx), dtype)
     flow, other = np.empty((nz, ny, 3, nx), dtype), np.empty((nz, ny, 3, nx), dtype)
     taps = kernel_1d.detach().to(warped.dtype).numpy()
-    with numba_threads():
+    with numba_threads(), _denormals_as_zero():
         _first_step(*volumes, dtype.type(alpha * alpha), coef, flow)
         cut = _tiles(nz, ny, numba.get_num_threads())
         for _ in range(n_iter - 1):
