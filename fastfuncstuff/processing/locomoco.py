@@ -1362,6 +1362,14 @@ def _zeros_like_view(x: torch.Tensor) -> torch.Tensor:
     return torch.zeros((), dtype=x.dtype, device=x.device).expand_as(x)
 
 
+def _untouched_zeros(*shape: int) -> torch.Tensor:
+    """Zeros whose memory is only taken once written: calloc, where ``torch.zeros`` fills.
+
+    A 1-D flow leaves one of its two in-plane components zero for the whole run.
+    """
+    return torch.from_numpy(np.zeros(shape, dtype=np.float32))
+
+
 @dataclass
 class LocomocoResult:
     """Per-frame residual-motion estimate and the outputs derived from it.
@@ -1819,8 +1827,8 @@ def _estimate_static(
                 f"-ref must be mean|median|max|first|first_mean|first_median|<index>, got '{ref_mode}'"
             ) from e
 
-    u_all = torch.zeros(nt, ns, hh, ww, dtype=torch.float32)
-    v_all = torch.zeros(nt, ns, hh, ww, dtype=torch.float32)
+    u_all = _untouched_zeros(nt, ns, hh, ww)
+    v_all = _untouched_zeros(nt, ns, hh, ww)
     corrected = torch.zeros(nt, ns, hh, ww, dtype=torch.float32)
     curve_frame = diag.get("curve_frame") if diag is not None else None
     conf_all = torch.zeros(nt, ns, hh, ww) if diag is not None else None
@@ -1846,8 +1854,9 @@ def _estimate_static(
         corrected[:, s] = _correct_pe(
             moving_raw, u, v, pe_flow_is_u, dual, warp_interp, warp_radius
         ).cpu()
-        u_all[:, s] = u.cpu()
-        v_all[:, s] = v.cpu()
+        for field, part in ((u_all, u), (v_all, v)):
+            if part.any():
+                field[:, s] = part.cpu()
         if conf_all is not None and conf_acc:  # xcorr populated it (flow/phase leave it empty)
             conf_all[:, s] = conf_acc[0].cpu()
         if curve_acc:  # per-offset (nt, H, W); keep only the target frame's landscape
@@ -1883,8 +1892,8 @@ def _estimate_cumulative(
     time, so batched over SLICES per frame instead of over time.
     """
     nt, ns, hh, ww = vol.shape
-    u_all = torch.zeros(nt, ns, hh, ww, dtype=torch.float32)
-    v_all = torch.zeros(nt, ns, hh, ww, dtype=torch.float32)
+    u_all = _untouched_zeros(nt, ns, hh, ww)
+    v_all = _untouched_zeros(nt, ns, hh, ww)
     corrected = torch.zeros(nt, ns, hh, ww, dtype=torch.float32)
 
     f0 = vol[0].to(device).float()  # (ns, hh, ww)
@@ -1910,8 +1919,9 @@ def _estimate_cumulative(
         u, v = flow_fn(fixed, moving, conv_out=conv_out)
         corr = _correct_pe(moving_raw, u, v, pe_flow_is_u, dual, warp_interp, warp_radius)
         corrected[t] = corr.cpu()
-        u_all[t] = u.cpu()
-        v_all[t] = v.cpu()
+        for field, part in ((u_all, u), (v_all, v)):
+            if part.any():
+                field[t] = part.cpu()
         running_sum = running_sum + corr
         if buf is not None:
             buf[t] = corr
@@ -2269,6 +2279,21 @@ def estimate_residual_flow(
             coverage_erode=coverage_erode,
         )
 
+    def _corrected_by(u, v):
+        """The series resampled by a finished field."""
+        corr = torch.empty(vol.shape, dtype=torch.float32)
+        for s in range(ns):
+            corr[:, s] = _correct_pe(
+                vol[:, s].to(device).float(),
+                u[:, s].to(device),
+                v[:, s].to(device),
+                pe_flow_is_u,
+                dual,
+                warp_interp,
+                warp_radius,
+            ).cpu()
+        return corr
+
     def _gate(u, v, corr):
         """Zero the flow outside the gate and rebuild the corrected series from it.
 
@@ -2282,18 +2307,9 @@ def estimate_residual_flow(
         """
         if soft is None:
             return u, v, corr
+        del corr
         u, v = u * soft[None], v * soft[None]
-        for s in range(ns):
-            corr[:, s] = _correct_pe(
-                vol[:, s].to(device).float(),
-                u[:, s].to(device),
-                v[:, s].to(device),
-                pe_flow_is_u,
-                dual,
-                warp_interp,
-                warp_radius,
-            ).cpu()
-        return u, v, corr
+        return u, v, _corrected_by(u, v)
 
     # How the flow backend's inner iterations converged on the most recent sweep, read
     # back by the line each refine pass prints. The xcorr/phase backends leave it empty
@@ -2398,10 +2414,11 @@ def estimate_residual_flow(
                     count += d.numel()
             return (total / count) ** 0.5 if count else 0.0
 
+        held = [(u_all, v_all), corrected]
+        del u_all, v_all, corrected
         pair, corrected = _refine_loop(
             _est_2d,
-            (u_all, v_all),
-            corrected,
+            held,
             reduce_ref=lambda c: _refine_reduce(c, ref_mode, 0, first_n),
             brain_rms=_brain_rms_2d,
             refine_rounds=refine_rounds,
@@ -2410,6 +2427,7 @@ def estimate_residual_flow(
             max_shift=max_shift,
             verbose=verbose,
             note=lambda: conv_note["txt"],
+            rebuild=lambda disp: _corrected_by(*disp),
         )
         u_all, v_all = pair
 
@@ -4578,8 +4596,7 @@ def _refine_converged(
 
 def _refine_loop(
     estimate,
-    disp,
-    corrected,
+    held: list,
     *,
     reduce_ref,
     brain_rms,
@@ -4590,8 +4607,12 @@ def _refine_loop(
     verbose: bool,
     note=None,
     observe=None,
+    rebuild=None,
 ):
     """Outer reference-refinement loop — shared by the 2-D, 3-D and multi-echo paths.
+
+    ``held`` is ``[disp, corrected]``, the first estimate. It is emptied, and the caller
+    keeps no names of its own for them, so each pass can free what it replaces.
 
     The reference defines "zero motion", so a blurred/biased one biases every shift.
     After the first estimate, rebuild the reference from the corrected series (motion
@@ -4616,19 +4637,27 @@ def _refine_loop(
     converged). Kept as a callback so this loop stays ignorant of the backend, the way it
     already is about the shape of ``disp``.
 
+    ``rebuild(disp) -> corrected``, if given, re-derives a corrected series from its field,
+    so the last one need not be kept through the next pass only in case that diverges.
+
     ``observe(corrected)``, if given, is called with the corrected series each pass KEEPS
     — never with one that was rolled back for diverging, so the saved ladder holds only
     states that survived. Also a callback, for the same reason as ``note``: the series
     layout differs between the 2-D, 3-D and multi-echo callers and this loop does not
     need to know which it has.
     """
+    disp, corrected = held
+    held.clear()
     if refine_rounds <= 0:
         return disp, corrected
     prev = disp
     prev_step: float | None = None
     for i in range(refine_rounds):
-        saved = (disp, corrected)  # roll back to here if this pass diverges
-        disp, corrected = estimate(reduce_ref(corrected))
+        # Roll back to here if this pass diverges.
+        saved, saved_corrected = disp, corrected if rebuild is None else None
+        new_ref = reduce_ref(corrected)
+        corrected = None
+        disp, corrected = estimate(new_ref)
         step = brain_rms(disp, prev)
         if verbose:
             extra = note() if note is not None else ""
@@ -4637,7 +4666,8 @@ def _refine_loop(
                 + (f"   {extra}" if extra else "")
             )
         if step > max_shift or (prev_step is not None and step > 1.5 * prev_step):
-            disp, corrected = saved
+            disp = saved
+            corrected = saved_corrected if rebuild is None else rebuild(disp)
             if verbose:
                 print(
                     f"   ⚠ refine pass {i + 1} diverged (Δ {step:.4f} vox) — "
@@ -5015,10 +5045,11 @@ def _run_3dacq_plain(
     # The aggregate honours -ref and -first_n; the step is the in-brain rms of the field.
     if refine_rounds > 0:
         brain = _brain_mask_from(corrected.abs().mean(dim=3))  # (nx, ny, nz)
+        held = [disp, corrected]
+        del disp, corrected
         disp, corrected = _refine_loop(
             _estimate_gated,
-            disp,
-            corrected,
+            held,
             reduce_ref=(
                 (lambda c: _refine_reduce(c, ref_mode, 3, first_n).to(device))
                 if paired_bins is None
@@ -6410,10 +6441,11 @@ def estimate_residual_flow_multiecho(
                     acc += float(d.pow(2).mean())
             return acc**0.5
 
+        held = [w, w]
+        del w
         w, _ = _refine_loop(
             _est_me,
-            w,
-            w,
+            held,
             reduce_ref=_reduce_me,
             brain_rms=_brain_rms_me,
             refine_rounds=refine_rounds,

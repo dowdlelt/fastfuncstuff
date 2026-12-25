@@ -1732,3 +1732,34 @@ def test_qwarp_backend_follows_refine_and_the_polish_is_one_pass():
     assert passes("-final_qwarp", "-refine", "3") == 0  # -refine never drives the polish
     with pytest.raises(SystemExit):  # the separate flag is gone
         _parse(["-input", "x.nii.gz", "-pe_dir", "y", "-qwarp_refine", "2"])
+
+
+def test_refine_loop_frees_the_first_estimate_and_rebuilds_it_on_divergence():
+    """The last corrected series used to be kept through every pass, only for a rollback."""
+    import weakref
+
+    from fastfuncstuff.processing.locomoco import _refine_loop
+
+    raw = torch.arange(12.0).reshape(3, 4)
+    held = [torch.full((3, 4), 0.5), raw + 0.5]
+    first = weakref.ref(held[1])
+
+    def estimate(ref):
+        assert first() is None, "the replaced series is still alive during the next pass"
+        return torch.full((3, 4), 50.0), raw + 50.0  # a runaway step
+
+    disp, corrected = _refine_loop(
+        estimate,
+        held,
+        reduce_ref=lambda c: c.mean(dim=0),
+        brain_rms=lambda d, p: float((d - p).pow(2).mean() ** 0.5),
+        refine_rounds=2,
+        converge=0.0,
+        converge_rel=0.0,
+        max_shift=3.0,
+        verbose=False,
+        rebuild=lambda d: raw + d,
+    )
+    assert held == []
+    assert torch.equal(disp, torch.full((3, 4), 0.5))
+    assert torch.equal(corrected, raw + 0.5)
