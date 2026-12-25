@@ -31,6 +31,7 @@ The configuration applies to all chunk size calculations automatically.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -1358,6 +1359,25 @@ def _moco_per_volume(interp: str, twopass: bool, smoothed: bool = False) -> int:
     return base + (3 if twopass else 0) + (2 if smoothed else 0)
 
 
+# Working memory of one CPU batch. "Whatever fits" on a 64 GB machine is the whole run,
+# held two to five times over, and no faster: a core gains nothing from a longer queue.
+CPU_BATCH_BYTES = 512 * 2**20
+
+
+def cap_cpu_batch(
+    n_items: int, item_bytes: float, device: torch.device, per_thread: int = 2
+) -> int:
+    """``n_items``, or on the CPU no more than :data:`CPU_BATCH_BYTES` holds.
+
+    At least ``per_thread`` items a thread, for loops that share a batch out by item. Only
+    for batches whose size does not change the answer.
+    """
+    if device.type != "cpu":
+        return n_items
+    fast = max(int(CPU_BATCH_BYTES // max(1, item_bytes)), per_thread * torch.get_num_threads())
+    return max(1, min(n_items, fast))
+
+
 def moco_resample_bytes(
     nz: int,
     ny: int,
@@ -1433,7 +1453,7 @@ def compute_moco_resample_batch_size(
         return 1
 
     batch_size = max(1, min(nt, usable // per_vol_bytes))
-    return batch_size
+    return cap_cpu_batch(batch_size, per_vol_bytes, device)
 
 
 # Points in flight needed to keep one streaming multiprocessor at its peak
@@ -1786,6 +1806,9 @@ def nordic_llr_host_batch(
     (27^3 voxels x 1766 frames is ~0.8 GB of working set), and the GPU-only guard
     left 512 of them per batch: ~430 GB, past any FFS_MAX_RAM_GB budget.
     """
+    patch_bytes = math.prod(min(k, n) for k, n in zip(kernel_size, shape[:3], strict=True))
+    patch_bytes *= shape[3] * dtype_bytes * n_echoes
+    svd_batch_size = cap_cpu_batch(svd_batch_size, patch_bytes, torch.device("cpu"), per_thread=4)
     est = estimate_nordic_llr_memory(
         shape, kernel_size, svd_batch_size, dtype_bytes, True, n_echoes
     )

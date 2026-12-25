@@ -13,7 +13,7 @@ def test_resample_prediction_and_planner_share_one_model(monkeypatch):
     sized the batch with 5 per volume plus kernel overhead, so a correct plan was
     reported as "under-predicted 2.6x"."""
     cpu = torch.device("cpu")
-    budget = 8 * 1024**3
+    budget = 480 * 1024**2  # under the CPU's own batch cap, so memory is what binds
     monkeypatch.setattr("fastfuncstuff.memory.get_available_memory", lambda d: budget)
     shape = (90, 100, 80)
     for interp in ("wsinc5", "cubic", "linear"):
