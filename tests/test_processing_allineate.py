@@ -2948,3 +2948,39 @@ def test_final_mode_is_the_one_asked_for(mode):
     out = _resample(vol, m, (12, 20, 20), mode)
     want = apply_affine_interp(vol, m, mode, zero_outside=True)
     torch.testing.assert_close(out, want, atol=1e-6, rtol=0)
+
+
+def test_shift_range_of_a_thin_base_slab_follows_the_source():
+    """A third of a 46 mm slab is 15 mm; two sessions of one subject sat 20 mm apart, stopped at
+    the range and ended 9 mm off."""
+    import fastfuncstuff.processing.allineate as al
+
+    def affine(*zooms):
+        return np.diag([*zooms, 1.0])
+
+    slab, brain = (58, 230, 204), (65, 112, 96)  # (z, y, x)
+    fine, fast = affine(-0.8, -0.8, 0.8), affine(-1.6, -1.6, 1.6)
+    nz, ny, nx = al._shift_search_shape(slab, fine, brain, fast)
+    assert (ny, nx) == slab[1:]  # in plane the base is as wide: its own range
+    assert nz * 0.8 == pytest.approx(65 * 1.6, abs=0.8)
+    # the other way round, and for two like grids, nothing changes
+    assert al._shift_search_shape(brain, fast, slab, fine) == brain
+    assert al._shift_search_shape(brain, fast, brain, fast) == brain
+    # a source stored in another axis order is measured along the base's axes
+    sagittal = np.array([[0, 0, 1.6, 0], [1.6, 0, 0, 0], [0, 1.6, 0, 0], [0, 0, 0, 1.0]])
+    assert al._shift_search_shape(slab, fine, (96, 65, 112), sagittal) == (nz, ny, nx)
+
+
+@pytest.mark.parametrize("cost", ["lpa", "ls"])
+def test_a_thin_base_slab_is_searched_over_the_whole_source(cost):
+    import fastfuncstuff.processing.allineate as al
+
+    rng = np.random.default_rng(0)
+    brain = torch.from_numpy(rng.random((40, 24, 24), dtype=np.float32)) + 1.0
+    slab = brain[4:16].clone()
+    cfg = al.AffineAlignConfig(cost=cost, dof="rigid", verb=0, autoweight=False)
+    head = {"affine": np.diag([4.0, 4.0, 4.0, 1.0])}
+    st = al._prepare_grid(slab, head, brain, head, cfg, DEV, 0)
+    assert st.search_shape == (40, 24, 24)
+    assert st.bounds[2, 1] == pytest.approx(0.321 * 39)
+    assert st.bounds[1, 1] == pytest.approx(0.321 * (st.base_opt.shape[1] - 1))
