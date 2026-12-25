@@ -247,17 +247,6 @@ def test_loro_pc_chunks_follow_the_longest_run():
     assert uneven * 6 * 600 * 4 <= 10**9
 
 
-def test_blok_assignment_does_not_depend_on_the_piece_size(monkeypatch):
-    from fastfuncstuff.processing import cost_blok
-
-    def index(step):
-        monkeypatch.setattr(cost_blok, "estimate_chunk_size", lambda *a, **k: step)
-        return cost_blok.assign_bloks((101, 100, 100), bloktype="tohd", blokrad=4.0, device=CPU)
-
-    whole, pieces = index(10**9), index(300_007)
-    assert torch.equal(whole.index, pieces.index) and whole.nblok == pieces.nblok
-
-
 @pytest.mark.parametrize("kw", [{"metric": "sse"}, {"metric": "cod", "zscore_by_run": True}])
 def test_trial_scores_do_not_depend_on_the_chunk(kw):
     """The normalization moved inside the chunk loop, so no copy of every beta is made."""

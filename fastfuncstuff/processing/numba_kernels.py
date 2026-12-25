@@ -5563,100 +5563,124 @@ _PTS = 256  # points per pass of _affine_blok_sums
 def _affine_cells(dims, m, pts, start, n, pos, cell, frac):  # pragma: no cover - compiled
     """The source cell and the fractions inside it of ``n`` points taken through ``m``;
     ``frac[3]`` is 1 inside the field of view and 0 outside. Coordinates are finite, which
-    the clamps need to be told before they vectorise."""
-    nx, ny, nz = dims
-    f0, f1, h = np.float32(0.0), np.float32(1.0), np.float32(0.5)
-    for a in range(3):
-        ma, mb, mc, md = m[a, 0], m[a, 1], m[a, 2], m[a, 3]
-        for i in range(n):
-            q = start + i
-            pos[a, i] = ma * pts[0, q] + mb * pts[1, q] + mc * pts[2, q] + md
+    the clamps need to be told before they vectorise; so do the int32 products, which numba
+    widens to int64 (8.4 -> 3.1 ns a point)."""
+    i32, f32 = np.int32, np.float32
+    nx, ny, nz = i32(dims[0]), i32(dims[1]), i32(dims[2])
+    f0, f1, h = f32(0.0), f32(1.0), f32(0.5)
+    tx, ty, tz = f32(nx - 1), f32(ny - 1), f32(nz - 1)
+    lx, ly, lz = f32(max(nx - 2, 0)), f32(max(ny - 2, 0)), f32(max(nz - 2, 0))
+    m0, m1, m2, m3 = m[0, 0], m[0, 1], m[0, 2], m[0, 3]
+    m4, m5, m6, m7 = m[1, 0], m[1, 1], m[1, 2], m[1, 3]
+    m8, m9, ma, mb = m[2, 0], m[2, 1], m[2, 2], m[2, 3]
+    px, py, pz = pts[0, start : start + n], pts[1, start : start + n], pts[2, start : start + n]
+    qx, qy, qz = pos[0], pos[1], pos[2]
+    fx, fy, fz, inside = frac[0], frac[1], frac[2], frac[3]
     for i in range(n):
-        x, y, z = pos[0, i], pos[1, i], pos[2, i]
-        inside = (x >= -h) & (x <= nx - h) & (y >= -h) & (y <= ny - h) & (z >= -h) & (z <= nz - h)
-        x = min(max(x, f0), np.float32(nx - 1))
-        y = min(max(y, f0), np.float32(ny - 1))
-        z = min(max(z, f0), np.float32(nz - 1))
-        ix = min(np.int32(x), np.int32(nx - 2))
-        iy = min(np.int32(y), np.int32(ny - 2))
-        iz = min(np.int32(z), np.int32(nz - 2))
-        frac[0, i] = x - np.float32(ix)
-        frac[1, i] = y - np.float32(iy)
-        frac[2, i] = z - np.float32(iz)
-        frac[3, i] = f1 if inside else f0
-        cell[i] = (iz * np.int32(ny) + iy) * np.int32(nx) + ix
+        x = m0 * px[i] + m1 * py[i] + m2 * pz[i] + m3
+        y = m4 * px[i] + m5 * py[i] + m6 * pz[i] + m7
+        z = m8 * px[i] + m9 * py[i] + ma * pz[i] + mb
+        qx[i], qy[i], qz[i] = x, y, z
+        held = (x >= -h) & (x <= tx + h) & (y >= -h) & (y <= ty + h) & (z >= -h) & (z <= tz + h)
+        inside[i] = f1 if held else f0
+        x, y, z = min(max(x, f0), tx), min(max(y, f0), ty), min(max(z, f0), tz)
+        ix, iy, iz = i32(min(x, lx)), i32(min(y, ly)), i32(min(z, lz))
+        fx[i], fy[i], fz[i] = x - f32(ix), y - f32(iy), z - f32(iz)
+        cell[i] = i32(i32(i32(i32(iz * ny) + iy) * nx) + ix)
 
 
 @njit(fastmath=_SUM)
-def _affine_blok_sums(src, dims, m, pts, w, wb, start, end, pos, cell, frac):  # pragma: no cover
-    """Sums of w*y, w*y*y and wb*y over points ``start:end``, y the source at ``m @ pt``:
-    _affine_trilinear_oob0 split into passes without a branch, which vectorise.
+def _corner_values(src, dims, cell, n, c):  # pragma: no cover - compiled
+    """The 8 source voxels of each cell into ``c`` (8, n), x fastest. On its own, because one
+    scattered read in a loop keeps all of its arithmetic from vectorising."""
+    nx, ny, nz = dims
+    one, row, plane = min(nx - 1, 1), nx * min(ny - 1, 1), nx * ny * min(nz - 1, 1)
+    for i in range(n):
+        q = np.int64(cell[i])
+        c[0, i], c[1, i], c[2, i], c[3, i] = src[q], src[q + one], src[q + row], src[q + row + one]
+        q += plane
+        c[4, i], c[5, i], c[6, i], c[7, i] = src[q], src[q + one], src[q + row], src[q + row + one]
 
-    ``src`` flat (z, y, x), every axis at least 2 long; ``pts`` (3, M); all float32. ``pos``/``cell``/``frac``
-    are scratch, (3 | 1 | 4, _PTS)."""
-    nx, ny, _ = dims
-    row, plane, one = np.uint64(nx), np.uint64(nx * ny), np.uint64(1)
+
+@njit(fastmath=_SUM)
+def _affine_blok_sums(src, dims, m, pts, w, wb, start, end, pos, cell, frac, c):  # pragma: no cover
+    """Sums of w*y, w*y*y and wb*y over points ``start:end``, y the source at ``m @ pt``
+    (_affine_trilinear_oob0's rule) less its value at the first point: a variance or covariance is unchanged, and float32 does not cancel where the mean is
+    large against the spread.
+
+    ``src`` flat (z, y, x); ``pts`` (3, M); all float32. ``pos``/``cell``/``frac``/``c`` are
+    scratch, (3 | 1 | 4 | 8, _PTS). Passes without a branch, which vectorise; each sums in
+    float32, and the passes in float64."""
     swy = swyy = swxy = 0.0
+    y0, first = np.float32(0.0), True
     while start < end:
         n = min(_PTS, end - start)
         _affine_cells(dims, m, pts, start, n, pos, cell, frac)
+        _corner_values(src, dims, cell, n, c)
         for i in range(n):
-            q = np.uint64(cell[i])
-            fx, fy = frac[0, i], frac[1, i]
-            c00 = src[q] + (src[q + one] - src[q]) * fx
-            q1 = q + row
-            c01 = src[q1] + (src[q1 + one] - src[q1]) * fx
-            q2 = q + plane
-            c10 = src[q2] + (src[q2 + one] - src[q2]) * fx
-            q3 = q2 + row
-            c11 = src[q3] + (src[q3 + one] - src[q3]) * fx
+            fx, fy, fz = frac[0, i], frac[1, i], frac[2, i]
+            c00 = c[0, i] + (c[1, i] - c[0, i]) * fx
+            c01 = c[2, i] + (c[3, i] - c[2, i]) * fx
+            c10 = c[4, i] + (c[5, i] - c[4, i]) * fx
+            c11 = c[6, i] + (c[7, i] - c[6, i]) * fx
             c0 = c00 + (c01 - c00) * fy
             c1 = c10 + (c11 - c10) * fy
-            frac[3, i] *= c0 + (c1 - c0) * frac[2, i]
+            frac[3, i] *= c0 + (c1 - c0) * fz
+        if first:
+            y0, first = frac[3, 0], False
+        s0 = s1 = s2 = np.float32(0.0)
         for i in range(n):
-            y = float(frac[3, i])
-            wy = float(w[start + i]) * y
-            swy += wy
-            swyy += wy * y
-            swxy += float(wb[start + i]) * y
+            y = frac[3, i] - y0
+            wy = w[start + i] * y
+            s0 += wy
+            s1 += wy * y
+            s2 += wb[start + i] * y
+        swy += s0
+        swyy += s1
+        swxy += s2
         start += n
     return swy, swyy, swxy
 
 
 @njit(fastmath=_SUM)
-def _affine_blok_pull(src, dims, m, pts, w, wb, start, end, pull, pos, cell, frac, slope, g):
+def _affine_blok_pull(src, dims, m, pts, w, wb, start, end, pull, pos, cell, frac, c, slope, g):
     """Add to ``g`` (3, 4) the gradient over ``m`` of a function of :func:`_affine_blok_sums`'s
-    three sums, ``pull`` its gradient over them. Clamped along an axis, a sample does not
-    move with the point, so its slope there is 0. ``slope`` is (3, _PTS) scratch."""
-    nx, ny, nz = dims
-    row, plane, one = np.uint64(nx), np.uint64(nx * ny), np.uint64(1)
-    f0, f1, f2 = np.float32(0.0), np.float32(1.0), np.float32(2.0)
-    p0, p1, p2 = np.float32(pull[0]), np.float32(pull[1]), np.float32(pull[2])
-    top = (np.float32(nx - 1), np.float32(ny - 1), np.float32(nz - 1))
+    three sums, ``pull`` its gradient over them. The function must not change when all of a
+    blok's samples shift together. Clamped along an axis, a sample does not move with the
+    point, so its slope there is 0. ``slope`` is (3, _PTS) scratch."""
+    f32 = np.float32
+    f0, f2 = f32(0.0), f32(2.0)
+    p0, p1, p2 = f32(pull[0]), f32(pull[1]), f32(pull[2])
+    tx, ty, tz = f32(dims[0] - 1), f32(dims[1] - 1), f32(dims[2] - 1)
+    y0, first = f0, True
     while start < end:
         n = min(_PTS, end - start)
         _affine_cells(dims, m, pts, start, n, pos, cell, frac)
+        _corner_values(src, dims, cell, n, c)
         for i in range(n):
-            q = np.uint64(cell[i])
-            fx, fy, fz = frac[0, i], frac[1, i], frac[2, i]
-            q1, q2 = q + row, q + plane
-            q3 = q2 + row
-            a, b, c, d = src[q], src[q1], src[q2], src[q3]
-            ax, bx = src[q + one] - a, src[q1 + one] - b
-            cx, ex = src[q2 + one] - c, src[q3 + one] - d
-            a, b, c, d = a + ax * fx, b + bx * fx, c + cx * fx, d + ex * fx
-            lo, hi = a + (b - a) * fy, c + (d - c) * fy
+            fx, fy, fz, inside = frac[0, i], frac[1, i], frac[2, i], frac[3, i]
+            ax, bx = c[1, i] - c[0, i], c[3, i] - c[2, i]
+            cx, ex = c[5, i] - c[4, i], c[7, i] - c[6, i]
+            a, b = c[0, i] + ax * fx, c[2, i] + bx * fx
+            e, d = c[4, i] + cx * fx, c[6, i] + ex * fx
+            lo, hi = a + (b - a) * fy, e + (d - e) * fy
             lox, hix = ax + (bx - ax) * fy, cx + (ex - cx) * fy
-            y = (lo + (hi - lo) * fz) * frac[3, i]
-            t = (w[start + i] * (p0 + f2 * p1 * y) + wb[start + i] * p2) * frac[3, i]
-            x_, y_, z_ = pos[0, i], pos[1, i], pos[2, i]
-            slope[0, i] = t * (lox + (hix - lox) * fz) * (f1 if 0 <= x_ <= top[0] else f0)
-            slope[1, i] = t * (b - a + (d - c - b + a) * fz) * (f1 if 0 <= y_ <= top[1] else f0)
-            slope[2, i] = t * (hi - lo) * (f1 if 0 <= z_ <= top[2] else f0)
+            frac[3, i] = (lo + (hi - lo) * fz) * inside
+            x, y, z = pos[0, i], pos[1, i], pos[2, i]
+            mx = inside if (x >= f0) & (x <= tx) else f0
+            my = inside if (y >= f0) & (y <= ty) else f0
+            mz = inside if (z >= f0) & (z <= tz) else f0
+            slope[0, i] = (lox + (hix - lox) * fz) * mx
+            slope[1, i] = (b - a + (d - e - b + a) * fz) * my
+            slope[2, i] = (hi - lo) * mz
+        if first:
+            y0, first = frac[3, 0], False
+        for i in range(n):
+            frac[3, i] = w[start + i] * (p0 + f2 * p1 * (frac[3, i] - y0)) + wb[start + i] * p2
         for axis in range(3):
-            g0 = g1 = g2 = g3 = 0.0
+            g0 = g1 = g2 = g3 = f0
             for i in range(n):
-                s = float(slope[axis, i])
+                s = slope[axis, i] * frac[3, i]
                 g0 += s * pts[0, start + i]
                 g1 += s * pts[1, start + i]
                 g2 += s * pts[2, start + i]
@@ -5670,27 +5694,28 @@ def _affine_blok_pull(src, dims, m, pts, w, wb, start, end, pull, pos, cell, fra
 
 @njit(parallel=True, cache=True)
 def _blok_sums_kernel(src, dims, mats, pts, w, wb, ptr, out):
-    nblok = ptr.size - 1
-    for k in prange(mats.shape[0] * nblok):
-        t, b = k // nblok, k % nblok
+    # Every candidate of one blok before the next blok: the poses are close together, so
+    # they read the same few kB of the source, which as a whole is larger than the cache.
+    for b in prange(ptr.size - 1):
         pos, cell = np.empty((3, _PTS), np.float32), np.empty(_PTS, np.int32)
-        frac = np.empty((4, _PTS), np.float32)
-        out[t, b, 0], out[t, b, 1], out[t, b, 2] = _affine_blok_sums(
-            src, dims, mats[t], pts, w, wb, ptr[b], ptr[b + 1], pos, cell, frac
-        )
+        frac, c = np.empty((4, _PTS), np.float32), np.empty((8, _PTS), np.float32)
+        for t in range(mats.shape[0]):
+            out[t, b, 0], out[t, b, 1], out[t, b, 2] = _affine_blok_sums(
+                src, dims, mats[t], pts, w, wb, ptr[b], ptr[b + 1], pos, cell, frac, c
+            )
 
 
 @njit(parallel=True, cache=True)
 def _blok_pull_kernel(src, dims, mats, pts, w, wb, ptr, pull, out):
-    nblok = ptr.size - 1
-    for k in prange(mats.shape[0] * nblok):
-        t, b = k // nblok, k % nblok
+    for b in prange(ptr.size - 1):
         pos, cell = np.empty((3, _PTS), np.float32), np.empty(_PTS, np.int32)
-        frac, slope = np.empty((4, _PTS), np.float32), np.empty((3, _PTS), np.float32)
-        _affine_blok_pull(
-            src, dims, mats[t], pts, w, wb, ptr[b], ptr[b + 1], pull[t, b],
-            pos, cell, frac, slope, out[t, b],
-        )  # fmt: skip
+        frac, c = np.empty((4, _PTS), np.float32), np.empty((8, _PTS), np.float32)
+        slope = np.empty((3, _PTS), np.float32)
+        for t in range(mats.shape[0]):
+            _affine_blok_pull(
+                src, dims, mats[t], pts, w, wb, ptr[b], ptr[b + 1], pull[t, b],
+                pos, cell, frac, c, slope, out[t, b],
+            )  # fmt: skip
 
 
 def _blok_args(source: Tensor, matrices: Tensor, points: np.ndarray, *rest):
@@ -5701,8 +5726,8 @@ def _blok_args(source: Tensor, matrices: Tensor, points: np.ndarray, *rest):
 
 
 def blok_sums_cpu(source, matrices, points, w, wx, bin_ptr) -> Tensor:
-    """:func:`.blok_triton.blok_sums_cuda` on the CPU, in float64 and not shifted. ``points``
-    is (3, M); every axis of ``source`` at least 2 long."""
+    """:func:`.blok_triton.blok_sums_cuda` on the CPU, in float64. ``points``
+    is (3, M)."""
     out = np.empty((matrices.shape[0], bin_ptr.size - 1, 3))
     _with_threads(_blok_sums_kernel, *_blok_args(source, matrices, points, w, wx, bin_ptr), out)
     return torch.from_numpy(out)
@@ -5717,290 +5742,32 @@ def blok_pull_cpu(source, matrices, points, w, wx, bin_ptr, pull: Tensor) -> Ten
 
 
 @njit(parallel=True, cache=True)
-def _affine_sample_local_pearson_batch_kernel(
-    src,
-    mats,
-    pts_sorted,
-    w_sorted,
-    wb_sorted,
-    bin_ptr,
-    sw,
-    sw_safe,
-    swx,
-    xv,
-    valid_base,
-    score_weight,
-    n_populated,
-    cmax,
-    ppow,
-    out,
-):
-    """Parallel over candidates B (used when B >= 8, e.g. coarse search & CMA-ES)."""
-    nz, ny, nx = src.shape
-    B = mats.shape[0]
-    n_bins = sw.shape[0]
-    flat = src.reshape(-1)
-    fast = min(nz, ny, nx) >= 2 and src.itemsize == 4 and pts_sorted.itemsize == 4
-    for b_idx in prange(B):  # ty: ignore[not-iterable]
-        pos = np.empty((3, _PTS), np.float32)
-        cell = np.empty(_PTS, np.int32)
-        frac = np.empty((4, _PTS), np.float32)
-        m00 = float(mats[b_idx, 0, 0])
-        m01 = float(mats[b_idx, 0, 1])
-        m02 = float(mats[b_idx, 0, 2])
-        m03 = float(mats[b_idx, 0, 3])
-        m10 = float(mats[b_idx, 1, 0])
-        m11 = float(mats[b_idx, 1, 1])
-        m12 = float(mats[b_idx, 1, 2])
-        m13 = float(mats[b_idx, 1, 3])
-        m20 = float(mats[b_idx, 2, 0])
-        m21 = float(mats[b_idx, 2, 1])
-        m22 = float(mats[b_idx, 2, 2])
-        m23 = float(mats[b_idx, 2, 3])
-        num = 0.0
-        den = 0.0
+def _blok_score_kernel(sums, sw, swx, xv, usable, score_weight, n_populated, cmax, ppow, out):
+    for t in prange(sums.shape[0]):
+        num = den = 0.0
         n_ok = 0
-        for k in range(n_bins):
-            if not valid_base[k]:
+        for k in range(sw.size):
+            swy, swyy, swxy = sums[t, k, 0], sums[t, k, 1], sums[t, k, 2]
+            yv = swyy - swy * swy / sw[k]
+            if not (usable[k] and yv > 0.0):
                 continue
-            start = bin_ptr[k]
-            end = bin_ptr[k + 1]
-            if fast:
-                swy, swyy, swxy = _affine_blok_sums(
-                    flat,
-                    (nx, ny, nz),
-                    mats[b_idx],
-                    pts_sorted,
-                    w_sorted,
-                    wb_sorted,
-                    start,
-                    end,
-                    pos,
-                    cell,
-                    frac,
-                )
-            else:
-                swy = swyy = swxy = 0.0
-                for m in range(start, end):
-                    px = float(pts_sorted[0, m])
-                    py = float(pts_sorted[1, m])
-                    pz = float(pts_sorted[2, m])
-                    sx = m00 * px + m01 * py + m02 * pz + m03
-                    sy = m10 * px + m11 * py + m12 * pz + m13
-                    sz = m20 * px + m21 * py + m22 * pz + m23
-                    y = _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz)
-                    wy = float(w_sorted[m]) * y
-                    swy += wy
-                    swyy += wy * y
-                    swxy += float(wb_sorted[m]) * y
-            sws = float(sw_safe[k])
-            yv = swyy - swy * swy / sws
-            if yv > 0.0:
-                xy = swxy - float(swx[k]) * swy / sws
-                denom = math.sqrt(max(float(xv[k]) * yv, 1e-24))
-                pcor = xy / denom
-                if pcor > cmax:
-                    pcor = cmax
-                elif pcor < -cmax:
-                    pcor = -cmax
-                p = math.log((1.0 + pcor) / (1.0 - pcor))
-                ap = abs(p)
-                pabs = ap if ppow == 1.0 else (ap**ppow)
-                ws = float(score_weight[k])
-                num += ws * p * pabs
-                den += ws
-                n_ok += 1
-        if den > 0.0:
-            agg = 0.25 * num / den
-            if n_populated > 0:
-                frac = float(n_ok) / float(n_populated)
-                if frac > 1.0:
-                    frac = 1.0
-                agg *= frac * frac
-            out[b_idx] = agg
-        else:
-            out[b_idx] = 0.0
+            r = (swxy - swx[k] * swy / sw[k]) / math.sqrt(max(xv[k] * yv, 1e-24))
+            r = min(max(r, -cmax), cmax)
+            p = math.log((1.0 + r) / (1.0 - r))
+            num += score_weight[k] * p * (abs(p) if ppow == 1.0 else abs(p) ** ppow)
+            den += score_weight[k]
+            n_ok += 1
+        share = min(n_ok / n_populated, 1.0) if n_populated > 0 else 1.0
+        out[t] = 0.25 * num / den * share * share if den > 0.0 else 0.0
 
 
-@njit(parallel=True, cache=True)
-def _affine_sample_local_pearson_bins_kernel(
-    src,
-    mats,
-    pts_sorted,
-    w_sorted,
-    wb_sorted,
-    bin_ptr,
-    sw,
-    sw_safe,
-    swx,
-    xv,
-    valid_base,
-    score_weight,
-    cmax,
-    ppow,
-    contrib_out,
-    wcon_out,
-    ok_out,
-):
-    """Parallel over (B * n_bins) for small candidate batches (e.g. Powell / small CMA)."""
-    nz, ny, nx = src.shape
-    B = mats.shape[0]
-    n_bins = sw.shape[0]
-    total = B * n_bins
-    flat = src.reshape(-1)
-    fast = min(nz, ny, nx) >= 2 and src.itemsize == 4 and pts_sorted.itemsize == 4
-    for idx in prange(total):  # ty: ignore[not-iterable]
-        b_idx = idx // n_bins
-        k = idx - b_idx * n_bins
-        if not valid_base[k]:
-            contrib_out[b_idx, k] = 0.0
-            wcon_out[b_idx, k] = 0.0
-            ok_out[b_idx, k] = 0
-            continue
-        pos = np.empty((3, _PTS), np.float32)
-        cell = np.empty(_PTS, np.int32)
-        frac = np.empty((4, _PTS), np.float32)
-        m00 = float(mats[b_idx, 0, 0])
-        m01 = float(mats[b_idx, 0, 1])
-        m02 = float(mats[b_idx, 0, 2])
-        m03 = float(mats[b_idx, 0, 3])
-        m10 = float(mats[b_idx, 1, 0])
-        m11 = float(mats[b_idx, 1, 1])
-        m12 = float(mats[b_idx, 1, 2])
-        m13 = float(mats[b_idx, 1, 3])
-        m20 = float(mats[b_idx, 2, 0])
-        m21 = float(mats[b_idx, 2, 1])
-        m22 = float(mats[b_idx, 2, 2])
-        m23 = float(mats[b_idx, 2, 3])
-        start = bin_ptr[k]
-        end = bin_ptr[k + 1]
-        if fast:
-            swy, swyy, swxy = _affine_blok_sums(
-                flat,
-                (nx, ny, nz),
-                mats[b_idx],
-                pts_sorted,
-                w_sorted,
-                wb_sorted,
-                start,
-                end,
-                pos,
-                cell,
-                frac,
-            )
-        else:
-            swy = swyy = swxy = 0.0
-            for m in range(start, end):
-                px = float(pts_sorted[0, m])
-                py = float(pts_sorted[1, m])
-                pz = float(pts_sorted[2, m])
-                sx = m00 * px + m01 * py + m02 * pz + m03
-                sy = m10 * px + m11 * py + m12 * pz + m13
-                sz = m20 * px + m21 * py + m22 * pz + m23
-                y = _affine_trilinear_oob0(src, nx, ny, nz, sx, sy, sz)
-                wy = float(w_sorted[m]) * y
-                swy += wy
-                swyy += wy * y
-                swxy += float(wb_sorted[m]) * y
-        sws = float(sw_safe[k])
-        yv = swyy - swy * swy / sws
-        if yv > 0.0:
-            xy = swxy - float(swx[k]) * swy / sws
-            denom = math.sqrt(max(float(xv[k]) * yv, 1e-24))
-            pcor = xy / denom
-            if pcor > cmax:
-                pcor = cmax
-            elif pcor < -cmax:
-                pcor = -cmax
-            p = math.log((1.0 + pcor) / (1.0 - pcor))
-            ap = abs(p)
-            pabs = ap if ppow == 1.0 else (ap**ppow)
-            ws = float(score_weight[k])
-            contrib_out[b_idx, k] = ws * p * pabs
-            wcon_out[b_idx, k] = ws
-            ok_out[b_idx, k] = 1
-        else:
-            contrib_out[b_idx, k] = 0.0
-            wcon_out[b_idx, k] = 0.0
-            ok_out[b_idx, k] = 0
-
-
-def affine_sample_local_pearson_cpu(
-    source: Tensor,
-    matrices: Tensor,
-    pts_sorted: np.ndarray,
-    w_sorted: np.ndarray,
-    wb_sorted: np.ndarray,
-    bin_ptr: np.ndarray,
-    sw: np.ndarray,
-    sw_safe: np.ndarray,
-    swx: np.ndarray,
-    xv: np.ndarray,
-    valid_base: np.ndarray,
-    score_weight: np.ndarray,
-    n_populated: int,
-    cmax: float,
-    ppow: float,
-) -> Tensor:
-    """Single-pass CPU affine trilinear sample + local Pearson (zero (B, M) buffers).
-    ``pts_sorted`` is (3, M), a row per axis."""
-    B = matrices.shape[0]
-    src_np = np.ascontiguousarray(source.detach().numpy())
-    mats_np = np.ascontiguousarray(matrices.detach().to(source.dtype).numpy())
-    out_dt = np.float32 if source.dtype == torch.float32 else np.float64
-    if B >= max(8, torch.get_num_threads()):
-        out = np.empty(B, dtype=out_dt)
-        _with_threads(
-            _affine_sample_local_pearson_batch_kernel,
-            src_np,
-            mats_np,
-            pts_sorted,
-            w_sorted,
-            wb_sorted,
-            bin_ptr,
-            sw,
-            sw_safe,
-            swx,
-            xv,
-            valid_base,
-            score_weight,
-            int(n_populated),
-            float(cmax),
-            float(ppow),
-            out,
-        )
-        return torch.from_numpy(out).to(source.dtype)
-    n_bins = sw.shape[0]
-    contrib = np.empty((B, n_bins), dtype=np.float64)
-    wcon = np.empty((B, n_bins), dtype=np.float64)
-    ok = np.empty((B, n_bins), dtype=np.int32)
-    _with_threads(
-        _affine_sample_local_pearson_bins_kernel,
-        src_np,
-        mats_np,
-        pts_sorted,
-        w_sorted,
-        wb_sorted,
-        bin_ptr,
-        sw,
-        sw_safe,
-        swx,
-        xv,
-        valid_base,
-        score_weight,
-        float(cmax),
-        float(ppow),
-        contrib,
-        wcon,
-        ok,
-    )
-    num = contrib.sum(axis=1)
-    den = wcon.sum(axis=1)
-    agg = np.where(den > 0.0, 0.25 * num / np.maximum(den, 1e-12), 0.0)
-    if n_populated > 0:
-        frac = np.minimum(ok.sum(axis=1) / float(n_populated), 1.0)
-        agg = agg * (frac * frac)
-    return torch.from_numpy(agg.astype(out_dt)).to(source.dtype)
+def blok_scores_cpu(sums: Tensor, stats: tuple, n_populated: int, cmax: float, ppow: float):
+    """``(B,)`` :func:`.cost_blok._score_blok_sums` of ``(B, nblok, 3)`` sums in one pass, no
+    gradient. ``stats``: weight sum, weighted base sum, base variance, usable, score weight."""
+    out = np.empty(sums.shape[0])
+    s = sums.detach().contiguous().to(torch.float64).numpy()
+    _with_threads(_blok_score_kernel, s, *stats, int(n_populated), float(cmax), float(ppow), out)
+    return torch.from_numpy(out)
 
 
 @njit(parallel=True, cache=True)

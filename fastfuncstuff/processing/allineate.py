@@ -1898,48 +1898,7 @@ def _coarse_search_joint(
     matrices = _p2m_fns()[1](seeds)
     B = matrices.shape[0]
     pearson_c = prepare_local_pearson_batched(base_pts, weight_c, blokset_c)
-    if (
-        source_blur.device.type == "cpu"
-        and ctx_c.interp == "linear"
-        and pearson_c.cpu_csr is not None
-        and not torch.compiler.is_compiling()
-    ):
-        from .cost_blok import _CMAX
-        from .numba_kernels import affine_sample_local_pearson_cpu
-
-        (
-            gather_np,
-            w_np,
-            wb_np,
-            bin_ptr,
-            sw_np,
-            sws_np,
-            swx_np,
-            xv_np,
-            valid_base_np,
-            score_w_np,
-        ) = pearson_c.cpu_csr
-        pts_sorted = pts_xyz.detach().to(source_blur.dtype).numpy()[gather_np].T.copy()
-        with torch.no_grad():
-            val = affine_sample_local_pearson_cpu(
-                source_blur,
-                matrices,
-                pts_sorted,
-                w_np,
-                wb_np,
-                bin_ptr,
-                sw_np,
-                sws_np,
-                swx_np,
-                xv_np,
-                valid_base_np,
-                score_w_np,
-                pearson_c.blokset.n_populated,
-                _CMAX,
-                ctx.ppow,
-            )
-        costs = (-val) if is_lpc else val.abs()
-    elif ctx_c.interp == "linear" and fused_blok_kernels(source_blur) is not None:
+    if ctx_c.interp == "linear" and fused_blok_kernels(source_blur) is not None:
         with torch.no_grad():
             val = affine_local_pearson_fused(
                 pearson_c, source_blur, matrices, sorted_blok_points(pearson_c, pts_xyz), ctx.ppow
@@ -2449,22 +2408,12 @@ def _batched_sampled_cost(
     is_lpc = ctx.name == "lpc"
     pearson_base = prepare_local_pearson_batched(base_pts, weight_s, blokset)
     fused_cpu = not _batch_is_free(source_stage.device)
-    # Single-pass CPU fused sample+local-Pearson (+ optional fused joint-histogram)
-    # path (no grad, linear): avoids compiling _trilinear_points_batched and
-    # materialising (T, M) buffers.
-    cpu_direct_pts = None
-    if (
-        source_stage.device.type == "cpu"
-        and ctx.interp == "linear"
-        and pearson_base.cpu_csr is not None
-        and not torch.compiler.is_compiling()
-    ):
-        cpu_direct_pts = (
-            points_xyz.detach().to(source_stage.dtype).numpy()[pearson_base.cpu_csr[0]]
-        ).T.copy()  # (3, M)
+    # One pass over the points on every device, no (T, M) samples; on the CPU the histogram
+    # terms of +ZZ have theirs too.
     kernels = fused_blok_kernels(source_stage) if ctx.interp == "linear" else None
     blok_pts = None if kernels is None else sorted_blok_points(pearson_base, points_xyz)
     fused_grad = kernels is not None and kernels[1] is not None and not source_stage.requires_grad
+    cpu_micho = ctx.micho is not None and blok_pts is not None and points_xyz.device.type == "cpu"
     micho_prep: cost_hist.PreparedJointHistBase | None = None
     cpu_micho_pts: np.ndarray | None = None
     if ctx.micho is not None:
@@ -2474,11 +2423,7 @@ def _batched_sampled_cost(
         b_sub = b_flat[m_idx] if m_idx is not None else b_flat
         w_sub = (w_flat[m_idx] if m_idx is not None else w_flat) if w_flat is not None else None
         micho_prep = cost_hist.prepare_joint_hist_base(b_sub, weight=w_sub, base_clip=ctx.base_clip)
-        if (
-            cpu_direct_pts is not None
-            and not micho_prep.degenerate
-            and micho_prep.cpu_pack is not None
-        ):
+        if cpu_micho and not micho_prep.degenerate and micho_prep.cpu_pack is not None:
             pts_sub = points_xyz[m_idx] if m_idx is not None else points_xyz
             pts_np = pts_sub.detach().to(source_stage.dtype).numpy()
             good_np = micho_prep.cpu_pack[5]
@@ -2550,71 +2495,43 @@ def _batched_sampled_cost(
         no_grad = not (
             torch.is_grad_enabled() and (matrices.requires_grad or source_stage.requires_grad)
         )
-        if cpu_direct_pts is not None and no_grad and pearson_base.cpu_csr is not None:
-            from .cost_blok import _CMAX
-            from .numba_kernels import affine_sample_joint_hist_cpu, affine_sample_local_pearson_cpu
+        if cpu_micho and no_grad and ctx.micho is not None and micho_prep is not None:
+            from .numba_kernels import affine_sample_joint_hist_cpu
 
-            (
-                _g,
-                w_np,
-                wb_np,
-                bin_ptr,
-                sw_np,
-                sws_np,
-                swx_np,
-                xv_np,
-                valid_base_np,
-                score_w_np,
-            ) = pearson_base.cpu_csr
-            val = affine_sample_local_pearson_cpu(
-                source_stage,
-                onto_stage(matrices),
-                cpu_direct_pts,
-                w_np,
-                wb_np,
-                bin_ptr,
-                sw_np,
-                sws_np,
-                swx_np,
-                xv_np,
-                valid_base_np,
-                score_w_np,
-                pearson_base.blokset.n_populated,
-                _CMAX,
-                ctx.ppow,
+            val = affine_local_pearson_fused(
+                pearson_base, source_stage, onto_stage(matrices), blok_pts, ctx.ppow
             )
             c = (-val) if is_lpc else val.abs()
-            if ctx.micho is not None and micho_prep is not None:
-                if micho_prep.degenerate or cpu_micho_pts is None or micho_prep.cpu_pack is None:
-                    z = torch.zeros(
-                        matrices.shape[0],
-                        micho_prep.nbp,
-                        micho_prep.nbp,
-                        dtype=source_stage.dtype,
-                        device=source_stage.device,
-                    )
-                    h = cost_hist.JointHist(z, z[:, :, 0].clone(), z[:, 0].clone(), micho_prep.nbp)
-                else:
-                    jj_np, wx0_np, wx1_np, nww_f, xc1_norm_np, _good_np = micho_prep.cpu_pack
-                    xyc_np, yc_np, live_np = affine_sample_joint_hist_cpu(
-                        source_stage,
-                        onto_stage(matrices),
-                        cpu_micho_pts,
-                        jj_np,
-                        wx0_np,
-                        wx1_np,
-                        micho_prep.nbp,
-                        nww_f,
-                        ctx.source_clip,
-                    )
-                    xc_np = live_np[:, None] * xc1_norm_np[None, :]
-                    h = cost_hist.JointHist(
-                        torch.from_numpy(xyc_np).to(source_stage.dtype),
-                        torch.from_numpy(xc_np).to(source_stage.dtype),
-                        torch.from_numpy(yc_np).to(source_stage.dtype),
-                        micho_prep.nbp,
-                    )
-                c = c + cost_hist.combo_terms_from_hist(h, ctx.micho)
+            if micho_prep.degenerate or cpu_micho_pts is None or micho_prep.cpu_pack is None:
+                z = torch.zeros(
+                    matrices.shape[0],
+                    micho_prep.nbp,
+                    micho_prep.nbp,
+                    dtype=source_stage.dtype,
+                    device=source_stage.device,
+                )
+                h = cost_hist.JointHist(z, z[:, :, 0].clone(), z[:, 0].clone(), micho_prep.nbp)
+            else:
+                jj_np, wx0_np, wx1_np, nww_f, xc1_norm_np, _good_np = micho_prep.cpu_pack
+                xyc_np, yc_np, live_np = affine_sample_joint_hist_cpu(
+                    source_stage,
+                    onto_stage(matrices),
+                    cpu_micho_pts,
+                    jj_np,
+                    wx0_np,
+                    wx1_np,
+                    micho_prep.nbp,
+                    nww_f,
+                    ctx.source_clip,
+                )
+                xc_np = live_np[:, None] * xc1_norm_np[None, :]
+                h = cost_hist.JointHist(
+                    torch.from_numpy(xyc_np).to(source_stage.dtype),
+                    torch.from_numpy(xc_np).to(source_stage.dtype),
+                    torch.from_numpy(yc_np).to(source_stage.dtype),
+                    micho_prep.nbp,
+                )
+            c = c + cost_hist.combo_terms_from_hist(h, ctx.micho)
             if ctx.ov_weight > 0.0 and ctx.src_cov is not None:
                 c = c - ctx.ov_weight * _overlap_penalty(ctx, matrices)
             return c
