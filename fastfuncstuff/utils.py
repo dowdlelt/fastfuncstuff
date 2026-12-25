@@ -1001,6 +1001,13 @@ def full_fp32_matmul() -> Generator[None]:
         torch.backends.cudnn.allow_tf32 = prev_cudnn
 
 
+FLUSH_DENORMALS = True
+"""Count floats below 1.2e-38 as zero. A smoothed image fades through them into its empty
+background, and Intel cores spend ~150 cycles on each: 0.6% of the values doubled the time of
+an optical-flow solve. A thread takes the setting from its parent when it starts, so this has
+to come before the first computation (PyTorch's workers never update)."""
+
+
 def configure_torch_backends(
     device: torch.device, n_threads: int | None = None, *, tf32: bool = False
 ) -> None:
@@ -1012,6 +1019,7 @@ def configure_torch_backends(
       - float32 matmul precision to 'high' (use TF32 on Ampere+) when ``tf32``,
         else 'highest'
       - cudnn.benchmark = False (no trial of every algorithm on a new shape)
+      - denormal floats count as zero on the CPU (:data:`FLUSH_DENORMALS`)
       - CPU thread count from :func:`resolve_cpu_threads` (for CPU and MPS
         fallback paths), which honours ``FFS_NUM_THREADS`` / ``OMP_NUM_THREADS``
         / the scheduler's allocation rather than seizing every core.
@@ -1030,6 +1038,8 @@ def configure_torch_backends(
     if device.type == "mps":
         _select_mps()
     torch.set_float32_matmul_precision("high" if tf32 else "highest")
+    if FLUSH_DENORMALS:
+        torch.set_flush_denormal(True)
     if device.type == "cuda":
         # Its search runs once per new shape, and ours are images, each its own shape: 1382 ms
         # for a 3x3x3 filter on a 0.8 mm T1 that then takes 1.3 ms instead of 2.5, so it pays

@@ -718,7 +718,7 @@ def _flow_hs(
     gx, gy, gz = grad
     if warped.device.type == "cpu" and not torch.compiler.is_compiling():
         from .cost import _make_kernel_1d
-        from .numba_kernels import flow_hs_cpu
+        from .hs_cpu import flow_hs_cpu
 
         k1d = _make_kernel_1d("gauss", 1.0, warped.device).to(dtype=warped.dtype)
         return flow_hs_cpu(warped, fixed, gx, gy, gz, alpha, n_iter, k1d)
