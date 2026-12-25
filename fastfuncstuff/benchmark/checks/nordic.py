@@ -273,4 +273,9 @@ class NordicMagCheck(NordicCheck):
         NordicCheck.report,
         summary="NORDIC on magnitude alone: ffs_nordic -magnitude-only (parity, default) "
         "against MATLAB NIFTI_NORDIC with magnitude_only.",
-    )
+        # named apart from the magnitude + phase runs, which share the figures
+        tools={**NordicCheck.report.tools, "ffs": "ffs_nordic (no phase, parity)",
+               "ffs_default": "ffs_nordic (no phase)"},
+        timing={**NordicCheck.report.timing, "ffs": "ffs_nordic (no phase, parity)",
+                "ffs_default": "ffs_nordic (no phase)"},
+    )  # fmt: skip
