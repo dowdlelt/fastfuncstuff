@@ -92,6 +92,8 @@ def compute_weight_image(
 
             mask = erode_many(mask, npeel=1, peelthr=17)
         else:
+            from .mask import _erode_6conn
+
             mask = _erode_6conn(mask)
         mask = largest_cluster_6conn(mask)
         w = w * mask.to(w.dtype)
@@ -294,16 +296,6 @@ def _thd_cliplevel(vol: Tensor, mfrac: float = 0.5) -> float:
     return ncut / sfac
 
 
-def _erode_6conn(mask: Tensor) -> Tensor:
-    """One-iteration 6-connectivity erosion (drop the boundary layer)."""
-    kernel = torch.zeros(1, 1, 3, 3, 3, device=mask.device, dtype=torch.float32)
-    for dz, dy, dx in [(1, 1, 1), (0, 1, 1), (2, 1, 1), (1, 0, 1), (1, 2, 1), (1, 1, 0), (1, 1, 2)]:
-        kernel[0, 0, dz, dy, dx] = 1.0
-    x = mask.float()[None, None]
-    cnt = F.conv3d(x, kernel, padding=1)[0, 0]
-    return (cnt >= 7.0) & mask  # survives only if it + all 6 neighbours are set
-
-
 def _median_filter_ball(vol: Tensor, radius: float) -> Tensor:
     """Median filter over a ball of the given radius (AFNI mri_medianfilter).
 
@@ -341,26 +333,6 @@ def _gaussian_smooth_3d(vol: Tensor, sigma: float | tuple[float, float, float]) 
     sigmas = tuple(sigma) if isinstance(sigma, (tuple, list)) else (sigma,) * 3
     if max(sigmas) <= 0:
         return vol
-    v = vol[None, None]  # (1, 1, D, H, W)
-    for axis, s in enumerate(sigmas):
-        if s <= 0 or vol.shape[axis] <= 1:
-            continue
-        radius = max(1, int(3.0 * s + 0.5))
-        x = torch.arange(-radius, radius + 1, dtype=torch.float32, device=vol.device)
-        k = torch.exp(-0.5 * (x / s) ** 2)
-        k = k / k.sum()
-        if axis == 0:
-            v = F.conv3d(
-                replicate_pad_3d(v, (0, 0, 0, 0, radius, radius)), k[None, None, :, None, None]
-            )
-        elif axis == 1:
-            v = F.conv3d(
-                F.pad(v, (0, 0, radius, radius, 0, 0), mode="replicate"),
-                k[None, None, None, :, None],
-            )
-        else:
-            v = F.conv3d(
-                F.pad(v, (radius, radius, 0, 0, 0, 0), mode="replicate"),
-                k[None, None, None, None, :],
-            )
-    return v[0, 0]
+    from .cost import _separable_smooth_3d
+
+    return _separable_smooth_3d(vol, sigmas)
