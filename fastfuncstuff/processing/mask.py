@@ -341,6 +341,10 @@ def erode_many(mask: Tensor, npeel: int = 1, peelthr: int = 17) -> Tensor:
         return mask
 
     thr = min(18, peelthr)
+    if mask.device.type == "cpu":
+        from . import mask_cpu
+
+        return torch.from_numpy(mask_cpu.erode_many(mask.numpy(), npeel, thr))
     layer = torch.zeros(mask.shape, dtype=torch.int16, device=mask.device)
     cur = mask.clone()
     for pp in range(1, npeel + 1):
@@ -379,16 +383,9 @@ def largest_cluster_6conn(mask: Tensor) -> Tensor:
     """
     if not bool(mask.any()):
         return mask
-    from scipy import ndimage
+    from . import mask_cpu
 
-    labels, n = ndimage.label(
-        mask.detach().cpu().numpy(), structure=ndimage.generate_binary_structure(3, 1)
-    )
-    if n <= 1:
-        return mask
-    counts = numpy.bincount(labels.ravel())
-    counts[0] = 0
-    return torch.from_numpy(labels == int(counts.argmax())).to(device=mask.device)
+    return torch.from_numpy(mask_cpu.largest_cluster(mask.detach().cpu().numpy())).to(mask.device)
 
 
 # ---------------------------------------------------------------------------
@@ -427,233 +424,68 @@ def _afni_cliplevel(im: numpy.ndarray, mfrac: float = 0.5) -> float:
     """``THD_cliplevel`` on a float image, bin for bin (10000-bin histogram)."""
     if mfrac <= 0.0 or mfrac >= 0.99:
         mfrac = 0.5
+    from . import mask_cpu
+
     nhist = 10000
-    v = im.ravel().astype(numpy.float32)
-    fac = float(v.max()) if v.size else 0.0
-    if fac < 1.0e-100:
+    if not im.size:
         return 0.0
-    sfac = nhist / fac
-    pos = v[v > 0.0]
-    kk = (sfac * pos.astype(numpy.float64) + 0.499).astype(numpy.int64)
-    kk = kk[kk <= nhist]
-    npos = kk.size
+    vol = numpy.asarray(im, numpy.float32).reshape((1,) * (3 - im.ndim) + im.shape)
+    hist, dsum, sfac = mask_cpu.clip_histogram(vol, nhist)
+    npos = int(hist.sum())
     if npos <= 222:
         return 0.0
-    hist = numpy.bincount(kk, minlength=nhist + 1)
-    dsum = float((kk.astype(numpy.float64) ** 2).sum())
 
-    # Start at the cut holding the upper 65% of positive voxels.
-    qq = int(0.65 * npos)
-    ib = int(numpy.rint(0.5 * numpy.sqrt(dsum / npos)))
-    ii, acc = nhist - 1, 0
-    while ii >= ib and acc < qq:
-        acc += int(hist[ii])
-        ii -= 1
-    ncut = ii
-    # cut = mfrac * median of everything at or above the cut, to a fixed point.
-    cum_from_top = numpy.cumsum(hist[:nhist][::-1])[::-1]  # count in [i, nhist)
-    for _ in range(66):
-        nabove = int(cum_from_top[ncut]) if ncut < nhist else 0
-        nhalf = nabove // 2
-        ii, acc = ncut, 0
-        while ii < nhist and acc < nhalf:
-            acc += int(hist[ii])
-            ii += 1
-        nold = ncut
-        ncut = int(mfrac * ii)
-        if ncut == nold:
-            break
+    # Start at the cut holding the upper 65% of positive voxels, no lower than half the RMS.
+    half_rms = int(numpy.rint(0.5 * numpy.sqrt(dsum / npos)))
+    ncut = mask_cpu.settle_cut(hist, nhist, mfrac, int(0.65 * npos), half_rms)
     return float(numpy.float32(ncut / sfac))
 
 
-def _afni_cliplevel_gradual(im: numpy.ndarray, mfrac: float = 0.5) -> numpy.ndarray:
-    """``THD_cliplevel_gradual``: octant clip levels about the centre of mass,
+def _afni_above_cliplevel_gradual(im: numpy.ndarray, mfrac: float = 0.5) -> numpy.ndarray:
+    """``im >= THD_cliplevel_gradual``: octant clip levels about the centre of mass,
     trilinearly blended. ``im`` is (nz, ny, nx); AFNI's i/j/k are x/y/z."""
-    nz, ny, nx = im.shape
-    it, jt, kt = nx - 1, ny - 1, nz - 1
-    w = numpy.abs(im.astype(numpy.float64))
-    tot = w.sum()
-    zc_, yc_, xc_ = (
-        (w.sum(axis=(1, 2)) * numpy.arange(nz)).sum() / tot,
-        (w.sum(axis=(0, 2)) * numpy.arange(ny)).sum() / tot,
-        (w.sum(axis=(0, 1)) * numpy.arange(nx)).sum() / tot,
-    )
-    ic, jc, kc = (int(numpy.rint(numpy.float32(c))) for c in (xc_, yc_, zc_))
+    from . import mask_cpu
+
+    centre = [int(numpy.rint(numpy.float32(c))) for c in mask_cpu.centre_of_mass(im)]
     floor_val = 0.333 * _afni_cliplevel(im, mfrac)
-    di = max(int(numpy.rint(0.01 * nx)), 1)
-    dj = max(int(numpy.rint(0.01 * ny)), 1)
-    dk = max(int(numpy.rint(0.01 * nz)), 1)
-    icm, icp = max(ic - di, 0), min(ic + di, it)
-    jcm, jcp = max(jc - dj, 0), min(jc + dj, jt)
-    kcm, kcp = max(kc - dk, 0), min(kc + dk, kt)
-    xr = ((0, icp), (icm, it))
-    yr = ((0, jcp), (jcm, jt))
-    zr = ((0, kcp), (kcm, kt))
-    clip = numpy.zeros((2, 2, 2))  # [z][y][x] octant
-    for a in range(2):
-        for b in range(2):
-            for c in range(2):
-                (za, zb), (ya, yb), (xa, xb) = zr[a], yr[b], xr[c]
-                val = _afni_cliplevel(im[za : zb + 1, ya : yb + 1, xa : xb + 1], mfrac)
-                clip[a, b, c] = max(val, floor_val)
-
-    def frac(n_idx: int, c: int, t: int) -> numpy.ndarray:
-        p0, p1 = 0.5 * c, 0.5 * (c + t)
+    halves, blend = [], []
+    for n, c in zip(im.shape, centre, strict=True):
+        last, over = n - 1, max(int(numpy.rint(0.01 * n)), 1)
+        halves.append((slice(0, min(c + over, last) + 1), slice(max(c - over, 0), n)))
+        p0, p1 = 0.5 * c, 0.5 * (c + last)
         inv = 1.0 / (p1 - p0) if p1 > p0 else 0.0
-        return numpy.clip((numpy.arange(n_idx) - p0) * inv, 0.0, 1.0)
-
-    x1 = frac(nx, ic, it)[None, None, :]
-    y1 = frac(ny, jc, jt)[None, :, None]
-    z1 = frac(nz, kc, kt)[:, None, None]
-    x0, y0, z0 = 1.0 - x1, 1.0 - y1, 1.0 - z1
-    out = numpy.zeros(im.shape)
-    for a, za in ((0, z0), (1, z1)):
-        for b, yb in ((0, y0), (1, y1)):
-            for c, xc in ((0, x0), (1, x1)):
-                out = out + clip[a, b, c] * za * yb * xc
-    return out.astype(numpy.float32)
+        upper = numpy.clip((numpy.arange(n) - p0) * inv, 0.0, 1.0)
+        blend.append(numpy.stack([1.0 - upper, upper]))
+    clip = numpy.zeros((2, 2, 2))  # [z][y][x] octant
+    for octant in numpy.ndindex(2, 2, 2):
+        box = tuple(h[k] for h, k in zip(halves, octant, strict=True))
+        clip[octant] = max(_afni_cliplevel(im[box], mfrac), floor_val)
+    return mask_cpu.above_blend(im, clip, *blend)
 
 
 def _afni_fillin_once(mask: numpy.ndarray, nside: int) -> tuple[numpy.ndarray, int]:
     """``THD_mask_fillin_once``: fill an unset voxel with a set voxel within
     1..nside on BOTH sides along some axis. Voxels within nside of any edge are
     never considered, and fills are applied after the sweep (simultaneously)."""
-    return _afni_fillin_pass(mask, nside)
+    from . import mask_cpu
+
+    return mask_cpu.fill_between(mask, nside)
 
 
 def _afni_fillin_completely(mask: numpy.ndarray, nside: int) -> numpy.ndarray:
-    """``_afni_fillin_once`` until a pass fills nothing.
+    """``_afni_fillin_once`` until a pass fills nothing."""
+    from . import mask_cpu
 
-    After a pass, the only voxels whose fill test can have changed are unset ones
-    within ``nside`` (along an axis) of what that pass filled -- nothing else's
-    neighbourhood changed, and whatever qualified before was filled then -- so
-    once a pass fills few voxels the next evaluates exactly those candidates by
-    indexing rather than sweeping the grid.  Same passes, same masks; on a
-    4.2M-voxel automask the dozen trailing passes that fill tens of voxels each
-    stopped costing a 30-45 ms grid sweep apiece.
-    """
-    out, n = _afni_fillin_pass(mask, nside)
-    if n == 0:
-        return out
-    shape = out.shape
-    ns = [min((m - 1) // 2, nside) for m in shape]
-    stride = (shape[1] * shape[2], shape[2], 1)
-    out = numpy.ascontiguousarray(out)
-    flat = out.reshape(-1)  # a view: writes below land in ``out``
-    filled = numpy.flatnonzero(flat & ~numpy.ascontiguousarray(mask).reshape(-1))
-    # Offsets of every voxel within nside along one axis, in flat-index units.
-    reach = numpy.array(
-        [
-            sign * d * stride[ax]
-            for ax in range(3)
-            for d in range(1, ns[ax] + 1)
-            for sign in (1, -1)
-        ],
-        dtype=numpy.int64,
-    )
-    while filled.size:
-        if filled.size * reach.size > flat.size // 16:
-            # Many fills: a grid sweep is cheaper than that many candidates.
-            before = flat.copy()
-            out, n = _afni_fillin_pass(out, nside)
-            if n == 0:
-                break
-            out = numpy.ascontiguousarray(out)
-            flat = out.reshape(-1)
-            filled = numpy.flatnonzero(flat & ~before)
-            continue
-        cand = sorted_unique(numpy.concatenate([filled, (filled[:, None] + reach).ravel()]))
-        cand = cand[(cand >= 0) & (cand < flat.size)]
-        # Inside the core (never within nside of an edge), and still unset.
-        z, rem = numpy.divmod(cand, stride[0])
-        y, x = numpy.divmod(rem, stride[1])
-        inside = (
-            (z >= ns[0])
-            & (z < shape[0] - ns[0])
-            & (y >= ns[1])
-            & (y < shape[1] - ns[1])
-            & (x >= ns[2])
-            & (x < shape[2] - ns[2])
-        )
-        cand = cand[inside]
-        cand = cand[~flat[cand]]
-        if cand.size == 0:
-            break
-        qualifies = numpy.zeros(cand.size, dtype=bool)
-        for ax in range(3):
-            if ns[ax] == 0:
-                continue
-            plus = numpy.zeros(cand.size, dtype=bool)
-            minus = numpy.zeros(cand.size, dtype=bool)
-            for d in range(1, ns[ax] + 1):
-                plus |= flat[cand + d * stride[ax]]
-                minus |= flat[cand - d * stride[ax]]
-            qualifies |= plus & minus
-        filled = cand[qualifies]
-        # Applied after the sweep, as THD_mask_fillin_once does.
-        flat[filled] = True
-    return out
-
-
-def _afni_fillin_pass(mask: numpy.ndarray, nside: int) -> tuple[numpy.ndarray, int]:
-    """One full fill-in sweep, over the mask's bounding box only.
-
-    Exact: a fill needs set voxels on both sides along an axis, so it lies inside
-    the box, and the box is read ``nside`` further (clamped at the volume edge,
-    where the full-grid sweep has nothing beyond either).
-    """
-    shape = mask.shape
-    ns = [min((n - 1) // 2, nside) for n in shape]
-    if not any(ns):
-        return mask, 0
-    hits = [
-        numpy.flatnonzero(mask.any(axis=tuple(a for a in range(3) if a != ax))) for ax in range(3)
-    ]
-    if any(h.size == 0 for h in hits):
-        return mask, 0
-    # Where a voxel may fill: the box, inside the core (nside from every edge).
-    lo = [max(int(h[0]), s) for h, s in zip(hits, ns, strict=True)]
-    hi = [min(int(h[-1]) + 1, n - s) for h, n, s in zip(hits, shape, ns, strict=True)]
-    if any(a >= b for a, b in zip(lo, hi, strict=True)):
-        return mask, 0
-    # What it reads: nside further along each axis.  Clamped at the volume edge,
-    # where the full-grid sweep has nothing beyond either.
-    rlo = [max(0, a - s) for a, s in zip(lo, ns, strict=True)]
-    rhi = [min(n, b + s) for b, n, s in zip(hi, shape, ns, strict=True)]
-    sub = mask[tuple(slice(a, b) for a, b in zip(rlo, rhi, strict=True))]
-    fill = numpy.zeros_like(sub)
-    core = tuple(slice(a - r, b - r) for a, b, r in zip(lo, hi, rlo, strict=True))
-    for axis in range(3):
-        s, n = ns[axis], sub.shape[axis]
-        if s == 0:
-            continue
-        plus = numpy.zeros_like(sub)
-        minus = numpy.zeros_like(sub)
-        for d in range(1, s + 1):
-            if d >= n:
-                break
-            src = [slice(None)] * 3
-            dst = [slice(None)] * 3
-            src[axis], dst[axis] = slice(d, n), slice(0, n - d)
-            plus[tuple(dst)] |= sub[tuple(src)]
-            minus[tuple(src)] |= sub[tuple(dst)]
-        fill[core] |= (plus & minus)[core]
-    fill &= ~sub
-    count = int(fill.sum())
-    if count == 0:
-        return mask, 0
-    out = mask.copy()
-    out[tuple(slice(a, b) for a, b in zip(rlo, rhi, strict=True))] |= fill
-    return out, count
+    return mask_cpu.fill_between(mask, nside, repeat=True)[0]
 
 
 def _afni_dilate_once(mask: numpy.ndarray, nmm: int) -> numpy.ndarray:
     """3dAutomask's ``-dilate`` step: ``THD_mask_dilate(..., 3, NN2)`` adds every
     unset voxel with at least 3 of its 18 neighbours set, then
     ``THD_mask_fillin_completely`` closes what that opened."""
-    t = torch.from_numpy(mask)
-    m = (t | (~t & (_count_neighbors_18_replicate(t) >= 3))).numpy()
-    return _afni_fillin_completely(m, nmm)
+    from . import mask_cpu
+
+    return _afni_fillin_completely(mask_cpu.dilate18(mask, 3), nmm)
 
 
 def automask(
@@ -684,14 +516,18 @@ def automask(
     than the old GPU version even on a 1 mm head); the mask comes back on
     ``device`` or, by default, on ``vol``'s device.
     """
+    from . import mask_cpu
+
     out_device = device if device is not None else vol.device
-    im = vol.detach().cpu().numpy().astype(numpy.float32)
-    im = numpy.nan_to_num(im, nan=0.0, posinf=0.0, neginf=0.0)
-    if not (im > 0).any():
+    im = vol.detach().cpu().contiguous().to(torch.float32).numpy()
+    if not numpy.isfinite(top := mask_cpu.finite_max(im)):
+        im = numpy.nan_to_num(im, nan=0.0, posinf=0.0, neginf=0.0)
+        top = mask_cpu.finite_max(im)
+    if not top > 0:
         # 3dAutomask returns the whole volume here (cliplevel 0); no signal is no brain.
         return torch.zeros(im.shape, dtype=torch.bool, device=out_device)
     if gradual:
-        m = im >= _afni_cliplevel_gradual(im, clip_frac)
+        m = _afni_above_cliplevel_gradual(im, clip_frac)
     else:
         m = im >= _afni_cliplevel(im, clip_frac)
     if not m.any() or min(im.shape) < 2:
