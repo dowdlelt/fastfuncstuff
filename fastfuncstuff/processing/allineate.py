@@ -1482,6 +1482,30 @@ def _compute_param_bounds(
     return bounds
 
 
+def _shift_search_shape(
+    base_shape: tuple[int, ...],
+    base_affine: np.ndarray,
+    source_shape: tuple[int, ...],
+    source_affine: np.ndarray,
+    frac: float = 0.5,
+) -> tuple[int, int, int]:
+    """Grid (z, y, x) whose size sets the translation range: the base's, except along an
+    axis where the base is thinner than ``frac`` of the source, which gives its own size.
+
+    A third of a 46 mm slab is 15 mm, while a slab and a whole brain can sit further apart
+    than that in their headers: one pair of sessions needed 20 mm, stopped at 15 and
+    ended 9 mm off."""
+    ab = np.asarray(base_affine, float)[:3, :3]
+    a_s = np.asarray(source_affine, float)[:3, :3]
+    vox = np.linalg.norm(ab, axis=0)
+    along = np.abs((ab / vox).T @ a_s) @ np.asarray(source_shape[::-1][:3], float)  # mm
+    size = [
+        n if n * v >= frac * mm else int(round(mm / v))
+        for n, v, mm in zip(base_shape[::-1][:3], vox, along, strict=True)
+    ]
+    return size[2], size[1], size[0]
+
+
 def _get_free_mask(dof: str) -> np.ndarray:
     """Return boolean mask of which parameters are free."""
     free = np.ones(12, dtype=bool)
@@ -2116,6 +2140,7 @@ def _coarse_search(
     init_translation: Tensor,
     device: torch.device,
     verb: int = 1,
+    search_shape: tuple[int, ...] | None = None,
 ) -> list[Tensor]:
     """Two-phase broad coarse search (AFNI-style ranges).
 
@@ -2129,7 +2154,7 @@ def _coarse_search(
 
     Returns the top ``tbest`` parameter vectors (best first).
     """
-    nz, ny, nx = base.shape
+    nz, ny, nx = search_shape or base.shape
     rs = config.range_scale
     # Per-axis translation half-range, in this grid's voxels.
     shift_range = torch.tensor(
@@ -4259,6 +4284,8 @@ class _GridSetup:
     """Base voxels the source's field of view covered at the start pose (None: all)."""
     brain_weight: Tensor | None = None
     """The base-side weight before it was cut to ``start_footprint``."""
+    search_shape: tuple[int, ...] | None = None
+    """Grid whose size sets the translation range (see ``_shift_search_shape``)."""
 
 
 def _prepare_grid(
@@ -4628,8 +4655,19 @@ def _prepare_grid(
     init_params = identity_params(device=device)
 
     # Parameter bounds centred on identity (the residual after the baked shift).
+    search_shape = tuple(base_opt.shape)
+    if cross_grid and "affine" in base_header and "affine" in source_header:
+        full = _shift_search_shape(
+            base.shape, base_header["affine"], source_native.shape, source_header["affine"]
+        )
+        # base_opt may be cropped: only an axis the source sets is taken from here.
+        search_shape = tuple(
+            o if f == n else f for o, f, n in zip(search_shape, full, base.shape, strict=True)
+        )
+        if verb >= 1 and full != tuple(base.shape):
+            print("  The base is a thin slab of the source: shifts are searched over the source")
     bounds = _compute_param_bounds(
-        base_opt.shape,
+        search_shape,
         range_scale=config.range_scale,
         rot_range=config.coarse_range,
         shift_frac=config.coarse_shift_frac,
@@ -4670,6 +4708,7 @@ def _prepare_grid(
         ctx=ctx,
         voxdims=voxdims,
         bounds=bounds,
+        search_shape=search_shape,
         sample=sample,
         init_params=init_params,
         native_alternative=not cross_grid and bool(np.any(cmass_shift != np.rint(cmass_shift))),
@@ -5437,6 +5476,7 @@ def _align(
             empty_device_cache(device)
     else:
         # Other costs: the split translation→rotation sweep on a downsampled grid.
+        search = setup.search_shape or tuple(base_opt.shape)
         min_dim = min(base_opt.shape)
         max_ds = 2 if ctx.name in _HIST_COSTS else 4
         if min_dim >= 128:
@@ -5471,6 +5511,10 @@ def _align(
                     coarse_init[:3],
                     device,
                     verb,
+                    tuple(
+                        d if f == n else round(f / ds_factor)
+                        for d, f, n in zip(base_ds.shape, search, base_opt.shape, strict=True)
+                    ),
                 )
 
             trial_params_list = []
@@ -5491,6 +5535,7 @@ def _align(
                 init_params[:3],
                 device,
                 verb,
+                search,
             )
             trial_params_list = [p.cpu().numpy().copy() for p in best_list]
 
