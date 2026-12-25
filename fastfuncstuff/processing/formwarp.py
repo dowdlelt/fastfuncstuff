@@ -58,6 +58,7 @@ except ImportError:  # pragma: no cover - tqdm is a hard dep in practice
 
 from .cost import (
     LocalCorrelationCPU,
+    _fused_on_cpu,
     _packed_lpa_correlation,
     _packed_lpc_correlation,
     _separable_smooth_3d,
@@ -863,6 +864,8 @@ def _smooth_field(
             if vol.shape[axis] > 1:
                 vol = _conv1d_along_axis(vol, k, axis, 3)
         return vol[0, 0], vol[0, 1], vol[0, 2]
+    if xd.device.type == "cpu":  # one at a time there: a bank only adds a copy
+        return tuple(_separable_smooth_3d(c, sigma) for c in (xd, yd, zd))  # type: ignore[return-value]
     packed = torch.stack((xd, yd, zd), dim=0)[None]
     smoothed = _separable_smooth_3d(packed, sigma, kernel_type="gauss")[0]
     return smoothed[0], smoothed[1], smoothed[2]
@@ -1365,6 +1368,10 @@ def _grad3(vol: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     respectively, matching the (x, y, z) displacement component order used everywhere
     else in the project. Edges use a one-sided difference via replicate padding.
     """
+    if _fused_on_cpu(vol):
+        from .volume_cpu import grad3_cpu
+
+        return grad3_cpu(vol)
     gz = torch.zeros_like(vol)
     gy = torch.zeros_like(vol)
     gx = torch.zeros_like(vol)

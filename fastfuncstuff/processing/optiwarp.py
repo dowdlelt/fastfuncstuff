@@ -77,6 +77,7 @@ except ImportError:  # pragma: no cover - tqdm is a hard dep in practice
     _tqdm = None
 
 from .cost import (
+    _fused_on_cpu,
     _lpa_from_moments,
     _lpc_from_moments,
     _separable_smooth_3d,
@@ -393,6 +394,10 @@ def _max_norm(v: Field) -> float:
     # op rather than math.sqrt so the sqrt still happens in the field's dtype —
     # widening to float64 first would shift it by ~1e-7 relative, which is
     # enough to flip the squaring-count comparison right at its boundary.
+    if _fused_on_cpu(*v):
+        from .volume_cpu import largest_norm_cpu
+
+        return largest_norm_cpu(*v)
     return (v[0] ** 2 + v[1] ** 2 + v[2] ** 2).max().sqrt().item()
 
 
@@ -568,6 +573,10 @@ def _flow_demons(
     blows up in flat regions. Adding ``diff^2 / K^2`` to the denominator bounds the step
     at ``K/2`` voxels and smoothly kills the force where gradient information is absent.
     """
+    if _fused_on_cpu(warped, fixed, *grad):
+        from .volume_cpu import demons_cpu
+
+        return demons_cpu(warped, fixed, grad, noise, _EPS)
     gx, gy, gz = grad
     diff = warped - fixed
     denom = gx * gx + gy * gy + gz * gz + (diff * diff) / (noise * noise)
@@ -762,7 +771,8 @@ def _flow_update(
     """One optical-flow displacement increment for the current warped image."""
     grad = _grad3(warped)
     if cfg.symmetric_force and cfg.force in ("demons", "hs"):
-        grad = tuple(0.5 * (g + gf) for g, gf in zip(grad, fixed_grad, strict=True))  # type: ignore[assignment]
+        for g, gf in zip(grad, fixed_grad, strict=True):
+            g.add_(gf).mul_(0.5)
     if cfg.force == "demons":
         return _flow_demons(warped, fixed, grad, cfg.demons_noise)
     if cfg.force == "lk":
@@ -790,6 +800,21 @@ def _flow_update(
 # ---------------------------------------------------------------------------
 # One pyramid level
 # ---------------------------------------------------------------------------
+
+
+def _mean_square_correlation(moments: tuple[Tensor, ...], weight: Tensor) -> float:
+    if _fused_on_cpu(*moments, weight):
+        from .volume_cpu import local_square_cpu
+
+        return local_square_cpu(moments, weight, _EPS)
+    wn = moments[0].clamp(min=_EPS)
+    am = moments[1] / wn
+    bm = moments[2] / wn
+    cov = moments[5] / wn - am * bm
+    va = (moments[3] / wn - am * am).clamp(min=_EPS)
+    vb = (moments[4] / wn - bm * bm).clamp(min=_EPS)
+    cc = cov * cov / (va * vb)
+    return float((weight * cc).sum() / weight.sum().clamp(min=_EPS))
 
 
 def _optiflow_level(
@@ -829,9 +854,9 @@ def _optiflow_level(
     # is a fallback for a level that inherits an already-folded field from the level
     # above, where nothing it can produce is legal and returning nothing helps no one.
     best_cost, best_iter = float("inf"), 0
-    best: Field = tuple(c.clone() for c in fwd)  # type: ignore[assignment]
+    best = fwd  # nothing below writes into a field, so the best ones need no copy
     any_cost, any_iter = float("inf"), 0
-    any_best: Field = tuple(c.clone() for c in fwd)  # type: ignore[assignment]
+    any_best = fwd
     costs: list[float] = []
     jac = jacobian_determinant(*fwd)
     n_damped = 0
@@ -866,14 +891,7 @@ def _optiflow_level(
                         "box",
                         fixed_moments,
                     )
-                    wn = moments[0].clamp(min=_EPS)
-                    am = moments[1] / wn
-                    bm = moments[2] / wn
-                    cov = moments[5] / wn - am * bm
-                    va = (moments[3] / wn - am * am).clamp(min=_EPS)
-                    vb = (moments[4] / wn - bm * bm).clamp(min=_EPS)
-                    cc = cov * cov / (va * vb)
-                    cost_val = float(-(weight * cc).sum() / weight.sum().clamp(min=_EPS))
+                    cost_val = -_mean_square_correlation(moments, weight)
                 else:
                     moments = _smoothed_weighted_moments_3d_from_fixed(
                         warped,
@@ -911,10 +929,10 @@ def _optiflow_level(
             legal = not cfg.fold_aware_best or float(jac.min()) >= cfg.jac_floor
             if cost_val < any_cost:
                 any_cost, any_iter = cost_val, len(costs) - 1
-                any_best = tuple(c.clone() for c in fwd)  # type: ignore[assignment]
+                any_best = fwd
             if cost_val < best_cost and legal:
                 best_cost, best_iter = cost_val, len(costs) - 1
-                best = tuple(c.clone() for c in fwd)  # type: ignore[assignment]
+                best = fwd
 
             if bar is not None:
                 bar.update(1)
@@ -931,7 +949,8 @@ def _optiflow_level(
 
             # Drive the flow only from voxels the metric cares about; an unmasked
             # background gradient otherwise pulls the field outward at the edges.
-            ux, uy, uz = ux * weight, uy * weight, uz * weight
+            for c in (ux, uy, uz):
+                c.mul_(weight)
 
             # Fluid regularization, then step-size control.
             ux, uy, uz = _smooth_field(ux, uy, uz, cfg.update_sigma)
@@ -942,10 +961,11 @@ def _optiflow_level(
                 ux, uy, uz = _apply_void_guard(ux, uy, uz, guard, cfg.void_guard)
             if flags:
                 ux, uy, uz = _apply_axis_flags(ux, uy, uz, flags)
-            mag = float((ux**2 + uy**2 + uz**2).max().sqrt())
+            mag = _max_norm((ux, uy, uz))
             if mag > _EPS and mag > cfg.max_step:
                 s = cfg.max_step / mag
-                ux, uy, uz = ux * s, uy * s, uz * s
+                for c in (ux, uy, uz):
+                    c.mul_(s)
 
             # Compose "update first, then the running field": the new warped image is
             # W(p + u(p)), the compositive demons update. The elastic smoothing and
