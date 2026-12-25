@@ -1079,3 +1079,15 @@ def test_nordic_plan_covers_the_rebuild_of_long_runs():
     copies = nordic_rebuild_patches(m, n, 8) * 2.5 * m * n * 8
     assert plan["fits"] and held + copies <= 11.93 * gb
     assert b > 12  # and more of them than when a whole batch was rebuilt at once
+
+
+def test_motion_batches_keep_every_thread_busy_without_holding_the_run(monkeypatch):
+    """Two volumes a thread left cores idle at the end of each estimation batch; the whole
+    run at once held it five times over."""
+    from fastfuncstuff.memory import compute_moco_resample_batch_size
+
+    monkeypatch.setattr(memory_module, "CPU_BATCH_BYTES", 1)  # the per-thread floor alone
+    threads = torch.get_num_threads()
+    size = (30, 64, 64, 1000, torch.device("cpu"))
+    assert compute_moco_resample_batch_size(*size) == 2 * threads
+    assert compute_moco_resample_batch_size(*size, per_thread=16) == 16 * threads

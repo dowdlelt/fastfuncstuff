@@ -1408,6 +1408,7 @@ def compute_moco_resample_batch_size(
     interp: str = "wsinc5",
     twopass: bool = False,
     smoothed: bool = False,
+    per_thread: int = 2,
 ) -> int:
     """Compute batch size for Pass 2 motion-correction resampling.
 
@@ -1435,6 +1436,8 @@ def compute_moco_resample_batch_size(
     interp : str
         Interpolation method; determines ntaps (wsinc5→11, heptic→8,
         quintic→6, cubic→4, linear→1).
+    per_thread : int
+        Fewest volumes a CPU thread is given (see :func:`cap_cpu_batch`).
 
     Returns
     -------
@@ -1453,7 +1456,7 @@ def compute_moco_resample_batch_size(
         return 1
 
     batch_size = max(1, min(nt, usable // per_vol_bytes))
-    return cap_cpu_batch(batch_size, per_vol_bytes, device)
+    return cap_cpu_batch(batch_size, per_vol_bytes, device, per_thread)
 
 
 # Points in flight needed to keep one streaming multiprocessor at its peak
