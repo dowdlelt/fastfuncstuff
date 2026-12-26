@@ -101,7 +101,7 @@ def test_header_move_keeps_the_voxel_truth_and_starts_off_by_the_move():
     pair = build_allineate(par, p, seed=3, device=CPU)
     np.testing.assert_allclose(pair.truth, truth_matrix(pair.base_grid, pair.source_grid, None))
     err = linear_error_mm(pair.start, pair.truth, pair.source_grid, mask_points(pair.mask))
-    np.testing.assert_allclose(err, 6.0, rtol=1e-9)
+    np.testing.assert_allclose(err, 6.0, atol=1e-5)  # a file's header is float32
 
 
 def test_linear_error_is_in_source_millimetres():
@@ -208,7 +208,7 @@ def test_equivariance_moves_only_the_header_by_the_stated_amount():
     moved = build_equivariance(rp, {"rot": 0.0, "shift": 7.0, "noise": 0.0}, 1, CPU)
     torch.testing.assert_close(still.source, moved.source)
     err = linear_error_mm(moved.start, still.start, g, mask_points(still.mask))
-    np.testing.assert_allclose(err, 7.0, rtol=1e-9)
+    np.testing.assert_allclose(err, 7.0, atol=1e-5)  # a file's header is float32
 
 
 def test_a_label_map_beside_a_stripped_parent_is_not_its_brain_mask(tmp_path):
@@ -494,3 +494,17 @@ def test_epi_distortion_peaks_at_the_stated_shift_below_and_spares_the_top():
     diff = (bent.source - plain.source).abs().numpy()
     assert diff[wz > lo + 0.6 * (hi - lo)].max() < 0.01
     assert diff[wz < lo + 0.4 * (hi - lo)].max() > 0.05
+
+
+def test_a_case_in_memory_has_the_header_of_its_saved_file(tmp_path):
+    """Rounding the header by 3e-6 mm moved a thin slab's fit by 8 mm: the bench and the
+    command must be given the same numbers."""
+    from fastfuncstuff.processing.io import load_image, save_image
+
+    tilt = rigid([6.1, 7.4, 9.3], [1 / 3, -2 / 3, 1 / 7], [0, 0, 0])
+    grid = Grid(tilt @ np.diag([0.9, 0.9, 1.1, 1.0]), (4, 5, 6))
+    for claimed in (None, rigid([1, 2, 3], [0.1, 0.2, 0.3], [0, 0, 0]) @ grid.affine):
+        header = grid.header(claimed)
+        save_image(torch.ones(grid.shape), tmp_path / "x.nii.gz", header_info=header)
+        _, read = load_image(tmp_path / "x.nii.gz")
+        np.testing.assert_array_equal(read["affine"], header["affine"])
