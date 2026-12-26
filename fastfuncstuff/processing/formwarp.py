@@ -536,6 +536,14 @@ def _warp_diff(
         from .numba_kernels import WarpLinearCPU
 
         return WarpLinearCPU.apply(source, xd, yd, zd)
+    if (
+        source.device.type == "mps"
+        and source.dtype == torch.float32
+        and not (torch.is_grad_enabled() and any(t.requires_grad for t in (source, xd, yd, zd)))
+    ):
+        from ..metal_kernels import warp_image_metal
+
+        return warp_image_metal(source, (xd, yd, zd), replicate=True)
     nz, ny, nx = source.shape
     device = source.device
     dtype = source.dtype
@@ -666,6 +674,10 @@ def _local_cc_update(
         from .numba_kernels import local_cc_update_cpu
 
         return local_cc_update_cpu(f, m, weight, radius, _LOCAL_CC_EPS, n_box)
+    if f.device.type == "mps" and f.dtype == torch.float32:
+        from ..metal_kernels import local_cc_update_metal
+
+        return local_cc_update_metal(f, m, weight, radius, _EPS, _LOCAL_CC_EPS, n_box)
 
     w = weight
     wf = w * f
@@ -1020,7 +1032,7 @@ def _regularize_field(field: Field, sigma: float, config: SynConfig) -> Field:
             torch.lerp(field[1], out[1], keep),
             torch.lerp(field[2], out[2], keep),
         )
-    return _zero_faces(out) if config.pin_boundary else out
+    return _zero_faces(out, inplace=True) if config.pin_boundary else out
 
 
 def _void_guard_field(cover: Tensor, sigma: float = 2.0) -> tuple[Tensor, ...] | None:
@@ -1183,11 +1195,34 @@ def _zero_faces(field: Field, *, inplace: bool = False) -> Field:
 def _compose_update(
     update: Field,
     warping: Field,
+    scale: float = 1.0,
     voxel_grid: tuple[Tensor, Tensor, Tensor] | None = None,
 ) -> Field:
-    """ITK ``ComposeDisplacementFieldsImageFilter``: ``w(x) + u(x + w(x))``."""
+    """ITK ``ComposeDisplacementFieldsImageFilter``: ``w(x) + scale * u(x + w(x))``."""
+    if warping[0].device.type == "mps" and warping[0].dtype == torch.float32:
+        from ..metal_kernels import compose_field_metal
+
+        return compose_field_metal(update, warping, scale)
+    if warping[0].device.type == "cpu" and not torch.compiler.is_compiling():
+        from .numba_kernels import compose_scaled_cpu
+
+        return compose_scaled_cpu(update, warping, scale)
     s = _sample_field_zeros(update, *warping, voxel_grid=voxel_grid)
-    return warping[0] + s[0], warping[1] + s[1], warping[2] + s[2]
+    x, y, z = (w + scale * c for w, c in zip(warping, s, strict=True))
+    return x, y, z
+
+
+def _peak_length(d: Field) -> float:
+    """Length of the longest vector of a field."""
+    if d[0].device.type == "cpu":
+        from .numba_kernels import field_peak_cpu
+
+        return field_peak_cpu(d)
+    if d[0].device.type == "mps" and d[0].dtype == torch.float32:
+        from ..metal_kernels import field_peak_metal
+
+        return field_peak_metal(d)
+    return float((d[0] ** 2 + d[1] ** 2 + d[2] ** 2).max().sqrt())
 
 
 def _invert_field_itk(
@@ -1207,6 +1242,10 @@ def _invert_field_itk(
         from .numba_kernels import invert_field_itk_cpu
 
         return invert_field_itk_cpu(d, init, max_iter, mean_tol, max_tol)
+    if d[0].device.type == "mps" and d[0].dtype == torch.float32:
+        from ..metal_kernels import invert_field_itk_metal
+
+        return invert_field_itk_metal(d, init, max_iter, mean_tol, max_tol)
     nz, ny, nx = d[0].shape
     if voxel_grid is None:
         voxel_grid = torch.meshgrid(
@@ -1422,14 +1461,17 @@ def _warp_level_from_full(
     """Sample a full-resolution image at an ITK level grid's points displaced by
     ``(xd, yd, zd)`` (level voxels), zero outside: ITK SyN's
     ``DownsampleImagesForMetricDerivatives`` resampling. Differentiable in the field."""
-    if (
-        full.device.type == "cpu"
-        and not torch.compiler.is_compiling()
-        and not (torch.is_grad_enabled() and any(t.requires_grad for t in (full, xd, yd, zd)))
+    if not torch.compiler.is_compiling() and not (
+        torch.is_grad_enabled() and any(t.requires_grad for t in (full, xd, yd, zd))
     ):
-        from .numba_kernels import warp_level_cpu
+        if full.device.type == "cpu":
+            from .numba_kernels import warp_level_cpu
 
-        return warp_level_cpu(full, xd, yd, zd, factors)
+            return warp_level_cpu(full, xd, yd, zd, factors)
+        if full.device.type == "mps" and full.dtype == torch.float32:
+            from ..metal_kernels import warp_image_metal
+
+            return warp_image_metal(full, (xd, yd, zd), factors)
     pos = [
         2.0 * p / (n - 1) - 1.0 if n > 1 else p * 0.0
         for p, n in zip(_level_positions(full.shape, xd, yd, zd, factors), full.shape, strict=True)
@@ -1508,7 +1550,8 @@ class LevelStats:
     which is consistent with them; only the extra re-derivation is dropped."""
 
     fold_fallback: bool = False
-    """No iterate at this level was fold-free, so the best *illegal* one was kept.
+    """The field this level kept is folded: no iterate was legal, so the best illegal one
+    was kept, or the level keeps its last iterate (ANTs) and that one is.
 
     Usually means the level above handed down an already-folded field, which the
     guard cannot undo — it damps updates, it does not repair history. A config that
@@ -1559,7 +1602,7 @@ class LevelStats:
         if self.patience_stopped:
             bits.append("stopped: no legal improvement")
         if self.fold_fallback:
-            bits.append("NO LEGAL ITERATE (kept a folded one)")
+            bits.append("FOLDED (det J below the floor in the field kept)")
         bits.append(f"best cost {self.best_cost:.5f}")
         return ", ".join(bits)
 
@@ -1945,8 +1988,19 @@ def _syn_level(
     legals: list[bool] = []
     jac_mins: list[float] = []
     patience_stopped = False
-    jac_f = jacobian_determinant(fxd, fyd, fzd)
-    jac_m = jacobian_determinant(mxd, myd, mzd)
+    # A third of a finest-level step on Metal, so only where an iterate is judged or damped
+    # by it. A level that keeps its last field looks at that one, once, at the end.
+    need_jac_per_iter = (
+        config.update_rule != "compose"
+        or config.fold_guard > 0
+        or config.fold_penalty > 0
+        or (config.fold_aware_best and (config.restore_best or patience > 0))
+    )
+    if need_jac_per_iter:
+        jac_f = jacobian_determinant(fxd, fyd, fzd)
+        jac_m = jacobian_determinant(mxd, myd, mzd)
+    else:
+        jac_f = jac_m = torch.ones(1)
     n_damped = n_refused = n_sym_rejected = 0
 
     if config.update_rule == "compose" and config.inverter != "itk":
@@ -2009,12 +2063,6 @@ def _syn_level(
         cost, uf, um = _local_cc_update(f, m, weight, radius, n_box=n_box[radius])
         return cost, per_mm(uf), per_mm(um)
 
-    need_jac_per_iter = (
-        config.fold_aware_best
-        or config.fold_guard > 0
-        or config.fold_penalty > 0
-        or config.update_rule != "compose"
-    )
     bar = None
     if _tqdm is not None and config.verb >= 1 and n_iter >= 5:
         bar = _tqdm(total=n_iter, desc=f"SyN {level_tag}", leave=True)
@@ -2182,29 +2230,25 @@ def _syn_level(
         # sqrt after max: one scalar instead of a volume, and bit-identical
         # because IEEE sqrt is monotone and correctly rounded.
         if config.step_norm == "per_half":
-            scale_f = config.grad_step / (ufx**2 + ufy**2 + ufz**2).max().sqrt().clamp(min=_EPS)
-            scale_m = config.grad_step / (umx**2 + umy**2 + umz**2).max().sqrt().clamp(min=_EPS)
+            scale_f = config.grad_step / max(_peak_length((ufx, ufy, ufz)), _EPS)
+            scale_m = config.grad_step / max(_peak_length((umx, umy, umz)), _EPS)
         else:
             norm_sq = ufx**2 + ufy**2 + ufz**2 + umx**2 + umy**2 + umz**2
-            scale_f = scale_m = config.grad_step / norm_sq.max().sqrt().clamp(min=_EPS)
+            scale_f = scale_m = config.grad_step / max(float(norm_sq.max().sqrt()), _EPS)
 
         if config.update_rule == "compose":
             # ITK SyN: the moving image's update moves the fixed half and vice versa,
             # composed onto each half's image->middle field, then both re-derived.
             inv_f_tmp = _regularize_field(
                 _compose_update(
-                    (scale_m * umx, scale_m * umy, scale_m * umz),
-                    (ifxd, ifyd, ifzd),
-                    voxel_grid=voxel_grid,
+                    (umx, umy, umz), (ifxd, ifyd, ifzd), scale_m, voxel_grid=voxel_grid
                 ),
                 total_var,
                 config,
             )
             inv_m_tmp = _regularize_field(
                 _compose_update(
-                    (scale_f * ufx, scale_f * ufy, scale_f * ufz),
-                    (imxd, imyd, imzd),
-                    voxel_grid=voxel_grid,
+                    (ufx, ufy, ufz), (imxd, imyd, imzd), scale_f, voxel_grid=voxel_grid
                 ),
                 total_var,
                 config,
@@ -2303,6 +2347,12 @@ def _syn_level(
         best_cost, best_fields, best_iter = any_cost, any_fields, any_iter
     if not config.restore_best:
         best_fields, best_iter = _snapshot(), len(costs) - 1
+        if not need_jac_per_iter:
+            jac_mins[-1] = min(
+                float(jacobian_determinant(*d).min()) for d in ((fxd, fyd, fzd), (mxd, myd, mzd))
+            )
+            legals[-1] = jac_mins[-1] >= config.jac_floor
+            fold_fallback = config.fold_aware_best and not legals[-1]
 
     stats = LevelStats(
         iters_run=len(costs),

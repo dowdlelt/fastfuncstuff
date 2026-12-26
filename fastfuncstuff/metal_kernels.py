@@ -220,6 +220,228 @@ kernel void hs_relax(device const packed_float3* a [[buffer(0)]],
 }
 """
 
+# One separable pass over (volumes, nz, ny, nx), symmetric taps. n = nx, ny, nz, radius, axis,
+# and whether the edge value goes on (1) or there is nothing past it (0).
+_BLUR_SRC = """
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void blur(device const float* a [[buffer(0)]], device float* b [[buffer(1)]],
+                 device const float* w [[buffer(2)]], device const int* n [[buffer(3)]],
+                 uint3 g [[thread_position_in_grid]]) {
+    const int r = n[3], ax = n[4];
+    const long nx = n[0], nxy = nx * n[1], p = g.x + nx * g.y + nxy * g.z;
+    const long stride = ax == 0 ? 1 : (ax == 1 ? nx : nxy);
+    const int i = ax == 2 ? int(g.z) % n[2] : int(g[ax]), last = n[ax] - 1;
+    float s = w[r] * a[p];
+    if (i >= r && i + r <= last) {
+        for (int j = 1; j <= r; j++) s += w[r + j] * (a[p + j * stride] + a[p - j * stride]);
+    } else if (n[5]) {
+        for (int j = 1; j <= r; j++)
+            s += w[r + j] * (a[p + (min(i + j, last) - i) * stride]
+                             + a[p + (max(i - j, 0) - i) * stride]);
+    } else {
+        for (int j = 1; j <= r; j++) {
+            if (i + j <= last) s += w[r + j] * a[p + j * stride];
+            if (i - j >= 0) s += w[r + j] * a[p - j * stride];
+        }
+    }
+    b[p] = s;
+}
+"""
+
+# formwarp._local_cc_update around its box sums: numba_kernels.local_cc_update_cpu.
+_LOCAL_CC_SRC = """
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void cc_products(device const float* f [[buffer(0)]], device const float* m [[buffer(1)]],
+                        device const float* w [[buffer(2)]], device float* out [[buffer(3)]],
+                        device const int* n [[buffer(4)]], uint p [[thread_position_in_grid]]) {
+    const long v = n[3];
+    const float a = f[p], b = m[p], wa = w[p] * a, wb = w[p] * b;
+    out[p] = wa; out[p + v] = wb; out[p + 2 * v] = wa * a; out[p + 3 * v] = wb * b;
+    out[p + 4 * v] = wa * b;
+    if (n[4]) out[p + 5 * v] = w[p];
+}
+
+// Half a difference on the first face, nothing on the last (formwarp._itk_gradient).
+static inline float3 slope(device const float* v, device const int* n, int3 g, long p) {
+    const long3 stride = long3(1, n[0], long(n[0]) * n[1]);
+    float3 s;
+    for (int a = 0; a < 3; a++)
+        s[a] = g[a] < n[a] - 1 ? 0.5f * (v[p + stride[a]] - v[p - (g[a] > 0 ? stride[a] : 0)]) : 0.0f;
+    return s;
+}
+
+kernel void cc_force(device const float* f [[buffer(0)]], device const float* m [[buffer(1)]],
+                     device const float* w [[buffer(2)]], device const float* sums [[buffer(3)]],
+                     device const float* count [[buffer(4)]], device float* uf [[buffer(5)]],
+                     device float* um [[buffer(6)]], device float* r2 [[buffer(7)]],
+                     device const int* n [[buffer(8)]], constant float& eps [[buffer(9)]],
+                     constant float& thr [[buffer(10)]], uint3 g [[thread_position_in_grid]]) {
+    const long p = g.x + long(n[0]) * (g.y + long(n[1]) * g.z), v = n[3];
+    float3 a = 0.0f, b = 0.0f;
+    r2[p] = 0.0f;
+    if (w[p] > 0 && count[p] > 0) {
+        const float c = max(count[p], eps), mf = sums[p] / c, mm = sums[p + v] / c;
+        const float vff = sums[p + 2 * v] - sums[p] * mf, vmm = sums[p + 3 * v] - sums[p + v] * mm;
+        const float vfm = sums[p + 4 * v] - sums[p] * mm;
+        const float raw = vff * vmm, prod = max(raw, FLT_MIN);
+        r2[p] = (vff > 0 && vmm > 0 && raw > thr) ? vfm * vfm / prod : 1.0f;
+        if (vff > thr && vmm > thr) {
+            const float common = 2.0f * vfm / prod, fa = f[p] - mf, ma = m[p] - mm;
+            a = common * (ma - vfm / vff * fa) * slope(f, n, int3(g), p);
+            b = common * (fa - vfm / vmm * ma) * slope(m, n, int3(g), p);
+        }
+    }
+    uf[p] = a.x; uf[p + v] = a.y; uf[p + 2 * v] = a.z;
+    um[p] = b.x; um[p + v] = b.y; um[p + 2 * v] = b.z;
+}
+"""
+
+_FIELD_SRC = """
+#include <metal_stdlib>
+using namespace metal;
+
+// A three-part field at p, trilinear, nothing outside: numba_kernels._trilinear_zeros_3ch.
+static inline float3 pull(device const float* dx, device const float* dy, device const float* dz,
+                          device const int* n, float3 p) {
+    for (int a = 0; a < 3; a++) if (n[a] == 1) p[a] = 0.0f;
+    if (any(p <= -1.0f) || any(p >= float3(n[0], n[1], n[2]))) return float3(0.0f);
+    const float3 f0 = floor(p), f = p - f0;
+    const int3 i = int3(f0);
+    float3 s = 0.0f;
+    for (int c = 0; c < 8; c++) {
+        const int3 o = int3(c & 1, (c >> 1) & 1, c >> 2), q = i + o;
+        if (any(q < 0) || q.x >= n[0] || q.y >= n[1] || q.z >= n[2]) continue;
+        const float3 w = select(1.0f - f, f, o == 1);
+        const long at = q.x + long(n[0]) * (q.y + long(n[1]) * q.z);
+        s += (w.x * w.y * w.z) * float3(dx[at], dy[at], dz[at]);
+    }
+    return s;
+}
+
+// c = e + scale d(p + e), and with n[3] set its length too
+kernel void field_compose(device const float* dx [[buffer(0)]], device const float* dy [[buffer(1)]],
+                          device const float* dz [[buffer(2)]], device const float* ex [[buffer(3)]],
+                          device const float* ey [[buffer(4)]], device const float* ez [[buffer(5)]],
+                          device float* cx [[buffer(6)]], device float* cy [[buffer(7)]],
+                          device float* cz [[buffer(8)]], device float* norm [[buffer(9)]],
+                          device const int* n [[buffer(10)]],
+                          constant float& scale [[buffer(11)]],
+                          uint3 g [[thread_position_in_grid]]) {
+    const long at = g.x + long(n[0]) * (g.y + long(n[1]) * g.z);
+    const float3 e = float3(ex[at], ey[at], ez[at]);
+    const float3 r = e + scale * pull(dx, dy, dz, n, float3(g) + e);
+    cx[at] = r.x; cy[at] = r.y; cz[at] = r.z;
+    if (n[3]) norm[at] = length(r);
+}
+
+// the longest vector of each row, squared
+kernel void field_peak(device const float* dx [[buffer(0)]], device const float* dy [[buffer(1)]],
+                       device const float* dz [[buffer(2)]], device float* row [[buffer(3)]],
+                       device const int* n [[buffer(4)]], uint g [[thread_position_in_grid]]) {
+    float top = 0.0f;
+    for (long at = long(g) * n[0], end = at + n[0]; at < end; at++) {
+        const float3 d = float3(dx[at], dy[at], dz[at]);
+        top = max(top, dot(d, d));
+    }
+    row[g] = top;
+}
+
+// An image at the displaced points of a grid that shares its centre, step voxels apart. n is
+// the image's size, the grid's, and whether its edge goes on past it (1) or it is zero (0).
+kernel void field_warp(device const float* v [[buffer(0)]], device const float* ex [[buffer(1)]],
+                       device const float* ey [[buffer(2)]], device const float* ez [[buffer(3)]],
+                       device float* out [[buffer(4)]], device const int* n [[buffer(5)]],
+                       constant float3& step [[buffer(6)]], uint3 g [[thread_position_in_grid]]) {
+    const int3 size = int3(n[0], n[1], n[2]), grid = int3(n[3], n[4], n[5]);
+    const long at = g.x + long(grid.x) * (g.y + long(grid.y) * g.z);
+    float3 p = 0.5f * float3(size - 1) - 0.5f * float3(grid - 1) * step
+             + (float3(g) + float3(ex[at], ey[at], ez[at])) * step;
+    p = select(p, float3(0.0f), size == 1);
+    if (n[6]) p = clamp(p, 0.0f, float3(size - 1));
+    else if (any(p <= -1.0f) || any(p >= float3(size))) { out[at] = 0.0f; return; }
+    const float3 f0 = floor(p), f = p - f0;
+    const int3 i = int3(f0);
+    float s = 0.0f;
+    for (int c = 0; c < 8; c++) {
+        const int3 o = int3(c & 1, (c >> 1) & 1, c >> 2), q = i + o;
+        if (any(q < 0) || any(q >= size)) continue;
+        const float3 w = select(1.0f - f, f, o == 1);
+        s += (w.x * w.y * w.z) * v[q.x + long(size.x) * (q.y + long(size.y) * q.z)];
+    }
+    out[at] = s;
+}
+
+// e -= step c, the step shortened where c is longer than the cap; e is zero on the faces
+kernel void field_relax(device float* ex [[buffer(0)]], device float* ey [[buffer(1)]],
+                        device float* ez [[buffer(2)]], device const float* cx [[buffer(3)]],
+                        device const float* cy [[buffer(4)]], device const float* cz [[buffer(5)]],
+                        device const float* norm [[buffer(6)]], device const int* n [[buffer(7)]],
+                        constant float& eps [[buffer(8)]], constant float& cap [[buffer(9)]],
+                        uint3 g [[thread_position_in_grid]]) {
+    const long at = g.x + long(n[0]) * (g.y + long(n[1]) * g.z);
+    if (any(g == 0) || int(g.x) == n[0] - 1 || int(g.y) == n[1] - 1 || int(g.z) == n[2] - 1) {
+        ex[at] = 0.0f; ey[at] = 0.0f; ez[at] = 0.0f;
+        return;
+    }
+    const float s = norm[at] > cap ? eps * cap / max(norm[at], 1e-30f) : eps;
+    ex[at] -= s * cx[at]; ey[at] -= s * cy[at]; ez[at] -= s * cz[at];
+}
+"""
+
+# Mattes mutual information, numba_kernels._mattes_*: each thread counts a run of voxels into a
+# table of its own, so none wait for each other at the background's bin.
+_MATTES_SRC = """
+#include <metal_stdlib>
+using namespace metal;
+
+static inline int first_bin(float a, float b, constant float4& s, int bins, thread int& row,
+                            thread float& t) {
+    row = clamp(int((a - s.x) / s.y + 2.0f), 2, bins - 3);
+    const float term = (b - s.z) / s.w + 2.0f;
+    const int k = clamp(int(term), 2, bins - 3);
+    t = float(k + 1) - term;
+    return k - 1;
+}
+
+kernel void mattes_count(device const float* f [[buffer(0)]], device const float* m [[buffer(1)]],
+                         device const float* inside [[buffer(2)]], device float* tables [[buffer(3)]],
+                         constant float4& s [[buffer(4)]], device const int* n [[buffer(5)]],
+                         uint g [[thread_position_in_grid]]) {
+    const int bins = n[0], cells = bins * bins;
+    device float* h = tables + long(g) * cells;
+    for (int c = 0; c < cells; c++) h[c] = 0.0f;
+    for (long p = long(g) * n[1], end = min(p + n[1], long(n[2])); p < end; p++) {
+        if (!(inside[p] > 0)) continue;
+        int row; float t;
+        device float* at = h + first_bin(f[p], m[p], s, bins, row, t);
+        at += row * bins;
+        const float u = 1.0f - t;
+        at[0] += t * t * t / 6.0f;
+        at[1] += (4.0f + u * u * (3.0f * u - 6.0f)) / 6.0f;
+        at[2] += (4.0f + t * t * (3.0f * t - 6.0f)) / 6.0f;
+        at[3] += u * u * u / 6.0f;
+    }
+}
+
+kernel void mattes_force(device const float* f [[buffer(0)]], device const float* m [[buffer(1)]],
+                         device const float* inside [[buffer(2)]], device const float* table [[buffer(3)]],
+                         device float* out [[buffer(4)]], constant float4& s [[buffer(5)]],
+                         device const int* n [[buffer(6)]], uint p [[thread_position_in_grid]]) {
+    out[p] = 0.0f;
+    if (!(inside[p] > 0)) return;
+    int row; float t;
+    device const float* at = table + first_bin(f[p], m[p], s, n[0], row, t);
+    at += row * n[0];
+    const float u = 1.0f - t;
+    out[p] = 0.5f * u * u * at[3] + t * (2.0f - 1.5f * t) * at[2]
+           - u * (2.0f - 1.5f * u) * at[1] - 0.5f * t * t * at[0];
+}
+"""
+
 # @NT@ taps an axis, their weights polynomials in 2 f - 1: numba_kernels._poly_resample_kernel.
 _RESAMPLE_SRC = """
 #include <metal_stdlib>
@@ -470,3 +692,118 @@ def horn_schunck_metal(
         a, b = b, a
     dx, dy, dz = a.movedim(-1, 0).contiguous()
     return dx, dy, dz
+
+
+_Field = tuple[Tensor, Tensor, Tensor]
+
+
+def compose_field_metal(update: _Field, warping: _Field, scale: float) -> _Field:
+    """``formwarp._compose_update``, one dispatch for its dozen."""
+    nz, ny, nx = warping[0].shape
+    d, e = ([c.contiguous() for c in v] for v in (update, warping))
+    cx, cy, cz = (torch.empty_like(c) for c in e)
+    lib = _library(_FIELD_SRC)
+    lib.field_compose(*d, *e, cx, cy, cz, cx, _ints(nx, ny, nz, 0), scale, threads=(nx, ny, nz))
+    return cx, cy, cz
+
+
+def field_peak_metal(d: _Field) -> float:
+    """Length of a field's longest vector."""
+    nz, ny, nx = d[0].shape
+    rows = torch.empty(nz * ny, dtype=torch.float32, device=d[0].device)
+    d_c = [c.contiguous() for c in d]
+    _library(_FIELD_SRC).field_peak(*d_c, rows, _ints(nx), threads=(nz * ny,))
+    return float(rows.max()) ** 0.5
+
+
+def warp_image_metal(
+    image: Tensor, d: _Field, factors: tuple[int, int, int] = (1, 1, 1), replicate: bool = False
+) -> Tensor:
+    """Trilinear ``image`` at the displaced points of a centred grid, ``factors`` (z, y, x) of
+    its voxels apart: ``formwarp._warp_level_from_full``, or its ``_warp_diff``."""
+    grid = tuple(reversed(d[0].shape))
+    n = _ints(*reversed(image.shape), *grid, int(replicate))
+    out = torch.empty_like(d[0], memory_format=torch.contiguous_format)
+    step = [float(f) for f in reversed(factors)]
+    e = [c.contiguous() for c in d]
+    _library(_FIELD_SRC).field_warp(image.contiguous(), *e, out, n, step, threads=grid)
+    return out
+
+
+def mattes_histogram_metal(
+    f: Tensor, m: Tensor, inside: Tensor, scale: tuple[float, float, float, float], bins: int
+) -> Tensor:
+    """``numba_kernels.mattes_histogram_cpu``."""
+    n, run = f.numel(), 2048
+    tables = torch.empty((-(-n // run), bins * bins), dtype=torch.float32, device=f.device)
+    a, b, w = f.contiguous(), m.contiguous(), inside.contiguous()
+    count = _library(_MATTES_SRC).mattes_count
+    count(a, b, w, tables, list(scale), _ints(bins, run, n), threads=(tables.shape[0],))
+    return tables.cpu().double().sum(0).view(bins, bins)
+
+
+def mattes_force_metal(
+    f: Tensor, m: Tensor, inside: Tensor, scale: tuple[float, float, float, float], table: Tensor
+) -> Tensor:
+    """``numba_kernels.mattes_force_cpu``."""
+    out = torch.empty_like(f, memory_format=torch.contiguous_format)
+    a, b, w = f.contiguous(), m.contiguous(), inside.contiguous()
+    t, n = table.to(torch.float32).to(f.device), _ints(table.shape[0])
+    _library(_MATTES_SRC).mattes_force(a, b, w, t, out, list(scale), n, threads=(f.numel(),))
+    return out
+
+
+def invert_field_itk_metal(
+    d: _Field, init: _Field | None, max_iter: int, mean_tol: float, max_tol: float
+) -> _Field:
+    """``formwarp._invert_field_itk``, two dispatches a sweep and one wait for the GPU."""
+    nz, ny, nx = d[0].shape
+    d_c = [c.contiguous() for c in d]
+    ex, ey, ez = (
+        (torch.zeros_like(c) for c in d_c)
+        if init is None
+        else (c.clone(memory_format=torch.contiguous_format) for c in init)
+    )
+    c = [torch.empty_like(ex) for _ in range(3)]
+    norm = torch.empty_like(ex)
+    lib, n = _library(_FIELD_SRC), _ints(nx, ny, nz, 1)
+    for it in range(max_iter):
+        lib.field_compose(*d_c, ex, ey, ez, *c, norm, n, 1.0, threads=(nx, ny, nz))
+        max_n, mean_n = torch.stack((norm.max(), norm.mean())).tolist()
+        eps = 0.75 if it == 0 else 0.5
+        lib.field_relax(ex, ey, ez, *c, norm, n, eps, eps * max_n, threads=(nx, ny, nz))
+        if max_n <= max_tol or mean_n <= mean_tol:
+            break
+    return ex, ey, ez
+
+
+def blur_metal(vol: Tensor, taps: Tensor, axis: int, replicate: bool = True) -> Tensor:
+    """``cost._conv1d_along_axis`` in one read and one write: ``vol`` (1, G, nz, ny, nx)
+    float32, ``taps`` symmetric and of odd length, ``axis`` 2, 3 or 4."""
+    _, groups, nz, ny, nx = vol.shape
+    vol, out = vol.contiguous(), torch.empty_like(vol, memory_format=torch.contiguous_format)
+    n = _ints(nx, ny, nz, taps.numel() // 2, 4 - axis, int(replicate))
+    grid = (nx, ny, groups * nz)
+    _library(_BLUR_SRC).blur(vol, out, taps.contiguous().to(torch.float32), n, threads=grid)
+    return out
+
+
+def local_cc_update_metal(
+    f: Tensor, m: Tensor, weight: Tensor, radius: int, eps: float, thr: float, n_box: Tensor | None
+) -> tuple[Tensor, _Field, _Field]:
+    """``formwarp._local_cc_update``: the products, three box passes, then the force."""
+    nz, ny, nx = f.shape
+    f, m, w = f.contiguous(), m.contiguous(), weight.contiguous()
+    n = _ints(nx, ny, nz, f.numel(), int(n_box is None))
+    sums = torch.empty((1, 5 + (n_box is None), nz, ny, nx), dtype=f.dtype, device=f.device)
+    lib = _library(_LOCAL_CC_SRC)
+    lib.cc_products(f, m, w, sums, n, threads=(f.numel(),))
+    ones = torch.ones(2 * radius + 1, dtype=torch.float32, device=f.device)
+    for axis in (4, 3, 2):
+        sums = blur_metal(sums, ones, axis, replicate=False)
+    count = sums[0, 5].contiguous() if n_box is None else n_box.contiguous()
+    uf, um = (torch.empty((3, nz, ny, nx), dtype=f.dtype, device=f.device) for _ in range(2))
+    r2 = torch.empty_like(f)
+    lib.cc_force(f, m, w, sums, count, uf, um, r2, n, eps, thr, threads=(nx, ny, nz))
+    cost = -r2.sum() / ((w > 0) & (count > 0)).sum().clamp(min=1)
+    return cost, (uf[0], uf[1], uf[2]), (um[0], um[1], um[2])

@@ -77,7 +77,7 @@ def guard_pinned(qc: WarpQC, floor: float = FOLD_GUARD_FLOOR) -> bool:
     a bending energy of 1.32, against 0.021 for the 122 that never approached the
     floor -- 64x the roughness for 0.05 of lncc. And the mechanism is not
     theoretical: one pinned config met a subject where the guard could not hold,
-    reported NO LEGAL ITERATE, and folded outright.
+    reported no legal iterate, and folded outright.
 
     This is what lets the report demote those configs without inventing a
     roughness threshold. The floor is already a declared parameter of the solver;

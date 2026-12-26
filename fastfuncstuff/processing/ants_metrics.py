@@ -122,6 +122,11 @@ def _mattes_force(
 
         joint = mattes_histogram_cpu(f, m, inside, scale, bins)
         force = partial(mattes_force_cpu, f, m, inside, scale)
+    elif f.device.type == "mps" and f.dtype == torch.float32:
+        from ..metal_kernels import mattes_force_metal, mattes_histogram_metal
+
+        joint = mattes_histogram_metal(f, m, inside, scale, bins)
+        force = partial(mattes_force_metal, f, m, inside, scale)
     else:
         joint, force = _mattes_by_scatter(f, m, inside, scale, bins)
     joint = joint / joint.sum()

@@ -5912,6 +5912,54 @@ def sample_field_zeros_cpu(
 
 
 @njit(parallel=True, cache=True)
+def _compose_scaled_kernel(d, ex, ey, ez, scale, ox, oy, oz):
+    _, nz, ny, nx = d.shape
+    dt = ex.dtype
+    for z in prange(nz):  # ty: ignore[not-iterable]
+        for y in range(ny):
+            for x in range(nx):
+                vx = float(ex[z, y, x])
+                vy = float(ey[z, y, x])
+                vz = float(ez[z, y, x])
+                s0, s1, s2 = _trilinear_zeros_3ch(d, nx, ny, nz, x + vx, y + vy, z + vz)
+                ox[z, y, x] = dt.type(vx + scale * s0)
+                oy[z, y, x] = dt.type(vy + scale * s1)
+                oz[z, y, x] = dt.type(vz + scale * s2)
+
+
+def compose_scaled_cpu(
+    update: tuple[Tensor, Tensor, Tensor], warping: tuple[Tensor, Tensor, Tensor], scale: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Fused CPU ``formwarp._compose_update``."""
+    d = np.ascontiguousarray(torch.stack(update).detach().numpy())
+    e = [np.ascontiguousarray(c.detach().numpy()) for c in warping]
+    ox, oy, oz = (np.empty_like(c) for c in e)
+    _with_threads(_compose_scaled_kernel, d, *e, float(scale), ox, oy, oz)
+    return torch.from_numpy(ox), torch.from_numpy(oy), torch.from_numpy(oz)
+
+
+@njit(parallel=True, cache=True)
+def _field_peak_kernel(dx, dy, dz, tops):
+    nz, ny, nx = dx.shape
+    for z in prange(nz):  # ty: ignore[not-iterable]
+        top = 0.0
+        for y in range(ny):
+            for x in range(nx):
+                a = float(dx[z, y, x])
+                b = float(dy[z, y, x])
+                c = float(dz[z, y, x])
+                top = max(top, a * a + b * b + c * c)
+        tops[z] = top
+
+
+def field_peak_cpu(d: tuple[Tensor, Tensor, Tensor]) -> float:
+    """Length of a field's longest vector."""
+    tops = np.zeros(d[0].shape[0])
+    _with_threads(_field_peak_kernel, *(np.ascontiguousarray(c.detach().numpy()) for c in d), tops)
+    return float(tops.max()) ** 0.5
+
+
+@njit(parallel=True, cache=True)
 def _invert_itk_residual_kernel(d, ex, ey, ez, cx, cy, cz, norms, slice_max, slice_sum):
     _, nz, ny, nx = d.shape
     dt = ex.dtype
