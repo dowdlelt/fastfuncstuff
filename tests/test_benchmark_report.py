@@ -723,3 +723,26 @@ def test_reference_times_taken_on_one_core_are_left_out():
     kept = fair_timings(tim, (("ref", "jobs"),))
     assert sorted(kept.seconds) == [5.0, 7.0, 20.0]
     assert len(fair_timings(tim, ())) == 4
+
+
+def test_moco_distance_is_judged_against_the_run_s_own_voxel(tmp_path):
+    """0.1 mm passed or failed a run whatever its resolution (Logan, 12-26)."""
+    import pandas as pd
+
+    from fastfuncstuff.benchmark.report import add_voxel_distances
+
+    (tmp_path / "manifests").mkdir()
+    (tmp_path / "manifests" / "dsA.yaml").write_text(
+        "acquisitions:\n- {id: fine_bold, voxel_mm: [0.8, 0.8, 0.8]}\n"
+        "- {id: coarse_bold, voxel_mm: [3.0, 3.0, 3.0]}\n- {id: unknown_bold}\n"
+    )
+    df = pd.DataFrame(
+        {
+            "dataset": "dsA",
+            "unit_key": [f'{{"acq": "{a}_bold"}}' for a in ("fine", "coarse", "unknown")],
+            "reference.disp_rms_max_mm": [0.1, 0.1, 0.1],
+        }
+    )
+    got = add_voxel_distances(tmp_path, df)["reference.disp_rms_max_pct_voxel"]
+    assert got[0] == pytest.approx(12.5) and got[1] == pytest.approx(3.333, rel=1e-3)
+    assert got.isna().tolist() == [False, False, True]
