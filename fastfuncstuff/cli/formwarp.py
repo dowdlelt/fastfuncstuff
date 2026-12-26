@@ -366,16 +366,17 @@ def parse_args(
     # Engine style: which defaults the knobs below start from
     p.add_argument(
         "-style",
-        choices=("ants", "legacy"),
-        default="ants",
-        help="'ants' (default): antsRegistration's SyN, step for step -- the defaults "
-        "below are antsRegistrationSyN.sh's SyN stage (SyN[0.1,3,0], CC radius 4, "
-        "100x70x50x20, 8x4x2x1, 3x2x1x0vox, [1e-6,10]) in ANTs' units, and the engine "
-        "matches antsRegistration's warps (Dice 0.6237 vs 0.6240 on 48 NIREP pairs). "
+        choices=("ffs", "ants", "legacy"),
+        default="ffs",
+        help="'ants': antsRegistration's SyN, step for step, and nothing of our own -- the "
+        "defaults below are antsRegistrationSyN.sh's SyN stage (SyN[0.1,3,0], CC radius "
+        "4, 100x70x50x20, 8x4x2x1, 3x2x1x0vox, [1e-6,10]) in ANTs' units, and the same "
+        "settings give antsRegistration's warp to rounding. 'ffs' (default): the same "
+        "engine and settings, plus the protection of a clipped field of view that ANTs "
+        "lacks (see -nocoverage, -void_guard). "
         "'legacy': formwarp before 2026-11-26 (exact metric gradient, joint step, "
         "fixed-point inverter, 4x2x1 / 300x210x120, grad_step 0.25, update_var 9, "
-        "fold_penalty 0.0333, best-iterate restore). Any knob given explicitly overrides "
-        "the style's value.",
+        "fold_penalty 0.05, best iterate kept). Every knob below overrides its style.",
     )
 
     # SyN regularization (ANTs units: SyN[gradientStep, updateVar, totalVar])
@@ -831,6 +832,8 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
         raise SystemExit(
             "ERROR: -pair, -base_mask and -source_mask need a -source already on the -base grid"
         )
+    if args.style == "ants" and not args.force_coverage:
+        args.nocoverage = True
     if args.allineate:
         pfx = parse_prefix(args.prefix)
         ws = _warp_stem(args, pfx)

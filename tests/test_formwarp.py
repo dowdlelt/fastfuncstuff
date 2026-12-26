@@ -1574,3 +1574,28 @@ def test_a_level_with_no_iterations_is_passed_through():
     res = formwarp(fixed, moving, config=SynConfig(iterations=(15, 0), **kw), device=DEVICE)
     assert float(((res.warped - fixed) ** 2).mean()) < 0.5 * float(((moving - fixed) ** 2).mean())
     assert [s.iters_run for s in res.levels] == [15, 0]
+
+
+def test_style_ants_leaves_out_what_ants_does_not_have(tmp_path, monkeypatch):
+    """Same engine, but the field-of-view protection belongs to our own style."""
+    import nibabel as nib
+    import numpy as np
+
+    from fastfuncstuff.cli import formwarp as cli
+
+    seen = {}
+
+    def spy(*_, **kw):
+        seen[style] = kw["moving_cover"] is not None
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "formwarp", spy)
+    fixed, moving = _blobs(24, 28, 30) + 0.2, _blobs(24, 28, 30) + 0.2
+    moving[:5] = 0.0  # slices the source never acquired
+    for name, v in (("base", fixed), ("src", moving)):
+        nib.save(nib.Nifti1Image(v.permute(2, 1, 0).numpy(), np.eye(4)), tmp_path / f"{name}.nii")
+    for style in ("ffs", "ants"):
+        with pytest.raises(KeyboardInterrupt):
+            cli.main(["-base", str(tmp_path / "base.nii"), "-source", str(tmp_path / "src.nii"),
+                      "-prefix", str(tmp_path / "o"), "-style", style, "-device", "cpu"])  # fmt: skip
+    assert seen == {"ffs": True, "ants": False}
