@@ -37,7 +37,7 @@ def main():
         assert out.cpu().tolist() == list(range(7, 15))
     if sys.argv[1] == "short":
         time.sleep(0.2)
-    if sys.argv[1] == "wait":
+    if sys.argv[1] in ("wait", "consume-wait"):
         time.sleep(10)
     if sys.argv[1] == "crash":
         os._exit(17)
@@ -53,7 +53,7 @@ daemon.serve(preload=("json",), idle_timeout=10)
 _CLIENT = """
 import sys
 from fastfuncstuff import daemon
-module = "singlecli" if sys.argv[1] == "consume" else "tinycli"
+module = "singlecli" if sys.argv[1].startswith("consume") else "tinycli"
 rc = daemon.dispatch_to_daemon(module, "tiny", sys.argv[1:], sock_path=daemon.resolve_socket_path())
 sys.exit(99 if rc is None else rc)
 """
@@ -201,6 +201,26 @@ class PoolTests(unittest.TestCase):
         status = daemon.query_daemon("status")
         self.assertEqual(status["single_use"], 1)
         self.assertEqual(status["recycled"], 1)
+
+    def test_single_use_replacement_loads_while_the_job_runs(self):
+        with subprocess.Popen(
+            [sys.executable, "-c", _CLIENT, "consume-wait"],
+            cwd=self.root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as client:
+            self.until(lambda st: st["active_children"] == 1 and st["idle"] == 1)
+            # Unused, the spare goes after _SPARE_SECONDS (0.3 here), and a long job must
+            # not bring it back again and again.
+            self.until(lambda st: st["workers"] == 1 and st["recycled"] == 1)
+            time.sleep(0.8)
+            status = daemon.query_daemon("status")
+            self.assertEqual((status["workers"], status["recycled"]), (1, 1))
+            client.send_signal(signal.SIGINT)
+            self.assertEqual(client.wait(timeout=3), 130)
+        self.until(lambda st: st["workers"] == 1 and st["idle"] == 1)
 
 
 class PolicyTests(unittest.TestCase):

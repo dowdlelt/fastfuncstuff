@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import importlib
 import logging
@@ -12,7 +13,7 @@ import sys
 import threading
 import traceback
 import warnings
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 
 from . import daemon
 
@@ -105,6 +106,12 @@ def _cleanup():
     gzip = sys.modules.get("fastfuncstuff.io.fastgzip")
     if gzip is not None:
         gzip._close_all()
+    arma = sys.modules.get("fastfuncstuff.glm.arma")
+    if arma is not None:
+        arma.set_afni_mode(False)  # -afni_mode sets it for the rest of the process
+    linalg = sys.modules.get("fastfuncstuff.policy_linalg")
+    if linalg is not None:
+        linalg.close_lanes()  # surviving threads would retire the worker
     if "matplotlib.pyplot" in sys.modules:
         sys.modules["matplotlib.pyplot"].close("all")
     utils = sys.modules.get("fastfuncstuff.utils")
@@ -126,6 +133,12 @@ def _memory(process, baseline, used_mps):
         torch = sys.modules.get("torch")
         if used_mps and torch is not None:
             torch.mps.empty_cache()
+        # Most of it is already free but still ours: ~0.5 GB after a small ffs_reml. Only
+        # here, because claiming it back slows the next job by a few percent.
+        with suppress(OSError, AttributeError):
+            relief = ctypes.CDLL("/usr/lib/libSystem.B.dylib").malloc_zone_pressure_relief
+            relief.argtypes, relief.restype = [ctypes.c_void_p, ctypes.c_size_t], ctypes.c_size_t
+            relief(None, 0)
         rss = process.memory_info().rss
     return rss, rss > limit
 
@@ -175,8 +188,10 @@ def run(sock):
         rss, large = _memory(process, baseline, used_mps)
         extra = set(threading.enumerate()) - threads
         if "tqdm" in loaded:
-            # tqdm's shared monitor survives the first progress bar by design.
-            extra.discard(getattr(sys.modules["tqdm"].tqdm, "monitor", None))
+            # tqdm's monitor survives the first progress bar by design. Each tqdm class has
+            # its own: tqdm.auto's is not the one on tqdm.tqdm.
+            monitor = sys.modules["tqdm"].TMonitor
+            extra = {thread for thread in extra if not isinstance(thread, monitor)}
         # Closing figures does not restore backend choice or plotting defaults.
         retire = (
             not req["reuse"]

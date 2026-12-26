@@ -18,7 +18,7 @@ COLD = _modules("autoproc benchmark completion demo design_spec profile util_con
 # No persistent input caches, interpreter-level hooks or global seeding found
 # on the reviewed paths. The worker's health checks can still override reuse.
 REUSABLE = _modules("""
-    build_design info megre nwarp phase_unwrap phasedrift slicetime t2smap
+    build_design info megre nwarp phase_unwrap phasedrift reml slicetime t2smap
     util_autobox util_automask util_b0fmap util_blur util_blursurf
     util_complex util_convert_medic util_cost util_eventcheck util_fwhm util_gmm
     util_localstat util_mp2rage_denoise util_noiseceiling util_outcount
