@@ -335,3 +335,70 @@ def local_pearson_cpu(moments: tuple[Tensor, ...], weight: Tensor, signed: bool)
     _with_threads(_local_pearson_kernel, *arrays, signed, total, wsum)
     value = math.fsum(total) / max(math.fsum(wsum), 1e-10)
     return -value if signed else value
+
+
+# --- Median over a ball -------------------------------------------------------------------
+
+
+@functools.cache
+def _median_network(n: int) -> tuple[np.ndarray, int]:
+    """``(pairs, middle)``: compare-and-swap pairs that leave the lower median of ``n`` values
+    at ``middle``. Batcher's odd-even merge sort, without the pairs the median never meets."""
+    pairs = []
+    p = 1
+    while p < n:
+        k = p
+        while k >= 1:
+            for j in range(k % p, n - k, 2 * k):
+                for i in range(min(k, n - j - k)):
+                    if (i + j) // (2 * p) == (i + j + k) // (2 * p):
+                        pairs.append((i + j, i + j + k))
+            k //= 2
+        p *= 2
+    middle = (n - 1) // 2
+    needed, kept = {middle}, []
+    for i, j in reversed(pairs):
+        if i in needed or j in needed:
+            needed.update((i, j))
+            kept.append((i, j))
+    return np.array(kept[::-1], np.int64).reshape(-1, 2), middle
+
+
+@njit(parallel=True)
+def _median_ball_kernel(vol, offs, pairs, middle, out):
+    """A strip of a row at a time: its neighbours side by side in cache, sorted as vectors."""
+    nz, ny, nx = vol.shape
+    n = offs.shape[0]
+    for zy in prange(nz * ny):  # ty: ignore[not-iterable]  # numba prange
+        z, y = zy // ny, zy % ny
+        v = np.empty((n, _STRIP), vol.dtype)
+        for x0 in range(0, nx, _STRIP):
+            m = min(_STRIP, nx - x0)
+            for t in range(n):
+                row = vol[min(max(z + offs[t, 0], 0), nz - 1), min(max(y + offs[t, 1], 0), ny - 1)]
+                x = x0 + offs[t, 2]
+                if x >= 0 and x + m <= nx:
+                    for i in range(m):
+                        v[t, i] = row[x + i]
+                else:
+                    for i in range(m):
+                        v[t, i] = row[min(max(x + i, 0), nx - 1)]
+            for c in range(pairs.shape[0]):
+                a, b = v[pairs[c, 0]], v[pairs[c, 1]]
+                for i in range(_STRIP):
+                    p, q = a[i], b[i]
+                    a[i] = p if p < q else q
+                    b[i] = q if p < q else p
+            for i in range(m):
+                out[z, y, x0 + i] = v[middle, i]
+
+
+_STRIP = 64  # voxels: 57 neighbours of each are 15 kB
+
+
+def median_ball_cpu(volume: np.ndarray, offsets: np.ndarray) -> np.ndarray:
+    """Lower median of the voxels ``offsets`` (n, 3) zyx away from each voxel of ``volume``
+    (z, y, x), edges repeated. No NaN."""
+    out = np.empty_like(volume)
+    _with_threads(_median_ball_kernel, volume, offsets, *_median_network(len(offsets)), out)
+    return out

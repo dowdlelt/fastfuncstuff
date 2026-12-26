@@ -7,7 +7,8 @@ import torch
 from fastfuncstuff.processing import cost_blok as cb
 from fastfuncstuff.processing.affine import sample_affine_at_points_batched
 
-DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)]
+METAL = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs Metal")
+DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.gpu), pytest.param("mps", marks=METAL)]
 
 
 def _problem(shape):

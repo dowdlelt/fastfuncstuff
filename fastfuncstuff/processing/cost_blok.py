@@ -585,13 +585,13 @@ def local_pearson_value_batched_prepared(
 
 def fused_blok_kernels(volume: Tensor):
     """``(sums, pull)`` for ``volume``'s device: the one-pass sample-and-sum kernel and its
-    gradient over the matrices (None on Metal, which has only the first), or None."""
+    gradient over the matrices, or None."""
     if volume.dtype != torch.float32:
         return None
     if volume.device.type == "mps":
-        from ..metal_kernels import blok_sums_metal
+        from ..metal_kernels import blok_pull_metal, blok_sums_metal
 
-        return blok_sums_metal, None
+        return blok_sums_metal, blok_pull_metal
     if volume.device.type == "cuda":
         try:
             from .blok_triton import blok_pull_cuda, blok_sums_cuda
@@ -635,6 +635,9 @@ class _BlokSums(torch.autograd.Function):
 # Sums small enough to score on the CPU: ~25 elementwise steps (and as many back) are each a
 # launch on the device, against one short copy.
 _HOST_SCORE_MAX = 300_000
+# Poses are scored in slices of this many sums. A T1 -> T1 coarse search is 59k poses x 6k
+# bloks: 4 GB of sums and as much again in the score's temporaries.
+_SUMS_PER_SLICE = 30_000_000
 
 
 def affine_local_pearson_fused(
@@ -647,7 +650,13 @@ def affine_local_pearson_fused(
     """Sample ``source`` at the match points under ``(B, 4, 4)`` candidates and score each,
     in one pass on the device: no ``(B, M)`` samples. A CMA-ES generation of 68 candidates x
     1.2M points takes 2.6 ms on CUDA, 28 through torch; ~6x on Metal. Trilinear;
-    differentiable in ``matrices`` but not on Metal."""
+    differentiable in ``matrices``."""
+    step = max(1, _SUMS_PER_SLICE // (3 * max(1, prepared.blokset.nblok)))
+    if matrices.shape[0] > step and not matrices.requires_grad:
+        parts = matrices.split(step)
+        return torch.cat(
+            [affine_local_pearson_fused(prepared, source, m, blok_points, ppow) for m in parts]
+        )
     kernels = fused_blok_kernels(source)
     assert kernels is not None
     sums = _BlokSums.apply(matrices, source, blok_points, *kernels)

@@ -7,7 +7,7 @@ list of ints read as ``int4`` silently scrambles the grid's shape.
 
 from __future__ import annotations
 
-from functools import cache
+from functools import cache, lru_cache
 
 import numpy as np
 import torch
@@ -45,11 +45,53 @@ _BLOK_SRC = """
 #include <metal_stdlib>
 using namespace metal;
 
+// The eight corners round a point under one candidate's matrix. Points past the half-voxel
+// border are not `in` and read 0 (affine._trilinear_points_batched).
+struct Corners {
+    float3 s, f;
+    float4 lo, hi;  // at x and x + 1: (y, z), (y + 1, z), (y, z + 1), (y + 1, z + 1)
+    bool in;
+};
+
+struct Grid {
+    int nx, ny;
+    int3 last, d;
+    float3 top;
+    Grid(device const int* n) : nx(n[0]), ny(n[1]) {
+        const int3 size(n[0], n[1], n[2]);
+        last = max(size - 2, 0);
+        d = select(int3(0), int3(1, nx, nx * ny), size > 1);
+        top = float3(size - 1);
+    }
+};
+
+inline Corners corners(device const float* src, device const float* m, float3 p,
+                       thread const Grid& g) {
+    Corners c;
+    c.s = float3(dot(float3(m[0], m[1], m[2]), p), dot(float3(m[4], m[5], m[6]), p),
+                 dot(float3(m[8], m[9], m[10]), p)) + float3(m[3], m[7], m[11]);
+    c.in = !(any(c.s < -0.5f) || any(c.s > g.top + 0.5f));
+    if (!c.in) return c;
+    const float3 s = clamp(c.s, float3(0), g.top);
+    const int3 q = min(int3(s), g.last);
+    c.f = s - float3(q);
+    const int o = q.x + g.nx * (q.y + g.ny * q.z), dx = g.d.x, dy = g.d.y, dz = g.d.z;
+    c.lo = float4(src[o], src[o + dy], src[o + dz], src[o + dy + dz]);
+    c.hi = float4(src[o + dx], src[o + dx + dy], src[o + dx + dz], src[o + dx + dy + dz]);
+    return c;
+}
+
+inline float value(thread const Corners& c) {
+    if (!c.in) return 0;
+    const float4 e = mix(c.lo, c.hi, c.f.x);
+    const float2 h = mix(e.xz, e.yw, c.f.y);
+    return mix(h.x, h.y, c.f.z);
+}
+
 // One thread per (blok, candidate): trilinear-sample the blok's points under the
-// candidate's matrix and keep sum(w y), sum(w y^2), sum(w x y). Points past the half-voxel
-// border read 0 (affine._trilinear_points_batched). y is taken relative to the blok's
-// first sample, which leaves the variance and covariance as they are and keeps float32
-// from cancelling when a blok's mean is large against its spread.
+// candidate's matrix and keep sum(w y), sum(w y^2), sum(w x y). y is taken relative to the
+// blok's first sample, which leaves the variance and covariance as they are and keeps
+// float32 from cancelling when a blok's mean is large against its spread.
 kernel void blok_sums(device const float* src [[buffer(0)]],
                       device const float* mats [[buffer(1)]],
                       device const packed_float3* pts [[buffer(2)]],
@@ -59,30 +101,12 @@ kernel void blok_sums(device const float* src [[buffer(0)]],
                       device float* out [[buffer(6)]],
                       device const int* n [[buffer(7)]],
                       uint2 g [[thread_position_in_grid]]) {
-    const int nx = n[0], ny = n[1], nz = n[2], nblok = n[3];
+    const Grid grid(n);
     device const float* m = mats + 16 * g.y;
-    const float3 r0(m[0], m[1], m[2]), r1(m[4], m[5], m[6]), r2(m[8], m[9], m[10]);
-    const float3 shift(m[3], m[7], m[11]);
-    const float3 top = float3(nx - 1, ny - 1, nz - 1);
-    const int3 last = max(int3(nx, ny, nz) - 2, 0);
-    const int dx = nx > 1 ? 1 : 0, dy = ny > 1 ? nx : 0, dz = nz > 1 ? nx * ny : 0;
     float swy = 0, swyy = 0, swxy = 0, y0 = 0;
     const int first = ptr[g.x], stop = ptr[g.x + 1];
     for (int i = first; i < stop; i++) {
-        const float3 p = float3(pts[i]);
-        float3 s = float3(dot(r0, p), dot(r1, p), dot(r2, p)) + shift;
-        float y = 0;
-        if (!(any(s < -0.5f) || any(s > top + 0.5f))) {
-            s = clamp(s, float3(0), top);
-            const int3 q = min(int3(s), last);
-            const float3 f = s - float3(q);
-            const int o = q.x + nx * (q.y + ny * q.z);
-            const float4 lo(src[o], src[o + dy], src[o + dz], src[o + dy + dz]);
-            const float4 hi(src[o + dx], src[o + dx + dy], src[o + dx + dz], src[o + dx + dy + dz]);
-            const float4 e = mix(lo, hi, f.x);
-            const float2 h = mix(e.xz, e.yw, f.y);
-            y = mix(h.x, h.y, f.z);
-        }
+        float y = value(corners(src, m, float3(pts[i]), grid));
         if (i == first) y0 = y;
         y -= y0;
         const float wy = w[i] * y;
@@ -90,10 +114,52 @@ kernel void blok_sums(device const float* src [[buffer(0)]],
         swyy += wy * y;
         swxy += wx[i] * y;
     }
-    device float* r = out + 3 * (long(g.y) * nblok + g.x);
+    device float* r = out + 3 * (long(g.y) * n[3] + g.x);
     r[0] = swy;
     r[1] = swyy;
     r[2] = swxy;
+}
+
+// d(score)/d(matrix) from one blok: its points' share pull . d(sums)/dy, times the source's
+// slope at the point, times the point. Along an axis where the point is clamped to the edge
+// the sample does not move, so the slope is 0 there.
+kernel void blok_pull(device const float* src [[buffer(0)]],
+                      device const float* mats [[buffer(1)]],
+                      device const packed_float3* pts [[buffer(2)]],
+                      device const float* w [[buffer(3)]],
+                      device const float* wx [[buffer(4)]],
+                      device const int* ptr [[buffer(5)]],
+                      device const float* pull [[buffer(6)]],
+                      device float* out [[buffer(7)]],
+                      device const int* n [[buffer(8)]],
+                      uint2 g [[thread_position_in_grid]]) {
+    const Grid grid(n);
+    device const float* m = mats + 16 * g.y;
+    const long row = long(g.y) * n[3] + g.x;
+    const float3 p = float3(pull[3 * row], pull[3 * row + 1], pull[3 * row + 2]);
+    float4 gx = 0, gy = 0, gz = 0;
+    float y0 = 0;
+    const int first = ptr[g.x], stop = ptr[g.x + 1];
+    for (int i = first; i < stop; i++) {
+        const float3 at = float3(pts[i]);
+        const Corners c = corners(src, m, at, grid);
+        const float y = value(c);
+        if (i == first) y0 = y;
+        if (!c.in) continue;
+        const float4 step = c.hi - c.lo, e = mix(c.lo, c.hi, c.f.x);
+        const float2 sx = mix(step.xz, step.yw, c.f.y), h = mix(e.xz, e.yw, c.f.y);
+        const float3 slope(mix(sx.x, sx.y, c.f.z), mix(e.y - e.x, e.w - e.z, c.f.z), h.y - h.x);
+        const float t = w[i] * (p.x + 2 * p.y * (y - y0)) + wx[i] * p.z;
+        const float3 v = select(float3(0), t * slope, c.s >= 0 && c.s <= grid.top);
+        const float4 q(at, 1);
+        gx += v.x * q;
+        gy += v.y * q;
+        gz += v.z * q;
+    }
+    device packed_float4* r = (device packed_float4*)(out + 12 * row);
+    r[0] = gx;
+    r[1] = gy;
+    r[2] = gz;
 }
 """
 
@@ -147,6 +213,7 @@ def _library(src: str):
     return torch.mps.compile_shader(src)
 
 
+@lru_cache(maxsize=256)  # an upload is 0.4 ms, a third of a small call; the shaders only read it
 def _ints(*v: int) -> Tensor:
     return torch.tensor(v, dtype=torch.int32, device="mps")
 
@@ -214,6 +281,33 @@ def blok_sums_metal(
         kernel(src, mats[s : s + rows], points, w, wx, bin_ptr, out[s : s + rows], n,
                threads=(nblok, rows))  # fmt: skip
     return out
+
+
+def blok_pull_metal(
+    source: Tensor,
+    matrices: Tensor,
+    points: Tensor,
+    w: Tensor,
+    wx: Tensor,
+    bin_ptr: Tensor,
+    pull: Tensor,
+) -> Tensor:
+    """:func:`processing.blok_triton.blok_pull_cuda` on Metal: ``(B, 3, 4)`` gradient over
+    each matrix's rows of a function of :func:`blok_sums_metal`'s sums, from its gradient
+    ``pull`` ``(B, nblok, 3)`` over them."""
+    nz, ny, nx = source.shape
+    nblok, b = bin_ptr.numel() - 1, matrices.shape[0]
+    out = torch.empty(b, nblok, 12, dtype=torch.float32, device=source.device)
+    src, mats = source.contiguous(), matrices.to(torch.float32).contiguous()
+    pull = pull.to(source.device).to(torch.float32).contiguous()
+    n = _ints(nx, ny, nz, nblok)
+    kernel = _library(_BLOK_SRC).blok_pull
+    step = max(1, _MAX_SAMPLES // max(1, points.shape[0]))
+    for s in range(0, b, step):
+        rows = min(step, b - s)
+        kernel(src, mats[s : s + rows], points, w, wx, bin_ptr, pull[s : s + rows],
+               out[s : s + rows], n, threads=(nblok, rows))  # fmt: skip
+    return out.sum(dim=1).reshape(b, 3, 4)
 
 
 def horn_schunck_metal(

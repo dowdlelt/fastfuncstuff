@@ -289,6 +289,11 @@ _MPS_CPU_OPS: dict[str, str] = {
     "moco_registration": "torch 2.14 M4 Max, interleaved 3 rounds on real bench units: "
     "Numba CPU shear beats MPS rowconv by 1.6-1.8x across small and large EPIs "
     "(4.88 vs 8.61 s ds000030, 4.44 vs 7.83 s ds000210, 15.52 vs 24.37 s ds001168)",
+    # The brain weight of ffs_allineate, moco, qwarp and blipflip: histograms, a 57-voxel
+    # median and one-cluster labelling, all compiled on the CPU.
+    "weight_image": "torch 2.14 M4 Max, 192x256x256: median 413 ms vs 48 ms CPU (8.6x), "
+    "histogram clip level 986 vs 29 ms (34x; the boolean gather falls off a cliff between "
+    "3M and 12M voxels), the rest a tie",
     # Measured 2026-11-01, same machine, the shapes these actually arrive in. Metal
     # lost every one. See fastfuncstuff/policy_linalg.py, which is how they get used.
     "inv": "torch 2.14: (100,100) 0.60 ms vs 0.04 ms CPU (14x); (4,4) 33x; batched (1000,12,12) 1.5x",
@@ -307,6 +312,29 @@ _MPS_CPU_OPS: dict[str, str] = {
     "viewer_compose": "torch 2.14: slice-sized host->device copies, 1.77 ms vs 1.29 ms "
     "CPU per 3-plane repaint (104x94x57) -- and Metal aborts outright if the GUI "
     "thread enters it while a worker is already inside it",
+}
+
+# Ops that either side wins by size: up to this many units on the CPU, above it on Metal,
+# where a call costs ~1 ms however little it does. Measured with scripts/bench_mps_sizes.py,
+# copies between the two included. torch 2.14 M4 Max.
+_MPS_CPU_UP_TO: dict[str, tuple[float, str]] = {
+    "blok_score": (
+        3e6,
+        "poses x match points of ffs_allineate's local Pearson. 10k points x 1 pose 0.21 ms "
+        "CPU vs 1.08 Metal, 300k x 8 a tie, 300k x 64 9.3 vs 4.4, 2M x 64 71 vs 26. Never "
+        "more than a tie lost; one device throughout loses 44-50% on average",
+    ),
+    "blok_gradient": (
+        1.5e6,
+        "the same with its gradient. 10k x 1 0.46 ms CPU vs 2.5 Metal, 300k x 5 a tie, "
+        "300k x 17 12.6 vs 3.9, 2M x 17 69 vs 16",
+    ),
+    "masked_blur": (
+        1.1e6,
+        "voxels a volume of ffs_util_blur -mask, however many volumes. 96x96x64 x 200 "
+        "68 ms CPU vs 92 Metal (4 mm), 128x128x90 x 20 28 vs 14, 200x200x120 x 20 71 vs 42 "
+        "(180 vs 50 at 8 mm)",
+    ),
 }
 
 # Ops deliberately kept on Metal, recorded so a future reader does not "fix"
@@ -346,7 +374,7 @@ def prefer_cpu_row_convolution() -> bool:
     )
 
 
-def cpu_if_mps(device: torch.device, op: str) -> torch.device:
+def cpu_if_mps(device: torch.device, op: str, size: float | None = None) -> torch.device:
     """Where to run *op*: the CPU when MPS would break or lose, else *device*.
 
     The one place the "does MPS do this well?" question gets answered. Call it
@@ -357,17 +385,22 @@ def cpu_if_mps(device: torch.device, op: str) -> torch.device:
     ``op`` must be a key of :data:`_MPS_CPU_OPS` or the literal ``"*"`` group
     names below; an unknown name raises rather than quietly leaving the work on
     MPS, because a typo that silently keeps a 7-second QR on Metal is exactly
-    the bug this function exists to prevent.
+    the bug this function exists to prevent. An op of :data:`_MPS_CPU_UP_TO` needs its
+    ``size``, in the unit given there.
     """
     if device.type != "mps":
         return device
     if op in _MPS_KEEP_OPS:
         return device
+    if op in _MPS_CPU_UP_TO:
+        if size is None:
+            raise ValueError(f"cpu_if_mps: {op!r} is decided by size; pass it")
+        return torch.device("cpu") if size <= _MPS_CPU_UP_TO[op][0] else device
     if op not in _MPS_CPU_OPS:
         raise KeyError(
             f"cpu_if_mps: unknown op {op!r}. Add it to _MPS_CPU_OPS (with a "
             "measured reason) or _MPS_KEEP_OPS in fastfuncstuff/utils.py. "
-            "Known: " + ", ".join(sorted(set(_MPS_CPU_OPS) | _MPS_KEEP_OPS))
+            "Known: " + ", ".join(sorted({*_MPS_CPU_OPS, *_MPS_CPU_UP_TO, *_MPS_KEEP_OPS}))
         )
     return torch.device("cpu")
 

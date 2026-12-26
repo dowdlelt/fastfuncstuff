@@ -89,3 +89,33 @@ def test_largest_norm_sees_every_position():
         v = torch.zeros(3, 4, 5, 37)
         v[1, 3, 2, i] = -7.0
         assert vc.largest_norm_cpu(*v) == 7.0
+
+
+@pytest.mark.parametrize("radius", [1.0, 1.5, 2.25])
+def test_ball_median_sorts_every_neighbourhood(radius):
+    """Against a plain sort, on rows shorter and longer than the kernel's strip, with ties,
+    and as thin as one slice."""
+    from fastfuncstuff.processing.weight import _median_filter_ball
+
+    k = int(np.ceil(radius))
+    g = np.mgrid[-k : k + 1, -k : k + 1, -k : k + 1].reshape(3, -1).T
+    offs = g[(g**2).sum(1) <= radius**2]
+    rng = np.random.default_rng(0)
+    for shape in ((7, 9, 5), (1, 6, 64), (4, 5, 131)):
+        v = np.round(rng.gamma(2.0, 4.0, shape)).astype(np.float32)
+        at = np.indices(shape).reshape(3, 1, -1) + offs.T[:, :, None]
+        near = [np.clip(a, 0, n - 1) for a, n in zip(at, shape, strict=True)]
+        want = np.sort(v[tuple(near)], axis=0)[(len(offs) - 1) // 2].reshape(shape)
+        got = _median_filter_ball(torch.from_numpy(v), radius)
+        np.testing.assert_array_equal(got.numpy(), want)
+
+
+def test_median_network_finds_the_lower_median_of_any_count():
+    """0-1 principle: a network that sorts every split of zeros and ones sorts everything."""
+    for n in range(1, 14):
+        pairs, middle = vc._median_network(n)
+        v = ((np.arange(2**n)[:, None] >> np.arange(n)) & 1).astype(np.int8)
+        want = np.sort(v, axis=1)[:, (n - 1) // 2]
+        for i, j in pairs:
+            v[:, i], v[:, j] = np.minimum(v[:, i], v[:, j]), np.maximum(v[:, i], v[:, j])
+        np.testing.assert_array_equal(v[:, middle], want)

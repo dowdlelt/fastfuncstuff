@@ -15,6 +15,7 @@ import torch
 from fastfuncstuff.memory import estimate_chunk_size
 from fastfuncstuff.utils import (
     _MPS_CPU_OPS,
+    _MPS_CPU_UP_TO,
     _MPS_KEEP_OPS,
     _torch_at_least,
     calc_memory_usage,
@@ -503,6 +504,15 @@ class TestMPSPolicy:
         mps = torch.device("mps")
         assert cpu_if_mps(mps, "grid_sample").type == "mps"
         assert cpu_if_mps(mps, "separable_resample").type == "cpu"
+
+    def test_an_op_either_side_wins_goes_by_size(self):
+        mps, cuda = torch.device("mps"), torch.device("cuda:0")
+        for op, (limit, _reason) in _MPS_CPU_UP_TO.items():
+            assert cpu_if_mps(mps, op, limit / 2).type == "cpu"
+            assert cpu_if_mps(mps, op, limit * 2).type == "mps"
+            assert cpu_if_mps(cuda, op, limit / 2) == cuda
+            with pytest.raises(ValueError, match="size"):
+                cpu_if_mps(mps, op)
 
     def test_compositing_leaves_metal_so_two_threads_never_share_it(self):
         """The viewer repaints while a worker computes; Metal aborts on that.
