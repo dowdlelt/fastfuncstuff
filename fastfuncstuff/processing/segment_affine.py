@@ -248,9 +248,13 @@ def register_to_tpm(
     coords = s.coords.to(dtype)
     gidx = s.g
     lp = log_prior.to(dtype)
-    krn = torch.as_tensor(
-        _smooth_kernel(4.0, np.arange(-256, 257, dtype=np.float64)), dtype=torch.float64, device=dev
-    ).flip(0)[None, None]
+    # The histogram blur as a (256, 256) matrix: a 513-tap conv1d of 256 bins took 1 ms on CUDA.
+    bins = np.arange(256, dtype=np.float64)
+    blur = torch.as_tensor(
+        _smooth_kernel(4.0, (bins[:, None] - bins).ravel()).reshape(256, 256),
+        dtype=torch.float64,
+        device=dev,
+    )
     eps = float(np.finfo(float).eps)
     h1 = torch.ones((256, n_tissue), dtype=torch.float64, device=dev)
 
@@ -280,7 +284,7 @@ def register_to_tpm(
             h0 = torch.full((256, n_tissue), eps, dtype=torch.float64, device=dev)
             h0.index_add_(0, g, q / sq)
             p_joint = (h0 + eps) / (h0 + eps).sum()
-            sm = torch.nn.functional.conv1d(p_joint.T[:, None], krn, padding=256)[:, 0].T
+            sm = plinalg.stable_mm(blur, p_joint)
             # dividing out both marginals makes sum(h0·log h1) a mutual information
             h1 = sm / (sm.sum(dim=1, keepdim=True) * sm.sum(dim=0, keepdim=True))
             if check and (ll1 - ll0) / float(h0.sum()) < 1e-5:

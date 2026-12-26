@@ -269,6 +269,44 @@ class _ClampedCorrelate1d(torch.autograd.Function):
         return _clamped_correlate_adjoint(grad, ctx.weights, ctx.axis), None, None
 
 
+class _Smooth3dCPU(torch.autograd.Function):
+    """The three axes of :func:`_separable_smooth_3d` on a (1, G, D, H, W) CPU volume."""
+
+    @staticmethod
+    def forward(ctx, vol: Tensor, sigmas: tuple[float, float, float], kernel_type: str) -> Tensor:
+        from .volume_cpu import smooth3d_cpu
+
+        ctx.sigmas, ctx.kernel_type = sigmas, kernel_type
+        kernels = [
+            _make_kernel_1d(kernel_type, s, vol.device).to(torch.float64).numpy()
+            if n > 1 and s > 0
+            else None
+            for n, s in zip(vol.shape[2:], sigmas, strict=True)
+        ]
+        groups = vol.detach()[0].contiguous().numpy()
+        out = torch.empty_like(vol).numpy()
+        for g, o in zip(groups, out[0], strict=True):
+            smooth3d_cpu(g, kernels, o)
+        return torch.from_numpy(out)
+
+    @staticmethod
+    def backward(ctx, *grad_outputs: Tensor):
+        (grad,) = grad_outputs
+        return _separable_smooth_3d_adjoint_cpu(grad, ctx.sigmas, ctx.kernel_type), None, None
+
+
+def _fused_on_cpu(*volumes: Tensor) -> bool:
+    """Whether :mod:`volume_cpu` can stand in for the torch expression of these volumes."""
+    v = volumes[0]
+    return (
+        v.device.type == "cpu"
+        and v.dtype in (torch.float32, torch.float64)
+        and all(u.ndim == 3 and u.dtype == v.dtype for u in volumes)
+        and not (torch.is_grad_enabled() and any(u.requires_grad for u in volumes))
+        and not torch.compiler.is_compiling()
+    )
+
+
 def _clamped_correlate_adjoint(grad: Tensor, weights, axis: int) -> Tensor:
     """Adjoint of :class:`_ClampedCorrelate1d` along ``axis`` of a (1, G, D, H, W) tensor:
     the flipped correlation of the zero-padded gradient, with the overhang that fell on
@@ -389,6 +427,13 @@ def _separable_smooth_3d(
     vol = vol.reshape(1, n_groups, nz, ny, nx)
 
     sigmas = (sigma, sigma, sigma) if isinstance(sigma, (int, float)) else sigma
+    if (
+        vol.device.type == "cpu"
+        and vol.dtype in (torch.float32, torch.float64)
+        and not torch.compiler.is_compiling()
+    ):
+        vol = _Smooth3dCPU.apply(vol, tuple(sigmas), kernel_type)  # type: ignore[assignment]
+        sigmas = (0.0, 0.0, 0.0)
 
     for axis, axis_sigma in zip((2, 3, 4), sigmas, strict=True):
         # A zero extent is the identity on that axis. Bug of record: a 0.31x0.31x0.8
@@ -544,11 +589,13 @@ def _smoothed_weighted_moments_3d_from_fixed(
     fixed_moments: tuple[Tensor, Tensor, Tensor],
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Filter only moving-side/cross moments and combine with a fixed-side cache."""
-    smoothed = _filter_moment_bank(
-        (weight * moving, weight * moving * moving, weight * moving * fixed),
-        sigma,
-        kernel_type,
-    )
+    if _fused_on_cpu(moving, fixed, weight):
+        from .volume_cpu import moving_moments_cpu
+
+        products = moving_moments_cpu(moving, fixed, weight).unbind(0)
+    else:
+        products = (weight * moving, weight * moving * moving, weight * moving * fixed)
+    smoothed = _filter_moment_bank(products, sigma, kernel_type)
     sw, swf, swff = fixed_moments
     return sw, smoothed[0], swf, smoothed[1], swff, smoothed[2]
 
@@ -571,6 +618,10 @@ def _lpa_from_moments(
     moments: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
     weight: Tensor | None,
 ) -> Tensor:
+    if weight is not None and _fused_on_cpu(*moments, weight):
+        from .volume_cpu import local_pearson_cpu
+
+        return weight.new_tensor(local_pearson_cpu(moments, weight, signed=False))
     local_abs_corr = _local_pearson_from_moments(moments).abs()
     if weight is None:
         return local_abs_corr.mean()
@@ -581,6 +632,10 @@ def _lpc_from_moments(
     moments: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
     weight: Tensor | None,
 ) -> Tensor:
+    if weight is not None and _fused_on_cpu(*moments, weight):
+        from .volume_cpu import local_pearson_cpu
+
+        return weight.new_tensor(local_pearson_cpu(moments, weight, signed=True))
     local_corr = _local_pearson_from_moments(moments).clamp(-0.99, 0.99)
     z = torch.atanh(local_corr)
     z_weighted = z * z.abs()

@@ -523,7 +523,6 @@ def test_formwarp_and_optiwarp_kernels_match_torch():
     )
     from fastfuncstuff.processing.numba_kernels import (
         box_sum_3d_cpu,
-        flow_hs_cpu,
         invert_field_itk_cpu,
         local_cc_update_cpu,
     )
@@ -620,6 +619,8 @@ def test_formwarp_and_optiwarp_kernels_match_torch():
             break
     for a, b in zip(got_inv, (rx, ry, rz), strict=True):
         torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5)
+
+    from fastfuncstuff.processing.hs_cpu import flow_hs_cpu
 
     # 4) flow_hs_cpu vs packed tensor Horn-Schunck
     warped = torch.randn(10, 11, 12, generator=g)

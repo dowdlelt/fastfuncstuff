@@ -3945,10 +3945,7 @@ def fit_glm_arma11(
         warn_mps_float32_precision("ARMA RSS accumulation")
     storage_device = torch.device("cpu")
 
-    # Enable cuDNN benchmarking for optimal kernel selection (GPU only)
-    # This auto-tunes algorithms for better performance (~5-15% speedup)
     if device.type == "cuda":
-        torch.backends.cudnn.benchmark = True
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
 
