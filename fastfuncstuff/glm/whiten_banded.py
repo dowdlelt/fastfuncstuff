@@ -180,17 +180,26 @@ class BandedWhitener(RunWhitener):
         return self.rows(M.T.contiguous()).T.contiguous()
 
 
+def band_width(a: float, b: float, longest: int) -> int:
+    """How many lags of R ``-afni_mode`` keeps below the diagonal, for runs up to ``longest``."""
+    from .arma import _REML_MODE, _afni_bmax
+
+    return min(_afni_bmax(a, _lam(a, b), _REML_MODE.corcut), longest - 1)
+
+
+def _lam(a: float, b: float) -> float:
+    from .arma import _compute_arma11_lambda
+
+    a_, b_ = (torch.tensor([x], dtype=torch.float64) for x in (a, b))
+    return float(_compute_arma11_lambda(a_, b_)[0])
+
+
 def arma11_banded_whiteners(
     a_grid: Tensor, b_grid: Tensor, n: int, *, run_starts: Sequence[int] | Tensor | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> tuple[list[BandedWhitener], Tensor, list[tuple[float, float]]]:  # fmt: skip
     """:func:`whiten.arma11_whiteners` for ``-afni_mode`` without censoring, on the CPU."""
-    from .arma import (
-        _REML_MODE,
-        _afni_bmax,
-        _compute_arma11_lambda,
-        build_arma11_covariance_batch,
-    )
+    from .arma import build_arma11_covariance_batch
 
     bounds = run_bounds(n, run_starts)
     lens = [e - s for s, e in bounds]
@@ -198,13 +207,8 @@ def arma11_banded_whiteners(
     _, _, pairs = build_arma11_covariance_batch(a_grid, b_grid, 2, torch.device("cpu"), dtype)
     whiteners, logdets = [], []
     for a, b in pairs:
-        lam = float(
-            _compute_arma11_lambda(
-                torch.tensor([a], dtype=torch.float64), torch.tensor([b], dtype=torch.float64)
-            )[0]
-        )
-        w = min(_afni_bmax(a, lam, _REML_MODE.corcut), max(lens) - 1)
-        corr = np.concatenate([[1.0], lam * a ** np.arange(w, dtype=np.float64)])
+        w = band_width(a, b, max(lens))
+        corr = np.concatenate([[1.0], _lam(a, b) * a ** np.arange(w, dtype=np.float64)])
         band, logdiag = _factor(corr, max(lens))
         cum = np.cumsum(logdiag)
         logdets.append(2.0 * sum(cum[m - 1] for m in lens))

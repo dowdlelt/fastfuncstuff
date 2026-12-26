@@ -34,7 +34,14 @@ import torch
 from tqdm.auto import tqdm
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.memory import bytes_per_voxel_arma, get_available_memory, make_vram_debugger
+from fastfuncstuff.memory import (
+    arma_grid_bytes,
+    arma_grid_fits,
+    bytes_per_voxel_arma,
+    get_available_memory,
+    make_vram_debugger,
+    plan_arma_grid_batches,
+)
 from fastfuncstuff.utils import accum_dtype as _accum_dtype_of
 from fastfuncstuff.utils import (
     cpu_if_mps,
@@ -50,6 +57,7 @@ from .whiten import (
     RunWhitener,
     arma11_whitener,
     arma11_whiteners,
+    run_bounds,
     stack_cols,
     whitener_elements,
 )
@@ -340,58 +348,55 @@ def estimate_valid_grid_pairs(
     return n_valid
 
 
-def calculate_grid_memory_footprint(
-    n_valid_ab_pairs: int,
+def _whitener_kind(device: torch.device, tau: torch.Tensor | None) -> str:
+    """Which whitener a REML grid is built from: "semiseparable", "banded" or "dense".
+
+    The builder and the memory plan both ask here. When each had its own idea, the plan
+    counted T x T per pair for whiteners of 3 T."""
+    from .arma_fast import semiseparable_search_available
+
+    if not _REML_MODE.afni_faithful:
+        return "semiseparable" if semiseparable_search_available(device) else "dense"
+    return "banded" if tau is None and device.type == "cpu" else "dense"
+
+
+def valid_grid_pairs(a_grid: torch.Tensor, b_grid: torch.Tensor) -> list[tuple[float, float]]:
+    """The (a, b) pairs a search visits, in the grid's order, under the mode in force."""
+    # Two volumes are enough to learn which pairs are valid.
+    return build_arma11_covariance_batch(a_grid, b_grid, 2, torch.device("cpu"), a_grid.dtype)[2]
+
+
+def reml_grid_bytes(
+    a_grid: torch.Tensor,
+    b_grid: torch.Tensor,
     n_timepoints: int,
     n_regressors: int,
-    use_double: bool = False,
-    whitener_elems: int | None = None,
-) -> int:
-    """
-    Calculate exact memory footprint of REML grid precomputation.
+    device: torch.device,
+    *,
+    dtype: torch.dtype = torch.float32,
+    run_starts: list[int] | torch.Tensor | None = None,
+    tau: torch.Tensor | None = None,
+) -> tuple[int, int]:
+    """``(pairs, bytes)`` of the grid :func:`precompute_reml_grid` would hold."""
+    pairs = valid_grid_pairs(*ensure_zero_in_grid(a_grid.cpu().to(dtype), b_grid.cpu().to(dtype)))
+    kind = _whitener_kind(device, tau)
+    if kind == "semiseparable":
+        elements = 3 * n_timepoints * len(pairs)
+    elif kind == "banded":
+        from .whiten_banded import band_width
 
-    The grid precomputation stores these tensors for each (a,b) pair:
-    - L: lower Cholesky factor (n_timepoints, n_timepoints)
-    - X_w: prewhitened design (n_timepoints, n_regressors)
-    - R_qr: upper triangular R from QR(X_w) (n_regressors, n_regressors) - AFNI's "D"
-    - logdet_Rcorr: log det of correlation matrix
-    - logdet_XwTXw: log det of X'R^-1 X (computed via QR)
-
-    Parameters
-    ----------
-    n_valid_ab_pairs : int
-        Number of valid (a,b) parameter pairs in grid
-    n_timepoints : int
-        Number of timepoints (autocorrelation matrices are n×n)
-    n_regressors : int
-        Number of regressors in design matrix
-    use_double : bool, default=False
-        If True, use float64 precision (8 bytes per element)
-    whitener_elems : int, optional
-        Elements stored per pair for the run-block whitener
-        (``whiten.whitener_elements``); defaults to the dense n².
-
-    Returns
-    -------
-    memory_bytes : int
-        Total memory required in bytes
-    """
-    bytes_per_element = 8 if use_double else 4
-
-    # Memory per (a,b) pair
-    if whitener_elems is None:
-        whitener_elems = n_timepoints * n_timepoints
-    L_size = whitener_elems * bytes_per_element
-    X_w_size = n_timepoints * n_regressors * bytes_per_element
-    XwTXw_size = n_regressors * n_regressors * bytes_per_element
-    scalars_size = 2 * bytes_per_element  # logdet_R + logdet_XwTXw
-
-    per_pair_bytes = L_size + X_w_size + XwTXw_size + scalars_size
-
-    # Total for all pairs
-    total_bytes = n_valid_ab_pairs * per_pair_bytes
-
-    return int(total_bytes)
+        longest = max(e - s for s, e in run_bounds(n_timepoints, run_starts))
+        elements = sum(longest * (1 + band_width(a, b, longest)) for a, b in pairs)
+    else:
+        elements = whitener_elements(n_timepoints, run_starts, tau) * len(pairs)
+    return len(pairs), arma_grid_bytes(
+        len(pairs),
+        n_timepoints,
+        n_regressors,
+        elements,
+        n_designs=3 if kind == "semiseparable" else 2,
+        itemsize=dtype.itemsize,
+    )
 
 
 def get_adaptive_batch_size(
@@ -1334,20 +1339,36 @@ def precompute_autocorr_grid(
         "logdet_Rcorr_batch": (n_valid,) tensor, "dtype": torch.dtype}``.
         On CPU when ``cholesky_on_cpu=True``.
     """
-    import time as _time
-
-    from fastfuncstuff.glm.arma_fast import (
-        arma11_semiseparable_whiteners,
-        semiseparable_search_available,
-    )
-    from fastfuncstuff.utils import cpu_if_mps
-
     build_device = torch.device("cpu") if cholesky_on_cpu else cpu_if_mps(device, "cholesky")
     a_grid, b_grid = ensure_zero_in_grid(a_grid.to(build_device), b_grid.to(build_device))
+    return _autocorr_pairs(
+        n_timepoints, a_grid, b_grid, device, verbose=verbose, dtype=dtype,
+        run_starts=run_starts, tau=tau,
+    )  # fmt: skip
 
+
+def _autocorr_pairs(
+    n_timepoints: int,
+    a_grid: torch.Tensor,
+    b_grid: torch.Tensor,
+    device: torch.device,
+    *,
+    verbose: bool = False,
+    dtype: torch.dtype = torch.float32,
+    run_starts: list[int] | torch.Tensor | None = None,
+    tau: torch.Tensor | None = None,
+) -> dict:
+    """:func:`precompute_autocorr_grid` for exactly these values, built where they live.
+
+    A part of a grid comes here, because (0, 0) belongs to the whole and not to each part."""
+    import time as _time
+
+    build_device = a_grid.device
     chol_start = _time.time()
-    use_semisep = not _REML_MODE.afni_faithful and semiseparable_search_available(device)
-    if use_semisep:
+    kind = _whitener_kind(device, tau)
+    if kind == "semiseparable":
+        from .arma_fast import arma11_semiseparable_whiteners
+
         whiteners, logdet_Rcorr_batch, param_list = arma11_semiseparable_whiteners(
             a_grid.to(dtype),
             b_grid.to(dtype),
@@ -1357,7 +1378,7 @@ def precompute_autocorr_grid(
             device=build_device,
             dtype=dtype,
         )
-    elif _REML_MODE.afni_faithful and tau is None and device.type == "cpu":
+    elif kind == "banded":
         from .whiten_banded import arma11_banded_whiteners
 
         whiteners, logdet_Rcorr_batch, param_list = arma11_banded_whiteners(
@@ -2525,147 +2546,7 @@ def prewhiten_with_arma11(
     return X_white, Y_white, L
 
 
-def determine_adaptive_batching_strategy(
-    n_voxels: int,
-    n_timepoints: int,
-    n_regressors: int,
-    n_grid_points: int,
-    device: torch.device,
-    use_double: bool,
-    verbose: bool = False,
-) -> dict:
-    """
-    Intelligently determine optimal batching strategy for REML grid search.
-
-    Considers the three-way tradeoff between:
-    1. Grid size (how many (a,b) pairs)
-    2. Data size (how many voxels)
-    3. Available GPU memory
-
-    Returns strategy with optimal grid_chunk_size and voxel_batch_size.
-
-    Parameters
-    ----------
-    n_voxels : int
-        Number of voxels
-    n_timepoints : int
-        Number of timepoints
-    n_regressors : int
-        Number of regressors
-    n_grid_points : int
-        Number of (a,b) pairs in grid
-    device : torch.device
-        Computing device
-    use_double : bool
-        Using float64 (True) or float32 (False)
-    verbose : bool
-        Print decision reasoning
-
-    Returns
-    -------
-    dict with keys:
-        - strategy: "full_grid" | "grid_batching_full_data" | "hybrid"
-        - grid_chunk_size: int (how many grid points to load at once)
-        - voxel_batch_size: int (how many voxels to process at once)
-        - reason: str (explanation)
-    """
-    bytes_per_elem = 8 if use_double else 4
-
-    # Calculate memory requirements
-    grid_mem_per_point = (
-        n_timepoints * n_timepoints * bytes_per_elem  # L_inv (dominant!)
-        + n_timepoints * n_regressors * bytes_per_elem  # X_w
-        + n_regressors * n_regressors * bytes_per_elem  # R_qr
-        + 2 * bytes_per_elem  # scalars (logdet)
-    )
-    grid_mem_total = n_grid_points * grid_mem_per_point
-    data_mem = n_voxels * n_timepoints * bytes_per_elem
-
-    # Free memory from the memory module: driver-reported on CUDA (other
-    # processes excluded), real RAM on CPU, with MemoryConfig's safety factor.
-    available = get_available_memory(device)
-
-    # Estimate per-voxel batch overhead (whitening, fitting, etc.)
-    # Factor of 2-3x for intermediate computations
-    batch_overhead_factor = 2.5
-    mem_per_voxel_batch = lambda n_v: n_v * n_timepoints * bytes_per_elem * batch_overhead_factor
-
-    if verbose:
-        print(f"\n{'=' * 70}")
-        print("ADAPTIVE BATCHING STRATEGY")
-        print(f"{'=' * 70}")
-        print(
-            f"  Grid: {n_grid_points} points × {grid_mem_per_point / 1024**2:.1f} MB = {grid_mem_total / 1024**3:.2f} GB"
-        )
-        print(f"  Data: {n_voxels} voxels × {n_timepoints} TPs = {data_mem / 1024**3:.2f} GB")
-        print(f"  Available memory: {available / 1024**3:.2f} GB")
-        print()
-
-    # Decision tree
-    if grid_mem_total + mem_per_voxel_batch(n_voxels * 0.1) < available:
-        # Case 1: Full grid + voxel batches (AFNI approach - FASTEST!)
-        # Leave 30% for voxel batches
-        mem_for_voxels = available - grid_mem_total
-        voxel_batch_size = int(
-            mem_for_voxels / (n_timepoints * bytes_per_elem * batch_overhead_factor)
-        )
-        voxel_batch_size = max(500, min(voxel_batch_size, n_voxels))
-
-        strategy = {
-            "strategy": "full_grid",
-            "grid_chunk_size": n_grid_points,
-            "voxel_batch_size": voxel_batch_size,
-            "reason": f"Grid fits ({grid_mem_total / 1024**3:.1f}GB) - using AFNI approach (fastest!)",
-        }
-
-    elif data_mem < available * 0.45:
-        # Case 2: Grid batching + full data
-        # Data fits comfortably, so load it once and batch the grid
-        # Reserve 40% for grid chunks, 50% for data, 10% for overhead
-        mem_for_grid = available * 0.4
-        grid_chunk_size = int(mem_for_grid / grid_mem_per_point)
-
-        # Sweet spot: 5-20 grid points gives good amortization
-        grid_chunk_size = max(1, min(grid_chunk_size, 20, n_grid_points))
-
-        strategy = {
-            "strategy": "grid_batching_full_data",
-            "grid_chunk_size": grid_chunk_size,
-            "voxel_batch_size": n_voxels,  # All voxels
-            "reason": f"Data fits ({data_mem / 1024**3:.1f}GB), batching grid in chunks of {grid_chunk_size}",
-        }
-
-    else:
-        # Case 3: Hybrid - batch BOTH grid and voxels
-        # Split available memory: 40% grid, 40% data, 20% overhead
-        mem_for_grid = available * 0.4
-        mem_for_data = available * 0.4
-
-        grid_chunk_size = int(mem_for_grid / grid_mem_per_point)
-        grid_chunk_size = max(1, min(grid_chunk_size, 10, n_grid_points))
-
-        voxel_batch_size = int(
-            mem_for_data / (n_timepoints * bytes_per_elem * batch_overhead_factor)
-        )
-        voxel_batch_size = max(100, min(voxel_batch_size, n_voxels))
-
-        strategy = {
-            "strategy": "hybrid",
-            "grid_chunk_size": grid_chunk_size,
-            "voxel_batch_size": voxel_batch_size,
-            "reason": f"Both large - grid chunks of {grid_chunk_size}, voxel batches of {voxel_batch_size:,}",
-        }
-
-    if verbose:
-        print(f"  Strategy: {strategy['strategy']}")
-        print(f"    Grid chunk size: {strategy['grid_chunk_size']}")
-        print(f"    Voxel batch size: {strategy['voxel_batch_size']:,}")
-        print(f"    Reason: {strategy['reason']}")
-        print(f"{'=' * 70}\n")
-
-    return strategy
-
-
+@torch.inference_mode()
 def reml_grid_search_batched(
     data: torch.Tensor,
     design: torch.Tensor,
@@ -2679,250 +2560,73 @@ def reml_grid_search_batched(
     y_scale: torch.Tensor | None = None,
     run_starts: list[int] | torch.Tensor | None = None,
     tau: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    exhaustive: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[tuple[float, float]]]:
+    """The (a, b) search when the whole grid does not fit in memory: a few pairs at a time.
+
+    Likelihoods come from the code the whole grid uses and the choice from the same descent,
+    so which mode ran cannot show in the results. This used to have its own likelihood and
+    kept the best of all pairs: on 2,247 volumes 8% of the voxels got another (a, b), and t
+    moved by up to 3, when memory was short.
+
+    ``data`` (voxels, time) stays on the CPU, ``y_scale`` divides its rows, and at most
+    ``grid_chunk_size`` pairs and ``voxel_batch_size`` voxels are worked on at once. With
+    ``exhaustive`` the best of all pairs is taken instead of the descent.
+
+    Returns ``(params (V, 2), likelihood (V,), surface (V, pairs), pairs)`` on the CPU.
     """
-    REML grid search with adaptive batching (memory-efficient).
-
-    Supports three strategies:
-    1. Process grid in chunks, all voxels at once (grid_chunk_size > 1, voxel_batch_size = n_voxels)
-    2. Process one grid point, all voxels (grid_chunk_size = 1, voxel_batch_size = n_voxels)
-    3. Process grid chunks AND voxel batches (both < full size) - for huge datasets
-
-    Parameters
-    ----------
-    data : torch.Tensor, shape (n_voxels, n_timepoints)
-        fMRI data (on CPU)
-    design : torch.Tensor, shape (n_timepoints, n_regressors)
-        Design matrix
-    a_grid : torch.Tensor
-        AR parameter grid
-    b_grid : torch.Tensor
-        MA parameter grid
-    device : torch.device
-        Device for computation
-    verbose : bool
-        Print progress
-    dtype : torch.dtype
-        Data type (float32 or float64)
-    grid_chunk_size : int, default=1
-        Number of grid points to process at once (1-20 recommended)
-    voxel_batch_size : int or None
-        Number of voxels to process at once (None = all voxels)
-
-    Returns
-    -------
-    best_params : torch.Tensor, shape (n_voxels, 2)
-        Best (a, b) for each voxel
-    best_likelihood : torch.Tensor, shape (n_voxels,)
-        Best REML likelihood for each voxel
-    """
+    cpu = torch.device("cpu")
     n_voxels, n_timepoints = data.shape
-    n_regressors = design.shape[1]
+    a_grid, b_grid = ensure_zero_in_grid(a_grid.to(cpu), b_grid.to(cpu))
+    a_grid, b_grid = a_grid.to(dtype), b_grid.to(dtype)
+    pairs = valid_grid_pairs(a_grid, b_grid)
+    column = {pair: k for k, pair in enumerate(pairs)}
+    n_b = len(b_grid)
+    parts = [
+        (a_part, b_part)
+        for a_part in a_grid.split(max(1, grid_chunk_size // n_b))
+        for b_part in b_grid.split(min(max(1, grid_chunk_size), n_b))
+    ]
+    step = n_voxels if voxel_batch_size is None else min(voxel_batch_size, n_voxels)
 
-    # Ensure zero is in grid (AFNI requirement)
-    a_grid, b_grid = ensure_zero_in_grid(a_grid, b_grid)
+    def voxels(first: int) -> torch.Tensor:
+        y = data[first : first + step].to(device, dtype=dtype)
+        if y_scale is None:
+            return y
+        return y / y_scale[first : first + step].to(device, dtype=dtype).unsqueeze(1)
 
-    # Create all (a,b) combinations
-    a_mesh, b_mesh = torch.meshgrid(a_grid, b_grid, indexing="ij")
-    a_flat = a_mesh.reshape(-1)
-    b_flat = b_mesh.reshape(-1)
+    everything = voxels(0) if step == n_voxels else None  # moved to the device once
+    surface = torch.full((n_voxels, len(pairs)), float("inf"), dtype=dtype)
+    for a_part, b_part in tqdm(parts, desc="REML grid search", unit="part", disable=not verbose):
+        cache = _autocorr_pairs(
+            n_timepoints, a_part, b_part, device, dtype=dtype, run_starts=run_starts, tau=tau
+        )
+        if not cache["param_list"]:
+            continue
+        grid = precompute_reml_grid(
+            design, n_timepoints, a_part, b_part, device,
+            dtype=dtype, run_starts=run_starts, autocorr_cache=cache, tau=tau,
+        )  # fmt: skip
+        at = torch.tensor([column[pair] for pair in grid])
+        for first in range(0, n_voxels, step):
+            y = voxels(first) if everything is None else everything
+            part = search_voxels_precomputed_grid(design, y, grid, device, return_profile=True)[2]
+            surface[first : first + step, at] = part.to(cpu)
 
-    # Filter invalid (a,b) pairs using same logic as build_arma11_covariance_batch
-    # but WITHOUT building the huge covariance matrices
-    valid_mask = (torch.abs(a_flat) < 1.0) & (torch.abs(b_flat) < 1.0)
-
-    # Check stationarity: gamma0 > 0
-    denom = 1 - a_flat**2
-    valid_mask &= torch.abs(denom) >= 1e-6
-    gamma0 = (1 + b_flat**2 + 2 * a_flat * b_flat) / (denom + 1e-10)
-    valid_mask &= gamma0 > 0
-
-    # Filter lambda >= 0
-    a_valid_temp = a_flat[valid_mask]
-    b_valid_temp = b_flat[valid_mask]
-    rho1_valid = _compute_arma11_lambda(a_valid_temp, b_valid_temp)
-    lambda_mask = rho1_valid >= 0
-
-    # Get final valid pairs
-    valid_indices = torch.where(valid_mask)[0]
-    final_valid_indices = valid_indices[lambda_mask]
-    a_valid = a_flat[final_valid_indices]
-    b_valid = b_flat[final_valid_indices]
-    n_valid = len(a_valid)
-
-    if verbose:
-        print(f"  Valid grid points: {n_valid} / {len(a_flat)}")
-        if voxel_batch_size and voxel_batch_size < n_voxels:
-            print(f"  Processing {voxel_batch_size:,} voxels at a time (hybrid mode)")
-
-    # Determine if we load all data or batch it
-    load_all_data = (voxel_batch_size is None) or (voxel_batch_size >= n_voxels)
-
-    if load_all_data:
-        # Move all data to device ONCE (faster for most cases)
-        data_dev = data.to(device, dtype=dtype)
-        if y_scale is not None:
-            data_dev = data_dev / y_scale.to(device=device, dtype=dtype).unsqueeze(1)
-        design_dev = design.to(device, dtype=dtype)
-    else:
-        # Keep data on CPU, will move batches as needed
-        design_dev = design.to(device, dtype=dtype)
-
-    # Allocate results.
-    # Convention matches compute_reml_likelihood and batch_reml_grid_search:
-    # REML neg-log-likelihood, smaller = better.
-    best_params = torch.zeros(n_voxels, 2, dtype=dtype, device=torch.device("cpu"))
-    best_likelihood = torch.full((n_voxels,), float("inf"), dtype=dtype, device=torch.device("cpu"))
-
-    # Process grid in chunks for efficiency
-    n_chunks = (n_valid + grid_chunk_size - 1) // grid_chunk_size
-
-    if verbose:
-        from tqdm import tqdm
-
-        print(f"  Processing {n_chunks} grid chunks (chunk size: {grid_chunk_size})")
-        chunk_iterator = tqdm(range(n_chunks), desc="Grid search", unit="chunk")
-    else:
-        chunk_iterator = range(n_chunks)
-
-    # Loop through grid chunks
-    for chunk_idx in chunk_iterator:
-        # Get grid points for this chunk
-        start_idx = chunk_idx * grid_chunk_size
-        end_idx = min(start_idx + grid_chunk_size, n_valid)
-        chunk_grid_points = range(start_idx, end_idx)
-
-        # Process each grid point in this chunk
-        for grid_idx in chunk_grid_points:
-            a = a_valid[grid_idx].item()
-            b = b_valid[grid_idx].item()
-
-            try:
-                # Per-run whitener for this (a,b); Cholesky on CPU as before
-                ws, logdets, _ = arma11_whiteners(
-                    torch.tensor([a], dtype=dtype),
-                    torch.tensor([b], dtype=dtype),
-                    n_timepoints,
-                    run_starts=run_starts,
-                    tau=tau,
-                    device=torch.device("cpu"),
-                    dtype=dtype,
-                )
-                if not ws:
-                    continue
-                W = ws[0].to(device)
-
-                X_w = W.cols(design_dev)  # (n_tp, n_reg)
-                XwTXw = X_w.T @ X_w
-                XwTXw_reg = XwTXw + 1e-6 * torch.eye(n_regressors, device=device, dtype=dtype)
-
-                # Log determinants for REML
-                logdet_R = logdets[0].to(device)
-                logdet_XwTXw = plinalg.logdet(XwTXw_reg)
-
-                # Process voxels (either all at once or in batches)
-                if load_all_data:
-                    # All data already on device - process at once
-                    # Prewhiten ALL voxels via triangular solve
-                    y_w = W.rows(data_dev)  # (n_voxels, n_tp)
-
-                    # Solve for ALL voxels: beta = (X'X)^-1 X'y
-                    XwTy_w = plinalg.xt_y(X_w, y_w)  # (n_reg, n_voxels)
-                    betas = plinalg.solve(XwTXw_reg, XwTy_w).T  # (n_voxels, n_reg)
-
-                    # Compute residuals and SSE
-                    resid_w = y_w - (betas @ X_w.T)  # (n_voxels, n_tp)
-                    sse = torch.sum(resid_w**2, dim=1)  # (n_voxels,)
-
-                    # REML neg-log-likelihood (matches AFNI 3dREMLfit and the
-                    # CPU/chunked-GPU paths in this file):
-                    #   logdet_R + logdet(X'R^-1 X) + (n - m) * log(SSE)
-                    # Earlier versions used the ML form n*log(SSE/n), which has
-                    # a different multiplier on log(SSE) and so can shift the
-                    # argmin between adjacent grid points.
-                    likelihoods = (
-                        logdet_R
-                        + logdet_XwTXw
-                        + (n_timepoints - n_regressors) * torch.log(sse + 1e-10)
-                    )
-
-                    # Update best parameters (vectorized comparison; smaller = better)
-                    likelihoods_cpu = likelihoods.cpu()
-                    mask = likelihoods_cpu < best_likelihood
-                    best_params[mask, 0] = a
-                    best_params[mask, 1] = b
-                    best_likelihood[mask] = likelihoods_cpu[mask]
-
-                    # Free GPU memory before next iteration
-                    del y_w, betas, resid_w, sse, likelihoods
-
-                else:
-                    # Process voxels in batches
-                    n_voxel_batches = (n_voxels + voxel_batch_size - 1) // voxel_batch_size
-                    for voxel_batch_idx in range(n_voxel_batches):
-                        voxel_start = voxel_batch_idx * voxel_batch_size
-                        voxel_end = min(voxel_start + voxel_batch_size, n_voxels)
-
-                        # Move this batch to device
-                        data_batch = data[voxel_start:voxel_end].to(device, dtype=dtype)
-                        if y_scale is not None:
-                            data_batch = data_batch / y_scale[voxel_start:voxel_end].to(
-                                device=device, dtype=dtype
-                            ).unsqueeze(1)
-
-                        # Prewhiten this batch via triangular solve
-                        y_w = W.rows(data_batch)  # (batch_voxels, n_tp)
-
-                        # Solve for this batch: beta = (X'X)^-1 X'y
-                        XwTy_w = plinalg.xt_y(X_w, y_w)  # (n_reg, batch_voxels)
-                        betas = plinalg.solve(XwTXw_reg, XwTy_w).T  # (batch_voxels, n_reg)
-
-                        # Compute residuals and SSE
-                        resid_w = y_w - (betas @ X_w.T)  # (batch_voxels, n_tp)
-                        sse = torch.sum(resid_w**2, dim=1)  # (batch_voxels,)
-
-                        # REML neg-log-likelihood; see comment in the
-                        # load_all_data branch above for the formula rationale.
-                        likelihoods = (
-                            logdet_R
-                            + logdet_XwTXw
-                            + (n_timepoints - n_regressors) * torch.log(sse + 1e-10)
-                        )
-
-                        # Update best parameters for this batch (smaller = better)
-                        likelihoods_cpu = likelihoods.cpu()
-                        batch_best_likelihood = best_likelihood[voxel_start:voxel_end]
-                        mask = likelihoods_cpu < batch_best_likelihood
-
-                        # Update using proper indexing (avoid chained indexing which creates copies)
-                        if mask.any():
-                            batch_params = best_params[voxel_start:voxel_end]
-                            batch_params[mask, 0] = a
-                            batch_params[mask, 1] = b
-                            best_params[voxel_start:voxel_end] = batch_params
-
-                            batch_best_likelihood[mask] = likelihoods_cpu[mask]
-                            best_likelihood[voxel_start:voxel_end] = batch_best_likelihood
-
-                        # Free GPU memory for this batch
-                        del data_batch, y_w, betas, resid_w, sse, likelihoods
-
-                # Free common GPU memory before next iteration
-                del W, X_w, XwTXw, XwTXw_reg
-
-            except (torch.linalg.LinAlgError, RuntimeError) as e:
-                # Skip this (a,b) if Cholesky fails
-                if verbose:
-                    print(f"  Skipping (a={a:.2f}, b={b:.2f}): {e}")
-                continue
-
-    # Clean up all GPU memory before returning
-    if load_all_data:
-        del data_dev
-    del design_dev
-    torch.cuda.empty_cache() if device.type == "cuda" else None
-
-    return best_params, best_likelihood
+    best_params = torch.empty(n_voxels, 2, dtype=dtype)
+    best_likelihood = torch.empty(n_voxels, dtype=dtype)
+    table = torch.tensor(pairs, dtype=dtype)
+    # In the same steps: a voxel's lattice of likelihoods is smaller than its time series.
+    for first in range(0, n_voxels, step):
+        here = slice(first, first + step)
+        if exhaustive:
+            low, k = surface[here].nan_to_num(nan=float("inf"), posinf=float("inf")).min(dim=1)
+            best_params[here], best_likelihood[here] = table[k], low
+        else:
+            best_params[here], best_likelihood[here] = select_arma_params_hierarchical_from_surface(
+                surface[here], pairs, cpu
+            )
+    return best_params, best_likelihood, surface, pairs
 
 
 def fit_glm_arma11_grouped(
@@ -3867,8 +3571,9 @@ def fit_glm_arma11(
     use_grid_batching : bool or None, default=None
         Strategy for REML grid search (per-voxel estimation only):
         - None (default): Auto-detect based on grid memory
-          - If grid > 8 GB: Use grid batching (low memory, slightly slower)
-          - If grid ≤ 8 GB: Precompute full grid (fast, more memory)
+          - If it does not fit (memory.py:arma_grid_fits): use grid batching (slower)
+          - If it fits: precompute the full grid
+          The results are the same either way.
         - True: Force grid batching (loop through (a,b) pairs, process all voxels per pair)
           - Memory: ~3 GB regardless of grid size
           - Speed: Slightly slower (no precomputation)
@@ -4081,71 +3786,29 @@ def fit_glm_arma11(
             if not isinstance(temp_b_grid, torch.Tensor):
                 temp_b_grid = to_tensor(temp_b_grid, device=device)
 
-            # Estimate valid pairs
-            temp_a_grid, temp_b_grid = ensure_zero_in_grid(temp_a_grid, temp_b_grid)
-            n_valid_pairs = estimate_valid_grid_pairs(temp_a_grid, temp_b_grid)
-
-            # Calculate grid memory
-            grid_memory_bytes = calculate_grid_memory_footprint(
-                n_valid_pairs,
+            n_valid_pairs, grid_memory_bytes = reml_grid_bytes(
+                temp_a_grid,
+                temp_b_grid,
                 n_timepoints,
                 n_regressors,
-                use_double,
-                whitener_elems=whitener_elements(n_timepoints, run_starts, tau),
+                device,
+                dtype=torch.float64 if use_double else torch.float32,
+                run_starts=run_starts,
+                tau=tau,
             )
-
-            # Auto-detect whether to use grid batching
-            GRID_BATCHING_THRESHOLD_GB = 8.0
             if use_grid_batching is None:
-                # Keep most of the memory-module budget available for the
-                # voxel-dependent search tensors. This matters especially on
-                # unified-memory MPS hosts, where an 8 GiB fixed threshold can
-                # still put the machine under severe memory pressure.
-                from fastfuncstuff.memory import get_available_memory
-
-                grid_budget = min(
-                    int(GRID_BATCHING_THRESHOLD_GB * 1024**3),
-                    int(get_available_memory(device) * 0.40),
-                )
-                use_grid_batching = grid_memory_bytes > grid_budget
+                use_grid_batching = not arma_grid_fits(grid_memory_bytes, device)
                 if use_grid_batching and verbose:
                     print(
-                        f"\n💡 Auto-enabling grid batching (grid: "
-                        f"{grid_memory_bytes / 1024**3:.1f} GB > "
-                        f"{grid_budget / 1024**3:.1f} GB memory-module budget)"
+                        f"\n💡 The (a, b) grid ({grid_memory_bytes / 1024**3:.1f} GB) does not fit in "
+                        "the memory budget: working through it in parts (same results, slower).\n"
                     )
-                    print("   This saves memory by processing one (a,b) pair at a time.")
-                    print("   Use -no_grid_batching to force full grid precomputation.\n")
-
             if debug_memory:
-                print(f"\n{'=' * 70}")
-                print("EXPECTED GRID SIZE CALCULATION")
-                print(f"{'=' * 70}")
-                print(f"  n_valid_pairs: {n_valid_pairs}")
-                print(f"  n_timepoints:  {n_timepoints}")
-                print(f"  n_regressors:  {n_regressors}")
-                print(f"  dtype:         {'float64' if use_double else 'float32'}")
-                print(f"  bytes_per_element: {8 if use_double else 4}")
-                bytes_elem = 8 if use_double else 4
-                L_inv_bytes = (
-                    n_valid_pairs * whitener_elements(n_timepoints, run_starts, tau) * bytes_elem
-                )
-                X_w_bytes = n_valid_pairs * n_timepoints * n_regressors * bytes_elem
-                XwTXw_bytes = n_valid_pairs * n_regressors * n_regressors * bytes_elem
-                scalars_bytes = n_valid_pairs * 2 * bytes_elem
-                print("  Expected grid memory:")
                 print(
-                    f"    whiteners: {L_inv_bytes / 1024**3:.3f} GiB  ({n_valid_pairs} pairs, run blocks)"
+                    f"\nEXPECTED GRID SIZE: {n_valid_pairs} pairs, "
+                    f"{grid_memory_bytes / 1024**3:.3f} GiB "
+                    f"({_whitener_kind(device, tau)} whiteners)\n"
                 )
-                print(
-                    f"    X_w:     {X_w_bytes / 1024**3:.3f} GiB  ({n_valid_pairs} × {n_timepoints} × {n_regressors})"
-                )
-                print(
-                    f"    XwTXw:   {XwTXw_bytes / 1024**3:.3f} GiB  ({n_valid_pairs} × {n_regressors} × {n_regressors})"
-                )
-                print(f"    scalars: {scalars_bytes / 1024**2:.1f} MiB  ({n_valid_pairs} × 2)")
-                print(f"  TOTAL EXPECTED: {grid_memory_bytes / 1024**3:.3f} GiB")
-                print(f"{'=' * 70}\n")
 
             # Route batch sizing through the memory module so GPU/CPU policy
             # lives in one place. Subtract grid memory from the budget first
@@ -4562,24 +4225,16 @@ def fit_glm_arma11(
                     b_grid = to_tensor(b_grid, device=device)
 
             if use_grid_batching:
-                # ADAPTIVE BATCHING MODE: Intelligently choose strategy
-
-                # Estimate grid size
-                n_grid_estimate = len(a_grid) * len(b_grid)
-
-                # Determine optimal strategy
-                strategy = determine_adaptive_batching_strategy(
-                    n_voxels=n_voxels,
-                    n_timepoints=n_timepoints,
-                    n_regressors=n_regressors,
-                    n_grid_points=n_grid_estimate,
-                    device=device,
-                    use_double=use_double,
-                    verbose=verbose,
+                # The grid does not fit: a few pairs at a time, same answer.
+                dtype_bytes = dtype.itemsize
+                n_pairs, grid_bytes = reml_grid_bytes(
+                    a_grid, b_grid, n_timepoints, n_regressors, device,
+                    dtype=dtype, run_starts=run_starts, tau=tau,
+                )  # fmt: skip
+                pairs_at_once, voxels_at_once = plan_arma_grid_batches(
+                    n_voxels, n_timepoints, n_regressors, grid_bytes // n_pairs, device, dtype_bytes
                 )
-
-                # Run grid search with adaptive batching
-                best_params, best_likelihood = reml_grid_search_batched(
+                best_params, best_likelihood, surface, surface_params = reml_grid_search_batched(
                     data,
                     design,
                     a_grid,
@@ -4587,12 +4242,16 @@ def fit_glm_arma11(
                     device,
                     verbose=verbose,
                     dtype=dtype,
-                    grid_chunk_size=strategy["grid_chunk_size"],
-                    voxel_batch_size=strategy["voxel_batch_size"],
+                    grid_chunk_size=pairs_at_once,
+                    voxel_batch_size=voxels_at_once,
                     y_scale=_y_norm_scale,
                     run_starts=run_starts,
                     tau=tau,
+                    exhaustive=force_exhaustive_search,
                 )
+                if save_profile_likelihoods:
+                    results.reml_lklhd_surface = surface
+                    results.reml_surface_params = surface_params
 
                 # Store results
                 results.arma_params[:] = best_params

@@ -10,7 +10,6 @@ Extended tests for glm/arma.py - covering uncovered functions:
 - compute_arma_lambda
 - ensure_zero_in_grid
 - estimate_valid_grid_pairs
-- calculate_grid_memory_footprint
 """
 
 import numpy as np
@@ -20,7 +19,6 @@ import torch
 from fastfuncstuff.glm.arma import (
     build_arma11_covariance,
     build_arma11_covariance_batch,
-    calculate_grid_memory_footprint,
     compute_arma_lambda,
     compute_ljung_box_statistic,
     compute_reml_likelihood,
@@ -91,18 +89,6 @@ class TestEstimateValidGridPairs:
         b = torch.tensor([1.0, 1.5])
         n = estimate_valid_grid_pairs(a, b)
         assert n == 0
-
-
-class TestCalculateGridMemoryFootprint:
-    def test_scales_with_pairs(self):
-        mem1 = calculate_grid_memory_footprint(10, 100, 5)
-        mem2 = calculate_grid_memory_footprint(20, 100, 5)
-        assert mem2 == 2 * mem1
-
-    def test_double_precision(self):
-        mem_f32 = calculate_grid_memory_footprint(10, 100, 5, use_double=False)
-        mem_f64 = calculate_grid_memory_footprint(10, 100, 5, use_double=True)
-        assert mem_f64 == 2 * mem_f32
 
 
 class TestComputeRemlLikelihood:
