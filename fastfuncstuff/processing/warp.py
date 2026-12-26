@@ -3220,6 +3220,7 @@ def _improve_warp_batched(
                 value_and_grad_fn=polish_value_and_grad
                 if config.polish_grad == "analytic"
                 else None,
+                ball_radius=ball_radius,
             )
             opt_stats = BatchOptStats(
                 steps_run=opt_stats.steps_run + polish_stats.steps_run,
@@ -3238,6 +3239,7 @@ def _improve_warp_batched(
             lr=config.batch_optimizer_lr,
             tolerance=config.batch_optimizer_tol,
             patience=config.batch_optimizer_patience,
+            ball_radius=ball_radius,
         )
     # Accumulate per-level optimizer-budget telemetry (batched path only).
     state.opt_steps_weighted += opt_stats.steps_run * opt_stats.n_patches
