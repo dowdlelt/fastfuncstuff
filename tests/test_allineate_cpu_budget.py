@@ -35,9 +35,11 @@ def test_cpu_match_points_follow_afni_ntask():
     assert s is not None and s.idx_flat.numel() == int(0.47 * n_dom)
 
 
-def test_batch_is_free_only_off_the_cpu():
+def test_only_cuda_gets_the_big_search():
+    """A Mac runs the CPU's search on Metal, so the two devices agree on a fit."""
+    assert al._batch_is_free(torch.device("cuda"))
     assert not al._batch_is_free(CPU)
-    assert al._batch_is_free(torch.device("meta"))
+    assert not al._batch_is_free(torch.device("mps"))
 
 
 def test_keep_freed_memory_is_idempotent():

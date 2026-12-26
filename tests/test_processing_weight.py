@@ -1,5 +1,6 @@
 """Weight image (AFNI mri_weightize) tests."""
 
+import pytest
 import torch
 
 from fastfuncstuff.processing.weight import (
@@ -137,3 +138,19 @@ def test_qwarp_afni_weight_is_wider_and_keeps_its_edge():
     # The blur reaches further: weight at 2 voxels outside the head is larger.
     shell = (r > 17.5) & (r < 18.5)
     assert float(afni[shell].mean()) > float(ffs[shell].mean())
+
+
+@pytest.mark.parametrize(
+    "top, levels",
+    [
+        (999, (333.067, 197.303, 123.377)),
+        (600, (200.04, 118.44, 74.1)),
+        (300, (100.02, 59.07, 36.96)),
+    ],
+)
+def test_clip_level_is_afnis_on_a_saturated_image(top, levels):
+    """Levels printed by AFNI's 3dClipLevel. With many voxels at the maximum, ours counted
+    that top bin and came out 1.5 times too high."""
+    ramp = (torch.arange(60_000) * 7919 % 1000).clamp(max=top).float().reshape(30, 40, 50)
+    for mfrac, want in zip((0.5, 0.33, 0.22), levels, strict=True):
+        assert _thd_cliplevel(ramp, mfrac) == pytest.approx(want, abs=1e-3)

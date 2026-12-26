@@ -242,62 +242,12 @@ def _clip_level(vol: Tensor, frac: float = 0.5) -> float:
 
 
 def _thd_cliplevel(vol: Tensor, mfrac: float = 0.5) -> float:
-    """AFNI ``THD_cliplevel``: histogram-iterated background/foreground threshold.
+    """AFNI ``THD_cliplevel``: ``mfrac`` times the median of the values above the cut, to a
+    fixed point. This separates brain from background far better than a fixed quantile, so
+    the bottom-clip actually drops the background instead of leaving it bright."""
+    from .mask import _afni_cliplevel
 
-    Finds a cut level equal to ``mfrac`` times the median of the values above the
-    cut, iterating to convergence. This separates brain from background far
-    better than a fixed quantile, so the bottom-clip below actually drops the
-    background instead of leaving it bright.
-    """
-    if mfrac <= 0.0 or mfrac >= 0.99:
-        mfrac = 0.5
-    v = vol[vol > 0]
-    if v.numel() <= 222:
-        return 0.0
-    vmax = float(v.max())
-    if vmax < 1e-30:
-        return 0.0
-
-    nhist = 10000
-    sfac = nhist / vmax
-    kk = torch.floor(sfac * v + 0.499).long()
-    kk = kk[kk <= nhist]
-    npos = int(kk.numel())
-    if npos <= 222:
-        return 0.0
-    # .cpu() before float64: MPS has no float64; this is a tiny scalar reduction.
-    kk_f = kk.cpu().double()
-    dsum = float((kk_f * kk_f).sum())
-    hist = torch.bincount(kk, minlength=nhist + 1).cpu()
-    h = hist.tolist()
-
-    # Initial cut: include the upper ~65% of positive voxels (above a sqrt floor).
-    qq = 0.65 * npos
-    ib = int(round(0.5 * math.sqrt(dsum / npos)))
-    ib = max(0, min(ib, nhist))
-    acc = 0
-    ii = nhist
-    while ii >= ib and acc < qq:
-        acc += h[ii]
-        ii -= 1
-    ncut = ii
-
-    # Median-adjustment iteration.
-    nold = -1
-    it = 0
-    while it < 66 and ncut != nold:
-        npos_above = sum(h[ncut:])
-        nhalf = npos_above // 2
-        acc = 0
-        jj = ncut
-        while jj < nhist and acc < nhalf:
-            acc += h[jj]
-            jj += 1
-        nold = ncut
-        ncut = int(mfrac * jj)
-        it += 1
-
-    return ncut / sfac
+    return _afni_cliplevel(vol.detach().cpu().numpy(), mfrac)
 
 
 def _median_filter_ball(vol: Tensor, radius: float) -> Tensor:
