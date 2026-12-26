@@ -170,7 +170,7 @@ def stack_cols(whiteners: Sequence[RunWhitener], M: Tensor) -> Tensor:
 
         if all(isinstance(w, SemiseparableWhitener) for w in whiteners):
             return stack_semisep_cols(whiteners, M)  # type: ignore[arg-type]
-    same_layout = all(
+    same_layout = bool(first.groups) and all(
         len(w.groups) == len(first.groups)
         and all(a.bounds == b.bounds for a, b in zip(w.groups, first.groups, strict=True))
         for w in whiteners
@@ -291,6 +291,18 @@ def arma11_whitener(
     dtype: torch.dtype = torch.float32,
 ) -> RunWhitener:
     """The whitener for one (a, b) — the GLS step after the search has chosen it."""
+    from fastfuncstuff.glm.arma import _REML_MODE
+
+    if _REML_MODE.afni_faithful and tau is None and torch.device(device).type == "cpu":
+        from .whiten_banded import arma11_banded_whiteners
+
+        got, _, _ = arma11_banded_whiteners(
+            torch.tensor([a], dtype=dtype), torch.tensor([b], dtype=dtype), n,
+            run_starts=run_starts, dtype=dtype,
+        )  # fmt: skip
+        if not got:
+            raise ValueError(f"Invalid ARMA(1,1) parameters: a={a}, b={b}")
+        return got[0]
     ws, _, _ = arma11_whiteners(
         torch.tensor([a], dtype=dtype, device=device),
         torch.tensor([b], dtype=dtype, device=device),

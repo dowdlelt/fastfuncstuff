@@ -79,7 +79,7 @@ def rescore(root: Path, check: str, workers: int = 4) -> Path:
 
     spec = CHECKS[check].report  # ty: ignore[missing-attribute]
     runs, _, _ = R.load_check(root, check, spec.code, True, tuple(spec.references), spec.since,
-                              since_device=spec.since_device)  # fmt: skip
+                              since_device=spec.since_device, since_arm=spec.since_arm)  # fmt: skip
     where = {h: p.parent for h, p in R.worklist_files(root)}
     out = table_path(root, check)
     old = pd.read_csv(out) if out.exists() else pd.DataFrame(columns=KEYS)

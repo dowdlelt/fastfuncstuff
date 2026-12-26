@@ -109,13 +109,18 @@ def test_ov_partial_off_drops_the_overlap_term_for_a_slab_only(tmp_path, monkeyp
     slab_aff[2, 3] = 14.0
     _save(tmp_path / "slab.nii", vol[:, :, 14:24], slab_aff)
 
-    def ov_weights(src, mode):
+    def ov_weights(src, mode, cost="lpc+"):
         seen.clear()
         main(["-base", str(tmp_path / "base.nii"), "-source", str(tmp_path / src),
-              "-prefix", str(tmp_path / f"o_{src}_{mode}.nii"), "-cost", "lpc+",
+              "-prefix", str(tmp_path / f"o_{src}_{mode}.nii"), "-cost", cost,
               "-ov_partial", mode, "-rigid", "-superfast", "-device", "cpu", "-verb", "0"])  # fmt: skip
         return set(seen)
 
     assert ov_weights("slab.nii", "off") == {0.0}
     assert ov_weights("full.nii", "off") == {0.4}
     assert ov_weights("slab.nii", "keep") == {0.4}
+    # the default: -cost auto drops it by itself (ds002295 3495 kept headers 25 mm off),
+    # an explicit +ZZ cost stays AFNI's
+    assert ov_weights("slab.nii", "auto", "auto") == {0.0}
+    assert ov_weights("full.nii", "auto", "auto") == {0.4}
+    assert ov_weights("slab.nii", "auto") == {0.4}

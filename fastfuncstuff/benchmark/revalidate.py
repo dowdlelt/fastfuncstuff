@@ -104,6 +104,7 @@ def pick_units(root: Path, check: str, spec, n: int, devices: tuple[str, ...]) -
         tuple(spec.references),
         spec.since,
         since_device=spec.since_device,
+        since_arm=spec.since_arm,
     )
     if allruns.empty or "unverified" not in allruns:
         return []
@@ -220,7 +221,7 @@ def open_sets(root: Path, check: str) -> list[Path]:
 
 def compare_and_record(wl, root: Path, out: Path, check: str, spec) -> list[dict]:
     """Compare each rerun with its stored run; write ``revalidations`` rows."""
-    from .report import worklist_files
+    from .report import contains, is_arm_score, worklist_files
     from .worklist import Worklist
 
     hs = Worklist(out / "worklist.sqlite")
@@ -241,6 +242,9 @@ def compare_and_record(wl, root: Path, out: Path, check: str, spec) -> list[dict
             continue
         old = _ffs_scores(paths[p["host"]], uid, refs)
         new = _ffs_scores(out / "worklist.sqlite", uid, refs)
+        for side, sha in spec.since_arm:  # changed on purpose since the stored run
+            if not contains(p["from_sha"], sha):
+                old = {k: v for k, v in old.items() if not is_arm_score(k, side)}
         ok, n, worst = scores_agree(old, new, spec_lines(spec))
         rows.append({**p, "to_sha": to_sha.get(uid), "agree": ok, "n": n, "worst": worst})
     with wl._tx():

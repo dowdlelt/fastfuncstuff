@@ -237,6 +237,7 @@ class CrossrunCheck(_PairCheck):
         speedup=(("ffs", "ref"), ("ffs", "ref_niimath"), ("ffs_auto", "ref")),
         difficulty=("data.header_rms_mm", "distance between the runs (mm)"),
         code=("fastfuncstuff.cli.allineate", "fastfuncstuff.benchmark.checks.crossrun"),
+        since_arm=(("ffs_auto", "72b50d19"),),
         info=(
             ("reference.affine_rms_mm", "", ""),
             ("consistency.nrms_{tool}", "ffs", "ref"),

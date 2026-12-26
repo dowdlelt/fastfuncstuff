@@ -1357,6 +1357,12 @@ def precompute_autocorr_grid(
             device=build_device,
             dtype=dtype,
         )
+    elif _REML_MODE.afni_faithful and tau is None and device.type == "cpu":
+        from .whiten_banded import arma11_banded_whiteners
+
+        whiteners, logdet_Rcorr_batch, param_list = arma11_banded_whiteners(
+            a_grid.to(dtype), b_grid.to(dtype), n_timepoints, run_starts=run_starts, dtype=dtype
+        )
     else:
         whiteners, logdet_Rcorr_batch, param_list = arma11_whiteners(
             a_grid.to(dtype),
@@ -1598,6 +1604,19 @@ def _residualize_reml_search_data(X: torch.Tensor, Y: torch.Tensor) -> torch.Ten
     with full_fp32_matmul():
         fitted = (Y @ pinv.T) @ design.T
     return fitted.neg_().add_(Y)
+
+
+def _without_ols_fit(
+    X: torch.Tensor, Y: torch.Tensor, pinv: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(Y - X b, b)`` for ``Y`` (T, V), with ``b`` its OLS betas.
+
+    GLS betas are ``b`` plus the GLS betas of what is left, whatever ``b`` is, and the residuals
+    are the same. What is left has no baseline: with one, a task effect of 0.5 on a mean of 800
+    came out of float32 sums 1e5 times its size, and t was off by 0.3% on 2,247 volumes."""
+    with full_fp32_matmul():
+        b = pinv @ Y
+        return (X @ b).neg_().add_(Y), b
 
 
 @torch.inference_mode()
@@ -2216,14 +2235,17 @@ def search_voxels_precomputed_grid_hierarchical(
         logdet_Rcorr = gd["logdet_Rcorr"].item()
         logdet_XwTXw = gd["logdet_XwTXw"].item()
 
-        Y_sub = Y_batch.index_select(0, active_idx)  # (n_active, T)
-        Y_w = whitener.rows(Y_sub)  # (n_active, T)
-        Qt_Yw = plinalg.stable_mm(Y_w, Q)  # (n_active, K)
-        # float64 accumulation — see search_voxels_precomputed_grid: the
-        # Pythagorean cancellation in float32 corrupts high-R² voxels.
-        rss = Y_w.pow(2).sum(dim=1, dtype=_acc_dtype) - Qt_Yw.pow(2).sum(
-            dim=1, dtype=_acc_dtype
-        )  # (n_active,)
+        if hasattr(whitener, "residual_ss"):  # -afni_mode on the CPU
+            rss = whitener.residual_ss(Y_batch, active_idx, Q)
+        else:
+            Y_sub = Y_batch.index_select(0, active_idx)  # (n_active, T)
+            Y_w = whitener.rows(Y_sub)  # (n_active, T)
+            Qt_Yw = plinalg.stable_mm(Y_w, Q)  # (n_active, K)
+            # float64 accumulation — see search_voxels_precomputed_grid: the
+            # Pythagorean cancellation in float32 corrupts high-R² voxels.
+            rss = Y_w.pow(2).sum(dim=1, dtype=_acc_dtype) - Qt_Yw.pow(2).sum(
+                dim=1, dtype=_acc_dtype
+            )  # (n_active,)
         lik = (logdet_Rcorr + logdet_XwTXw + T_minus_K * torch.log(rss + 1e-10)).to(_dtype)
 
         cur_best = best_likelihoods.index_select(0, active_idx)
@@ -3428,6 +3450,11 @@ def _fit_dsort_gls_pass(
         else None
     )
 
+    pinv_f32 = None
+    if design.dtype != torch.float64 and p:
+        from .core import design_pinv
+
+        pinv_f32 = design_pinv(design)[0]
     for g_idx in range(len(unique_pairs)):
         a_opt = float(unique_pairs[g_idx, 0])
         b_opt = float(unique_pairs[g_idx, 1])
@@ -3450,7 +3477,10 @@ def _fit_dsort_gls_pass(
             Y = data[idx].T.to(device)
             if y_norm_scale is not None:
                 Y = Y / y_norm_scale[idx].to(device).unsqueeze(0)
-            Yw = whitener.cols(Y)  # (n_time, B)
+            Y_left, ols_betas = (
+                (Y, None) if pinv_f32 is None else _without_ols_fit(design, Y, pinv_f32)
+            )
+            Yw = whitener.cols(Y_left)  # (n_time, B)
 
             # This batch's dsort columns (B, n_dsort, n_time). With run_bounds the
             # stored form is compact (B, n_sets, n_time); expand each set into one
@@ -3489,6 +3519,8 @@ def _fit_dsort_gls_pass(
             # Whitened residuals and noise variance (fp64 accumulation off MPS).
             resid_w = (Yw_b - X_ext @ betas.unsqueeze(2)).squeeze(2)  # (B, n_time)
             sigma2 = (resid_w.pow(2).sum(dim=1, dtype=accum_dtype) / dof).to(dtype)
+            if ols_betas is not None:
+                betas[:, :p] += ols_betas.T
 
             diag_inv = torch.diagonal(XtX_inv, dim1=1, dim2=2)  # (B, p_ext)
             se = torch.sqrt(sigma2.unsqueeze(1) * diag_inv)
@@ -4893,6 +4925,12 @@ def fit_glm_arma11(
         else:
             pbar = None
 
+        design_pinv_f32 = None
+        if design.dtype != torch.float64 and n_regressors:
+            from .core import design_pinv
+
+            design_pinv_f32 = design_pinv(design)[0]
+
         # Process each (a,b) group
         for group_idx, ((a_opt, b_opt), voxel_indices) in enumerate(voxel_groups.items()):
             n_group_voxels = len(voxel_indices)
@@ -5040,7 +5078,12 @@ def fit_glm_arma11(
 
                 # All voxels in this sub-batch share (a,b), so one whitener
                 t_pw_start = time.time()
-                y_w_batch = whitener.cols(Y_batch_dev).T  # (batch_voxels, n_timepoints)
+                Y_left, ols_betas = (
+                    (Y_batch_dev, None)
+                    if design_pinv_f32 is None
+                    else _without_ols_fit(design, Y_batch_dev, design_pinv_f32)
+                )
+                y_w_batch = whitener.cols(Y_left).T  # (batch_voxels, n_timepoints)
                 if device.type == "cuda":
                     torch.cuda.synchronize()
                 t_prewhiten_total += time.time() - t_pw_start
@@ -5080,8 +5123,10 @@ def fit_glm_arma11(
                     resid_w_batch = y_w_batch - pred_w_batch
                     del X_w_batch
 
-                    pred_orig_batch = plinalg.stable_mm(design, betas_batch.T).T
-                    resid_orig_batch = Y_batch_dev.T - pred_orig_batch
+                    resid_orig_batch = (Y_left - plinalg.stable_mm(design, betas_batch.T)).T
+                    pred_orig_batch = Y_batch_dev.T - resid_orig_batch
+                    if ols_betas is not None:
+                        betas_batch = betas_batch + ols_betas.T
 
                     df = results.dof
                     # Double-precision accumulation for RSS: eliminates rounding in sum-of-squares
@@ -5259,8 +5304,10 @@ def fit_glm_arma11(
                     pred_w_batch = torch.mm(betas_batch, X_w.T)  # Efficient!
                     resid_w_batch = y_w_batch - pred_w_batch
 
-                    pred_orig_batch = torch.mm(betas_batch, design.T)  # Also efficient!
-                    resid_orig_batch = Y_batch_dev.T - pred_orig_batch
+                    resid_orig_batch = Y_left.T - torch.mm(betas_batch, design.T)
+                    pred_orig_batch = Y_batch_dev.T - resid_orig_batch
+                    if ols_betas is not None:
+                        betas_batch = betas_batch + ols_betas.T
 
                     df = results.dof
                     # Double-precision accumulation for RSS: eliminates rounding in sum-of-squares

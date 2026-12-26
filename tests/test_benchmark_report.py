@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 
+import numpy as np
 import pytest
 
 from fastfuncstuff.benchmark import report
@@ -746,3 +747,68 @@ def test_moco_distance_is_judged_against_the_run_s_own_voxel(tmp_path):
     got = add_voxel_distances(tmp_path, df)["reference.disp_rms_max_pct_voxel"]
     assert got[0] == pytest.approx(12.5) and got[1] == pytest.approx(3.333, rel=1e-3)
     assert got.isna().tolist() == [False, False, True]
+
+
+def test_one_changed_method_ages_alone(tmp_path, monkeypatch):
+    """-cost auto changed and lpc did not: older runs keep lpc's scores and times."""
+    from fastfuncstuff.benchmark import report as R
+
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": s}, ["x"]) for s in ("01", "02")])
+    for sha in ("before", "after"):
+        uid = wl.claim_next()["id"]
+        wl.record_metrics(
+            uid,
+            "truth",
+            {
+                "ok_ffs": 1,
+                "ok_ffs_auto": 1,
+                "ok_ref": 1,
+                "auto_weight_ffs": 3,
+                "mm_auto_when_ok": 2,
+            },
+        )
+        for side in ("ffs_warm", "ffs_auto", "ffs_auto_warm", "ref"):
+            wl.record_timing(uid, side, "cpu", 5.0, 6)
+        wl.record_provenance(uid, "host", {"cpu_model": "EPYC"})
+        wl.record_provenance(uid, "ffs", {"ffs_sha": sha})
+        wl.finish(uid, "done")
+    wl.close()
+    monkeypatch.setattr(R, "contains", lambda sha, since: sha == "after")
+    monkeypatch.setattr(R, "version_state", lambda *a: (False, False))  # same major version
+    kw = {"code": ("fastfuncstuff.cli.allineate",), "since_arm": (("ffs_auto", "c0ffee"),)}
+    _, df, tim = load_check(root, "toy", **kw)
+    old, new = df.iloc[0], df.iloc[1]
+    assert old["truth.ok_ffs"] == old["truth.ok_ref"] == 1 and old["truth.auto_weight_ffs"] == 3
+    assert np.isnan(old["truth.ok_ffs_auto"]) and np.isnan(old["truth.mm_auto_when_ok"])
+    assert new["truth.ok_ffs_auto"] == 1 and new["truth.mm_auto_when_ok"] == 2
+    assert df.aged_arm.tolist() == [True, False]
+    sides = tim.groupby("unit_id").side.apply(set).tolist()
+    assert sides == [{"ffs_warm", "ref"}, {"ffs_warm", "ffs_auto", "ffs_auto_warm", "ref"}]
+    runs, *_ = load_check(root, "toy", include_stale=True, **kw)
+    assert runs["truth.ok_ffs_auto"].notna().all() and runs.aged_arm.sum() == 1
+
+
+def test_since_device_finds_a_numbered_device_and_an_unrecorded_one(tmp_path, monkeypatch):
+    """Runs say "mps,0", and allineate_mni records no device at all: neither aged."""
+    from fastfuncstuff.benchmark import report as R
+
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": s}, ["x"]) for s in ("01", "02", "03")])
+    for said, timed in (("mps,0", "mps,0"), (None, "mps"), ("cpu", "cpu")):
+        uid = wl.claim_next()["id"]
+        wl.record_metrics(uid, "truth", {"ok_ffs": 1})
+        wl.record_timing(uid, "ffs", timed, 5.0, 6)
+        wl.record_provenance(uid, "host", {"cpu_model": "M4"})
+        wl.record_provenance(
+            uid, "ffs", {"ffs_sha": "before", **({"device": said} if said else {})}
+        )
+        wl.finish(uid, "done")
+    wl.close()
+    monkeypatch.setattr(R, "contains", lambda sha, since: False)
+    monkeypatch.setattr(R, "version_state", lambda *a: (False, False))
+    kw = {"code": ("fastfuncstuff.cli.allineate",), "since_device": (("mps", "c0ffee"),)}
+    runs, *_ = load_check(root, "toy", include_stale=True, **kw)
+    assert runs.sort_values("unit_id").stale.tolist() == [True, True, False]

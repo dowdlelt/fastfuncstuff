@@ -452,9 +452,9 @@ Examples:
         "lpa+ZZ/lpc+ZZ=search with the combination, then finish on the pure "
         "cost (AFNI's most robust pair: lpc+ZZ for EPI-to-T1, lpa+ZZ for "
         "T1-to-T1); "
-        "auto=use the lpc+ZZ search, then choose lpa for strong positive matches "
-        "or lpc otherwise on unblurred candidates. With overlap enabled, rigid fits "
-        "can refine from a small source slab into the base. "
+        "auto=for any pair: fit lpc first and stop if it finds a strong inverse match "
+        "(most EPI to T1); otherwise fit lpa too and keep the one whose edges agree best "
+        "with the base, or the headers when the two fits disagree and the headers do better. "
         "If a fit looks wrong, try -cost lpc+ZZ or lpa+ZZ; "
         "mi/nmi=(normalized) mutual information; je=joint entropy; "
         "hel=Hellinger; cru/cra/crm=correlation ratio "
@@ -611,12 +611,13 @@ Examples:
     )
     search_group.add_argument(
         "-ov_partial",
-        choices=("keep", "off"),
-        default="keep",
+        choices=("auto", "keep", "off"),
+        default="auto",
         help="The overlap term (-ov; on by default under lpc+/lpa+/auto) when the source "
-        "covers only part of the base along some axis (a slab): keep (AFNI) or off. The "
-        "term assumes the right pose covers 99.5%% of the smaller brain mask, which a "
-        "slab's does not, so it pulls a slab off the right answer. Experimental.",
+        "covers only part of the base along some axis (a slab): keep (AFNI), off, or auto = "
+        "off under -cost auto, kept under lpc+/lpa+. The term assumes the right pose covers "
+        "99.5%% of the smaller brain mask, which a slab's does not, so it pulls a slab off "
+        "the right answer.",
     )
     search_group.add_argument(
         "-source_sampling",

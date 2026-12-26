@@ -54,6 +54,10 @@ class ReportSpec:
     # (ffs device, commit): ``since`` for one device's runs only, for a change that moved
     # only that device's numbers (e.g. Metal routing), so other devices' runs stay.
     since_device: tuple[tuple[str, str], ...] = ()
+    # (ffs timing side, commit): ``since`` for one method of a tool, e.g. "ffs_auto". Older
+    # runs lose that side's times and its scores (keys with "_auto" in them) and keep the
+    # rest, where a MAJOR bump would also drop the tool's other methods, which did not change.
+    since_arm: tuple[tuple[str, str], ...] = ()
     # (metric key with {tool}, ffs tool, reference tool, tie): ffs against the reference on
     # a judge neither optimises (labels, tissue contrast), tallied better/tied/worse by
     # ``work -paper``; the direction is the metric's ``better``, |difference| <= tie ties.
