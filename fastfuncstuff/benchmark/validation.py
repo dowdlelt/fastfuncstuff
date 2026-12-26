@@ -167,12 +167,22 @@ def compare_masks(
     return {"dice": float(dice), "n_a": n_a, "n_b": n_b, "n_overlap": n_overlap}
 
 
+def _integer_step(path: str | Path) -> float:
+    """Size of one stored step of an integer image, 0 for a float one."""
+    img = nib.load(str(path))
+    if not np.issubdtype(img.get_data_dtype(), np.integer):
+        return 0.0
+    slope = img.dataobj.slope  # the header's own field reads NaN once loaded
+    return abs(float(slope)) or 1.0
+
+
 @_guard_missing_inputs("median_r", "mean_r")
 def compare_timeseries_4d(
     a_path: str | Path,
     b_path: str | Path,
     mask_path: str | Path | None = None,
     sample_frac: float = 0.1,
+    round_b_as_a: bool = False,
 ) -> dict:
     """Voxelwise temporal correlation between two 4D volumes.
 
@@ -183,9 +193,14 @@ def compare_timeseries_4d(
         a_path, b_path: Paths to 4D NIfTI files.
         mask_path: Optional mask. If None, auto-masked from mean.
         sample_frac: Fraction of voxels to sample (for speed).
+        round_b_as_a: Round ``b`` to the steps ``a`` is stored in, when those are integers.
+            A tool that writes int16 loses the digits, not the comparison: on dim scans
+            (98th percentile 88) 3dTshift's rounding alone took r from 1.0000 to 0.983.
     """
     a, _ = _load_vol(a_path)
     b, _ = _load_vol(b_path)
+    if round_b_as_a and (step := _integer_step(a_path)):
+        b = torch.round(b / step) * step
 
     # NIfTI 4D: (x, y, z, t) -> (t, x, y, z) for temporal analysis
     if a.dim() == 4:

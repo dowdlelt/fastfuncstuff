@@ -541,6 +541,11 @@ class AllineateCheck(Check):
         res.artifacts += [(out[s] / "al.aff12.1D", "keep") for s in sides]
         res.artifacts += [(mean, "keep"), (log, "keep")]
         res.artifacts += [(f, "regenerable") for f in sorted(seg.parent.glob("*.nii.gz"))]
+        # The poses themselves: runs of one session must agree whatever their contrast, and
+        # that needs the matrices, not distances (the kept .aff12 files stay on the host).
+        res.provenance["pose"] = {
+            s: " ".join(f"{v:.7g}" for v in mats[s][:3].ravel()) for s in sides
+        }
         res.provenance["inputs_prep"] = {
             "epi": "3dTstat -mean",
             "t1": "ffs_segment -brain (bias-corrected, GM+WM+CSF > 0.95)",

@@ -560,7 +560,40 @@ def load_check(
 
         keys = latest.unit_key.map(json.loads)
         latest = latest[[may_judge(k.get(b) for b in judged_brains) for k in keys]]
-    return allruns, latest.sort_values("unit_id").reset_index(drop=True), tim
+    latest = latest.sort_values("unit_id").reset_index(drop=True)
+    return add_voxel_distances(root, allruns), add_voxel_distances(root, latest), tim
+
+
+@cache
+def _voxel_edge_mm(root: Path, dataset: str) -> dict[str, float]:
+    """Acquisition -> cube root of its voxel volume, from the dataset's census manifest."""
+    import yaml
+
+    p = Path(root) / "manifests" / f"{dataset}.yaml"
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    got = (yaml.load(p.read_text(), Loader=loader) if p.is_file() else None) or {}
+    return {
+        a["id"]: float(np.prod(a["voxel_mm"])) ** (1 / 3)
+        for a in got.get("acquisitions") or []
+        if a.get("voxel_mm")
+    }
+
+
+def add_voxel_distances(root: Path, df: pd.DataFrame) -> pd.DataFrame:
+    """Every ``disp_rms_*_mm`` also as a share of the run's own voxel (``*_pct_voxel``): 0.1 mm
+    is nothing at 3 mm and an eighth of a voxel at 0.8. Worked out here, not in the check, so
+    that runs already stored have it too."""
+    cols = [c for c in df if "disp_rms_" in c and c.endswith("_mm")]
+    if not cols or df.empty:
+        return df
+    edge = np.array(
+        [
+            _voxel_edge_mm(Path(root), ds).get(json.loads(k).get("acq"), np.nan)
+            for ds, k in zip(df.dataset, df.unit_key, strict=True)
+        ]
+    )
+    new = {f"{c[:-3]}_pct_voxel": 100 * df[c].astype(float) / edge for c in cols}
+    return df.assign(**new)
 
 
 def _fill_reference_columns(

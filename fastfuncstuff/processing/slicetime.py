@@ -77,7 +77,7 @@ def _row_chunk(n_rows: int, nt: int, device: torch.device) -> int:
 def load_slice_timing(path: str | Path) -> list[float]:
     """Load slice timing from a text file or BIDS sidecar JSON.
 
-    Text file: one number per line (seconds), one per slice.
+    Text file: numbers in seconds, one per slice, on one line or many (3dTshift reads both).
     JSON: expects a ``SliceTiming`` field (list of floats).
 
     In both cases, entry *i* gives the acquisition time offset (in seconds)
@@ -102,13 +102,13 @@ def load_slice_timing(path: str | Path) -> list[float]:
         # BIDS lists the highest slice index first for a negative direction.
         return times[::-1] if direction == "k-" else times
 
-    # Plain text: one value per line
+    # Plain text
     vals = []
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        vals.append(float(line))
+        vals.extend(float(v) for v in line.split())
     return vals
 
 
