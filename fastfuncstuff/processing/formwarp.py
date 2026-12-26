@@ -45,6 +45,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor
@@ -637,6 +638,65 @@ def _itk_gradient(vol: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     return gx, gy, gz
 
 
+def _tilt(axes: np.ndarray | None, sizes: Sequence[float] | None) -> np.ndarray | None:
+    """ITK's view of a tilted grid: ``Q[d, i]``, how many "voxels" along scanner axis ``d``
+    one voxel along ``i`` is, or None where that is one for one.
+
+    ``axes`` has the voxel axes as columns in scanner space. ITK measures a vector by its
+    scanner components, each over the voxel size of the grid axis *of the same number*. For
+    a tilted scan with uneven voxels that is no length anyone would choose, and for a
+    sagittal one it divides by the wrong axis's size; ANTs' step and its inversion follow it."""
+    if axes is None:
+        return None
+    s = np.asarray(sizes if sizes is not None else (1.0, 1.0, 1.0), dtype=np.float64)
+    q = np.asarray(axes, dtype=np.float64) * s[None, :] / s[:, None]
+    a = np.abs(q)
+    whole = np.abs(a - np.round(a)).max() < 1e-5 and (np.round(a).sum(0) == 1).all()
+    return None if whole and (np.round(a).sum(1) == 1).all() else q
+
+
+def _tilted_gradient(vol: Tensor, tilt: np.ndarray) -> Field:
+    """:func:`_itk_gradient` of a tilted grid. ITK steps half a voxel along the *scanner's*
+    axes and interpolates there, so its gradient is not ours turned: it is a little smoother.
+    Returned along the voxel axes, on the same scale."""
+    step = 0.5 * np.linalg.inv(tilt)
+    if vol.device.type == "cpu" and not torch.compiler.is_compiling():
+        from .numba_kernels import tilted_gradient_cpu
+
+        return tilted_gradient_cpu(vol, step, tilt.T)
+    if vol.device.type == "mps" and vol.dtype == torch.float32:
+        from ..metal_kernels import tilted_gradient_metal
+
+        return tilted_gradient_metal(vol, step, tilt.T)
+    nz, ny, nx = vol.shape
+    zz, yy, xx = torch.meshgrid(
+        *(torch.arange(n, dtype=vol.dtype, device=vol.device) for n in vol.shape), indexing="ij"
+    )
+    out = [torch.zeros_like(vol) for _ in range(3)]
+    for d in range(3):
+        sides, inside = [], torch.ones_like(vol, dtype=torch.bool)
+        for sign in (1.0, -1.0):
+            at = [g + sign * float(o) for g, o in zip((xx, yy, zz), step[:, d], strict=True)]
+            for p, n in zip(at, (nx, ny, nz), strict=True):
+                inside &= (p >= -0.5 - _FACE) & (p < n - 0.5 - _FACE)
+            grid = torch.stack(
+                [2 * p / max(n - 1, 1) - 1 for p, n in zip(at, (nx, ny, nz), strict=True)], -1
+            )
+            sides.append(
+                F.grid_sample(
+                    vol[None, None], grid[None], padding_mode="border", align_corners=True
+                )
+            )
+        diff = (sides[0] - sides[1])[0, 0] * inside
+        for i in range(3):
+            out[i] += float(tilt[d, i]) * diff
+    return out[0], out[1], out[2]
+
+
+# A step that ends exactly on a face is a coin toss of rounding in ITK; ours is always the same.
+_FACE = 1e-6
+
+
 def _box_sum_3d_separable(stack: Tensor, radius: int) -> Tensor:
     """Exact zero-padded 3-D box sum over ``(1, C, D, H, W)`` via three 1-D passes.
 
@@ -669,6 +729,7 @@ def _local_cc_update(
     weight: Tensor,
     radius: int,
     n_box: Tensor | None = None,
+    tilt: np.ndarray | None = None,
 ) -> tuple[Tensor, Field, Field]:
     """ANTs' neighbourhood-CC value and its centre-window update fields for both halves.
 
@@ -682,15 +743,27 @@ def _local_cc_update(
     The images are on [0, 1] (:func:`ants_metrics.ants_intensities`), because "flat" is an
     absolute variance and the blurred background sits right at it: a threshold that
     followed the images' own maximum moved with every step and cost 0.03 mm.
+
+    ``tilt`` (:func:`_tilt`) takes the gradients ITK's way on a tilted grid.
     """
+
+    def tilted(out: tuple[Tensor, Field, Field]) -> tuple[Tensor, Field, Field]:
+        # The fused kernels leave each half's factor in x, for these gradients.
+        if tilt is None:
+            return out
+        cost, (cf, _, _), (cm, _, _) = out
+        gf, gm = _tilted_gradient(f, tilt), _tilted_gradient(m, tilt)
+        return cost, (cf * gf[0], cf * gf[1], cf * gf[2]), (cm * gm[0], cm * gm[1], cm * gm[2])
+
+    bare = tilt is not None
     if f.device.type == "cpu" and not torch.compiler.is_compiling():
         from .numba_kernels import local_cc_update_cpu
 
-        return local_cc_update_cpu(f, m, weight, radius, _LOCAL_CC_EPS, n_box)
+        return tilted(local_cc_update_cpu(f, m, weight, radius, _LOCAL_CC_EPS, n_box, bare))
     if f.device.type == "mps" and f.dtype == torch.float32:
         from ..metal_kernels import local_cc_update_metal
 
-        return local_cc_update_metal(f, m, weight, radius, _EPS, _LOCAL_CC_EPS, n_box)
+        return tilted(local_cc_update_metal(f, m, weight, radius, _EPS, _LOCAL_CC_EPS, n_box, bare))
 
     w = weight
     wf = w * f
@@ -726,8 +799,8 @@ def _local_cc_update(
     zero = torch.zeros_like(f)
     coef_m = torch.where(ok, common * (fa - vfm / vmm.clamp(min=thr) * ma), zero)
     coef_f = torch.where(ok, common * (ma - vfm / vff.clamp(min=thr) * fa), zero)
-    gmx, gmy, gmz = _itk_gradient(m)
-    gfx, gfy, gfz = _itk_gradient(f)
+    gmx, gmy, gmz = _itk_gradient(m) if tilt is None else _tilted_gradient(m, tilt)
+    gfx, gfy, gfz = _itk_gradient(f) if tilt is None else _tilted_gradient(f, tilt)
     valid = (w > 0) & (n > 0)
     cost = -(r2 * valid).sum() / valid.sum().clamp(min=1)
     return (
@@ -1225,17 +1298,34 @@ def _compose_update(
     return x, y, z
 
 
-def _peak_length(d: Field) -> float:
+def _ruler(tilt: np.ndarray | None) -> tuple[float, ...]:
+    """``(xx, yy, zz, xy, xz, yz)`` such that a displacement's squared length, as ITK takes
+    it on a tilted grid (:func:`_tilt`), is ``xx x^2 + ... + xy x y + ...``."""
+    if tilt is None:
+        return (1.0, 1.0, 1.0, 0.0, 0.0, 0.0)
+    g = tilt.T @ tilt
+    return tuple(float(v) for v in (*np.diag(g), 2 * g[0, 1], 2 * g[0, 2], 2 * g[1, 2]))
+
+
+def _square_length(d: Field, ruler: tuple[float, ...]) -> Tensor:
+    x, y, z = d
+    a, b, c, ab, ac, bc = ruler
+    if not (ab or ac or bc):
+        return a * x**2 + b * y**2 + c * z**2
+    return a * x**2 + b * y**2 + c * z**2 + ab * x * y + ac * x * z + bc * y * z
+
+
+def _peak_length(d: Field, ruler: tuple[float, ...] = _ruler(None)) -> float:
     """Length of the longest vector of a field."""
     if d[0].device.type == "cpu":
         from .numba_kernels import field_peak_cpu
 
-        return field_peak_cpu(d)
+        return field_peak_cpu(d, ruler)
     if d[0].device.type == "mps" and d[0].dtype == torch.float32:
         from ..metal_kernels import field_peak_metal
 
-        return field_peak_metal(d)
-    return float((d[0] ** 2 + d[1] ** 2 + d[2] ** 2).max().sqrt())
+        return field_peak_metal(d, ruler)
+    return float(_square_length(d, ruler).max().sqrt())
 
 
 def _invert_field_itk(
@@ -1245,6 +1335,7 @@ def _invert_field_itk(
     mean_tol: float = 1e-3,
     max_tol: float = 0.1 * (1.0 - 1e-6),
     voxel_grid: tuple[Tensor, Tensor, Tensor] | None = None,
+    ruler: tuple[float, ...] = _ruler(None),
 ) -> Field:
     """ITK ``InvertDisplacementFieldImageFilter`` with SyN's settings (see SynConfig.inverter).
 
@@ -1254,11 +1345,11 @@ def _invert_field_itk(
     if d[0].device.type == "cpu" and not torch.compiler.is_compiling():
         from .numba_kernels import invert_field_itk_cpu
 
-        return invert_field_itk_cpu(d, init, max_iter, mean_tol, max_tol)
+        return invert_field_itk_cpu(d, init, max_iter, mean_tol, max_tol, ruler)
     if d[0].device.type == "mps" and d[0].dtype == torch.float32:
         from ..metal_kernels import invert_field_itk_metal
 
-        return invert_field_itk_metal(d, init, max_iter, mean_tol, max_tol)
+        return invert_field_itk_metal(d, init, max_iter, mean_tol, max_tol, ruler)
     nz, ny, nx = d[0].shape
     if voxel_grid is None:
         voxel_grid = torch.meshgrid(
@@ -1270,7 +1361,7 @@ def _invert_field_itk(
     for it in range(max_iter):
         s = _sample_field_zeros(d, *e, voxel_grid=voxel_grid, field_stacked=d_stacked)
         cx, cy, cz = e[0] + s[0], e[1] + s[1], e[2] + s[2]
-        norms = torch.sqrt(cx * cx + cy * cy + cz * cz)
+        norms = torch.sqrt(_square_length((cx, cy, cz), ruler))
         max_n, mean_n = torch.stack((norms.max(), norms.mean())).tolist()
         eps = 0.75 if it == 0 else 0.5
         factor = torch.where(
@@ -1933,6 +2024,26 @@ def _convergence_value_itk(costs: list[float], window: int) -> float:
     return -(phi[1] - phi[0])
 
 
+def _weigh_axes(
+    u: Field,
+    weight: tuple[float, float, float],
+    axes: np.ndarray | None,
+    voxel: tuple[float, float, float] | None,
+) -> Field:
+    """Keep a share of each axis's push: the grid's axes, or with ``axes`` the scanner's, as
+    ANTs' ``-g`` does."""
+    if axes is None:
+        return weight[0] * u[0], weight[1] * u[1], weight[2] * u[2]
+    s = np.asarray(voxel if voxel is not None else (1.0, 1.0, 1.0))
+    mix = (np.asarray(axes).T @ np.diag(weight) @ np.asarray(axes)) * s[None, :] / s[:, None]
+    a, b, c = mix.tolist()
+    return (
+        a[0] * u[0] + a[1] * u[1] + a[2] * u[2],
+        b[0] * u[0] + b[1] * u[1] + b[2] * u[2],
+        c[0] * u[0] + c[1] * u[1] + c[2] * u[2],
+    )
+
+
 def _syn_level(
     fixed: Tensor,
     moving: Tensor,
@@ -1948,6 +2059,7 @@ def _syn_level(
     voxel: tuple[float, float, float] | None = None,
     masks: tuple[Tensor | None, Tensor | None] = (None, None),
     splines: tuple[BSplineFieldSmoother | None, BSplineFieldSmoother | None] = (None, None),
+    axes: np.ndarray | None = None,
 ) -> tuple[tuple[Field, Field, Field, Field], LevelStats]:
     """Run up to ``n_iter`` symmetric SyN updates at one resolution.
 
@@ -1957,7 +2069,8 @@ def _syn_level(
     further pair twice: on this level's grid, and smoothed at full resolution (or None).
     ``voxel`` is this level's (x, y, z) voxel size, or None for cubic. ``masks`` are the
     fixed and moving images' own, on the full grid; they are warped with their images.
-    ``splines`` smooth the update and total fields in place of the Gaussians.
+    ``splines`` smooth the update and total fields in place of the Gaussians. ``axes``: the
+    voxel axes in scanner space, to treat a tilted grid as ITK does (:func:`_tilt`).
 
     ``fields`` is ``(phi_f, inv_f, phi_m, inv_m)`` as (xd, yd, zd) triples on this
     grid. Returns the **best-cost** fields seen, not the last: greedy SyN overshoots
@@ -2052,8 +2165,11 @@ def _syn_level(
         # voxels along a long one: this runs once for each, so uneven voxels weigh 1/s^2.
         return v if voxel is None else (v[0] / voxel[0], v[1] / voxel[1], v[2] / voxel[2])
 
+    tilt = _tilt(axes, voxel)
+    ruler = _ruler(tilt)
+
     def gradient(v: Tensor) -> Field:
-        return per_mm(_itk_gradient(v))
+        return per_mm(_itk_gradient(v) if tilt is None else _tilted_gradient(v, tilt))
 
     def regularize_total(v: Field) -> Field:
         return _regularize_field(v, total_var, config) if splines[1] is None else splines[1](v)
@@ -2073,7 +2189,7 @@ def _syn_level(
         if metric != "cc":
             return ants_update(f, m, weight, metric, gradient, bins, mean_sq, support)
         if masked:
-            cost, uf, um = _local_cc_update(f, m, weight, radius)
+            cost, uf, um = _local_cc_update(f, m, weight, radius, tilt=tilt)
             return cost, per_mm(uf), per_mm(um)
         if radius not in n_box:
             if weight.device.type == "cpu" and not torch.compiler.is_compiling():
@@ -2082,7 +2198,7 @@ def _syn_level(
                 n_box[radius] = box_sum_3d_cpu(weight[None], radius)[0]
             else:
                 n_box[radius] = _box_sum_3d_separable(weight[None, None], radius)[0, 0]
-        cost, uf, um = _local_cc_update(f, m, weight, radius, n_box=n_box[radius])
+        cost, uf, um = _local_cc_update(f, m, weight, radius, n_box[radius], tilt)
         return cost, per_mm(uf), per_mm(um)
 
     bar = None
@@ -2222,9 +2338,8 @@ def _syn_level(
             umx, umy, umz = per_mm((umx, umy, umz))
 
         if config.axis_weight != (1.0, 1.0, 1.0):
-            ax, ay, az = config.axis_weight
-            ufx, ufy, ufz = ax * ufx, ay * ufy, az * ufz
-            umx, umy, umz = ax * umx, ay * umy, az * umz
+            ufx, ufy, ufz = _weigh_axes((ufx, ufy, ufz), config.axis_weight, axes, voxel)
+            umx, umy, umz = _weigh_axes((umx, umy, umz), config.axis_weight, axes, voxel)
         ufx, ufy, ufz = per_mm((ufx, ufy, ufz))
         umx, umy, umz = per_mm((umx, umy, umz))
 
@@ -2263,8 +2378,8 @@ def _syn_level(
         # sqrt after max: one scalar instead of a volume, and bit-identical
         # because IEEE sqrt is monotone and correctly rounded.
         if config.step_norm == "per_half":
-            scale_f = config.grad_step / max(_peak_length((ufx, ufy, ufz)), _EPS)
-            scale_m = config.grad_step / max(_peak_length((umx, umy, umz)), _EPS)
+            scale_f = config.grad_step / max(_peak_length((ufx, ufy, ufz), ruler), _EPS)
+            scale_m = config.grad_step / max(_peak_length((umx, umy, umz), ruler), _EPS)
         else:
             norm_sq = ufx**2 + ufy**2 + ufz**2 + umx**2 + umy**2 + umz**2
             scale_f = scale_m = config.grad_step / max(float(norm_sq.max().sqrt()), _EPS)
@@ -2278,10 +2393,11 @@ def _syn_level(
             inv_m_tmp = regularize_total(
                 _compose_update((ufx, ufy, ufz), (imxd, imyd, imzd), scale_f, voxel_grid=voxel_grid)
             )
-            fxd, fyd, fzd = _invert_field_itk(inv_f_tmp, (fxd, fyd, fzd), voxel_grid=voxel_grid)
-            ifxd, ifyd, ifzd = _invert_field_itk((fxd, fyd, fzd), inv_f_tmp, voxel_grid=voxel_grid)
-            mxd, myd, mzd = _invert_field_itk(inv_m_tmp, (mxd, myd, mzd), voxel_grid=voxel_grid)
-            imxd, imyd, imzd = _invert_field_itk((mxd, myd, mzd), inv_m_tmp, voxel_grid=voxel_grid)
+            how = {"voxel_grid": voxel_grid, "ruler": ruler}
+            fxd, fyd, fzd = _invert_field_itk(inv_f_tmp, (fxd, fyd, fzd), **how)
+            ifxd, ifyd, ifzd = _invert_field_itk((fxd, fyd, fzd), inv_f_tmp, **how)
+            mxd, myd, mzd = _invert_field_itk(inv_m_tmp, (mxd, myd, mzd), **how)
+            imxd, imyd, imzd = _invert_field_itk((mxd, myd, mzd), inv_m_tmp, **how)
             if flags:
                 fxd, fyd, fzd = _apply_axis_flags(fxd, fyd, fzd, flags)
                 mxd, myd, mzd = _apply_axis_flags(mxd, myd, mzd, flags)
@@ -2469,6 +2585,7 @@ def formwarp(
     spacing: Sequence[float] | None = None,
     fixed_mask: Tensor | None = None,
     moving_mask: Tensor | None = None,
+    axes: np.ndarray | None = None,
 ) -> SynResult:
     """Register ``moving`` to ``fixed`` with symmetric SyN.
 
@@ -2494,6 +2611,9 @@ def formwarp(
         fixed_mask, moving_mask: Where each image counts for the metric, on the base grid
             (ANTs ``-x``). They move with their images, unlike ``mask`` and ``weight``,
             which stay put on the middle grid.
+        axes: (3, 3) unit vectors, the voxel axes as columns in scanner space (RAS or LPS
+            alike). Given, a tilted grid is treated as ITK treats it (:func:`_tilt`) and
+            ``axis_weight`` means the scanner's axes; None works along the voxel axes.
 
     Returns:
         :class:`SynResult` with the moving->fixed warp, its inverse, the warped image,
@@ -2700,6 +2820,7 @@ def formwarp(
             ),
             masks=metric_masks,  # type: ignore[arg-type]
             splines=(level_spline(config.update_knots), level_spline(config.total_knots)),
+            axes=axes,
         )
         level_stats.append(stats)
         if recorder is not None:

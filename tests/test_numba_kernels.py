@@ -520,6 +520,7 @@ def test_formwarp_and_optiwarp_kernels_match_torch():
         _LOCAL_CC_EPS,
         _box_sum_3d_separable,
         _itk_gradient,
+        _ruler,
     )
     from fastfuncstuff.processing.numba_kernels import (
         box_sum_3d_cpu,
@@ -581,7 +582,7 @@ def test_formwarp_and_optiwarp_kernels_match_torch():
     dy = torch.randn(nz, ny, nx, generator=g) * 0.25
     dz = torch.randn(nz, ny, nx, generator=g) * 0.25
     ix0, iy0, iz0 = -dx.clone(), -dy.clone(), -dz.clone()
-    got_inv = invert_field_itk_cpu((dx, dy, dz), (ix0, iy0, iz0), 12, 1e-3, 1e-3)
+    got_inv = invert_field_itk_cpu((dx, dy, dz), (ix0, iy0, iz0), 12, 1e-3, 1e-3, _ruler(None))
     # Reference using ATen grid_sample with zero padding
     kk, jj, ii = torch.meshgrid(
         torch.arange(nz, dtype=torch.float32),

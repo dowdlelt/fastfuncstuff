@@ -5532,6 +5532,95 @@ def box_sum_3d_cpu(vol_4d: Tensor, radius: int) -> Tensor:
     return torch.from_numpy(tmp)
 
 
+@njit(inline="always")
+def _clamped_linear(v, nz, ny, nx, x, y, z):  # pragma: no cover - compiled
+    x, y, z = (min(max(x, 0.0), nx - 1.0), min(max(y, 0.0), ny - 1.0), min(max(z, 0.0), nz - 1.0))
+    i, j, k = int(x), int(y), int(z)
+    fx, fy, fz = x - i, y - j, z - k
+    i1, j1, k1 = min(i + 1, nx - 1), min(j + 1, ny - 1), min(k + 1, nz - 1)
+    near = (1 - fy) * ((1 - fx) * v[k, j, i] + fx * v[k, j, i1])
+    near += fy * ((1 - fx) * v[k, j1, i] + fx * v[k, j1, i1])
+    far = (1 - fy) * ((1 - fx) * v[k1, j, i] + fx * v[k1, j, i1])
+    far += fy * ((1 - fx) * v[k1, j1, i] + fx * v[k1, j1, i1])
+    return (1 - fz) * near + fz * far
+
+
+@njit(cache=True)
+def _tilted_gradient_slice(z, v, step, back, at, wt, reach, face, out):  # pragma: no cover
+    nz, ny, nx = v.shape
+    ends = (nx - 0.5 - face, ny - 0.5 - face, nz - 0.5 - face)
+    flat, plane = v.reshape(-1), ny * nx
+    out[:, z] = 0
+    for y in range(ny):
+        gx, gy, gz = out[0, z, y], out[1, z, y], out[2, z, y]
+        inner = reach[2] <= z < nz - reach[2] and reach[1] <= y < ny - reach[1]
+        x0, x1 = (reach[0], nx - reach[0]) if inner and nx > 2 * reach[0] else (nx, nx)
+        if x1 > x0:
+            for e in range(at.size):
+                here = flat[z * plane + y * nx + at[e] + x0 : z * plane + y * nx + at[e] + x1]
+                a, b, c = wt[0, e], wt[1, e], wt[2, e]
+                for i in range(x1 - x0):
+                    gx[x0 + i] += a * here[i]
+                    gy[x0 + i] += b * here[i]
+                    gz[x0 + i] += c * here[i]
+        for x in range(nx):
+            if x0 <= x < x1:
+                continue
+            for d in range(3):
+                ok, diff = True, 0.0
+                for sign in (1.0, -1.0):
+                    px, py, pz = x + sign * step[0, d], y + sign * step[1, d], z + sign * step[2, d]
+                    ok = ok and (
+                        -0.5 - face <= px < ends[0]
+                        and -0.5 - face <= py < ends[1]
+                        and -0.5 - face <= pz < ends[2]
+                    )
+                    if ok:
+                        diff += sign * _clamped_linear(v, nz, ny, nx, px, py, pz)
+                if ok:
+                    gx[x] += back[0, d] * diff
+                    gy[x] += back[1, d] * diff
+                    gz[x] += back[2, d] * diff
+
+
+@njit(parallel=True, cache=True)
+def _tilted_gradient_kernel(v, step, back, at, wt, reach, face, out):  # pragma: no cover
+    # The slice is its own function: written out here, the row views raced between threads.
+    for z in prange(v.shape[0]):  # ty: ignore[not-iterable]
+        _tilted_gradient_slice(z, v, step, back, at, wt, reach, face, out)
+
+
+def tilted_gradient_cpu(
+    vol: Tensor, step: np.ndarray, back: np.ndarray
+) -> tuple[Tensor, Tensor, Tensor]:
+    """``formwarp._tilted_gradient``: the volume ``step[:, d]`` voxels either side, then the
+    three differences ``d`` mixed by ``back[i, d]``. Away from the faces those six samples
+    are one fixed stencil, summed a row at a time."""
+    v = np.ascontiguousarray(vol.detach().numpy())
+    _, ny, nx = v.shape
+    stencil: dict[tuple[int, int, int], np.ndarray] = {}
+    for d in range(3):
+        for sign in (1.0, -1.0):
+            p = sign * step[:, d]
+            base = np.floor(p).astype(int)
+            for corner in np.ndindex(2, 2, 2):
+                w = np.prod(np.where(corner, p - base, 1 - (p - base)))
+                if w > 0:
+                    key = tuple(int(c) for c in base + np.array(corner))
+                    stencil[key] = stencil.get(key, np.zeros(3)) + sign * w * back[:, d]
+    keep = [(k, w) for k, w in stencil.items() if np.abs(w).max() > 1e-12]
+    at = np.array([x + nx * (y + ny * z) for (x, y, z), _ in keep], np.int64)
+    wt = np.array([w for _, w in keep]).T.astype(v.dtype)
+    reach = np.maximum(1, np.floor(np.abs(step).max(1)).astype(np.int64) + 1)
+    out = np.empty((3, *v.shape), v.dtype)
+    _with_threads(
+        _tilted_gradient_kernel, v, step.astype(np.float64), back.astype(np.float64), at,
+        np.ascontiguousarray(wt), reach, 1e-6, out,
+    )  # fmt: skip
+    gx, gy, gz = torch.from_numpy(out).unbind(0)
+    return gx, gy, gz
+
+
 @njit(parallel=True, cache=True)
 def _local_cc_prepare_5ch_kernel(f, m, w, out5):
     nz, ny, nx = f.shape
@@ -5568,6 +5657,7 @@ def _local_cc_finish_kernel(
     umz,
     slice_r2,
     slice_cnt,
+    bare,
 ):
     nz, ny, nx = f.shape
     dt = f.dtype
@@ -5618,6 +5708,10 @@ def _local_cc_finish_kernel(
                     vff_c = vff if vff > thr else thr
                     cm = common * (fa - (vfm / vmm_c) * ma)
                     cf = common * (ma - (vfm / vff_c) * fa)
+                    if bare:
+                        ufx[z, y, x] = dt.type(cf)
+                        umx[z, y, x] = dt.type(cm)
+                        continue
                     x_in = x < nx - 1
                     x0 = max(x - 1, 0)
                     gfx = 0.5 * (float(f[z, y, x + 1]) - float(f[z, y, x0])) if x_in else 0.0
@@ -5644,9 +5738,16 @@ def _local_cc_finish_kernel(
 
 
 def local_cc_update_cpu(
-    f: Tensor, m: Tensor, weight: Tensor, radius: int, local_cc_eps: float, n_box: Tensor | None
+    f: Tensor,
+    m: Tensor,
+    weight: Tensor,
+    radius: int,
+    local_cc_eps: float,
+    n_box: Tensor | None,
+    bare: bool = False,
 ) -> tuple[Tensor, tuple[Tensor, Tensor, Tensor], tuple[Tensor, Tensor, Tensor]]:
-    """Fused O(1)-sliding-window CPU implementation of ``formwarp._local_cc_update``."""
+    """Fused O(1)-sliding-window CPU implementation of ``formwarp._local_cc_update``.
+    ``bare`` leaves out the gradients: x holds each half's factor, y and z are undefined."""
     f_np = np.ascontiguousarray(f.detach().numpy())
     m_np = np.ascontiguousarray(m.detach().numpy())
     w_np = np.ascontiguousarray(weight.detach().numpy())
@@ -5696,6 +5797,7 @@ def local_cc_update_cpu(
         umz,
         slice_r2,
         slice_cnt,
+        bare,
     )
     cnt = max(int(slice_cnt.sum()), 1)
     cost = torch.tensor(-float(slice_r2.sum()) / float(cnt), dtype=f.dtype)
@@ -5993,8 +6095,9 @@ def compose_scaled_cpu(
 
 
 @njit(parallel=True, cache=True)
-def _field_peak_kernel(dx, dy, dz, tops):
+def _field_peak_kernel(dx, dy, dz, ruler, tops):
     nz, ny, nx = dx.shape
+    xx, yy, zz, xy, xz, yz = ruler
     for z in prange(nz):  # ty: ignore[not-iterable]
         top = 0.0
         for y in range(ny):
@@ -6002,20 +6105,22 @@ def _field_peak_kernel(dx, dy, dz, tops):
                 a = float(dx[z, y, x])
                 b = float(dy[z, y, x])
                 c = float(dz[z, y, x])
-                top = max(top, a * a + b * b + c * c)
+                top = max(top, a * (xx * a + xy * b + xz * c) + b * (yy * b + yz * c) + zz * c * c)
         tops[z] = top
 
 
-def field_peak_cpu(d: tuple[Tensor, Tensor, Tensor]) -> float:
-    """Length of a field's longest vector."""
+def field_peak_cpu(d: tuple[Tensor, Tensor, Tensor], ruler: tuple[float, ...]) -> float:
+    """Length of a field's longest vector by ``formwarp._ruler``."""
     tops = np.zeros(d[0].shape[0])
-    _with_threads(_field_peak_kernel, *(np.ascontiguousarray(c.detach().numpy()) for c in d), tops)
+    parts = (np.ascontiguousarray(c.detach().numpy()) for c in d)
+    _with_threads(_field_peak_kernel, *parts, ruler, tops)
     return float(tops.max()) ** 0.5
 
 
 @njit(parallel=True, cache=True)
-def _invert_itk_residual_kernel(d, ex, ey, ez, cx, cy, cz, norms, slice_max, slice_sum):
+def _invert_itk_residual_kernel(d, ex, ey, ez, cx, cy, cz, norms, ruler, slice_max, slice_sum):
     _, nz, ny, nx = d.shape
+    xx, yy, zz, xy, xz, yz = ruler
     dt = ex.dtype
     for z in prange(nz):  # ty: ignore[not-iterable]
         fz = float(z)
@@ -6034,7 +6139,9 @@ def _invert_itk_residual_kernel(d, ex, ey, ez, cx, cy, cz, norms, slice_max, sli
                 cx[z, y, x] = dt.type(rx)
                 cy[z, y, x] = dt.type(ry)
                 cz[z, y, x] = dt.type(rz)
-                nrm = math.sqrt(rx * rx + ry * ry + rz * rz)
+                nrm = math.sqrt(
+                    rx * (xx * rx + xy * ry + xz * rz) + ry * (yy * ry + yz * rz) + zz * rz * rz
+                )
                 norms[z, y, x] = dt.type(nrm)
                 if nrm > z_max:
                     z_max = nrm
@@ -6070,6 +6177,7 @@ def invert_field_itk_cpu(
     max_iter: int,
     mean_tol: float,
     max_tol: float,
+    ruler: tuple[float, ...],
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Fused in-place CPU ``formwarp._invert_field_itk`` (zero meshgrids, zero clones)."""
     d_np = np.ascontiguousarray(torch.stack(d).detach().numpy())
@@ -6092,8 +6200,9 @@ def invert_field_itk_cpu(
     inv_n = 1.0 / float(max(nz * ny * nx, 1))
     for it in range(max_iter):
         _with_threads(
-            _invert_itk_residual_kernel, d_np, ex, ey, ez, cx, cy, cz, norms, slice_max, slice_sum
-        )
+            _invert_itk_residual_kernel, d_np, ex, ey, ez, cx, cy, cz, norms, ruler,
+            slice_max, slice_sum,
+        )  # fmt: skip
         max_n = float(slice_max.max())
         mean_n = float(slice_sum.sum()) * inv_n
         eps = 0.75 if it == 0 else 0.5

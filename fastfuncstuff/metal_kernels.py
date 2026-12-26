@@ -291,8 +291,9 @@ kernel void cc_force(device const float* f [[buffer(0)]], device const float* m 
         r2[p] = (vff > 0 && vmm > 0 && raw > thr) ? vfm * vfm / prod : 1.0f;
         if (vff > thr && vmm > thr) {
             const float common = 2.0f * vfm / prod, fa = f[p] - mf, ma = m[p] - mm;
-            a = common * (ma - vfm / vff * fa) * slope(f, n, int3(g), p);
-            b = common * (fa - vfm / vmm * ma) * slope(m, n, int3(g), p);
+            a = common * (ma - vfm / vff * fa);
+            b = common * (fa - vfm / vmm * ma);
+            if (!n[5]) { a *= slope(f, n, int3(g), p); b *= slope(m, n, int3(g), p); }
         }
     }
     uf[p] = a.x; uf[p + v] = a.y; uf[p + 2 * v] = a.z;
@@ -322,6 +323,12 @@ static inline float3 pull(device const float* dx, device const float* dy, device
     return s;
 }
 
+// squared length by formwarp._ruler: xx, yy, zz, xy, xz, yz
+static inline float measure(float3 d, constant float* u) {
+    return d.x * (u[0] * d.x + u[3] * d.y + u[4] * d.z) + d.y * (u[1] * d.y + u[5] * d.z)
+         + u[2] * d.z * d.z;
+}
+
 // c = e + scale d(p + e), and with n[3] set its length too
 kernel void field_compose(device const float* dx [[buffer(0)]], device const float* dy [[buffer(1)]],
                           device const float* dz [[buffer(2)]], device const float* ex [[buffer(3)]],
@@ -330,22 +337,24 @@ kernel void field_compose(device const float* dx [[buffer(0)]], device const flo
                           device float* cz [[buffer(8)]], device float* norm [[buffer(9)]],
                           device const int* n [[buffer(10)]],
                           constant float& scale [[buffer(11)]],
+                          constant float* ruler [[buffer(12)]],
                           uint3 g [[thread_position_in_grid]]) {
     const long at = g.x + long(n[0]) * (g.y + long(n[1]) * g.z);
     const float3 e = float3(ex[at], ey[at], ez[at]);
     const float3 r = e + scale * pull(dx, dy, dz, n, float3(g) + e);
     cx[at] = r.x; cy[at] = r.y; cz[at] = r.z;
-    if (n[3]) norm[at] = length(r);
+    if (n[3]) norm[at] = sqrt(measure(r, ruler));
 }
 
 // the longest vector of each row, squared
 kernel void field_peak(device const float* dx [[buffer(0)]], device const float* dy [[buffer(1)]],
                        device const float* dz [[buffer(2)]], device float* row [[buffer(3)]],
-                       device const int* n [[buffer(4)]], uint g [[thread_position_in_grid]]) {
+                       device const int* n [[buffer(4)]], constant float* ruler [[buffer(5)]],
+                       uint g [[thread_position_in_grid]]) {
     float top = 0.0f;
     for (long at = long(g) * n[0], end = at + n[0]; at < end; at++) {
         const float3 d = float3(dx[at], dy[at], dz[at]);
-        top = max(top, dot(d, d));
+        top = max(top, measure(d, ruler));
     }
     row[g] = top;
 }
@@ -373,6 +382,39 @@ kernel void field_warp(device const float* v [[buffer(0)]], device const float* 
         s += (w.x * w.y * w.z) * v[q.x + long(size.x) * (q.y + long(size.y) * q.z)];
     }
     out[at] = s;
+}
+
+// formwarp._tilted_gradient: step[3 i + d] voxels along i for scanner axis d, then back
+kernel void field_tilted_slope(device const float* v [[buffer(0)]], device float* gx [[buffer(1)]],
+                               device float* gy [[buffer(2)]], device float* gz [[buffer(3)]],
+                               device const int* n [[buffer(4)]], constant float* step [[buffer(5)]],
+                               constant float* back [[buffer(6)]], uint3 g [[thread_position_in_grid]]) {
+    const int3 size = int3(n[0], n[1], n[2]);
+    const float face = 1e-6f;
+    float3 out = 0.0f;
+    for (int d = 0; d < 3; d++) {
+        const float3 o = float3(step[d], step[3 + d], step[6 + d]);
+        float diff = 0.0f;
+        bool in = true;
+        for (int side = 0; side < 2 && in; side++) {
+            const float sign = side ? -1.0f : 1.0f;
+            // by the offset from the voxel: a coordinate of 200 has no room for the 1e-6
+            const float3 lo = float3(g) + 0.5f, hi = float3(size - 1 - int3(g)) + 0.5f;
+            in = all(sign * o >= -lo - face) && all(sign * o < hi - face);
+            const float3 q = clamp(float3(g) + sign * o, 0.0f, float3(size - 1));
+            const int3 i = int3(q), j = min(i + 1, size - 1);
+            const float3 f = q - float3(i);
+            const long row = size.x, plane = long(size.x) * size.y;
+            const long a = i.z * plane + i.y * row, b = i.z * plane + j.y * row;
+            const long c = j.z * plane + i.y * row, e = j.z * plane + j.y * row;
+            const float near = mix(mix(v[a + i.x], v[a + j.x], f.x), mix(v[b + i.x], v[b + j.x], f.x), f.y);
+            const float far = mix(mix(v[c + i.x], v[c + j.x], f.x), mix(v[e + i.x], v[e + j.x], f.x), f.y);
+            diff += sign * mix(near, far, f.z);
+        }
+        if (in) out += float3(back[d], back[3 + d], back[6 + d]) * diff;
+    }
+    const long at = g.x + long(n[0]) * (g.y + long(n[1]) * g.z);
+    gx[at] = out.x; gy[at] = out.y; gz[at] = out.z;
 }
 
 // e -= step c, the step shortened where c is longer than the cap; e is zero on the faces
@@ -706,16 +748,28 @@ def compose_field_metal(update: _Field, warping: _Field, scale: float) -> _Field
     d, e = ([c.contiguous() for c in v] for v in (update, warping))
     cx, cy, cz = (torch.empty_like(c) for c in e)
     lib = _library(_FIELD_SRC)
-    lib.field_compose(*d, *e, cx, cy, cz, cx, _ints(nx, ny, nz, 0), scale, threads=(nx, ny, nz))
+    n, unused = _ints(nx, ny, nz, 0), [0.0] * 6
+    lib.field_compose(*d, *e, cx, cy, cz, cx, n, scale, unused, threads=(nx, ny, nz))
     return cx, cy, cz
 
 
-def field_peak_metal(d: _Field) -> float:
-    """Length of a field's longest vector."""
+def tilted_gradient_metal(vol: Tensor, step: np.ndarray, back: np.ndarray) -> _Field:
+    """``numba_kernels.tilted_gradient_cpu``."""
+    nz, ny, nx = vol.shape
+    gx, gy, gz = (torch.empty_like(vol, memory_format=torch.contiguous_format) for _ in range(3))
+    how = [[float(v) for v in m.reshape(-1)] for m in (step, back)]
+    _library(_FIELD_SRC).field_tilted_slope(
+        vol.contiguous(), gx, gy, gz, _ints(nx, ny, nz), *how, threads=(nx, ny, nz)
+    )
+    return gx, gy, gz
+
+
+def field_peak_metal(d: _Field, ruler: tuple[float, ...]) -> float:
+    """Length of a field's longest vector by ``formwarp._ruler``."""
     nz, ny, nx = d[0].shape
     rows = torch.empty(nz * ny, dtype=torch.float32, device=d[0].device)
     d_c = [c.contiguous() for c in d]
-    _library(_FIELD_SRC).field_peak(*d_c, rows, _ints(nx), threads=(nz * ny,))
+    _library(_FIELD_SRC).field_peak(*d_c, rows, _ints(nx), list(ruler), threads=(nz * ny,))
     return float(rows.max()) ** 0.5
 
 
@@ -757,7 +811,12 @@ def mattes_force_metal(
 
 
 def invert_field_itk_metal(
-    d: _Field, init: _Field | None, max_iter: int, mean_tol: float, max_tol: float
+    d: _Field,
+    init: _Field | None,
+    max_iter: int,
+    mean_tol: float,
+    max_tol: float,
+    ruler: tuple[float, ...],
 ) -> _Field:
     """``formwarp._invert_field_itk``, two dispatches a sweep and one wait for the GPU."""
     nz, ny, nx = d[0].shape
@@ -771,7 +830,7 @@ def invert_field_itk_metal(
     norm = torch.empty_like(ex)
     lib, n = _library(_FIELD_SRC), _ints(nx, ny, nz, 1)
     for it in range(max_iter):
-        lib.field_compose(*d_c, ex, ey, ez, *c, norm, n, 1.0, threads=(nx, ny, nz))
+        lib.field_compose(*d_c, ex, ey, ez, *c, norm, n, 1.0, list(ruler), threads=(nx, ny, nz))
         max_n, mean_n = torch.stack((norm.max(), norm.mean())).tolist()
         eps = 0.75 if it == 0 else 0.5
         lib.field_relax(ex, ey, ez, *c, norm, n, eps, eps * max_n, threads=(nx, ny, nz))
@@ -792,12 +851,20 @@ def blur_metal(vol: Tensor, taps: Tensor, axis: int, replicate: bool = True) -> 
 
 
 def local_cc_update_metal(
-    f: Tensor, m: Tensor, weight: Tensor, radius: int, eps: float, thr: float, n_box: Tensor | None
+    f: Tensor,
+    m: Tensor,
+    weight: Tensor,
+    radius: int,
+    eps: float,
+    thr: float,
+    n_box: Tensor | None,
+    bare: bool = False,
 ) -> tuple[Tensor, _Field, _Field]:
-    """``formwarp._local_cc_update``: the products, three box passes, then the force."""
+    """``formwarp._local_cc_update``: the products, three box passes, then the force.
+    ``bare`` leaves out the gradients, each half's factor in all three parts."""
     nz, ny, nx = f.shape
     f, m, w = f.contiguous(), m.contiguous(), weight.contiguous()
-    n = _ints(nx, ny, nz, f.numel(), int(n_box is None))
+    n = _ints(nx, ny, nz, f.numel(), int(n_box is None), int(bare))
     sums = torch.empty((1, 5 + (n_box is None), nz, ny, nx), dtype=f.dtype, device=f.device)
     lib = _library(_LOCAL_CC_SRC)
     lib.cc_products(f, m, w, sums, n, threads=(f.numel(),))

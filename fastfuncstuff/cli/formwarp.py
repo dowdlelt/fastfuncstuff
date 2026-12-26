@@ -28,6 +28,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from fastfuncstuff.cli_help import KERNEL_HELP, FfsArgumentParser, FfsHelpFormatter
@@ -623,7 +624,8 @@ def parse_args(
         metavar=("X", "Y", "Z"),
         default=None,
         help="Share of the metric's pull kept along each grid axis (ANTs -g): 0.1 1 0.1 "
-        "lets y lead without forbidding the others.",
+        "lets y lead without forbidding the others. With -style ants, the scanner's axes, "
+        "as in ANTs; that differs for a tilted or sagittal scan.",
     )
 
     p.add_argument(
@@ -845,6 +847,14 @@ def _load_pairs(specs: Sequence[str], shape: tuple[int, ...]) -> list[SynChannel
     return out
 
 
+def _scanner_axes(args: argparse.Namespace, affine: np.ndarray) -> np.ndarray | None:
+    """The base's voxel axes in scanner space, for ANTs' treatment of a tilted grid."""
+    if args.style != "ants":
+        return None
+    a = np.asarray(affine, dtype=np.float64)[:3, :3]
+    return a / np.linalg.norm(a, axis=0)
+
+
 def _load_mask(path: str | None, shape: tuple[int, ...]) -> torch.Tensor | None:
     if path is None:
         return None
@@ -996,6 +1006,7 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
         spacing=voxdims,
         fixed_mask=_load_mask(args.base_mask, tuple(base.shape)),
         moving_mask=_load_mask(args.source_mask, tuple(base.shape)),
+        axes=_scanner_axes(args, out_info["affine"]),
     )
 
     warped_path = pfx.as_file()
@@ -1086,6 +1097,7 @@ def _run_timeseries(
             config=replace(config, verb=0) if quiet else config,
             device=device,
             spacing=voxdims_from_affine(out_info["affine"]),
+            axes=_scanner_axes(args, out_info["affine"]),
         )
         warped_frames.append(res.warped.cpu())
         if args.save_warp:

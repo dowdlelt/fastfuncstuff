@@ -1,5 +1,6 @@
 """ffs_formwarp's Metal kernels against its compiled CPU ones, which have their own tests."""
 
+import numpy as np
 import pytest
 import torch
 
@@ -109,6 +110,25 @@ def test_b_spline_smoothing():
             lambda d, c: BSplineFieldSmoother(SHAPE, (3, 5, 4), device=d[0].device)(d, c),
             _field(1.0, 7), conf,
         )  # fmt: skip
+
+
+def test_a_tilted_grid():
+    a = np.deg2rad(25.0)
+    axes = np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
+    tilt = fw._tilt(axes, (2.0, 2.0, 2.4))
+    ruler = fw._ruler(tilt)
+    f, m = _images()
+    _same(lambda v: fw._tilted_gradient(v, tilt), f)
+    _same(
+        lambda a, b, w: fw._local_cc_update(a, b, w, 2, tilt=tilt),
+        f,
+        m,
+        torch.ones(SHAPE),
+        tol=1e-3,
+    )
+    _same(lambda d: fw._invert_field_itk(d, None, ruler=ruler), _field(2.0, 9))
+    long = [fw._peak_length(tuple(c.to(d) for c in _field(2.0, 9)), ruler) for d in (CPU, MPS)]
+    assert long[0] == pytest.approx(long[1], rel=1e-6)
 
 
 def test_a_whole_fit():

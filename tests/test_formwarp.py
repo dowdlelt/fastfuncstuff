@@ -7,6 +7,7 @@ and that ``-noXdis`` zeros the X displacement end to end.
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
 from torch.testing import assert_close
@@ -1671,3 +1672,84 @@ def test_knots_on_the_command_line():
     assert _knots("7x8x7", None) == (7, 8, 7)
     with pytest.raises(ValueError, match="lattice"):
         _knots("7x8", None)
+
+
+def _turned(x_deg, z_deg):
+    a, b = np.deg2rad(x_deg), np.deg2rad(z_deg)
+    rx = np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
+    rz = np.array([[np.cos(b), -np.sin(b), 0], [np.sin(b), np.cos(b), 0], [0, 0, 1]])
+    return rx @ rz
+
+
+SAGITTAL = np.array([[0.0, 0, -1], [1, 0, 0], [0, -1, 0]])
+
+
+def test_only_a_grid_itk_sees_askew_counts_as_tilted():
+    from fastfuncstuff.processing.formwarp import _tilt
+
+    straight = np.diag([-1.0, 1, 1])
+    assert _tilt(None, (1, 1, 5)) is None
+    assert _tilt(straight, (2, 2, 5)) is None
+    assert _tilt(SAGITTAL, None) is None and _tilt(SAGITTAL, (1, 1, 1)) is None
+    assert _tilt(SAGITTAL, (1, 1, 1.2)) is not None  # the sizes go with the wrong axes
+    assert _tilt(_turned(20, 0), None) is not None
+
+
+def test_itk_measures_a_tilted_vector_by_the_wrong_sizes():
+    """One voxel along i of a sagittal 1 x 1 x 5 mm grid is 1 mm along the scanner's y,
+    which ITK divides by the size of axis j; one along k is 5 mm of x, over that of i."""
+    from fastfuncstuff.processing.formwarp import _peak_length, _ruler, _tilt
+
+    def length(xyz, axes, sizes):
+        d = tuple(torch.full((3, 3, 3), float(c)) for c in xyz)
+        return _peak_length(d, _ruler(_tilt(axes, sizes)))
+
+    assert length((1, 0, 0), SAGITTAL, (1, 1, 5)) == pytest.approx(1.0)
+    assert length((0, 0, 1), SAGITTAL, (1, 1, 5)) == pytest.approx(5.0)
+    assert length((0, 1, 0), SAGITTAL, (1, 1, 5)) == pytest.approx(0.2)
+    # cubic voxels: a length is a length, however the head lies
+    assert length((1, 2, 2), _turned(33, 12), (2, 2, 2)) == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize("sizes", [(1.0, 1.0, 1.0), (2.0, 2.0, 2.4), (1.0, 1.0, 5.0)])
+def test_tilted_gradient_routes_agree_and_keep_a_slope(sizes, monkeypatch):
+    """The compiled one once raced between threads, differently on every call."""
+    from fastfuncstuff.processing.formwarp import _tilt, _tilted_gradient
+
+    tilt = _tilt(_turned(35, 4), sizes)
+    vol = torch.randn(17, 18, 19, generator=torch.Generator().manual_seed(8), dtype=torch.float64)
+    got = [torch.stack(_tilted_gradient(vol, tilt)) for _ in range(5)]
+    z, y, x = torch.meshgrid(*(torch.arange(n).double() for n in vol.shape), indexing="ij")
+    ramp = torch.stack(_tilted_gradient(3 * x - 2 * y + z, tilt))[:, 4:-4, 4:-4, 4:-4]
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    want = torch.stack(_tilted_gradient(vol, tilt))
+    for g in got:
+        torch.testing.assert_close(g, want, atol=1e-10, rtol=0)
+    slope = torch.tensor([3.0, -2.0, 1.0], dtype=torch.float64).view(3, 1, 1, 1)
+    torch.testing.assert_close(ramp, slope.expand_as(ramp), atol=1e-10, rtol=0)
+
+
+def test_axis_weights_follow_the_scanner_with_its_axes():
+    """ANTs' -g: on a sagittal scan the scanner's x runs along k."""
+    from fastfuncstuff.processing.formwarp import _weigh_axes
+
+    u = tuple(torch.full((2, 2, 2), float(v)) for v in (1, 2, 3))
+    assert [float(c[0, 0, 0]) for c in _weigh_axes(u, (0.5, 1, 1), None, None)] == [0.5, 2, 3]
+    got = _weigh_axes(u, (0.5, 1, 1), SAGITTAL, (1.0, 1.0, 5.0))
+    assert [float(c[0, 0, 0]) for c in got] == pytest.approx([1, 2, 1.5])
+
+
+@pytest.mark.parametrize("metric", ["cc", "mse"])
+def test_a_tilted_grid_recovers_the_shift_and_a_straight_one_is_untouched(metric):
+    fixed, moving = _blobs(24, 28, 30), _blobs(24, 28, 30, shift=(1.5, -1.0, 1.0))
+    cfg = SynConfig(metric=metric, shrink_factors=(2, 1), smoothing_sigmas=(1.0, 0.0),
+                    iterations=(20, 15), verb=0)  # fmt: skip
+    sizes = (2.0, 2.0, 2.4)
+    plain = formwarp(fixed, moving, config=cfg, device=DEVICE, spacing=sizes).warped
+    same = formwarp(fixed, moving, config=cfg, device=DEVICE, spacing=sizes, axes=np.eye(3)).warped
+    torch.testing.assert_close(same, plain, rtol=0, atol=0)
+    axes = _turned(30, 5)
+    tilted = formwarp(fixed, moving, config=cfg, device=DEVICE, spacing=sizes, axes=axes).warped
+    before = float(((moving - fixed) ** 2).mean())
+    assert float(((tilted - fixed) ** 2).mean()) < 0.1 * before
+    assert float((tilted - plain).abs().max()) > 1e-4
