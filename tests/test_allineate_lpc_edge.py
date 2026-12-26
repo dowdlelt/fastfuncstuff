@@ -187,7 +187,7 @@ def test_auto_fits_lpc_flipped_only_when_lpa_beats_flipdrop(
 
     E = importlib.import_module("fastfuncstuff.processing.edge_agreement")
     it = iter(edges)
-    monkeypatch.setattr(E, "edge_alignment", lambda *a, **k: next(it))
+    monkeypatch.setattr(E, "edge_agreement", lambda *a, **k: next(it))
     monkeypatch.setattr(A, "_corner_motion_mm", lambda *a: apart)
     vol = _textured(n=40)
     _save(tmp_path / "base.nii", vol, np.eye(4))
@@ -212,7 +212,7 @@ def test_auto_keeps_a_strong_lpa_whatever_the_edges_say(tmp_path, monkeypatch, c
 
     E = importlib.import_module("fastfuncstuff.processing.edge_agreement")
     it = iter([0.1, 0.2, 0.9])
-    monkeypatch.setattr(E, "edge_alignment", lambda *a, **k: next(it))
+    monkeypatch.setattr(E, "edge_agreement", lambda *a, **k: next(it))
     vol = _textured(n=40)
     _save(tmp_path / "base.nii", vol, np.eye(4))
     moved = np.eye(4)

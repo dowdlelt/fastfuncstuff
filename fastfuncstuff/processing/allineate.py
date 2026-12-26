@@ -4798,14 +4798,10 @@ def allineate(
             # Keep the refit only if it agrees better with the base. A pinned fit is not
             # always wrong: on a noisy inverse-contrast EPI one candidate can pin while
             # the kept fit is right (0.37 mm), and the wider search lost it (45 mm).
-            from .edge_agreement import edge_alignment
+            from .edge_agreement import base_edges, edge_agreement
 
-            b = base.detach().float().cpu().numpy()
-            vox = _voxdims_from_header(base_header) if base_header is not None else (1.0, 1.0, 1.0)
-            old_e, new_e = (
-                edge_alignment(w.detach().float().cpu().numpy(), b, b != 0, vox)
-                for w in (warped, wide[1])
-            )
+            edges = base_edges(base, base != 0, _voxdims_from_header(base_header)[::-1])
+            old_e, new_e = (edge_agreement(w, edges) for w in (warped, wide[1]))
             if config.verb >= 1:
                 print(f"  Edge agreement: in range {old_e:.3f}, widened {new_e:.3f}")
             if new_e == new_e and not (old_e >= new_e):
@@ -4906,7 +4902,7 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
     magnitude agreement is sign-free and, on finished fits, picked the right one on every
     unit that needed a choice."""
     from .affine import apply_affine, apply_affine_wsinc5
-    from .edge_agreement import edge_alignment
+    from .edge_agreement import base_edges, edge_agreement
 
     verb = config.verb
     lpc_cfg = replace(config, cost="auto-lpc")
@@ -4954,10 +4950,10 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
             else apply_affine(src, mh, tuple(base.shape), zero_outside=True)
         )
         cands.append(("headers", mh, wh, {}, lpc_cfg))
-    b = base.detach().float().cpu().numpy()
+    edges = base_edges(base.to(w1.device), base.to(w1.device) != 0, vox[::-1])
     scores = []
     for _, _, w, _, _ in cands:
-        e = edge_alignment(w.detach().float().cpu().numpy(), b, b != 0, vox)
+        e = edge_agreement(w, edges)
         scores.append(e if e == e else -np.inf)
     # A same-contrast pair reads lpa 1.0-1.9 at its fit and lpc 0.06 at most; on EPI -> T1
     # the two are within a factor of two whenever lpa passes 0.3 (493 synthbench cases).
@@ -4990,7 +4986,7 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
             base, source, flip_cfg, base_header, source_header, m3, w3, info3
         )
         cands.append(("lpc-flip", m3, w3, info3, flip_cfg))
-        e = edge_alignment(w3.detach().float().cpu().numpy(), b, b != 0, vox)
+        e = edge_agreement(w3, edges)
         scores.append(e if e == e else -np.inf)
         # Two lpc fits under different outline rules that land together found tissue, not
         # a runaway, and then lpa's win is edge agreement's slab bias: it threw away lpc
