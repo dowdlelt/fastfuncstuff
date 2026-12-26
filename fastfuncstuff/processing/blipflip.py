@@ -1759,7 +1759,7 @@ class _NormalOperator:
         self.same_axis_barriers = self.pair and all(td == self.tdims[0] for td in self.barrier_tdim)
         self.own = own_buffers
         self._bind(*self._derive(lin, self.pair, self.same_axis_barriers))
-        # CPU: the pair operator as fused numba passes (numba_kernels._cg_pair_fast).
+        # CPU: the pair operator as fused numba passes (blip_cpu.PairOperator).
         # Barrier and air rows sit on the scans' PE axis, so they fold into one weight.
         self.fused = (
             self.same_axis_barriers
@@ -1833,72 +1833,20 @@ class _NormalOperator:
             dst.copy_(src)
 
     def _fused_setup(self) -> None:
-        from .numba_kernels import band_diagonals
-
         basis = self.basis
         self.taps, self.knot_ranges = basis._cpu_taps()
-        dp = self.dpq[0]
-        nz, ny, nx = dp.shape
-        kz, ky, kx = basis.coeff_shape
-        dt = dp.numpy().dtype
-        # PE along y or x: fused active-span slab + hybrid CBLAS/banded penalty.
+        # PE along y or x: the whole solve compiled. Along z only the matvec is.
         self.slab = self.tdims[0] in (1, 2)
         if self.slab:
-            # Zeroed, not empty: the kernels read scratch outside the active spans with zero
-            # weight, and 0 * a stale NaN from a reused heap is NaN (EPYC bench, 12-17).
-            self._slab_scratch = (
-                np.zeros((nz, ny, nx), dt) if self.tdims[0] == 1 else np.empty((1, 1, 1), dt),
-                np.zeros((nz, ny, nx), dt) if self.tdims[0] == 1 else np.empty((1, 1, 1), dt),
-                np.zeros((nz, ky, kx), dt),
-                np.zeros((nz, kx), dt),
-                np.zeros((nz, nx), dt) if self.tdims[0] == 2 else np.empty((1, 1), dt),
-                np.zeros((nz, nx), dt) if self.tdims[0] == 2 else np.empty((1, 1), dt),
-                np.zeros((nz, nx), dt),
-                np.zeros((nz, ky, kx), dt),
-                np.zeros((kz, ky, kx), dt),
-                np.zeros(kz, np.float64),
-            )
-            self.slab_bufs = (
-                np.zeros((nz, ky, kx), dt),
-                np.zeros((nz, ny, kx), dt),
-                np.zeros((nz, ny, kx), dt),
-                np.zeros((nz, ky, kx), dt),
-            )
-            if self.penalty is not None:
-                kz_m = np.ascontiguousarray(self.penalty.kz.numpy().astype(dt))
-                ky_m = np.ascontiguousarray(self.penalty.ky.numpy().astype(dt))
-                kx_t = np.ascontiguousarray(self.penalty.kx.numpy().astype(dt).transpose(0, 2, 1))
-                hw = max(int(np.abs(np.diff(np.argwhere(m != 0), axis=1)).max()) for m in ky_m)
-                dy_b = np.stack([band_diagonals(m, hw) for m in ky_m])
-                w_np = self.penalty.w.numpy().astype(dt)
-                tk, tj, ti = np.nonzero(w_np)
-                tw = np.ascontiguousarray(w_np[tk, tj, ti].astype(dt))
-                tx_list = np.empty((kx_t.shape[0], kz, ky, kx), dt)
-                kz_in = np.empty((kz_m.shape[0], kz, ky, kx), dt)
-                self._pen_cache = (
-                    kz_m,
-                    dy_b,
-                    kx_t,
-                    np.ascontiguousarray(tk, dtype=np.int64),
-                    np.ascontiguousarray(tj, dtype=np.int64),
-                    np.ascontiguousarray(ti, dtype=np.int64),
-                    tw,
-                    tx_list,
-                    kz_in,
-                )
-            else:
-                self._pen_cache = (
-                    np.zeros((1, 1, 1), dt),
-                    np.zeros((1, 1, 1), dt),
-                    np.zeros((1, 1, 1), dt),
-                    np.zeros(0, np.int64),
-                    np.zeros(0, np.int64),
-                    np.zeros(0, np.int64),
-                    np.zeros(0, dt),
-                    np.zeros((1, 1, 1, 1), dt),
-                    np.zeros((1, 1, 1, 1), dt),
-                )
+            from .blip_cpu import PairOperator
+
+            k = self.penalty
+            pen = None if k is None else tuple(m.numpy() for m in (k.kz, k.ky, k.kx, k.w))
+            self.pair_op = PairOperator(self.taps, self.knot_ranges[0], self.tdims[0] == 2, pen)
         else:
+            dt = self.dpq[0].numpy().dtype
+            nz, ny, nx = self.dpq[0].shape
+            kz, ky, kx = basis.coeff_shape
             self.bufs = tuple(
                 np.empty(sh, dt) for sh in ((nz, ky, kx), (nz, ny, kx), (nz, ny, nx), (nz, ny, nx),
                                             (nz, ny, nx), (nz, ny, nx), (nz, ny, kx), (nz, ky, kx))
@@ -1907,111 +1855,30 @@ class _NormalOperator:
 
     def _fused_update_weights(self) -> None:
         if self.slab:
-            from .numba_kernels import (
-                _compute_active_spans_x,
-                _compute_active_spans_y,
-                numba_threads,
-            )
-
-            self.slab_weights = [np.ascontiguousarray(w.numpy()) for w in self.pair_abc]
-            a, bw, cc = self.slab_weights
-            with numba_threads():
-                self._active_spans = (
-                    _compute_active_spans_y(a, bw, cc)
-                    if self.tdims[0] == 1
-                    else _compute_active_spans_x(a, bw, cc)
-                )
+            self.pair_op.load([w.numpy() for w in self.pair_abc])
         else:
             dp = self.dpq[0]
             b2 = sum(self.b2) if self.b2 else torch.zeros_like(dp)
             self.fused_arrays = [t.contiguous().numpy() for t in (*self.dpq, b2)]
 
     def cg_solve(self, b: Tensor, max_iter: int, tol: float) -> tuple[Tensor, int] | None:
-        """The whole CG solve compiled (numba_kernels._cg_pair_fast), or None where only the
-        per-matvec route applies (PE along z)."""
+        """The whole CG solve compiled (:mod:`.blip_cpu`), or None where only the per-matvec
+        route applies (PE along z)."""
         if not (self.fused and self.slab):
             return None
-        from .numba_kernels import _cg_pair_fast, numba_threads
-
-        a, bw, cc = self.slab_weights
-        dt = a.dtype
-        kshape = self.basis.coeff_shape
-        lam = dt.type(float(self.lam)) if self.penalty is not None else dt.type(0)
-        (sz, wz), (sy, wy), (sx, wx) = self.taps
-        (vz_lo, vz_hi), _, (vx_lo, vx_hi) = self.knot_ranges
-        raw_lo, raw_hi, fs_lo, fs_hi = self._active_spans
-        (
-            fs_all,
-            bk_all,
-            tz_all,
-            row_t2_all,
-            row_f_all,
-            row_bk_all,
-            row_g_all,
-            a2,
-            pen,
-            z_dots,
-        ) = self._slab_scratch
-        kz_m, dy_b, kx_t, tk, tj, ti, tw, tx_list, kz_in = self._pen_cache
-        bn = np.ascontiguousarray(b.reshape(kshape).numpy())
-        with numba_threads():
-            x, n = _cg_pair_fast(
-                bn,
-                int(max_iter),
-                float(tol),
-                sz,
-                wz,
-                sy,
-                wy,
-                sx,
-                wx,
-                vz_lo,
-                vz_hi,
-                vx_lo,
-                vx_hi,
-                a,
-                bw,
-                cc,
-                raw_lo,
-                raw_hi,
-                fs_lo,
-                fs_hi,
-                int(self.tdims[0]),
-                fs_all,
-                bk_all,
-                tz_all,
-                row_t2_all,
-                row_f_all,
-                row_bk_all,
-                row_g_all,
-                a2,
-                pen,
-                kz_m,
-                dy_b,
-                kx_t,
-                tk,
-                tj,
-                ti,
-                tw,
-                tx_list,
-                kz_in,
-                lam,
-                dt.type(1e-8),
-                z_dots,
-            )
+        rhs = np.ascontiguousarray(b.reshape(self.basis.coeff_shape).numpy())
+        x, n = self.pair_op.solve(rhs, max_iter, tol, float(self.lam))
         return torch.from_numpy(x).reshape(-1), int(n)
 
     def _fused_call(self, v: Tensor) -> Tensor:
-        from .numba_kernels import blip_pair_normal_cpu, blip_pair_normal_slab_cpu
-
         c = v.reshape(self.basis.coeff_shape)
         cn = np.ascontiguousarray(c.numpy())
         if self.slab:
-            a, b, cc = self.slab_weights
-            data = blip_pair_normal_slab_cpu(cn, self.taps, a, b, cc, self.tdims[0], self.slab_bufs)
-        else:
-            dp, dq, half, b2 = self.fused_arrays
-            data = blip_pair_normal_cpu(cn, self.taps, dp, dq, half, b2, self.tdims[0], self.bufs)
+            return torch.from_numpy(self.pair_op.apply(cn, float(self.lam))).reshape(-1)
+        from .numba_kernels import blip_pair_normal_cpu
+
+        dp, dq, half, b2 = self.fused_arrays
+        data = blip_pair_normal_cpu(cn, self.taps, dp, dq, half, b2, self.tdims[0], self.bufs)
         out = torch.from_numpy(data)
         if self.penalty is not None:
             out = out + self.lam * self.penalty(c)
@@ -3246,14 +3113,7 @@ def _prepare_level_scans(
     subsamp: int,
 ) -> list[ScanSpec]:
     """Smooth (FWHM mm) and optionally subsample each scan for one level."""
-    # Every level brings a new kernel width, so a benchmarking cuDNN autotunes each blur
-    # afresh: ~1.1 s of tuning for 11 ms of convolution over a 12-level schedule.
-    benchmark = torch.backends.cudnn.benchmark
-    torch.backends.cudnn.benchmark = False
-    try:
-        return [_prepare_level_scan(sc, voxel_sizes, fwhm_mm, subsamp) for sc in scans]
-    finally:
-        torch.backends.cudnn.benchmark = benchmark
+    return [_prepare_level_scan(sc, voxel_sizes, fwhm_mm, subsamp) for sc in scans]
 
 
 def _prepare_level_scan(

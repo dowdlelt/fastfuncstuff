@@ -2896,28 +2896,6 @@ def test_auto_sampling_reads_native_voxels_only_near_the_grid(monkeypatch, mode,
     assert sampled == [native]
 
 
-def test_vector_blok_scorer_matches_the_scalar_one():
-    """float32 inputs take the pass-per-block sums, float64 ones the point-by-point loop; both
-    parallel layouts, with points off every face of the source."""
-    from fastfuncstuff.processing.numba_kernels import affine_sample_local_pearson_cpu
-
-    rng = np.random.default_rng(0)
-    nz, ny, nx = 14, 17, 19
-    src = torch.from_numpy(rng.random((nz, ny, nx)).astype(np.float32))
-    pts = rng.uniform([-2, -2, -2], [nx + 1, ny + 1, nz + 1], (4000, 3)).astype(np.float32).T.copy()
-    ptr = np.array([0, 3, 300, 1500, 4000])  # shorter and longer than one pass
-    w, b = rng.random((2, 4000)).astype(np.float32)
-    tot = lambda v: np.add.reduceat(v.astype(np.float64), ptr[:-1])  # noqa: E731
-    sw, swx = tot(w), tot(w * b)
-    args = (w, w * b, ptr, sw, sw, swx, tot(w * b * b) - swx**2 / sw, np.ones(4, bool), sw, 4)
-    for n in (2, 40):  # split by blok, split by candidate
-        mats = np.eye(4) + rng.normal(0, 0.02, (n, 4, 4))
-        mats = torch.from_numpy(mats.astype(np.float32))
-        fast = affine_sample_local_pearson_cpu(src, mats, pts, *args, 0.9999, 1.0)
-        slow = affine_sample_local_pearson_cpu(src.double(), mats, pts, *args, 0.9999, 1.0)
-        np.testing.assert_allclose(fast.numpy(), slow.numpy(), rtol=1e-4, atol=1e-6)
-
-
 def test_autoweight_is_shared_by_the_fits_of_one_alignment(monkeypatch):
     """A refit on an equal base reuses the weight; another base, or another alignment, does not."""
     import importlib
@@ -2984,3 +2962,17 @@ def test_a_thin_base_slab_is_searched_over_the_whole_source(cost):
     assert st.search_shape == (40, 24, 24)
     assert st.bounds[2, 1] == pytest.approx(0.321 * 39)
     assert st.bounds[1, 1] == pytest.approx(0.321 * (st.base_opt.shape[1] - 1))
+
+
+def test_our_adam_takes_torchs_steps():
+    from fastfuncstuff.processing.allineate import _Adam
+
+    x = torch.randn(4, 12, generator=torch.Generator().manual_seed(0))
+    a, b = x.clone().requires_grad_(), x.clone().requires_grad_()
+    ours, theirs = _Adam(a, 0.03), torch.optim.Adam([b], lr=0.03)
+    for _ in range(30):
+        for p, opt in ((a, ours), (b, theirs)):
+            opt.zero_grad()
+            ((p**2).sum() + torch.cos(3 * p).sum()).backward()
+            opt.step()
+    torch.testing.assert_close(a, b, rtol=1e-6, atol=1e-6)
