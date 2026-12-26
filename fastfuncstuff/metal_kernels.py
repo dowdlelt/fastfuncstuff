@@ -316,7 +316,7 @@ def blok_pull_metal(
     nblok, b = bin_ptr.numel() - 1, matrices.shape[0]
     out = torch.empty(b, nblok, 12, dtype=torch.float32, device=source.device)
     src, mats = source.contiguous(), matrices.to(torch.float32).contiguous()
-    pull = pull.to(source.device).to(torch.float32).contiguous()
+    pull = pull.to(source.device, torch.float32).contiguous()
     n = _ints(nx, ny, nz, nblok)
     kernel = _library(_BLOK_SRC).blok_pull
     step = max(1, _MAX_SAMPLES // max(1, points.shape[0]))
