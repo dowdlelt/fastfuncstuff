@@ -61,7 +61,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_physio": "1.1.0",  # MRI waveforms, respiratory weighting and cardiac smoothing
     "ffs_plexica": "1.0.1",  # 1.0.1: runs on MPS (float64 eigvecs were moved before the downcast)
     "ffs_profile": "1.0.0",
-    "ffs_pyrf": "7.0.0",  # 7.0: -screen on multi-run data no longer projects spurious directions from the zero-padded nuisance of held-out runs (moves which voxels pass the screen). 6.0.1: numba interval drives for the CPU float64 polish (2-3x faster). 6.0: sigma floor 0.5 px (was 1e-3: collapsed fits). 5.0: CPU float64 polish and prediction on Metal. 4.0: low-rank aperture frames, tail-prediction energy floor, derivative-free final scoring; 3.0: short-run noise PCs (ffs_denoise 4.0)
+    "ffs_pyrf": "7.0.1",  # 7.0.1: fused CPU kernel for the float64 polish of graded stimuli, one computation for runs repeating a stimulus, one HRF step for all runs on Metal (210 -> 65 s on ds004496; differs from 7.0.0 by rounding). 7.0: -screen on multi-run data no longer projects spurious directions from the zero-padded nuisance of held-out runs (moves which voxels pass the screen). 6.0.1: numba interval drives for the CPU float64 polish (2-3x faster). 6.0: sigma floor 0.5 px (was 1e-3: collapsed fits). 5.0: CPU float64 polish and prediction on Metal. 4.0: low-rank aperture frames, tail-prediction energy floor, derivative-free final scoring; 3.0: short-run noise PCs (ffs_denoise 4.0)
     "ffs_qc_report": "1.0.0",
     "ffs_qc_stack": "1.0.0",
     "ffs_qc_table": "1.0.0",
