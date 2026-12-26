@@ -4835,8 +4835,13 @@ def allineate(
         return matrix, warped
 
 
+# lpc score at its own fit from which auto takes that fit without trying lpa. Same-contrast
+# pairs reach 0.06, wrong fits 0.01-0.02 and right ones 0.3-1.2 (see _weak_fit_warning).
+_LPC_DECISIVE = 0.15
 # Source-corner distance under which auto's two lpc fits count as the same answer.
 _LPC_PAIR_AGREE_MM = 6.0
+# Source-corner distance under which auto's lpc and lpa fits count as the same answer.
+_COSTS_AGREE_MM = 2.0
 # Source-corner distance from the headers within which a fit refined them, not walked off.
 _NEAR_HEADERS_MM = 6.0
 # Local |r| score above which a lpa fit that doubles lpc's is the answer outright.
@@ -4844,8 +4849,8 @@ _LPA_DECISIVE = 0.5
 
 
 def _auto_choose(base, source, config, base_header, source_header, saves, info):
-    """-cost auto: fit lpc and lpa, keep the header pose as a third candidate, and choose
-    by sign-free edge agreement with the base.
+    """-cost auto: fit lpc and lpa and choose by sign-free edge agreement with the base,
+    with the header pose as a third candidate unless the two fits agree.
 
     Neither cost is right everywhere. lpc only accepts inverse contrast and keeps out of
     same-contrast outline basins (ds000224 unit 3400: lpa landed 16 mm off), but on
@@ -4865,6 +4870,14 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
     m1, w1, info = _rescue_weak_start(
         base, source, lpc_cfg, base_header, source_header, m1, w1, info
     )
+    # Tissue of opposite contrast lining up over the whole overlap does not happen by accident.
+    # Of the 2,094 bench EPIs where 3dAllineate scores the lpc fit 0.1 or better, that fit had
+    # the tissue wrong on 1 and the vote below on 47: it counts outlines, and on a slab lpa's
+    # can beat the anatomy.
+    if config.lpc_edge == "keep" and (info.get("own_signed") or 0.0) >= _LPC_DECISIVE:
+        if verb >= 1:
+            print(f"  -cost auto: strong inverse match (lpc {info['own_signed']:.2f}); done")
+        return m1, w1, info, lpc_cfg
     lpa_cfg = replace(config, cost="auto-lpa")
     info2: dict = {"reuse_coarse": coarse}
     if verb >= 1:
@@ -4876,7 +4889,14 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
         base, source, lpa_cfg, base_header, source_header, m2, w2, info2
     )
     cands = [("lpc", m1, w1, info, lpc_cfg), ("lpa", m2, w2, info2, lpa_cfg)]
-    if base_header is not None and source_header is not None:
+    vox = _voxdims_from_header(base_header) if base_header is not None else (1.0, 1.0, 1.0)
+    # Two costs that want opposite contrast meet only on the anatomy, so then the headers get
+    # no vote. Edge agreement reads a few mm of slip as a hundredth, inside what distortion
+    # adds: headers 1-20 mm off outvoted such a pair of fits on 420 of 2,555 bench EPIs.
+    agree = _corner_motion_mm(m1.cpu(), m2.cpu(), tuple(source.shape), vox) < _COSTS_AGREE_MM
+    if agree and verb >= 1:
+        print("  -cost auto: the lpc and lpa fits agree; the headers get no vote")
+    if not agree and base_header is not None and source_header is not None:
         mh = _compute_grid_matrix(source_header["affine"], base_header["affine"], w1.device)
         src = source.to(w1.device)
         wh = (
@@ -4886,7 +4906,6 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
         )
         cands.append(("headers", mh, wh, {}, lpc_cfg))
     b = base.detach().float().cpu().numpy()
-    vox = _voxdims_from_header(base_header) if base_header is not None else (1.0, 1.0, 1.0)
     scores = []
     for _, _, w, _, _ in cands:
         e = edge_alignment(w.detach().float().cpu().numpy(), b, b != 0, vox)
@@ -4901,6 +4920,7 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
     )
     if (
         config.lpc_edge == "flipdrop"
+        and not agree
         and not lpa_decides
         and np.isfinite(scores[0])
         and scores[1] > scores[0]
@@ -4930,7 +4950,7 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
         # each other, wrong ones 15 mm or more apart, so the tolerance is not delicate
         # (same-contrast pairs, whose lpc fits can fail 5 mm apart, were settled above).
         gap = _corner_motion_mm(m1.cpu(), m3.cpu(), tuple(source.shape), vox)
-        if gap < _LPC_PAIR_AGREE_MM and np.isfinite(max(scores[0], scores[3])):
+        if gap < _LPC_PAIR_AGREE_MM and np.isfinite(max(scores[0], scores[-1])):
             scores[1] = -np.inf
             if verb >= 1:
                 print(f"  -cost auto: both lpc fits agree ({gap:.1f} mm apart); lpa set aside")
