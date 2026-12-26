@@ -102,7 +102,10 @@ class Grid:
         (a header-only perturbation: the data stay put, the header lies)."""
         import nibabel as nib
 
-        aff = np.asarray(self.affine if affine is None else affine, dtype=np.float64)
+        # As a NIfTI file stores it: 3e-6 mm of rounding turned a 1.6 mm fit into a 9 mm one
+        # (a 25% slab), so a case in memory and its -save_cases files were different cases.
+        aff = np.asarray(self.affine if affine is None else affine, dtype=np.float32)
+        aff = aff.astype(np.float64)
         hdr = nib.Nifti1Header()
         hdr.set_data_shape(self.shape[::-1])
         hdr.set_data_dtype(np.float32)
