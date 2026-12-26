@@ -63,6 +63,7 @@ class Worker:
     channel: socket.socket
     ready: bool = False
     client: socket.socket | None = None
+    leaving: bool = False  # runs a single-use job, and its replacement is not started yet
     idle_since: float = 0
     rss: int = 0
 
@@ -172,6 +173,7 @@ class Pool:
                     self.requests += 1
                     if not req["reuse"]:
                         self.single_use += 1
+                        w.leaving = True
                 except OSError:
                     self.remove(w, 1)
                 finally:
@@ -180,13 +182,19 @@ class Pool:
             elif len(self.workers) > 1 and now - w.idle_since >= _SPARE_SECONDS:
                 self.remove(w)
         busy = sum(w.client is not None for w in self.workers)
-        target = min(self.limit, max(1, busy + len(self.pending)))
+        # A single-use worker does not come back. Load its replacement while it works, or
+        # the next command waits for the imports (~1.2 s, longer than many whole jobs).
+        # Once per job: a spare that outlives _SPARE_SECONDS is dropped, not renewed.
+        ahead = int(any(w.leaving for w in self.workers))
+        target = min(self.limit, max(1, busy + len(self.pending) + ahead))
         while len(self.workers) < target and now >= self.retry_after:
             try:
                 self.spawn()
             except OSError:
                 self.backoff()
                 break
+        for w in self.workers:
+            w.leaving = False
 
     def backoff(self):
         # A failed expansion must not terminate unrelated running jobs or

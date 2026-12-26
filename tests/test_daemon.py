@@ -478,3 +478,81 @@ def test_bench_run_decides_cold_or_warm_whatever_the_shell_says(tmp_path, monkey
     assert not list(Path(runtime.name).glob("ffs_daemon/bench-*.sock"))  # the daemon was stopped
     runtime.cleanup()
     wl.close()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="only the macOS pool reuses workers")
+def test_reml_reuses_a_worker_and_leaves_nothing_behind(tmp_path: Path) -> None:
+    """A-B-A on one interpreter equals three cold runs.
+
+    B is what could leak into A: ``-afni_mode`` switches the likelihood for the rest of a
+    process. The last cold run shows A's data would notice.
+    """
+    rng = np.random.default_rng(3)
+    for name, shape in (("a", (8, 7, 5, 90)), ("b", (6, 9, 4, 70))):
+        _write_synth_4d(tmp_path / f"{name}.nii.gz", shape)
+        img = nib.load(str(tmp_path / f"{name}.nii.gz"))
+        noise = rng.normal(0, 20, shape)
+        for t in range(1, shape[3]):
+            noise[..., t] += 0.6 * noise[..., t - 1]
+        nib.save(
+            nib.Nifti1Image((img.get_fdata() + noise + 500).astype(np.float32), img.affine),
+            str(tmp_path / f"{name}.nii.gz"),
+        )
+    (tmp_path / "events.tsv").write_text(
+        "onset\tduration\ttrial_type\n" + "".join(f"{o}\t8\ttask\n" for o in range(4, 60, 20))
+    )
+
+    def reml(name: str, out: str, *extra: str, **env: str) -> tuple[list, dict[str, bytes]]:
+        folder = tmp_path / out
+        folder.mkdir()
+        argv = ["-input", f"../{name}.nii.gz", "-events", "../events.tsv", "-TR", "1"]
+        run = subprocess.run(
+            [_bin("ffs_reml"), *argv, "-Rbuck", "r.nii", "-Rvar", "v.nii", "-tout", *extra]
+            + ["-device", "cpu", "-verb", "0"],
+            cwd=folder, env=dict(os.environ, **env), capture_output=True, text=True, check=True,
+        )  # fmt: skip
+        lines = re.split(r"[\r\n]+", re.sub(r"[\d.]+s\)", "s)", run.stderr))
+        said = [
+            line for line in lines if not re.search(r"/s[],]", line)
+        ]  # not the progress bars' speeds
+        # every AFNI header gets a new random id, and the time of the run in its history
+        own = rb'self_idcode="[^"]*"|\w{3} \w{3} +\d+ [\d:]{8} \d{4}'
+        files = {p.name: re.sub(own, b"", p.read_bytes()) for p in folder.glob("*.nii")}
+        return said, files
+
+    cold = {"FFS_DAEMON": "0"}
+    a, b = reml("a", "a_cold", **cold), reml("b", "b_cold", "-afni_mode", **cold)
+    assert set(a[1]) == {"r.nii", "v.nii"}
+    assert reml("a", "a_afni", "-afni_mode", **cold)[1]["v.nii"] != a[1]["v.nii"]
+
+    folder = tempfile.mkdtemp(prefix="ffs_daemon_scoped_", dir="/tmp")
+    sock = os.path.join(folder, "daemon.sock")
+    start_background(sock, idle_timeout=60.0)
+    try:
+        warm = {"FFS_DAEMON": "1", "FFS_DAEMON_SOCK": sock}
+        assert reml("a", "a1", **warm) == a
+        assert reml("b", "b1", "-afni_mode", **warm) == b
+        assert reml("a", "a2", **warm) == a
+        status = query_daemon("status", sock)
+        assert (status["requests"], status["single_use"], status["recycled"]) == (3, 0, 0)
+    finally:
+        stop_daemon(sock)
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_worker_cleanup_ends_lanes_and_afni_mode(monkeypatch) -> None:
+    import threading
+
+    import torch
+
+    from fastfuncstuff import _daemon_worker, policy_linalg
+    from fastfuncstuff.glm import arma
+
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 2)
+    arma.set_afni_mode(True, corcut=0.01)
+    assert policy_linalg.map_lanes(lambda x: x + 1, [1, 2, 3]) == [2, 3, 4]
+    _daemon_worker._cleanup()
+    assert not [t for t in threading.enumerate() if t.name.startswith("ffs-linalg")]
+    assert (arma._REML_MODE.afni_faithful, arma._REML_MODE.corcut) == (False, 1e-4)
+    assert policy_linalg.map_lanes(lambda x: x + 1, [1, 2, 3]) == [2, 3, 4]
+    policy_linalg.close_lanes()

@@ -199,6 +199,16 @@ def _lane_pool(lanes: int) -> ThreadPoolExecutor:
         return _pool
 
 
+def close_lanes() -> None:
+    """End the lane threads. The next batch starts new ones."""
+    global _pool, _pool_key
+    with _pool_lock:
+        pool, key = _pool, _pool_key
+        _pool = _pool_key = None
+    if pool is not None and key is not None and key[0] == os.getpid():
+        pool.shutdown(wait=True)
+
+
 @contextmanager
 def _modes(inference: bool, grad: bool):
     with torch.inference_mode(inference), torch.enable_grad() if grad else torch.no_grad():
