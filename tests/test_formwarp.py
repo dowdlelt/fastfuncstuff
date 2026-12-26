@@ -7,16 +7,22 @@ and that ``-noXdis`` zeros the X displacement end to end.
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
+from torch.testing import assert_close
 
 from fastfuncstuff.processing.formwarp import (
     NO_X_DISP,
     NO_Z_DISP,
+    SynChannel,
     SynConfig,
     _apply_axis_flags,
     _convergence_value,
     _invert_displacement_field_pair_batched,
+    _local_cc_update,
+    _smooth_image,
+    _warp_level_from_full,
     formwarp,
     invert_displacement_field,
 )
@@ -803,6 +809,7 @@ def test_per_level_regularization_reaches_each_level():
         guard=None,
         recorder=None,
         full_images=None,
+        **_,
     ):
         seen.append((level_tag, config.update_var, config.total_var))
         return original(fixed, moving, weight, fields, n_iter, config, level_tag, guard)
@@ -1164,13 +1171,13 @@ def test_local_cc_update_is_ants_centre_window_derivative():
         out = []
         for ax, idx in ((2, i), (1, j), (0, k)):
             n = v.shape[ax]
-            if idx in (0, n - 1):
+            if idx == n - 1:  # ITK's image extent is open at the top, closed at the bottom
                 out.append(0.0)
                 continue
             sl_hi = [k, j, i]
             sl_lo = [k, j, i]
             sl_hi[ax] += 1
-            sl_lo[ax] -= 1
+            sl_lo[ax] = max(idx - 1, 0)
             out.append(0.5 * (v[tuple(sl_hi)] - v[tuple(sl_lo)]))
         return out
 
@@ -1260,9 +1267,19 @@ def test_itk_convergence_rule_reproduces_values_ants_logged():
              -0.9737197689329, -0.9750670069224, -0.9761224189108, -0.9770690239435,
              -0.9779700489066, -0.9787069160454, -0.9788276503336]  # fmt: skip
     assert _convergence_value_itk(costs[:9], 10) == float("inf")
-    # Measured agreement ~0.1-0.4%; a least-squares line would be off by 57%.
-    assert _convergence_value_itk(costs[:10], 10) == pytest.approx(3.319450560794e-03, rel=5e-3)
-    assert _convergence_value_itk(costs[:15], 10) == pytest.approx(5.469584820331e-04, rel=5e-3)
+    # A least-squares line would be off by 57%.
+    assert _convergence_value_itk(costs[:10], 10) == pytest.approx(3.319450560794e-03, rel=1e-5)
+    assert _convergence_value_itk(costs[:15], 10) == pytest.approx(5.469584820331e-04, rel=1e-5)
+
+
+def test_itk_convergence_value_of_a_flat_level_is_not_zero():
+    """ITK's last point sits 1e-4 inside its interval, so even a constant profile has a
+    slope: 3.2e-5 over the step number. At the usual 1e-6 threshold that alone keeps a
+    level going past step 30, and leaving it out stopped ours up to 10 steps early."""
+    from fastfuncstuff.processing.formwarp import _convergence_value_itk
+
+    for n in (20, 54):
+        assert _convergence_value_itk([-0.9915] * n, 10) * n == pytest.approx(3.18e-5, rel=5e-3)
 
 
 def test_itk_pyramid_grid_is_centred_at_spacing_f_and_fields_rescale():
@@ -1276,14 +1293,18 @@ def test_itk_pyramid_grid_is_centred_at_spacing_f_and_fields_rescale():
     zz, yy, xx = torch.meshgrid(
         *(torch.arange(n, dtype=torch.float32) for n in full), indexing="ij"
     )
-    lvl = _itk_to_level(xx, 4)
-    assert tuple(lvl.shape) == _itk_level_shape(full, 4) == (4, 5, 3)
+    lvl = _itk_to_level(xx, (4, 4, 4))
+    assert tuple(lvl.shape) == _itk_level_shape(full, (4, 4, 4)) == (4, 5, 3)
     # Centred, 4 voxels apart: x = 6 + 4 * (i - 1) for nx 13 -> 3 samples.
     torch.testing.assert_close(lvl[0, 0], torch.tensor([2.0, 6.0, 10.0]))
     # A uniform shift of 1 level-4 voxel is 4 full voxels, and 2 at level 2.
-    one = tuple(torch.ones(_itk_level_shape(full, 4)) for _ in range(3))
-    assert torch.allclose(_itk_field_between(one, 4, 1, full)[0], torch.full(full, 4.0))
-    assert torch.allclose(_itk_field_between(one, 4, 2, full)[1], torch.full((8, 11, 6), 2.0))
+    one = tuple(torch.ones(_itk_level_shape(full, (4, 4, 4))) for _ in range(3))
+    assert torch.allclose(
+        _itk_field_between(one, (4, 4, 4), (1, 1, 1), full)[0], torch.full(full, 4.0)
+    )
+    assert torch.allclose(
+        _itk_field_between(one, (4, 4, 4), (2, 2, 2), full)[1], torch.full((8, 11, 6), 2.0)
+    )
 
 
 def test_discrete_gaussian_is_itks_gaussian_operator():
@@ -1306,12 +1327,12 @@ def test_full_resolution_level_sampling_matches_the_shrunk_image_at_identity():
 
     g = torch.Generator().manual_seed(2)
     full = torch.rand(17, 22, 13, generator=g)
-    lvl = _itk_to_level(full, 4)
+    lvl = _itk_to_level(full, (4, 4, 4))
     zero = torch.zeros_like(lvl)
-    torch.testing.assert_close(_warp_level_from_full(full, zero, zero, zero, 4), lvl)
+    torch.testing.assert_close(_warp_level_from_full(full, zero, zero, zero, (4, 4, 4)), lvl)
     # A one-level-voxel shift in x reads the full image four voxels along.
     one = torch.ones_like(lvl)
-    shifted = _warp_level_from_full(full, one, zero, zero, 4)
+    shifted = _warp_level_from_full(full, one, zero, zero, (4, 4, 4))
     torch.testing.assert_close(shifted[..., :-1], lvl[..., 1:])
 
 
@@ -1354,3 +1375,454 @@ def test_local_cc_update_stays_bounded_on_flat_bright_patches():
     cost_cpu, uf_cpu, um_cpu = _local_cc_update(f, m, w, radius=4)
     assert -1.01 <= float(cost_cpu) <= 0.0
     assert all(torch.isfinite(u).all() for u in (*uf_cpu, *um_cpu))
+
+
+def test_recursive_gaussian_is_itks_filter_and_not_a_gaussian():
+    """Against SimpleITK 2.5.2's RecursiveGaussianImageFilter on an impulse (float32)."""
+    from fastfuncstuff.processing.formwarp import _recursive_gaussian_kernel, _smooth_image
+
+    itk = {
+        1.0: [0.400101, 0.2426204, 0.05411057, 0.004285851, -0.0001952958, -0.0005836652],
+        2.0: [0.2000397, 0.1765549, 0.1213037, 0.06494286, 0.02705382, 0.008695136],
+        3.0: [0.1333608, 0.1261591, 0.1067959, 0.08086973, 0.05481479, 0.03325951],
+    }
+    for sigma, want in itk.items():
+        k = _recursive_gaussian_kernel(sigma, torch.device("cpu"), torch.float64)
+        mid = k.numel() // 2
+        assert_close(k[mid : mid + 6], torch.tensor(want, dtype=torch.float64), rtol=0, atol=1e-7)
+        assert_close(k, k.flip(0))
+    # the edge value goes on for ever: a constant stays constant
+    flat = torch.full((9, 11, 30), 3.0)
+    assert_close(_smooth_image(flat, 2.0, "recursive"), flat, rtol=1e-6, atol=0)
+
+
+def test_itk_inversion_does_not_stop_on_the_step_limit():
+    """SyN's step is capped at 0.1 voxel, the inverter's own tolerance, so the first
+    inversion begins exactly on it. ANTs takes the second sweep."""
+    from fastfuncstuff.processing.formwarp import _invert_field_itk
+
+    shape = (12, 12, 12)
+    d = tuple(torch.zeros(shape) for _ in range(3))
+    d[0][3:9, 3:9, 3:9] = 0.1
+    e = _invert_field_itk(d, None)
+    # one sweep: 0.75 of an update capped at 0.75 of the largest, -0.05625; the second adds
+    # half of one capped at half of what is left
+    assert float(e[0][6, 6, 6]) == pytest.approx(-0.0671875, rel=1e-5)
+
+
+@pytest.mark.parametrize("metric", ["mse", "mi"])
+def test_ants_force_is_the_slope_of_the_metric_in_the_moving_voxel(metric):
+    """ITK's dense derivative, before the image gradient: minus d(cost)/d(m_i), up to the
+    1/N that mean squares leaves out."""
+    from fastfuncstuff.processing.ants_metrics import _force
+
+    g = torch.Generator().manual_seed(1)
+    f = torch.rand((6, 7, 8), generator=g, dtype=torch.float64)
+    m = (0.7 * f + 0.3 * torch.rand((6, 7, 8), generator=g, dtype=torch.float64)) ** 2
+    inside = torch.ones_like(f)
+    value, coef = _force(f, m, inside, metric, 16)
+    h = 1e-6
+    lo, hi = m.min(), m.max()
+    # voxels that do not set the histogram's range, and sit clear of a bin edge
+    picks = [i for i in range(0, m.numel(), 23) if lo < m.view(-1)[i] < hi]
+    for i in picks:
+        up, dn = m.clone(), m.clone()
+        up.view(-1)[i] += h
+        dn.view(-1)[i] -= h
+        slope = (_force(f, up, inside, metric, 16)[0] - _force(f, dn, inside, metric, 16)[0]) / (
+            2 * h
+        )
+        scale = f.numel() if metric == "mse" else 1
+        assert float(coef.view(-1)[i]) == pytest.approx(-float(slope) * scale, rel=1e-4, abs=1e-9)
+    # identical images: mean squares is at its minimum, mutual information at its best
+    best, _ = _force(f, f, inside, metric, 16)
+    assert float(best) < float(value)
+
+
+def test_demons_force_uses_the_fixed_gradient_and_ignores_tiny_differences():
+    from fastfuncstuff.processing.ants_metrics import ants_update
+    from fastfuncstuff.processing.formwarp import _itk_gradient
+
+    f = torch.linspace(0, 1, 10)[None, None].expand(8, 9, 10).clone()
+    m = f + 0.05
+    m[:, :, 6:] = f[:, :, 6:] + 0.0005
+    _, _, um = ants_update(f, m, torch.ones_like(f), "demons", _itk_gradient)
+    diff, grad = -0.05, 1 / 9
+    assert float(um[0][4, 4, 3]) == pytest.approx(diff * grad / (diff**2 + grad**2), rel=1e-4)
+    assert float(um[0][4, 4, 7].abs()) == 0.0
+
+
+def test_several_metrics_share_the_force_and_the_first_one_decides():
+    from fastfuncstuff.processing.ants_metrics import combine_updates
+
+    g = torch.Generator().manual_seed(2)
+    u = [tuple(torch.randn((5, 5, 5), generator=g) for _ in range(3)) for _ in range(4)]
+    a = (torch.tensor(-0.9), u[0], u[1])
+    # the same direction in other units adds nothing: only the size differs
+    b = (torch.tensor(7.0), tuple(100 * c for c in u[0]), tuple(100 * c for c in u[1]))
+    cost, uf, um = combine_updates([a, b], [1.0, 1.0])
+    assert float(cost) == pytest.approx(-0.9)
+    for got, want in ((uf, u[0]), (um, u[1])):
+        cos = sum((x * y).sum() for x, y in zip(got, want, strict=True))
+        cos = cos / (sum((x**2).sum() for x in got) * sum((x**2).sum() for x in want)).sqrt()
+        assert float(cos) == pytest.approx(1.0, abs=1e-6)
+    # weights are shares: (3, 1) and (0.75, 0.25) are one setting
+    c = (torch.tensor(0.0), u[2], u[3])
+    for x, y in zip(
+        combine_updates([a, c], [3.0, 1.0])[1],
+        combine_updates([a, c], [0.75, 0.25])[1],
+        strict=True,
+    ):
+        assert_close(x, y)
+
+
+def test_histogram_matching_is_itks_filter():
+    """Against SimpleITK's HistogramMatchingImageFilter (256 levels, 12 points, at mean)."""
+    import numpy as np
+
+    from fastfuncstuff.processing.ants_metrics import _match_histogram
+
+    x = np.linspace(0, 1, 6 * 7 * 8).reshape(6, 7, 8)
+    src = (x**2 + 0.05 * np.random.default_rng(3).random(x.shape)).astype(np.float32)
+    ref = (np.sqrt(x) * 3 + 1).astype(np.float32)
+    want = [1.003617, 1.256536, 1.268973, 1.706972, 2.171899, 2.964546, 3.23209, 3.537379,
+            3.78246, 4.0]  # fmt: skip
+    got = _match_histogram(torch.from_numpy(src), torch.from_numpy(ref)).reshape(-1)[::37]
+    assert_close(got, torch.tensor(want), rtol=1e-5, atol=1e-5)
+
+
+def test_ants_metrics_recover_a_shift_and_axis_weights_hold_an_axis():
+    fixed, moving = _blobs(24, 28, 30), _blobs(24, 28, 30, shift=(2.5, -1.5, 1.0))
+    for metric in ("mse", "mi", "demons"):
+        cfg = SynConfig(metric=metric, shrink_factors=(2, 1), smoothing_sigmas=(1.0, 0.0),
+                        iterations=(60, 30), verb=0)  # fmt: skip
+        res = formwarp(fixed, moving, config=cfg, device=torch.device("cpu"))
+        before = float(((moving - fixed) ** 2).mean())
+        assert float(((res.warped - fixed) ** 2).mean()) < 0.25 * before, metric
+    cfg = SynConfig(axis_weight=(0.0, 1.0, 1.0), shrink_factors=(2,), smoothing_sigmas=(1.0,),
+                    iterations=(10,), verb=0)  # fmt: skip
+    res = formwarp(fixed, moving, config=cfg, device=torch.device("cpu"))
+    assert float(res.fwd[0].abs().max()) == 0.0
+    assert float(res.fwd[1].abs().max()) > 0.0
+
+
+def test_a_second_identical_pair_changes_nothing():
+    fixed, moving = _blobs(24, 28, 30), _blobs(24, 28, 30, shift=(2.5, -1.5, 1.0))
+    cfg = SynConfig(shrink_factors=(2,), smoothing_sigmas=(1.0,), iterations=(8,), verb=0)
+    one = formwarp(fixed, moving, config=cfg, device=torch.device("cpu"))
+    two = formwarp(fixed, moving, config=cfg, device=torch.device("cpu"),
+                   channels=[SynChannel(fixed, moving, weight=2.0)])  # fmt: skip
+    for a, b in zip(one.fwd, two.fwd, strict=True):
+        assert_close(a, b, rtol=0, atol=1e-4)
+
+
+def test_axis_factors_are_ants_shrink_factors_per_dimension():
+    """Each level goes towards cubic: the finest axis takes the factor, the rest what lands
+    nearest that size, the smaller of two equals."""
+    from fastfuncstuff.processing.formwarp import _axis_factors
+
+    assert _axis_factors(4, None) == (4, 4, 4)
+    assert _axis_factors(4, (2.0, 2.0, 5.0)) == (2, 4, 4)  # (z, y, x): 10 is nearer 8 than 5
+    assert _axis_factors(3, (1.0, 2.0, 1.0)) == (3, 1, 3)  # y: 2 and 4 are equally near 3
+    assert _axis_factors(1, (1.0, 3.0, 1.0)) == (1, 1, 1)
+
+
+def test_uneven_voxels_pull_per_mm_not_per_voxel():
+    """The force is a gradient per mm turned into voxels of the level, so an axis three
+    times as long gets a ninth of the pull for the same voxel gradient."""
+    fixed, moving = _blobs(24, 28, 30), _blobs(24, 28, 30, shift=(1.5, 0.0, 1.5))
+    cfg = SynConfig(metric="mse", shrink_factors=(1,), smoothing_sigmas=(0.0,), iterations=(1,),
+                    update_var=0.0, metric_gradient="local", verb=0)  # fmt: skip
+    cube, tall = (
+        formwarp(fixed, moving, config=cfg, device=DEVICE, spacing=s).moving_to_mid
+        for s in ((2.0, 2.0, 2.0), (2.0, 2.0, 6.0))
+    )
+    at = tuple(int(i) for i in torch.nonzero(cube[0].abs() == cube[0].abs().max())[0])
+    ratio = (tall[2][at] / tall[0][at]) / (cube[2][at] / cube[0][at])
+    assert float(ratio) == pytest.approx(1 / 9, rel=2e-2)  # the inversion bends it 0.6%
+
+
+def test_a_metric_mask_moves_with_its_image():
+    """The part of the moving image outside its mask stays out of the fit wherever the warp
+    has taken it, so what it holds cannot change the answer."""
+    from fastfuncstuff.processing.formwarp import _warp_mask
+
+    mask = torch.zeros(12, 12, 12)
+    mask[:, :, 6:] = 1.0
+    shape = (6, 6, 6)
+    still = tuple(torch.zeros(shape) for _ in range(3))
+    moved = (torch.full(shape, 1.0), torch.zeros(shape), torch.zeros(shape))  # 2 voxels in x
+    assert _warp_mask(mask, still, (2, 2, 2))[3, 3].tolist() == [False] * 3 + [True] * 3
+    # and beyond the last voxel there is nothing
+    assert _warp_mask(mask, moved, (2, 2, 2))[3, 3].tolist() == [False] * 2 + [True] * 3 + [False]
+
+    fixed, moving = _blobs(24, 28, 30), _blobs(24, 28, 30, shift=(1.5, -1.0, 1.0))
+    keep = torch.ones(24, 28, 30)
+    keep[:, :, 24:] = 0.0
+    spoiled = moving.clone()
+    spoiled[:, :, 26:] += 0.7 * torch.rand(24, 28, 4, generator=torch.Generator().manual_seed(0))
+    cfg = SynConfig(metric="mse", shrink_factors=(1,), smoothing_sigmas=(0.0,), iterations=(8,),
+                    verb=0)  # fmt: skip
+    a, b = (
+        formwarp(fixed, v / v.max(), config=cfg, device=DEVICE, moving_mask=keep).fwd[0]
+        for v in (moving, torch.minimum(spoiled, moving.max()))
+    )
+    assert float(a.abs().max()) > 0.3
+    assert_close(a, b, rtol=0, atol=1e-5)
+
+
+def test_a_level_with_no_iterations_is_passed_through():
+    """ANTs' quick recipe ends in x0: the warp of the level above, on the full grid."""
+    fixed, moving = _blobs(24, 28, 30), _blobs(24, 28, 30, shift=(2.0, 0.0, 0.0))
+    kw = {"smoothing_sigmas": (1.0, 0.0), "shrink_factors": (2, 1), "verb": 0}
+    res = formwarp(fixed, moving, config=SynConfig(iterations=(15, 0), **kw), device=DEVICE)
+    assert float(((res.warped - fixed) ** 2).mean()) < 0.5 * float(((moving - fixed) ** 2).mean())
+    assert [s.iters_run for s in res.levels] == [15, 0]
+
+
+def test_style_ants_leaves_out_what_ants_does_not_have(tmp_path, monkeypatch):
+    """Same engine, but the field-of-view protection belongs to our own style."""
+    import nibabel as nib
+    import numpy as np
+
+    from fastfuncstuff.cli import formwarp as cli
+
+    seen = {}
+
+    def spy(*_, **kw):
+        seen[style] = kw["moving_cover"] is not None
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "formwarp", spy)
+    fixed, moving = _blobs(24, 28, 30) + 0.2, _blobs(24, 28, 30) + 0.2
+    moving[:5] = 0.0  # slices the source never acquired
+    for name, v in (("base", fixed), ("src", moving)):
+        nib.save(nib.Nifti1Image(v.permute(2, 1, 0).numpy(), np.eye(4)), tmp_path / f"{name}.nii")
+    for style in ("ffs", "ants"):
+        with pytest.raises(KeyboardInterrupt):
+            cli.main(["-base", str(tmp_path / "base.nii"), "-source", str(tmp_path / "src.nii"),
+                      "-prefix", str(tmp_path / "o"), "-style", style, "-device", "cpu"])  # fmt: skip
+    assert seen == {"ffs": True, "ants": False}
+
+
+def test_the_compiled_level_warp_is_grid_samples():
+    """Uneven factors, an axis of one voxel, and points past the edge."""
+    g = torch.Generator().manual_seed(1)
+    for full, level, factors in (
+        ((13, 16, 18), (6, 4, 9), (2, 4, 2)),
+        ((1, 16, 18), (1, 8, 6), (1, 2, 3)),
+    ):
+        img = torch.rand(full, generator=g, dtype=torch.float64)
+        d = [3.0 * torch.randn(level, generator=g, dtype=torch.float64) for _ in range(3)]
+        slow = _warp_level_from_full(img, *(c.clone().requires_grad_() for c in d), factors)
+        fast = _warp_level_from_full(img, *d, factors)
+        assert float((slow == 0).double().mean()) > 0.01  # some did leave the image
+        assert_close(fast, slow.detach(), rtol=0, atol=1e-12)
+
+
+def test_mutual_information_is_the_same_compiled_and_scattered():
+    """The CPU runs a compiled kernel and a GPU tensor operations; both are run here on
+    images that are mostly background, with part of them masked off."""
+    from fastfuncstuff.processing.ants_metrics import _mattes_by_scatter
+    from fastfuncstuff.processing.numba_kernels import mattes_force_cpu, mattes_histogram_cpu
+
+    g = torch.Generator().manual_seed(2)
+    f = (torch.rand(9, 10, 11, generator=g, dtype=torch.float64) - 0.6).clamp(min=0) / 0.4
+    m = (0.7 * f + 0.3 * torch.rand(9, 10, 11, generator=g, dtype=torch.float64)) * (f > 0)
+    inside = (torch.rand(9, 10, 11, generator=g) > 0.2).double()
+    scale = (0.0, 1.0 / 28, 0.0, 1.0 / 28)
+    joint = mattes_histogram_cpu(f, m, inside, scale, 32)
+    other, force = _mattes_by_scatter(f, m, inside, scale, 32)
+    assert_close(joint, other, rtol=0, atol=1e-10)
+    assert float(joint.sum()) == pytest.approx(float(inside.sum()))
+    table = torch.rand(32, 32, generator=g, dtype=torch.float64)
+    assert_close(mattes_force_cpu(f, m, inside, scale, table), force(table), rtol=0, atol=1e-12)
+
+
+def test_an_image_ends_half_a_voxel_past_its_last_one():
+    """ITK's rule, on the compiled path and the differentiable one."""
+    ramp = torch.arange(1.0, 7.0).view(1, 1, 6).expand(4, 5, 6).contiguous()
+    zero = torch.zeros(4, 5, 6)
+    for step, want in ((-0.3, 1.0), (-0.7, 0.0), (0.5, 1.5), (5.3, 6.0), (5.6, 0.0)):
+        for leaf in (False, True):
+            xd = torch.full((4, 5, 6), step).requires_grad_(leaf)
+            got = _warp_level_from_full(ramp, xd, zero, zero, (1, 1, 1)).detach()
+            assert float(got[1, 1, 0]) == pytest.approx(want), (step, leaf)
+
+
+def test_b_spline_smoothing_recovers_a_shift():
+    fixed, moving = _blobs(24, 28, 30), _blobs(24, 28, 30, shift=(1.5, -1.0, 1.0))
+    before = float(((moving - fixed) ** 2).mean())
+    for knots in (6.0, (6, 6, 6)):  # coarser, and the edges hold every control point
+        cfg = SynConfig(metric="cc", shrink_factors=(2, 1), smoothing_sigmas=(1.0, 0.0),
+                        iterations=(25, 15), update_knots=knots, verb=0)  # fmt: skip
+        res = formwarp(fixed, moving, config=cfg, device=DEVICE)
+        assert float(((res.warped - fixed) ** 2).mean()) < 0.1 * before
+    with pytest.raises(ValueError, match="compose"):
+        cfg.update_rule = "additive"
+        formwarp(fixed, moving, config=cfg, device=DEVICE)
+
+
+def test_knots_on_the_command_line():
+    from fastfuncstuff.cli.formwarp import _knots
+
+    assert _knots("26mm", (2.0, 2.0, 2.0)) == 13.0
+    assert _knots("13", (2.0, 2.0, 2.0)) == _knots("13vox", (2.0, 2.0, 2.0)) == 13.0
+    assert _knots("7x8x7", None) == (7, 8, 7)
+    with pytest.raises(ValueError, match="lattice"):
+        _knots("7x8", None)
+
+
+def _turned(x_deg, z_deg):
+    a, b = np.deg2rad(x_deg), np.deg2rad(z_deg)
+    rx = np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
+    rz = np.array([[np.cos(b), -np.sin(b), 0], [np.sin(b), np.cos(b), 0], [0, 0, 1]])
+    return rx @ rz
+
+
+SAGITTAL = np.array([[0.0, 0, -1], [1, 0, 0], [0, -1, 0]])
+
+
+def test_only_a_grid_itk_sees_askew_counts_as_tilted():
+    from fastfuncstuff.processing.formwarp import _tilt
+
+    straight = np.diag([-1.0, 1, 1])
+    assert _tilt(None, (1, 1, 5)) is None
+    assert _tilt(straight, (2, 2, 5)) is None
+    assert _tilt(SAGITTAL, None) is None and _tilt(SAGITTAL, (1, 1, 1)) is None
+    assert _tilt(SAGITTAL, (1, 1, 1.2)) is not None  # the sizes go with the wrong axes
+    assert _tilt(_turned(20, 0), None) is not None
+
+
+def test_itk_measures_a_tilted_vector_by_the_wrong_sizes():
+    """One voxel along i of a sagittal 1 x 1 x 5 mm grid is 1 mm along the scanner's y,
+    which ITK divides by the size of axis j; one along k is 5 mm of x, over that of i."""
+    from fastfuncstuff.processing.formwarp import _peak_length, _ruler, _tilt
+
+    def length(xyz, axes, sizes):
+        d = tuple(torch.full((3, 3, 3), float(c)) for c in xyz)
+        return _peak_length(d, _ruler(_tilt(axes, sizes)))
+
+    assert length((1, 0, 0), SAGITTAL, (1, 1, 5)) == pytest.approx(1.0)
+    assert length((0, 0, 1), SAGITTAL, (1, 1, 5)) == pytest.approx(5.0)
+    assert length((0, 1, 0), SAGITTAL, (1, 1, 5)) == pytest.approx(0.2)
+    # cubic voxels: a length is a length, however the head lies
+    assert length((1, 2, 2), _turned(33, 12), (2, 2, 2)) == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize("sizes", [(1.0, 1.0, 1.0), (2.0, 2.0, 2.4), (1.0, 1.0, 5.0)])
+def test_tilted_gradient_routes_agree_and_keep_a_slope(sizes, monkeypatch):
+    """The compiled one once raced between threads, differently on every call."""
+    from fastfuncstuff.processing.formwarp import _tilt, _tilted_gradient
+
+    tilt = _tilt(_turned(35, 4), sizes)
+    vol = torch.randn(17, 18, 19, generator=torch.Generator().manual_seed(8), dtype=torch.float64)
+    got = [torch.stack(_tilted_gradient(vol, tilt)) for _ in range(5)]
+    z, y, x = torch.meshgrid(*(torch.arange(n).double() for n in vol.shape), indexing="ij")
+    ramp = torch.stack(_tilted_gradient(3 * x - 2 * y + z, tilt))[:, 4:-4, 4:-4, 4:-4]
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    want = torch.stack(_tilted_gradient(vol, tilt))
+    for g in got:
+        torch.testing.assert_close(g, want, atol=1e-10, rtol=0)
+    slope = torch.tensor([3.0, -2.0, 1.0], dtype=torch.float64).view(3, 1, 1, 1)
+    torch.testing.assert_close(ramp, slope.expand_as(ramp), atol=1e-10, rtol=0)
+
+
+def test_axis_weights_follow_the_scanner_with_its_axes():
+    """ANTs' -g: on a sagittal scan the scanner's x runs along k."""
+    from fastfuncstuff.processing.formwarp import _weigh_axes
+
+    u = tuple(torch.full((2, 2, 2), float(v)) for v in (1, 2, 3))
+    assert [float(c[0, 0, 0]) for c in _weigh_axes(u, (0.5, 1, 1), None, None)] == [0.5, 2, 3]
+    got = _weigh_axes(u, (0.5, 1, 1), SAGITTAL, (1.0, 1.0, 5.0))
+    assert [float(c[0, 0, 0]) for c in got] == pytest.approx([1, 2, 1.5])
+
+
+@pytest.mark.parametrize("metric", ["cc", "mse"])
+def test_a_tilted_grid_recovers_the_shift_and_a_straight_one_is_untouched(metric):
+    fixed, moving = _blobs(24, 28, 30), _blobs(24, 28, 30, shift=(1.5, -1.0, 1.0))
+    cfg = SynConfig(metric=metric, shrink_factors=(2, 1), smoothing_sigmas=(1.0, 0.0),
+                    iterations=(20, 15), verb=0)  # fmt: skip
+    sizes = (2.0, 2.0, 2.4)
+    plain = formwarp(fixed, moving, config=cfg, device=DEVICE, spacing=sizes).warped
+    same = formwarp(fixed, moving, config=cfg, device=DEVICE, spacing=sizes, axes=np.eye(3)).warped
+    torch.testing.assert_close(same, plain, rtol=0, atol=0)
+    axes = _turned(30, 5)
+    tilted = formwarp(fixed, moving, config=cfg, device=DEVICE, spacing=sizes, axes=axes).warped
+    before = float(((moving - fixed) ** 2).mean())
+    assert float(((tilted - fixed) ** 2).mean()) < 0.1 * before
+    assert float((tilted - plain).abs().max()) > 1e-4
+
+
+@pytest.mark.parametrize("radius", [2, 4])
+def test_a_window_with_nothing_in_one_image_pulls_on_neither(radius):
+    # ANTs calls a window flat under 2e-16. Window sums kept by adding a voxel and taking
+    # one off carry the bright side's rounding (1e-14) into the empty one, which then pulled.
+    g = torch.Generator().manual_seed(5)
+    f, m = (torch.rand(20, 24, 40, generator=g, dtype=torch.float64) ** 4 for _ in range(2))
+    f[..., 14:] = 0.0
+    empty = 14 + radius
+    _, uf, um = _local_cc_update(f, m, torch.ones_like(f), radius)
+    for part in (*uf, *um):
+        assert part[..., empty:].abs().max() == 0.0
+    assert max(float(v[..., :14].abs().max()) for v in um) > 1e-3
+
+
+def test_a_faint_force_still_takes_the_full_step():
+    # A step is the force over its own peak, however small that is. One hot voxel leaves the
+    # rest of the image at a thousandth of full scale, and a 1e-6 floor under the peak then
+    # all but stopped the fit (and shortened BSplineSyN's later steps on ordinary images).
+    fixed, moving = _blobs(20, 22, 24), _blobs(20, 22, 24, shift=(0.0, 1.0, 1.5))
+    cfg = SynConfig(
+        metric="mse", shrink_factors=(1,), smoothing_sigmas=(0.0,), iterations=(6,), verb=0
+    )
+
+    def moved(hot: float) -> float:
+        for v in (fixed, moving):
+            v[0, 0, 0] = hot
+        fit = formwarp(fixed, moving, config=cfg, device=torch.device("cpu"))
+        return float(torch.stack(fit.fwd).abs().max())
+
+    assert moved(2000.0) > 0.9 * moved(1.0) > 0.3
+
+
+def _brain_with_ringing():
+    """A blob in an empty background, and the same moved, dipping below zero at its rim as
+    a sharp interpolation leaves it."""
+    n, g = 40, torch.Generator().manual_seed(5)
+    zz, yy, xx = torch.meshgrid(*[torch.arange(float(n))] * 3, indexing="ij")
+    texture = _smooth_image(torch.randn(n, n, n, generator=g), 1.5)
+
+    def brain(shift):
+        r = ((xx - 20 - shift) ** 2 + (yy - 20) ** 2 + (zz - 20) ** 2).sqrt()
+        v = (r < 10) * (100 + 400 * torch.roll(texture, round(shift), 2))
+        return v - 6.0 * ((r >= 10) & (r < 11))
+
+    return brain(0).clamp(min=0), brain(1)
+
+
+def test_ringing_below_zero_does_not_make_the_background_uneven(monkeypatch):
+    # Scaled to [0, 1] an empty background was 0.03, which float32 cannot resample to the
+    # flatness ANTs tests for: GPUs were 0.3 mm from ANTs on wsinc5-aligned sources.
+    # Plain torch in float32 is what CUDA runs.
+    f, m = _brain_with_ringing()
+    config = SynConfig(
+        shrink_factors=(2,), smoothing_sigmas=(1.0,), iterations=(6,), cc_radius=2, verb=0
+    )
+    compiled = formwarp(f, m, config=config, device=torch.device("cpu"))
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    plain = formwarp(f, m, config=config, device=torch.device("cpu"))
+    costs = [torch.tensor(r.levels[0].cost_trace) for r in (compiled, plain)]
+    assert_close(costs[1], costs[0], rtol=1e-5, atol=0)
+    assert_close(torch.stack(plain.fwd), torch.stack(compiled.fwd), rtol=0, atol=1e-3)
+
+
+@pytest.mark.parametrize("plain", [False, True])
+def test_an_offset_image_keeps_its_offset_outside_too(plain, monkeypatch):
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: plain)
+    v = _smooth_image(torch.rand(12, 14, 16, generator=torch.Generator().manual_seed(0)), 1.0)
+    away = tuple(torch.full((6, 7, 8), s) for s in (3.0, -2.0, 0.4))  # some points leave the grid
+    want = _warp_level_from_full(v, *away, (2, 2, 2))
+    assert (want == 0).any() and (want > 0).any()
+    got = _warp_level_from_full(v - 0.25, *away, (2, 2, 2), -0.25)
+    assert_close(got, want - 0.25, rtol=0, atol=1e-6)

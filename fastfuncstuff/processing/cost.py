@@ -399,6 +399,16 @@ def _conv1d_along_axis(vol: Tensor, kernel: Tensor, axis: int, n_groups: int) ->
         out = torch.matmul(padded.unfold(2, kernel.shape[0], 1), kernel)
         return out.movedim(2, axis) if axis != 2 else out
 
+    if (
+        vol.device.type == "mps"
+        and vol.dtype == torch.float32
+        and not torch.compiler.is_compiling()
+        and not (torch.is_grad_enabled() and (vol.requires_grad or kernel.requires_grad))
+    ):
+        from ..metal_kernels import blur_metal
+
+        return blur_metal(vol, kernel, axis)
+
     if vol.device.type == "mps":
         # Metal's 3-D conv with 1-D kernels (1x1xK / 1xKx1 / Kx1x1) is ~14x slower
         # than 1-D conv1d (104.9 ms vs 7.6 ms on 3x179x210x179, torch 2.14 M4 Max),

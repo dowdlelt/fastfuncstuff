@@ -76,9 +76,11 @@ FFS_ARMS = {
 }
 
 # antsRegistrationSyN.sh's nonlinear stage without its 8x level: an EPI grid is 30-70 slices,
-# and 8x leaves 4 of them. formwarp gets the same settings, flag for flag.
+# and 8x leaves 4 of them. formwarp gets the same settings, flag for flag, in its own style:
+# "-style ants" is ANTs' engine without our handling of a clipped field of view, and an EPI
+# run moved onto another nearly always has one.
 ANTS_SYN = ["-t", "SyN[0.1,3,0]", "-c", "[70x50x20,1e-6,10]", "-f", "4x2x1", "-s", "2x1x0vox"]
-FORMWARP_SYN = ["-style", "ants", "-grad_step", "0.1", "-update_var", "3", "-total_var", "0",
+FORMWARP_SYN = ["-style", "ffs", "-grad_step", "0.1", "-update_var", "3", "-total_var", "0",
                 "-metric", "cc", "-cc_radius", "4", "-shrink", "4x2x1", "-smooth", "2x1x0",
                 "-iters", "70x50x20", "-conv_thresh", "1e-6", "-conv_window", "10"]  # fmt: skip
 # No blur: 3dQwarp clips its cost at r = 0.99933 (thd_incorrelate.c MYatanh) and stops there,

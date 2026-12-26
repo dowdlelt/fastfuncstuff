@@ -17,7 +17,7 @@ import time
 
 import torch
 
-from fastfuncstuff.cli_help import OMOMS_HELP, FfsArgumentParser, FfsHelpFormatter
+from fastfuncstuff.cli_help import KERNEL_HELP, FfsArgumentParser, FfsHelpFormatter
 from fastfuncstuff.cli_utils import (
     add_batch_args,
     add_device_arg,
@@ -30,12 +30,14 @@ from fastfuncstuff.cli_utils import (
     setup_device,
     spinner,
 )
+from fastfuncstuff.processing.interp import LABEL
 from fastfuncstuff.processing.io import derive_prefixed_output_path
 from fastfuncstuff.processing.nwarpforge import (
     derive_phase_output_path,
     nwarpforge,
     parse_nwarp_string,
 )
+from fastfuncstuff.processing.prefiltered_interp import TAPS
 from fastfuncstuff.surface.ribbon_args import add_depth_args, depth_requested
 from fastfuncstuff.utils import REGISTRATION_TF32
 
@@ -425,12 +427,14 @@ Examples:
             "quintic",
             "heptic",
             "wsinc5",
-            "omoms3",
-            "omoms5",
+            *TAPS,
+            LABEL,
         ],
         default="wsinc5",
-        help="Final interpolation for source data (default: wsinc5). Use NN for "
-        "atlas/label data (only mode that preserves integer labels). " + OMOMS_HELP,
+        help="Final interpolation for source data (default: wsinc5). An atlas needs one of "
+        "the two that never make up a label: NN takes the closest voxel, label the label "
+        "with the largest share of the eight around the point (antsApplyTransforms' "
+        "GenericLabel), which leaves smoother borders. " + KERNEL_HELP,
     )
     interp_group.add_argument(
         "-ainterp",

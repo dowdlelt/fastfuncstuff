@@ -32,6 +32,7 @@ from tqdm import tqdm
 from ..utils import full_fp32_matmul, get_device
 from .interp import (
     _KERNELS,
+    LABEL,
     _separable_resample_3d,
     normalize_interp_mode,
     trilinear_interpolate,
@@ -2564,7 +2565,7 @@ def nwarpforge(
         point_plan is None
         and phase_data is None
         and slice_times_t is None
-        and interp not in ("NN", "nearest")
+        and interp not in ("nearest", LABEL)
         and all(isinstance(x, AffineTransform) for x in transforms)
     )
     if affine_only:

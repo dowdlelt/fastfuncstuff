@@ -28,9 +28,10 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import torch
 
-from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter
+from fastfuncstuff.cli_help import KERNEL_HELP, FfsArgumentParser, FfsHelpFormatter
 from fastfuncstuff.cli_utils import (
     add_batch_args,
     add_coverage_args,
@@ -59,10 +60,11 @@ from fastfuncstuff.cli_utils import (
 from fastfuncstuff.processing.affine import base_into_source_frame
 from fastfuncstuff.processing.formwarp import (
     LEGACY_SYN,
-    METRICS,
     NO_X_DISP,
     NO_Y_DISP,
     NO_Z_DISP,
+    SYN_METRICS,
+    SynChannel,
     SynConfig,
     formwarp,
 )
@@ -103,6 +105,16 @@ def _int_list(spec: str) -> tuple[int, ...]:
     return tuple(int(p) for p in spec.replace(",", "x").split("x") if p != "")
 
 
+def _knots(spec: str, voxdims: Sequence[float] | None):
+    """A knot distance in voxels, or a lattice's spans per axis."""
+    if "x" in spec.replace("vox", ""):
+        spans = _int_list(spec)
+        if len(spans) != 3 or min(spans) < 0:
+            raise ValueError(f"{spec!r} is not a lattice: use 7x8x7")
+        return spans
+    return to_voxels(voxels_arg(spec), voxdims)
+
+
 def _style_knobs(args, voxdims: Sequence[float] | None = None) -> dict:
     """The style's values for the style-dependent knobs, overridden by explicit flags."""
     knobs = dict(LEGACY_SYN) if args.style == "legacy" else {}
@@ -110,6 +122,9 @@ def _style_knobs(args, voxdims: Sequence[float] | None = None) -> dict:
         "grad_step": None if args.grad_step is None else to_voxels(args.grad_step, voxdims),
         "update_var": None if args.update_var is None else parse_variance(args.update_var, voxdims),
         "total_var": None if args.total_var is None else parse_variance(args.total_var, voxdims),
+        "update_knots": None if args.update_knots is None else _knots(args.update_knots, voxdims),
+        "total_knots": None if args.total_knots is None else _knots(args.total_knots, voxdims),
+        "spline_order": args.spline_order,
         "shrink_factors": None if args.shrink is None else parse_shrink(args.shrink, voxdims),
         "smoothing_sigmas": None if args.smooth is None else parse_schedule(args.smooth, voxdims),
         "iterations": None if args.iters is None else _int_list(args.iters),
@@ -122,6 +137,7 @@ def _style_knobs(args, voxdims: Sequence[float] | None = None) -> dict:
         "pin_boundary": None if args.pin_boundary is None else args.pin_boundary == "yes",
         "convergence_rule": args.conv_rule,
         "pyramid": args.pyramid,
+        "image_kernel": args.image_kernel,
         "field_kernel": args.field_kernel,
         "restore_best": None if args.keep is None else args.keep == "best",
         "fold_penalty": args.fold_penalty,
@@ -292,11 +308,12 @@ def parse_args(
     # Metric
     p.add_argument(
         "-metric",
-        choices=METRICS,
+        choices=SYN_METRICS,
         default="cc",
         help="Image metric. cc=neighborhood cross-correlation (the SyN default); "
         "lncc is the same thing under its registry name; mse=squared difference "
-        "(same-modality only); ngf=normalized gradient fields and mind/mindssc="
+        "(same-modality only); mi=Mattes mutual information (ANTs' MI and Mattes, see "
+        "-mi_bins); demons=ANTs' Demons; ngf=normalized gradient fields and mind/mindssc="
         "modality-independent neighbourhood descriptors, all three of which are "
         "invariant to a contrast inversion and so are the cross-modal choices.",
     )
@@ -306,6 +323,44 @@ def parse_args(
         type=voxels_arg,
         default=_D.cc_radius,
         help="CC neighborhood half-width in voxels (window (2r+1)^3). Or a length such as 4mm.",
+    )
+    p.add_argument(
+        "-mi_bins",
+        type=int,
+        default=_D.mi_bins,
+        help="Histogram bins for -metric mi (ANTs MI[f,m,1,32]).",
+    )
+    p.add_argument(
+        "-pair",
+        action="append",
+        default=[],
+        metavar="METRIC,BASE,SOURCE[,WEIGHT[,N]]",
+        help="A further image pair driving the same warp, such as a T2w beside the T1w (a "
+        "second -m in ANTs). METRIC is cc, mi, mse or demons; BASE and SOURCE are on the "
+        "-base grid; WEIGHT is its share of the force (default 1, against "
+        "-metric_weight); N is the cc radius or the mi bins. Repeatable. Only -source is "
+        "resampled, and only the -base/-source cost decides when a level stops.",
+    )
+    p.add_argument(
+        "-metric_weight",
+        type=float,
+        default=_D.metric_weight,
+        help="Weight of the -base/-source pair when -pair adds others.",
+    )
+    p.add_argument(
+        "-winsorize",
+        nargs=2,
+        type=float,
+        metavar=("LOW", "HIGH"),
+        default=None,
+        help="Clip both images at these quantiles for the metric (ANTs -w; "
+        "antsRegistrationSyN.sh uses 0.005 0.995). The output image is not clipped.",
+    )
+    p.add_argument(
+        "-hist_match",
+        action="store_true",
+        help="Match the source's histogram to the base's for the metric (ANTs -u 1). "
+        "Same contrast only.",
     )
     p.add_argument(
         "-lpa_sigma",
@@ -325,16 +380,17 @@ def parse_args(
     # Engine style: which defaults the knobs below start from
     p.add_argument(
         "-style",
-        choices=("ants", "legacy"),
-        default="ants",
-        help="'ants' (default): antsRegistration's SyN, step for step -- the defaults "
-        "below are antsRegistrationSyN.sh's SyN stage (SyN[0.1,3,0], CC radius 4, "
-        "100x70x50x20, 8x4x2x1, 3x2x1x0vox, [1e-6,10]) in ANTs' units, and the engine "
-        "matches antsRegistration's warps (Dice 0.6237 vs 0.6240 on 48 NIREP pairs). "
+        choices=("ffs", "ants", "legacy"),
+        default="ffs",
+        help="'ants': antsRegistration's SyN, step for step, and nothing of our own -- the "
+        "defaults below are antsRegistrationSyN.sh's SyN stage (SyN[0.1,3,0], CC radius "
+        "4, 100x70x50x20, 8x4x2x1, 3x2x1x0vox, [1e-6,10]) in ANTs' units, and the same "
+        "settings give antsRegistration's warp to rounding. 'ffs' (default): the same "
+        "engine and settings, plus the protection of a clipped field of view that ANTs "
+        "lacks (see -nocoverage, -void_guard). "
         "'legacy': formwarp before 2026-11-26 (exact metric gradient, joint step, "
         "fixed-point inverter, 4x2x1 / 300x210x120, grad_step 0.25, update_var 9, "
-        "fold_penalty 0.0333, best-iterate restore). Any knob given explicitly overrides "
-        "the style's value.",
+        "fold_penalty 0.05, best iterate kept). Every knob below overrides its style.",
     )
 
     # SyN regularization (ANTs units: SyN[gradientStep, updateVar, totalVar])
@@ -363,6 +419,27 @@ def parse_args(
         "ANTs' SyN[,,totalFieldVariance]). One value for all levels, or one per level. "
         "Applied to the ACCUMULATED field every iteration, so a nonzero value at every "
         "level decays the warp as it is built. 0.5mm instead gives the smoothing SIGMA in mm.",
+    )
+    p.add_argument(
+        "-update_knots",
+        default=None,
+        metavar="DIST|NXxNYxNZ",
+        help="Smooth the update field with a B-spline lattice instead of -update_var, as "
+        "ANTs' BSplineSyN[0.1,26,0,3]: the distance between knots at the first level "
+        "(26mm, or voxels), halved at every level after it, or the lattice itself there "
+        "(7x8x7 spans). antsRegistrationSyN.sh -t b uses 26mm.",
+    )
+    p.add_argument(
+        "-total_knots",
+        default=None,
+        metavar="DIST|NXxNYxNZ",
+        help="The same for the total field, instead of -total_var (default 0 = off).",
+    )
+    p.add_argument(
+        "-spline_order",
+        type=int,
+        default=None,
+        help=f"Order of those B-splines (default {_D.spline_order}).",
     )
     p.add_argument(
         "-invert_iters",
@@ -415,8 +492,8 @@ def parse_args(
         choices=("auto", "exact", "local"),
         default=None,
         help="Update field: 'exact' (autograd gradient of the metric), 'local' (ANTs' "
-        "centre-window CC approximation times the warped image's gradient; cc only), or "
-        "'auto' (local for cc, exact otherwise; the ants default).",
+        "centre-voxel force times the warped image's gradient; cc, mi, mse and demons), or "
+        "'auto' (local where it exists, exact otherwise; the ants default).",
     )
     p.add_argument(
         "-step_norm",
@@ -458,6 +535,13 @@ def parse_args(
         default=None,
         help="Level grids: 'itk' (floor(n/f) voxels at spacing f, centred, sampling the "
         "full-resolution smoothed images, as ANTs) or 'corners' (legacy).",
+    )
+    p.add_argument(
+        "-image_kernel",
+        choices=("sampled", "recursive"),
+        default=None,
+        help="Image smoothing before each level: ITK's 'recursive' near-Gaussian (ANTs) or "
+        "a 'sampled' Gaussian (legacy).",
     )
     p.add_argument(
         "-field_kernel",
@@ -533,6 +617,16 @@ def parse_args(
     p.add_argument("-noXdis", "-noxdis", action="store_true", help="No x-displacement.")
     p.add_argument("-noYdis", "-noydis", action="store_true", help="No y-displacement.")
     p.add_argument("-noZdis", "-nozdis", action="store_true", help="No z-displacement.")
+    p.add_argument(
+        "-axis_weight",
+        nargs=3,
+        type=float,
+        metavar=("X", "Y", "Z"),
+        default=None,
+        help="Share of the metric's pull kept along each grid axis (ANTs -g): 0.1 1 0.1 "
+        "lets y lead without forbidding the others. With -style ants, the scanner's axes, "
+        "as in ANTs; that differs for a tilted or sagittal scan.",
+    )
 
     p.add_argument(
         "-matrix",
@@ -556,6 +650,16 @@ def parse_args(
 
     # Weight / mask
     p.add_argument("-weight", help="Weight image emphasizing the metric (overrides automask).")
+    p.add_argument(
+        "-base_mask",
+        help="Where -base counts for the metric (ANTs -x, first). Unlike -weight it moves "
+        "with its image as the fit goes. Not a cut: keep a margin around the brain, or "
+        "its edge stops pulling.",
+    )
+    p.add_argument(
+        "-source_mask",
+        help="Where -source counts, on the -base grid (ANTs -x, second).",
+    )
     add_coverage_args(p)
 
     # Output interpolation
@@ -564,7 +668,7 @@ def parse_args(
         "-final-interp",
         choices=WARP_INTERP_MODES,
         default="wsinc5",
-        help="Interpolation for the final warped image.",
+        help="Interpolation for the final warped image. " + KERNEL_HELP,
     )
 
     add_warp_movie_args(p)
@@ -698,6 +802,11 @@ def _build_config(args: argparse.Namespace, voxdims: Sequence[float] | None = No
     return SynConfig(
         metric=args.metric,
         cc_radius=to_radius(args.cc_radius, voxdims),
+        mi_bins=args.mi_bins,
+        metric_weight=args.metric_weight,
+        winsorize=tuple(args.winsorize) if args.winsorize else _D.winsorize,
+        histogram_match=args.hist_match,
+        axis_weight=tuple(args.axis_weight) if args.axis_weight else _D.axis_weight,
         lpa_sigma=to_voxels(args.lpa_sigma, voxdims),
         lpa_kernel=args.lpa_kernel,
         invert_iters=args.invert_iters,
@@ -713,11 +822,62 @@ def _build_config(args: argparse.Namespace, voxdims: Sequence[float] | None = No
     )
 
 
+def _load_pairs(specs: Sequence[str], shape: tuple[int, ...]) -> list[SynChannel]:
+    """The -pair images. Commas split the spec, so a path cannot hold one."""
+    out = []
+    for spec in specs:
+        parts = spec.split(",")
+        if not 3 <= len(parts) <= 5 or parts[0] not in ("cc", "mi", "mse", "demons"):
+            raise SystemExit(
+                f"ERROR: -pair wants METRIC,BASE,SOURCE[,WEIGHT[,N]] with METRIC cc, mi, mse "
+                f"or demons; got {spec!r}"
+            )
+        images = []
+        for path in parts[1:3]:
+            vol, _ = load_image(path, device=torch.device("cpu"))
+            if tuple(vol.shape) != tuple(shape):
+                raise SystemExit(f"ERROR: -pair {path} is not on the -base grid")
+            images.append(sanitize_volume(vol, "-pair", 0))
+        ch = SynChannel(images[0], images[1], parts[0])
+        if len(parts) > 3:
+            ch.weight = float(parts[3])
+        if len(parts) > 4:
+            ch.cc_radius = ch.mi_bins = int(parts[4])
+        out.append(ch)
+    return out
+
+
+def _scanner_axes(args: argparse.Namespace, affine: np.ndarray) -> np.ndarray | None:
+    """The base's voxel axes in scanner space, for ANTs' treatment of a tilted grid."""
+    if args.style != "ants":
+        return None
+    a = np.asarray(affine, dtype=np.float64)[:3, :3]
+    return a / np.linalg.norm(a, axis=0)
+
+
+def _load_mask(path: str | None, shape: tuple[int, ...]) -> torch.Tensor | None:
+    if path is None:
+        return None
+    vol, _ = load_image(path, device=torch.device("cpu"))
+    if tuple(vol.shape) != shape:
+        raise SystemExit(f"ERROR: mask {path} is not on the -base grid")
+    return vol
+
+
 def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
     """Register one self-contained base/source pair (the entire per-pair body).
 
     Both the standalone path and every batch job go through here, so a manifest
     line reproduces a solo invocation bit-for-bit."""
+    if (args.pair or args.base_mask or args.source_mask) and (
+        args.allineate or args.matrix is not None
+    ):
+        # both would move -source and leave these images where they were
+        raise SystemExit(
+            "ERROR: -pair, -base_mask and -source_mask need a -source already on the -base grid"
+        )
+    if args.style == "ants" and not args.force_coverage:
+        args.nocoverage = True
     if args.allineate:
         pfx = parse_prefix(args.prefix)
         ws = _warp_stem(args, pfx)
@@ -800,12 +960,17 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
     weight, mask, base_cover, src_cover = warp_support(args, base, source, weight, device, voxdims)
 
     config = _build_config(args, voxdims)
+    channels = _load_pairs(args.pair, tuple(base.shape))
 
     pfx = parse_prefix(args.prefix)
     prefix, nii_ext = pfx.stem, pfx.nifti_ext
     warp_stem = _warp_stem(args, pfx)
 
     if timeseries:
+        if channels or args.base_mask or args.source_mask:
+            raise SystemExit(
+                "ERROR: -pair, -base_mask and -source_mask go with a single 3D -source"
+            )
         if args.movie is not None and args.verb >= 1:
             print("WARNING: -movie records a single 3D registration; ignored for a 4D -source")
         return _run_timeseries(
@@ -837,6 +1002,11 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
         config=config,
         device=device,
         recorder=recorder,
+        channels=channels,
+        spacing=voxdims,
+        fixed_mask=_load_mask(args.base_mask, tuple(base.shape)),
+        moving_mask=_load_mask(args.source_mask, tuple(base.shape)),
+        axes=_scanner_axes(args, out_info["affine"]),
     )
 
     warped_path = pfx.as_file()
@@ -926,6 +1096,8 @@ def _run_timeseries(
             moving_cover=cover_t,
             config=replace(config, verb=0) if quiet else config,
             device=device,
+            spacing=voxdims_from_affine(out_info["affine"]),
+            axes=_scanner_axes(args, out_info["affine"]),
         )
         warped_frames.append(res.warped.cpu())
         if args.save_warp:

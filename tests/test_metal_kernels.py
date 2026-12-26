@@ -7,6 +7,7 @@ import torch
 from fastfuncstuff.processing import cost_blok as cb
 from fastfuncstuff.processing.affine import sample_affine_at_points_batched
 from fastfuncstuff.processing.blur import blur_4d
+from fastfuncstuff.processing.prefiltered_interp import TAPS
 
 pytestmark = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Metal kernels")
 CPU, MPS = torch.device("cpu"), torch.device("mps")
@@ -161,7 +162,7 @@ def _scattered(n=40_000, shape=(30, 41, 37), seed=0):
     return vol, pts
 
 
-@pytest.mark.parametrize("kernel", ["wsinc5", "heptic", "quintic", "cubic", "omoms3", "omoms5"])
+@pytest.mark.parametrize("kernel", ["wsinc5", "heptic", "quintic", "cubic", *TAPS])
 def test_one_pass_resampling_matches_the_cpu(kernel, monkeypatch):
     """Weights, clamped edges, nodes and the zeros outside, for a volume and for channels."""
     from fastfuncstuff.processing import interp

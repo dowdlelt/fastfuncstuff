@@ -25,7 +25,7 @@ import torch
 from tqdm import tqdm
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.cli_help import OMOMS_HELP, FfsArgumentParser, FfsHelpFormatter, suggest
+from fastfuncstuff.cli_help import KERNEL_HELP, FfsArgumentParser, FfsHelpFormatter, suggest
 from fastfuncstuff.cli_utils import (
     add_batch_args,
     add_deterministic_arg,
@@ -54,6 +54,7 @@ from fastfuncstuff.processing.affine import (
 )
 from fastfuncstuff.processing.allineate import AffineAlignConfig, allineate
 from fastfuncstuff.processing.io import derive_mean_output_path, load_image, save_image
+from fastfuncstuff.processing.prefiltered_interp import TAPS
 from fastfuncstuff.utils import REGISTRATION_TF32
 
 
@@ -517,11 +518,11 @@ Examples:
     )
     interp_group.add_argument(
         "-final",
-        choices=["linear", "cubic", "wsinc5", "omoms3", "omoms5"],
+        choices=["linear", "cubic", "wsinc5", *TAPS],
         default="wsinc5",
         dest="final_interp",
         help="For output image (default: wsinc5). Use linear for compatibility/speed. "
-        + OMOMS_HELP,
+        + KERNEL_HELP,
     )
     interp_group.add_argument(
         "-no_neg",
