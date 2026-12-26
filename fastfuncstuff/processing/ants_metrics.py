@@ -259,6 +259,7 @@ def _match_histogram(v: Tensor, ref: Tensor, bins: int = 256, points: int = 12) 
     12 quantiles of the voxels above each image's own mean."""
 
     def table(x: Tensor) -> list[float]:
+        x = x.to(cpu_if_mps(x.device, "bincount"))  # which has float64 too, for the mean
         lo, hi, mean = float(x.min()), float(x.max()), float(x.double().mean())
         counts, edges = _histogram(x, mean, hi, bins)
         edges[0] = lo  # the filter widens the first bin to the image minimum
