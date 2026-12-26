@@ -116,10 +116,10 @@ class AffineAlignConfig:
     # (AFNI), "drop" them, "flip" their sign so outline and tissue agree, or
     # "flipdrop" (flip on the work-grid rungs, drop on the final base-grid rung).
     lpc_edge: str = "keep"
-    # The -ov overlap term on a partial-FoV source: "keep" (AFNI) or "off". The term
-    # assumes the true pose covers >= 99.5% of the smaller automask, which a slab
-    # does not (see _prepare_grid).
-    ov_partial: str = "keep"
+    # The -ov overlap term on a partial-FoV source: "keep" (AFNI), "off", or "auto": off
+    # under -cost auto and kept under an explicit +ZZ cost. The term assumes the true pose
+    # covers >= 99.5% of the smaller automask, which a slab does not (see _prepare_grid).
+    ov_partial: str = "auto"
     # What the sharp refinement samples: the source resampled onto the base grid
     # ("resampled", as AFNI), its own voxels ("native"), or its own only when the fit
     # enters that stage nearly aligned with the grid ("auto"); see _stage_cost.
@@ -4558,7 +4558,10 @@ def _prepare_grid(
     ov_weight = config.ov
     if (
         ov_weight > 0.0
-        and config.ov_partial == "off"
+        and (
+            config.ov_partial == "off"
+            or (config.ov_partial == "auto" and config.cost.lower().startswith("auto"))
+        )
         and grid_matrix is not None
         and base_header is not None
         and source_header is not None
@@ -4568,7 +4571,7 @@ def _prepare_grid(
     ):
         ov_weight = 0.0
         if verb >= 1:
-            print("  Partial-FoV source: overlap term off (-ov_partial off)")
+            print("  Partial-FoV source: overlap term off (-ov_partial keep to have it)")
 
     ctx = CostContext(
         name=cost_name,
