@@ -98,7 +98,8 @@ def compute_weight_image(
         if erode == "afni":
             from .mask import erode_many
 
-            mask = erode_many(mask, npeel=1, peelthr=17)
+            # THD_mask_erode: all 18 neighbours (its comment says 17, its code does not)
+            mask = erode_many(mask, npeel=1, peelthr=18)
         else:
             from .mask import _erode_6conn
 
