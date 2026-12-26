@@ -2152,8 +2152,10 @@ def extract_design_metadata(
     - `stim_labels`: ONLY stimulus labels (filtered subset)
     - `stim_column_indices`: Indices to extract stim columns from full design
     """
-    # Extract full labels (all columns)
-    full_labels = design_info.get("column_labels", [])
+    # A plain table of numbers has no labels, but the outputs need a name for every column
+    full_labels = design_info.get("column_labels") or [
+        f"Col#{i}" for i in range(design_info.get("n_regressors", 0))
+    ]
 
     # Extract stimulus indices from StimBots/StimTops
     stim_bots = design_info.get("stim_bots", [])

@@ -239,6 +239,18 @@ def test_regression_ValueError_322_vs_252():
     assert len(fitted_labels) == n_regressors_fitted
 
 
+def test_a_plain_design_gets_a_label_a_column(tmp_path):
+    """ffs_reml fitted a hand-made matrix and crashed on writing it: its labels were None."""
+    import numpy as np
+
+    from fastfuncstuff.io.afni import extract_design_metadata, read_afni_design_matrix
+
+    np.savetxt(tmp_path / "x.1D", np.random.default_rng(0).random((20, 3)))
+    labels, stim_labels, stim = extract_design_metadata(read_afni_design_matrix(tmp_path / "x.1D"))
+    assert labels == ["Col#0", "Col#1", "Col#2"]
+    assert not stim_labels and not stim
+
+
 def test_extract_design_metadata_helper():
     """Test the new helper function that consolidates duplicate code"""
     from fastfuncstuff.io.afni import extract_design_metadata
