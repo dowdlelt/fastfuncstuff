@@ -4896,7 +4896,11 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
     # Two costs that want opposite contrast meet only on the anatomy, so then the headers get
     # no vote. Edge agreement reads a few mm of slip as a hundredth, inside what distortion
     # adds: headers 1-20 mm off outvoted such a pair of fits on 420 of 2,555 bench EPIs.
-    agree = _corner_motion_mm(m1.cpu(), m2.cpu(), tuple(source.shape), vox) < _COSTS_AGREE_MM
+    # flipdrop has rules of its own below.
+    agree = (
+        config.lpc_edge == "keep"
+        and _corner_motion_mm(m1.cpu(), m2.cpu(), tuple(source.shape), vox) < _COSTS_AGREE_MM
+    )
     if agree and verb >= 1:
         print("  -cost auto: the lpc and lpa fits agree; the headers get no vote")
     if not agree and base_header is not None and source_header is not None:
@@ -4923,7 +4927,6 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
     )
     if (
         config.lpc_edge == "flipdrop"
-        and not agree
         and not lpa_decides
         and np.isfinite(scores[0])
         and scores[1] > scores[0]
