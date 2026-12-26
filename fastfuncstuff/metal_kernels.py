@@ -120,6 +120,23 @@ kernel void blok_sums(device const float* src [[buffer(0)]],
     r[2] = swxy;
 }
 
+// One thread per (run of 1024 points, candidate): sum(w y), y the trilinear sample.
+kernel void weighted_sums(device const float* src [[buffer(0)]],
+                          device const float* mats [[buffer(1)]],
+                          device const packed_float3* pts [[buffer(2)]],
+                          device const float* w [[buffer(3)]],
+                          device float* out [[buffer(4)]],
+                          device const int* n [[buffer(5)]],
+                          uint2 g [[thread_position_in_grid]],
+                          uint2 size [[threads_per_grid]]) {
+    const Grid grid(n);
+    device const float* m = mats + 16 * g.y;
+    float sum = 0;
+    const int first = 1024 * g.x, stop = min(first + 1024, n[3]);
+    for (int i = first; i < stop; i++) sum += w[i] * value(corners(src, m, float3(pts[i]), grid));
+    out[g.y * size.x + g.x] = sum;
+}
+
 // d(score)/d(matrix) from one blok: its points' share pull . d(sums)/dy, times the source's
 // slope at the point, times the point. Along an axis where the point is clamped to the edge
 // the sample does not move, so the slope is 0 there.
@@ -299,7 +316,7 @@ def blok_pull_metal(
     nblok, b = bin_ptr.numel() - 1, matrices.shape[0]
     out = torch.empty(b, nblok, 12, dtype=torch.float32, device=source.device)
     src, mats = source.contiguous(), matrices.to(torch.float32).contiguous()
-    pull = pull.to(source.device).to(torch.float32).contiguous()
+    pull = pull.to(source.device, torch.float32).contiguous()
     n = _ints(nx, ny, nz, nblok)
     kernel = _library(_BLOK_SRC).blok_pull
     step = max(1, _MAX_SAMPLES // max(1, points.shape[0]))
@@ -308,6 +325,23 @@ def blok_pull_metal(
         kernel(src, mats[s : s + rows], points, w, wx, bin_ptr, pull[s : s + rows],
                out[s : s + rows], n, threads=(nblok, rows))  # fmt: skip
     return out.sum(dim=1).reshape(b, 3, 4)
+
+
+def weighted_sums_metal(source: Tensor, matrices: Tensor, points: Tensor, w: Tensor) -> Tensor:
+    """``(B,)`` sums of ``w`` times ``source`` ``(nz, ny, nx)`` sampled at ``points``
+    ``(M, 3)`` xyz under each of ``matrices`` ``(B, 4, 4)``."""
+    nz, ny, nx = source.shape
+    m, b = points.shape[0], matrices.shape[0]
+    runs = -(-m // 1024)
+    out = torch.empty(b, runs, dtype=torch.float32, device=source.device)
+    src, mats = source.contiguous(), matrices.to(torch.float32).contiguous()
+    pts, w = points.to(torch.float32).contiguous(), w.to(torch.float32).contiguous()
+    kernel, n = _library(_BLOK_SRC).weighted_sums, _ints(nx, ny, nz, m)
+    step = max(1, _MAX_SAMPLES // max(1, m))
+    for s in range(0, b, step):
+        rows = min(step, b - s)
+        kernel(src, mats[s : s + rows], pts, w, out[s : s + rows], n, threads=(runs, rows))
+    return out.sum(dim=1)
 
 
 def horn_schunck_metal(

@@ -1095,12 +1095,17 @@ def _overlap_penalty(ctx: CostContext, matrix: Tensor) -> Tensor:
     b = matrices.shape[0]
     if points.numel() == 0:
         return torch.zeros(() if single else (b,), device=matrices.device)
-    if (
+    fused = (
         ctx.src_cov is not None
-        and ctx.src_cov.device.type == "cpu"
         and not (torch.is_grad_enabled() and (matrices.requires_grad or ctx.src_cov.requires_grad))
         and not torch.compiler.is_compiling()
-    ):
+    )
+    cov_sum = None
+    if fused and ctx.src_cov.device.type == "mps" and ctx.src_cov.dtype == torch.float32:
+        from ..metal_kernels import weighted_sums_metal
+
+        cov_sum = weighted_sums_metal(ctx.src_cov, matrices, points, weights)
+    elif fused and ctx.src_cov.device.type == "cpu":
         from .numba_kernels import affine_overlap_sum_cpu
 
         ov_cpu = ctx._ov_points_cpu
@@ -1111,6 +1116,7 @@ def _overlap_penalty(ctx: CostContext, matrix: Tensor) -> Tensor:
             )
             ctx._ov_points_cpu = ov_cpu
         cov_sum = affine_overlap_sum_cpu(ctx.src_cov, matrices, ov_cpu[0], ov_cpu[1])
+    if cov_sum is not None:
         ov = cov_sum / max(ctx.ov_denom, 1e-6)
         ovv = torch.clamp(9.95 - 10.0 * ov, min=0.0)
         pen = ovv * ovv

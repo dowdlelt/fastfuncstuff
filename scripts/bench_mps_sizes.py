@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure ``utils._MPS_CPU_UP_TO``: the size at which Metal overtakes the CPU, per op.
 
-    python scripts/bench_mps_sizes.py            # every op, ~2 minutes
+    python scripts/bench_mps_sizes.py            # every op, ~1 minute
     python scripts/bench_mps_sizes.py blok_score
 
 Each op is timed on both devices over shapes the tools really use, and every size is tried
@@ -62,33 +62,9 @@ def _blok(gradient: bool) -> Iterator[tuple[str, float, Callable]]:
             yield f"{n}^3, {points} points, {poses} poses", poses * points, run
 
 
-def _masked_blur() -> Iterator[tuple[str, float, Callable]]:
-    """Voxels a volume, whatever the number of volumes, in a brain-shaped mask."""
-    from fastfuncstuff.processing.blur import _diffuse_on
-
-    rng = np.random.default_rng(0)
-    for shape in (
-        (64, 64, 40), (80, 80, 50), (96, 96, 64), (112, 112, 72), (128, 128, 64),
-        (128, 128, 90), (144, 144, 100), (160, 160, 106), (200, 200, 120),
-    ):  # fmt: skip
-        axes = np.meshgrid(*(np.linspace(-1, 1, n) for n in shape), indexing="ij")
-        mask = sum(x * x for x in axes) < 0.75
-        for volumes in (1, 20, 200):
-            if mask.size * volumes > 1.2e8:
-                continue
-            data = np.asfortranarray(rng.standard_normal((*shape, volumes), dtype=np.float32))
-            for fwhm in (4.0, 8.0):
-
-                def run(device, data=data, mask=mask, fwhm=fwhm):
-                    _diffuse_on(device, data, mask, (fwhm,) * 3, (2.0,) * 3)
-
-                yield f"{shape} x {volumes}, {fwhm:.0f} mm", mask.size, run
-
-
 OPS: dict[str, Callable[[], Iterator[tuple[str, float, Callable]]]] = {
     "blok_score": lambda: _blok(False),
     "blok_gradient": lambda: _blok(True),
-    "masked_blur": _masked_blur,
 }
 
 
