@@ -495,7 +495,7 @@ class TestMPSPolicy:
             assert cpu_if_mps(mps, op).type == "mps", op
 
     def test_the_two_resamplers_go_opposite_ways(self):
-        """Linear stays on Metal; the separable gather does not.
+        """Linear stays on Metal; the separable gather in torch does not.
 
         Both are "resampling", which is why this pair is worth pinning: Metal's
         grid_sample wins by 4-6x, while the 11-tap separable kernel behind

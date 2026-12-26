@@ -61,9 +61,9 @@ CASES: dict[str, tuple[str, object]] = {
     "ols_solve": (
         "OLS normal equations X(1000,60) Y(1000,50k)",
         lambda d, t: (
-            lambda X=_build((1000, 60), d, t), Y=_build((1000, 50000), d, t, seed=1), I=torch.eye(60, device=d, dtype=t): (
-                torch.linalg.solve(X.T @ X + I, X.T @ Y)
-            )
+            lambda X=_build((1000, 60), d, t),
+            Y=_build((1000, 50000), d, t, seed=1),
+            I=torch.eye(60, device=d, dtype=t): (torch.linalg.solve(X.T @ X + I, X.T @ Y))
         ),
     ),
     "qr": (
@@ -109,9 +109,8 @@ CASES: dict[str, tuple[str, object]] = {
     "cholesky_solve_batched": (
         "cholesky_solve batched (2000,32,8)",
         lambda d, t: (
-            lambda L=torch.linalg.cholesky(_build((2000, 32, 32), d, t, spd=True)), B=_build((2000, 32, 8), d, t, seed=1): (
-                torch.cholesky_solve(B, L)
-            )
+            lambda L=torch.linalg.cholesky(_build((2000, 32, 32), d, t, spd=True)),
+            B=_build((2000, 32, 8), d, t, seed=1): (torch.cholesky_solve(B, L))
         ),
     ),
     "cholesky_inverse_batched": (
@@ -184,15 +183,15 @@ CASES: dict[str, tuple[str, object]] = {
     "solve_triangular": (
         "solve_triangular (300,300) x (300,5000)",
         lambda d, t: (
-            lambda L=torch.linalg.cholesky(_build((1, 300, 300), d, t, spd=True)[0]), B=_build((300, 5000), d, t, seed=1): (
-                torch.linalg.solve_triangular(L, B, upper=False)
-            )
+            lambda L=torch.linalg.cholesky(_build((1, 300, 300), d, t, spd=True)[0]),
+            B=_build((300, 5000), d, t, seed=1): (torch.linalg.solve_triangular(L, B, upper=False))
         ),
     ),
     "solve_triangular_batched": (
         "solve_triangular batched (2000,32,8)",
         lambda d, t: (
-            lambda L=torch.linalg.cholesky(_build((2000, 32, 32), d, t, spd=True)), B=_build((2000, 32, 8), d, t, seed=1): (
+            lambda L=torch.linalg.cholesky(_build((2000, 32, 32), d, t, spd=True)),
+            B=_build((2000, 32, 8), d, t, seed=1): (
                 torch.linalg.solve_triangular(L, B, upper=False)
             )
         ),
@@ -236,7 +235,8 @@ CASES: dict[str, tuple[str, object]] = {
     "index_add": (
         "index_add (1M -> 1000 bins)",
         lambda d, t: (
-            lambda A=_build((1000000,), d, t), I=(_build((1000000,), d, t, seed=1).abs() * 300).long().clamp(max=999): (
+            lambda A=_build((1000000,), d, t),
+            I=(_build((1000000,), d, t, seed=1).abs() * 300).long().clamp(max=999): (
                 torch.zeros(1000, device=d, dtype=t).index_add(0, I, A)
             )
         ),
@@ -266,7 +266,8 @@ CASES: dict[str, tuple[str, object]] = {
     "grid_sample": (
         "grid_sample 3d 128^3 -> 64^3",
         lambda d, t: (
-            lambda A=_build((1, 1, 128, 128, 128), d, t), G=_build((1, 64, 64, 64, 3), d, t, seed=1): (
+            lambda A=_build((1, 1, 128, 128, 128), d, t),
+            G=_build((1, 64, 64, 64, 3), d, t, seed=1): (
                 torch.nn.functional.grid_sample(A, G, align_corners=False)
             )
         ),
@@ -314,6 +315,7 @@ def _unpoliced_wsinc5_affine():
     from fastfuncstuff.processing import affine, interp
 
     interp.cpu_if_mps = lambda device, op: device
+    interp._one_pass_on_metal = lambda *a: False  # the row is about the torch gather
     return affine.apply_affine_wsinc5
 
 

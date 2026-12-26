@@ -220,6 +220,65 @@ kernel void hs_relax(device const packed_float3* a [[buffer(0)]],
 }
 """
 
+# @NT@ taps an axis, their weights polynomials in 2 f - 1: numba_kernels._poly_resample_kernel.
+_RESAMPLE_SRC = """
+#include <metal_stdlib>
+using namespace metal;
+constant int NT = @NT@, POWERS = @POWERS@, LANES = @LANES@;
+
+static inline void taps(float f, constant float* c, thread float* w) {
+    const float t = 2.0f * f - 1.0f;
+    for (int j = 0; j < NT; j++) w[j] = c[(POWERS - 1) * LANES + j];
+    for (int k = POWERS - 2; k >= 0; k--)
+        for (int j = 0; j < NT; j++) w[j] = fma(w[j], t, c[k * LANES + j]);
+}
+
+kernel void resample(device const float* src [[buffer(0)]],
+                     device const float* xs [[buffer(1)]],
+                     device const float* ys [[buffer(2)]],
+                     device const float* zs [[buffer(3)]],
+                     constant float* coef [[buffer(4)]],
+                     constant int* n [[buffer(5)]],  // nx, ny, nz, sample is exact on a node
+                     device float* out [[buffer(6)]],
+                     uint p [[thread_position_in_grid]]) {
+    const int3 size(n[0], n[1], n[2]);
+    const float3 s(xs[p], ys[p], zs[p]);
+    // Zero beyond half a voxel outside; a NaN coordinate fails the test as well.
+    if (!(all(s >= -0.5f) && all(s <= float3(size) - 0.5f))) { out[p] = 0; return; }
+    const float3 b = floor(s), f = s - b;
+    const int3 q = int3(b);
+    if (n[3] && all(f < 1e-4f)) {
+        const int3 k = clamp(q, 0, size - 1);
+        out[p] = src[k.x + long(size.x) * (k.y + long(size.y) * k.z)];
+        return;
+    }
+    float wx[NT], wy[NT], wz[NT];
+    taps(f.x, coef, wx);
+    taps(f.y, coef, wy);
+    taps(f.z, coef, wz);
+    const int lo = 1 - NT / 2, x0 = q.x + lo;
+    const bool inside = x0 >= 0 && x0 + NT <= size.x;
+    float acc = 0;
+    for (int t = 0; t < NT; t++) {
+        const long plane = long(clamp(q.z + lo + t, 0, size.z - 1)) * size.y;
+        float part = 0;
+        for (int u = 0; u < NT; u++) {
+            device const float* row = src + (plane + clamp(q.y + lo + u, 0, size.y - 1)) * size.x;
+            float r = 0;
+            if (inside) {
+                row += x0;
+                for (int v = 0; v < NT; v++) r = fma(row[v], wx[v], r);
+            } else {
+                for (int v = 0; v < NT; v++) r = fma(row[clamp(x0 + v, 0, size.x - 1)], wx[v], r);
+            }
+            part = fma(r, wy[u], part);
+        }
+        acc = fma(part, wz[t], acc);
+    }
+    out[p] = acc;
+}
+"""
+
 # Point samples per dispatch: ~40 ms on an M4 Max. One long command buffer would freeze the
 # desktop and can trip macOS's GPU watchdog on a smaller chip.
 _MAX_SAMPLES = 2 * 10**8
@@ -325,6 +384,49 @@ def blok_pull_metal(
         kernel(src, mats[s : s + rows], points, w, wx, bin_ptr, pull[s : s + rows],
                out[s : s + rows], n, threads=(nblok, rows))  # fmt: skip
     return out.sum(dim=1).reshape(b, 3, 4)
+
+
+@cache
+def _resampler(kernel_name: str, wrad: float, hamming: bool):
+    """The compiled kernel and its tap polynomials, on the device."""
+    from .processing.numba_kernels import _POLY_LANES, SEPARABLE_KERNEL_IDS, _tap_polynomials
+    from .processing.prefiltered_interp import PREFILTERED, tap_polynomials
+
+    if kernel_name in PREFILTERED:
+        table = np.ascontiguousarray(tap_polynomials(kernel_name), np.float32)
+        taps = lanes = table.shape[1]
+        coef = table.reshape(-1)
+    else:
+        taps, coef = _tap_polynomials(SEPARABLE_KERNEL_IDS[kernel_name], wrad, hamming)
+        lanes = _POLY_LANES[taps]
+    src = _RESAMPLE_SRC
+    for k, v in (("@NT@", taps), ("@POWERS@", coef.size // lanes), ("@LANES@", lanes)):
+        src = src.replace(k, str(v))
+    return _library(src).resample, torch.from_numpy(coef.copy()).to("mps"), taps
+
+
+def separable_resample_metal(
+    source: Tensor, x: Tensor, y: Tensor, z: Tensor, kernel_name: str, wrad: float, hamming: bool
+) -> Tensor:
+    """``interp._separable_resample_3d`` in one pass on Metal: float32 ``source``
+    ``(nz, ny, nx)`` or ``(C, nz, ny, nx)`` at flat coordinates ``(M,)`` -> ``(M,)`` or
+    ``(C, M)``. ``wrad`` and ``hamming`` shape wsinc5's window (radius 5 only)."""
+    from .processing.prefiltered_interp import PREFILTERED, prefilter
+
+    kernel, coef, taps = _resampler(kernel_name, wrad, hamming)
+    prefiltered = kernel_name in PREFILTERED
+    nz, ny, nx = source.shape[-3:]
+    n = _ints(nx, ny, nz, not prefiltered)  # a coefficient is not the sample
+    pts = [c.to(torch.float32).contiguous() for c in (x, y, z)]
+    m, step = x.numel(), _MAX_SAMPLES * 16 // taps**3
+    channels = source if source.dim() == 4 else source[None]
+    out = torch.empty(channels.shape[0], m, dtype=torch.float32, device=source.device)
+    for vol, res in zip(channels, out, strict=True):
+        vol = (prefilter(vol, kernel_name) if prefiltered else vol).contiguous()
+        for s in range(0, m, step):
+            e = min(m, s + step)
+            kernel(vol, *(c[s:e] for c in pts), coef, n, res[s:e], threads=(e - s,))
+    return out if source.dim() == 4 else out[0]
 
 
 def weighted_sums_metal(source: Tensor, matrices: Tensor, points: Tensor, w: Tensor) -> Tensor:

@@ -149,3 +149,58 @@ def test_a_plain_weight_of_a_very_large_volume():
     got = compute_weight_image(v.to(MPS), edge_fraction=0.0)
     assert got.device.type == "mps"
     torch.testing.assert_close(got.cpu(), compute_weight_image(v, edge_fraction=0.0))
+
+
+def _scattered(n=40_000, shape=(30, 41, 37), seed=0):
+    """A volume and points in it, on its nodes, near every face and beyond them."""
+    g = torch.Generator().manual_seed(seed)
+    vol = 1000 + 100 * torch.randn(shape, generator=g)
+    size = torch.tensor(shape[::-1], dtype=torch.float32)
+    pts = torch.rand(n, 3, generator=g) * (size + 4) - 2.5
+    pts[: n // 8] = pts[: n // 8].round()
+    return vol, pts
+
+
+@pytest.mark.parametrize("kernel", ["wsinc5", "heptic", "quintic", "cubic", "omoms3", "omoms5"])
+def test_one_pass_resampling_matches_the_cpu(kernel, monkeypatch):
+    """Weights, clamped edges, nodes and the zeros outside, for a volume and for channels."""
+    from fastfuncstuff.processing import interp
+
+    def forbidden(device, op):
+        raise AssertionError("left the one-pass route")
+
+    vol, pts = _scattered()
+    want = interp._separable_resample_3d(vol, *pts.T, kernel)
+    assert 0.05 < (want == 0).float().mean() < 0.5
+    monkeypatch.setattr(interp, "cpu_if_mps", forbidden)
+    two = torch.stack([vol, 2 * vol]).to(MPS)
+    got = interp._separable_resample_3d(two, *pts.to(MPS).T, kernel).cpu()
+    assert torch.equal(got[0] == 0, want == 0)
+    torch.testing.assert_close(got[0], want, rtol=0, atol=5e-3)  # 5e-6 of the mean
+    torch.testing.assert_close(got[1], 2 * want, rtol=0, atol=1e-2)
+    grid = [c.reshape(8, 50, 100) for c in pts.to(MPS).T]
+    one = interp._separable_resample_3d(vol.to(MPS), *grid, kernel).cpu()
+    torch.testing.assert_close(one.reshape(-1), want, rtol=0, atol=5e-3)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), 1e30])
+def test_a_coordinate_that_is_nowhere_reads_zero(bad):
+    """Metal compiles with fast maths, which may assume there are no NaNs."""
+    from fastfuncstuff.processing.interp import _separable_resample_3d
+
+    vol, pts = _scattered(4000)
+    for axis in range(3):
+        at = pts.clone()
+        at[::7, axis] = bad
+        out = _separable_resample_3d(vol.to(MPS), *at.to(MPS).T, "wsinc5").cpu()
+        assert (out[::7] == 0).all() and torch.isfinite(out).all() and (out != 0).any()
+
+
+def test_resampling_with_a_gradient_keeps_it():
+    from fastfuncstuff.processing.interp import _separable_resample_3d
+
+    vol, pts = _scattered(500)
+    x, y, z = pts.to(MPS).T
+    x = x.clone().requires_grad_()
+    _separable_resample_3d(vol.to(MPS), x, y, z, "cubic").sum().backward()
+    assert x.grad is not None and x.grad.abs().max() > 0

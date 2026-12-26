@@ -1250,6 +1250,19 @@ def _get_gather_contract(device: torch.device):
 _REGATE_MIN_POINTS = 1 << 20
 
 
+def _one_pass_on_metal(source: Tensor, x: Tensor, y: Tensor, z: Tensor, kernel_name: str) -> bool:
+    """Whether metal_kernels.separable_resample_metal can stand in for the gather: float32,
+    no gradient, and wsinc5 with AFNI's radius and an uncut taper."""
+    if source.device.type != "mps" or not _KERNELS[kernel_name][2]:
+        return False
+    if any(t.dtype != torch.float32 for t in (source, x, y, z)):
+        return False
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (source, x, y, z)):
+        return False
+    irad, _, wcut, _ = _wsinc5_params()
+    return kernel_name != "wsinc5" or (irad == 5 and wcut == 0.0)
+
+
 def _separable_resample_3d(
     source: Tensor,
     x_coords: Tensor,
@@ -1279,9 +1292,16 @@ def _separable_resample_3d(
         Resampled volume with same shape as coordinate arrays (a leading ``C`` axis
         is prepended when ``source`` is channel-batched).
     """
-    # Metal runs this correctly but loses badly on it (3-19x, see _MPS_CPU_OPS):
-    # it is launch-bound, taking much the same time for 0.1M output voxels as for
-    # 12.6M, where the CPU scales with the work. The round trip is ~1 ms on unified
+    if _one_pass_on_metal(source, x_coords, y_coords, z_coords, kernel_name):
+        from ..metal_kernels import separable_resample_metal
+
+        _, wrad, _, hamming = _wsinc5_params()
+        pts = (c.reshape(-1) for c in (x_coords, y_coords, z_coords))
+        out = separable_resample_metal(source, *pts, kernel_name, float(wrad), bool(hamming))
+        return out.reshape((*source.shape[:-3], *x_coords.shape))
+    # The gather below runs correctly on Metal but loses badly there (3-19x, see
+    # _MPS_CPU_OPS): it is launch-bound, taking much the same time for 0.1M output voxels
+    # as for 12.6M, where the CPU scales with the work. The round trip is ~1 ms on unified
     # memory, so routing wins even when the caller wants the result back on MPS.
     run_on = cpu_if_mps(source.device, "separable_resample")
     if run_on != source.device:
