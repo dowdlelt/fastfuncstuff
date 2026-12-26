@@ -301,3 +301,59 @@ def test_negative_values_mean_plain_pearson(monkeypatch, low, noneg, want):
     assert seen[0].cost_method == want
     clip = warp._qwarp_clip(seen[0], vol, torch.ones_like(vol))
     assert (clip is None) == (want == "pearson")
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_brain_local_pearson_counts_every_blok(device, sign):
+    """3dQwarp divides a patch's bloks by the weight of all bloks, so the penalty keeps its
+    say at fine levels; ours divided by the patch's own and the penalty hardly counted."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA")
+    from fastfuncstuff.processing.cost_blok_brain import BrainLocalPearson
+
+    g = torch.Generator().manual_seed(0)
+    n = 20
+    base = 100 * torch.rand(n, n, n, generator=g)
+    src = 0.5 * base + 60 * torch.rand(n, n, n, generator=g)
+    weight = torch.rand(n, n, n, generator=g)
+    weight[:3] = 0
+    k, j, i = torch.meshgrid(*[torch.arange(n) // 5] * 3, indexing="ij")
+    blok = k * 16 + j * 4 + i
+
+    def whole(y):
+        top = under = 0.0
+        for q in range(64):
+            m = (blok == q) & (weight > 0)
+            w, a, b = (v[m].double() for v in (weight, base, y))
+            sw = w.sum()
+            a, b = a - (w * a).sum() / sw, b - (w * b).sum() / sw
+            r = (w * a * b).sum() / ((w * a * a).sum() * (w * b * b).sum()).sqrt()
+            z = torch.log((1 + r) / (1 - r))
+            top, under = top + sw * z * z.abs(), under + sw
+        return -sign * float(top / under)
+
+    r = torch.arange(9)
+    at = torch.stack(
+        [
+            (((s + r)[:, None, None] * n + (s + r)[:, None]) * n + s + r).reshape(-1)
+            for s in (1, 7, 10)
+        ]
+    )
+    score = BrainLocalPearson(
+        *(t.to(device) for t in (base, src, weight, blok)), 64, at.to(device), sign, False
+    )
+    y = src.reshape(-1)[at]
+    step = 3 * torch.randn(y.shape, generator=g)
+    change = score.cost((y + step).to(device)) - score.cost(y.to(device))
+    for p in range(3):
+        moved = src.clone().reshape(-1)
+        moved[at[p]] += step[p]
+        assert float(change[p]) == pytest.approx(whole(moved.view(n, n, n)) - whole(src), abs=1e-6)
+    row, res = score.newton_rows(y.to(device))
+    slope = (
+        score.cost((y + 0.01 * step).to(device)) - score.cost((y - 0.01 * step).to(device))
+    ) / 0.02
+    torch.testing.assert_close(
+        -(row * res * step.to(device)).sum(1).double(), slope, rtol=0.02, atol=1e-5
+    )

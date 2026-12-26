@@ -70,6 +70,7 @@ from .cost_blok import (
     prepare_blok_pairs,
     prepare_local_pearson_pairs,
 )
+from .cost_blok_brain import BrainLocalPearson
 from .interp import (
     _compose_cpu_applies,
     batched_compose_and_interpolate,
@@ -335,7 +336,8 @@ class QwarpConfig:
     :attr:`background_band`; re-ask that once this is measured. Opt-in."""
 
     incor_afni: bool = False
-    """AFNI's INCOR for the global correlations: pearclp clips at
+    """AFNI's INCOR scoring. For lpa and lpc under ``gn_target="cost"``: its bloks across a
+    patch's edge, slip included (:class:`cost_blok_brain.BrainLocalPearson`). For the global correlations: pearclp clips at
     ``THD_cliplevel(0.321)`` and the 0.987 quantile (capped at 6.543x the bottom),
     replaces values slightly *beyond* the clip and divides a clipped voxel's weight
     by 1 + its clipped coordinates (``INCOR_clipate``); pearclp and pearson then
@@ -1680,7 +1682,10 @@ def _warpomatic(
     blok_index_vol = None
     nblok = 0
     if config.cost_method in ("lpc", "lpa"):
-        bs = assign_bloks((nz, ny, nx), (1.0, 1.0, 1.0), "tohd", config.blok_rad, mask=(mask > 0))
+        share = 0.321 if config.gn_target == "cost" else 0.456  # 3dQwarp's, 3dAllineate's
+        bs = assign_bloks(
+            (nz, ny, nx), (1.0, 1.0, 1.0), "tohd", config.blok_rad, mask=(mask > 0), min_share=share
+        )
         blok_index_vol = bs.index.reshape(nz, ny, nx)
         nblok = bs.nblok
         if config.coverage:
@@ -2846,8 +2851,14 @@ def _improve_warp_batched(
     # The registry's neighbourhood metrics, evaluated per patch. They need the 3-D
     # block back, which a flat (B, V) patch trivially reshapes to.
     use_patch_metric = config.cost_method in PATCH_METRICS
-    score_pairs = None
-    if use_blok:
+    score_pairs = brain_blok = None
+    if use_blok and config.gn_target == "cost":
+        assert blok_index_vol is not None
+        brain_blok = BrainLocalPearson(
+            base, state.warped_source, weight, blok_index_vol, nblok, _gather_idx,
+            sign=-1.0 if config.cost_method == "lpc" else 1.0, afni_slip=config.incor_afni,
+        )  # fmt: skip
+    elif use_blok:
         # use_blok is only set when the caller supplied the blok index volume.
         assert blok_index_vol is not None
         blok_idx_patches = blok_index_vol.reshape(-1)[_gather_idx]
@@ -2937,6 +2948,8 @@ def _improve_warp_batched(
 
     def patch_cost(warped_vals: Tensor) -> Tensor:
         """(B, V) unmasked warped source -> (B,) image cost (lower is better)."""
+        if brain_blok is not None:
+            return brain_blok.cost(warped_vals)
         warped_vals = warped_vals * mask_patches
 
         # Batched cost: (B,) (all conventions are higher == better here)
@@ -3118,7 +3131,6 @@ def _improve_warp_batched(
 
         def newton_eqs(active_params: Tensor) -> tuple[Tensor, Tensor]:
             """Normal equations of the reported cost (``gn_target="cost"``)."""
-            assert batch_incor is not None
             with torch.no_grad():
                 cached = _best_compose[0]
                 if cached is not None:
@@ -3146,18 +3158,26 @@ def _improve_warp_batched(
                     gall = batched_interp_3ch_packed(source_grad_3ch, sx, sy, sz).permute(1, 0, 2)
                 if len(active_dims) < 3:
                     gall = gall[list(active_dims)]
-                # omega is zero outside the mask, so the source needs no masking here
-                if batch_incor.fused(base_patches, w_, omega):
+                chunk = gn_normal_eqs_voxel_chunk(B, _V, n_active, device)
+                # weights are zero outside the mask, so the source needs no masking here
+                if brain_blok is not None:
+                    row_w, res = brain_blok.newton_rows(w_)
+                    one = torch.ones((1, 1), device=device).expand(B, _V)
+                    hmat, grad = _gn_accumulate(
+                        gall, hw_active, bt, one, row_w, res, None, chunk, gn_columns
+                    )
+                elif batch_incor is not None and batch_incor.fused(base_patches, w_, omega):
                     hmat, grad = batch_incor.newton_eqs(
                         base_patches, w_, omega, gall, hw_active, bt
                     )
                 else:
+                    assert batch_incor is not None
                     _, dcdw, w_eff, curv = batch_incor.evaluate_parts(base_patches, w_, omega)
                     root = curv.sqrt().unsqueeze(1)
                     res = torch.where(w_eff > 0, dcdw / (w_eff.clamp_min(1e-20) * root), 0.0)
                     hmat, grad = _gn_accumulate(
                         gall, hw_active, bt, (1.0 / root).expand_as(w_), w_eff, res, None,
-                        gn_normal_eqs_voxel_chunk(B, _V, n_active, device), gn_columns,
+                        chunk, gn_columns,
                     )  # fmt: skip
             if use_penalty and pen_fac > 0:
                 shape = (B, nzh, nyh, nxh)
@@ -3379,7 +3399,7 @@ def _improve_warp_batched(
         )
         if gn_max_iter is not None:
             gn_budget = gn_max_iter
-        newton = config.gn_target == "cost" and batch_incor is not None
+        newton = config.gn_target == "cost" and (batch_incor is not None or brain_blok is not None)
         best_params, _best_costs, opt_stats = optimize_warp_params_gauss_newton(
             newton_eqs if newton else gn_normal_eqs,
             gn_cost,
@@ -3399,7 +3419,7 @@ def _improve_warp_batched(
         _last_compose[0] = None
         _trial_compose[0] = None
         _best_compose[0] = None
-        if use_hybrid and polish:
+        if use_hybrid and polish and (config.optimizer == "hybrid" or not newton):
             _final_cached = None
             best_params, _best_costs, polish_stats = optimize_warp_params_batched(
                 batched_cost,

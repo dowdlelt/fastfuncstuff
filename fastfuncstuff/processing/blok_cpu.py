@@ -90,9 +90,9 @@ def _triples(xyz, grid, step, lat, inv, shape, siz, out, held):
 
 
 @njit
-def _number(tri, held, keep, least):
+def _number(tri, held, keep, least, share):
     """Blok number of each point, -1 outside every blok, where not ``keep``, or in a blok of
-    under 0.456 x the largest count (AFNI's minel). Numbers run in (p, q, r) order over
+    under ``share`` x the largest count (AFNI's minel). Numbers run in (p, q, r) order over
     every triple present."""
     n = tri.shape[0]
     lo, hi = tri[0].copy(), tri[0].copy()
@@ -116,14 +116,16 @@ def _number(tri, held, keep, least):
         index[i] = table[index[i]] if ok else -1
         if ok:
             count[index[i]] += 1
-    floor = max(int(0.456 * count.max()) + 1, least)
+    floor = max(int(share * count.max()) + 1, least)
     for i in range(n):
         if index[i] >= 0 and count[index[i]] < floor:
             index[i] = -1
     return index, nblok, (count >= floor).sum()
 
 
-def assign(xyz, grid, step, lat, inv, bloktype, siz, keep, least) -> tuple[np.ndarray, int, int]:
+def assign(
+    xyz, grid, step, lat, inv, bloktype, siz, keep, least, share=0.456
+) -> tuple[np.ndarray, int, int]:
     """``(index, nblok, n_populated)`` for points ``xyz`` (N, 3) mm, or for a voxel ``grid``
     when it is None. ``keep`` (N,) excludes points, or None."""
     from .numba_kernels import numba_threads
@@ -137,5 +139,5 @@ def assign(xyz, grid, step, lat, inv, bloktype, siz, keep, least) -> tuple[np.nd
     with numba_threads():
         _triples(pts, dims, tuple(float(v) for v in step), lat, inv, shape, float(siz), tri, held)
     mask = np.empty(0, np.bool_) if keep is None else np.ascontiguousarray(keep)
-    index, nblok, populated = _number(tri, held, mask, least)
+    index, nblok, populated = _number(tri, held, mask, least, share)
     return index, int(nblok), int(populated)
