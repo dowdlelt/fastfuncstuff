@@ -392,19 +392,11 @@ def _penalty_gather_kernel(
 def penalty_value_and_grad_triton(
     xd: Tensor, yd: Tensor, zd: Tensor, cut: float, pen_fac: float, external_sums: Tensor
 ) -> tuple[Tensor, Tensor]:
-    """The first two of :func:`penalty_parts_triton`."""
-    return penalty_parts_triton(xd, yd, zd, cut, pen_fac, external_sums)[:2]
-
-
-def penalty_parts_triton(
-    xd: Tensor, yd: Tensor, zd: Tensor, cut: float, pen_fac: float, external_sums: Tensor
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """``pen_fac * (external + sum E)^0.25`` per patch, ``(B,)``, and its gradient with
     respect to the composed displacements, ``(3, B, nz, ny, nx)`` (x, y, z).
 
     Matches autograd through :func:`fastfuncstuff.processing.penalty.compute_penalty_batched`
-    (the clamps pass no gradient outside their range, as torch's do). Also returned: which
-    voxels are past the deadband, ``(B, V)``, and ``external + sum E``, ``(B,)``.
+    (the clamps pass no gradient outside their range, as torch's do).
     """
     b, nz, ny, nx = xd.shape
     v = nz * ny * nx
@@ -425,4 +417,4 @@ def penalty_parts_triton(
     _penalty_gather_kernel[(b, triton.cdiv(v, block))](
         g9, coef.contiguous(), grad, v, b * v, nx, ny, nz, BLOCK=block
     )
-    return value, grad.view(3, b, nz, ny, nx), (g9 != 0).any(0), hsum
+    return value, grad.view(3, b, nz, ny, nx)

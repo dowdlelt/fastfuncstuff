@@ -14,6 +14,7 @@ Supported cost functions:
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -21,6 +22,11 @@ from torch import Tensor
 
 from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.utils import accum_dtype, cpu_if_mps, replicate_pad_3d, to_linalg_f64
+
+try:
+    from .newton_triton import moments_triton, newton_rows_triton
+except Exception:  # pragma: no cover - Triton is optional and CUDA-only
+    moments_triton = newton_rows_triton = None
 
 
 def pearson_correlation(base: Tensor, source: Tensor, weight: Tensor | None = None) -> Tensor:
@@ -984,6 +990,17 @@ class IncrementalCorrelation:
 # ---------------------------------------------------------------------------
 
 
+def _fused(*tensors: Tensor) -> bool:
+    """Whether the fused CUDA sums serve these (B, V) patches: they carry no gradient."""
+    return (
+        moments_triton is not None
+        and os.environ.get("FFS_INCOR_NO_TRITON") != "1"
+        and all(t.device.type == "cuda" and t.dtype == torch.float32 for t in tensors)
+        and not (torch.is_grad_enabled() and any(t.requires_grad for t in tensors))
+        and not torch.compiler.is_compiling()
+    )
+
+
 class BatchedIncrementalCorrelation:
     """Batched incremental correlation for B patches simultaneously.
 
@@ -1012,6 +1029,7 @@ class BatchedIncrementalCorrelation:
         self._swxx_fixed: Tensor | None = None
         self._swyy_fixed: Tensor | None = None
         self._swxy_fixed: Tensor | None = None
+        self._fixed: Tensor | None = None  # the six above, (B, 6), on the fused route
 
     def precompute_fixed_parts(
         self,
@@ -1092,6 +1110,11 @@ class BatchedIncrementalCorrelation:
                 ]
             )
 
+        if _fused(bp_all, sp_all, wp_all):
+            mine = moments_triton(bp_all, sp_all, wp_all, self.base_clip, self.source_clip)
+            whole = torch.stack([sw_g, swx_g, swy_g, swxx_g, swyy_g, swxy_g])
+            self._set_fixed(whole - mine)
+            return
         bp_all, nbp = apply_incor_clip(bp_all, self.base_clip)
         sp_all, nsp = apply_incor_clip(sp_all, self.source_clip)
 
@@ -1104,6 +1127,40 @@ class BatchedIncrementalCorrelation:
         self._swxx_fixed = swxx_g - (wpm_all * bp_all * bp_all).sum(dim=-1, dtype=acc)
         self._swyy_fixed = swyy_g - (wpm_all * sp_all * sp_all).sum(dim=-1, dtype=acc)
         self._swxy_fixed = swxy_g - (wpm_all * bp_all * sp_all).sum(dim=-1, dtype=acc)
+
+    def _set_fixed(self, m: Tensor) -> None:
+        """Take (B, 6) outside-patch sums, ordered as ``newton_triton.moments_triton``."""
+        self._fixed = m
+        (self._sw_fixed, self._swx_fixed, self._swy_fixed,
+         self._swxx_fixed, self._swyy_fixed, self._swxy_fixed) = m.unbind(1)  # fmt: skip
+
+    def _statistics(self, x: Tensor, y: Tensor, w: Tensor) -> tuple[Tensor, ...]:
+        """``r, a, b, xbar, ybar, curv`` per patch (see :meth:`evaluate_parts`; ``r`` before
+        the Fisher z) from the fused sums. CUDA."""
+        m = moments_triton(x, y, w, self.base_clip, self.source_clip) + self._fixed
+        inv = m[:, 0].clamp(min=1e-10).reciprocal()
+        mean = m[:, 1:3] * inv[:, None]
+        var = (m[:, 3:5] * inv[:, None] - mean * mean).clamp(min=1e-20)
+        r = (m[:, 5] * inv - mean[:, 0] * mean[:, 1]) / (var[:, 0] * var[:, 1]).sqrt()
+        a = inv / (var[:, 0] * var[:, 1]).sqrt()
+        c = inv / var[:, 1]
+        if self.fisher_z:
+            fz = (r.abs() < 0.9999) / (1.0 - r * r)
+            a, c = a * fz, c * fz
+        return r, a, c * r, mean[:, 0], mean[:, 1], c * r.clamp(min=0.1)
+
+    def fused(self, *patches: Tensor) -> bool:
+        return self._fixed is not None and _fused(*patches)
+
+    def newton_rows(
+        self, base_patches: Tensor, source_patches: Tensor, weight_patches: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        """:meth:`evaluate_parts` folded into what ``gn_triton.gn_rows_triton`` reads. CUDA."""
+        _, *stats = self._statistics(base_patches, source_patches, weight_patches)
+        return newton_rows_triton(
+            base_patches, source_patches, weight_patches, torch.stack(stats).float(),
+            self.base_clip, self.source_clip,
+        )  # fmt: skip
 
     def evaluate(
         self,
@@ -1147,6 +1204,9 @@ class BatchedIncrementalCorrelation:
                 False,
             )
             return corr
+        if self.fused(base_patches, source_patches, weight_patches):
+            corr = self._statistics(base_patches, source_patches, weight_patches)[0]
+            return corr.clamp(-0.9999, 0.9999).atanh() if self.fisher_z else corr
         x, nx_ = apply_incor_clip(base_patches, self.base_clip)
         y, ny_ = apply_incor_clip(source_patches, self.source_clip)
         w = _clip_weight(weight_patches, nx_, ny_)

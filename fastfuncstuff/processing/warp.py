@@ -105,9 +105,9 @@ from .weight import (
 )
 
 try:
-    from .gn_triton import gn_normal_eqs_triton
+    from .gn_triton import gn_normal_eqs_triton, gn_rows_triton
 except Exception:  # pragma: no cover - Triton is optional and CUDA-only
-    gn_normal_eqs_triton = None
+    gn_normal_eqs_triton = gn_rows_triton = None
 
 # Set when a fused launch actually fails on this machine (see _gn_accumulate).
 _gn_triton_unavailable = False
@@ -3124,25 +3124,27 @@ def _improve_warp_batched(
                 sz = (az_ + base_k).clamp(-0.499, nz - 0.501)
                 gall = batched_interp_3ch_packed(source_grad_3ch, sx, sy, sz).permute(1, 0, 2)
                 gall = gall[list(active_dims)]
-                _, dcdw, w_eff, curv = batch_incor.evaluate_parts(
-                    base_patches, w_ * mask_patches, weight_patches * mask_patches
-                )
-                root = curv.sqrt().unsqueeze(1)
-                res = torch.where(w_eff > 0, dcdw / (w_eff.clamp_min(1e-20) * root), 0.0)
-                hmat, grad = _gn_accumulate(
-                    gall, hw_active, bt, (1.0 / root).expand_as(w_), w_eff, res, None,
-                    gn_normal_eqs_voxel_chunk(B, _V, n_active, device), gn_columns,
-                )  # fmt: skip
+                warped = w_ * mask_patches
+                if gn_rows_triton is not None and batch_incor.fused(base_patches, warped, omega):
+                    inv, rwres = batch_incor.newton_rows(base_patches, warped, omega)
+                    hmat, grad = gn_rows_triton(gall, hw_active, bt, inv, rwres)
+                else:
+                    _, dcdw, w_eff, curv = batch_incor.evaluate_parts(base_patches, warped, omega)
+                    root = curv.sqrt().unsqueeze(1)
+                    res = torch.where(w_eff > 0, dcdw / (w_eff.clamp_min(1e-20) * root), 0.0)
+                    hmat, grad = _gn_accumulate(
+                        gall, hw_active, bt, (1.0 / root).expand_as(w_), w_eff, res, None,
+                        gn_normal_eqs_voxel_chunk(B, _V, n_active, device), gn_columns,
+                    )  # fmt: skip
             if use_penalty and pen_fac > 0:
                 shape = (B, nzh, nyh, nxh)
                 # Without the curvature the first steps run far into the penalty and are
                 # refused: at the finest levels five of eight went that way.
-                pgrad, pcurv = penalty_newton(
+                pslope, pcurv = penalty_newton(
                     ax_.reshape(shape), ay_.reshape(shape), az_.reshape(shape),
-                    pen_fac, external_pen, dbasis, hw_active.reshape(-1), list(active_dims),
+                    pen_fac, external_pen, dbasis, hw_active.reshape(-1), active_dims,
                 )  # fmt: skip
-                gp = torch.matmul(pgrad.reshape(3, B, -1)[list(active_dims)], bt) * hw_active
-                grad = grad - gp.permute(1, 0, 2).reshape(B, n_active)
+                grad = grad - pslope
                 hmat = hmat + pcurv
             return hmat, grad
 
