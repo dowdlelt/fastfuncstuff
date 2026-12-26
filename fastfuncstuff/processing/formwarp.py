@@ -1539,19 +1539,35 @@ def _itk_level_shape(shape: tuple[int, int, int], factors: Factors) -> tuple[int
     return nz, ny, nx
 
 
-def _itk_sample(vol: Tensor, out_shape: tuple[int, int, int], step: Sequence[float]) -> Tensor:
-    """Trilinear sample of ``vol`` on a centred grid of ``out_shape`` whose voxels are
-    ``step`` (z, y, x) source voxels apart (border-clamped)."""
-    axes = []
-    for n_src, n_out, s in zip(vol.shape, out_shape, step, strict=True):
-        c_src, c_out = (n_src - 1) / 2.0, (n_out - 1) / 2.0
-        pos = c_src + (torch.arange(n_out, dtype=vol.dtype, device=vol.device) - c_out) * s
-        axes.append(2.0 * pos / (n_src - 1) - 1.0 if n_src > 1 else pos * 0.0)
-    gz, gy, gx = torch.meshgrid(*axes, indexing="ij")
-    grid = torch.stack([gx, gy, gz], dim=-1)[None]
-    return F.grid_sample(
-        vol[None, None], grid, mode="bilinear", padding_mode="border", align_corners=True
-    )[0, 0]
+def _itk_sample(
+    volumes: tuple[Tensor, ...], out_shape: tuple[int, int, int], step: Sequence[float]
+) -> tuple[Tensor, ...]:
+    """Trilinear samples of ``volumes`` on a centred grid of ``out_shape`` whose voxels are
+    ``step`` (z, y, x) source voxels apart (border-clamped). The grids line up, so an axis at
+    a time does it, and no position is rounded through grid_sample's -1 to 1."""
+
+    def points(axis: int, index):
+        n_src, n_out = volumes[0].shape[axis], out_shape[axis]
+        return (n_src - 1) / 2.0 + (index - (n_out - 1) / 2.0) * step[axis]
+
+    if _fused_on_cpu(*volumes):
+        from .volume_cpu import resample_linear_cpu
+
+        at = [points(a, np.arange(n)) for a, n in enumerate(out_shape)]
+        return tuple(
+            torch.from_numpy(resample_linear_cpu(v.contiguous().numpy(), at)) for v in volumes
+        )
+    out = torch.stack(volumes)
+    for axis, n_out in enumerate(out_shape):
+        last = out.shape[axis + 1] - 1
+        p = points(axis, torch.arange(n_out, dtype=out.dtype, device=out.device)).clamp(0, last)
+        i = p.floor()
+        w = (p - i).view([-1 if a == axis else 1 for a in range(3)])
+        i = i.long()
+        out = torch.lerp(
+            out.index_select(axis + 1, i), out.index_select(axis + 1, (i + 1).clamp(max=last)), w
+        )
+    return out.unbind(0)
 
 
 def _level_positions(
@@ -1612,7 +1628,7 @@ def _warp_mask(mask: Tensor, field: Field, factors: Factors) -> Tensor:
 
 def _itk_to_level(vol: Tensor, factors: Factors) -> Tensor:
     shape: tuple[int, int, int] = tuple(vol.shape)  # type: ignore[assignment]
-    return _itk_sample(vol, _itk_level_shape(shape, factors), factors)
+    return _itk_sample((vol,), _itk_level_shape(shape, factors), factors)[0]
 
 
 def _itk_field_between(
@@ -1623,8 +1639,8 @@ def _itk_field_between(
     if tuple(field[0].shape) == target and have == want:
         return field
     step = [w / h for w, h in zip(want, have, strict=True)]
-    out = [_itk_sample(c, target, step) / s for c, s in zip(field, reversed(step), strict=True)]
-    return out[0], out[1], out[2]
+    x, y, z = _itk_sample(field, target, step)
+    return x / step[2], y / step[1], z / step[0]
 
 
 # ---------------------------------------------------------------------------
