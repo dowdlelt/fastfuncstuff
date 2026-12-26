@@ -22,8 +22,10 @@ can validate it independently and choose an optimizer suited to their workload.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
+from typing import TypeVar
 
 import torch
 import torch.nn.functional as F
@@ -32,6 +34,9 @@ from tqdm.auto import tqdm
 from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.glm.core import nuisance_basis, orthogonalize_design
 from fastfuncstuff.utils import linalg_device, shape_bucket, widest_float_dtype
+
+_Response = TypeVar("_Response")
+_Predicted = TypeVar("_Predicted")
 
 
 @dataclass(frozen=True)
@@ -709,8 +714,15 @@ def _nuisance_bases(
     if nuisance_per_run is None or isinstance(nuisance_per_run, _NuisanceBases):
         return nuisance_per_run
     bases: list[torch.Tensor | None] = []
-    for nuisance in nuisance_per_run:
-        bases.append(nuisance_basis(nuisance.to(device=device, dtype=dtype)))
+    for index, nuisance in enumerate(nuisance_per_run):
+        # Equal designs (drift alone, say) share one basis, which is how
+        # _once_per_distinct_run knows that two runs predict the same.
+        twin = next(
+            (i for i in range(index) if _same_nuisance(nuisance_per_run[i], nuisance)), None
+        )
+        bases.append(
+            nuisance_basis(nuisance.to(device=device, dtype=dtype)) if twin is None else bases[twin]
+        )
     return _NuisanceBases(tuple(bases))
 
 
@@ -808,6 +820,9 @@ class _ApertureRun:
     line_plans: dict = field(default_factory=dict, compare=False, repr=False)
     # Exact low-rank frame factorization plans, keyed by (device, dtype).
     svd_plans: dict = field(default_factory=dict, compare=False, repr=False)
+    # Runs that show the same set of frames share this, so their drives are computed once.
+    # Sessions often repeat one stimulus among others: three of six runs in ds004496.
+    frame_set: object = field(default_factory=object, compare=False, repr=False)
 
     def to(self, device: torch.device | None = None, dtype: torch.dtype | None = None):
         """Move the frame table, so a compressed run passes anywhere a dense one does.
@@ -830,7 +845,8 @@ def _compress_aperture_runs(
 ) -> list[_ApertureRun]:
     """Deduplicate each run's frames; already-compressed runs pass through."""
     rows, columns = stimulus_shape
-    compressed = []
+    compressed: list[_ApertureRun] = []
+    tables: list[tuple[torch.Tensor, _ApertureRun]] = []
     for run_index, stimulus in enumerate(stimulus_runs):
         if isinstance(stimulus, _ApertureRun):
             compressed.append(stimulus)
@@ -843,6 +859,14 @@ def _compress_aperture_runs(
         # On the CPU whatever the compute device: Metal's unique(dim=0) took
         # ~360 ms per call on a 306 x 10,000 run, against milliseconds here.
         frames, inverse = plinalg.unique_rows(stimulus.cpu(), return_inverse=True)
+        twin = next(
+            (r for t, r in tables if t.dtype == frames.dtype and torch.equal(t, frames)), None
+        )
+        shared = (
+            {}
+            if twin is None
+            else {name: getattr(twin, name) for name in ("line_plans", "svd_plans", "frame_set")}
+        )
         compressed.append(
             _ApertureRun(
                 frames=frames.reshape(-1, columns).to(stimulus.device).contiguous(),
@@ -853,8 +877,11 @@ def _compress_aperture_runs(
                 # Identifies the expansion for the applier's operator cache; one
                 # host read per run, at construction rather than per iteration.
                 key=tuple(inverse.tolist()),
+                **shared,
             )
         )
+        if twin is None:
+            tables.append((frames, compressed[-1]))
     return compressed
 
 
@@ -1271,7 +1298,21 @@ def _separable_drives(
             from fastfuncstuff.processing.numba_kernels import interval_drives_cpu
 
             return interval_drives_cpu(intervals, run.n_frames, column_profiles, list(row_weights))
+        # Wedges, rings and anything resampled to grey: 6x faster than the grouped GEMMs on
+        # ds004496, whose row reduction alone cost as much as its products.
+        from fastfuncstuff.processing.prf_cpu import strip_drives_cpu
 
+        return strip_drives_cpu(run, column_profiles, list(row_weights))
+    return _gemm_drives(run, column_profiles, row_weights)
+
+
+def _gemm_drives(
+    run: _ApertureRun,
+    column_profiles: torch.Tensor,
+    row_weights: Sequence[tuple[torch.Tensor, int]],
+) -> list[torch.Tensor]:
+    """:func:`_separable_drives` by matrix products: any frames, any device."""
+    n_profiles, n_voxels, n_columns = column_profiles.shape
     flat_profiles = column_profiles.reshape(n_profiles * n_voxels, n_columns)
     outputs = [column_profiles.new_empty((run.n_frames, n_voxels)) for _ in row_weights]
     for frames in _frame_blocks(run, n_columns):
@@ -1294,6 +1335,35 @@ def _separable_drives(
             )
         del contracted
     return outputs
+
+
+def _once_per_distinct_run(
+    runs: Sequence[_ApertureRun],
+    nuisance_bases: Sequence[torch.Tensor | None] | None,
+    respond: Callable[[_ApertureRun], _Response],
+    convolve: Callable[[_ApertureRun, torch.Tensor | None, _Response], _Predicted],
+) -> list[_Predicted]:
+    """Each run's prediction, with nothing computed twice for runs that repeat a stimulus.
+
+    ``respond`` depends only on the frames a run shows; ``convolve`` also on their order and
+    on the run's nuisance basis. The numbers are the ones each run would have got alone.
+    """
+    uses = Counter(run.frame_set for run in runs)
+    responses: dict[object, _Response] = {}
+    done: dict[tuple, _Predicted] = {}
+    out = []
+    for index, run in enumerate(runs):
+        nb = None if nuisance_bases is None else nuisance_bases[index]
+        key = (run.frame_set, run.key, id(nb))
+        if key not in done:
+            if run.frame_set not in responses:
+                responses[run.frame_set] = respond(run)
+            done[key] = convolve(run, nb, responses[run.frame_set])
+        out.append(done[key])
+        uses[run.frame_set] -= 1
+        if not uses[run.frame_set]:  # working memory: gone as soon as no later run needs it
+            responses.pop(run.frame_set, None)
+    return out
 
 
 def _separable_gaussian(
@@ -1368,10 +1438,8 @@ def _css_prediction_and_derivatives(
     norm_t = normalization.T
     inverse_variance = sigma.square().reciprocal().T
 
-    predictions: list[torch.Tensor] = []
-    derivatives: list[torch.Tensor] = []
-    for run_idx, run in enumerate(runs):
-        nb = None if nuisance_bases is None else nuisance_bases[run_idx]
+    def responses(run: _ApertureRun) -> tuple[torch.Tensor, torch.Tensor]:
+        """Each distinct frame's neural response and its parameter derivatives."""
         field, row_moment, column_moment, row_square, column_square = _separable_drives(
             run, column_profiles, row_weights
         )
@@ -1414,17 +1482,24 @@ def _css_prediction_and_derivatives(
             neural_derivatives[:, :, 3] = torch.where(
                 positive, neural * torch.where(positive, drive, torch.ones_like(drive)).log(), 0.0
             )
+        return neural, neural_derivatives
 
-        predictions.append(applier.apply(neural, run=run, nuisance_basis=nb))
-        derivatives.append(
+    def convolved(
+        run: _ApertureRun, nb: torch.Tensor | None, response: tuple[torch.Tensor, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        neural, neural_derivatives = response
+        return (
+            applier.apply(neural, run=run, nuisance_basis=nb),
             applier.apply(
                 neural_derivatives.reshape(run.n_frames, n_voxels * n_derivatives),
                 block=n_derivatives,
                 run=run,
                 nuisance_basis=nb,
-            ).view(run.n_timepoints, n_voxels, n_derivatives)
+            ).view(run.n_timepoints, n_voxels, n_derivatives),
         )
-    return torch.cat(predictions, dim=0), torch.cat(derivatives, dim=0)
+
+    parts = _once_per_distinct_run(runs, nuisance_bases, responses, convolved)
+    return torch.cat([p for p, _ in parts], dim=0), torch.cat([d for _, d in parts], dim=0)
 
 
 def _css_prediction(
@@ -1441,13 +1516,15 @@ def _css_prediction(
         parameters, stimulus_shape
     )
     exponent = parameters[:, 3].clamp_min(torch.finfo(parameters.dtype).eps)
-    predictions = []
-    for run_idx, run in enumerate(runs):
-        nb = None if nuisance_bases is None else nuisance_bases[run_idx]
+
+    def response(run: _ApertureRun) -> torch.Tensor:
         (field,) = _separable_drives(run, column_profile.unsqueeze(0), [(row_profile, 0)])
-        neural = (field * normalization.T).clamp_min(0).pow(exponent)
-        predictions.append(applier.apply(neural, run=run, nuisance_basis=nb))
-    return torch.cat(predictions, dim=0)
+        return (field * normalization.T).clamp_min(0).pow(exponent)
+
+    def convolved(run: _ApertureRun, nb: torch.Tensor | None, neural: torch.Tensor) -> torch.Tensor:
+        return applier.apply(neural, run=run, nuisance_basis=nb)
+
+    return torch.cat(_once_per_distinct_run(runs, nuisance_bases, response, convolved), dim=0)
 
 
 def css_prediction_by_type(
@@ -1738,12 +1815,15 @@ def _refine_css_batch(
     applier = _as_applier(hrf)
     polish_hrf = _HRFApplier(applier.hrfs.to(target).to(polish))
     if isinstance(nuisance_per_run, _NuisanceBases):
-        # A float32 Q is orthonormal only to ~1e-7; refactor its span in float64.
+        # A float32 Q is orthonormal only to ~1e-7; refactor its span in float64, once for
+        # the runs that share it.
+        refactored = {
+            id(q): plinalg.qr(q.to(target).to(polish))[0]
+            for q in nuisance_per_run.bases
+            if q is not None
+        }
         polish_nuisance: _NuisanceBases | Sequence[torch.Tensor] | None = _NuisanceBases(
-            tuple(
-                None if q is None else plinalg.qr(q.to(target).to(polish))[0]
-                for q in nuisance_per_run.bases
-            )
+            tuple(None if q is None else refactored[id(q)] for q in nuisance_per_run.bases)
         )
     elif nuisance_per_run is not None:
         polish_nuisance = [n.to(target).to(polish) for n in nuisance_per_run]
