@@ -613,6 +613,16 @@ def parse_args(
 
     # Weight / mask
     p.add_argument("-weight", help="Weight image emphasizing the metric (overrides automask).")
+    p.add_argument(
+        "-base_mask",
+        help="Where -base counts for the metric (ANTs -x, first). Unlike -weight it moves "
+        "with its image as the fit goes. Not a cut: keep a margin around the brain, or "
+        "its edge stops pulling.",
+    )
+    p.add_argument(
+        "-source_mask",
+        help="Where -source counts, on the -base grid (ANTs -x, second).",
+    )
     add_coverage_args(p)
 
     # Output interpolation
@@ -800,14 +810,27 @@ def _load_pairs(specs: Sequence[str], shape: tuple[int, ...]) -> list[SynChannel
     return out
 
 
+def _load_mask(path: str | None, shape: tuple[int, ...]) -> torch.Tensor | None:
+    if path is None:
+        return None
+    vol, _ = load_image(path, device=torch.device("cpu"))
+    if tuple(vol.shape) != shape:
+        raise SystemExit(f"ERROR: mask {path} is not on the -base grid")
+    return vol
+
+
 def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
     """Register one self-contained base/source pair (the entire per-pair body).
 
     Both the standalone path and every batch job go through here, so a manifest
     line reproduces a solo invocation bit-for-bit."""
-    if args.pair and (args.allineate or args.matrix is not None):
-        # both would move -source and leave the other pairs' images where they were
-        raise SystemExit("ERROR: -pair needs a -source already on the -base grid")
+    if (args.pair or args.base_mask or args.source_mask) and (
+        args.allineate or args.matrix is not None
+    ):
+        # both would move -source and leave these images where they were
+        raise SystemExit(
+            "ERROR: -pair, -base_mask and -source_mask need a -source already on the -base grid"
+        )
     if args.allineate:
         pfx = parse_prefix(args.prefix)
         ws = _warp_stem(args, pfx)
@@ -897,8 +920,10 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
     warp_stem = _warp_stem(args, pfx)
 
     if timeseries:
-        if channels:
-            raise SystemExit("ERROR: -pair goes with a single 3D -source")
+        if channels or args.base_mask or args.source_mask:
+            raise SystemExit(
+                "ERROR: -pair, -base_mask and -source_mask go with a single 3D -source"
+            )
         if args.movie is not None and args.verb >= 1:
             print("WARNING: -movie records a single 3D registration; ignored for a 4D -source")
         return _run_timeseries(
@@ -931,6 +956,9 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
         device=device,
         recorder=recorder,
         channels=channels,
+        spacing=voxdims,
+        fixed_mask=_load_mask(args.base_mask, tuple(base.shape)),
+        moving_mask=_load_mask(args.source_mask, tuple(base.shape)),
     )
 
     warped_path = pfx.as_file()
@@ -1020,6 +1048,7 @@ def _run_timeseries(
             moving_cover=cover_t,
             config=replace(config, verb=0) if quiet else config,
             device=device,
+            spacing=voxdims_from_affine(out_info["affine"]),
         )
         warped_frames.append(res.warped.cpu())
         if args.save_warp:

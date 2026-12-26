@@ -21,7 +21,7 @@ from collections.abc import Callable
 import torch
 from torch import Tensor
 
-from ..utils import accum_dtype
+from ..utils import accum_dtype, cpu_if_mps
 
 Field = tuple[Tensor, Tensor, Tensor]
 
@@ -34,14 +34,21 @@ GC is left out on purpose: ITK's version has no dense-field derivative, so in AN
 _DOUBLE_EPS = 2.220446049250313e-16
 
 
-def _force(f: Tensor, m: Tensor, inside: Tensor, metric: str, bins: int) -> tuple[Tensor, Tensor]:
+def _force(
+    f: Tensor,
+    m: Tensor,
+    inside: Tensor,
+    metric: str,
+    bins: int,
+    support: tuple[Tensor, Tensor] | None = None,
+) -> tuple[Tensor, Tensor]:
     """(value, coefficient) of one pass, where the update is coefficient * grad(m)."""
     if metric == "mse":
         diff = (f - m) * inside
         n = inside.sum().clamp(min=1)
         return diff.square().sum(dtype=accum_dtype(f.device)) / n, 2.0 * diff
     if metric == "mi":
-        return _mattes_force(f, m, inside, bins)
+        return _mattes_force(f, m, inside, bins, support)
     raise ValueError(f"no ANTs force for metric {metric!r}; choose from {ANTS_METRICS}")
 
 
@@ -52,7 +59,13 @@ def _parzen_term(v: Tensor, lo: Tensor, hi: Tensor, bins: int) -> tuple[Tensor, 
     return term, term.long().clamp(2, bins - 3)
 
 
-def _mattes_force(f: Tensor, m: Tensor, inside: Tensor, bins: int) -> tuple[Tensor, Tensor]:
+def _mattes_force(
+    f: Tensor,
+    m: Tensor,
+    inside: Tensor,
+    bins: int,
+    support: tuple[Tensor, Tensor] | None = None,
+) -> tuple[Tensor, Tensor]:
     """Mattes mutual information: ``-MI`` and the dense-transform derivative.
 
     Each voxel adds a box in the fixed direction and a cubic B-spline over four moving bins
@@ -63,7 +76,9 @@ def _mattes_force(f: Tensor, m: Tensor, inside: Tensor, bins: int) -> tuple[Tens
     fv, mv = f[keep], m[keep]
     if fv.numel() == 0:
         return torch.zeros((), dtype=dt, device=f.device), torch.zeros_like(f)
-    f_lo, f_hi, m_lo, m_hi = fv.min(), fv.max(), mv.min(), mv.max()
+    # each image's range comes from its own mask, not from where the two overlap
+    f_all, m_all = (f, m) if support is None else (f[support[0]], m[support[1]])
+    f_lo, f_hi, m_lo, m_hi = f_all.min(), f_all.max(), m_all.min(), m_all.max()
     if not (float(f_hi) > float(f_lo) and float(m_hi) > float(m_lo)):
         return torch.zeros((), dtype=dt, device=f.device), torch.zeros_like(f)
     _, fi = _parzen_term(fv, f_lo, f_hi, bins)
@@ -132,22 +147,24 @@ def ants_update(
     metric: str,
     gradient: Callable[[Tensor], Field],
     bins: int = 32,
+    mean_sq_voxel: float = 1.0,
+    support: tuple[Tensor, Tensor] | None = None,
 ) -> tuple[Tensor, Field, Field]:
     """``(cost, u_fixed, u_moving)`` for one of :data:`ANTS_METRICS`.
 
     ``weight`` is a mask here (anything above 0 is in), as ANTs' masks are. ``gradient`` is
-    the central difference with zero faces that CC uses too."""
+    CC's (``formwarp._itk_gradient``), per voxel or, with ``mean_sq_voxel`` in the same
+    unit squared, per mm. ``support`` is each image's own mask where they differ."""
     inside = (weight > 0).to(f.dtype)
     gf, gm = gradient(f), gradient(m)
     if metric == "demons":
-        # squares of the voxel size and of the gradient carry the same units, so on this
-        # level's own voxel grid the normalizer is 1
-        v_m, c_m = _demons_force(f, m, inside, gf, 1.0)
-        v_f, c_f = _demons_force(m, f, inside, gm, 1.0)
+        v_m, c_m = _demons_force(f, m, inside, gf, mean_sq_voxel)
+        v_f, c_f = _demons_force(m, f, inside, gm, mean_sq_voxel)
         along_m, along_f = gf, gm
     else:
-        v_m, c_m = _force(f, m, inside, metric, bins)
-        v_f, c_f = _force(m, f, inside, metric, bins)
+        swapped = None if support is None else (support[1], support[0])
+        v_m, c_m = _force(f, m, inside, metric, bins, support)
+        v_f, c_f = _force(m, f, inside, metric, bins, swapped)
         along_m, along_f = gm, gf
     u_m = (c_m * along_m[0], c_m * along_m[1], c_m * along_m[2])
     u_f = (c_f * along_f[0], c_f * along_f[1], c_f * along_f[2])
@@ -189,6 +206,7 @@ def combine_updates(parts: list[tuple[Tensor, Field, Field]], weights: list[floa
 
 def _histogram(v: Tensor, lo: float, hi: float, bins: int) -> tuple[Tensor, Tensor]:
     """(counts, edges) over ``[lo, hi]``, values outside dropped, ``hi`` in the last bin."""
+    v = v.to(cpu_if_mps(v.device, "bincount"))
     v = v[(v >= lo) & (v <= hi)]
     idx = ((v - lo) * (bins / (hi - lo))).long().clamp(0, bins - 1)
     edges = torch.linspace(lo, hi, bins + 1, dtype=torch.float64)

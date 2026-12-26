@@ -805,7 +805,7 @@ def test_per_level_regularization_reaches_each_level():
         guard=None,
         recorder=None,
         full_images=None,
-        channels=(),
+        **_,
     ):
         seen.append((level_tag, config.update_var, config.total_var))
         return original(fixed, moving, weight, fields, n_iter, config, level_tag, guard)
@@ -1289,14 +1289,18 @@ def test_itk_pyramid_grid_is_centred_at_spacing_f_and_fields_rescale():
     zz, yy, xx = torch.meshgrid(
         *(torch.arange(n, dtype=torch.float32) for n in full), indexing="ij"
     )
-    lvl = _itk_to_level(xx, 4)
-    assert tuple(lvl.shape) == _itk_level_shape(full, 4) == (4, 5, 3)
+    lvl = _itk_to_level(xx, (4, 4, 4))
+    assert tuple(lvl.shape) == _itk_level_shape(full, (4, 4, 4)) == (4, 5, 3)
     # Centred, 4 voxels apart: x = 6 + 4 * (i - 1) for nx 13 -> 3 samples.
     torch.testing.assert_close(lvl[0, 0], torch.tensor([2.0, 6.0, 10.0]))
     # A uniform shift of 1 level-4 voxel is 4 full voxels, and 2 at level 2.
-    one = tuple(torch.ones(_itk_level_shape(full, 4)) for _ in range(3))
-    assert torch.allclose(_itk_field_between(one, 4, 1, full)[0], torch.full(full, 4.0))
-    assert torch.allclose(_itk_field_between(one, 4, 2, full)[1], torch.full((8, 11, 6), 2.0))
+    one = tuple(torch.ones(_itk_level_shape(full, (4, 4, 4))) for _ in range(3))
+    assert torch.allclose(
+        _itk_field_between(one, (4, 4, 4), (1, 1, 1), full)[0], torch.full(full, 4.0)
+    )
+    assert torch.allclose(
+        _itk_field_between(one, (4, 4, 4), (2, 2, 2), full)[1], torch.full((8, 11, 6), 2.0)
+    )
 
 
 def test_discrete_gaussian_is_itks_gaussian_operator():
@@ -1319,12 +1323,12 @@ def test_full_resolution_level_sampling_matches_the_shrunk_image_at_identity():
 
     g = torch.Generator().manual_seed(2)
     full = torch.rand(17, 22, 13, generator=g)
-    lvl = _itk_to_level(full, 4)
+    lvl = _itk_to_level(full, (4, 4, 4))
     zero = torch.zeros_like(lvl)
-    torch.testing.assert_close(_warp_level_from_full(full, zero, zero, zero, 4), lvl)
+    torch.testing.assert_close(_warp_level_from_full(full, zero, zero, zero, (4, 4, 4)), lvl)
     # A one-level-voxel shift in x reads the full image four voxels along.
     one = torch.ones_like(lvl)
-    shifted = _warp_level_from_full(full, one, zero, zero, 4)
+    shifted = _warp_level_from_full(full, one, zero, zero, (4, 4, 4))
     torch.testing.assert_close(shifted[..., :-1], lvl[..., 1:])
 
 
@@ -1506,3 +1510,67 @@ def test_a_second_identical_pair_changes_nothing():
                    channels=[SynChannel(fixed, moving, weight=2.0)])  # fmt: skip
     for a, b in zip(one.fwd, two.fwd, strict=True):
         assert_close(a, b, rtol=0, atol=1e-4)
+
+
+def test_axis_factors_are_ants_shrink_factors_per_dimension():
+    """Each level goes towards cubic: the finest axis takes the factor, the rest what lands
+    nearest that size, the smaller of two equals."""
+    from fastfuncstuff.processing.formwarp import _axis_factors
+
+    assert _axis_factors(4, None) == (4, 4, 4)
+    assert _axis_factors(4, (2.0, 2.0, 5.0)) == (2, 4, 4)  # (z, y, x): 10 is nearer 8 than 5
+    assert _axis_factors(3, (1.0, 2.0, 1.0)) == (3, 1, 3)  # y: 2 and 4 are equally near 3
+    assert _axis_factors(1, (1.0, 3.0, 1.0)) == (1, 1, 1)
+
+
+def test_uneven_voxels_pull_per_mm_not_per_voxel():
+    """The force is a gradient per mm turned into voxels of the level, so an axis three
+    times as long gets a ninth of the pull for the same voxel gradient."""
+    fixed, moving = _blobs(24, 28, 30), _blobs(24, 28, 30, shift=(1.5, 0.0, 1.5))
+    cfg = SynConfig(metric="mse", shrink_factors=(1,), smoothing_sigmas=(0.0,), iterations=(1,),
+                    update_var=0.0, metric_gradient="local", verb=0)  # fmt: skip
+    cube, tall = (
+        formwarp(fixed, moving, config=cfg, device=DEVICE, spacing=s).moving_to_mid
+        for s in ((2.0, 2.0, 2.0), (2.0, 2.0, 6.0))
+    )
+    at = tuple(int(i) for i in torch.nonzero(cube[0].abs() == cube[0].abs().max())[0])
+    ratio = (tall[2][at] / tall[0][at]) / (cube[2][at] / cube[0][at])
+    assert float(ratio) == pytest.approx(1 / 9, rel=2e-2)  # the inversion bends it 0.6%
+
+
+def test_a_metric_mask_moves_with_its_image():
+    """The part of the moving image outside its mask stays out of the fit wherever the warp
+    has taken it, so what it holds cannot change the answer."""
+    from fastfuncstuff.processing.formwarp import _warp_mask
+
+    mask = torch.zeros(12, 12, 12)
+    mask[:, :, 6:] = 1.0
+    shape = (6, 6, 6)
+    still = tuple(torch.zeros(shape) for _ in range(3))
+    moved = (torch.full(shape, 1.0), torch.zeros(shape), torch.zeros(shape))  # 2 voxels in x
+    assert _warp_mask(mask, still, (2, 2, 2))[3, 3].tolist() == [False] * 3 + [True] * 3
+    # and beyond the last voxel there is nothing
+    assert _warp_mask(mask, moved, (2, 2, 2))[3, 3].tolist() == [False] * 2 + [True] * 3 + [False]
+
+    fixed, moving = _blobs(24, 28, 30), _blobs(24, 28, 30, shift=(1.5, -1.0, 1.0))
+    keep = torch.ones(24, 28, 30)
+    keep[:, :, 24:] = 0.0
+    spoiled = moving.clone()
+    spoiled[:, :, 26:] += 0.7 * torch.rand(24, 28, 4, generator=torch.Generator().manual_seed(0))
+    cfg = SynConfig(metric="mse", shrink_factors=(1,), smoothing_sigmas=(0.0,), iterations=(8,),
+                    verb=0)  # fmt: skip
+    a, b = (
+        formwarp(fixed, v / v.max(), config=cfg, device=DEVICE, moving_mask=keep).fwd[0]
+        for v in (moving, torch.minimum(spoiled, moving.max()))
+    )
+    assert float(a.abs().max()) > 0.3
+    assert_close(a, b, rtol=0, atol=1e-5)
+
+
+def test_a_level_with_no_iterations_is_passed_through():
+    """ANTs' quick recipe ends in x0: the warp of the level above, on the full grid."""
+    fixed, moving = _blobs(24, 28, 30), _blobs(24, 28, 30, shift=(2.0, 0.0, 0.0))
+    kw = {"smoothing_sigmas": (1.0, 0.0), "shrink_factors": (2, 1), "verb": 0}
+    res = formwarp(fixed, moving, config=SynConfig(iterations=(15, 0), **kw), device=DEVICE)
+    assert float(((res.warped - fixed) ** 2).mean()) < 0.5 * float(((moving - fixed) ** 2).mean())
+    assert [s.iters_run for s in res.levels] == [15, 0]

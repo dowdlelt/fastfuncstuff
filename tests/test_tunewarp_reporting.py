@@ -781,7 +781,7 @@ def test_a_group_row_keeps_the_cohorts_worst_regularity(tmp_path):
     import fastfuncstuff.processing.tunewarp as tw
 
     original = tw.DRIVERS["qwarp"]
-    tw.DRIVERS["qwarp"] = lambda b, s, c, r, d: (torch.zeros(4, 4, 4), None, [])
+    tw.DRIVERS["qwarp"] = lambda b, s, c, r, d, v: (torch.zeros(4, 4, 4), None, [])
     try:
         store = TrialStore(tmp_path / "t.json")
         pairs = [SubjectPair(f"s{i}", "tpl", f"s{i}.nii") for i in range(3)]
