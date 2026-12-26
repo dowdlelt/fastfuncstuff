@@ -21,6 +21,8 @@ from fastfuncstuff.processing.formwarp import (
     _convergence_value,
     _invert_displacement_field_pair_batched,
     _local_cc_update,
+    _smooth_image,
+    _warp_level_from_full,
     formwarp,
     invert_displacement_field,
 )
@@ -1605,8 +1607,6 @@ def test_style_ants_leaves_out_what_ants_does_not_have(tmp_path, monkeypatch):
 
 def test_the_compiled_level_warp_is_grid_samples():
     """Uneven factors, an axis of one voxel, and points past the edge."""
-    from fastfuncstuff.processing.formwarp import _warp_level_from_full
-
     g = torch.Generator().manual_seed(1)
     for full, level, factors in (
         ((13, 16, 18), (6, 4, 9), (2, 4, 2)),
@@ -1641,8 +1641,6 @@ def test_mutual_information_is_the_same_compiled_and_scattered():
 
 def test_an_image_ends_half_a_voxel_past_its_last_one():
     """ITK's rule, on the compiled path and the differentiable one."""
-    from fastfuncstuff.processing.formwarp import _warp_level_from_full
-
     ramp = torch.arange(1.0, 7.0).view(1, 1, 6).expand(4, 5, 6).contiguous()
     zero = torch.zeros(4, 5, 6)
     for step, want in ((-0.3, 1.0), (-0.7, 0.0), (0.5, 1.5), (5.3, 6.0), (5.6, 0.0)):
@@ -1786,3 +1784,45 @@ def test_a_faint_force_still_takes_the_full_step():
         return float(torch.stack(fit.fwd).abs().max())
 
     assert moved(2000.0) > 0.9 * moved(1.0) > 0.3
+
+
+def _brain_with_ringing():
+    """A blob in an empty background, and the same moved, dipping below zero at its rim as
+    a sharp interpolation leaves it."""
+    n, g = 40, torch.Generator().manual_seed(5)
+    zz, yy, xx = torch.meshgrid(*[torch.arange(float(n))] * 3, indexing="ij")
+    texture = _smooth_image(torch.randn(n, n, n, generator=g), 1.5)
+
+    def brain(shift):
+        r = ((xx - 20 - shift) ** 2 + (yy - 20) ** 2 + (zz - 20) ** 2).sqrt()
+        v = (r < 10) * (100 + 400 * torch.roll(texture, round(shift), 2))
+        return v - 6.0 * ((r >= 10) & (r < 11))
+
+    return brain(0).clamp(min=0), brain(1)
+
+
+def test_ringing_below_zero_does_not_make_the_background_uneven(monkeypatch):
+    # Scaled to [0, 1] an empty background was 0.03, which float32 cannot resample to the
+    # flatness ANTs tests for: GPUs were 0.3 mm from ANTs on wsinc5-aligned sources.
+    # Plain torch in float32 is what CUDA runs.
+    f, m = _brain_with_ringing()
+    config = SynConfig(
+        shrink_factors=(2,), smoothing_sigmas=(1.0,), iterations=(6,), cc_radius=2, verb=0
+    )
+    compiled = formwarp(f, m, config=config, device=torch.device("cpu"))
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    plain = formwarp(f, m, config=config, device=torch.device("cpu"))
+    costs = [torch.tensor(r.levels[0].cost_trace) for r in (compiled, plain)]
+    assert_close(costs[1], costs[0], rtol=1e-5, atol=0)
+    assert_close(torch.stack(plain.fwd), torch.stack(compiled.fwd), rtol=0, atol=1e-3)
+
+
+@pytest.mark.parametrize("plain", [False, True])
+def test_an_offset_image_keeps_its_offset_outside_too(plain, monkeypatch):
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: plain)
+    v = _smooth_image(torch.rand(12, 14, 16, generator=torch.Generator().manual_seed(0)), 1.0)
+    away = tuple(torch.full((6, 7, 8), s) for s in (3.0, -2.0, 0.4))  # some points leave the grid
+    want = _warp_level_from_full(v, *away, (2, 2, 2))
+    assert (want == 0).any() and (want > 0).any()
+    got = _warp_level_from_full(v - 0.25, *away, (2, 2, 2), -0.25)
+    assert_close(got, want - 0.25, rtol=0, atol=1e-6)

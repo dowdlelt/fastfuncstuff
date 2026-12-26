@@ -76,7 +76,7 @@ def run(tree: Path, base: Path, source: Path, out: Path, device: str, flags: str
     )
     took = time.perf_counter() - t
     if r.returncode:
-        raise RuntimeError((r.stderr or r.stdout)[-1500:])
+        raise RuntimeError((r.stdout + r.stderr)[-1500:])
     warp = np.asarray(nib.load(str(out).replace(".nii.gz", "_WARP.nii.gz")).dataobj, np.float32)
     steps = [int(n) for n in re.findall(r"L\d+: (\d+) iters", r.stdout + r.stderr)]
     return warp.reshape(*warp.shape[:3], 3), steps, took

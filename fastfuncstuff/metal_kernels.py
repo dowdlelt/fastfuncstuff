@@ -361,16 +361,17 @@ kernel void field_peak(device const float* dx [[buffer(0)]], device const float*
 
 // An image at the displaced points of a grid that shares its centre, step voxels apart. n is
 // the image's size, the grid's, and whether its edge goes on past it (1) or only for half a
-// voxel, and then zero (0).
+// voxel, and then the value beyond (0).
 kernel void field_warp(device const float* v [[buffer(0)]], device const float* ex [[buffer(1)]],
                        device const float* ey [[buffer(2)]], device const float* ez [[buffer(3)]],
                        device float* out [[buffer(4)]], device const int* n [[buffer(5)]],
-                       constant float3& step [[buffer(6)]], uint3 g [[thread_position_in_grid]]) {
+                       constant float3& step [[buffer(6)]], constant float& beyond [[buffer(7)]],
+                       uint3 g [[thread_position_in_grid]]) {
     const int3 size = int3(n[0], n[1], n[2]), grid = int3(n[3], n[4], n[5]);
     const long at = g.x + long(grid.x) * (g.y + long(grid.y) * g.z);
     float3 p = 0.5f * float3(size - 1) - 0.5f * float3(grid - 1) * step
              + (float3(g) + float3(ex[at], ey[at], ez[at])) * step;
-    if (!n[6] && (any(p < -0.5f) || any(p >= float3(size) - 0.5f))) { out[at] = 0.0f; return; }
+    if (!n[6] && (any(p < -0.5f) || any(p >= float3(size) - 0.5f))) { out[at] = beyond; return; }
     p = clamp(p, 0.0f, float3(size - 1));
     const float3 f0 = floor(p), f = p - f0;
     const int3 i = int3(f0);
@@ -774,7 +775,11 @@ def field_peak_metal(d: _Field, ruler: tuple[float, ...]) -> float:
 
 
 def warp_image_metal(
-    image: Tensor, d: _Field, factors: tuple[int, int, int] = (1, 1, 1), replicate: bool = False
+    image: Tensor,
+    d: _Field,
+    factors: tuple[int, int, int] = (1, 1, 1),
+    replicate: bool = False,
+    beyond: float = 0.0,
 ) -> Tensor:
     """Trilinear ``image`` at the displaced points of a centred grid, ``factors`` (z, y, x) of
     its voxels apart: ``formwarp._warp_level_from_full``, or its ``_warp_diff``."""
@@ -783,7 +788,7 @@ def warp_image_metal(
     out = torch.empty_like(d[0], memory_format=torch.contiguous_format)
     step = [float(f) for f in reversed(factors)]
     e = [c.contiguous() for c in d]
-    _library(_FIELD_SRC).field_warp(image.contiguous(), *e, out, n, step, threads=grid)
+    _library(_FIELD_SRC).field_warp(image.contiguous(), *e, out, n, step, beyond, threads=grid)
     return out
 
 

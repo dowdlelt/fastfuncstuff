@@ -59,7 +59,13 @@ try:
 except ImportError:  # pragma: no cover - tqdm is a hard dep in practice
     _tqdm = None
 
-from .ants_metrics import ANTS_METRICS, ants_intensities, ants_update, combine_updates
+from .ants_metrics import (
+    ANTS_METRICS,
+    ants_intensities,
+    ants_update,
+    combine_updates,
+    rest_at_zero,
+)
 from .bspline_field import BSplineFieldSmoother, mesh_for_knots
 from .cost import (
     LocalCorrelationCPU,
@@ -741,9 +747,10 @@ def _local_cc_update(
     other windows it belongs to. Returns ``(cost, u_fixed, u_moving)``, cost = -mean r^2
     over weighted voxels, a degenerate (flat) window counting as r^2 = 1 like ANTs.
 
-    The images are on [0, 1] (:func:`ants_metrics.ants_intensities`), because "flat" is an
-    absolute variance and the blurred background sits right at it: a threshold that
-    followed the images' own maximum moved with every step and cost 0.03 mm.
+    The images are on [0, 1] (:func:`ants_metrics.ants_intensities`) with their background at
+    exactly 0 (:func:`ants_metrics.rest_at_zero`), because "flat" is an absolute variance and
+    the blurred background sits right at it: a threshold that followed the images' own
+    maximum moved with every step and cost 0.03 mm.
 
     ``tilt`` (:func:`_tilt`) takes the gradients ITK's way on a tilted grid. ``scratch``: one
     dict for a run of calls lets the CPU keep its working memory.
@@ -1586,11 +1593,11 @@ def _level_positions(
 
 
 def _warp_level_from_full(
-    full: Tensor, xd: Tensor, yd: Tensor, zd: Tensor, factors: Factors
+    full: Tensor, xd: Tensor, yd: Tensor, zd: Tensor, factors: Factors, beyond: float = 0.0
 ) -> Tensor:
     """Sample a full-resolution image at an ITK level grid's points displaced by
-    ``(xd, yd, zd)`` (level voxels), its edge value for half a voxel past it and zero
-    beyond: ITK SyN's
+    ``(xd, yd, zd)`` (level voxels), its edge value for half a voxel past it and
+    ``beyond`` after that: ITK SyN's
     ``DownsampleImagesForMetricDerivatives`` resampling. Differentiable in the field."""
     if not torch.compiler.is_compiling() and not (
         torch.is_grad_enabled() and any(t.requires_grad for t in (full, xd, yd, zd))
@@ -1598,11 +1605,11 @@ def _warp_level_from_full(
         if full.device.type == "cpu":
             from .numba_kernels import warp_level_cpu
 
-            return warp_level_cpu(full, xd, yd, zd, factors)
+            return warp_level_cpu(full, xd, yd, zd, factors, beyond)
         if full.device.type == "mps" and full.dtype == torch.float32:
             from ..metal_kernels import warp_image_metal
 
-            return warp_image_metal(full, (xd, yd, zd), factors)
+            return warp_image_metal(full, (xd, yd, zd), factors, beyond=beyond)
     pos, inside = [], torch.ones_like(xd)
     for p, n in zip(_level_positions(full.shape, xd, yd, zd, factors), full.shape, strict=True):
         pos.append(2.0 * p / (n - 1) - 1.0 if n > 1 else p * 0.0)
@@ -1611,7 +1618,7 @@ def _warp_level_from_full(
     out = F.grid_sample(
         full[None, None], grid, mode="bilinear", padding_mode="border", align_corners=True
     )[0, 0]
-    return out * inside
+    return torch.where(inside > 0, out, beyond)
 
 
 def _warp_mask(mask: Tensor, field: Field, factors: Factors) -> Tensor:
@@ -2081,7 +2088,8 @@ def _syn_level(
     guard: tuple[Tensor, ...] | None = None,
     recorder: WarpMovieRecorder | None = None,
     full_images: tuple[Tensor, Tensor, Factors] | None = None,
-    channels: Sequence[tuple[SynChannel, SynChannel | None]] = (),
+    beyond: tuple[float, float] = (0.0, 0.0),
+    channels: Sequence[tuple[SynChannel, SynChannel | None, tuple[float, float]]] = (),
     voxel: tuple[float, float, float] | None = None,
     masks: tuple[Tensor | None, Tensor | None] = (None, None),
     splines: tuple[BSplineFieldSmoother | None, BSplineFieldSmoother | None] = (None, None),
@@ -2091,8 +2099,9 @@ def _syn_level(
 
     ``full_images`` = (fixed, moving, factor) makes every warp sample those
     full-resolution images at this level's displaced points (``pyramid='itk'``)
-    instead of interpolating the shrunk ``fixed``/``moving``. ``channels`` holds each
-    further pair twice: on this level's grid, and smoothed at full resolution (or None).
+    instead of interpolating the shrunk ``fixed``/``moving``, and ``beyond`` is what those
+    two hold outside their grid. ``channels`` holds each further pair twice, on this
+    level's grid and smoothed at full resolution (or None), and its own ``beyond``.
     ``voxel`` is this level's (x, y, z) voxel size, or None for cubic. ``masks`` are the
     fixed and moving images' own, on the full grid; they are warped with their images.
     ``splines`` smooth the update and total fields in place of the Gaussians. ``axes``: the
@@ -2164,7 +2173,7 @@ def _syn_level(
     if any(s is not None for s in splines) and config.update_rule != "compose":
         raise ValueError("update_knots and total_knots need update_rule='compose'")
     local_grad = _uses_local_gradient(config)
-    asked = [config.metric, *(c.metric for c, _ in channels)]
+    asked = [config.metric, *(c.metric for c, *_ in channels)]
     if local_grad and any(m not in _LOCAL_METRICS for m in asked):
         raise ValueError(f"metric_gradient='local' has {', '.join(_LOCAL_METRICS)}; got {asked}")
     if not local_grad and (channels or config.metric in ("mi", "demons")):
@@ -2234,9 +2243,9 @@ def _syn_level(
 
     factors = full_images[2] if full_images is not None else (1, 1, 1)
 
-    def warp(level_img: Tensor, full_img: Tensor | None, d: Field) -> Tensor:
+    def warp(level_img: Tensor, full_img: Tensor | None, d: Field, out: float) -> Tensor:
         if full_img is not None:
-            return _warp_level_from_full(full_img, d[0], d[1], d[2], factors)
+            return _warp_level_from_full(full_img, d[0], d[1], d[2], factors, out)
         return _warp_diff(level_img, d[0], d[1], d[2], voxel_grid)
 
     full_f, full_m = full_images[:2] if full_images is not None else (None, None)
@@ -2262,8 +2271,8 @@ def _syn_level(
                     w_now = weight * (in_f & in_m)
                 parts = [
                     force(
-                        warp(fixed, full_f, (fxd, fyd, fzd)),
-                        warp(moving, full_m, (mxd, myd, mzd)),
+                        warp(fixed, full_f, (fxd, fyd, fzd), beyond[0]),
+                        warp(moving, full_m, (mxd, myd, mzd), beyond[1]),
                         w_now,
                         support,
                         config.metric,
@@ -2271,11 +2280,11 @@ def _syn_level(
                         config.mi_bins,
                     )
                 ]
-                for ch, full in channels:
+                for ch, full, (out_f, out_m) in channels:
                     parts.append(
                         force(
-                            warp(ch.fixed, full.fixed if full else None, (fxd, fyd, fzd)),
-                            warp(ch.moving, full.moving if full else None, (mxd, myd, mzd)),
+                            warp(ch.fixed, full.fixed if full else None, (fxd, fyd, fzd), out_f),
+                            warp(ch.moving, full.moving if full else None, (mxd, myd, mzd), out_m),
                             w_now,
                             support,
                             ch.metric,
@@ -2284,11 +2293,11 @@ def _syn_level(
                         )
                     )
                 cost, local_f, local_m = combine_updates(
-                    parts, [config.metric_weight, *(ch.weight for ch, _ in channels)]
+                    parts, [config.metric_weight, *(ch.weight for ch, *_ in channels)]
                 )
         else:
-            fmid = warp(fixed, full_f, (lf[0], lf[1], lf[2]))
-            mmid = warp(moving, full_m, (lm[0], lm[1], lm[2]))
+            fmid = warp(fixed, full_f, (lf[0], lf[1], lf[2]), beyond[0])
+            mmid = warp(moving, full_m, (lm[0], lm[1], lm[2]), beyond[1])
             cost = _metric_cost(fmid, mmid, weight, config, smoothed_weight)
         # The image term is what the level is judged and best-restored on; the penalty
         # only steers the step. Folding lowers the image metric, so scoring the two
@@ -2697,10 +2706,17 @@ def formwarp(
     # the METRIC ONLY -- ``moving`` is untouched, so the warped output below keeps
     # honest zeros where the source had no data. See mask.cross_fill_no_data.
     f_metric, m_metric = fixed, moving
+
+    def scaled(f: Tensor, m: Tensor, metric: str) -> tuple[Tensor, Tensor, tuple[float, float]]:
+        a, b = ants_intensities(f, m, config.winsorize, config.histogram_match)
+        if metric != "cc":
+            return a, b, (0.0, 0.0)
+        (a, out_a), (b, out_b) = rest_at_zero(a, f), rest_at_zero(b, m)
+        return a, b, (out_a, out_b)
+
+    beyond = (0.0, 0.0)
     if _uses_local_gradient(config):
-        f_metric, m_metric = ants_intensities(
-            fixed, moving, config.winsorize, config.histogram_match
-        )
+        f_metric, m_metric, beyond = scaled(fixed, moving, config.metric)
     elif config.histogram_match or config.winsorize != (0.0, 1.0):
         raise ValueError(
             "winsorize and histogram_match go with ANTs' metrics (cc, mi, mse, demons)"
@@ -2711,9 +2727,9 @@ def formwarp(
         cf, cm = (torch.nan_to_num(v.float().to(device)) for v in (ch.fixed, ch.moving))
         if tuple(cf.shape) != full_shape or tuple(cm.shape) != full_shape:
             raise ValueError(f"a further image pair is not on the base grid {full_shape}")
-        cf, cm = ants_intensities(cf, cm, config.winsorize, config.histogram_match)
+        cf, cm, out = scaled(cf, cm, ch.metric)
         cf, cm, _ = cross_fill_no_data(cf, cm, fixed_cover, moving_cover)
-        pairs.append(replace(ch, fixed=cf, moving=cm))
+        pairs.append((replace(ch, fixed=cf, moving=cm), out))
     if cover is not None:
         # Fold the shared support into whichever restriction the caller supplied.
         if weight is not None:
@@ -2769,10 +2785,10 @@ def formwarp(
         f_smooth, m_smooth = presmooth(f_metric), presmooth(m_metric)
         f_lvl, m_lvl = to_level(f_smooth), to_level(m_smooth)
         lvl_pairs = []
-        for ch in pairs:
+        for ch, out in pairs:
             full = replace(ch, fixed=presmooth(ch.fixed), moving=presmooth(ch.moving))
             on_level = replace(ch, fixed=to_level(full.fixed), moving=to_level(full.moving))
-            lvl_pairs.append((on_level, full if itk_pyramid else None))
+            lvl_pairs.append((on_level, full if itk_pyramid else None, out))
 
         if weight is not None:
             w_lvl = to_level(weight).clamp(min=0.0)
@@ -2841,6 +2857,7 @@ def formwarp(
             guard=guard,
             recorder=recorder,
             full_images=(f_smooth, m_smooth, factors) if itk_pyramid else None,
+            beyond=beyond,
             channels=lvl_pairs,
             voxel=None
             if spacing is None

@@ -280,6 +280,20 @@ def _match_histogram(v: Tensor, ref: Tensor, bins: int = 256, points: int = 12) 
     return y0 + (v - x0) * slope
 
 
+def rest_at_zero(scaled: Tensor, raw: Tensor) -> tuple[Tensor, float]:
+    """``scaled`` moved so its empty background is exactly 0, and what ITK then reads beyond
+    the image (its own 0). For CC, which an offset does not change.
+
+    Interpolation rings below zero, so [0, 1] puts the zeros of an aligned scan at 0.03, say.
+    CC calls a window flat below a variance of 2e-16, and in float32 a background of 0.03 is
+    not that flat once it is resampled: the first cost was 2% off and the warp 0.3 mm."""
+    empty = raw == 0
+    if not int(empty.sum()) > int((raw == raw.min()).sum()):
+        return scaled, 0.0
+    level = float(torch.where(empty, scaled, torch.full_like(scaled, -torch.inf)).max())
+    return scaled - level, -level
+
+
 def ants_intensities(
     fixed: Tensor,
     moving: Tensor,

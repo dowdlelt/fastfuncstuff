@@ -139,3 +139,9 @@ def test_a_whole_fit():
         a, b = (fw.formwarp(fixed, moving, config=cfg, device=d).fwd for d in (CPU, MPS))
         assert max(float((x - y.cpu()).abs().max()) for x, y in zip(a, b, strict=True)) < 0.05
         assert float(a[0].abs().max()) > 0.3
+
+
+def test_the_value_beyond_an_image():
+    v = fw._smooth_image(torch.rand(SHAPE, generator=torch.Generator().manual_seed(1)), 1.0) - 0.4
+    d = _field(6.0, 3)  # far enough for points to leave the grid
+    _same(lambda a, b: fw._warp_level_from_full(a, *b, (1, 1, 1), -0.4), v, d)

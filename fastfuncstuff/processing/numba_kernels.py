@@ -5919,7 +5919,7 @@ def _trilinear_zeros_3ch(d, nx, ny, nz, x, y, z):
 
 
 @njit(parallel=True, cache=True)
-def _warp_level_kernel(v, ex, ey, ez, step, out):
+def _warp_level_kernel(v, ex, ey, ez, step, beyond, out):
     nz, ny, nx = v.shape
     mz, my, mx = ex.shape
     dt = ex.dtype
@@ -5934,7 +5934,7 @@ def _warp_level_kernel(v, ex, ey, ez, step, out):
                 x = x0 + (i + float(ex[k, j, i])) * sx
                 y = y0 + (j + float(ey[k, j, i])) * sy
                 z = z0 + (k + float(ez[k, j, i])) * sz
-                s = 0.0
+                s = beyond
                 if (
                     x >= -0.5
                     and x < nx - 0.5
@@ -5943,6 +5943,7 @@ def _warp_level_kernel(v, ex, ey, ez, step, out):
                     and z >= -0.5
                     and z < nz - 0.5
                 ):
+                    s = 0.0
                     x = min(max(x, 0.0), nx - 1.0)
                     y = min(max(y, 0.0), ny - 1.0)
                     z = min(max(z, 0.0), nz - 1.0)
@@ -5966,13 +5967,18 @@ def _warp_level_kernel(v, ex, ey, ez, step, out):
 
 
 def warp_level_cpu(
-    full: Tensor, xd: Tensor, yd: Tensor, zd: Tensor, factors: tuple[int, int, int]
+    full: Tensor,
+    xd: Tensor,
+    yd: Tensor,
+    zd: Tensor,
+    factors: tuple[int, int, int],
+    beyond: float = 0.0,
 ) -> Tensor:
     """Fused CPU ``formwarp._warp_level_from_full``."""
     v, ex, ey, ez = (np.ascontiguousarray(t.detach().numpy()) for t in (full, xd, yd, zd))
     out = np.empty_like(ex)
     step = tuple(float(f) for f in factors)
-    _with_threads(_warp_level_kernel, v, ex, ey, ez, step, out)
+    _with_threads(_warp_level_kernel, v, ex, ey, ez, step, float(beyond), out)
     return torch.from_numpy(out)
 
 
