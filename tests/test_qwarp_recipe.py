@@ -42,3 +42,15 @@ def test_batch_job_line_recipe_applies_over_top_level_defaults():
     top = parse_args(BASE)
     job = parse_args([*BASE, "-qwarp_recipe", "afni"], top)
     assert _recipe_value(job, "gn_target", "gn_target") == "cost"
+
+
+def test_no_y_displacement_also_stops_z_as_in_3dqwarp(capsys):
+    from fastfuncstuff.cli.qwarp import _build_config
+
+    def flags(*extra):
+        return _build_config(parse_args([*BASE, *extra]), (1.0, 1.0, 1.0)).warp_flags
+
+    assert flags("-noYdis") == 2
+    assert flags("-noYdis", "-qwarp_recipe", "afni") == 6
+    assert "switches z off" in capsys.readouterr().out
+    assert flags("-noXdis", "-noZdis", "-qwarp_recipe", "afni") == 5

@@ -1899,6 +1899,10 @@ def _build_config(
         warp_flags |= 2
     if args.noZdis:
         warp_flags |= 4
+    elif args.noYdis and args.qwarp_recipe == "afni":
+        # Its z parameters are switched by the y flag (HCwarp_setup_basis and the others).
+        warp_flags |= 4
+        print("-noYdis: 3dQwarp switches z off as well, and so does -qwarp_recipe afni")
 
     axis_weights = (1.0, 1.0, 1.0)
     if args.axweight is not None:
