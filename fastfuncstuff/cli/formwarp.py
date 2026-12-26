@@ -104,6 +104,16 @@ def _int_list(spec: str) -> tuple[int, ...]:
     return tuple(int(p) for p in spec.replace(",", "x").split("x") if p != "")
 
 
+def _knots(spec: str, voxdims: Sequence[float] | None):
+    """A knot distance in voxels, or a lattice's spans per axis."""
+    if "x" in spec.replace("vox", ""):
+        spans = _int_list(spec)
+        if len(spans) != 3 or min(spans) < 0:
+            raise ValueError(f"{spec!r} is not a lattice: use 7x8x7")
+        return spans
+    return to_voxels(voxels_arg(spec), voxdims)
+
+
 def _style_knobs(args, voxdims: Sequence[float] | None = None) -> dict:
     """The style's values for the style-dependent knobs, overridden by explicit flags."""
     knobs = dict(LEGACY_SYN) if args.style == "legacy" else {}
@@ -111,6 +121,9 @@ def _style_knobs(args, voxdims: Sequence[float] | None = None) -> dict:
         "grad_step": None if args.grad_step is None else to_voxels(args.grad_step, voxdims),
         "update_var": None if args.update_var is None else parse_variance(args.update_var, voxdims),
         "total_var": None if args.total_var is None else parse_variance(args.total_var, voxdims),
+        "update_knots": None if args.update_knots is None else _knots(args.update_knots, voxdims),
+        "total_knots": None if args.total_knots is None else _knots(args.total_knots, voxdims),
+        "spline_order": args.spline_order,
         "shrink_factors": None if args.shrink is None else parse_shrink(args.shrink, voxdims),
         "smoothing_sigmas": None if args.smooth is None else parse_schedule(args.smooth, voxdims),
         "iterations": None if args.iters is None else _int_list(args.iters),
@@ -405,6 +418,27 @@ def parse_args(
         "ANTs' SyN[,,totalFieldVariance]). One value for all levels, or one per level. "
         "Applied to the ACCUMULATED field every iteration, so a nonzero value at every "
         "level decays the warp as it is built. 0.5mm instead gives the smoothing SIGMA in mm.",
+    )
+    p.add_argument(
+        "-update_knots",
+        default=None,
+        metavar="DIST|NXxNYxNZ",
+        help="Smooth the update field with a B-spline lattice instead of -update_var, as "
+        "ANTs' BSplineSyN[0.1,26,0,3]: the distance between knots at the first level "
+        "(26mm, or voxels), halved at every level after it, or the lattice itself there "
+        "(7x8x7 spans). antsRegistrationSyN.sh -t b uses 26mm.",
+    )
+    p.add_argument(
+        "-total_knots",
+        default=None,
+        metavar="DIST|NXxNYxNZ",
+        help="The same for the total field, instead of -total_var (default 0 = off).",
+    )
+    p.add_argument(
+        "-spline_order",
+        type=int,
+        default=None,
+        help=f"Order of those B-splines (default {_D.spline_order}).",
     )
     p.add_argument(
         "-invert_iters",

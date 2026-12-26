@@ -1635,3 +1635,39 @@ def test_mutual_information_is_the_same_compiled_and_scattered():
     assert float(joint.sum()) == pytest.approx(float(inside.sum()))
     table = torch.rand(32, 32, generator=g, dtype=torch.float64)
     assert_close(mattes_force_cpu(f, m, inside, scale, table), force(table), rtol=0, atol=1e-12)
+
+
+def test_an_image_ends_half_a_voxel_past_its_last_one():
+    """ITK's rule, on the compiled path and the differentiable one."""
+    from fastfuncstuff.processing.formwarp import _warp_level_from_full
+
+    ramp = torch.arange(1.0, 7.0).view(1, 1, 6).expand(4, 5, 6).contiguous()
+    zero = torch.zeros(4, 5, 6)
+    for step, want in ((-0.3, 1.0), (-0.7, 0.0), (0.5, 1.5), (5.3, 6.0), (5.6, 0.0)):
+        for leaf in (False, True):
+            xd = torch.full((4, 5, 6), step).requires_grad_(leaf)
+            got = _warp_level_from_full(ramp, xd, zero, zero, (1, 1, 1)).detach()
+            assert float(got[1, 1, 0]) == pytest.approx(want), (step, leaf)
+
+
+def test_b_spline_smoothing_recovers_a_shift():
+    fixed, moving = _blobs(24, 28, 30), _blobs(24, 28, 30, shift=(1.5, -1.0, 1.0))
+    before = float(((moving - fixed) ** 2).mean())
+    for knots in (6.0, (6, 6, 6)):  # coarser, and the edges hold every control point
+        cfg = SynConfig(metric="cc", shrink_factors=(2, 1), smoothing_sigmas=(1.0, 0.0),
+                        iterations=(25, 15), update_knots=knots, verb=0)  # fmt: skip
+        res = formwarp(fixed, moving, config=cfg, device=DEVICE)
+        assert float(((res.warped - fixed) ** 2).mean()) < 0.1 * before
+    with pytest.raises(ValueError, match="compose"):
+        cfg.update_rule = "additive"
+        formwarp(fixed, moving, config=cfg, device=DEVICE)
+
+
+def test_knots_on_the_command_line():
+    from fastfuncstuff.cli.formwarp import _knots
+
+    assert _knots("26mm", (2.0, 2.0, 2.0)) == 13.0
+    assert _knots("13", (2.0, 2.0, 2.0)) == _knots("13vox", (2.0, 2.0, 2.0)) == 13.0
+    assert _knots("7x8x7", None) == (7, 8, 7)
+    with pytest.raises(ValueError, match="lattice"):
+        _knots("7x8", None)

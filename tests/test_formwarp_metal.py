@@ -100,6 +100,17 @@ def test_intensities():
     _same(lambda a, b: ants_intensities(a, b, (0.01, 0.99), True), *_images())
 
 
+def test_b_spline_smoothing():
+    from fastfuncstuff.processing.bspline_field import BSplineFieldSmoother
+
+    trust = (torch.rand(SHAPE, generator=torch.Generator().manual_seed(6)) - 0.3).clamp(min=0)
+    for conf in (None, trust):
+        _same(
+            lambda d, c: BSplineFieldSmoother(SHAPE, (3, 5, 4), device=d[0].device)(d, c),
+            _field(1.0, 7), conf,
+        )  # fmt: skip
+
+
 def test_a_whole_fit():
     fixed, moving = _images()[0], torch.roll(_images()[0], 1, dims=2)
     for metric in ("cc", "mi"):

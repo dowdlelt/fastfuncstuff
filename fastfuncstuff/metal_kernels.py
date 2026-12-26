@@ -351,7 +351,8 @@ kernel void field_peak(device const float* dx [[buffer(0)]], device const float*
 }
 
 // An image at the displaced points of a grid that shares its centre, step voxels apart. n is
-// the image's size, the grid's, and whether its edge goes on past it (1) or it is zero (0).
+// the image's size, the grid's, and whether its edge goes on past it (1) or only for half a
+// voxel, and then zero (0).
 kernel void field_warp(device const float* v [[buffer(0)]], device const float* ex [[buffer(1)]],
                        device const float* ey [[buffer(2)]], device const float* ez [[buffer(3)]],
                        device float* out [[buffer(4)]], device const int* n [[buffer(5)]],
@@ -360,9 +361,8 @@ kernel void field_warp(device const float* v [[buffer(0)]], device const float* 
     const long at = g.x + long(grid.x) * (g.y + long(grid.y) * g.z);
     float3 p = 0.5f * float3(size - 1) - 0.5f * float3(grid - 1) * step
              + (float3(g) + float3(ex[at], ey[at], ez[at])) * step;
-    p = select(p, float3(0.0f), size == 1);
-    if (n[6]) p = clamp(p, 0.0f, float3(size - 1));
-    else if (any(p <= -1.0f) || any(p >= float3(size))) { out[at] = 0.0f; return; }
+    if (!n[6] && (any(p < -0.5f) || any(p >= float3(size) - 0.5f))) { out[at] = 0.0f; return; }
+    p = clamp(p, 0.0f, float3(size - 1));
     const float3 f0 = floor(p), f = p - f0;
     const int3 i = int3(f0);
     float s = 0.0f;

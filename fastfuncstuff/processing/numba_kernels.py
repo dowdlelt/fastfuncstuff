@@ -5761,14 +5761,24 @@ def _warp_level_kernel(v, ex, ey, ez, step, out):
     for k in prange(mz):  # ty: ignore[not-iterable]
         for j in range(my):
             for i in range(mx):
-                x = x0 + (i + float(ex[k, j, i])) * sx if nx > 1 else 0.0
-                y = y0 + (j + float(ey[k, j, i])) * sy if ny > 1 else 0.0
-                z = z0 + (k + float(ez[k, j, i])) * sz if nz > 1 else 0.0
+                x = x0 + (i + float(ex[k, j, i])) * sx
+                y = y0 + (j + float(ey[k, j, i])) * sy
+                z = z0 + (k + float(ez[k, j, i])) * sz
                 s = 0.0
-                if x > -1.0 and x < nx and y > -1.0 and y < ny and z > -1.0 and z < nz:
-                    ix = int(math.floor(x))
-                    iy = int(math.floor(y))
-                    iz = int(math.floor(z))
+                if (
+                    x >= -0.5
+                    and x < nx - 0.5
+                    and y >= -0.5
+                    and y < ny - 0.5
+                    and z >= -0.5
+                    and z < nz - 0.5
+                ):
+                    x = min(max(x, 0.0), nx - 1.0)
+                    y = min(max(y, 0.0), ny - 1.0)
+                    z = min(max(z, 0.0), nz - 1.0)
+                    ix = int(x)
+                    iy = int(y)
+                    iz = int(z)
                     fx = x - ix
                     fy = y - iy
                     fz = z - iz
@@ -5776,7 +5786,7 @@ def _warp_level_kernel(v, ex, ey, ez, step, out):
                         cx = ix + (c & 1)
                         cy = iy + ((c >> 1) & 1)
                         cz = iz + (c >> 2)
-                        if cx < 0 or cx >= nx or cy < 0 or cy >= ny or cz < 0 or cz >= nz:
+                        if cx >= nx or cy >= ny or cz >= nz:
                             continue
                         w = fx if c & 1 else 1.0 - fx
                         w *= fy if c & 2 else 1.0 - fy

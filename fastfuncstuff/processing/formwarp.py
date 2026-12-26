@@ -50,6 +50,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from fastfuncstuff.memory import plan_nonlinear_memory
+from fastfuncstuff.units import voxel_scale
 from fastfuncstuff.utils import _prefers_cuda_batching
 
 try:
@@ -58,6 +59,7 @@ except ImportError:  # pragma: no cover - tqdm is a hard dep in practice
     _tqdm = None
 
 from .ants_metrics import ANTS_METRICS, ants_intensities, ants_update, combine_updates
+from .bspline_field import BSplineFieldSmoother, mesh_for_knots
 from .cost import (
     LocalCorrelationCPU,
     _fused_on_cpu,
@@ -83,6 +85,7 @@ _EPS = 1e-6
 
 # A displacement field as a (xd, yd, zd) triple, each (nz, ny, nx) in voxel units.
 Field = tuple[Tensor, Tensor, Tensor]
+Knots = float | tuple[int, int, int]
 
 # Bit flags shared with the qwarp engine's warp_flags (no-displacement per axis).
 NO_X_DISP = 1
@@ -191,6 +194,16 @@ class SynConfig:
     (LNCC 0.374 against 0.549): it re-smooths the *accumulated* field on every
     iteration, so the warp decays as fast as it is built. If it is useful at all it will
     be at one level, which is what the per-level form is for."""
+
+    update_knots: Knots = 0.0
+    """Smooth the update field with a B-spline lattice instead, as ANTs' BSplineSyN[,26]:
+    the knot distance at the first level in voxels, or the spans per axis (x, y, z) there.
+    Halved (doubled) at every level. 0 = the Gaussian of :attr:`update_var`."""
+
+    total_knots: Knots = 0.0
+    """The same for the accumulated field, in place of :attr:`total_var`."""
+
+    spline_order: int = 3
 
     shrink_factors: tuple[int, ...] = (8, 4, 2, 1)
     """Per-level isotropic downsample factor (ANTs -f). Coarse-to-fine."""
@@ -1459,7 +1472,8 @@ def _warp_level_from_full(
     full: Tensor, xd: Tensor, yd: Tensor, zd: Tensor, factors: Factors
 ) -> Tensor:
     """Sample a full-resolution image at an ITK level grid's points displaced by
-    ``(xd, yd, zd)`` (level voxels), zero outside: ITK SyN's
+    ``(xd, yd, zd)`` (level voxels), its edge value for half a voxel past it and zero
+    beyond: ITK SyN's
     ``DownsampleImagesForMetricDerivatives`` resampling. Differentiable in the field."""
     if not torch.compiler.is_compiling() and not (
         torch.is_grad_enabled() and any(t.requires_grad for t in (full, xd, yd, zd))
@@ -1472,14 +1486,15 @@ def _warp_level_from_full(
             from ..metal_kernels import warp_image_metal
 
             return warp_image_metal(full, (xd, yd, zd), factors)
-    pos = [
-        2.0 * p / (n - 1) - 1.0 if n > 1 else p * 0.0
-        for p, n in zip(_level_positions(full.shape, xd, yd, zd, factors), full.shape, strict=True)
-    ]
+    pos, inside = [], torch.ones_like(xd)
+    for p, n in zip(_level_positions(full.shape, xd, yd, zd, factors), full.shape, strict=True):
+        pos.append(2.0 * p / (n - 1) - 1.0 if n > 1 else p * 0.0)
+        inside = inside * ((p >= -0.5) & (p < n - 0.5))
     grid = torch.stack([pos[2], pos[1], pos[0]], dim=-1)[None]
-    return F.grid_sample(
-        full[None, None], grid, mode="bilinear", padding_mode="zeros", align_corners=True
+    out = F.grid_sample(
+        full[None, None], grid, mode="bilinear", padding_mode="border", align_corners=True
     )[0, 0]
+    return out * inside
 
 
 def _warp_mask(mask: Tensor, field: Field, factors: Factors) -> Tensor:
@@ -1932,6 +1947,7 @@ def _syn_level(
     channels: Sequence[tuple[SynChannel, SynChannel | None]] = (),
     voxel: tuple[float, float, float] | None = None,
     masks: tuple[Tensor | None, Tensor | None] = (None, None),
+    splines: tuple[BSplineFieldSmoother | None, BSplineFieldSmoother | None] = (None, None),
 ) -> tuple[tuple[Field, Field, Field, Field], LevelStats]:
     """Run up to ``n_iter`` symmetric SyN updates at one resolution.
 
@@ -1941,6 +1957,7 @@ def _syn_level(
     further pair twice: on this level's grid, and smoothed at full resolution (or None).
     ``voxel`` is this level's (x, y, z) voxel size, or None for cubic. ``masks`` are the
     fixed and moving images' own, on the full grid; they are warped with their images.
+    ``splines`` smooth the update and total fields in place of the Gaussians.
 
     ``fields`` is ``(phi_f, inv_f, phi_m, inv_m)`` as (xd, yd, zd) triples on this
     grid. Returns the **best-cost** fields seen, not the last: greedy SyN overshoots
@@ -2005,6 +2022,8 @@ def _syn_level(
 
     if config.update_rule == "compose" and config.inverter != "itk":
         raise ValueError("update_rule='compose' needs inverter='itk'")
+    if any(s is not None for s in splines) and config.update_rule != "compose":
+        raise ValueError("update_knots and total_knots need update_rule='compose'")
     local_grad = _uses_local_gradient(config)
     asked = [config.metric, *(c.metric for c, _ in channels)]
     if local_grad and any(m not in _LOCAL_METRICS for m in asked):
@@ -2035,6 +2054,9 @@ def _syn_level(
 
     def gradient(v: Tensor) -> Field:
         return per_mm(_itk_gradient(v))
+
+    def regularize_total(v: Field) -> Field:
+        return _regularize_field(v, total_var, config) if splines[1] is None else splines[1](v)
 
     mean_sq = 1.0 if voxel is None else sum(s * s for s in voxel) / 3.0
     masked = masks[0] is not None or masks[1] is not None
@@ -2070,7 +2092,7 @@ def _syn_level(
     factors = full_images[2] if full_images is not None else (1, 1, 1)
 
     def warp(level_img: Tensor, full_img: Tensor | None, d: Field) -> Tensor:
-        if full_img is not None and max(factors) > 1:
+        if full_img is not None:
             return _warp_level_from_full(full_img, d[0], d[1], d[2], factors)
         return _warp_diff(level_img, d[0], d[1], d[2], voxel_grid)
 
@@ -2207,8 +2229,19 @@ def _syn_level(
         umx, umy, umz = per_mm((umx, umy, umz))
 
         # Fluid regularization of the update fields.
-        ufx, ufy, ufz = _regularize_field((ufx, ufy, ufz), update_var, config)
-        umx, umy, umz = _regularize_field((umx, umy, umz), update_var, config)
+        if splines[0] is None:
+            ufx, ufy, ufz = _regularize_field((ufx, ufy, ufz), update_var, config)
+            umx, umy, umz = _regularize_field((umx, umy, umz), update_var, config)
+        else:
+            # A mask is a confidence here, resampled linearly; the metric takes it nearest.
+            # The force along the moving image's gradient gets the fixed image's, and the
+            # other way round: it is the fixed half that it moves.
+            trust = [
+                None if k is None else _warp_level_from_full(k.to(ufx.dtype), *d, factors)
+                for k, d in zip(masks, ((fxd, fyd, fzd), (mxd, myd, mzd)), strict=True)
+            ]
+            ufx, ufy, ufz = splines[0]((ufx, ufy, ufz), trust[1])
+            umx, umy, umz = splines[0]((umx, umy, umz), trust[0])
 
         # Then drop whatever of that update points into a no-data region, leaving the
         # two tangential directions untouched. After the smoothing, so the fluid step
@@ -2239,19 +2272,11 @@ def _syn_level(
         if config.update_rule == "compose":
             # ITK SyN: the moving image's update moves the fixed half and vice versa,
             # composed onto each half's image->middle field, then both re-derived.
-            inv_f_tmp = _regularize_field(
-                _compose_update(
-                    (umx, umy, umz), (ifxd, ifyd, ifzd), scale_m, voxel_grid=voxel_grid
-                ),
-                total_var,
-                config,
+            inv_f_tmp = regularize_total(
+                _compose_update((umx, umy, umz), (ifxd, ifyd, ifzd), scale_m, voxel_grid=voxel_grid)
             )
-            inv_m_tmp = _regularize_field(
-                _compose_update(
-                    (ufx, ufy, ufz), (imxd, imyd, imzd), scale_f, voxel_grid=voxel_grid
-                ),
-                total_var,
-                config,
+            inv_m_tmp = regularize_total(
+                _compose_update((ufx, ufy, ufz), (imxd, imyd, imzd), scale_f, voxel_grid=voxel_grid)
             )
             fxd, fyd, fzd = _invert_field_itk(inv_f_tmp, (fxd, fyd, fzd), voxel_grid=voxel_grid)
             ifxd, ifyd, ifzd = _invert_field_itk((fxd, fyd, fzd), inv_f_tmp, voxel_grid=voxel_grid)
@@ -2616,6 +2641,21 @@ def formwarp(
             inv_f = _resize_field(*inv_f, target)
             phi_m = _resize_field(*phi_m, target)
             inv_m = _resize_field(*inv_m, target)
+
+        def level_spline(
+            knots: Knots, _lev: int = lev, _shape=target
+        ) -> BSplineFieldSmoother | None:
+            if not any(knots) if isinstance(knots, tuple) else knots <= 0:
+                return None
+            if isinstance(knots, tuple):
+                spans = list(knots)
+            else:
+                sizes = spacing or (1.0, 1.0, 1.0)
+                gap = knots * (voxel_scale(sizes) if spacing else 1.0)
+                spans = mesh_for_knots(full_shape, sizes, gap)
+            mesh = [k << _lev for k in spans]
+            return BSplineFieldSmoother(_shape, mesh, config.spline_order, device, fixed.dtype)
+
         prev_factors = factors
         if n_iter <= 0:  # ANTs' "x0": the level's grid, and nothing done on it
             level_stats.append(LevelStats(0, 0, 0, early_stopped=False))
@@ -2659,6 +2699,7 @@ def formwarp(
                 spacing[2] * factors[0] / min(spacing),
             ),
             masks=metric_masks,  # type: ignore[arg-type]
+            splines=(level_spline(config.update_knots), level_spline(config.total_knots)),
         )
         level_stats.append(stats)
         if recorder is not None:
