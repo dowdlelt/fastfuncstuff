@@ -11,12 +11,13 @@ import hashlib
 import itertools
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
 import torch
 
+from . import compare
 from .acquire import (
     acquire,
     add_noise,
@@ -286,6 +287,14 @@ def build_allineate(parent: Parent, p: dict, seed: int, device) -> Pair:
         base_grid=bg, source_grid=sg, mask=bmask.cpu(), truth=m_true,
         start=np.linalg.inv(sh["affine"]) @ bg.affine,
     )  # fmt: skip
+
+
+def nudged(pair: Pair, k: int, seed: int) -> Pair:
+    """The pair with its source header moved by compare.NUDGE_MM, in a direction of its own
+    for each ``k``. The voxels stay, so the right answer in voxels does too."""
+    step = np.eye(4)
+    step[:3, 3] = compare.NUDGE_MM * random_direction(np.random.default_rng([seed, k]))
+    return replace(pair, source_header=pair.source_grid.header(step @ pair.source_header["affine"]))
 
 
 def _epi_distortion(parent: Parent, sg: Grid, moved: np.ndarray, p: dict, rng) -> EpiDistortion:

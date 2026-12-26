@@ -22,6 +22,9 @@ Usage:
     # Mess it up: every nuisance mixed at random, an EPI mean against itself
     ffs_synthbench -preset epi_warp_mess -parent epi_mean.nii.gz -n 20 -out mess.tsv
 
+    # Did a change help? Rerun an older table's cases with today's code, each case five times
+    ffs_synthbench -against old.tsv -parent epi_mean.nii.gz -nudge 4 -out new.tsv
+
     # Motion along a real path, three independent readouts, slices timed one by one
     ffs_synthbench -suite moco -parent epi_08mm.nii.gz -trace motion.1D -nvol 40 \\
         -readout box,kspace,gauss -timing slice -out moco.tsv
@@ -82,6 +85,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Instead of drawing: rerun exactly the recipes (parent, axes, seed) of a "
         "results TSV, e.g. a regression set of past failures, with the -arm(s) given "
         "or each row's own arm.",
+    )
+    p.add_argument(
+        "-against",
+        default=None,
+        metavar="OLD_TSV",
+        help="Rerun the cases of an older results TSV (as -cases does), then say which were "
+        "gained and lost. Run the old table with the old version of the code.",
+    )
+    p.add_argument(
+        "-compare",
+        nargs=2,
+        default=None,
+        metavar=("OLD_TSV", "NEW_TSV"),
+        help="Only compare two results tables of the same cases; nothing is fitted.",
+    )
+    p.add_argument(
+        "-nudge",
+        type=int,
+        default=0,
+        metavar="N",
+        help="allineate: fit every case N more times, from headers moved by a thousandth of a "
+        "millimetre. A case whose fits disagree is a coin flip and counts for neither side. "
+        "Costs N more fits a case.",
     )
     p.add_argument("-parent", nargs="+", default=[], metavar="NII",
                    help="Parent images (a sibling <stem>_brainmask/_mask is its brain "
@@ -216,11 +242,15 @@ def _summary(rows: list[dict], axes: dict[str, list], suite: str, ok_mm: float) 
 def _replay(args, parents, device) -> int:
     """Draw the worst ``-worst`` rows per arm of a results TSV: every case is rebuilt from
     its recipe (parent checksum, axis values, seed), so nothing big had to be kept."""
-    from fastfuncstuff.synth import figures
+    from fastfuncstuff.synth import compare, figures
     from fastfuncstuff.synth.suites import BUILDERS, PAIRED, SUITES, baseline, run_arm
 
     with open(args.replay, newline="") as f:
-        rows = [r for r in csv.DictReader(f, delimiter="\t") if not r.get("error")]
+        rows = [
+            r
+            for r in compare.first_fits(list(csv.DictReader(f, delimiter="\t")))
+            if not r.get("error")
+        ]
     rows = [r for r in rows if r["suite"] == args.suite]
     by_sha = {par.sha: par for par in parents}
     key = "epe_mean_mm" if args.suite == "warp" else "err_p95_mm"
@@ -279,6 +309,7 @@ def main(argv: list[str] | None = None) -> int:
         baseline,
         case_seed,
         draw_cases,
+        nudged,
         run_arm,
         seed_params,
     )
@@ -286,12 +317,19 @@ def main(argv: list[str] | None = None) -> int:
     from fastfuncstuff.utils import REGISTRATION_TF32
 
     args = parse_args(argv)
+    from fastfuncstuff.synth import compare
     from fastfuncstuff.synth.suites import PRESETS
 
+    if args.compare:
+        print(compare.report(*(compare.read_rows(p) for p in args.compare), args.ok_mm))
+        return 0
+    if args.against:
+        if args.cases:
+            raise SystemExit("-against reruns its own cases: give it or -cases, not both")
+        args.cases = args.against
     case_rows: list[dict] = []
     if args.cases:
-        with open(args.cases, newline="") as f:
-            case_rows = [r for r in csv.DictReader(f, delimiter="\t")]
+        case_rows = compare.first_fits(compare.read_rows(args.cases))
         if not case_rows:
             raise SystemExit(f"-cases {args.cases}: no rows")
         args.suite = args.suite or case_rows[0]["suite"]
@@ -302,6 +340,8 @@ def main(argv: list[str] | None = None) -> int:
         args.suite = suite
     if not args.suite:
         raise SystemExit("give -suite, -preset or -cases")
+    if args.nudge and args.suite != "allineate":
+        raise SystemExit("-nudge moves the source's header: it is for the allineate suite")
     device = setup_device(args.device, tf32=REGISTRATION_TF32)
     axes = _axis_values(args, args.suite)
     arms = _arms(args)
@@ -322,6 +362,8 @@ def main(argv: list[str] | None = None) -> int:
     row_arm: dict[int, tuple[str, str, str]] = {}
     if case_rows:
         by_sha = {par.sha: par for par in parents}
+        if args.arm:  # the given arms run on every case once, however many arms had it
+            case_rows = list({compare.case_key(r): r for r in case_rows}.values())
         for r in case_rows:
             par = by_sha.get(r["parent_sha"])
             if par is None:
@@ -349,8 +391,9 @@ def main(argv: list[str] | None = None) -> int:
     writer = None
     rows: list[dict] = []
     save_root = Path(args.save_cases) if args.save_cases else None
-    bar = tqdm(total=len(plan) * len(arms), desc="ffs_synthbench", leave=True,
-               disable=len(plan) * len(arms) < 2 or args.verb < 1, file=sys.stderr)  # fmt: skip
+    n_fits = len(plan) * (1 if row_arm else len(arms)) * (args.nudge + 1)
+    bar = tqdm(total=n_fits, desc="ffs_synthbench", leave=True,
+               disable=n_fits < 2 or args.verb < 1, file=sys.stderr)  # fmt: skip
     t_all = time.monotonic()
     try:
         for i, (par, params, seed) in enumerate(plan):
@@ -359,9 +402,12 @@ def main(argv: list[str] | None = None) -> int:
             pair = BUILDERS[args.suite](par, params, seed, device)
             if save_root is not None:
                 _save_case(save_root, f"{par.name}_{seed:08x}", pair, recipe)
-            for name, tool, targs in [row_arm[i]] if i in row_arm else arms:
+            fits = [(*arm, k) for arm in ([row_arm[i]] if i in row_arm else arms)
+                    for k in range(args.nudge + 1)]  # fmt: skip
+            for name, tool, targs, k in fits:
                 row = {**recipe, "arm": name, "tool": f"ffs_{tool}",
-                       "tool_version": TOOL_VERSIONS.get(f"ffs_{tool}", ""), "args": targs}  # fmt: skip
+                       "tool_version": TOOL_VERSIONS.get(f"ffs_{tool}", ""), "args": targs,
+                       "nudge": k}  # fmt: skip
                 try:
                     truth = None
                     if args.suite in PAIRED:
@@ -374,13 +420,14 @@ def main(argv: list[str] | None = None) -> int:
                             baselines[key] = (m0, float(moved.mean()))
                         truth = baselines[key][0]
                         row["baseline_from_header_mm"] = round(baselines[key][1], 4)
-                    metrics, dt = run_arm(args.suite, tool, targs, pair, device, truth=truth)
+                    seen = nudged(pair, k, seed) if k else pair
+                    metrics, dt = run_arm(args.suite, tool, targs, seen, device, truth=truth)
                     row.update(seconds=round(dt, 3), error="", **metrics)
                 except Exception as exc:  # a crash is a blind spot too: record it, go on
                     row.update(seconds=float("nan"), error=f"{type(exc).__name__}: {exc}"[:300])
                 rows.append(row)
                 if writer is None:  # fixed columns: a crash row has no metrics to name them
-                    cols = [*recipe, "arm", "tool", "tool_version", "args", "seconds", "error",
+                    cols = [*recipe, "arm", "tool", "tool_version", "args", "nudge", "seconds", "error",
                             *METRICS[args.suite]]  # fmt: skip
                     writer = csv.DictWriter(out, fieldnames=cols, delimiter="\t", restval="")
                     writer.writeheader()
@@ -396,6 +443,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n{len(plan)} cases x {len(arms)} arms in {time.monotonic() - t_all:.0f} s on {device}",
               file=sys.stderr)  # fmt: skip
         print(_summary(rows, axes, args.suite, args.ok_mm), file=sys.stderr)
+        if args.nudge:
+            print(f"\nOver {args.nudge + 1} fits of each case:", file=sys.stderr)
+            print(compare.steadiness(rows, args.ok_mm), file=sys.stderr)
+    if args.against and rows:
+        print(compare.report(compare.read_rows(args.against), rows, args.ok_mm))
     return 0
 
 
