@@ -729,6 +729,17 @@ def _pad_volume_faces(vol: Tensor, padding: Padding3D) -> Tensor:
     return _pad_volume(vol, (px0, px1), (py0, py1), (pz0, pz1))
 
 
+def _extend_volume_faces(vol: Tensor, padding: Padding3D) -> Tensor:
+    """:func:`_pad_volume_faces` with the edge values carried outwards, for a warp field:
+    zeros past an edge that moves are a cliff, which the penalty takes for a huge fold."""
+    px0, px1, py0, py1, pz0, pz1 = _padding_faces(padding)
+    for axis, (lo, hi) in enumerate(((pz0, pz1), (py0, py1), (px0, px1))):
+        n = vol.shape[axis]
+        at = torch.arange(-lo, n + hi, device=vol.device).clamp(0, n - 1)
+        vol = vol.index_select(axis, at)
+    return vol
+
+
 def _crop_padding(vol: Tensor, padding: Padding3D, shape: tuple[int, int, int]) -> Tensor:
     """Undo ``_pad_volume_faces``, returning a tensor on the original ``(nz, ny, nx)``.
 
@@ -951,9 +962,9 @@ def qwarp(
     if initial_warp is not None:
         # Pad the initial warp if needed
         if do_pad:
-            state.xd = _pad_volume_faces(initial_warp[0].float().to(device), padding)
-            state.yd = _pad_volume_faces(initial_warp[1].float().to(device), padding)
-            state.zd = _pad_volume_faces(initial_warp[2].float().to(device), padding)
+            state.xd = _extend_volume_faces(initial_warp[0].float().to(device), padding)
+            state.yd = _extend_volume_faces(initial_warp[1].float().to(device), padding)
+            state.zd = _extend_volume_faces(initial_warp[2].float().to(device), padding)
         else:
             state.xd = initial_warp[0].float().to(device)
             state.yd = initial_warp[1].float().to(device)
@@ -1299,7 +1310,8 @@ def _afni_waves(patches: list[PatchSpec], from_top: bool) -> list[list[PatchSpec
     wave = np.zeros(len(order), dtype=np.int64)
     waves: list[list[PatchSpec]] = []
     for n, patch in enumerate(order):
-        meets = (np.minimum(hi[:n], hi[n]) - np.maximum(lo[:n], lo[n]) > 0).all(1)
+        shared = np.minimum(hi[:n], hi[n]) - np.maximum(lo[:n], lo[n])
+        meets = (shared >= np.minimum(1, hi[n] - lo[n])).all(1)  # an axis of one voxel is shared
         wave[n] = wave[:n][meets].max(initial=-1) + 1
         if wave[n] == len(waves):
             waves.append([])

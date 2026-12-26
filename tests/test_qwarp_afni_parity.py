@@ -384,3 +384,30 @@ def test_waves_keep_3dqwarps_order(from_top):
     few = _generate_patch_grid_afni(1, 45, 1, 45, 1, 45, 31, 31, 31, 15, 15, 15, reverse=from_top)
     want = sorted(few, key=lambda p: (p.gi, p.gj, p.gk) if from_top else (p.gk, p.gj, p.gi))
     assert [p for ph in _afni_phases(few, from_top) for p in ph] == want
+
+
+def test_waves_of_a_single_slice_still_wait_for_each_other():
+    from fastfuncstuff.processing.warp import _afni_waves, _generate_patch_grid_afni
+
+    patches = _generate_patch_grid_afni(1, 90, 1, 90, 0, 0, 31, 31, 1, 15, 15, 1, reverse=False)
+    waves = _afni_waves(patches, False)
+    assert 1 < len(waves) < len(patches)
+
+
+def test_an_initial_warp_goes_on_into_the_padding():
+    """Zeros past an edge that moves are a cliff: the penalty took it for a fold (7.5 where
+    the match is worth 1.2), and with a total that size it no longer held anything back."""
+    from fastfuncstuff.processing.penalty import hexahedron_penalty_energy
+    from fastfuncstuff.processing.warp import _crop_padding, _extend_volume_faces, _pad_volume_faces
+
+    shift = torch.full((8, 9, 10), 3.0)
+    faces = (2, 1, 0, 3, -1, 4)  # x, y, z; a negative face crops
+    out = _extend_volume_faces(shift, faces)
+    assert out.shape == _pad_volume_faces(shift, faces).shape == (11, 12, 13)
+    zero = torch.zeros_like(out)
+    assert not hexahedron_penalty_energy(out, zero, zero).any()
+    assert hexahedron_penalty_energy(_pad_volume_faces(shift, faces), zero, zero).sum() > 100
+    ramp = torch.arange(10.0).expand(8, 9, 10).contiguous()
+    torch.testing.assert_close(
+        _crop_padding(_extend_volume_faces(ramp, faces), faces, (8, 9, 10))[1:], ramp[1:]
+    )
