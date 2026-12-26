@@ -81,3 +81,20 @@ def test_an_isolated_push_spreads_over_the_knots():
         assert float(out[1].abs().max()) == float(out[2].abs().max()) == 0.0
         widths.append(int((out[0][12, 12] > 0.5 * out[0].max()).sum()))
     assert widths[0] > widths[1] > 1
+
+
+def test_the_fit_does_not_use_tf32(monkeypatch):
+    # formwarp turns TF32 on, which keeps three digits; the lattice fit is long sums.
+    seen = []
+
+    class Watch(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if "matmul" in getattr(func, "__name__", ""):
+                seen.append(torch.backends.cuda.matmul.allow_tf32)
+            return func(*args, **(kwargs or {}))
+
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+    with Watch():
+        BSplineFieldSmoother((8, 9, 10), (2, 2, 2))(tuple(torch.rand(3, 8, 9, 10)))
+    assert len(seen) == 6 and not any(seen)
+    assert torch.backends.cuda.matmul.allow_tf32

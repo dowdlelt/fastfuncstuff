@@ -16,6 +16,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from ..utils import full_fp32_matmul
 from .prefiltered_interp import _bspline
 
 Field = tuple[Tensor, Tensor, Tensor]
@@ -80,8 +81,9 @@ class BSplineFieldSmoother:
     def _apply(mats: Sequence[Tensor], vol: Tensor) -> Tensor:
         """``mats`` (z, y, x), each (out, in), on the last three axes of ``vol``."""
         mz, my, mx = mats
-        out = my @ (vol @ mx.T)
-        return (mz @ out.flatten(-2)).view(*vol.shape[:-3], mz.shape[0], my.shape[0], mx.shape[0])
+        with full_fp32_matmul():  # formwarp turns TF32 on, and these are long sums
+            out = mz @ (my @ (vol @ mx.T)).flatten(-2)
+        return out.view(*vol.shape[:-3], mz.shape[0], my.shape[0], mx.shape[0])
 
     def __call__(self, field: Field, confidence: Tensor | None = None) -> Field:
         """``confidence`` weighs each voxel's vote (0 has none); the edges keep theirs."""
