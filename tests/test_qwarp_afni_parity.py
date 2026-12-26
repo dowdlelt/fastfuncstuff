@@ -188,3 +188,36 @@ def test_fir_gaussian_is_afnis():
     ]
     want = torch.tensor(cell, dtype=torch.float64)
     torch.testing.assert_close(k, want / want.sum(), rtol=1e-3, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "lev,final,ball,cfg,want",
+    [
+        (1, False, False, {}, [(False, "cubic_lite", False)]),
+        (2, False, False, {}, [(True, "cubic_lite", False)]),
+        (2, False, True, {}, [(True, "cubic_lite", True)]),  # it stays where it was put
+        (7, True, False, {"use_quintic": True}, [(False, "quintic_lite", True)]),
+        (3, False, False, {"quintic_only": True}, [(False, "quintic_lite", False)]),
+        (3, False, True, {"workhard": (0, 4)}, [(False, "cubic_lite", False), (True, "cubic_lite", True)]),
+        (3, False, False, {"superhard": (0, 4), "use_lite": False},
+         [(False, "cubic", False)] * 2 + [(True, "cubic", True)] * 2),
+        (5, False, False, {"workhard": (0, 4)}, [(False, "cubic_lite", False)]),
+    ],
+)  # fmt: skip
+def test_sweeps_follow_iw3d_warpomatic(lev, final, ball, cfg, want):
+    from fastfuncstuff.processing.warp import QwarpConfig, _afni_sweeps
+
+    config = QwarpConfig(patch_sweep="afni", ball_constraint=True, **cfg)
+    assert _afni_sweeps(config, lev, final, (31, 31, 31), ball)[0] == want
+
+
+@pytest.mark.parametrize(
+    "given,want",
+    [(["-workhard:0:4"], (0, 4)), (["-workhard:4"], (0, 4)), (["-workhard"], (0, -1)),
+     (["-workhard", "2", "5"], (2, 5)), ([], None)],
+)  # fmt: skip
+def test_workhard_takes_3dqwarps_spelling(given, want):
+    from fastfuncstuff.cli.qwarp import _level_range, parse_args
+
+    args = parse_args(["-base", "b.nii", "-source", "s.nii", *given, "-prefix", "out"])
+    assert _level_range(args.workhard) == want and args.prefix == "out"

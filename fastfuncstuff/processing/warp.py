@@ -197,7 +197,10 @@ class QwarpConfig:
     """Progressive source blur fraction of geometric patch width (0 = off)."""
 
     use_quintic: bool = False
-    """Use quintic (5th order) basis at final level."""
+    """Use quintic (5th order) basis at final level (3dQwarp's -Qfinal)."""
+
+    quintic_only: bool = False
+    """Use the quintic basis at every level (-Qonly). AFNI patch sweep only."""
 
     interp: str = "linear"
     """Image interpolation used when sampling the source during cost evaluation
@@ -216,6 +219,10 @@ class QwarpConfig:
     workhard: tuple[int, int] | None = None
     """(start_lev, end_lev) inclusive range for double-pass optimization, or None
     to disable. end_lev < 0 means "through the last level"."""
+
+    superhard: tuple[int, int] | None = None
+    """Like :attr:`workhard`, with each of the two passes run twice (3dQwarp's hidden
+    -superhard). AFNI patch sweep only."""
 
     cost_method: str = "pearclp"
     """Cost function: 'pearclp' (clipped Pearson), 'pearson', 'lpc' / 'lpa'
@@ -1363,6 +1370,48 @@ def _ball_applies(basis_type: str, widths: tuple[int, int, int]) -> bool:
     return any(1 < w < limit for w in widths)
 
 
+def _afni_half_widths(
+    basis_type: str, half_widths: tuple[float, float, float], n_voxels: int
+) -> tuple[float, float, float]:
+    """3dQwarp's half-widths: none for the full quintic on patches it keeps basis arrays
+    for (:data:`AFNI_BASIS_BYTES`)."""
+    if basis_type == "quintic" and 27 * 4 * n_voxels <= AFNI_BASIS_BYTES:
+        return (1.0, 1.0, 1.0)
+    return half_widths
+
+
+def _in_levels(lev: int, levels: tuple[int, int] | None) -> bool:
+    return levels is not None and levels[0] <= lev and (levels[1] < 0 or lev <= levels[1])
+
+
+def _afni_sweeps(
+    config: QwarpConfig, lev: int, final: bool, widths: tuple[int, int, int], ball_on: bool
+) -> tuple[list[tuple[bool, str, bool]], bool]:
+    """3dQwarp's passes over one level, ``(from_the_top, basis, ball)`` each, and whether
+    the ball stays on for the next level (IW3D_warpomatic; its constraint is a switch that
+    stays where it was last put).
+
+    Odd levels sweep from the bottom and even ones from the top; -workhard does both,
+    -superhard both twice. Working hard starts under the box and turns to the ball for the
+    way back."""
+    quintic_final = final and config.use_quintic
+    quintic = (quintic_final or config.quintic_only) and min(widths) >= 7
+    basis = ("quintic" if quintic else "cubic") + ("_lite" if config.use_lite else "")
+    superhard = _in_levels(lev, config.superhard)
+    hard = superhard or _in_levels(lev, config.workhard)
+    small = _ball_applies(basis, widths)
+    sweeps = []
+    for from_top in (False, True):
+        if not hard and from_top != (lev % 2 == 0):
+            continue
+        if quintic_final or (hard and from_top) or small:
+            ball_on = True
+        elif hard:
+            ball_on = False
+        sweeps += [(from_top, basis, ball_on and config.ball_constraint)] * (2 if superhard else 1)
+    return sweeps, ball_on
+
+
 def _get_basis_config(
     basis_type: str,
     nxh: int,
@@ -1743,12 +1792,8 @@ def _warpomatic(
                     device,
                     hfactor=1.0,
                 )
-                if (
-                    basis_type == "quintic"
-                    and config.lev0_schedule == "afni"
-                    and 27 * 4 * nxh0 * nyh0 * nzh0 <= AFNI_BASIS_BYTES
-                ):
-                    half_widths0 = (1.0, 1.0, 1.0)
+                if config.lev0_schedule == "afni":
+                    half_widths0 = _afni_half_widths(basis_type, half_widths0, nxh0 * nyh0 * nzh0)
                 _improve_warp_batched(
                     base,
                     source,
@@ -1987,30 +2032,39 @@ def _warpomatic(
         if levdone and config.use_quintic:
             basis_type = "quintic_lite" if config.use_lite else "quintic"
 
-        # Workhard passes. workhard is None when disabled; END < 0 means "through
-        # the last level" (the loop self-terminates at minpatch), so -workhard 0 -1
-        # doubles every level as it reads.
-        nlevr = 1
-        if config.workhard is not None:
-            wh1, wh2 = config.workhard
-            if wh2 < 0:
-                wh2 = config.max_level
-            if wh1 <= lev <= wh2:
-                nlevr = 2
-
-        # Generate patch grid and filter. AFNI sweeps odd levels from the bottom of
-        # the box and even levels from the top (no workhard; see QwarpConfig.patch_sweep).
+        # The passes over this level: (phases, order to run them in, basis, ball).
+        # END < 0 in -workhard means "through the last level" (the loop self-terminates
+        # at minpatch), so -workhard 0 -1 doubles every level as it reads.
         afni_sweep = config.patch_sweep == "afni"
         polish_lev = config.hybrid_polish_maxlev is None or lev <= config.hybrid_polish_maxlev
-        sweep_reverse = afni_sweep and lev % 2 == 0
         _grid_args = (ibbb, ittt, jbbb, jttt, kbbb, kttt, xwid, ywid, zwid, xdel, ydel, zdel)
-        all_patches = (
-            _generate_patch_grid_afni(*_grid_args, reverse=sweep_reverse)
-            if afni_sweep
-            else _generate_patch_grid(*_grid_args)
-        )
-        valid_patches = _filter_patches(all_patches, weight, mask, nx, ny, nz)
-        phases = _checkerboard_phases(valid_patches)
+        sweeps: list[tuple[list[list[PatchSpec]], list[int], str, bool]] = []
+        n_valid = n_all = 0
+        if afni_sweep:
+            passes, ball_on = _afni_sweeps(config, lev, levdone, (xwid, ywid, zwid), ball_on)
+        else:
+            passes = [
+                ((lev + i) % 2 == 1, basis_type, False)
+                for i in range(2 if _in_levels(lev, config.workhard) else 1)
+            ]
+            if config.ball_constraint:
+                ball_on = ball_on or _ball_applies(basis_type, (xwid, ywid, zwid))
+                passes = [(top, kind, ball_on) for top, kind, _ in passes]
+        for i, (from_top, kind, ball) in enumerate(passes):
+            if i == 0 or (afni_sweep and from_top != passes[i - 1][0]):
+                all_patches = (
+                    _generate_patch_grid_afni(*_grid_args, reverse=from_top)
+                    if afni_sweep
+                    else _generate_patch_grid(*_grid_args)
+                )
+                valid_patches = _filter_patches(all_patches, weight, mask, nx, ny, nz)
+                phases = _checkerboard_phases(valid_patches)
+            order = [*range(7, -1, -1)] if from_top else [*range(8)]
+            # snapped patches, last
+            sweeps.append((phases, order + list(range(8, len(phases))), kind, ball))
+            n_valid += len(valid_patches)
+            n_all += len(all_patches)
+        basis_type = passes[0][1]
 
         # Pre-compute shared basis (all patches at this level have same size)
         nxh = xwid
@@ -2026,10 +2080,6 @@ def _warpomatic(
             device,
             hfactor=hfactor,
         )
-        if config.ball_constraint and _ball_applies(basis_type, (nxh, nyh, nzh)):
-            ball_on = True  # sticky, as AFNI's BALLOPT is
-        ball_radius = BALL_PARAM_MAX[basis_type] * hfactor if ball_on else None
-
         # Pre-compute shared coordinate grids
         kk_p, jj_p, ii_p = torch.meshgrid(
             torch.arange(nzh, dtype=torch.float32, device=device),
@@ -2040,11 +2090,10 @@ def _warpomatic(
         ii_flat = ii_p.reshape(-1)
         jj_flat = jj_p.reshape(-1)
         kk_flat = kk_p.reshape(-1)
-        shape_cache = {(nxh, nyh, nzh): (basis, half_widths, ii_flat, jj_flat, kk_flat)}
+        shape_cache: dict[tuple, tuple] = {}
 
-        n_valid = sum(len(ph) for ph in phases)
         state.patches_done = 0
-        state.patches_skipped = len(all_patches) - len(valid_patches)
+        state.patches_skipped = n_all - n_valid
         state.opt_steps_weighted = 0
         state.opt_patches_counted = 0
         state.opt_hit_budget = 0
@@ -2054,8 +2103,8 @@ def _warpomatic(
         if config.reject_worse_levels:
             saved_xd, saved_yd, saved_zd = state.xd.clone(), state.yd.clone(), state.zd.clone()
 
-        # Progress bar for this level: total = n_valid patches * nlevr passes
-        total_patches = n_valid * nlevr
+        # Progress bar for this level: every pass's patches
+        total_patches = n_valid
         lev_desc = f"lev={lev} {xwid}x{ywid}x{zwid}"
         lev_pbar = None
         if config.verb >= 1 and _tqdm is not None:
@@ -2073,12 +2122,8 @@ def _warpomatic(
                 flush=True,
             )
 
-        for _pass in range(nlevr):
-            phase_order = list(range(8))
-            if sweep_reverse if afni_sweep else (lev + _pass) % 2 == 1:
-                phase_order = phase_order[::-1]
-            phase_order += list(range(8, len(phases)))  # snapped patches, last
-
+        for _pass, (phases, phase_order, basis_type, ball) in enumerate(sweeps):
+            ball_radius = BALL_PARAM_MAX[basis_type] * hfactor if ball else None
             for phase_idx in phase_order:
                 phase_patches = phases[phase_idx]
                 if not phase_patches:
@@ -2093,20 +2138,22 @@ def _warpomatic(
                         shp = (p.itop - p.ibot + 1, p.jtop - p.jbot + 1, p.ktop - p.kbot + 1)
                         by_shape.setdefault(shp, []).append(p)
                     for (sx, sy, sz), group in by_shape.items():
-                        if (sx, sy, sz) not in shape_cache:
+                        key = (basis_type, sx, sy, sz)
+                        if key not in shape_cache:
                             sb, shw, _ = _get_basis_config(
                                 basis_type, sx, sy, sz, device, hfactor=hfactor
                             )
+                            shw = _afni_half_widths(basis_type, shw, sx * sy * sz)
                             kk_s, jj_s, ii_s = torch.meshgrid(
                                 torch.arange(sz, dtype=torch.float32, device=device),
                                 torch.arange(sy, dtype=torch.float32, device=device),
                                 torch.arange(sx, dtype=torch.float32, device=device),
                                 indexing="ij",
                             )
-                            shape_cache[(sx, sy, sz)] = (
+                            shape_cache[key] = (
                                 sb, shw, ii_s.reshape(-1), jj_s.reshape(-1), kk_s.reshape(-1),
                             )  # fmt: skip
-                        sb, shw, ii_s, jj_s, kk_s = shape_cache[(sx, sy, sz)]
+                        sb, shw, ii_s, jj_s, kk_s = shape_cache[key]
                         _improve_warp_batched(
                             base, source, weight, mask, state, config, device, group,
                             sb, shw, param_max, ii_s, jj_s, kk_s, sx, sy, sz,
@@ -2206,7 +2253,7 @@ def _warpomatic(
 
                 recorder = config.movie_recorder
                 if recorder is not None and recorder.tick():
-                    pass_tag = f" pass {_pass + 1}/{nlevr}" if nlevr > 1 else ""
+                    pass_tag = f" pass {_pass + 1}/{len(sweeps)}" if len(sweeps) > 1 else ""
                     recorder.capture_displacement(
                         (state.xd, state.yd, state.zd),
                         label=f"lev={lev} {xwid}x{ywid}x{zwid}{pass_tag}  "

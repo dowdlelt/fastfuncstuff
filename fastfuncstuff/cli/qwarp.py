@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 import shlex
 import sys
 import time
@@ -192,6 +193,22 @@ DIAGNOSING A BAD RUN
 "movie", and -partial_warps saves the per-level fields. Scrub through them to see
 which level introduced the damage, then cut there with -maxlev (or -early_stop).
 """
+
+
+def _split_level_args(argv: list[str]) -> list[str]:
+    """3dQwarp's ``-workhard:0:4`` (or ``:4``, from level 0) as ``-workhard 0 4``."""
+    out = []
+    for a in argv:
+        m = re.fullmatch(r"(-workhard|-superhard)(?::(\d+))?:(\d+)", a)
+        out += [m[1], m[2] or "0", m[3]] if m else [a]
+    return out
+
+
+def _level_range(levels: list[int] | None) -> tuple[int, int] | None:
+    """-workhard's arguments as (first, last): none means every level, one means from 0."""
+    if levels is None:
+        return None
+    return (0, -1) if not levels else (0, levels[0]) if len(levels) == 1 else (levels[0], levels[1])
 
 
 def parse_args(
@@ -452,13 +469,22 @@ def parse_args(
     )
     g_reg.add_argument(
         "-workhard",
-        nargs=2,
+        nargs="*",
         type=int,
         default=None,
-        metavar=("START", "END"),
-        help="Double-pass optimization for levels START..END (inclusive). "
-        "END < 0 means through the last level, so -workhard 0 -1 works "
-        "hard on every level. E.g. -workhard 0 2 = first 3 levels",
+        metavar="LEV",
+        help="Go over levels START..END twice, e.g. -workhard 0 2 for the first three; "
+        "END < 0 means through the last level, and -workhard alone means every level. "
+        "3dQwarp's -workhard:0:2 works too",
+    )
+    g_reg.add_argument(
+        "-superhard",
+        nargs="*",
+        type=int,
+        default=None,
+        metavar="LEV",
+        help="Like -workhard with each of the two passes run twice, as 3dQwarp's hidden "
+        "option does. Needs -patch_sweep afni (on in -qwarp_recipe afni)",
     )
     g_reg.add_argument(
         "-pyramid",
@@ -543,9 +569,16 @@ def parse_args(
     )
     g_basis.add_argument(
         "-quintic",
+        "-Qfinal",
         action="store_true",
         help="Use quintic (5th order) Hermite basis at the final "
         "refinement level. More flexible but slower [default: cubic]",
+    )
+    g_basis.add_argument(
+        "-Qonly",
+        action="store_true",
+        help="Use the quintic basis at every level. Needs -patch_sweep afni (on in "
+        "-qwarp_recipe afni)",
     )
     g_basis.add_argument(
         "-nolite",
@@ -1106,7 +1139,14 @@ def parse_args(
         help="Print GPU memory estimate for the input data and exit without running registration",
     )
 
+    argv = _split_level_args(sys.argv[1:] if argv is None else argv)
     args = p.parse_args(argv, namespace or argparse.Namespace())
+    for name in ("workhard", "superhard"):
+        if len(getattr(args, name) or []) > 2:
+            p.error(f"-{name} takes at most two levels, START END")
+    if args.Qonly or args.superhard is not None:
+        if _recipe_value(args, "patch_sweep", "patch_sweep") != "afni":
+            p.error("-Qonly and -superhard need -patch_sweep afni (or -qwarp_recipe afni)")
     if args.blur is not None and len(args.blur) not in (1, 2):
         p.error("-blur accepts one or two values")
     if args.pblur is not None and len(args.pblur) > 2:
@@ -1869,7 +1909,9 @@ def _build_config(
         start_level=args.inilev,
         use_quintic=args.quintic,
         use_lite=not args.nolite,
-        workhard=tuple(args.workhard) if args.workhard else None,
+        quintic_only=args.Qonly,
+        workhard=_level_range(args.workhard),
+        superhard=_level_range(args.superhard),
         cost_method=_resolve_cost(args),
         penalty_factor=args.penfac,
         coverage=args.coverage,
