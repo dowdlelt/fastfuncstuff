@@ -2499,6 +2499,32 @@ def test_auto_keeps_the_fit_whose_edges_agree_with_the_base(monkeypatch):
     assert chosen.cost == "auto-lpc" and torch.equal(w, good)
 
 
+def test_auto_gives_the_headers_no_vote_against_two_fits_that_agree(monkeypatch):
+    """Headers 1-20 mm off scored a hundredth above lpc and lpa fits that had landed
+    together, and auto returned the headers untouched (451 of 2,786 bench EPIs)."""
+    import fastfuncstuff.processing.allineate as al
+
+    g = torch.Generator().manual_seed(3)
+    tex = torch.nn.functional.avg_pool3d(torch.rand(1, 1, 40, 40, 40, generator=g), 5, 1, 2)[0, 0]
+    base = _sphere_volume((40, 40, 40), center=(20, 20, 20), radius=14) * (1 + 2 * tex)
+    source = base.max() - base  # the header pose has the best edges by construction
+    header = {"affine": np.diag([2.0, 2.0, 2.0, 1.0])}
+    shift = {"auto-lpc": 4.0, "auto-lpa": 4.2}  # voxels of 2 mm: the fits 0.4 mm apart
+
+    def fake_align(base_, source_, cfg, *args):
+        m = torch.eye(4)
+        m[0, 3] = shift[cfg.cost]
+        return m, torch.roll(source, 4, dims=2)
+
+    monkeypatch.setattr(al, "_align", fake_align)
+    cfg = AffineAlignConfig(device="cpu", dof="rigid", cost="auto", verb=0)
+    m, *_ = al._auto_choose(base, source, cfg, header, header, (None,) * 4, {})
+    assert m[0, 3] in (shift["auto-lpc"], pytest.approx(shift["auto-lpa"]))
+    shift["auto-lpa"] = 12.0  # 16 mm apart: one of them walked off, so the headers count again
+    m, *_ = al._auto_choose(base, source, cfg, header, header, (None,) * 4, {})
+    assert m[0, 3] == 0.0
+
+
 def test_coarse_match_points_span_the_sorted_domain():
     from fastfuncstuff.processing.allineate import SampleSet
 
