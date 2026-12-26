@@ -58,7 +58,10 @@ def compute_weight_image(
     Returns:
         (nz, ny, nx) weight image in [0, 1].
     """
-    w = base.to(cpu_if_mps(base.device, "weight_image")).abs()
+    # The Gaussian-only weight is quicker on Metal (15 vs 87 ms at 1 mm), but its quantile
+    # refuses more than 2**24 values.
+    full = hist_cliplevel or clusterize or median_radius > 0 or base.numel() > 1 << 24
+    w = base.to(cpu_if_mps(base.device, "weight_image") if full else base.device).abs()
     fades = _edge_fades(base.shape, edge_fraction)
 
     if edge_before_smoothing:

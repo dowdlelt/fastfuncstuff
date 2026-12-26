@@ -139,3 +139,13 @@ def test_overlap_sums_match_the_cpu(n_points):
     got = weighted_sums_metal(cover.to(MPS), mats.to(MPS), pts.to(MPS), w.to(MPS)).cpu()
     assert want[0] > 0.2 * n_points and want[-1] == 0
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-3)
+
+
+def test_a_plain_weight_of_a_very_large_volume():
+    """Metal's quantile raises above 2**24 values, which a 0.7 mm head exceeds."""
+    from fastfuncstuff.processing.weight import compute_weight_image
+
+    v = torch.rand(260, 260, 260, generator=torch.Generator().manual_seed(0)) + 1
+    got = compute_weight_image(v.to(MPS), edge_fraction=0.0)
+    assert got.device.type == "mps"
+    torch.testing.assert_close(got.cpu(), compute_weight_image(v, edge_fraction=0.0))

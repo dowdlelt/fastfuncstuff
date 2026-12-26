@@ -289,8 +289,8 @@ _MPS_CPU_OPS: dict[str, str] = {
     "moco_registration": "torch 2.14 M4 Max, interleaved 3 rounds on real bench units: "
     "Numba CPU shear beats MPS rowconv by 1.6-1.8x across small and large EPIs "
     "(4.88 vs 8.61 s ds000030, 4.44 vs 7.83 s ds000210, 15.52 vs 24.37 s ds001168)",
-    # The brain weight of ffs_allineate, moco, qwarp and blipflip: histograms, a 57-voxel
-    # median and one-cluster labelling, all compiled on the CPU.
+    # The full brain weight (ffs_allineate, qwarp, tunewarp): histograms, a 57-voxel median
+    # and one-cluster labelling, all compiled on the CPU. 2213 -> 145 ms in all.
     "weight_image": "torch 2.14 M4 Max, 192x256x256: median 413 ms vs 48 ms CPU (8.6x), "
     "histogram clip level 986 vs 29 ms (34x; the boolean gather falls off a cliff between "
     "3M and 12M voxels), the rest a tie",
