@@ -67,7 +67,11 @@ def select_deconv_design(
     tr_f = float(tr)
     raw_conds = _conditions(events, curated)
     kept: dict[str, list[tuple[float, float]]] = {}
-    for k, ev in raw_conds.items():
+    for k, every in raw_conds.items():
+        # 3dDeconvolve ignores times outside the run; ffs_deconvolve keeps an earlier event
+        # whose response reaches into it. Give both the same events (ds003709: 3 in the run,
+        # 10 in the 16 s before it, r 0.2-0.9 on that condition and 1.0 on the others).
+        ev = [(o, d) for o, d in every if 0 <= o <= (nt - 1) * tr_f]
         if len(ev) < MIN_COND_EVENTS:
             continue
         med_d = float(np.median([d for _, d in ev]))

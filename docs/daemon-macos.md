@@ -9,7 +9,7 @@ This is an initial source review of the 109 daemon registry entries. It does
 not establish numerical parity. The Linux fork server has its own lifecycle
 and does not consult [this policy](../fastfuncstuff/_daemon_policy.py).
 
-## Reuse after success (36)
+## Reuse after success (37)
 
 These are the first candidates for reuse. The paths reviewed primarily work
 on data passed to that invocation. Local numerical caches or an explicitly
@@ -23,19 +23,22 @@ scoped thread pool need not retain the input across calls.
 | Apply transforms and measure alignment | `ffs_nwarp`, `ffs_util_cost`, `ffs_util_warpqc` |
 | Filtering and time series | `ffs_z_pcpatch`, `ffs_z_sauna`, `ffs_slicetime`, `ffs_util_outcount`, `ffs_util_spikehunt`, `ffs_util_tproject` |
 | Statistics | `ffs_util_fwhm`, `ffs_util_gmm`, `ffs_util_localstat`, `ffs_util_noiseceiling`, `ffs_util_tcorr`, `ffs_util_updatedof` |
+| Model fitting | `ffs_reml` |
 | Surface operations | `ffs_util_blursurf`, `ffs_util_surf2layers`, `ffs_util_surf2vox`, `ffs_util_surfmask` |
 
-Workers clear cached AFNI space and reference geometry, reset memory settings,
-and restore Torch thread count and float32 matmul precision. A failure,
+Workers clear cached AFNI space and reference geometry, reset memory settings
+and the REML `-afni_mode` switch, end the linear algebra lane threads, and
+restore Torch thread count and float32 matmul precision. A failure,
 unexpected surviving Python thread, loaded pyplot or excessive retained RSS
-overrides reuse. For example, requesting plots from spikehunt can retire a worker.
+overrides reuse. Before RSS does, the worker asks macOS to take back freed memory. For example, requesting plots from spikehunt can retire a worker.
 
-## Consume a warm worker (67)
+## Consume a warm worker (66)
 
 These commands can take an idle interpreter that previously completed an
 approved reusable job. The interpreter exits after this job, even on success.
-The next command may have to wait for imports. This protects subsequent jobs
-from state left by these tools. Use a cold launch when the current job itself
+Its replacement starts loading when the job starts, so the next command waits for
+imports only if the job was shorter than they are or memory is short. This protects
+subsequent jobs from state left by these tools. Use a cold launch when the current job itself
 requires a pristine interpreter.
 
 The table groups tools by what to check before promoting them. Some are here
@@ -48,7 +51,7 @@ need testing. New tools default to this group.
 | Registration, iterative solvers and retained grids. Alternate shapes and devices. Check precision and compile settings. | `ffs_allineate`, `ffs_bbr`, `ffs_blipflip`, `ffs_formwarp`, `ffs_locomoco`, `ffs_moco`, `ffs_optiwarp`, `ffs_z_otalign`, `ffs_qwarp`, `ffs_rbr`, `ffs_z_spherewarp`, `ffs_tunewarp` |
 | Decomposition, training and denoising. ICA and blind denoising explicitly call `torch.manual_seed`. Check repeated fits and random streams. | `ffs_z_blind_denoise`, `ffs_z_complex_me`, `ffs_decompose`, `ffs_z_denoisatorial`, `ffs_denoise`, `ffs_ica`, `ffs_micare`, `ffs_nordic`, `ffs_util_pcwarp` |
 | Simulation, inference and resampling. Compare fixed seeds and batch sizes, then check an unrelated subsequent job. | `ffs_clustsim`, `ffs_group`, `ffs_motsim`, `ffs_perm`, `ffs_simulate`, `ffs_synthbench`, `ffs_z_waves` |
-| Model fitting and multi-stage workflows. Exercise optional model specifications, plots, caches and calls into other CLIs. | `ffs_deconvolve`, `ffs_fitbasis`, `ffs_hrfopt`, `ffs_hrftdv`, `ffs_librarian`, `ffs_z_pathfinder`, `ffs_reml`, `ffs_ridge`, `ffs_single`, `ffs_z_tps`, `ffs_util_concalc`, `ffs_varpart`, `ffs_xval_r2` |
+| Model fitting and multi-stage workflows. Exercise optional model specifications, plots, caches and calls into other CLIs. | `ffs_deconvolve`, `ffs_fitbasis`, `ffs_hrfopt`, `ffs_hrftdv`, `ffs_librarian`, `ffs_z_pathfinder`, `ffs_ridge`, `ffs_single`, `ffs_z_tps`, `ffs_util_concalc`, `ffs_varpart`, `ffs_xval_r2` |
 | Connectivity, dynamics and topography. Exercise optional fits, worker pools and visualizations. | `ffs_bsds`, `ffs_connfield`, `ffs_dynaica`, `ffs_fc`, `ffs_gradients`, `ffs_plexica`, `ffs_pyrf` |
 | Laminar analysis. Inspect nested process pools, thread limits and model state. | `ffs_laminar`, `ffs_z_laminar_sbi`, `ffs_z_laminar_tdv`, `ffs_laminascope` |
 | Subject-specific inputs and external dependencies. In particular, reface caches a loaded reference by path. Try replacing a file at the same path. | `ffs_medic`, `ffs_phasereg`, `ffs_physio`, `ffs_segment`, `ffs_util_presurf`, `ffs_util_extwarp`, `ffs_util_reface`, `ffs_veinmask` |

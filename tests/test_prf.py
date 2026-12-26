@@ -3855,11 +3855,13 @@ def test_a_vanishing_float64_prediction_keeps_a_storable_gain():
     assert torch.isfinite(jacobian).all()
 
 
+@pytest.mark.parametrize("route", ["cpu", "gemm"])  # gemm: what CUDA's float64 runs
 @pytest.mark.parametrize("kind", ["bars", "dense"])
-def test_float64_drives_skip_empty_lines_without_changing_them(kind):
+def test_float64_drives_skip_empty_lines_without_changing_them(kind, route):
     """The float64 contraction only multiplies occupied lines; it must equal the dense one."""
     from fastfuncstuff.design.prf import (
         _compress_aperture_runs,
+        _gemm_drives,
         _separable_drives,
         _separable_gaussian,
     )
@@ -3892,7 +3894,8 @@ def test_float64_drives_skip_empty_lines_without_changing_them(kind):
     )
     column_profiles = torch.stack([column_profile, column_profile * column_delta])
     row_weights = [(row_profile, 0), (row_profile * row_delta, 0), (row_profile, 1)]
-    got = _separable_drives(run, column_profiles, row_weights)
+    contract = _separable_drives if route == "cpu" else _gemm_drives
+    got = contract(run, column_profiles, row_weights)
 
     pixels = run.frames.view(run.n_frames, rows, columns)
     for drive, (row_weight, j) in zip(got, row_weights, strict=True):
@@ -3981,6 +3984,138 @@ def test_interval_drives_keep_the_far_tail_relative():
             assert abs(drive[f, v].item() - truth) <= 1e-12 * truth
             checked += 1
     assert checked > 20
+
+
+def _grey_wedge_run(rows=26, columns=30, n_frames=12):
+    """A rotating soft-edged wedge: many grey levels per line, gaps, and full rank."""
+    from fastfuncstuff.design.prf import _compress_aperture_runs
+
+    r = torch.arange(rows, dtype=torch.float64).view(-1, 1) - 12.3
+    c = torch.arange(columns, dtype=torch.float64).view(1, -1) - 14.1
+    angle = torch.atan2(r, c)
+    frames = []
+    for t in range(n_frames):
+        offset = torch.remainder(angle - t * 0.5 + math.pi, 2 * math.pi) - math.pi
+        wedge = (1.5 - 2.0 * offset.abs()).clamp(0, 1) * (r.square() + c.square() < 150)
+        wedge[:, 11] = 0.0  # a gap inside lines
+        frames.append(wedge.reshape(-1))
+    frames.append(torch.zeros(rows * columns, dtype=torch.float64))
+    return _compress_aperture_runs([torch.stack(frames)], (rows, columns))[0]
+
+
+def test_graded_drives_match_exact_sums():
+    from fastfuncstuff.design.prf import (
+        _interval_line_plan,
+        _lowrank_frame_plan,
+        _separable_drives,
+        _separable_gaussian,
+    )
+
+    run = _grey_wedge_run()
+    assert _lowrank_frame_plan(run) is None and _interval_line_plan(run) is None
+    # one inside, one narrow enough to underflow within the screen, one far off it
+    parameters = torch.tensor(
+        [[9.0, 12.0, 4.0, 0.3], [20.0, 4.0, 0.5, 0.01], [12.0, 55.0, 1.5, 0.01]],
+        dtype=torch.float64,
+    )
+    _, _, row_profile, column_profile, _, _ = _separable_gaussian(parameters, (26, 30))
+    (drive,) = _separable_drives(run, column_profile.unsqueeze(0), [(row_profile, 0)])
+    pixels = run.frames.view(run.n_frames, 26, 30).numpy()
+    checked = 0
+    for v in range(3):
+        for f in range(run.n_frames):
+            outer = row_profile[v].numpy()[:, None] * column_profile[v].numpy()[None, :]
+            truth = math.fsum((pixels[f] * outer).ravel())
+            if truth < 1e-290:  # the reference itself loses digits below this
+                continue
+            assert abs(drive[f, v].item() - truth) <= 1e-12 * truth
+            checked += 1
+    assert checked > 24
+
+
+def test_graded_drives_sum_columns_before_weighting_rows():
+    """A drive of 1e-320 is still a response of 0.48 at n = 0.001, a drive of 0 is none.
+
+    Weighting the grey pixels by a row weight near the smallest double first rounds each
+    term to 0; summing the row first keeps the drive. The wrong order moved 0.4% of
+    ds004496's voxels by up to 0.6 R2 points.
+    """
+    from fastfuncstuff.design.prf import _separable_drives
+
+    run = _grey_wedge_run()
+    run.frames.mul_(1e-4)  # in place, before any plan is built
+    column_profile = torch.full((1, 30), 1e6, dtype=torch.float64)
+    row_weight = torch.full((1, 26), 1e-320, dtype=torch.float64)
+    (drive,) = _separable_drives(run, column_profile.unsqueeze(0), [(row_weight, 0)])
+    row_sums = run.frames.view(run.n_frames, 26, 30).sum(dim=2) * 1e6
+    expected = row_sums.sum(dim=1) * 1e-320
+    assert int((expected > 0).sum()) >= 10
+    torch.testing.assert_close(drive[:, 0], expected, rtol=1e-2, atol=0)
+
+
+@pytest.mark.parametrize("n_hrfs", [1, 2])
+@pytest.mark.parametrize("merged", [False, True])
+def test_runs_repeating_a_stimulus_predict_what_they_would_alone(monkeypatch, merged, n_hrfs):
+    """Shared work must not share what differs: frame order, and each run's nuisance.
+
+    ``merged`` is the one-operator route that Metal takes when launches cost more than zeros.
+    """
+    from fastfuncstuff.design import prf
+
+    always = {("cpu", torch.float64): math.inf}
+    monkeypatch.setattr(prf, "_MERGE_WORK_PER_LAUNCH", always if merged else {})
+    shape = (26, 30)
+    run = _grey_wedge_run()
+    movie = run.frames.view(run.n_frames, -1)
+    order = torch.arange(run.n_frames)
+    generator = torch.Generator().manual_seed(3)
+    movies = [movie, movie, movie[order.flip(0)], movie, movie.flip(1)]
+    drift = torch.ones(run.n_frames, 1, dtype=torch.float64)
+    other = torch.randn(run.n_frames, 2, generator=generator, dtype=torch.float64)
+    nuisance = [drift, drift.clone(), drift, other, drift]
+    parameters = torch.tensor([[9.0, 12.0, 4.0, 0.3], [15.0, 17.0, 2.0, 0.8]], dtype=torch.float64)
+    hrfs = torch.tensor([[0.0, 1.0, 0.5, 0.1], [0.0, 0.2, 1.0, 0.3]], dtype=torch.float64)
+
+    def predict(movies, nuisance):
+        runs = prf._compress_aperture_runs(movies, shape)
+        bases = prf._nuisance_bases(nuisance, movie.device, movie.dtype)
+        applier = prf._HRFApplier(hrfs[:n_hrfs], [0, 2] if n_hrfs == 1 else [0, 1, 2])
+        return (
+            _css_prediction(runs, parameters, applier, shape, nuisance_bases=bases.bases),
+            *_css_prediction_and_derivatives(
+                runs, parameters, applier, shape, nuisance_bases=bases.bases
+            ),
+        )
+
+    alone = [predict([m], [n]) for m, n in zip(movies, nuisance, strict=True)]
+    calls = []
+    drives = prf._separable_drives
+    monkeypatch.setattr(prf, "_separable_drives", lambda *a: calls.append(1) or drives(*a))
+    together = predict(movies, nuisance)
+    assert len(calls) == 4  # two stimuli, each for the prediction and for the derivatives
+    for i, got in enumerate(together):
+        # a thread split may reorder a matrix product's sums; nothing larger may differ
+        torch.testing.assert_close(got, torch.cat([a[i] for a in alone]), rtol=1e-12, atol=1e-12)
+    first, fourth = (together[0][i * run.n_frames :][: run.n_frames] for i in (0, 3))
+    assert not torch.allclose(first, fourth)  # same stimulus, other nuisance
+
+
+def test_runs_merge_only_while_the_zeros_are_cheaper_than_the_launches(monkeypatch):
+    """Merging was up to 7x slower at the sizes this has to turn down."""
+    from fastfuncstuff.design import prf
+
+    monkeypatch.setattr(prf, "_MERGE_WORK_PER_LAUNCH", {("cpu", torch.float32): 1e7})
+    runs = prf._compress_aperture_runs([torch.eye(60), torch.eye(60) * 2.0], (6, 10))
+    applier = prf._HRFApplier(torch.ones(3, 4), [0, 10, 10, 20])  # two HRFs in use
+
+    def pays(columns, runs=runs, sets=(0, 1)):
+        return prf._merging_pays(runs, sets, [None] * len(runs), applier, columns, 1)
+
+    # merged 120 x 120, alone 2 x 60 x 60: 7,200 more per column, against two launches
+    assert pays(2777) and not pays(2778)
+    assert not pays(1, runs[:1], (0,))
+    monkeypatch.setattr(prf, "_MERGE_WORK_PER_LAUNCH", {("cpu", torch.float64): 1e7})
+    assert not pays(1)  # nothing measured for this device and dtype: runs stay apart
 
 
 def test_interval_plan_refuses_gapped_or_graded_lines():

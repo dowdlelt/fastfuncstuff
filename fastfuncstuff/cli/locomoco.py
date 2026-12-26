@@ -30,6 +30,7 @@ import math
 import os
 import shlex
 import sys
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -1079,6 +1080,63 @@ def create_parser() -> argparse.ArgumentParser:
         " runs, and the estimator then pools over -window on the matched data." + PERAXIS,
     )
 
+    guard = p.add_argument_group(
+        "EXPERIMENTAL: keep noise out of the field (-noise_guard; -backend flow, one echo)"
+    )
+    guard.add_argument(
+        "-noise_guard",
+        choices=("brake", "groups", "blend"),
+        default=None,
+        help="EXPERIMENTAL. Share evidence between volumes instead of fitting each alone. The"
+        " plain solve at -window 2 mostly fits thermal noise: on 7 ordinary single-echo runs it"
+        " lowered the variance of the columns it was fitted to and raised it in the columns"
+        " next to them. Off by default; nothing else changes the plain solve.\n"
+        "  brake   steps the window from wide to narrow and scales each finer correction, voxel"
+        " by voxel, by how far two independent halves of the image columns agree on it. Best"
+        " of the three so far, and the only one for 3-D EPI. Saves _locomoco_trust.\n"
+        "  groups  compares every volume with every other, warps the mean image of each group,"
+        " then repeats in smaller overlapping patches, down to single volumes.\n"
+        "  blend   like groups, but each volume is a mix of the few patterns that both halves"
+        " of the columns share.\n"
+        "None of them can tell a task response from a shift. Needs many volumes (tested on 138"
+        " and up). -window is ignored; see -guard_windows. Use -holdout to check a run.",
+    )
+    guard.add_argument(
+        "-guard_windows",
+        type=float,
+        nargs="+",
+        default=None,
+        metavar="SIGMA",
+        help="[-noise_guard] Pooling windows in voxels. brake: the ladder, wide to narrow"
+        " (default 16 12 8 6 4 3 2; 3-D 8 6 4 3 2). groups / blend: one window (default 4).",
+    )
+    guard.add_argument(
+        "-guard_groups",
+        type=int,
+        nargs=2,
+        default=(8, 4),
+        metavar=("SLAB", "PATCH"),
+        help="[-noise_guard groups] How many groups of volumes over the whole slab, and"
+        " within one patch.",
+    )
+    guard.add_argument(
+        "-guard_patches",
+        type=int,
+        nargs="*",
+        default=(64, 32),
+        metavar="VOX",
+        help="[-noise_guard groups, blend] Patch sizes in voxels, largest first. Give the flag"
+        " with no value to stop after the whole-slab step.",
+    )
+    guard.add_argument(
+        "-holdout",
+        action="store_true",
+        help="EXPERIMENTAL. Also refit on every 4th image column and report the variance change"
+        " in those columns and in columns the fit never saw. Works with -backend flow, phase"
+        " and xcorr, with or without -noise_guard. If the unseen columns get worse, the field"
+        " is mostly noise. Does not show task contamination. Adds a short extra solve and"
+        " writes _locomoco_holdout.txt.",
+    )
     search = p.add_argument_group("Searchlight backends (-backend phase / xcorr)")
     search.add_argument(
         "-max_shift",
@@ -5158,6 +5216,94 @@ def _expected_outputs(args: argparse.Namespace) -> list[str]:
     return outs
 
 
+def _guard_options(args: argparse.Namespace):
+    if not args.noise_guard:
+        return None
+    from fastfuncstuff.processing.locomoco_guard import GuardOptions
+
+    return GuardOptions(
+        args.noise_guard,
+        windows=args.guard_windows,
+        groups=args.guard_groups[0],
+        patch_groups=args.guard_groups[1],
+        patches=tuple(args.guard_patches),
+    )
+
+
+def _report_holdout(solve, data, pe_axes: list[int], slice_axis: int, stem: str) -> bool:
+    """Print and save the unseen-column check for the estimator ``solve``."""
+    from fastfuncstuff.processing.locomoco_guard import holdout_score, split_axis_for
+
+    def fit(columns):
+        res = solve(
+            columns,
+            verbose=False,
+            save_corr_curve=None,
+            save_refine_templates=False,
+            est_lev_fwhm=False,
+        )
+        return [(axis, field) for _, axis, field in res.pe_displacements()]
+
+    print_cli_section("Unseen-column check (-holdout, EXPERIMENTAL)")
+    try:
+        split = split_axis_for(pe_axes, None if len(pe_axes) == 2 else slice_axis)
+        score = holdout_score(data, fit, split)
+    except ValueError as exc:
+        print(f"❌ -holdout: {exc}", file=sys.stderr)
+        return False
+    lines = [
+        "Refit on every 4th image column; variance change over time (drift removed):",
+        f"  columns it was fitted to   {score['fitted']:+7.2f} %",
+        f"  columns it never saw       {score['unseen']:+7.2f} %",
+    ]
+    if score["unseen"] > 0:
+        lines.append("  The unseen columns got WORSE: most of this field is noise.")
+    print("\n".join("   " + ln for ln in lines))
+    Path(f"{stem}_locomoco_holdout.txt").write_text("\n".join(lines) + "\n")
+    return True
+
+
+def _guard_arg_error(
+    args: argparse.Namespace, *, me_mode: bool, rotaware: bool, dual: bool
+) -> str | None:
+    """Why this run cannot take ``-noise_guard`` / ``-holdout``, or None."""
+    if not (args.noise_guard or args.holdout):
+        return None
+    flag = "-noise_guard" if args.noise_guard else "-holdout"
+    blockers = {
+        "several echoes": me_mode,
+        "rotation-aware mode": rotaware,
+        "-phase": bool(args.phase),
+        "-backend qwarp": args.backend == "qwarp",
+        "-final_qwarp": args.final_qwarp,
+        "-ref paired": args.paired_ref,
+    }
+    if args.noise_guard:
+        blockers |= {
+            f"-backend {args.backend}": args.backend != "flow",
+            f"-ref {args.ref}": args.ref in ("first_mean", "first_median"),
+            "-full_2d": args.full_2d,
+            "two in-plane encode axes on a 2-D run": dual,
+            "-pe_null": args.pe_null is not None,
+            "-do_blur": args.do_blur > 0,
+            "-hpf_spatial": args.hpf_spatial > 0,
+            "-match": args.match != "none",
+            "-save_refine_templates": args.save_refine_templates,
+            "-est_lev_fwhm": args.est_lev_fwhm,
+        }
+    clash = [name for name, on in blockers.items() if on]
+    if clash:
+        return f"{flag} is experimental and does not work with {', '.join(clash)} yet."
+    if args.noise_guard in ("groups", "blend") and args.is_3dacq:
+        return f"-noise_guard {args.noise_guard} is 2-D multi-slice only; use brake for 3-D EPI."
+    windows = args.guard_windows
+    if windows and (min(windows) <= 0 or list(windows) != sorted(windows, reverse=True)):
+        return "-guard_windows must be positive and go from wide to narrow."
+    if min(args.guard_groups) < 2 or any(p < 8 for p in args.guard_patches):
+        return "-guard_groups needs at least 2, and -guard_patches at least 8 voxels."
+    return None
+
+
 def _validate_batch_run(run_args: argparse.Namespace) -> None:
     """Per-run validation for a batch job: needs -input/-prefix."""
     missing = [f for f in ("input", "prefix") if not getattr(run_args, f, None)]
@@ -5399,6 +5545,10 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device | None) -> int:
     stem, ext = _split_prefix(args.prefix)
 
     from fastfuncstuff.cli_utils import spinner
+
+    if (err := _guard_arg_error(args, me_mode=me_mode, rotaware=rotaware, dual=dual)) is not None:
+        print(f"❌ {err}", file=sys.stderr)
+        return 2
 
     # Multi-echo: several inputs, one shared field per encode axis, scaled per echo.
     # 2-D multi-slice is the default; -me_3depi / -is_3depi opts into the 3-D solve,
@@ -5836,10 +5986,10 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device | None) -> int:
             qwarp_data, pe_axis, slice_axis, is_3dacq=args.is_3dacq, dual=dual
         )
     else:
-        result = estimate_residual_flow(
-            est_data,
-            pe_axis,
-            slice_axis,
+        solve = partial(
+            estimate_residual_flow,
+            pe_axis=pe_axis,
+            slice_axis=slice_axis,
             ref_mode=args.ref,
             backend=prepass_backend,
             smooth_sigma=smooth_sigma,
@@ -5881,8 +6031,12 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device | None) -> int:
             match_sigma=args.match_sigma,
             ngf_eta_q=args.match_eta_q,
             paired_bins=paired_bins,
+            guard=_guard_options(args),
             device=device,
         )
+        result = solve(est_data)
+        if args.holdout and not _report_holdout(solve, est_data, pe_axes, slice_axis, stem):
+            return 2
 
     if qwarp_backend or args.final_qwarp:
         # Reuse the joint machinery at E=1 (alpha=[1], no scaling): wrap the single result,
@@ -6180,6 +6334,12 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device | None) -> int:
             )
 
     _write_dual_axis_diagnostics(result, stem, ext, affine, args, data)
+
+    if result.guard_trust is not None:
+        trust_path = f"{stem}_locomoco_trust{ext}"
+        with spinner(f"Writing {Path(trust_path).name}"):
+            save_nifti(result.guard_trust.numpy(), trust_path, affine=affine)
+        print(f"  • brake trust, one volume per window (0 = noise, 1 = kept): {trust_path}")
 
     _write_xcorr_diagnostics(result, stem, ext, affine, args)
 

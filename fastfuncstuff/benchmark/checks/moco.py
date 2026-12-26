@@ -187,10 +187,15 @@ class MocoCheck(Check):
             Metric("reference.disp_rms_p95_mm", "Distance from 3dvolreg over the brain, 95th percentile of volumes (mm)",
                    log=True, note="The same distance, at the level 95% of the run's volumes stay "
                    "under: one odd volume does not set it."),
+            Metric("reference.disp_rms_max_pct_voxel",
+                   "Distance from 3dvolreg over the brain, worst volume (% of a voxel)",
+                   line=5.0, line_label="gate", log=True, headline=True,
+                   note="The distance in the run's worst volume, against the edge of a cube of "
+                   "the run's voxel volume. Up to 5% matches (0.1 mm at 2 mm voxels); 5 to 10% "
+                   "just misses."),
             Metric("reference.disp_rms_max_mm", "Distance from 3dvolreg over the brain, worst volume (mm)",
-                   line=0.1, line_label="gate", log=True, headline=True,
-                   note="The same distance in the run's worst volume. Up to 0.1 mm matches; "
-                   "0.1 to 0.2 mm just misses."),
+                   line=0.1, line_label="5% of a 2 mm voxel", log=True,
+                   note="The same distance in mm."),
             Metric("reference.mean_image_r", "Mean corrected image, r with 3dvolreg's",
                    better="higher", line=0.98, line_label="gate"),
             Metric("reference.motion_min_r", "Motion parameters, lowest r over the six",
