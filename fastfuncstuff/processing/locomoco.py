@@ -59,6 +59,7 @@ from fastfuncstuff.utils import replicate_pad_3d
 from ..utils import get_device, linalg_device, to_linalg_f64
 
 if TYPE_CHECKING:
+    from fastfuncstuff.processing.locomoco_guard import GuardOptions
     from fastfuncstuff.stats.fwhmx import FWHMxResult
 
 # Latched when a fused launch actually fails on this machine.
@@ -1428,6 +1429,8 @@ class LocomocoResult:
     refine_templates: list[dict[str, torch.Tensor]] | None = None
     # -est_lev_fwhm: ACF FWHM (mm) per sweep, index 0 the uncorrected series.
     refine_fwhms: list[float] | None = None
+    # -noise_guard brake: (nx,ny,nz,n_windows), the share of each window's correction kept.
+    guard_trust: torch.Tensor | None = None
 
     def _to_nifti(self, canon: torch.Tensor) -> torch.Tensor:
         # A view, not a contiguous copy: nearly every caller goes on to write the
@@ -2147,6 +2150,7 @@ def estimate_residual_flow(
     match_sigma: float = 6.0,
     ngf_eta_q: float = 0.5,
     paired_bins: torch.Tensor | None = None,
+    guard: GuardOptions | None = None,
     device: torch.device | None = None,
     verbose: bool = True,
 ) -> LocomocoResult:
@@ -2221,6 +2225,9 @@ def estimate_residual_flow(
     ``automask_sigma`` voxels — so optical flow's wild guesses in the pure-noise air
     outside the head fade to zero instead of showing up as huge displacements. The
     corrected series is rebuilt from the masked flow (so it stays consistent).
+
+    ``guard`` (EXPERIMENTAL) replaces the per-frame flow solve with one that shares evidence
+    between volumes; see :mod:`fastfuncstuff.processing.locomoco_guard`.
     """
     if device is None:
         device = get_device()
@@ -2234,6 +2241,50 @@ def estimate_residual_flow(
         window_sigma=max(axis_params(window_sigma, 1 + (pe_axis2 is not None), "-window")),
         verbose=verbose,
     )
+
+    if guard is not None:
+        from .locomoco_guard import estimate_guarded_flow
+
+        clash = {
+            f"-backend {backend}": backend != "flow",
+            f"-ref {ref_mode}": ref_mode in ("first_mean", "first_median"),
+            "-ref paired": paired_bins is not None,
+            "-pe_null": null_axis is not None,
+            "-full_2d": not pe_only,
+            "two in-plane encode axes on a 2-D run": dual and pe_axis2 is None,
+            "-do_blur": smooth_sigma > 0,
+            "-hpf_spatial": hpf_sigma > 0,
+            "-match": match != "none",
+            "-save_refine_templates": save_refine_templates,
+            "-est_lev_fwhm": est_lev_fwhm,
+        }
+        bad = [name for name, on in clash.items() if on]
+        if bad:
+            raise ValueError(f"-noise_guard does not work with {', '.join(bad)}")
+        return estimate_guarded_flow(
+            data,
+            pe_axis,
+            slice_axis,
+            guard,
+            ref_mode=ref_mode,
+            is_3dacq=is_3dacq,
+            pe_axis2=pe_axis2,
+            max_shift=max_shift,
+            n_levels=axis_params(n_levels, 1 + (pe_axis2 is not None), "-levels")[0],
+            n_iters=n_iters,
+            warp_interp=warp_interp,
+            warp_radius=warp_radius,
+            refine_rounds=refine_rounds,
+            converge=converge,
+            converge_rel=converge_rel,
+            first_n=first_n,
+            automask=automask,
+            automask_dilate=automask_dilate,
+            automask_sigma=automask_sigma,
+            coverage_erode=coverage_erode,
+            device=device,
+            verbose=verbose,
+        )
 
     if is_3dacq:
         # 3-D acquisition: no per-slice fields, so estimate the whole 3-D PE field at
