@@ -2499,6 +2499,34 @@ def test_auto_keeps_the_fit_whose_edges_agree_with_the_base(monkeypatch):
     assert chosen.cost == "auto-lpc" and torch.equal(w, good)
 
 
+@pytest.mark.parametrize(("score", "stops"), [(0.35, True), (0.06, False), (-0.4, False)])
+def test_auto_stops_at_a_strong_lpc_fit(monkeypatch, score, stops):
+    """ds001168 3447: lpc 0.35 at the right pose, lpa 0.015 at a wrong one, and lpa won the
+    edge vote. A same-contrast pair (lpc 0.06 at most, or negative) must still reach lpa."""
+    import fastfuncstuff.processing.allineate as al
+
+    g = torch.Generator().manual_seed(3)
+    tex = torch.nn.functional.avg_pool3d(torch.rand(1, 1, 40, 40, 40, generator=g), 5, 1, 2)[0, 0]
+    base = _sphere_volume((40, 40, 40), center=(20, 20, 20), radius=14) * (1 + 2 * tex)
+    source = base.max() - base
+    tried = []
+
+    def fake_align(base_, source_, cfg, *args):
+        tried.append(cfg.cost)
+        m = torch.eye(4)
+        if cfg.cost == "auto-lpc":
+            args[-1].update(own_signed=score, own_score=abs(score))
+            m[0, 3] = 10.0
+            return m, torch.roll(source, 10, dims=2)  # the worse edges
+        return m, source
+
+    monkeypatch.setattr(al, "_align", fake_align)
+    cfg = AffineAlignConfig(device="cpu", dof="rigid", cost="auto", verb=0)
+    _, _, _, chosen = al._auto_choose(base, source, cfg, None, None, (None,) * 4, {})
+    assert tried == (["auto-lpc"] if stops else ["auto-lpc", "auto-lpa"])
+    assert chosen.cost == ("auto-lpc" if stops else "auto-lpa")
+
+
 def test_auto_gives_the_headers_no_vote_against_two_fits_that_agree(monkeypatch):
     """Headers 1-20 mm off scored a hundredth above lpc and lpa fits that had landed
     together, and auto returned the headers untouched (420 of 2,555 bench EPIs)."""

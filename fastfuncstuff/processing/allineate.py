@@ -4835,6 +4835,9 @@ def allineate(
         return matrix, warped
 
 
+# lpc score at its own fit from which auto takes that fit without trying lpa. Same-contrast
+# pairs reach 0.06, wrong fits 0.01-0.02 and right ones 0.3-1.2 (see _weak_fit_warning).
+_LPC_DECISIVE = 0.15
 # Source-corner distance under which auto's two lpc fits count as the same answer.
 _LPC_PAIR_AGREE_MM = 6.0
 # Source-corner distance under which auto's lpc and lpa fits count as the same answer.
@@ -4867,6 +4870,14 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
     m1, w1, info = _rescue_weak_start(
         base, source, lpc_cfg, base_header, source_header, m1, w1, info
     )
+    # Tissue of opposite contrast lining up over the whole overlap does not happen by accident.
+    # Of the 2,094 bench EPIs where 3dAllineate scores the lpc fit 0.1 or better, that fit had
+    # the tissue wrong on 1 and the vote below on 47: it counts outlines, and on a slab lpa's
+    # can beat the anatomy.
+    if config.lpc_edge == "keep" and (info.get("own_signed") or 0.0) >= _LPC_DECISIVE:
+        if verb >= 1:
+            print(f"  -cost auto: strong inverse match (lpc {info['own_signed']:.2f}); done")
+        return m1, w1, info, lpc_cfg
     lpa_cfg = replace(config, cost="auto-lpa")
     info2: dict = {"reuse_coarse": coarse}
     if verb >= 1:
