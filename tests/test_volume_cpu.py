@@ -41,6 +41,18 @@ def test_smoothing_is_three_single_axis_passes(shape, sigma, dtype):
     assert torch.equal(cost._separable_smooth_3d(bank, sigma), want)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("shape", SHAPES)
+def test_ants_blurs_are_three_single_axis_passes(shape, dtype, torch_only):
+    a, *field = _volumes(shape, 4, dtype)
+    got = [*formwarp._smooth_field(*field, 1.7, "discrete")]
+    want = [*torch_only(formwarp._smooth_field, *field, 1.7, "discrete")]
+    got.append(formwarp._smooth_image(a, 2.0, "recursive"))
+    want.append(torch_only(formwarp._smooth_image, a, 2.0, "recursive"))
+    for g, w in zip(got, want, strict=True):
+        assert torch.equal(g, w)
+
+
 def test_smoothing_gradient():
     x = _volumes((6, 7, 5), 1, torch.float64)[0].requires_grad_()
     assert torch.autograd.gradcheck(lambda v: cost._separable_smooth_3d(v, (1.0, 0.0, 0.7)), x)

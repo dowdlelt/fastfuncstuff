@@ -1066,20 +1066,31 @@ def _recursive_gaussian_kernel(sigma: float, device: torch.device, dtype: torch.
     return out
 
 
+def _blur(volumes: Field | tuple[Tensor], kernel: Tensor) -> tuple[Tensor, ...]:
+    """Each volume correlated with one symmetric ``kernel`` along its three axes, edges
+    repeated; an axis one voxel long is left alone."""
+    from .cost import _conv1d_along_axis
+
+    if _fused_on_cpu(*volumes):
+        from .volume_cpu import smooth3d_cpu
+
+        taps = kernel.to(torch.float64).numpy()
+        axes = [taps if n > 1 else None for n in volumes[0].shape]
+        return tuple(torch.from_numpy(smooth3d_cpu(v.contiguous().numpy(), axes)) for v in volumes)
+    vol = torch.stack(volumes)[None]
+    for axis in (2, 3, 4):
+        if vol.shape[axis] > 1:
+            vol = _conv1d_along_axis(vol, kernel, axis, len(volumes))
+    return vol[0].unbind(0)
+
+
 def _smooth_image(vol: Tensor, sigma: float, kernel: str = "sampled") -> Tensor:
     """Blur one image for a pyramid level (no-op if sigma<=0)."""
     if sigma <= 0:
         return vol
     if kernel != "recursive":
         return _separable_smooth_3d(vol, sigma)
-    from .cost import _conv1d_along_axis
-
-    k = _recursive_gaussian_kernel(sigma, vol.device, vol.dtype)
-    out = vol[None, None]
-    for axis in (2, 3, 4):
-        if out.shape[axis] > 1:
-            out = _conv1d_along_axis(out, k, axis, 1)
-    return out[0, 0]
+    return _blur((vol,), _recursive_gaussian_kernel(sigma, vol.device, vol.dtype))[0]
 
 
 def _smooth_field(
@@ -1089,14 +1100,9 @@ def _smooth_field(
     if sigma <= 0:
         return xd, yd, zd
     if kernel == "discrete":
-        from .cost import _conv1d_along_axis
-
         k = _discrete_gaussian_kernel(sigma * sigma, xd.device, xd.dtype)
-        vol = torch.stack((xd, yd, zd), dim=0)[None]
-        for axis in (2, 3, 4):
-            if vol.shape[axis] > 1:
-                vol = _conv1d_along_axis(vol, k, axis, 3)
-        return vol[0, 0], vol[0, 1], vol[0, 2]
+        x, y, z = _blur((xd, yd, zd), k)
+        return x, y, z
     if xd.device.type == "cpu":  # one at a time there: a bank only adds a copy
         return tuple(_separable_smooth_3d(c, sigma) for c in (xd, yd, zd))  # type: ignore[return-value]
     packed = torch.stack((xd, yd, zd), dim=0)[None]
