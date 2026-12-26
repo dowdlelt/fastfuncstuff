@@ -14,11 +14,12 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from fastfuncstuff.utils import replicate_pad_3d
+from fastfuncstuff.utils import cpu_if_mps, replicate_pad_3d
 
 
 def compute_weight_image(
@@ -57,7 +58,7 @@ def compute_weight_image(
     Returns:
         (nz, ny, nx) weight image in [0, 1].
     """
-    w = base.abs().clone()
+    w = base.to(cpu_if_mps(base.device, "weight_image")).abs()
     fades = _edge_fades(base.shape, edge_fraction)
 
     if edge_before_smoothing:
@@ -111,7 +112,7 @@ def compute_weight_image(
     else:
         w = torch.ones_like(w)
 
-    return w
+    return w.to(base.device)
 
 
 def _edge_fades(shape: tuple[int, ...], edge_fraction: float) -> tuple[int, int, int]:
@@ -299,7 +300,8 @@ def _thd_cliplevel(vol: Tensor, mfrac: float = 0.5) -> float:
 def _median_filter_ball(vol: Tensor, radius: float) -> Tensor:
     """Median filter over a ball of the given radius (AFNI mri_medianfilter).
 
-    Processed in z-slabs so peak memory stays bounded regardless of volume size.
+    Compiled on the CPU. Elsewhere in z-slabs, so peak memory stays bounded regardless of
+    volume size.
     """
     nz, ny, nx = vol.shape
     r = int(math.ceil(radius))
@@ -311,6 +313,12 @@ def _median_filter_ball(vol: Tensor, radius: float) -> Tensor:
         for dx in range(-r, r + 1)
         if dz * dz + dy * dy + dx * dx <= r2
     ]
+    host = cpu_if_mps(vol.device, "weight_image")
+    if host.type == "cpu":
+        from .volume_cpu import median_ball_cpu
+
+        out = median_ball_cpu(vol.to(host).contiguous().numpy(), np.array(offs))
+        return torch.from_numpy(out).to(vol.device)
     vp = replicate_pad_3d(vol[None, None], (r, r, r, r, r, r))[0, 0]
 
     # Bound the stacked-neighbourhood tensor to ~256 MB.
