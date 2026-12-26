@@ -1264,6 +1264,46 @@ def _checkerboard_phases(
     return groups[0] + [ph for g in groups[1:] for ph in g if ph]
 
 
+def _afni_phases(patches: list[PatchSpec], from_top: bool) -> list[list[PatchSpec]]:
+    """:func:`_checkerboard_phases` in the order 3dQwarp's serial sweep visits patches.
+
+    A patch is solved against its neighbours' updates, so which come first changes the
+    answer, most at the coarse levels where a phase is one patch. From the bottom x runs
+    fastest and z slowest; from the top it is the other way round. Grid indices count from
+    where the sweep starts, so within both, lower parity first and snapped patches last.
+    """
+
+    def key(p: PatchSpec) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        snapped = (p.snapped & 1, p.snapped >> 1 & 1, p.snapped >> 2 & 1)
+        parity = (p.gi % 2, p.gj % 2, p.gk % 2)
+        return (snapped, parity) if from_top else (snapped[::-1], parity[::-1])
+
+    phases: dict[tuple, list[PatchSpec]] = {}
+    for p in patches:
+        phases.setdefault(key(p), []).append(p)
+    return [phases[k] for k in sorted(phases)]
+
+
+def _afni_waves(patches: list[PatchSpec], from_top: bool) -> list[list[PatchSpec]]:
+    """3dQwarp's one-by-one sweep, exactly, in as few batches as its order allows.
+
+    A patch waits only for the earlier ones it overlaps (by more than the shared seam
+    voxel), so patches whose predecessors are all done can go together. More batches than
+    :func:`_afni_phases`, which only keeps the order roughly."""
+    order = sorted(patches, key=lambda p: (p.gi, p.gj, p.gk) if from_top else (p.gk, p.gj, p.gi))
+    lo = np.array([(p.ibot, p.jbot, p.kbot) for p in order])
+    hi = np.array([(p.itop, p.jtop, p.ktop) for p in order])
+    wave = np.zeros(len(order), dtype=np.int64)
+    waves: list[list[PatchSpec]] = []
+    for n, patch in enumerate(order):
+        meets = (np.minimum(hi[:n], hi[n]) - np.maximum(lo[:n], lo[n]) > 0).all(1)
+        wave[n] = wave[:n][meets].max(initial=-1) + 1
+        if wave[n] == len(waves):
+            waves.append([])
+        waves[wave[n]].append(patch)
+    return waves
+
+
 def _box_sums(vol: Tensor, bounds: Tensor) -> Tensor:
     """Sum of ``vol`` over each box in ``bounds``, in one shot.
 
@@ -1368,6 +1408,9 @@ BALL_PARAM_MAX = {"cubic_lite": 0.1141, "cubic": 0.0790, "quintic_lite": 0.1111,
 # under 1% of what the patch has gained. The stop rule of the other target compares with
 # the whole volume's cost, which one small patch never moves by the 1e-5 it asks for.
 NEWTON_STEPS = {"lam0": 0.01, "lam_up": 10.0, "lam_down": 0.2, "gain_tolerance": 0.01}
+
+# Levels of up to this many patches follow 3dQwarp's order exactly (_afni_waves).
+AFNI_SERIAL_PATCHES = 200
 
 # 3dQwarp's limit for keeping a patch's 3-D basis arrays (hidden -Bmaxmem, 1 GB). Below it the
 # full quintic is evaluated by HQwarp_eval_B, which leaves out the half-width scale, so
@@ -2075,10 +2118,16 @@ def _warpomatic(
                     else _generate_patch_grid(*_grid_args)
                 )
                 valid_patches = _filter_patches(all_patches, weight, mask, nx, ny, nz)
-                phases = _checkerboard_phases(valid_patches)
-            order = [*range(7, -1, -1)] if from_top else [*range(8)]
-            # snapped patches, last
-            sweeps.append((phases, order + list(range(8, len(phases))), kind, ball))
+                if not afni_sweep:
+                    phases = _checkerboard_phases(valid_patches)
+                elif len(valid_patches) <= AFNI_SERIAL_PATCHES:
+                    phases = _afni_waves(valid_patches, from_top)
+                else:
+                    phases = _afni_phases(valid_patches, from_top)
+            order = list(range(len(phases)))
+            if from_top and not afni_sweep:
+                order[:8] = order[:8][::-1]
+            sweeps.append((phases, order, kind, ball))
             n_valid += len(valid_patches)
             n_all += len(all_patches)
         basis_type = passes[0][1]

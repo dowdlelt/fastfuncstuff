@@ -324,6 +324,7 @@ def optimize_warp_params_gauss_newton(
     on_trial_take: Callable[[Tensor | None], None] | None = None,
     on_accept: Callable[[Tensor], None] | None = None,
     gain_tolerance: float | None = None,
+    even_damping: bool = False,
 ) -> tuple[Tensor, Tensor, BatchOptStats]:
     """Levenberg-damped Gauss-Newton over B patches at once.
 
@@ -369,6 +370,8 @@ def optimize_warp_params_gauss_newton(
             search on the true total lets the penalty choose the step length too.
         gain_tolerance: replace ``tolerance`` by a share of the patch's own gain so
             far: a step is too small when it gains less than this much of it.
+        even_damping: brake every direction by the patch's average curvature rather than by
+            its own, so directions the cost hardly feels stay near where they started.
 
     Returns:
         (best_params, best_costs, stats).
@@ -404,7 +407,8 @@ def optimize_warp_params_gauss_newton(
         # happens to be scaled.
         damped = hmat.clone()
         diag = torch.diagonal(damped, dim1=-2, dim2=-1)
-        diag += lam[:, 0] * diag.clamp_min(1e-12) + 1e-9
+        size = diag.mean(-1, keepdim=True) if even_damping else diag
+        diag += lam[:, 0] * size.clamp_min(1e-12) + 1e-9
         try:
             delta = plinalg.solve(damped, grad.unsqueeze(-1)).squeeze(-1)
         except RuntimeError:

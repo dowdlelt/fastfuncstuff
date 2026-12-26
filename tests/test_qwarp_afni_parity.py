@@ -357,3 +357,30 @@ def test_brain_local_pearson_counts_every_blok(device, sign):
     torch.testing.assert_close(
         -(row * res * step.to(device)).sum(1).double(), slope, rtol=0.02, atol=1e-5
     )
+
+
+@pytest.mark.parametrize("from_top", [False, True])
+def test_waves_keep_3dqwarps_order(from_top):
+    """Every patch must run after all earlier patches it overlaps, and never beside one:
+    solved in another order the coarse levels end up elsewhere at the same score."""
+    from fastfuncstuff.processing.warp import _afni_phases, _afni_waves, _generate_patch_grid_afni
+
+    grid = (1, 110, 3, 97, 2, 71, 31, 31, 25, 15, 15, 12)
+    patches = _generate_patch_grid_afni(*grid, reverse=from_top)
+    serial = sorted(patches, key=lambda p: (p.gi, p.gj, p.gk) if from_top else (p.gk, p.gj, p.gi))
+
+    def meet(p, q):
+        return all(
+            min(getattr(p, f"{a}top"), getattr(q, f"{a}top")) > max(getattr(p, f"{a}bot"), getattr(q, f"{a}bot"))
+            for a in "ijk"
+        )  # fmt: skip
+
+    waves = _afni_waves(patches, from_top)
+    when = {id(p): n for n, wave in enumerate(waves) for p in wave}
+    assert len(when) == len(patches) and len(waves) < len(patches) / 3
+    for n, p in enumerate(serial):
+        assert all(when[id(q)] < when[id(p)] for q in serial[:n] if meet(p, q))
+    # two patches a side: the rough phases are the serial order itself
+    few = _generate_patch_grid_afni(1, 45, 1, 45, 1, 45, 31, 31, 31, 15, 15, 15, reverse=from_top)
+    want = sorted(few, key=lambda p: (p.gi, p.gj, p.gk) if from_top else (p.gk, p.gj, p.gi))
+    assert [p for ph in _afni_phases(few, from_top) for p in ph] == want
