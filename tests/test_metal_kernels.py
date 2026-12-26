@@ -74,3 +74,50 @@ def test_horn_schunck_matches_cpu(shape, n_iter):
     got = _flow_hs(warped.to(MPS), fixed.to(MPS), tuple(c.to(MPS) for c in grad), 1.0, n_iter)
     for a, b in zip(got, want, strict=True):
         torch.testing.assert_close(a.cpu(), b, rtol=1e-5, atol=2e-6)
+
+
+@pytest.mark.parametrize("extra", ["none", "overlap", "combined"])
+def test_a_small_call_scores_the_same_on_the_cpu_twin(extra, monkeypatch):
+    """The search mixes scores from both devices, so the twin has to carry every term of the
+    cost, the matrix onto the sampled grid and the gradient, not just the correlation."""
+    import fastfuncstuff.processing.allineate as al
+    from fastfuncstuff import utils
+
+    g = torch.Generator().manual_seed(3)
+    base = al._separable_smooth_3d(torch.randn(28, 30, 32, generator=g), 1.5)
+    source = al._separable_smooth_3d(base + 0.02 * torch.randn(base.shape, generator=g), 0.6)
+    ctx = al.CostContext(name="lpa", blokrad_mm=5.0)
+    if extra == "overlap":
+        cover = torch.zeros_like(base)
+        cover[4:-4, 4:-4, 4:-4] = 1.0
+        ctx = al.replace(ctx, ov_weight=0.4, src_cov=cover.to(MPS), base_dom=(cover > 0).to(MPS),
+                         ov_denom=float(cover.sum()))  # fmt: skip
+    elif extra == "combined":
+        clip = (float(base.min()), float(base.max()))
+        ctx = al.replace(ctx, micho=(0.4, 0.2, 0.2, 0.4), base_clip=clip, source_clip=clip)
+    weight = torch.rand(base.shape, generator=g).to(MPS)
+    sample = al._build_sample_set(base.to(MPS), weight, (1.0, 1.0, 1.0), 1.0, ctx.bloktype, MPS)
+    to_stage = torch.eye(4)
+    to_stage[0, 3] = 0.31
+    cost = al._batched_sampled_cost(
+        source.to(MPS), sample.points_xyz, base.to(MPS).reshape(-1)[sample.idx_flat],
+        sample.weight_s, sample.blokset(5.0, MPS), ctx, to_stage.to(MPS),
+    )  # fmt: skip
+    poses = torch.eye(4).repeat(6, 1, 1)
+    poses[:, :3, 3] = 3 * torch.rand(6, 3, generator=g) + 0.01
+    poses[:, 0, 1] = 0.03
+
+    def scores(limit):
+        table = dict.fromkeys(utils._MPS_CPU_UP_TO, (limit, ""))
+        monkeypatch.setattr(utils, "_MPS_CPU_UP_TO", table)
+        with torch.no_grad():
+            plain = cost(poses)
+        m = poses.clone().requires_grad_()
+        cost(m).sum().backward()
+        assert plain.device == m.grad.device == CPU
+        return plain, m.grad
+
+    (metal, metal_grad), (host, host_grad) = scores(0), scores(float("inf"))
+    assert host.std() > 0.01 and host_grad.norm() > 0
+    torch.testing.assert_close(metal, host, rtol=0, atol=2e-3)
+    assert (metal_grad - host_grad).norm() <= 2e-3 * host_grad.norm()

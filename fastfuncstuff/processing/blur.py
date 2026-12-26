@@ -21,7 +21,7 @@ from tqdm.auto import tqdm
 
 from ..memory import get_available_memory
 from ..stats.smooth3d import diffuse_in_mask
-from ..utils import gaussian_blur_3d
+from ..utils import cpu_if_mps, gaussian_blur_3d
 
 
 def blur_4d(
@@ -67,18 +67,21 @@ def blur_4d(
     return _diffuse_series(data, m, fwhm_xyz, voxel_mm, preserve, device, verbose)
 
 
-def _diffuse_series(data, m, fwhm_xyz, voxel_mm, preserve, device, verbose) -> np.ndarray:
-    if device.type == "cpu":
-        from .numba_kernels import diffuse_in_mask_cpu
-
-        out = diffuse_in_mask_cpu(data, m, fwhm_xyz, voxel_mm)
-        if preserve:
-            np.copyto(out, data, where=~m[..., None])
-        return out
+def _diffuse_on(device, data, m, fwhm_xyz, voxel_mm) -> np.ndarray:
+    """The compiled one-pass kernels: 0 outside the mask."""
     if device.type == "mps":
         from ..metal_kernels import diffuse_in_mask_metal
 
-        out = diffuse_in_mask_metal(data, m, fwhm_xyz, voxel_mm)
+        return diffuse_in_mask_metal(data, m, fwhm_xyz, voxel_mm)
+    from .numba_kernels import diffuse_in_mask_cpu
+
+    return diffuse_in_mask_cpu(data, m, fwhm_xyz, voxel_mm)
+
+
+def _diffuse_series(data, m, fwhm_xyz, voxel_mm, preserve, device, verbose) -> np.ndarray:
+    device = cpu_if_mps(device, "masked_blur", m.size)
+    if device.type in ("cpu", "mps"):
+        out = _diffuse_on(device, data, m, fwhm_xyz, voxel_mm)
         if preserve:
             np.copyto(out, data, where=~m[..., None])
         return out

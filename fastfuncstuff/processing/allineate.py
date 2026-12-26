@@ -21,7 +21,7 @@ import sys
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import wraps
 
 import numpy as np
@@ -2396,6 +2396,49 @@ def _batched_sampled_cost(
     ctx: CostContext,
     to_stage: Tensor | None = None,
 ):
+    """:func:`_batched_cost_on_device`, on Apple silicon with a twin on the CPU for the calls
+    too small to be worth a Metal launch. Both give the same costs to rounding."""
+    parts = (source_stage, points_xyz, base_pts, weight_s, blokset, ctx, to_stage)
+    on_metal = _batched_cost_on_device(*parts)
+    if source_stage.device.type != "mps" or ctx.interp != "linear" or source_stage.requires_grad:
+        return on_metal
+    cpu, n_points, twin = torch.device("cpu"), points_xyz.shape[0], None
+
+    def fn(matrices: Tensor) -> Tensor:
+        nonlocal twin
+        op = "blok_gradient" if torch.is_grad_enabled() and matrices.requires_grad else "blok_score"
+        if cpu_if_mps(source_stage.device, op, matrices.shape[0] * n_points) == cpu:
+            if twin is None:
+                twin = _batched_cost_on_device(*(_to_host(p) for p in parts))
+            return twin(matrices.to(cpu)).to(matrices.device)
+        return on_metal(matrices.to(source_stage.device)).to(matrices.device)
+
+    fn.grad_batch_limit = on_metal.grad_batch_limit  # ty: ignore[missing-attribute]
+    fn.takes_host_matrices = True  # ty: ignore[missing-attribute]
+    return fn
+
+
+def _to_host(x):
+    """A tensor, or a dataclass of them, on the CPU. Its caches start empty."""
+    if isinstance(x, Tensor):
+        return x.cpu()
+    if not is_dataclass(x) or isinstance(x, type):
+        return x
+    fresh = {f.name: None for f in fields(x) if f.name.startswith("_")}
+    kept = {f.name: getattr(x, f.name) for f in fields(x) if f.name not in fresh}
+    host = {k: v.cpu() for k, v in kept.items() if isinstance(v, Tensor)}
+    return replace(x, **fresh, **host)
+
+
+def _batched_cost_on_device(
+    source_stage,
+    points_xyz,
+    base_pts,
+    weight_s,
+    blokset,
+    ctx: CostContext,
+    to_stage: Tensor | None = None,
+):
     """Build a batched blok cost: (T,4,4) matrices -> (T,) costs (higher better).
 
     Scores T independent transforms against one shared base/point/blok set in a
@@ -3070,7 +3113,7 @@ def _state_on_cpu(device: torch.device, cost_fn):
     of them around the two that do the work. On the CPU it also gives every device the same
     random numbers and the same steps."""
     cpu = torch.device("cpu")
-    if device.type == "cpu":
+    if device.type == "cpu" or getattr(cost_fn, "takes_host_matrices", False):
         return cpu, cost_fn
 
     def on_device(matrices: Tensor) -> Tensor:
