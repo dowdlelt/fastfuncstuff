@@ -1599,3 +1599,39 @@ def test_style_ants_leaves_out_what_ants_does_not_have(tmp_path, monkeypatch):
             cli.main(["-base", str(tmp_path / "base.nii"), "-source", str(tmp_path / "src.nii"),
                       "-prefix", str(tmp_path / "o"), "-style", style, "-device", "cpu"])  # fmt: skip
     assert seen == {"ffs": True, "ants": False}
+
+
+def test_the_compiled_level_warp_is_grid_samples():
+    """Uneven factors, an axis of one voxel, and points past the edge."""
+    from fastfuncstuff.processing.formwarp import _warp_level_from_full
+
+    g = torch.Generator().manual_seed(1)
+    for full, level, factors in (
+        ((13, 16, 18), (6, 4, 9), (2, 4, 2)),
+        ((1, 16, 18), (1, 8, 6), (1, 2, 3)),
+    ):
+        img = torch.rand(full, generator=g, dtype=torch.float64)
+        d = [3.0 * torch.randn(level, generator=g, dtype=torch.float64) for _ in range(3)]
+        slow = _warp_level_from_full(img, *(c.clone().requires_grad_() for c in d), factors)
+        fast = _warp_level_from_full(img, *d, factors)
+        assert float((slow == 0).double().mean()) > 0.01  # some did leave the image
+        assert_close(fast, slow.detach(), rtol=0, atol=1e-12)
+
+
+def test_mutual_information_is_the_same_compiled_and_scattered():
+    """The CPU runs a compiled kernel and a GPU tensor operations; both are run here on
+    images that are mostly background, with part of them masked off."""
+    from fastfuncstuff.processing.ants_metrics import _mattes_by_scatter
+    from fastfuncstuff.processing.numba_kernels import mattes_force_cpu, mattes_histogram_cpu
+
+    g = torch.Generator().manual_seed(2)
+    f = (torch.rand(9, 10, 11, generator=g, dtype=torch.float64) - 0.6).clamp(min=0) / 0.4
+    m = (0.7 * f + 0.3 * torch.rand(9, 10, 11, generator=g, dtype=torch.float64)) * (f > 0)
+    inside = (torch.rand(9, 10, 11, generator=g) > 0.2).double()
+    scale = (0.0, 1.0 / 28, 0.0, 1.0 / 28)
+    joint = mattes_histogram_cpu(f, m, inside, scale, 32)
+    other, force = _mattes_by_scatter(f, m, inside, scale, 32)
+    assert_close(joint, other, rtol=0, atol=1e-10)
+    assert float(joint.sum()) == pytest.approx(float(inside.sum()))
+    table = torch.rand(32, 32, generator=g, dtype=torch.float64)
+    assert_close(mattes_force_cpu(f, m, inside, scale, table), force(table), rtol=0, atol=1e-12)

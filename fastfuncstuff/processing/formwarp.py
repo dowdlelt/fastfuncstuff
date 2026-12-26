@@ -1422,6 +1422,14 @@ def _warp_level_from_full(
     """Sample a full-resolution image at an ITK level grid's points displaced by
     ``(xd, yd, zd)`` (level voxels), zero outside: ITK SyN's
     ``DownsampleImagesForMetricDerivatives`` resampling. Differentiable in the field."""
+    if (
+        full.device.type == "cpu"
+        and not torch.compiler.is_compiling()
+        and not (torch.is_grad_enabled() and any(t.requires_grad for t in (full, xd, yd, zd)))
+    ):
+        from .numba_kernels import warp_level_cpu
+
+        return warp_level_cpu(full, xd, yd, zd, factors)
     pos = [
         2.0 * p / (n - 1) - 1.0 if n > 1 else p * 0.0
         for p, n in zip(_level_positions(full.shape, xd, yd, zd, factors), full.shape, strict=True)
@@ -2131,8 +2139,10 @@ def _syn_level(
             (ufx, ufy, ufz), (umx, umy, umz) = local_f, local_m
             if config.fold_penalty > 0:
                 pg = torch.autograd.grad(cost, leaves)
-                ufx, ufy, ufz = ufx - pg[0], ufy - pg[1], ufz - pg[2]
-                umx, umy, umz = umx - pg[3], umy - pg[4], umz - pg[5]
+                gx, gy, gz = per_mm((pg[0], pg[1], pg[2]))
+                ufx, ufy, ufz = ufx - gx, ufy - gy, ufz - gz
+                gx, gy, gz = per_mm((pg[3], pg[4], pg[5]))
+                umx, umy, umz = umx - gx, umy - gy, umz - gz
         else:
             grads = torch.autograd.grad(cost, leaves)
             # Descent direction (cost is lower=better) for each half-field.

@@ -17,6 +17,7 @@ Derived from ITK 5.4 (Apache 2.0), Modules/Registration/Metricsv4.
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 
 import torch
 from torch import Tensor
@@ -52,11 +53,44 @@ def _force(
     raise ValueError(f"no ANTs force for metric {metric!r}; choose from {ANTS_METRICS}")
 
 
-def _parzen_term(v: Tensor, lo: Tensor, hi: Tensor, bins: int) -> tuple[Tensor, Tensor]:
-    """Continuous bin position of each value, and the bin it falls in, two bins padded."""
-    width = (hi - lo) / (bins - 4)
-    term = (v - lo) / width + 2.0
-    return term, term.long().clamp(2, bins - 3)
+def _mattes_by_scatter(
+    f: Tensor, m: Tensor, inside: Tensor, scale: tuple[float, float, float, float], bins: int
+) -> tuple[Tensor, Callable[[Tensor], Tensor]]:
+    """``numba_kernels.mattes_histogram_cpu`` in tensor operations, for a GPU, and the
+    ``mattes_force_cpu`` that goes with it."""
+    f_lo, f_width, m_lo, m_width = scale
+    term = (m - m_lo) / m_width + 2.0
+    first = term.long().clamp(2, bins - 3) - 1
+    row = ((f - f_lo) / f_width + 2.0).long().clamp(2, bins - 3) * bins + first
+    t = (first + 2).to(term.dtype) - term
+    s = 1.0 - t
+    weights = (
+        t**3 / 6.0,
+        (4.0 - 6.0 * s**2 + 3.0 * s**3) / 6.0,
+        (4.0 - 6.0 * t**2 + 3.0 * t**3) / 6.0,
+        s**3 / 6.0,
+    )
+    # One scatter for the four bins, into a table per slice: the background is millions of
+    # voxels in one bin, which float32 loses count of and a GPU queues up for.
+    nz, cells = f.shape[0], bins * bins
+    part = torch.arange(nz, device=f.device)[:, None, None] * cells + row
+    four = torch.stack(weights, dim=-1).mul_(inside[..., None]).reshape(-1, 4)
+    quad = torch.zeros(nz * cells, 4, dtype=f.dtype, device=f.device)
+    quad = quad.index_add_(0, part.reshape(-1), four).view(nz, cells, 4)
+    quad = quad.cpu().double().sum(0)
+    joint = torch.zeros(cells, dtype=torch.float64)
+    for k in range(4):
+        joint[k:] += quad[: cells - k, k]
+
+    def force(table: Tensor) -> Tensor:
+        flat = table.to(f.dtype).to(f.device).reshape(-1)
+        # rows overlap by three bins, so the table is read once, four across
+        reach = torch.stack([flat.roll(-k) for k in range(4)], dim=-1)
+        reach = reach[row.reshape(-1)].view(*f.shape, 4)
+        slopes = (0.5 * t**2, 2.0 * s - 1.5 * s**2, -2.0 * t + 1.5 * t**2, -0.5 * s**2)
+        return -(torch.stack(slopes, dim=-1) * reach).sum(-1) * inside
+
+    return joint.view(bins, bins), force
 
 
 def _mattes_force(
@@ -71,60 +105,33 @@ def _mattes_force(
     Each voxel adds a box in the fixed direction and a cubic B-spline over four moving bins
     to the joint histogram. Its force is the spline's slope at those four bins weighted by
     ``log(p(f, m) / p(m))``, over the moving bin width and the number of voxels."""
-    keep = inside > 0
     dt = accum_dtype(f.device)
-    fv, mv = f[keep], m[keep]
-    if fv.numel() == 0:
-        return torch.zeros((), dtype=dt, device=f.device), torch.zeros_like(f)
+    nothing = torch.zeros((), dtype=dt, device=f.device), torch.zeros_like(f)
+    n = float(inside.sum(dtype=dt))
+    if n == 0:
+        return nothing
     # each image's range comes from its own mask, not from where the two overlap
     f_all, m_all = (f, m) if support is None else (f[support[0]], m[support[1]])
-    f_lo, f_hi, m_lo, m_hi = f_all.min(), f_all.max(), m_all.min(), m_all.max()
-    if not (float(f_hi) > float(f_lo) and float(m_hi) > float(m_lo)):
-        return torch.zeros((), dtype=dt, device=f.device), torch.zeros_like(f)
-    _, fi = _parzen_term(fv, f_lo, f_hi, bins)
-    term, mi_ = _parzen_term(mv, m_lo, m_hi, bins)
-    # distance of each value from the first of its four bins, in (-2, -1]: u runs over the
-    # four window arguments by adding 0..3
-    arg0 = (mi_ - 1).to(term.dtype) - term
-    first = fi * bins + mi_ - 1
+    f_lo, f_hi, m_lo, m_hi = (float(v) for v in (*f_all.aminmax(), *m_all.aminmax()))
+    if not (f_hi > f_lo and m_hi > m_lo):
+        return nothing
+    # two spare bins at each end hold the spline's reach
+    scale = f_lo, (f_hi - f_lo) / (bins - 4), m_lo, (m_hi - m_lo) / (bins - 4)
+    if f.device.type == "cpu" and f.dtype in (torch.float32, torch.float64):
+        from .numba_kernels import mattes_force_cpu, mattes_histogram_cpu
 
-    # Cubic B-spline and its slope at arg0 + k. With t = arg0 + 2 in [0, 1) the four
-    # weights are the usual uniform-spline polynomials.
-    t = arg0 + 2.0
-    s = 1.0 - t
-    weights = (
-        t**3 / 6.0,
-        (4.0 - 6.0 * s**2 + 3.0 * s**3) / 6.0,
-        (4.0 - 6.0 * t**2 + 3.0 * t**3) / 6.0,
-        s**3 / 6.0,
-    )
-    slopes = (
-        0.5 * t**2,
-        2.0 * s - 1.5 * s**2,
-        -2.0 * t + 1.5 * t**2,
-        -0.5 * s**2,
-    )
-
-    joint = torch.zeros(bins * bins, dtype=dt, device=f.device)
-    for k in range(4):
-        joint.index_add_(0, first + k, weights[k].to(dt))
-    joint = (joint / joint.sum()).view(bins, bins)
-    p_f = torch.zeros(bins, dtype=dt, device=f.device)
-    p_f.index_add_(0, fi, torch.ones_like(fi, dtype=dt))
-    p_f = p_f / p_f.sum()
-    p_m = joint.sum(0)
+        joint = mattes_histogram_cpu(f, m, inside, scale, bins)
+        force = partial(mattes_force_cpu, f, m, inside, scale)
+    else:
+        joint, force = _mattes_by_scatter(f, m, inside, scale, bins)
+    joint = joint / joint.sum()
+    # a voxel's four weights add up to one, so the fixed marginal is the row sum
+    p_f, p_m = joint.sum(1), joint.sum(0)
 
     ok = (joint > _DOUBLE_EPS) & (p_m > _DOUBLE_EPS)[None] & (p_f > _DOUBLE_EPS)[:, None]
     ratio = torch.where(ok, joint / p_m.clamp(min=_DOUBLE_EPS)[None], torch.ones_like(joint)).log()
     value = -(joint * (ratio - p_f.clamp(min=_DOUBLE_EPS).log()[:, None]) * ok).sum()
-
-    table = (ratio / ((m_hi - m_lo).to(dt) / (bins - 4) * fv.numel())).reshape(-1).to(f.dtype)
-    force = torch.zeros_like(fv)
-    for k in range(4):
-        force -= slopes[k] * table[first + k]
-    coef = torch.zeros_like(f)
-    coef[keep] = force
-    return value, coef
+    return value.to(dt).to(f.device), force(ratio / (scale[3] * n))
 
 
 def _demons_force(

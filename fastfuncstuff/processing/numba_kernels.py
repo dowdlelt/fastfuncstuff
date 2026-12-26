@@ -5749,6 +5749,131 @@ def _trilinear_zeros_3ch(d, nx, ny, nz, x, y, z):
 
 
 @njit(parallel=True, cache=True)
+def _warp_level_kernel(v, ex, ey, ez, step, out):
+    nz, ny, nx = v.shape
+    mz, my, mx = ex.shape
+    dt = ex.dtype
+    sz, sy, sx = step
+    # both grids share their centre
+    z0 = 0.5 * (nz - 1) - 0.5 * (mz - 1) * sz
+    y0 = 0.5 * (ny - 1) - 0.5 * (my - 1) * sy
+    x0 = 0.5 * (nx - 1) - 0.5 * (mx - 1) * sx
+    for k in prange(mz):  # ty: ignore[not-iterable]
+        for j in range(my):
+            for i in range(mx):
+                x = x0 + (i + float(ex[k, j, i])) * sx if nx > 1 else 0.0
+                y = y0 + (j + float(ey[k, j, i])) * sy if ny > 1 else 0.0
+                z = z0 + (k + float(ez[k, j, i])) * sz if nz > 1 else 0.0
+                s = 0.0
+                if x > -1.0 and x < nx and y > -1.0 and y < ny and z > -1.0 and z < nz:
+                    ix = int(math.floor(x))
+                    iy = int(math.floor(y))
+                    iz = int(math.floor(z))
+                    fx = x - ix
+                    fy = y - iy
+                    fz = z - iz
+                    for c in range(8):
+                        cx = ix + (c & 1)
+                        cy = iy + ((c >> 1) & 1)
+                        cz = iz + (c >> 2)
+                        if cx < 0 or cx >= nx or cy < 0 or cy >= ny or cz < 0 or cz >= nz:
+                            continue
+                        w = fx if c & 1 else 1.0 - fx
+                        w *= fy if c & 2 else 1.0 - fy
+                        w *= fz if c & 4 else 1.0 - fz
+                        s += w * v[cz, cy, cx]
+                out[k, j, i] = dt.type(s)
+
+
+def warp_level_cpu(
+    full: Tensor, xd: Tensor, yd: Tensor, zd: Tensor, factors: tuple[int, int, int]
+) -> Tensor:
+    """Fused CPU ``formwarp._warp_level_from_full``."""
+    v, ex, ey, ez = (np.ascontiguousarray(t.detach().numpy()) for t in (full, xd, yd, zd))
+    out = np.empty_like(ex)
+    step = tuple(float(f) for f in factors)
+    _with_threads(_warp_level_kernel, v, ex, ey, ez, step, out)
+    return torch.from_numpy(out)
+
+
+@njit(inline="always")
+def _mattes_bins(a, b, a_lo, a_width, b_lo, b_width, bins):
+    """(fixed bin, first of the four moving bins, offset in [0, 1) into the spline)."""
+    fi = min(max(int((a - a_lo) / a_width + 2.0), 2), bins - 3)
+    term = (b - b_lo) / b_width + 2.0
+    mi = min(max(int(term), 2), bins - 3)
+    return fi, mi - 1, mi + 1.0 - term
+
+
+@njit(parallel=True, cache=True)
+def _mattes_histogram_kernel(f, m, inside, f_lo, f_width, m_lo, m_width, bins, parts):
+    nz, ny, nx = f.shape
+    for k in prange(nz):  # ty: ignore[not-iterable]
+        h = parts[k]
+        for j in range(ny):
+            for i in range(nx):
+                if not inside[k, j, i] > 0:
+                    continue
+                fi, b, t = _mattes_bins(
+                    float(f[k, j, i]), float(m[k, j, i]), f_lo, f_width, m_lo, m_width, bins
+                )
+                s = 1.0 - t
+                h[fi, b] += t * t * t / 6.0
+                h[fi, b + 1] += (4.0 + s * s * (3.0 * s - 6.0)) / 6.0
+                h[fi, b + 2] += (4.0 + t * t * (3.0 * t - 6.0)) / 6.0
+                h[fi, b + 3] += s * s * s / 6.0
+
+
+@njit(parallel=True, cache=True)
+def _mattes_force_kernel(f, m, inside, f_lo, f_width, m_lo, m_width, bins, table, out):
+    nz, ny, nx = f.shape
+    dt = out.dtype
+    for k in prange(nz):  # ty: ignore[not-iterable]
+        for j in range(ny):
+            for i in range(nx):
+                if not inside[k, j, i] > 0:
+                    out[k, j, i] = 0.0
+                    continue
+                fi, b, t = _mattes_bins(
+                    float(f[k, j, i]), float(m[k, j, i]), f_lo, f_width, m_lo, m_width, bins
+                )
+                s = 1.0 - t
+                row = table[fi]
+                out[k, j, i] = dt.type(
+                    0.5 * s * s * row[b + 3]
+                    + t * (2.0 - 1.5 * t) * row[b + 2]
+                    - s * (2.0 - 1.5 * s) * row[b + 1]
+                    - 0.5 * t * t * row[b]
+                )
+
+
+def mattes_histogram_cpu(
+    f: Tensor, m: Tensor, inside: Tensor, scale: tuple[float, float, float, float], bins: int
+) -> Tensor:
+    """``(fixed, moving)`` counts of ``ants_metrics._mattes_force``; ``scale`` is the low end
+    and bin width of each image. One part per slice, so the thread count cannot show."""
+    a, b, w = (np.ascontiguousarray(t.detach().numpy()) for t in (f, m, inside))
+    parts = np.zeros((a.shape[0], bins, bins))
+    _with_threads(_mattes_histogram_kernel, a, b, w, *scale, bins, parts)
+    return torch.from_numpy(parts.sum(axis=0))
+
+
+def mattes_force_cpu(
+    f: Tensor,
+    m: Tensor,
+    inside: Tensor,
+    scale: tuple[float, float, float, float],
+    table: Tensor,
+) -> Tensor:
+    """Each voxel's spline slopes against its row of ``table``."""
+    a, b, w = (np.ascontiguousarray(t.detach().numpy()) for t in (f, m, inside))
+    out = np.empty_like(a)
+    tab = np.ascontiguousarray(table.detach().numpy())
+    _with_threads(_mattes_force_kernel, a, b, w, *scale, tab.shape[0], tab, out)
+    return torch.from_numpy(out)
+
+
+@njit(parallel=True, cache=True)
 def _sample_field_zeros_kernel(d, ex, ey, ez, ox, oy, oz):
     _, nz, ny, nx = d.shape
     dt = ex.dtype
