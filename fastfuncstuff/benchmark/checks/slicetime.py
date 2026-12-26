@@ -87,7 +87,9 @@ class SlicetimeCheck(Check):
         res.timings.append(("ffs", device.split(",")[0], t_ffs, ffs_threads(device)))
 
         if self.with_reference:
-            r = compare_timeseries_4d(str(ref_out), str(ffs_out), sample_frac=0.2)
+            r = compare_timeseries_4d(
+                str(ref_out), str(ffs_out), sample_frac=0.2, round_b_as_a=True
+            )
             if "error" in r:
                 raise RuntimeError(f"comparison failed: {r['error']}")
             res.metrics["reference"] = {

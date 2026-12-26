@@ -200,10 +200,11 @@ class TestGaussNewtonRigid:
 
 
 class TestLoadSliceTiming:
-    def test_load_slice_timing_text_file(self, tmp_path):
+    @pytest.mark.parametrize("sep", ["\n", " "])  # 3dTshift reads a column and a row
+    def test_load_slice_timing_text_file(self, tmp_path, sep):
         timings = [0.0, 0.5, 1.0, 1.5]
         fpath = tmp_path / "slice_timing.txt"
-        fpath.write_text("\n".join(str(t) for t in timings))
+        fpath.write_text(sep.join(str(t) for t in timings))
         loaded = load_slice_timing(fpath)
         assert len(loaded) == len(timings)
         for a, b in zip(loaded, timings, strict=False):

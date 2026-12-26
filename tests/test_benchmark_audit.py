@@ -11,6 +11,7 @@ from pathlib import Path
 
 import nibabel as nib
 import numpy as np
+import pytest
 
 from fastfuncstuff.benchmark import validation
 from fastfuncstuff.benchmark.runner import (
@@ -349,3 +350,23 @@ def test_note_items_marks_partial_result(tmp_path):
     )
     r = run_stages([stage], _ctx(tmp_path))[0]
     assert r.partial.get("ffs") == {"ran": 1, "total": 10}
+
+
+def test_timeseries_r_does_not_blame_us_for_an_integer_reference(tmp_path):
+    """3dTshift writes int16 for int16 input; on a dim scan that alone read as r 0.983."""
+    x = 40 + 2 * np.random.default_rng(0).standard_normal((12, 12, 4, 200)).astype(np.float32)
+    mask = tmp_path / "mask.nii"
+    nib.save(nib.Nifti1Image(np.ones(x.shape[:3], np.float32), np.eye(4)), mask)
+    nib.save(nib.Nifti1Image(np.rint(x).astype(np.int16), np.eye(4)), tmp_path / "ref.nii")
+    nib.save(nib.Nifti1Image(x, np.eye(4)), tmp_path / "ours.nii")
+    nib.save(nib.Nifti1Image(np.roll(x, 1, axis=3), np.eye(4)), tmp_path / "wrong.nii")
+
+    def r(name, **kw):
+        got = validation.compare_timeseries_4d(
+            tmp_path / "ref.nii", tmp_path / name, mask_path=mask, **kw
+        )
+        return got["median_r"]
+
+    assert r("ours.nii") < 0.995
+    assert r("ours.nii", round_b_as_a=True) == pytest.approx(1.0, abs=1e-5)
+    assert abs(r("wrong.nii", round_b_as_a=True)) < 0.2  # still tells a wrong series apart

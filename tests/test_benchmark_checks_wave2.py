@@ -379,6 +379,13 @@ def test_deconvolve_design_gate_and_ffs_only(tmp_path, monkeypatch):
     assert d.n_knots == round(d.window_s / 2.0) + 1
     assert d.polort == 2
 
+    # 3dDeconvolve drops events before the run and ffs_deconvolve keeps their tails, so
+    # neither is given any; a condition with too few left is no condition.
+    early = [f"{-14 + 2 * i}\t1.0\tcue" for i in range(6)] + ["0\t1.0\tcue", "-3\t1.0\tface"]
+    ev_early = tmp_path / "early_events.tsv"
+    ev_early.write_text("\n".join(rows + early) + "\n")
+    assert select_deconv_design(ev_early, tr=2.0, nt=100).conditions == d.conditions
+
     bold = tmp_path / "bold.nii.gz"
     bjson = tmp_path / "bold.json"
     nib.save(nib.Nifti1Image(np.ones((6, 6, 6, 100), np.float32), np.eye(4)), bold)
