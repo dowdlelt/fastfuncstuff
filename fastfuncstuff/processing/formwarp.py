@@ -730,6 +730,7 @@ def _local_cc_update(
     radius: int,
     n_box: Tensor | None = None,
     tilt: np.ndarray | None = None,
+    scratch: dict | None = None,
 ) -> tuple[Tensor, Field, Field]:
     """ANTs' neighbourhood-CC value and its centre-window update fields for both halves.
 
@@ -744,7 +745,8 @@ def _local_cc_update(
     absolute variance and the blurred background sits right at it: a threshold that
     followed the images' own maximum moved with every step and cost 0.03 mm.
 
-    ``tilt`` (:func:`_tilt`) takes the gradients ITK's way on a tilted grid.
+    ``tilt`` (:func:`_tilt`) takes the gradients ITK's way on a tilted grid. ``scratch``: one
+    dict for a run of calls lets the CPU keep its working memory.
     """
 
     def tilted(out: tuple[Tensor, Field, Field]) -> tuple[Tensor, Field, Field]:
@@ -759,7 +761,9 @@ def _local_cc_update(
     if f.device.type == "cpu" and not torch.compiler.is_compiling():
         from .numba_kernels import local_cc_update_cpu
 
-        return tilted(local_cc_update_cpu(f, m, weight, radius, _LOCAL_CC_EPS, n_box, bare))
+        return tilted(
+            local_cc_update_cpu(f, m, weight, radius, _LOCAL_CC_EPS, n_box, bare, scratch)
+        )
     if f.device.type == "mps" and f.dtype == torch.float32:
         from ..metal_kernels import local_cc_update_metal
 
@@ -2159,6 +2163,7 @@ def _syn_level(
 
     # Cache constant weight box sum once per level for local CC.
     n_box: dict[int, Tensor] = {}
+    scratch: dict = {}
 
     def per_mm(v: Field) -> Field:
         # ANTs' forces are gradients per mm, and a displacement of so many mm is fewer
@@ -2189,7 +2194,7 @@ def _syn_level(
         if metric != "cc":
             return ants_update(f, m, weight, metric, gradient, bins, mean_sq, support)
         if masked:
-            cost, uf, um = _local_cc_update(f, m, weight, radius, tilt=tilt)
+            cost, uf, um = _local_cc_update(f, m, weight, radius, None, tilt, scratch)
             return cost, per_mm(uf), per_mm(um)
         if radius not in n_box:
             if weight.device.type == "cpu" and not torch.compiler.is_compiling():
@@ -2198,7 +2203,7 @@ def _syn_level(
                 n_box[radius] = box_sum_3d_cpu(weight[None], radius)[0]
             else:
                 n_box[radius] = _box_sum_3d_separable(weight[None, None], radius)[0, 0]
-        cost, uf, um = _local_cc_update(f, m, weight, radius, n_box[radius], tilt)
+        cost, uf, um = _local_cc_update(f, m, weight, radius, n_box[radius], tilt, scratch)
         return cost, per_mm(uf), per_mm(um)
 
     bar = None

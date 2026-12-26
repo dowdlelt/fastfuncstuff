@@ -5621,120 +5621,171 @@ def tilted_gradient_cpu(
     return gx, gy, gz
 
 
-@njit(parallel=True, cache=True)
-def _local_cc_prepare_5ch_kernel(f, m, w, out5):
-    nz, ny, nx = f.shape
-    for z in prange(nz):  # ty: ignore[not-iterable]
-        for y in range(ny):
+@njit(inline="always")
+def _block_tails(rows, first, n, k, tails):  # pragma: no cover - compiled
+    """``tails[t]``: the sum of rows ``first + t .. first + k - 1`` of ``rows`` (n, ...), those
+    outside it being zero."""
+    m = tails.shape[1]
+    for t in range(k - 1, -1, -1):
+        here, at = tails[t], first + t
+        if t == k - 1:
+            for i in range(m):
+                here[i] = 0.0
+        else:
+            later = tails[t + 1]
+            for i in range(m):
+                here[i] = later[i]
+        if 0 <= at < n:
+            row = rows[at]
+            for i in range(m):
+                here[i] += row[i]
+
+
+@njit(inline="always")
+def _add_row(total, rows, at, n):  # pragma: no cover - compiled
+    if at < n:
+        row = rows[at]
+        for i in range(total.shape[0]):
+            total[i] += row[i]
+
+
+@njit(cache=True)
+def _cc_plane(z, f, m, w, r, out):  # pragma: no cover - compiled
+    """Window sums over x and y of w f, w m, w f^2, w m^2, w f m on plane ``z``, into
+    ``out`` (ny, 5 nx)."""
+    _, ny, nx = f.shape
+    k, wide = 2 * r + 1, nx + 2 * r
+    pad = np.zeros((5, wide))
+    rows = np.empty((ny, 5 * nx))
+    for y in range(ny):
+        fv, mv, wv = f[z, y], m[z, y], w[z, y]
+        for c in range(5):
+            pad[c, :r] = 0.0
+            pad[c, r + nx :] = 0.0
+        p0, p1, p2, p3, p4 = pad[0, r:], pad[1, r:], pad[2, r:], pad[3, r:], pad[4, r:]
+        for x in range(nx):
+            a, b, c = float(fv[x]), float(mv[x]), float(wv[x])
+            p0[x] = c * a
+            p1[x] = c * b
+            p2[x] = c * a * a
+            p3[x] = c * b * b
+            p4[x] = c * a * b
+        for c in range(5):
+            # k voxels as runs of 1, 2, 4, ..., each run the sum of two half as long
+            row, run = rows[y, c * nx : (c + 1) * nx], pad[c]
             for x in range(nx):
-                wv = w[z, y, x]
-                fv = f[z, y, x]
-                mv = m[z, y, x]
-                wf = wv * fv
-                wm = wv * mv
-                out5[0, z, y, x] = wf
-                out5[1, z, y, x] = wm
-                out5[2, z, y, x] = wf * fv
-                out5[3, z, y, x] = wm * mv
-                out5[4, z, y, x] = wf * mv
+                row[x] = 0.0
+            done, size = 0, 1
+            while done < k:
+                if k & size:
+                    for x in range(nx):
+                        row[x] += run[done + x]
+                    done += size
+                if done < k:
+                    for x in range(wide - 2 * size + 1):
+                        run[x] += run[x + size]
+                size *= 2
+    tails, head = np.empty((k, 5 * nx)), np.empty(5 * nx)
+    for first in range(-r, ny - r, k):
+        _block_tails(rows, first, ny, k, tails)
+        head[:] = 0.0
+        for t in range(k):
+            y = first + r + t
+            if y < ny:
+                total, tail = out[y], tails[t]
+                for i in range(5 * nx):
+                    total[i] = tail[i] + head[i]
+            _add_row(head, rows, first + k + t, ny)
 
 
 @njit(parallel=True, cache=True)
-def _local_cc_finish_kernel(
-    f,
-    m,
-    w,
-    n_box,
-    sums5,
-    thr,
-    thr_r2,
-    tiny_val,
-    ufx,
-    ufy,
-    ufz,
-    umx,
-    umy,
-    umz,
-    slice_r2,
-    slice_cnt,
-    bare,
-):
+def _cc_planes(f, m, w, r, out):  # pragma: no cover - compiled
+    for z in prange(f.shape[0]):  # ty: ignore[not-iterable]
+        _cc_plane(z, f, m, w, r, out[z])
+
+
+@njit(inline="always")
+def _cc_slope(factor, v, x_at, y0, y1, z0, z1, y_in, z_in, ux, uy, uz):  # pragma: no cover
+    # formwarp._itk_gradient: half a difference on the first face, none on the last
+    nx, one = factor.shape[0], v.dtype.type
+    for x in range(nx):
+        uy[x] = one(factor[x] * y_in * (float(y1[x]) - float(y0[x])))
+        uz[x] = one(factor[x] * z_in * (float(z1[x]) - float(z0[x])))
+    for x in range(1, nx - 1):
+        ux[x] = one(factor[x] * 0.5 * (float(x_at[x + 1]) - float(x_at[x - 1])))
+    ux[nx - 1] = one(0.0)
+    if nx > 1:
+        ux[0] = one(factor[0] * 0.5 * (float(x_at[1]) - float(x_at[0])))
+
+
+@njit(cache=True, error_model="numpy")
+def _cc_force_row(z, y, f, m, w, n_box, s, thr, tiny, bare, uf, um, cf, cm):  # pragma: no cover
+    """The force on row ``(z, y)`` from its window sums ``s`` (5 nx,); ``(sum r2, count)``."""
     nz, ny, nx = f.shape
-    dt = f.dtype
-    for z in prange(nz):  # ty: ignore[not-iterable]
-        z_r2 = 0.0
-        z_cnt = np.int64(0)
-        # formwarp._itk_gradient: half a difference on the first face, none on the last
-        z_in = z < nz - 1
-        z0 = max(z - 1, 0)
-        for y in range(ny):
-            y_in = y < ny - 1
-            y0 = max(y - 1, 0)
-            for x in range(nx):
-                wv = float(w[z, y, x])
-                nv = float(n_box[z, y, x])
-                if wv <= 0.0 or nv <= 0.0:
-                    ufx[z, y, x] = dt.type(0.0)
-                    ufy[z, y, x] = dt.type(0.0)
-                    ufz[z, y, x] = dt.type(0.0)
-                    umx[z, y, x] = dt.type(0.0)
-                    umy[z, y, x] = dt.type(0.0)
-                    umz[z, y, x] = dt.type(0.0)
-                    continue
-                n_safe = nv if nv > 1e-10 else 1e-10
-                sf = float(sums5[0, z, y, x])
-                sm = float(sums5[1, z, y, x])
-                sff = float(sums5[2, z, y, x])
-                smm = float(sums5[3, z, y, x])
-                sfm = float(sums5[4, z, y, x])
-                mean_f = sf / n_safe
-                mean_m = sm / n_safe
-                vff = sff - sf * mean_f
-                vmm = smm - sm * mean_m
-                vfm = sfm - sf * mean_m
-                raw_prod = vff * vmm
-                prod = raw_prod if raw_prod > tiny_val else tiny_val
-                if vff > 0.0 and vmm > 0.0 and raw_prod > thr_r2:
-                    r2 = (vfm * vfm) / prod
-                else:
-                    r2 = 1.0
-                z_r2 += r2
-                z_cnt += 1
-                if vff > thr and vmm > thr:
-                    common = 2.0 * vfm / prod
-                    fa = float(f[z, y, x]) - mean_f
-                    ma = float(m[z, y, x]) - mean_m
-                    vmm_c = vmm if vmm > thr else thr
-                    vff_c = vff if vff > thr else thr
-                    cm = common * (fa - (vfm / vmm_c) * ma)
-                    cf = common * (ma - (vfm / vff_c) * fa)
-                    if bare:
-                        ufx[z, y, x] = dt.type(cf)
-                        umx[z, y, x] = dt.type(cm)
-                        continue
-                    x_in = x < nx - 1
-                    x0 = max(x - 1, 0)
-                    gfx = 0.5 * (float(f[z, y, x + 1]) - float(f[z, y, x0])) if x_in else 0.0
-                    gfy = 0.5 * (float(f[z, y + 1, x]) - float(f[z, y0, x])) if y_in else 0.0
-                    gfz = 0.5 * (float(f[z + 1, y, x]) - float(f[z0, y, x])) if z_in else 0.0
-                    gmx = 0.5 * (float(m[z, y, x + 1]) - float(m[z, y, x0])) if x_in else 0.0
-                    gmy = 0.5 * (float(m[z, y + 1, x]) - float(m[z, y0, x])) if y_in else 0.0
-                    gmz = 0.5 * (float(m[z + 1, y, x]) - float(m[z0, y, x])) if z_in else 0.0
-                    ufx[z, y, x] = dt.type(cf * gfx)
-                    ufy[z, y, x] = dt.type(cf * gfy)
-                    ufz[z, y, x] = dt.type(cf * gfz)
-                    umx[z, y, x] = dt.type(cm * gmx)
-                    umy[z, y, x] = dt.type(cm * gmy)
-                    umz[z, y, x] = dt.type(cm * gmz)
-                else:
-                    ufx[z, y, x] = dt.type(0.0)
-                    ufy[z, y, x] = dt.type(0.0)
-                    ufz[z, y, x] = dt.type(0.0)
-                    umx[z, y, x] = dt.type(0.0)
-                    umy[z, y, x] = dt.type(0.0)
-                    umz[z, y, x] = dt.type(0.0)
-        slice_r2[z] = z_r2
-        slice_cnt[z] = z_cnt
+    fv, mv, wv, nv = f[z, y], m[z, y], w[z, y], n_box[z, y]
+    s0, s1, s2, s3, s4 = s[:nx], s[nx : 2 * nx], s[2 * nx : 3 * nx], s[3 * nx : 4 * nx], s[4 * nx :]
+    total, count = 0.0, 0.0
+    for x in range(nx):
+        n = float(nv[x])
+        counts = 1.0 if (float(wv[x]) > 0.0) & (n > 0.0) else 0.0
+        inv = 1.0 / max(n, 1e-10)
+        mean_f, mean_m = s0[x] * inv, s1[x] * inv
+        vff = s2[x] - s0[x] * mean_f
+        vmm = s3[x] - s1[x] * mean_m
+        vfm = s4[x] - s0[x] * mean_m
+        prod = vff * vmm
+        over = 1.0 / max(prod, tiny)
+        r2 = vfm * vfm * over
+        r2 = r2 if (vff > 0.0) & (vmm > 0.0) & (prod > thr) else 1.0
+        total += counts * r2
+        count += counts
+        common = 2.0 * vfm * over
+        common = common if (vff > thr) & (vmm > thr) & (counts > 0.0) else 0.0
+        fa, ma = float(fv[x]) - mean_f, float(mv[x]) - mean_m
+        cf[x] = common * (ma - vfm / max(vff, thr) * fa)
+        cm[x] = common * (fa - vfm / max(vmm, thr) * ma)
+    if bare:
+        uf[0, z, y, :] = cf
+        um[0, z, y, :] = cm
+        return total, count
+    y0, y1, z0, z1 = max(y - 1, 0), min(y + 1, ny - 1), max(z - 1, 0), min(z + 1, nz - 1)
+    y_in, z_in = 0.5 * (y < ny - 1), 0.5 * (z < nz - 1)
+    for v, c, u in ((f, cf, uf), (m, cm, um)):
+        _cc_slope(
+            c, v, v[z, y], v[z, y0], v[z, y1], v[z0, y], v[z1, y], y_in, z_in,
+            u[0, z, y], u[1, z, y], u[2, z, y],
+        )  # fmt: skip
+    return total, count
+
+
+@njit(cache=True)
+def _cc_column(y, f, m, w, n_box, sums, r, thr, tiny, bare, uf, um, tally):  # pragma: no cover
+    """Sum the plane sums along z for every x of row ``y``, and use each at once."""
+    nz, _, nx = f.shape
+    k = 2 * r + 1
+    tails, head, s = np.empty((k, 5 * nx)), np.empty(5 * nx), np.empty(5 * nx)
+    cf, cm = np.empty(nx), np.empty(nx)
+    lines = sums[:, y]
+    tally[y] = 0.0
+    for first in range(-r, nz - r, k):
+        _block_tails(lines, first, nz, k, tails)
+        head[:] = 0.0
+        for t in range(k):
+            z = first + r + t
+            if z < nz:
+                tail = tails[t]
+                for i in range(5 * nx):
+                    s[i] = tail[i] + head[i]
+                a, c = _cc_force_row(z, y, f, m, w, n_box, s, thr, tiny, bare, uf, um, cf, cm)
+                tally[y, 0] += a
+                tally[y, 1] += c
+            _add_row(head, lines, first + k + t, nz)
+
+
+@njit(parallel=True, cache=True)
+def _cc_columns(f, m, w, n_box, sums, r, thr, tiny, bare, uf, um, tally):  # pragma: no cover
+    for y in prange(f.shape[1]):  # ty: ignore[not-iterable]
+        _cc_column(y, f, m, w, n_box, sums, r, thr, tiny, bare, uf, um, tally)
 
 
 def local_cc_update_cpu(
@@ -5745,67 +5796,40 @@ def local_cc_update_cpu(
     local_cc_eps: float,
     n_box: Tensor | None,
     bare: bool = False,
+    scratch: dict[str, np.ndarray] | None = None,
 ) -> tuple[Tensor, tuple[Tensor, Tensor, Tensor], tuple[Tensor, Tensor, Tensor]]:
-    """Fused O(1)-sliding-window CPU implementation of ``formwarp._local_cc_update``.
-    ``bare`` leaves out the gradients: x holds each half's factor, y and z are undefined."""
+    """``formwarp._local_cc_update`` on the CPU: two sweeps, the sums in float64.
+
+    A window is summed as the end of one run of voxels and the start of the next, by adding
+    only. Sliding it along, adding a voxel and taking one off, leaves dust of 1e-14 beside a
+    bright edge; ANTs calls a window flat below 2e-16, so windows of nothing but background
+    counted as signal, and a fit could drift 0.01 mm from ANTs' over a level.
+    ``bare`` leaves out the gradients: x holds each half's factor, y and z are undefined.
+    ``scratch`` keeps the sums' 40 bytes a voxel between calls: fresh pages are a fifth of
+    the time."""
     f_np = np.ascontiguousarray(f.detach().numpy())
     m_np = np.ascontiguousarray(m.detach().numpy())
     w_np = np.ascontiguousarray(weight.detach().numpy())
     nz, ny, nx = f_np.shape
-    np_dt = f_np.dtype
     if n_box is None:
         n_np = box_sum_3d_cpu(weight[None], radius)[0].numpy()
     else:
         n_np = np.ascontiguousarray(n_box.detach().numpy())
-
-    ch5 = np.empty((5, nz, ny, nx), dtype=np_dt)
-    _with_threads(_local_cc_prepare_5ch_kernel, f_np, m_np, w_np, ch5)
-    if radius > 0:
-        tmp = np.empty_like(ch5)
-        _with_threads(_box_sum_x_zero_pad, ch5, tmp, radius)
-        _with_threads(_box_sum_y_zero_pad, tmp, ch5, radius)
-        _with_threads(_box_sum_z_zero_pad, ch5, tmp, radius)
-        sums5 = tmp
-    else:
-        sums5 = ch5
-
-    tiny_val = float(torch.finfo(f.dtype).tiny)
-
-    ufx = np.empty_like(f_np)
-    ufy = np.empty_like(f_np)
-    ufz = np.empty_like(f_np)
-    umx = np.empty_like(f_np)
-    umy = np.empty_like(f_np)
-    umz = np.empty_like(f_np)
-    slice_r2 = np.empty(nz, dtype=np.float64)
-    slice_cnt = np.empty(nz, dtype=np.int64)
+    scratch = {} if scratch is None else scratch
+    sums = scratch.get("sums")
+    if sums is None or sums.shape != (nz, ny, 5 * nx):
+        sums = scratch["sums"] = np.empty((nz, ny, 5 * nx))
+    uf, um = np.empty((3, nz, ny, nx), f_np.dtype), np.empty((3, nz, ny, nx), f_np.dtype)
+    tally = np.empty((ny, 2))
+    _with_threads(_cc_planes, f_np, m_np, w_np, radius, sums)
     _with_threads(
-        _local_cc_finish_kernel,
-        f_np,
-        m_np,
-        w_np,
-        n_np,
-        sums5,
-        local_cc_eps,
-        local_cc_eps,
-        tiny_val,
-        ufx,
-        ufy,
-        ufz,
-        umx,
-        umy,
-        umz,
-        slice_r2,
-        slice_cnt,
-        bare,
-    )
-    cnt = max(int(slice_cnt.sum()), 1)
-    cost = torch.tensor(-float(slice_r2.sum()) / float(cnt), dtype=f.dtype)
-    return (
-        cost,
-        (torch.from_numpy(ufx), torch.from_numpy(ufy), torch.from_numpy(ufz)),
-        (torch.from_numpy(umx), torch.from_numpy(umy), torch.from_numpy(umz)),
-    )
+        _cc_columns, f_np, m_np, w_np, n_np, sums, radius, local_cc_eps,
+        float(torch.finfo(f.dtype).tiny), bare, uf, um, tally,
+    )  # fmt: skip
+    total, count = tally.sum(0)
+    cost = torch.tensor(-float(total) / max(float(count), 1.0), dtype=f.dtype)
+    (fx, fy, fz), (mx, my, mz) = torch.from_numpy(uf), torch.from_numpy(um)
+    return cost, (fx, fy, fz), (mx, my, mz)
 
 
 @njit(inline="always")

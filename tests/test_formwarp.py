@@ -20,6 +20,7 @@ from fastfuncstuff.processing.formwarp import (
     _apply_axis_flags,
     _convergence_value,
     _invert_displacement_field_pair_batched,
+    _local_cc_update,
     formwarp,
     invert_displacement_field,
 )
@@ -1753,6 +1754,20 @@ def test_a_tilted_grid_recovers_the_shift_and_a_straight_one_is_untouched(metric
     before = float(((moving - fixed) ** 2).mean())
     assert float(((tilted - fixed) ** 2).mean()) < 0.1 * before
     assert float((tilted - plain).abs().max()) > 1e-4
+
+
+@pytest.mark.parametrize("radius", [2, 4])
+def test_a_window_with_nothing_in_one_image_pulls_on_neither(radius):
+    # ANTs calls a window flat under 2e-16. Window sums kept by adding a voxel and taking
+    # one off carry the bright side's rounding (1e-14) into the empty one, which then pulled.
+    g = torch.Generator().manual_seed(5)
+    f, m = (torch.rand(20, 24, 40, generator=g, dtype=torch.float64) ** 4 for _ in range(2))
+    f[..., 14:] = 0.0
+    empty = 14 + radius
+    _, uf, um = _local_cc_update(f, m, torch.ones_like(f), radius)
+    for part in (*uf, *um):
+        assert part[..., empty:].abs().max() == 0.0
+    assert max(float(v[..., :14].abs().max()) for v in um) > 1e-3
 
 
 def test_a_faint_force_still_takes_the_full_step():
