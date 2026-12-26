@@ -1357,6 +1357,12 @@ def precompute_autocorr_grid(
             device=build_device,
             dtype=dtype,
         )
+    elif _REML_MODE.afni_faithful and tau is None and device.type == "cpu":
+        from .whiten_banded import arma11_banded_whiteners
+
+        whiteners, logdet_Rcorr_batch, param_list = arma11_banded_whiteners(
+            a_grid.to(dtype), b_grid.to(dtype), n_timepoints, run_starts=run_starts, dtype=dtype
+        )
     else:
         whiteners, logdet_Rcorr_batch, param_list = arma11_whiteners(
             a_grid.to(dtype),
@@ -2216,14 +2222,17 @@ def search_voxels_precomputed_grid_hierarchical(
         logdet_Rcorr = gd["logdet_Rcorr"].item()
         logdet_XwTXw = gd["logdet_XwTXw"].item()
 
-        Y_sub = Y_batch.index_select(0, active_idx)  # (n_active, T)
-        Y_w = whitener.rows(Y_sub)  # (n_active, T)
-        Qt_Yw = plinalg.stable_mm(Y_w, Q)  # (n_active, K)
-        # float64 accumulation — see search_voxels_precomputed_grid: the
-        # Pythagorean cancellation in float32 corrupts high-R² voxels.
-        rss = Y_w.pow(2).sum(dim=1, dtype=_acc_dtype) - Qt_Yw.pow(2).sum(
-            dim=1, dtype=_acc_dtype
-        )  # (n_active,)
+        if hasattr(whitener, "residual_ss"):  # -afni_mode on the CPU
+            rss = whitener.residual_ss(Y_batch, active_idx, Q)
+        else:
+            Y_sub = Y_batch.index_select(0, active_idx)  # (n_active, T)
+            Y_w = whitener.rows(Y_sub)  # (n_active, T)
+            Qt_Yw = plinalg.stable_mm(Y_w, Q)  # (n_active, K)
+            # float64 accumulation — see search_voxels_precomputed_grid: the
+            # Pythagorean cancellation in float32 corrupts high-R² voxels.
+            rss = Y_w.pow(2).sum(dim=1, dtype=_acc_dtype) - Qt_Yw.pow(2).sum(
+                dim=1, dtype=_acc_dtype
+            )  # (n_active,)
         lik = (logdet_Rcorr + logdet_XwTXw + T_minus_K * torch.log(rss + 1e-10)).to(_dtype)
 
         cur_best = best_likelihoods.index_select(0, active_idx)
