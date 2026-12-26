@@ -273,6 +273,7 @@ _MPS_CPU_OPS: dict[str, str] = {
     # The whole tool, not one op, and only for -qwarp_recipe afni: its patch sweep keeps
     # overlapping patches out of one batch, so Metal gets small batches and loses at EPI
     # sizes. The default recipe and -type MNI_T1a stay on Metal (_MPS_KEEP_OPS).
+    "label_resample": "torch 2.14 M4 Max, 34 labels onto 256x300x256: 164 ms vs 20 ms CPU (8x)",
     "qwarp_registration_afni": "torch 2.14 M4 Max, 12 threads, T1->MNI resampled pair, "
     "-minpatch 9 -blur 0 3 -qwarp_recipe afni: 64x76x64 25.1 s MPS vs 18.1 s CPU (1.4x); "
     "193x229x193 121 vs 135 s (Metal 1.1x, a tie kept on the CPU)",

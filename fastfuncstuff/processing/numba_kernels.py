@@ -6053,6 +6053,70 @@ def mattes_force_cpu(
     return torch.from_numpy(out)
 
 
+@njit(cache=True)
+def _label_run(v, x, y, z, out):  # pragma: no cover - compiled
+    """``interp.label_resample_3d`` at a run of points, for each volume of ``v``."""
+    n_ch, nz, ny, nx = v.shape
+    lab, w = np.empty(8), np.empty(8)
+    for p in range(x.size):
+        a, b, c = float(x[p]), float(y[p]), float(z[p])
+        if not (
+            a >= -0.5 and a <= nx - 0.5 and b >= -0.5 and b <= ny - 0.5
+            and c >= -0.5 and c <= nz - 0.5
+        ):  # fmt: skip
+            out[:, p] = 0
+            continue
+        i, j, k = math.floor(a), math.floor(b), math.floor(c)
+        fx, fy, fz = a - i, b - j, c - k
+        i0, j0, k0 = max(int(i), 0), max(int(j), 0), max(int(k), 0)
+        i1, j1, k1 = min(int(i) + 1, nx - 1), min(int(j) + 1, ny - 1), min(int(k) + 1, nz - 1)
+        w[0], w[1] = (1 - fz) * (1 - fy) * (1 - fx), (1 - fz) * (1 - fy) * fx
+        w[2], w[3] = (1 - fz) * fy * (1 - fx), (1 - fz) * fy * fx
+        w[4], w[5] = fz * (1 - fy) * (1 - fx), fz * (1 - fy) * fx
+        w[6], w[7] = fz * fy * (1 - fx), fz * fy * fx
+        for ch in range(n_ch):
+            u = v[ch]
+            lab[0], lab[1], lab[2], lab[3] = (
+                u[k0, j0, i0],
+                u[k0, j0, i1],
+                u[k0, j1, i0],
+                u[k0, j1, i1],
+            )
+            lab[4], lab[5], lab[6], lab[7] = (
+                u[k1, j0, i0],
+                u[k1, j0, i1],
+                u[k1, j1, i0],
+                u[k1, j1, i1],
+            )
+            best, top, mixed = lab[0], -1.0, False
+            for q in range(1, 8):
+                mixed |= lab[q] != best
+            if mixed:
+                for q in range(8):
+                    vote = 0.0
+                    for r in range(8):
+                        if lab[r] == lab[q]:
+                            vote += w[r]
+                    if vote > top or (vote == top and lab[q] < best):
+                        best, top = lab[q], vote
+            out[ch, p] = best
+
+
+@njit(parallel=True, cache=True)
+def _label_runs(v, x, y, z, run, out):  # pragma: no cover - compiled
+    for g in prange((x.size + run - 1) // run):  # ty: ignore[not-iterable]
+        s = slice(g * run, min((g + 1) * run, x.size))
+        _label_run(v, x[s], y[s], z[s], out[:, s])
+
+
+def label_resample_cpu(volumes: Tensor, x: Tensor, y: Tensor, z: Tensor) -> Tensor:
+    """``volumes`` (C, z, y, x) at flat points: the label most of each point belongs to."""
+    v, *at = (np.ascontiguousarray(t.detach().numpy()) for t in (volumes, x, y, z))
+    out = np.empty((v.shape[0], at[0].size), v.dtype)
+    _with_threads(_label_runs, v, *at, 4096, out)
+    return torch.from_numpy(out)
+
+
 @njit(parallel=True, cache=True)
 def _sample_field_zeros_kernel(d, ex, ey, ez, ox, oy, oz):
     _, nz, ny, nx = d.shape

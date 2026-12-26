@@ -30,6 +30,7 @@ from fastfuncstuff.cli_utils import (
     setup_device,
     spinner,
 )
+from fastfuncstuff.processing.interp import LABEL
 from fastfuncstuff.processing.io import derive_prefixed_output_path
 from fastfuncstuff.processing.nwarpforge import (
     derive_phase_output_path,
@@ -427,10 +428,13 @@ Examples:
             "heptic",
             "wsinc5",
             *TAPS,
+            LABEL,
         ],
         default="wsinc5",
-        help="Final interpolation for source data (default: wsinc5). Use NN for "
-        "atlas/label data (only mode that preserves integer labels). " + KERNEL_HELP,
+        help="Final interpolation for source data (default: wsinc5). An atlas needs one of "
+        "the two that never make up a label: NN takes the closest voxel, label the label "
+        "with the largest share of the eight around the point (antsApplyTransforms' "
+        "GenericLabel), which leaves smoother borders. " + KERNEL_HELP,
     )
     interp_group.add_argument(
         "-ainterp",

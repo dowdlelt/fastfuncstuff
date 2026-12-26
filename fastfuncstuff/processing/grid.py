@@ -32,8 +32,10 @@ from torch import Tensor
 
 from .interp import (
     _KERNELS,
+    LABEL,
     _kernel_half_width,
     _separable_resample_3d,
+    label_resample_3d,
     trilinear_interpolate_multi,
 )
 from .prefiltered_interp import PREFILTERED, TAPS, edge_table, prefilter_matrix
@@ -64,6 +66,7 @@ RMODES = {
     "heptic": "heptic",
     "wsinc5": "wsinc5",
     **{name: name for name in TAPS},
+    LABEL: LABEL,
 }
 
 
@@ -463,6 +466,9 @@ def _sample_batch(source: Tensor, sx: Tensor, sy: Tensor, sz: Tensor, interp: st
         vals = source[:, zi.clamp(0, snz - 1), yi.clamp(0, sny - 1), xi.clamp(0, snx - 1)]
         vals[:, oob] = 0.0
         return vals.reshape((n_ch, *out_shape))
+
+    if interp == LABEL:
+        return label_resample_3d(source, sx, sy, sz)
 
     if interp in ("linear", "blocky"):
         if interp == "blocky":
