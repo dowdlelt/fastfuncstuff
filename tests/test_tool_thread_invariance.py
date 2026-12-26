@@ -251,12 +251,19 @@ def _outputs(folder: Path, n: int) -> dict[str, bytes]:
     return out
 
 
+# Their fused kernels sum in float32 with multiply-adds: from an empty kernel cache the first
+# run compiles and the second loads, and the two copies must do the same arithmetic.
+FRESH_KERNELS = {"ffs_allineate", "ffs_blipflip"}
+
+
 @pytest.mark.parametrize("tool", sorted(_tools(Path("."))))
-def test_tool_gives_the_same_bytes_at_1_and_3_threads(tool, head, tmp_path, request):
+def test_tool_gives_the_same_bytes_at_1_and_3_threads(tool, head, tmp_path, request, monkeypatch):
     if tool == "ffs_segment" and not Path(os.environ.get("FFS_TPM", "")).is_file():
         pytest.skip("ffs_segment needs FFS_TPM (SPM's tpm/TPM.nii)")
     if tool in KNOWN:
         request.applymarker(pytest.mark.xfail(reason=KNOWN[tool], strict=tool not in ACCEPTED))
+    if tool in FRESH_KERNELS:
+        monkeypatch.setenv("NUMBA_CACHE_DIR", str(tmp_path / "kernels"))
     argv = _tools(head)[tool]
     seen = {}
     for n in THREADS:

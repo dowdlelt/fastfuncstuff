@@ -318,7 +318,7 @@ def _hrf_convolve_columns(values: torch.Tensor, hrf: torch.Tensor) -> torch.Tens
     ``F.conv1d`` is the obvious spelling and was the original one, but the batch
     here is one channel per voxel-parameter (voxels x 4) against a kernel of a
     few dozen taps, which is the worst possible shape for cuDNN. With
-    ``cudnn.benchmark`` on -- which ffs sets globally -- the first call probes
+    ``cudnn.benchmark`` on -- as ffs had it until 2026-12-25 -- the first call probes
     algorithms needing a **3.4 GB** workspace (measured, 4,724-voxel chunk)
     purely to time them, and that one probe was the peak VRAM of the entire pRF
     fit, scaling with whatever chunk size the memory model picks. Turning

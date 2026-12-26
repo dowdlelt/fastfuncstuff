@@ -57,16 +57,17 @@ from .cost import (
 )
 from .cost_blok import (
     BlokSet,
-    affine_local_pearson_metal,
+    affine_local_pearson_fused,
     assign_bloks,
     assign_bloks_points,
+    fused_blok_kernels,
     local_pearson_value_batched_prepared,
     lpa_cost,
     lpa_cost_batched,
     lpc_cost,
     lpc_cost_batched,
-    metal_blok_points,
     prepare_local_pearson_batched,
+    sorted_blok_points,
 )
 from .cost_hist import clip_range
 from .interp import cache_resample_plans
@@ -1897,51 +1898,10 @@ def _coarse_search_joint(
     matrices = _p2m_fns()[1](seeds)
     B = matrices.shape[0]
     pearson_c = prepare_local_pearson_batched(base_pts, weight_c, blokset_c)
-    if (
-        source_blur.device.type == "cpu"
-        and ctx_c.interp == "linear"
-        and pearson_c.cpu_csr is not None
-        and not torch.compiler.is_compiling()
-    ):
-        from .cost_blok import _CMAX
-        from .numba_kernels import affine_sample_local_pearson_cpu
-
-        (
-            gather_np,
-            w_np,
-            wb_np,
-            bin_ptr,
-            sw_np,
-            sws_np,
-            swx_np,
-            xv_np,
-            valid_base_np,
-            score_w_np,
-        ) = pearson_c.cpu_csr
-        pts_sorted = pts_xyz.detach().to(source_blur.dtype).numpy()[gather_np].T.copy()
+    if ctx_c.interp == "linear" and fused_blok_kernels(source_blur) is not None:
         with torch.no_grad():
-            val = affine_sample_local_pearson_cpu(
-                source_blur,
-                matrices,
-                pts_sorted,
-                w_np,
-                wb_np,
-                bin_ptr,
-                sw_np,
-                sws_np,
-                swx_np,
-                xv_np,
-                valid_base_np,
-                score_w_np,
-                pearson_c.blokset.n_populated,
-                _CMAX,
-                ctx.ppow,
-            )
-        costs = (-val) if is_lpc else val.abs()
-    elif source_blur.device.type == "mps" and ctx_c.interp == "linear":
-        with torch.no_grad():
-            val = affine_local_pearson_metal(
-                pearson_c, source_blur, matrices, metal_blok_points(pearson_c, pts_xyz), ctx.ppow
+            val = affine_local_pearson_fused(
+                pearson_c, source_blur, matrices, sorted_blok_points(pearson_c, pts_xyz), ctx.ppow
             )
         costs = (-val) if is_lpc else val.abs()
     else:
@@ -2277,7 +2237,7 @@ def _refine_adam_normalized(
     params_norm = _normalize_t(init_t, bmin, span).clone().detach()
     params_norm.requires_grad_(True)
 
-    optimizer = torch.optim.Adam([params_norm], lr=lr)
+    optimizer = _Adam(params_norm, lr)
 
     # Best tracking lives on-device (no per-iter host sync): every step updates
     # best_norm / best_cost_t with torch.where / torch.maximum, which keeps the
@@ -2448,22 +2408,12 @@ def _batched_sampled_cost(
     is_lpc = ctx.name == "lpc"
     pearson_base = prepare_local_pearson_batched(base_pts, weight_s, blokset)
     fused_cpu = not _batch_is_free(source_stage.device)
-    # Single-pass CPU fused sample+local-Pearson (+ optional fused joint-histogram)
-    # path (no grad, linear): avoids compiling _trilinear_points_batched and
-    # materialising (T, M) buffers.
-    cpu_direct_pts = None
-    if (
-        source_stage.device.type == "cpu"
-        and ctx.interp == "linear"
-        and pearson_base.cpu_csr is not None
-        and not torch.compiler.is_compiling()
-    ):
-        cpu_direct_pts = (
-            points_xyz.detach().to(source_stage.dtype).numpy()[pearson_base.cpu_csr[0]]
-        ).T.copy()  # (3, M)
-    metal_pts = None
-    if source_stage.device.type == "mps" and ctx.interp == "linear":
-        metal_pts = metal_blok_points(pearson_base, points_xyz)
+    # One pass over the points on every device, no (T, M) samples; on the CPU the histogram
+    # terms of +ZZ have theirs too.
+    kernels = fused_blok_kernels(source_stage) if ctx.interp == "linear" else None
+    blok_pts = None if kernels is None else sorted_blok_points(pearson_base, points_xyz)
+    fused_grad = kernels is not None and kernels[1] is not None and not source_stage.requires_grad
+    cpu_micho = ctx.micho is not None and blok_pts is not None and points_xyz.device.type == "cpu"
     micho_prep: cost_hist.PreparedJointHistBase | None = None
     cpu_micho_pts: np.ndarray | None = None
     if ctx.micho is not None:
@@ -2473,11 +2423,7 @@ def _batched_sampled_cost(
         b_sub = b_flat[m_idx] if m_idx is not None else b_flat
         w_sub = (w_flat[m_idx] if m_idx is not None else w_flat) if w_flat is not None else None
         micho_prep = cost_hist.prepare_joint_hist_base(b_sub, weight=w_sub, base_clip=ctx.base_clip)
-        if (
-            cpu_direct_pts is not None
-            and not micho_prep.degenerate
-            and micho_prep.cpu_pack is not None
-        ):
+        if cpu_micho and not micho_prep.degenerate and micho_prep.cpu_pack is not None:
             pts_sub = points_xyz[m_idx] if m_idx is not None else points_xyz
             pts_np = pts_sub.detach().to(source_stage.dtype).numpy()
             good_np = micho_prep.cpu_pack[5]
@@ -2510,9 +2456,9 @@ def _batched_sampled_cost(
             c = c - ctx.ov_weight * _overlap_penalty(ctx, matrices)
         return c
 
-    def score_metal(matrices: Tensor) -> Tensor:
-        val = affine_local_pearson_metal(
-            pearson_base, source_stage, onto_stage(matrices), metal_pts, ctx.ppow
+    def score_fused(matrices: Tensor) -> Tensor:
+        val = affine_local_pearson_fused(
+            pearson_base, source_stage, onto_stage(matrices), blok_pts, ctx.ppow
         )
         c = (-val) if is_lpc else val.abs()
         if ctx.micho is not None:
@@ -2549,76 +2495,48 @@ def _batched_sampled_cost(
         no_grad = not (
             torch.is_grad_enabled() and (matrices.requires_grad or source_stage.requires_grad)
         )
-        if cpu_direct_pts is not None and no_grad and pearson_base.cpu_csr is not None:
-            from .cost_blok import _CMAX
-            from .numba_kernels import affine_sample_joint_hist_cpu, affine_sample_local_pearson_cpu
+        if cpu_micho and no_grad and ctx.micho is not None and micho_prep is not None:
+            from .numba_kernels import affine_sample_joint_hist_cpu
 
-            (
-                _g,
-                w_np,
-                wb_np,
-                bin_ptr,
-                sw_np,
-                sws_np,
-                swx_np,
-                xv_np,
-                valid_base_np,
-                score_w_np,
-            ) = pearson_base.cpu_csr
-            val = affine_sample_local_pearson_cpu(
-                source_stage,
-                onto_stage(matrices),
-                cpu_direct_pts,
-                w_np,
-                wb_np,
-                bin_ptr,
-                sw_np,
-                sws_np,
-                swx_np,
-                xv_np,
-                valid_base_np,
-                score_w_np,
-                pearson_base.blokset.n_populated,
-                _CMAX,
-                ctx.ppow,
+            val = affine_local_pearson_fused(
+                pearson_base, source_stage, onto_stage(matrices), blok_pts, ctx.ppow
             )
             c = (-val) if is_lpc else val.abs()
-            if ctx.micho is not None and micho_prep is not None:
-                if micho_prep.degenerate or cpu_micho_pts is None or micho_prep.cpu_pack is None:
-                    z = torch.zeros(
-                        matrices.shape[0],
-                        micho_prep.nbp,
-                        micho_prep.nbp,
-                        dtype=source_stage.dtype,
-                        device=source_stage.device,
-                    )
-                    h = cost_hist.JointHist(z, z[:, :, 0].clone(), z[:, 0].clone(), micho_prep.nbp)
-                else:
-                    jj_np, wx0_np, wx1_np, nww_f, xc1_norm_np, _good_np = micho_prep.cpu_pack
-                    xyc_np, yc_np, live_np = affine_sample_joint_hist_cpu(
-                        source_stage,
-                        onto_stage(matrices),
-                        cpu_micho_pts,
-                        jj_np,
-                        wx0_np,
-                        wx1_np,
-                        micho_prep.nbp,
-                        nww_f,
-                        ctx.source_clip,
-                    )
-                    xc_np = live_np[:, None] * xc1_norm_np[None, :]
-                    h = cost_hist.JointHist(
-                        torch.from_numpy(xyc_np).to(source_stage.dtype),
-                        torch.from_numpy(xc_np).to(source_stage.dtype),
-                        torch.from_numpy(yc_np).to(source_stage.dtype),
-                        micho_prep.nbp,
-                    )
-                c = c + cost_hist.combo_terms_from_hist(h, ctx.micho)
+            if micho_prep.degenerate or cpu_micho_pts is None or micho_prep.cpu_pack is None:
+                z = torch.zeros(
+                    matrices.shape[0],
+                    micho_prep.nbp,
+                    micho_prep.nbp,
+                    dtype=source_stage.dtype,
+                    device=source_stage.device,
+                )
+                h = cost_hist.JointHist(z, z[:, :, 0].clone(), z[:, 0].clone(), micho_prep.nbp)
+            else:
+                jj_np, wx0_np, wx1_np, nww_f, xc1_norm_np, _good_np = micho_prep.cpu_pack
+                xyc_np, yc_np, live_np = affine_sample_joint_hist_cpu(
+                    source_stage,
+                    onto_stage(matrices),
+                    cpu_micho_pts,
+                    jj_np,
+                    wx0_np,
+                    wx1_np,
+                    micho_prep.nbp,
+                    nww_f,
+                    ctx.source_clip,
+                )
+                xc_np = live_np[:, None] * xc1_norm_np[None, :]
+                h = cost_hist.JointHist(
+                    torch.from_numpy(xyc_np).to(source_stage.dtype),
+                    torch.from_numpy(xc_np).to(source_stage.dtype),
+                    torch.from_numpy(yc_np).to(source_stage.dtype),
+                    micho_prep.nbp,
+                )
+            c = c + cost_hist.combo_terms_from_hist(h, ctx.micho)
             if ctx.ov_weight > 0.0 and ctx.src_cov is not None:
                 c = c - ctx.ov_weight * _overlap_penalty(ctx, matrices)
             return c
-        if metal_pts is not None and no_grad:
-            return score_metal(matrices)
+        if blok_pts is not None and (no_grad or fused_grad):
+            return score_fused(matrices)
         # CMA-ES hands us population x trials matrices at once (289 of them for a
         # rigid fit at -tbest 16), and M is the full match-point set -- hundreds
         # of millions of sampled points, tens of GiB. Split the candidate axis
@@ -2645,6 +2563,8 @@ def _batched_sampled_cost(
 
     def grad_batch_limit() -> int:
         """Trials whose *backward* graphs fit at once (see _refine_adam_batched)."""
+        if fused_grad and ctx.micho is None:
+            return 4096  # nothing per point is kept
         return compute_registration_candidate_batch_size(
             points_xyz.shape[0],
             4096,
@@ -2757,14 +2677,8 @@ def _refine_cmaes_batched(
         (params_phys, costs): (T, 12) refined params and (T,) best costs.
     """
     p2m_b = _p2m_fns()[1]
-    cost_device, on_device_cost = device, batched_cost_fn
-    batch_free = _batch_is_free(cost_device, config.interp)
-    # Everything but the cost is matrices of 12 x 12 or less: only the cost runs on Metal.
-    device = cpu_if_mps(cost_device, "cma_state")
-    if device != cost_device:
-
-        def batched_cost_fn(matrices: Tensor) -> Tensor:
-            return on_device_cost(matrices.to(cost_device)).to(device)
+    batch_free = _batch_is_free(device, config.interp)
+    device, batched_cost_fn = _state_on_cpu(device, batched_cost_fn)
 
     free_mask = _get_free_mask(config.dof)
     free_idx = torch.as_tensor(np.flatnonzero(free_mask), device=device)
@@ -3150,6 +3064,44 @@ def _refine_pattern_batched(
     return best_phys, best_c.detach().cpu().numpy()
 
 
+def _state_on_cpu(device: torch.device, cost_fn):
+    """``(cpu, cost_fn)`` with only the cost left on ``device``. A search's own arithmetic is
+    a few trials x 12 numbers, and each step of it on an accelerator is a launch: a hundred
+    of them around the two that do the work. On the CPU it also gives every device the same
+    random numbers and the same steps."""
+    cpu = torch.device("cpu")
+    if device.type == "cpu":
+        return cpu, cost_fn
+
+    def on_device(matrices: Tensor) -> Tensor:
+        return cost_fn(matrices.to(device)).to(cpu)
+
+    return cpu, on_device
+
+
+class _Adam:
+    """``torch.optim.Adam`` for one small tensor. Constructing torch's imports its compiler:
+    894 modules, 0.8 s."""
+
+    def __init__(self, x: Tensor, lr: float):
+        self.x, self.lr, self.t = x, lr, 0
+        self.m, self.v = torch.zeros_like(x), torch.zeros_like(x)
+
+    @torch.no_grad()
+    def step(self) -> None:
+        g = self.x.grad
+        if g is None:
+            return
+        self.t += 1
+        self.m.lerp_(g, 1 - 0.9)
+        self.v.mul_(0.999).addcmul_(g, g, value=1 - 0.999)
+        denom = (self.v.sqrt() / math.sqrt(1 - 0.999**self.t)).add_(1e-8)
+        self.x.addcdiv_(self.m, denom, value=-self.lr / (1 - 0.9**self.t))
+
+    def zero_grad(self) -> None:
+        self.x.grad = None
+
+
 def _refine_adam_batched(
     init_params_phys_list: list[np.ndarray],
     config: AffineAlignConfig,
@@ -3174,6 +3126,8 @@ def _refine_adam_batched(
         (params_phys, costs): (T, 12) refined params and (T,) best costs.
     """
     p2m_b = _p2m_fns()[1]  # pivot read once, outside the compiled forward
+    limit = getattr(batched_cost_fn, "grad_batch_limit", None)
+    device, batched_cost_fn = _state_on_cpu(device, batched_cost_fn)
     free_mask = torch.tensor(_get_free_mask(config.dof), dtype=torch.bool, device=device)
     bmin, span = _bounds_to_torch(bounds, device)
     identity_norm = _normalize_t(
@@ -3184,7 +3138,7 @@ def _refine_adam_batched(
     T = init.shape[0]
     params_norm = _normalize_t(init, bmin, span).clone().detach()
     params_norm.requires_grad_(True)
-    optimizer = torch.optim.Adam([params_norm], lr=lr)
+    optimizer = _Adam(params_norm, lr)
 
     best_cost_t = torch.full((T,), -float("inf"), device=device)
     best_norm = params_norm.detach().clone()
@@ -3211,7 +3165,6 @@ def _refine_adam_batched(
     # -point count is the largest allocation the whole alignment makes (it is
     # what OOM'd a 16 GB card at -interp cubic -tbest 16). Cost fns that don't
     # publish a limit (the full-volume ones) keep the single-shot path.
-    limit = getattr(batched_cost_fn, "grad_batch_limit", None)
     tchunk = min(T, limit()) if limit is not None else T
 
     def _cost_and_grad() -> Tensor:

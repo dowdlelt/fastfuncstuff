@@ -296,7 +296,6 @@ _MPS_CPU_OPS: dict[str, str] = {
     "batched (2000,32,8) 95.8 ms vs 0.48 ms (200x)",
     # The CMA-ES bookkeeping of ffs_allineate (not its cost): a dozen ops a generation on
     # (trials, n, n) with n <= 12, each its own launch, and two host syncs.
-    "cma_state": "torch 2.14 M4 Max, 4 affine trials: 1.50 ms a generation on MPS vs 0.61 ms CPU (2.5x)",
     "cholesky_solve": "torch 2.14: batched (2000,32,8) 182 ms vs 1.12 ms CPU (163x)",
     "cholesky_inverse": "torch 2.14: batched (2000,32,32) 105 ms vs 6.4 ms CPU (16x); "
     "batched (2000,8,8) 23x; (60,60) 68x; (300,300) 3.6x",
@@ -1012,7 +1011,7 @@ def configure_torch_backends(
     Sets:
       - float32 matmul precision to 'high' (use TF32 on Ampere+) when ``tf32``,
         else 'highest'
-      - cudnn.benchmark = True (autotuner for convolutions)
+      - cudnn.benchmark = False (no trial of every algorithm on a new shape)
       - CPU thread count from :func:`resolve_cpu_threads` (for CPU and MPS
         fallback paths), which honours ``FFS_NUM_THREADS`` / ``OMP_NUM_THREADS``
         / the scheduler's allocation rather than seizing every core.
@@ -1032,7 +1031,10 @@ def configure_torch_backends(
         _select_mps()
     torch.set_float32_matmul_precision("high" if tf32 else "highest")
     if device.type == "cuda":
-        torch.backends.cudnn.benchmark = True
+        # Its search runs once per new shape, and ours are images, each its own shape: 1382 ms
+        # for a 3x3x3 filter on a 0.8 mm T1 that then takes 1.3 ms instead of 2.5, so it pays
+        # after a thousand calls. It also probes algorithms needing gigabytes of workspace.
+        torch.backends.cudnn.benchmark = False
         # Our convolutions are filters (box/Gaussian smoothing, local correlation), not
         # network layers, and PyTorch leaves cudnn.allow_tf32 ON by default -- independent
         # of the matmul precision above.  Whether cuDNN actually picks a TF32 algorithm is

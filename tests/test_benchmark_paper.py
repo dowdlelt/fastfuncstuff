@@ -74,3 +74,20 @@ def test_a_count_with_a_zero_gate_is_drawn_at_zero(monkeypatch, tmp_path):
     ax = figs[0].axes[0]
     assert ax.get_xscale() == "linear"
     assert ax.get_xlim()[0] <= 0
+
+
+def test_the_paper_draws_a_rerun_instead_of_the_time_it_replaced(monkeypatch, tmp_path):
+    spec = ReportSpec(summary="", tools={}, timing={"ref": "ANTs", "ffs": "ffs_formwarp"},
+                      references=("ref",), speedup=(("ffs", "ref"),))  # fmt: skip
+    rows = [("epyc1", "ref", 600.0, 1), ("epyc1", "ffs", 150.0, 1), ("epyc2", "ffs", 20.0, 2)]
+    tim = pd.DataFrame(
+        [{"host": h, "host.cpu_model": "EPYC", "unit_id": 1, "side": s, "device": "cpu",
+          "seconds": sec, "recorded_at": at, "dataset": "d", "arch": "e"} for h, s, sec, at in rows]
+    )  # fmt: skip
+    df = pd.DataFrame({"unit_id": [1]})
+    check = type("C", (), {"report": spec})()
+    monkeypatch.setattr("fastfuncstuff.benchmark.checks.CHECKS", {"warp_pair": check})
+    monkeypatch.setattr(paper.R, "load_check", lambda *a, **k: (df, df, tim))
+    monkeypatch.setattr(paper.rescore, "merge", lambda root, name, df, runs: df)
+    sp = paper.speed_table(paper.load_all(tmp_path))
+    assert sp.speedup.tolist() == [30.0]

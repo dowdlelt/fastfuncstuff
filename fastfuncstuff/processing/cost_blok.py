@@ -35,27 +35,16 @@ fraction of voxels.
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 from torch import Tensor
 
-from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.memory import estimate_chunk_size
-from fastfuncstuff.utils import widest_float_dtype
-
 # Max correlation allowed before the Fisher stretch blows up (mri_genalign.c).
 _CMAX = 0.9999
-
-
-def _coord_dtype(device: torch.device) -> torch.dtype:
-    """Coordinate dtype for lattice geometry: float64, or float32 on MPS.
-
-    MPS has no float64. Blok coordinates are small (≤ a few hundred), so float32
-    floor/round math is exact enough for the lattice assignment there.
-    """
-    return widest_float_dtype(device)
 
 
 # volume(blok) / siz**3 for each shape — used by the auto-radius formula
@@ -171,20 +160,10 @@ def assign_bloks(
     if blokrad is None:
         blokrad = auto_blok_radius((dx, dy, dz), bloktype)
 
-    # Physical coordinates of every voxel, in reshape(-1) (z, y, x) order.
-    cdt = _coord_dtype(device)
-    kk, jj, ii = torch.meshgrid(
-        torch.arange(nz, dtype=cdt, device=device),
-        torch.arange(ny, dtype=cdt, device=device),
-        torch.arange(nx, dtype=cdt, device=device),
-        indexing="ij",
-    )
-    xyz = torch.stack(
-        [(ii * dx).reshape(-1), (jj * dy).reshape(-1), (kk * dz).reshape(-1)],
-        dim=1,
-    )  # (N, 3)
     valid_mask = None if mask is None else (mask.reshape(-1) > 0)
-    index, nblok, n_populated = _assign_xyz_to_bloks(xyz, bloktype, blokrad, device, valid_mask)
+    index, nblok, n_populated = _assign_to_bloks(
+        None, (nz, ny, nx), (dx, dy, dz), bloktype, blokrad, device, valid_mask
+    )
     return BlokSet(
         index=index, nblok=nblok, bloktype=bloktype, blokrad=float(blokrad), n_populated=n_populated
     )
@@ -211,100 +190,42 @@ def assign_bloks_points(
         device = coords_xyz_mm.device
     if blokrad is None:
         blokrad = auto_blok_radius(voxdims, bloktype)
-    xyz = coords_xyz_mm.to(device=device, dtype=_coord_dtype(device))
-    index, nblok, n_populated = _assign_xyz_to_bloks(xyz, bloktype, blokrad, device, None)
+    index, nblok, n_populated = _assign_to_bloks(
+        coords_xyz_mm, None, (1.0, 1.0, 1.0), bloktype, blokrad, device, None
+    )
     return BlokSet(
         index=index, nblok=nblok, bloktype=bloktype, blokrad=float(blokrad), n_populated=n_populated
     )
 
 
-def _assign_xyz_to_bloks(
-    xyz: Tensor,
+def _assign_to_bloks(
+    xyz: Tensor | None,
+    grid: tuple[int, int, int] | None,
+    step: tuple[float, float, float],
     bloktype: str,
     blokrad: float,
     device: torch.device,
     valid_mask: Tensor | None,
 ) -> tuple[Tensor, int, int]:
-    """Core blok assignment over physical points ``xyz`` (N, 3) in mm.
+    """Core blok assignment over points ``xyz`` (N, 3) mm or a whole voxel ``grid``.
 
     Returns ``(index, nblok, n_populated)`` where ``index`` is (N,) long with -1
-    for points outside any blok / masked out / in a sparse blok. Shared by the
-    full-grid :func:`assign_bloks` and the subsampled :func:`assign_bloks_points`.
+    for points outside any blok / masked out / in a sparse blok. Compiled, on the CPU for
+    every device: it is float64 geometry, done once per grid.
     """
-    cdt = _coord_dtype(device)  # matches xyz dtype (float32 on MPS, float64 else)
+    import numpy as np
+
+    from . import blok_cpu
+
     lat_list, siz = _lattice(bloktype, blokrad)
-    lat = torch.tensor(lat_list, dtype=cdt, device=device)  # (3,3)
-    invlat = plinalg.inv(lat)
-
-    def nearest(pts: Tensor) -> tuple[Tensor, Tensor]:
-        # In lattice coordinates a cube extends 1/2 from its centre. RHDD
-        # extends at most 3/4: p=(x+y-z)/2 in radius units and each pair of
-        # signed coordinates sums to at most one. For TOHD p=(y+z)/2 and
-        # |y|+|z| <= 1.5. Thus only floor and floor+1 can contain the point
-        # along each axis. Keep the original lexicographic tie order.
-        pqr = pts @ invlat.T
-        lower = torch.floor(pqr)
-        base_lat = torch.floor(pqr + 0.499)  # legacy id for unassigned points
-
-        best_d2 = torch.full((pts.shape[0],), float("inf"), dtype=cdt, device=device)
-        best_lat = base_lat.clone()
-        found = torch.zeros(pts.shape[0], dtype=torch.bool, device=device)
-        for dp in (0, 1):
-            for dq in (0, 1):
-                for dr in (0, 1):
-                    cand = lower + torch.tensor([dp, dq, dr], dtype=cdt, device=device)
-                    centre = cand @ lat.T  # (N, 3)
-                    off = pts - centre
-                    ins = _inside(off, bloktype, siz)
-                    d2 = (off * off).sum(dim=1)
-                    take = ins & (d2 < best_d2)
-                    best_d2 = torch.where(take, d2, best_d2)
-                    best_lat = torch.where(take[:, None], cand, best_lat)
-                    found = found | ins
-        return best_lat.round().to(torch.int64), found
-
-    # Eleven working copies of the points, so a piece at a time: a 20M-voxel head needed 4 GB.
-    step = xyz.shape[0]
-    if step > 10**6:  # sampled points are assigned inside the search: no memory query there
-        step = estimate_chunk_size(
-            step, 3, 1, device, bytes_per_item=11 * 3 * xyz.element_size(), max_chunk_size=step
-        )
-    pieces = [nearest(part) for part in xyz.split(max(1, step))]
-    chosen, found = (torch.cat(x) for x in zip(*pieces, strict=True))
-
-    # Map chosen lattice triples to contiguous blok ids.
-    # Scalar keys preserve the lexicographic order of unique(dim=0) without
-    # materialising a Tensor object per row on CPU or transferring MPS rows.
-    radix = 1 << 21
-    if chosen.numel() and bool((chosen.abs() < radix // 2).all()):
-        p, q, r = chosen.unbind(1)
-        key = (p * radix + q) * radix + r
-        _, inverse = torch.unique(key, return_inverse=True)
-    else:
-        _, inverse = plinalg.unique_rows(chosen, return_inverse=True)
-    index = inverse.clone()
-    index[~found] = -1
-    if valid_mask is not None:
-        index[~valid_mask] = -1
-
-    nblok = int(inverse.max().item()) + 1 if inverse.numel() else 0
-
-    # Count matching points per blok and drop sparse bloks (AFNI minel rule:
-    # minel = 0.456 * max_count + 1 when blokmin < 9).
-    valid = index >= 0
-    if valid.any():
-        counts = torch.zeros(nblok, dtype=torch.int64, device=device)
-        counts.index_add_(
-            0, index[valid], torch.ones(int(valid.sum()), dtype=torch.int64, device=device)
-        )
-        minel = int(0.456 * int(counts.max().item())) + 1
-        minel = max(minel, _MIN_BLOK_PTS)
-        sparse = counts < minel  # (nblok,)
-        drop = sparse[index.clamp(min=0)] & valid
-        index[drop] = -1
-
-    n_populated = int(torch.unique(index[index >= 0]).numel()) if (index >= 0).any() else 0
-    return index, nblok, n_populated
+    lat = np.array(lat_list)
+    index, nblok, n_populated = blok_cpu.assign(
+        None if xyz is None else xyz.detach().cpu().double().numpy(),
+        grid, step, lat, np.linalg.inv(lat), bloktype, siz,
+        None if valid_mask is None else valid_mask.cpu().numpy(),
+        _MIN_BLOK_PTS,
+    )  # fmt: skip
+    return torch.from_numpy(index).to(device), nblok, n_populated
 
 
 def local_pearson_value(
@@ -433,6 +354,22 @@ class BatchedLocalPearsonBase:
     lengths: Tensor | None = None
     cpu_csr: tuple | None = None
     mps_padded: tuple | None = None
+
+    @functools.cached_property
+    def on_host(self) -> BatchedLocalPearsonBase:
+        """The per-blok tensors :func:`_score_blok_sums` reads, on the CPU."""
+        names = ("weight_sum", "weight_sum_safe", "weighted_base_sum", "base_variance", "count")
+        host = {n: getattr(self, n).cpu() for n in (*names, "score_weight")}
+        return dataclasses.replace(self, **host)
+
+    @functools.cached_property
+    def score_stats(self) -> tuple:
+        """What :func:`numba_kernels.blok_scores_cpu` reads, per blok in float64."""
+        h = self.on_host
+        ok = (h.count >= _MIN_BLOK_PTS) & (h.base_variance > 0) & (h.weight_sum > 0)
+        of = (h.weight_sum_safe, h.weighted_base_sum, h.base_variance, h.score_weight)
+        sw, swx, xv, ws = (t.double().numpy() for t in of)
+        return sw, swx, xv, ok.numpy(), ws
 
 
 def _segment_sum(vals: Tensor, lengths: Tensor) -> Tensor:
@@ -646,28 +583,84 @@ def local_pearson_value_batched_prepared(
     return _score_blok_sums(prepared, swy, swyy, swxy, ppow)
 
 
-def metal_blok_points(prepared: BatchedLocalPearsonBase, points_xyz: Tensor) -> tuple:
-    """The match points sorted by blok, for :func:`affine_local_pearson_metal`."""
+def fused_blok_kernels(volume: Tensor):
+    """``(sums, pull)`` for ``volume``'s device: the one-pass sample-and-sum kernel and its
+    gradient over the matrices (None on Metal, which has only the first), or None."""
+    if volume.dtype != torch.float32:
+        return None
+    if volume.device.type == "mps":
+        from ..metal_kernels import blok_sums_metal
+
+        return blok_sums_metal, None
+    if volume.device.type == "cuda":
+        try:
+            from .blok_triton import blok_pull_cuda, blok_sums_cuda
+        except ImportError:  # Triton is optional
+            return None
+        return blok_sums_cuda, blok_pull_cuda
+    if volume.device.type == "cpu":
+        from .numba_kernels import blok_pull_cpu, blok_sums_cpu
+
+        return blok_sums_cpu, blok_pull_cpu
+    return None
+
+
+def sorted_blok_points(prepared: BatchedLocalPearsonBase, points_xyz: Tensor) -> tuple:
+    """The match points sorted by blok, for :func:`affine_local_pearson_fused`."""
+    if prepared.cpu_csr is not None:
+        gather, w, wx, ptr = prepared.cpu_csr[:4]
+        return points_xyz.detach().to(torch.float32).numpy()[gather].T.copy(), w, wx, ptr
     lengths = prepared.count.to(torch.int32)  # before the cumsum: float32 ends at 2**24
     ptr = torch.cat([lengths.new_zeros(1), lengths.cumsum(0).to(torch.int32)])
     pts = points_xyz.to(torch.float32)[prepared.gather].contiguous()
     return pts, prepared.weight, prepared.weight * prepared.base, ptr
 
 
-def affine_local_pearson_metal(
+class _BlokSums(torch.autograd.Function):
+    """A device's fused blok sums, differentiable in the matrices. The score needs only the
+    sums, so its gradient takes one more pass over the points and no stored samples."""
+
+    @staticmethod
+    def forward(ctx, matrices, source, points, sums, pull):
+        ctx.held = matrices.detach(), source, points, pull
+        return sums(source, matrices.detach(), *points)
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        matrices, source, points, pull = ctx.held
+        rows = pull(source, matrices, *points, grad_outputs[0]).to(matrices.dtype)
+        return torch.nn.functional.pad(rows, (0, 0, 0, 1)), None, None, None, None
+
+
+# Sums small enough to score on the CPU: ~25 elementwise steps (and as many back) are each a
+# launch on the device, against one short copy.
+_HOST_SCORE_MAX = 300_000
+
+
+def affine_local_pearson_fused(
     prepared: BatchedLocalPearsonBase,
     source: Tensor,
     matrices: Tensor,
-    metal_points: tuple,
+    blok_points: tuple,
     ppow: float = 1.0,
 ) -> Tensor:
     """Sample ``source`` at the match points under ``(B, 4, 4)`` candidates and score each,
-    in one Metal pass: no ``(B, M)`` samples, no padding (~6x over torch at a CMA-ES
-    generation's 68 candidates x 600k points). Trilinear, no autograd."""
-    from ..metal_kernels import blok_sums_metal
+    in one pass on the device: no ``(B, M)`` samples. A CMA-ES generation of 68 candidates x
+    1.2M points takes 2.6 ms on CUDA, 28 through torch; ~6x on Metal. Trilinear;
+    differentiable in ``matrices`` but not on Metal."""
+    kernels = fused_blok_kernels(source)
+    assert kernels is not None
+    sums = _BlokSums.apply(matrices, source, blok_points, *kernels)
+    device, dtype = sums.device, prepared.weight.dtype
+    if device.type != "cpu" and sums.numel() > _HOST_SCORE_MAX:
+        return _score_blok_sums(prepared, *sums.unbind(-1), ppow)
+    sums = sums.cpu()
+    if sums.requires_grad:
+        return _score_blok_sums(prepared.on_host, *sums.unbind(-1), ppow).to(device, dtype)
+    from .numba_kernels import blok_scores_cpu
 
-    sums = blok_sums_metal(source, matrices, *metal_points)
-    return _score_blok_sums(prepared, sums[..., 0], sums[..., 1], sums[..., 2], ppow)
+    populated = prepared.blokset.n_populated
+    return blok_scores_cpu(sums, prepared.score_stats, populated, _CMAX, ppow).to(device, dtype)
 
 
 def _score_blok_sums(
