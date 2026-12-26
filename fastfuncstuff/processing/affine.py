@@ -542,12 +542,19 @@ def _z_slab_size(
     """
     itemsize = torch.empty((), dtype=dtype).element_size()
     per_z = max(ony * onx * live_per_voxel * itemsize, 1)
-    try:
-        budget = get_available_memory(device, empty_cache=empty_cache)
-    except Exception:
-        # Never let a memory probe be the thing that fails the resample.
-        budget = 1 << 30
-    return max(1, min(onz, int(budget // per_z)))
+    fits = 0
+    # Emptying the cache is for a volume that does not fit without it: on Metal it costs a
+    # series 30 ms a volume, most of it in the next allocation.
+    for empty in (False, True) if empty_cache else (False,):
+        try:
+            budget = get_available_memory(device, empty_cache=empty)
+        except Exception:
+            # Never let a memory probe be the thing that fails the resample.
+            budget = 1 << 30
+        fits = min(onz, int(budget // per_z))
+        if fits == onz:
+            break
+    return max(1, fits)
 
 
 def apply_affine(

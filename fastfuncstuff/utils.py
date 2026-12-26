@@ -254,7 +254,9 @@ _MPS_CPU_OPS: dict[str, str] = {
     # The hand-rolled separable gather (wsinc5/cubic/quintic/heptic), not
     # grid_sample -- which stays on Metal and wins by 4-6x. This one is
     # launch-bound on Metal: ~105-120 ms whatever the output size, while the CPU
-    # scales with the work and wins everywhere.
+    # scales with the work and wins everywhere. Only for what
+    # metal_kernels.separable_resample_metal does not cover (gradients, a changed wsinc5
+    # radius or taper): that one-pass kernel beats the CPU at every size, 5x on a volume.
     "separable_resample": "torch 2.14: wsinc5 affine resample to (60,80,80) 580 ms on "
     "MPS vs 30 ms CPU (19x slower; Metal's best run of several was 105 ms, still 3.3x). "
     "Metal is launch-bound on it -- at its best it is flat ~110 ms from 0.1M to 12.6M "

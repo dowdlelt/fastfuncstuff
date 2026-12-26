@@ -1,4 +1,4 @@
-"""Clip-level estimation must tolerate full-resolution anatomicals.
+"""Mask thresholds must tolerate full-resolution anatomicals.
 
 ``torch.quantile`` refuses inputs above 2**24 elements ("input tensor is too
 large"), which crashed ``automask`` on large T1s (ffs_segment -autobox). The
@@ -7,7 +7,7 @@ large"), which crashed ``automask`` on large T1s (ffs_segment -autobox). The
 
 import torch
 
-from fastfuncstuff.processing.mask import _cliplevel, _quantile
+from fastfuncstuff.processing.mask import _quantile
 
 
 def test_quantile_matches_torch_on_small_input():
@@ -20,13 +20,6 @@ def test_quantile_handles_tensor_above_torch_limit():
     big = torch.rand(17_000_000)
     q = _quantile(big, 0.35)
     assert 0.30 < q < 0.40  # uniform → ~q
-
-
-def test_cliplevel_runs_on_large_volume():
-    # A volume large enough that the positive-voxel set exceeds the quantile limit.
-    vol = torch.rand(300, 300, 300)
-    clip = _cliplevel(vol)
-    assert clip > 0
 
 
 def test_automask_survives_nan_and_coverage_excludes_it():

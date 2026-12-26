@@ -437,6 +437,22 @@ class TestApplyAffineSlabChunking:
         monkeypatch.setattr(affine_mod, "get_available_memory", lambda *a, **k: 1 << 40)
         assert affine_mod._z_slab_size(512, 512, 512, dev, torch.float32, 16) == 512
 
+    def test_the_memory_cache_is_emptied_only_for_a_volume_that_does_not_fit(self, monkeypatch):
+        """Emptying it every volume cost a Metal series 30 ms a volume."""
+        from fastfuncstuff.processing import affine as affine_mod
+
+        size = (512, 512, 512, torch.device("cpu"), torch.float32, 28)
+        for before_emptying, want in ((1 << 40, [False]), (64 << 20, [False, True])):
+            asked: list[bool] = []
+
+            def probe(device, empty_cache=True, asked=asked, free=before_emptying):
+                asked.append(empty_cache)
+                return (1 << 40) if empty_cache else free
+
+            monkeypatch.setattr(affine_mod, "get_available_memory", probe)
+            assert affine_mod._z_slab_size(*size, empty_cache=True) == 512
+            assert asked == want
+
     def test_slab_size_survives_a_failing_memory_probe(self, monkeypatch):
         from fastfuncstuff.processing import affine as affine_mod
 
