@@ -50,6 +50,15 @@ def test_default_bounds_match_3dautobox():
     assert autobox_bounds(_volume()) == AFNI_DEFAULT
 
 
+def test_dim_rim_of_a_saturated_volume_stays_in_the_box():
+    """3dAutobox on the capped ellipsoid in a two-voxel shell of 250. With most of the
+    head at its maximum, an approximate clip level cut the shell off."""
+    vol = _volume().clamp(max=600)
+    near = torch.nn.functional.max_pool3d(vol[None, None], 5, 1, 2)[0, 0] > 0
+    vol = torch.where((vol == 0) & near, torch.tensor(250.0), vol)
+    assert autobox_bounds(vol) == (16, 50, 9, 51, 12, 40)
+
+
 def test_noclust_bounds_match_3dautobox():
     # -noclust turns off clipping too, so the speck (and the noise floor) count.
     assert autobox_bounds(_volume(), clust=False, clip=False) == AFNI_NOCLUST

@@ -28,7 +28,7 @@ from fastfuncstuff.units import Length
 from fastfuncstuff.utils import replicate_pad_3d
 
 # ---------------------------------------------------------------------------
-# Clip-level estimation (matches THD_cliplevel)
+# Quantiles
 # ---------------------------------------------------------------------------
 
 
@@ -38,57 +38,13 @@ def _quantile(x: Tensor, q: float) -> float:
     ``torch.quantile`` refuses inputs above 2**24 elements ("input tensor is too
     large"), which a full-resolution anatomical easily exceeds. For those we fall
     back to ``kthvalue`` (nearest-rank, no interpolation) — plenty precise for a
-    clip-level estimate.
+    threshold.
     """
     n = x.numel()
     if n <= (1 << 24):
         return float(x.quantile(q).item())
     k = min(n, max(1, int(round(q * (n - 1))) + 1))
     return float(x.kthvalue(k).values.item())
-
-
-def _cliplevel(vol: Tensor, mfrac: float = 0.5) -> float:
-    """Estimate intensity clip level using AFNI's iterative median algorithm.
-
-    The algorithm finds a threshold that separates tissue from background by
-    iteratively computing the median of above-threshold voxels and lowering
-    the threshold to ``mfrac * median``.
-
-    This matches THD_cliplevel() in AFNI's thd_cliplevel.c.
-
-    Parameters
-    ----------
-    vol : Tensor
-        3D volume.
-    mfrac : float
-        Fraction of median to use as clip level (AFNI default: 0.5).
-    """
-    v = vol.reshape(-1).float()
-    pos = v[v > 0]
-    if pos.numel() < 224:
-        return 1.0
-
-    # Initial cut: include upper ~65% of positive voxels
-    # AFNI uses sqrt(mean(x^2)) as initial rough estimate, then scales by
-    # the histogram position corresponding to ~35th percentile.
-    # We approximate this with a percentile approach.
-    ncut = _quantile(pos, 0.35)
-    if ncut <= 0:
-        ncut = _quantile(pos, 0.50)
-
-    # Iterative convergence: median above cut → new cut = mfrac * median
-    for _ in range(66):
-        above = pos[pos >= ncut]
-        if above.numel() < 10:
-            break
-        median_val = float(above.median().item())
-        new_cut = mfrac * median_val
-        if abs(new_cut - ncut) < 0.01 * ncut:
-            ncut = new_cut
-            break
-        ncut = new_cut
-
-    return ncut
 
 
 # ---------------------------------------------------------------------------

@@ -991,11 +991,11 @@ def _build_sample_set(
     path is then floored at ``_SAMPLE_MIN_POINTS`` and clamped to the domain,
     as AFNI does. Returns None if the domain is too small to bother subsampling.
 
-    On the CPU a fractional ``n_match`` is taken of AFNI's ``ntask``
+    On the CPU and Metal a fractional ``n_match`` is taken of AFNI's ``ntask``
     (3dAllineate.c:4371): ``sqrt(n_source_vox * n_dom)`` when the source has fewer
     voxels than the domain, since sampling a 3 mm EPI at the density of a 1 mm base
     grid adds points and no information (629k -> 289k on an EPI -> T1 base rung).
-    The GPU keeps the full domain, where the extra points cost nothing.
+    CUDA keeps the full domain, where the extra points cost nothing.
     """
     _, ny, nx = base_opt.shape
     if weight_opt is not None:

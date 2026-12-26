@@ -25,7 +25,7 @@ import torch
 from torch import Tensor
 
 from .grid import crop_affine, take_index_map
-from .mask import _cliplevel, erode_many, largest_cluster_6conn
+from .mask import _afni_cliplevel, erode_many, largest_cluster_6conn
 
 # AFNI's own defaults: thd_automask.c static clfrac=0.5, peelcount=1.
 DEFAULT_CLFRAC = 0.5
@@ -52,7 +52,7 @@ def autobox_mask(
         raise ValueError(f"expected a 3D or 4D volume, got {vol.ndim}D")
 
     if clip:
-        v = v.masked_fill(v < _cliplevel(v, clfrac), 0.0)
+        v = v.masked_fill(v < _afni_cliplevel(v.cpu().numpy(), clfrac), 0.0)
 
     mask = v != 0
     if clust and bool(mask.any()):

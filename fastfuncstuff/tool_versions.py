@@ -79,7 +79,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_t2smap": "1.0.3",  # 1.0.3: echoes gathered one at a time: 3.1 -> 2.5 copies in RAM, same numbers; 1.0.2: curvefit chunks sized from measured memory (was 3x under); 1.0.1: all-timepoint loglin fit from the mean of logs (same math, E not E*T obs)
     "ffs_tunewarp": "6.0.0",  # 6.0.0: the weight image's clip level is AFNI's 3dClipLevel exactly (ours was up to 1.5x too high on saturated images; 2 of 62 real scans moved, by 0.1%); 5.0.0: datasets_T1 searches more optiwarp knobs (match_sigma, max_step, hs_iters, lk, gradient) on ladders narrowed by the first study; 4.0.0: optiwarp 5.0; 3.1.1: datasets_T1 runs the flow tools on their own default metric (cc), label codes above 255 survive; 3.1.0: several -cohort datasets, -search spread, leave-one-dataset-out (-lodo), HD95, sealed cohorts; the affine-only row reads native labels through the affine; 3.0.0: optiwarp 4.0 steps; 2.0.1: its CPU fits and sharp resampling are faster (allineate 5.7.1); 2.0.0: allineate 3.0 search
     "ffs_util_3dmath": "1.0.0",
-    "ffs_util_autobox": "1.0.0",
+    "ffs_util_autobox": "1.0.1",  # 1.0.1: the clip level is AFNI's exactly: the box equals 3dAutobox's on 62 of 62 real scans (was 59, one 30 voxels off)
     "ffs_util_automask": "1.0.0",
     "ffs_util_b0fmap": "3.0.2",  # 3.0.2: runs the ROMEO set in ffs_util_config; 3.0.1: its CPU fits and sharp resampling are faster (allineate 5.7.1); 3.0.0: allineate 3.0 search
     "ffs_util_blursurf": "1.0.0",
