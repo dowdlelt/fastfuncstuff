@@ -53,6 +53,7 @@ class AllineateMniCheck(WarpMniCheck):
         ),
         speedup=(("ffs", "ref"),),
         code=("fastfuncstuff.cli.allineate", "fastfuncstuff.benchmark.checks.allineate_mni"),
+        since_device=(("mps", "feafc84e"),),  # Metal runs the CPU's search
         judged=(("truth.brain_dice_{tool}", "ffs", "ref", 0.005),),
     )  # fmt: skip
 

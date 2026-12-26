@@ -292,6 +292,7 @@ class AllineateCheck(Check):
         difficulty=("data.epi_extent_min_mm", "EPI extent along its thinnest axis (mm)"),
         code=("fastfuncstuff.cli.allineate", "fastfuncstuff.benchmark.checks.allineate"),
         since_arm=(("ffs_auto", "72b50d19"),),  # stops at a strong lpc; headers lose a vote
+        since_device=(("mps", "feafc84e"),),  # Metal runs the CPU's search: its lpc and lpa moved
         since="233a9541",  # -cost lpc+ZZ back to lpc,
         judged=(
             ("truth.aligned_{tool}", "ffs", "ref", 0.0),
