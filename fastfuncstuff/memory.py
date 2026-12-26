@@ -1187,6 +1187,56 @@ def bytes_per_voxel_arma_search(
     return (5 * n_timepoints + 2 * n_regressors + 4) * 4
 
 
+def arma_grid_bytes(
+    n_pairs: int,
+    n_timepoints: int,
+    n_regressors: int,
+    whitener_elements: int,
+    *,
+    n_designs: int = 2,
+    itemsize: int = 4,
+) -> int:
+    """What a precomputed REML (a, b) grid holds for as long as the search runs.
+
+    - the whiteners: ``whitener_elements``, all pairs together. Their size depends on the
+      kind (3 T, T x band, or the square of the longest run), so the caller counts them:
+      ``glm/arma.py:reml_grid_bytes``
+    - per pair the design in ``n_designs`` forms, n_timepoints x n_regressors each:
+      whitened, its orthonormal basis, and for the O(T) whiteners that basis whitened back
+    - per pair two log determinants
+    """
+    per_pair = n_designs * n_timepoints * n_regressors + 2
+    return int((whitener_elements + n_pairs * per_pair) * itemsize)
+
+
+def arma_grid_fits(grid_bytes: int, device: torch.device) -> bool:
+    """Whether a REML grid may be held whole: 40% of the free budget and 8 GiB at most.
+
+    The rest is for the voxels. The answer may change speed only, never results."""
+    return grid_bytes <= min(8 * 1024**3, int(get_available_memory(device) * 0.40))
+
+
+def plan_arma_grid_batches(
+    n_voxels: int,
+    n_timepoints: int,
+    n_regressors: int,
+    bytes_per_pair: int,
+    device: torch.device,
+    itemsize: int = 4,
+) -> tuple[int, int]:
+    """``(pairs, voxels)`` to work on at once when a REML grid does not fit whole.
+
+    The pairs are built in host memory, where the covariance, its factor and the inverse
+    exist beside the result (4 x); the voxels sit on ``device``. Each gets 40% of its free
+    budget. More than 20 pairs at once gains nothing.
+    """
+    per_voxel = bytes_per_voxel_arma_search(n_timepoints, n_regressors) * itemsize // 4
+    host = get_available_memory(torch.device("cpu"))
+    pairs = int(0.4 * host / max(1, 4 * bytes_per_pair))
+    voxels = int(0.4 * get_available_memory(device) / per_voxel)
+    return max(1, min(pairs, 20)), max(1, min(voxels, n_voxels))
+
+
 def bytes_per_voxel_lss(
     n_timepoints: int,
     n_regressors_total: int,
@@ -1240,10 +1290,8 @@ def bytes_per_voxel_arma(
 
     Notes
     -----
-    ARMA actually uses more sophisticated chunking via:
-    - arma_glm.get_adaptive_batch_size()
-    - arma_glm.compute_arma_grid_strategy()
-    This function is provided for API completeness only.
+    What the voxels share is planned apart: arma_grid_bytes, arma_grid_fits and
+    plan_arma_grid_batches for the (a, b) grid, bytes_per_voxel_arma_search for its search.
     """
     # Prewhitened design: n_timepoints * n_regressors * 4
     # L_inv matrix: n_timepoints * n_timepoints * 4 (shared across voxels)

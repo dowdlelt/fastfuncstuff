@@ -39,11 +39,10 @@ def validate_reml_power(
     few effective low-frequency samples leave REML mildly liberal.)
     """
     from fastfuncstuff.glm.arma import (
-        calculate_grid_memory_footprint,
-        estimate_valid_grid_pairs,
         fit_glm_arma11,
         get_default_arma_grids,
         precompute_autocorr_grid,
+        reml_grid_bytes,
     )
     from fastfuncstuff.memory import estimate_chunk_size, get_available_memory, get_memory_config
 
@@ -69,9 +68,8 @@ def validate_reml_power(
     shared_cache = {} if shared_cache is None else shared_cache
     signature = (tuple(run_lengths), maxa, maxb, device.type, device.index)
     if shared_cache.get("signature") != signature:
-        grid_bytes = calculate_grid_memory_footprint(
-            estimate_valid_grid_pairs(a_grid, b_grid), n_t, n_p
-        )
+        run_starts = np.cumsum([0, *run_lengths[:-1]]).tolist()
+        _, grid_bytes = reml_grid_bytes(a_grid, b_grid, n_t, n_p, device, run_starts=run_starts)
         budget = get_available_memory(torch.device("cpu")) * get_memory_config().cpu_safety_factor
         # R, L and L-inverse coexist during construction, beside the fitted grid.
         shared_cache["autocorr"] = (
@@ -81,7 +79,7 @@ def validate_reml_power(
                 b_grid,
                 device,
                 dtype=torch.float32,
-                run_starts=np.cumsum([0, *run_lengths[:-1]]).tolist(),
+                run_starts=run_starts,
             )
             if 4 * grid_bytes < budget
             else None

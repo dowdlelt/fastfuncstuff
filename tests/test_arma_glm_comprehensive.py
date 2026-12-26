@@ -13,7 +13,6 @@ import torch
 from fastfuncstuff.glm.arma import (
     ARMA11Results,
     _compute_arma11_lambda,
-    calculate_grid_memory_footprint,
     compare_ols_vs_arma11,
     ensure_zero_in_grid,
     estimate_valid_grid_pairs,
@@ -79,28 +78,6 @@ class TestARMAHelpers:
         # 2x2 = 4 pairs. All should be valid for small values.
         count = estimate_valid_grid_pairs(a, b)
         assert count == 4
-
-    def test_calculate_grid_memory_footprint(self):
-        """Test memory calculation."""
-        # 10 pairs, 100 timepoints, 2 regressors, float32 (4 bytes)
-        # L_inv: 10 * 100 * 100 * 4 = 400,000 bytes
-        # x_w:   10 * 100 * 2 * 4   =   8,000 bytes
-        # Total: 408,000
-        bytes_req = calculate_grid_memory_footprint(
-            n_valid_ab_pairs=10, n_timepoints=100, n_regressors=2, use_double=False
-        )
-        # L_inv: 400,000
-        # X_w: 8,000
-        # XwTXw: 160 (10 * 2*2 * 4)
-        # scalars: 80 (10 * 2 * 4)
-        # Total: 408,240
-        assert bytes_req == 408240
-
-        # Double precision
-        bytes_req_d = calculate_grid_memory_footprint(
-            n_valid_ab_pairs=10, n_timepoints=100, n_regressors=2, use_double=True
-        )
-        assert bytes_req_d == 408240 * 2
 
 
 class TestMemoryManagement:

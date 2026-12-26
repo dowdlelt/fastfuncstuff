@@ -727,33 +727,29 @@ Examples:
         "-grid_batching",
         action="store_true",
         help=(
-            "Force grid batching mode (low memory, slightly slower). "
-            "Processes all voxels for each (a,b) pair instead of precomputing the full grid. "
-            "Memory: ~3 GB regardless of grid size. "
-            "Default: auto-detect (uses grid batching if grid > 8 GB). "
-            "Best for: long timeseries, double precision, limited GPU memory."
+            "Search the (a,b) grid a few pairs at a time instead of holding all of it in "
+            "memory: slower, for long single runs on little memory. "
+            "Default: automatic, when the grid needs more than 8 GB or 40%% of the memory "
+            "budget. The results are the same either way."
         ),
     )
     arma_opts.add_argument(
         "-no_grid_batching",
         action="store_true",
         help=(
-            "Force full grid precomputation (AFNI approach, faster but more memory). "
-            "Precomputes all Cholesky factorizations once, then reuses for all voxels. "
-            "Memory: can be 10+ GB with long timeseries and double precision. "
-            "Default: auto-detect (uses full grid if grid ≤ 8 GB). "
-            "Best for: short timeseries, float32, abundant GPU memory."
+            "Always hold the whole (a,b) grid in memory, and stop with an error if it "
+            "cannot fit. Default: automatic, see -grid_batching."
         ),
     )
     arma_opts.add_argument(
         "-exhaustive",
         action="store_true",
         help=(
-            "Force exhaustive 117-point (a,b) grid search on CPU. Default on "
-            "CPU is AFNI-style hierarchical descent (matches 3dREMLfit, ~3x "
-            "fewer pair evaluations). GPU always uses exhaustive. Required "
-            "when -Rlklhd is set since the likelihood surface needs every "
-            "grid point evaluated."
+            "Take each voxel's best (a,b) out of all pairs of the grid (117 by default). "
+            "Without it, every device runs 3dREMLfit's coarse-to-fine search, which visits "
+            "fewer pairs and can stop short of the best one where the likelihood has a "
+            "narrow valley. -Rlklhd evaluates every pair either way; it does not change "
+            "which one is chosen."
         ),
     )
 
