@@ -121,3 +121,21 @@ def test_a_small_call_scores_the_same_on_the_cpu_twin(extra, monkeypatch):
     assert host.std() > 0.01 and host_grad.norm() > 0
     torch.testing.assert_close(metal, host, rtol=0, atol=2e-3)
     assert (metal_grad - host_grad).norm() <= 2e-3 * host_grad.norm()
+
+
+@pytest.mark.parametrize("n_points", [700, 40_001])
+def test_overlap_sums_match_the_cpu(n_points):
+    """Runs of 1024 points: fewer than one, and a last one of a single point."""
+    from fastfuncstuff.metal_kernels import weighted_sums_metal
+    from fastfuncstuff.processing.numba_kernels import affine_overlap_sum_cpu
+
+    g = torch.Generator().manual_seed(0)
+    cover = torch.rand(30, 41, 37, generator=g)
+    pts = torch.rand(n_points, 3, generator=g) * torch.tensor([37.0, 41.0, 30.0])
+    w = torch.rand(n_points, generator=g)
+    mats = torch.eye(4).repeat(9, 1, 1)
+    mats[:, :3, 3] = torch.linspace(0, 45, 9)[:, None]  # to wholly outside
+    want = affine_overlap_sum_cpu(cover, mats, pts.numpy(), w.numpy())
+    got = weighted_sums_metal(cover.to(MPS), mats.to(MPS), pts.to(MPS), w.to(MPS)).cpu()
+    assert want[0] > 0.2 * n_points and want[-1] == 0
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-3)
