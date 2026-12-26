@@ -990,6 +990,14 @@ def parse_args(
         "new distortion cheaper (on in -qwarp_recipe afni)",
     )
     g_opt.add_argument(
+        "-noneg",
+        action="store_true",
+        help="Set negative values in the base and source to zero first, as 3dQwarp's "
+        "-noneg does. They are often left over from resampling. With -qwarp_recipe afni "
+        "it matters: like 3dQwarp, it drops the clipped correlation for the plain one "
+        "when either image has a negative value",
+    )
+    g_opt.add_argument(
         "-gn_step_search",
         action="store_true",
         help="Try each Gauss-Newton step at full, half and quarter length and keep the "
@@ -1914,6 +1922,7 @@ def _build_config(
         use_quintic=args.quintic,
         use_lite=not args.nolite,
         quintic_only=args.Qonly,
+        noneg=args.noneg,
         workhard=_level_range(args.workhard),
         superhard=_level_range(args.superhard),
         cost_method=_resolve_cost(args),

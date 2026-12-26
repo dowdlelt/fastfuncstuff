@@ -343,6 +343,11 @@ class QwarpConfig:
     1/(1 - r^2). ffs's pearclp clamps at the 1st/99th percentiles at full weight and
     scores raw r. Batched path only; opt-in until measured."""
 
+    noneg: bool = False
+    """Zero the images' negative values first (3dQwarp's -noneg). They are often left over
+    from resampling, and one is enough to make 3dQwarp, and so ``incor_afni``, drop
+    pearclp for the plain correlation."""
+
     gn_target: str = "patch"
     """What the Gauss-Newton step heads for, with the plain correlations. ``"patch"``:
     the patch's own zero-normalised residual, the penalty left to accept/reject.
@@ -851,6 +856,13 @@ def qwarp(
     base = base.float().to(device)
     source = source.float().to(device)
     nz_orig, ny_orig, nx_orig = base.shape
+    if config.noneg:
+        base, source = base.clamp(min=0.0), source.clamp(min=0.0)
+    elif config.incor_afni and config.cost_method == "pearclp":
+        if float(base.min()) < 0 or float(source.min()) < 0:
+            if config.verb >= 1:
+                print("Negative values in the images: plain Pearson, as 3dQwarp does (see -noneg)")
+            config = replace(config, cost_method="pearson")
     if initial_warp is not None and any(
         tuple(component.shape) != tuple(base.shape) for component in initial_warp
     ):
@@ -1469,9 +1481,11 @@ def _compute_hfactor(patch_size: int, reference_patch_size: int, hfactor_q: floa
     return prat**alpha
 
 
-def _qwarp_clip(config: QwarpConfig, vol: Tensor, weight: Tensor) -> tuple[float, ...]:
+def _qwarp_clip(config: QwarpConfig, vol: Tensor, weight: Tensor) -> tuple[float, ...] | None:
     """The INCOR clip range for one image: AFNI's ``INCOR_clipate`` 4-tuple under
-    ``incor_afni`` with pearclp, else ffs's percentile clamp."""
+    ``incor_afni`` with pearclp (none with pearson), else ffs's percentile clamp."""
+    if config.incor_afni and config.cost_method == "pearson":
+        return None
     if config.incor_afni and config.cost_method == "pearclp":
         return incor_clipate(vol.reshape(-1), weight.reshape(-1))
     return _auto_clip(vol.reshape(-1), weight.reshape(-1))

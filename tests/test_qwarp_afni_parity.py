@@ -276,3 +276,28 @@ def test_workhard_takes_3dqwarps_spelling(given, want):
 
     args = parse_args(["-base", "b.nii", "-source", "s.nii", *given, "-prefix", "out"])
     assert _level_range(args.workhard) == want and args.prefix == "out"
+
+
+@pytest.mark.parametrize("low,noneg,want", [(0.0, False, "pearclp"), (-1.0, False, "pearson"), (-1.0, True, "pearclp")])  # fmt: skip
+def test_negative_values_mean_plain_pearson(monkeypatch, low, noneg, want):
+    """3dQwarp drops its clipped correlation when either image has a negative value, and
+    says so in one line of its log; -noneg is its way out."""
+    from fastfuncstuff.processing import warp
+
+    seen = []
+
+    def stop(*args, config, **kwargs):
+        seen.append(config)
+        raise StopIteration
+
+    monkeypatch.setattr(warp, "_compute_support_padding", lambda *a, **k: (0,) * 6)
+    monkeypatch.setattr(warp, "_warpomatic", lambda *a, **k: stop(config=next(
+        x for x in [*a, *k.values()] if isinstance(x, warp.QwarpConfig))))  # fmt: skip
+    vol = torch.rand(24, 24, 24, generator=torch.Generator().manual_seed(0)) * 100
+    vol[12, 12, 12] = low
+    config = warp.QwarpConfig(verb=0, noneg=noneg, **warp.QWARP_RECIPES["afni"])
+    with pytest.raises(StopIteration):
+        warp.qwarp(vol, vol.clone(), config=config, device=CPU)
+    assert seen[0].cost_method == want
+    clip = warp._qwarp_clip(seen[0], vol, torch.ones_like(vol))
+    assert (clip is None) == (want == "pearson")
