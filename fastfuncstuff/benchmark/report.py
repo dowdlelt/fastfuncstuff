@@ -391,6 +391,11 @@ def _carry_split_units(
     return runs, tims
 
 
+def is_arm_score(key: str, side: str) -> bool:
+    """Whether score ``key`` belongs to the method timed as ``side`` (``ffs_auto``)."""
+    return re.search(rf"_{re.escape(side.removeprefix('ffs_'))}(_|$)", key) is not None
+
+
 def fair_timings(tim: pd.DataFrame, marks: tuple[tuple[str, str], ...]) -> pd.DataFrame:
     """Drop times of a marked side recorded without its mark (``ReportSpec.timing_marks``)."""
     for side, mark in marks:
@@ -428,6 +433,7 @@ def load_check(
     since: str | None = None,
     stale_scope: str = "imports",
     since_device: tuple[tuple[str, str], ...] = (),
+    since_arm: tuple[tuple[str, str], ...] = (),
     timing_marks: tuple[tuple[str, str], ...] = (),
     judged_brains: tuple[str, ...] = (),
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -521,6 +527,20 @@ def load_check(
         on = allruns.get("ffs.device", pd.Series(None, index=allruns.index)).eq(dev)
         old = [not contains(s if isinstance(s, str) else None, sha) for s in allruns["ffs.ffs_sha"]]
         allruns["stale"] |= on.to_numpy(bool) & np.array(old, bool)
+    allruns["aged_arm"] = False
+    for side, sha in since_arm:
+        old = np.array(
+            [not contains(s if isinstance(s, str) else None, sha) for s in allruns["ffs.ffs_sha"]],
+            bool,
+        )
+        cols = [c for c in allruns if is_arm_score(c, side)]
+        ran = allruns[cols].notna().any(axis=1).to_numpy(bool) if cols else old & False
+        allruns["aged_arm"] |= old & ran
+        if not include_stale:
+            allruns.loc[old, cols] = np.nan
+            gone = allruns.loc[old, ["host", "unit_id"]].assign(_old=True)
+            aged = tim[["host", "unit_id"]].merge(gone, how="left")["_old"].notna().to_numpy()
+            tim = tim[~(aged & tim.side.isin([side, side + WARM]).to_numpy())]
     allruns["unverified"] = allruns["unverified"].astype(bool) & ~allruns["stale"].astype(bool)
     everything = allruns
     if not include_stale:
@@ -1968,6 +1988,7 @@ def build_section(
         spec.since,
         stale_scope,
         since_device=spec.since_device,
+        since_arm=spec.since_arm,
         timing_marks=spec.timing_marks,
         judged_brains=spec.judged_brains,
     )

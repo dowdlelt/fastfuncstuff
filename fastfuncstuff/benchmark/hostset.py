@@ -203,7 +203,7 @@ def query_units(
     A host set is only a view on the central worklist: any set, lost or deleted, can be
     rebuilt from its units here. ``from_hosts`` keeps units those hosts (labels as
     ``-hosts`` lists them) finished; ``stale`` keeps units with no run left on current
-    code (every run aged by a MAJOR bump), ``unverified`` units whose current runs are all
+    code (every run aged by a MAJOR bump, or by ``since_arm`` for one method), ``unverified`` units whose current runs are all
     unverified. Given both, either qualifies; with neither, every unit of ``from_hosts``."""
     from . import report as R
     from .checks import CHECKS
@@ -215,7 +215,7 @@ def query_units(
             continue
         runs, _, _ = R.load_check(
             root, check, spec.code, True, tuple(spec.references), spec.since,
-            since_device=spec.since_device,
+            since_device=spec.since_device, since_arm=spec.since_arm,
         )  # fmt: skip
         if runs.empty:
             continue
@@ -223,6 +223,7 @@ def query_units(
             mine = set(runs.loc[runs.host.isin(from_hosts), "unit_id"].astype(int))
             runs = runs[runs.unit_id.isin(mine)]
         st = runs.stale.astype(bool)
+        st |= runs.get("aged_arm", st & False).astype(bool)
         uv = runs.get("unverified", st & False).astype(bool)
         per = (
             runs.assign(fresh=~st, verified=~st & ~uv)

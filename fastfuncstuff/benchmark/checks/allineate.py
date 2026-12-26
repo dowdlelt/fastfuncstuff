@@ -291,6 +291,7 @@ class AllineateCheck(Check):
         speedup=(("ffs", "ref"), ("ffs", "ref_niimath"), ("ffs", "ref_niimath_lpc"), ("ffs_lpa", "ref"), ("ffs_auto", "ref")),
         difficulty=("data.epi_extent_min_mm", "EPI extent along its thinnest axis (mm)"),
         code=("fastfuncstuff.cli.allineate", "fastfuncstuff.benchmark.checks.allineate"),
+        since_arm=(("ffs_auto", "01cdcb05"),),  # stops at a strong lpc; headers lose a vote
         since="233a9541",  # -cost lpc+ZZ back to lpc,
         judged=(
             ("truth.aligned_{tool}", "ffs", "ref", 0.0),

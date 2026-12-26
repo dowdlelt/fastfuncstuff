@@ -97,6 +97,7 @@ def load_all(root: Path) -> dict:
                 tuple(spec.references),
                 spec.since,
                 since_device=spec.since_device,
+                since_arm=spec.since_arm,
                 timing_marks=spec.timing_marks,
                 judged_brains=spec.judged_brains,
             )
