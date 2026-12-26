@@ -519,7 +519,7 @@ def test_formwarp_and_optiwarp_kernels_match_torch():
     from fastfuncstuff.processing.formwarp import (
         _LOCAL_CC_EPS,
         _box_sum_3d_separable,
-        _central_diff_zero_edge,
+        _itk_gradient,
     )
     from fastfuncstuff.processing.numba_kernels import (
         box_sum_3d_cpu,
@@ -564,8 +564,8 @@ def test_formwarp_and_optiwarp_kernels_match_torch():
     zero = torch.zeros_like(f)
     cm = torch.where(ok, common * (fa - vfm / vmm.clamp(min=thr) * ma), zero)
     cf = torch.where(ok, common * (ma - vfm / vff.clamp(min=thr) * fa), zero)
-    gfx, gfy, gfz = _central_diff_zero_edge(f)
-    gmx, gmy, gmz = _central_diff_zero_edge(m)
+    gfx, gfy, gfz = _itk_gradient(f)
+    gmx, gmy, gmz = _itk_gradient(m)
     valid = (w > 0) & (n > 0)
     ref_cost = -(r2 * valid).sum() / valid.sum().clamp(min=1)
     got_cost, got_uf, got_um = local_cc_update_cpu(f, m, w, r, _LOCAL_CC_EPS, n)

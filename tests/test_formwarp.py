@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import pytest
 import torch
+from torch.testing import assert_close
 
 from fastfuncstuff.processing.formwarp import (
     NO_X_DISP,
     NO_Z_DISP,
+    SynChannel,
     SynConfig,
     _apply_axis_flags,
     _convergence_value,
@@ -803,6 +805,7 @@ def test_per_level_regularization_reaches_each_level():
         guard=None,
         recorder=None,
         full_images=None,
+        channels=(),
     ):
         seen.append((level_tag, config.update_var, config.total_var))
         return original(fixed, moving, weight, fields, n_iter, config, level_tag, guard)
@@ -1164,13 +1167,13 @@ def test_local_cc_update_is_ants_centre_window_derivative():
         out = []
         for ax, idx in ((2, i), (1, j), (0, k)):
             n = v.shape[ax]
-            if idx in (0, n - 1):
+            if idx == n - 1:  # ITK's image extent is open at the top, closed at the bottom
                 out.append(0.0)
                 continue
             sl_hi = [k, j, i]
             sl_lo = [k, j, i]
             sl_hi[ax] += 1
-            sl_lo[ax] -= 1
+            sl_lo[ax] = max(idx - 1, 0)
             out.append(0.5 * (v[tuple(sl_hi)] - v[tuple(sl_lo)]))
         return out
 
@@ -1260,9 +1263,19 @@ def test_itk_convergence_rule_reproduces_values_ants_logged():
              -0.9737197689329, -0.9750670069224, -0.9761224189108, -0.9770690239435,
              -0.9779700489066, -0.9787069160454, -0.9788276503336]  # fmt: skip
     assert _convergence_value_itk(costs[:9], 10) == float("inf")
-    # Measured agreement ~0.1-0.4%; a least-squares line would be off by 57%.
-    assert _convergence_value_itk(costs[:10], 10) == pytest.approx(3.319450560794e-03, rel=5e-3)
-    assert _convergence_value_itk(costs[:15], 10) == pytest.approx(5.469584820331e-04, rel=5e-3)
+    # A least-squares line would be off by 57%.
+    assert _convergence_value_itk(costs[:10], 10) == pytest.approx(3.319450560794e-03, rel=1e-5)
+    assert _convergence_value_itk(costs[:15], 10) == pytest.approx(5.469584820331e-04, rel=1e-5)
+
+
+def test_itk_convergence_value_of_a_flat_level_is_not_zero():
+    """ITK's last point sits 1e-4 inside its interval, so even a constant profile has a
+    slope: 3.2e-5 over the step number. At the usual 1e-6 threshold that alone keeps a
+    level going past step 30, and leaving it out stopped ours up to 10 steps early."""
+    from fastfuncstuff.processing.formwarp import _convergence_value_itk
+
+    for n in (20, 54):
+        assert _convergence_value_itk([-0.9915] * n, 10) * n == pytest.approx(3.18e-5, rel=5e-3)
 
 
 def test_itk_pyramid_grid_is_centred_at_spacing_f_and_fields_rescale():
@@ -1354,3 +1367,142 @@ def test_local_cc_update_stays_bounded_on_flat_bright_patches():
     cost_cpu, uf_cpu, um_cpu = _local_cc_update(f, m, w, radius=4)
     assert -1.01 <= float(cost_cpu) <= 0.0
     assert all(torch.isfinite(u).all() for u in (*uf_cpu, *um_cpu))
+
+
+def test_recursive_gaussian_is_itks_filter_and_not_a_gaussian():
+    """Against SimpleITK 2.5.2's RecursiveGaussianImageFilter on an impulse (float32)."""
+    from fastfuncstuff.processing.formwarp import _recursive_gaussian_kernel, _smooth_image
+
+    itk = {
+        1.0: [0.400101, 0.2426204, 0.05411057, 0.004285851, -0.0001952958, -0.0005836652],
+        2.0: [0.2000397, 0.1765549, 0.1213037, 0.06494286, 0.02705382, 0.008695136],
+        3.0: [0.1333608, 0.1261591, 0.1067959, 0.08086973, 0.05481479, 0.03325951],
+    }
+    for sigma, want in itk.items():
+        k = _recursive_gaussian_kernel(sigma, torch.device("cpu"), torch.float64)
+        mid = k.numel() // 2
+        assert_close(k[mid : mid + 6], torch.tensor(want, dtype=torch.float64), rtol=0, atol=1e-7)
+        assert_close(k, k.flip(0))
+    # the edge value goes on for ever: a constant stays constant
+    flat = torch.full((9, 11, 30), 3.0)
+    assert_close(_smooth_image(flat, 2.0, "recursive"), flat, rtol=1e-6, atol=0)
+
+
+def test_itk_inversion_does_not_stop_on_the_step_limit():
+    """SyN's step is capped at 0.1 voxel, the inverter's own tolerance, so the first
+    inversion begins exactly on it. ANTs takes the second sweep."""
+    from fastfuncstuff.processing.formwarp import _invert_field_itk
+
+    shape = (12, 12, 12)
+    d = tuple(torch.zeros(shape) for _ in range(3))
+    d[0][3:9, 3:9, 3:9] = 0.1
+    e = _invert_field_itk(d, None)
+    # one sweep: 0.75 of an update capped at 0.75 of the largest, -0.05625; the second adds
+    # half of one capped at half of what is left
+    assert float(e[0][6, 6, 6]) == pytest.approx(-0.0671875, rel=1e-5)
+
+
+@pytest.mark.parametrize("metric", ["mse", "mi"])
+def test_ants_force_is_the_slope_of_the_metric_in_the_moving_voxel(metric):
+    """ITK's dense derivative, before the image gradient: minus d(cost)/d(m_i), up to the
+    1/N that mean squares leaves out."""
+    from fastfuncstuff.processing.ants_metrics import _force
+
+    g = torch.Generator().manual_seed(1)
+    f = torch.rand((6, 7, 8), generator=g, dtype=torch.float64)
+    m = (0.7 * f + 0.3 * torch.rand((6, 7, 8), generator=g, dtype=torch.float64)) ** 2
+    inside = torch.ones_like(f)
+    value, coef = _force(f, m, inside, metric, 16)
+    h = 1e-6
+    lo, hi = m.min(), m.max()
+    # voxels that do not set the histogram's range, and sit clear of a bin edge
+    picks = [i for i in range(0, m.numel(), 23) if lo < m.view(-1)[i] < hi]
+    for i in picks:
+        up, dn = m.clone(), m.clone()
+        up.view(-1)[i] += h
+        dn.view(-1)[i] -= h
+        slope = (_force(f, up, inside, metric, 16)[0] - _force(f, dn, inside, metric, 16)[0]) / (
+            2 * h
+        )
+        scale = f.numel() if metric == "mse" else 1
+        assert float(coef.view(-1)[i]) == pytest.approx(-float(slope) * scale, rel=1e-4, abs=1e-9)
+    # identical images: mean squares is at its minimum, mutual information at its best
+    best, _ = _force(f, f, inside, metric, 16)
+    assert float(best) < float(value)
+
+
+def test_demons_force_uses_the_fixed_gradient_and_ignores_tiny_differences():
+    from fastfuncstuff.processing.ants_metrics import ants_update
+    from fastfuncstuff.processing.formwarp import _itk_gradient
+
+    f = torch.linspace(0, 1, 10)[None, None].expand(8, 9, 10).clone()
+    m = f + 0.05
+    m[:, :, 6:] = f[:, :, 6:] + 0.0005
+    _, _, um = ants_update(f, m, torch.ones_like(f), "demons", _itk_gradient)
+    diff, grad = -0.05, 1 / 9
+    assert float(um[0][4, 4, 3]) == pytest.approx(diff * grad / (diff**2 + grad**2), rel=1e-4)
+    assert float(um[0][4, 4, 7].abs()) == 0.0
+
+
+def test_several_metrics_share_the_force_and_the_first_one_decides():
+    from fastfuncstuff.processing.ants_metrics import combine_updates
+
+    g = torch.Generator().manual_seed(2)
+    u = [tuple(torch.randn((5, 5, 5), generator=g) for _ in range(3)) for _ in range(4)]
+    a = (torch.tensor(-0.9), u[0], u[1])
+    # the same direction in other units adds nothing: only the size differs
+    b = (torch.tensor(7.0), tuple(100 * c for c in u[0]), tuple(100 * c for c in u[1]))
+    cost, uf, um = combine_updates([a, b], [1.0, 1.0])
+    assert float(cost) == pytest.approx(-0.9)
+    for got, want in ((uf, u[0]), (um, u[1])):
+        cos = sum((x * y).sum() for x, y in zip(got, want, strict=True))
+        cos = cos / (sum((x**2).sum() for x in got) * sum((x**2).sum() for x in want)).sqrt()
+        assert float(cos) == pytest.approx(1.0, abs=1e-6)
+    # weights are shares: (3, 1) and (0.75, 0.25) are one setting
+    c = (torch.tensor(0.0), u[2], u[3])
+    for x, y in zip(
+        combine_updates([a, c], [3.0, 1.0])[1],
+        combine_updates([a, c], [0.75, 0.25])[1],
+        strict=True,
+    ):
+        assert_close(x, y)
+
+
+def test_histogram_matching_is_itks_filter():
+    """Against SimpleITK's HistogramMatchingImageFilter (256 levels, 12 points, at mean)."""
+    import numpy as np
+
+    from fastfuncstuff.processing.ants_metrics import _match_histogram
+
+    x = np.linspace(0, 1, 6 * 7 * 8).reshape(6, 7, 8)
+    src = (x**2 + 0.05 * np.random.default_rng(3).random(x.shape)).astype(np.float32)
+    ref = (np.sqrt(x) * 3 + 1).astype(np.float32)
+    want = [1.003617, 1.256536, 1.268973, 1.706972, 2.171899, 2.964546, 3.23209, 3.537379,
+            3.78246, 4.0]  # fmt: skip
+    got = _match_histogram(torch.from_numpy(src), torch.from_numpy(ref)).reshape(-1)[::37]
+    assert_close(got, torch.tensor(want), rtol=1e-5, atol=1e-5)
+
+
+def test_ants_metrics_recover_a_shift_and_axis_weights_hold_an_axis():
+    fixed, moving = _blobs(24, 28, 30), _blobs(24, 28, 30, shift=(2.5, -1.5, 1.0))
+    for metric in ("mse", "mi", "demons"):
+        cfg = SynConfig(metric=metric, shrink_factors=(2, 1), smoothing_sigmas=(1.0, 0.0),
+                        iterations=(60, 30), verb=0)  # fmt: skip
+        res = formwarp(fixed, moving, config=cfg, device=torch.device("cpu"))
+        before = float(((moving - fixed) ** 2).mean())
+        assert float(((res.warped - fixed) ** 2).mean()) < 0.25 * before, metric
+    cfg = SynConfig(axis_weight=(0.0, 1.0, 1.0), shrink_factors=(2,), smoothing_sigmas=(1.0,),
+                    iterations=(10,), verb=0)  # fmt: skip
+    res = formwarp(fixed, moving, config=cfg, device=torch.device("cpu"))
+    assert float(res.fwd[0].abs().max()) == 0.0
+    assert float(res.fwd[1].abs().max()) > 0.0
+
+
+def test_a_second_identical_pair_changes_nothing():
+    fixed, moving = _blobs(24, 28, 30), _blobs(24, 28, 30, shift=(2.5, -1.5, 1.0))
+    cfg = SynConfig(shrink_factors=(2,), smoothing_sigmas=(1.0,), iterations=(8,), verb=0)
+    one = formwarp(fixed, moving, config=cfg, device=torch.device("cpu"))
+    two = formwarp(fixed, moving, config=cfg, device=torch.device("cpu"),
+                   channels=[SynChannel(fixed, moving, weight=2.0)])  # fmt: skip
+    for a, b in zip(one.fwd, two.fwd, strict=True):
+        assert_close(a, b, rtol=0, atol=1e-4)

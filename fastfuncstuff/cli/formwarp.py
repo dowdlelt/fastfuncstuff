@@ -59,10 +59,11 @@ from fastfuncstuff.cli_utils import (
 from fastfuncstuff.processing.affine import base_into_source_frame
 from fastfuncstuff.processing.formwarp import (
     LEGACY_SYN,
-    METRICS,
     NO_X_DISP,
     NO_Y_DISP,
     NO_Z_DISP,
+    SYN_METRICS,
+    SynChannel,
     SynConfig,
     formwarp,
 )
@@ -122,6 +123,7 @@ def _style_knobs(args, voxdims: Sequence[float] | None = None) -> dict:
         "pin_boundary": None if args.pin_boundary is None else args.pin_boundary == "yes",
         "convergence_rule": args.conv_rule,
         "pyramid": args.pyramid,
+        "image_kernel": args.image_kernel,
         "field_kernel": args.field_kernel,
         "restore_best": None if args.keep is None else args.keep == "best",
         "fold_penalty": args.fold_penalty,
@@ -292,11 +294,12 @@ def parse_args(
     # Metric
     p.add_argument(
         "-metric",
-        choices=METRICS,
+        choices=SYN_METRICS,
         default="cc",
         help="Image metric. cc=neighborhood cross-correlation (the SyN default); "
         "lncc is the same thing under its registry name; mse=squared difference "
-        "(same-modality only); ngf=normalized gradient fields and mind/mindssc="
+        "(same-modality only); mi=Mattes mutual information (ANTs' MI and Mattes, see "
+        "-mi_bins); demons=ANTs' Demons; ngf=normalized gradient fields and mind/mindssc="
         "modality-independent neighbourhood descriptors, all three of which are "
         "invariant to a contrast inversion and so are the cross-modal choices.",
     )
@@ -306,6 +309,44 @@ def parse_args(
         type=voxels_arg,
         default=_D.cc_radius,
         help="CC neighborhood half-width in voxels (window (2r+1)^3). Or a length such as 4mm.",
+    )
+    p.add_argument(
+        "-mi_bins",
+        type=int,
+        default=_D.mi_bins,
+        help="Histogram bins for -metric mi (ANTs MI[f,m,1,32]).",
+    )
+    p.add_argument(
+        "-pair",
+        action="append",
+        default=[],
+        metavar="METRIC,BASE,SOURCE[,WEIGHT[,N]]",
+        help="A further image pair driving the same warp, such as a T2w beside the T1w (a "
+        "second -m in ANTs). METRIC is cc, mi, mse or demons; BASE and SOURCE are on the "
+        "-base grid; WEIGHT is its share of the force (default 1, against "
+        "-metric_weight); N is the cc radius or the mi bins. Repeatable. Only -source is "
+        "resampled, and only the -base/-source cost decides when a level stops.",
+    )
+    p.add_argument(
+        "-metric_weight",
+        type=float,
+        default=_D.metric_weight,
+        help="Weight of the -base/-source pair when -pair adds others.",
+    )
+    p.add_argument(
+        "-winsorize",
+        nargs=2,
+        type=float,
+        metavar=("LOW", "HIGH"),
+        default=None,
+        help="Clip both images at these quantiles for the metric (ANTs -w; "
+        "antsRegistrationSyN.sh uses 0.005 0.995). The output image is not clipped.",
+    )
+    p.add_argument(
+        "-hist_match",
+        action="store_true",
+        help="Match the source's histogram to the base's for the metric (ANTs -u 1). "
+        "Same contrast only.",
     )
     p.add_argument(
         "-lpa_sigma",
@@ -415,8 +456,8 @@ def parse_args(
         choices=("auto", "exact", "local"),
         default=None,
         help="Update field: 'exact' (autograd gradient of the metric), 'local' (ANTs' "
-        "centre-window CC approximation times the warped image's gradient; cc only), or "
-        "'auto' (local for cc, exact otherwise; the ants default).",
+        "centre-voxel force times the warped image's gradient; cc, mi, mse and demons), or "
+        "'auto' (local where it exists, exact otherwise; the ants default).",
     )
     p.add_argument(
         "-step_norm",
@@ -458,6 +499,13 @@ def parse_args(
         default=None,
         help="Level grids: 'itk' (floor(n/f) voxels at spacing f, centred, sampling the "
         "full-resolution smoothed images, as ANTs) or 'corners' (legacy).",
+    )
+    p.add_argument(
+        "-image_kernel",
+        choices=("sampled", "recursive"),
+        default=None,
+        help="Image smoothing before each level: ITK's 'recursive' near-Gaussian (ANTs) or "
+        "a 'sampled' Gaussian (legacy).",
     )
     p.add_argument(
         "-field_kernel",
@@ -533,6 +581,15 @@ def parse_args(
     p.add_argument("-noXdis", "-noxdis", action="store_true", help="No x-displacement.")
     p.add_argument("-noYdis", "-noydis", action="store_true", help="No y-displacement.")
     p.add_argument("-noZdis", "-nozdis", action="store_true", help="No z-displacement.")
+    p.add_argument(
+        "-axis_weight",
+        nargs=3,
+        type=float,
+        metavar=("X", "Y", "Z"),
+        default=None,
+        help="Share of the metric's pull kept along each grid axis (ANTs -g): 0.1 1 0.1 "
+        "lets y lead without forbidding the others.",
+    )
 
     p.add_argument(
         "-matrix",
@@ -698,6 +755,11 @@ def _build_config(args: argparse.Namespace, voxdims: Sequence[float] | None = No
     return SynConfig(
         metric=args.metric,
         cc_radius=to_radius(args.cc_radius, voxdims),
+        mi_bins=args.mi_bins,
+        metric_weight=args.metric_weight,
+        winsorize=tuple(args.winsorize) if args.winsorize else _D.winsorize,
+        histogram_match=args.hist_match,
+        axis_weight=tuple(args.axis_weight) if args.axis_weight else _D.axis_weight,
         lpa_sigma=to_voxels(args.lpa_sigma, voxdims),
         lpa_kernel=args.lpa_kernel,
         invert_iters=args.invert_iters,
@@ -713,11 +775,39 @@ def _build_config(args: argparse.Namespace, voxdims: Sequence[float] | None = No
     )
 
 
+def _load_pairs(specs: Sequence[str], shape: tuple[int, ...]) -> list[SynChannel]:
+    """The -pair images. Commas split the spec, so a path cannot hold one."""
+    out = []
+    for spec in specs:
+        parts = spec.split(",")
+        if not 3 <= len(parts) <= 5 or parts[0] not in ("cc", "mi", "mse", "demons"):
+            raise SystemExit(
+                f"ERROR: -pair wants METRIC,BASE,SOURCE[,WEIGHT[,N]] with METRIC cc, mi, mse "
+                f"or demons; got {spec!r}"
+            )
+        images = []
+        for path in parts[1:3]:
+            vol, _ = load_image(path, device=torch.device("cpu"))
+            if tuple(vol.shape) != tuple(shape):
+                raise SystemExit(f"ERROR: -pair {path} is not on the -base grid")
+            images.append(sanitize_volume(vol, "-pair", 0))
+        ch = SynChannel(images[0], images[1], parts[0])
+        if len(parts) > 3:
+            ch.weight = float(parts[3])
+        if len(parts) > 4:
+            ch.cc_radius = ch.mi_bins = int(parts[4])
+        out.append(ch)
+    return out
+
+
 def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
     """Register one self-contained base/source pair (the entire per-pair body).
 
     Both the standalone path and every batch job go through here, so a manifest
     line reproduces a solo invocation bit-for-bit."""
+    if args.pair and (args.allineate or args.matrix is not None):
+        # both would move -source and leave the other pairs' images where they were
+        raise SystemExit("ERROR: -pair needs a -source already on the -base grid")
     if args.allineate:
         pfx = parse_prefix(args.prefix)
         ws = _warp_stem(args, pfx)
@@ -800,12 +890,15 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
     weight, mask, base_cover, src_cover = warp_support(args, base, source, weight, device, voxdims)
 
     config = _build_config(args, voxdims)
+    channels = _load_pairs(args.pair, tuple(base.shape))
 
     pfx = parse_prefix(args.prefix)
     prefix, nii_ext = pfx.stem, pfx.nifti_ext
     warp_stem = _warp_stem(args, pfx)
 
     if timeseries:
+        if channels:
+            raise SystemExit("ERROR: -pair goes with a single 3D -source")
         if args.movie is not None and args.verb >= 1:
             print("WARNING: -movie records a single 3D registration; ignored for a 4D -source")
         return _run_timeseries(
@@ -837,6 +930,7 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
         config=config,
         device=device,
         recorder=recorder,
+        channels=channels,
     )
 
     warped_path = pfx.as_file()

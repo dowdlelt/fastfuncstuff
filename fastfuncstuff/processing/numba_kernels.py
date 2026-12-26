@@ -5530,9 +5530,12 @@ def _local_cc_finish_kernel(
     for z in prange(nz):  # ty: ignore[not-iterable]
         z_r2 = 0.0
         z_cnt = np.int64(0)
-        z_in = 0 < z < nz - 1
+        # formwarp._itk_gradient: half a difference on the first face, none on the last
+        z_in = z < nz - 1
+        z0 = max(z - 1, 0)
         for y in range(ny):
-            y_in = 0 < y < ny - 1
+            y_in = y < ny - 1
+            y0 = max(y - 1, 0)
             for x in range(nx):
                 wv = float(w[z, y, x])
                 nv = float(n_box[z, y, x])
@@ -5571,13 +5574,14 @@ def _local_cc_finish_kernel(
                     vff_c = vff if vff > thr else thr
                     cm = common * (fa - (vfm / vmm_c) * ma)
                     cf = common * (ma - (vfm / vff_c) * fa)
-                    x_in = 0 < x < nx - 1
-                    gfx = 0.5 * (float(f[z, y, x + 1]) - float(f[z, y, x - 1])) if x_in else 0.0
-                    gfy = 0.5 * (float(f[z, y + 1, x]) - float(f[z, y - 1, x])) if y_in else 0.0
-                    gfz = 0.5 * (float(f[z + 1, y, x]) - float(f[z - 1, y, x])) if z_in else 0.0
-                    gmx = 0.5 * (float(m[z, y, x + 1]) - float(m[z, y, x - 1])) if x_in else 0.0
-                    gmy = 0.5 * (float(m[z, y + 1, x]) - float(m[z, y - 1, x])) if y_in else 0.0
-                    gmz = 0.5 * (float(m[z + 1, y, x]) - float(m[z - 1, y, x])) if z_in else 0.0
+                    x_in = x < nx - 1
+                    x0 = max(x - 1, 0)
+                    gfx = 0.5 * (float(f[z, y, x + 1]) - float(f[z, y, x0])) if x_in else 0.0
+                    gfy = 0.5 * (float(f[z, y + 1, x]) - float(f[z, y0, x])) if y_in else 0.0
+                    gfz = 0.5 * (float(f[z + 1, y, x]) - float(f[z0, y, x])) if z_in else 0.0
+                    gmx = 0.5 * (float(m[z, y, x + 1]) - float(m[z, y, x0])) if x_in else 0.0
+                    gmy = 0.5 * (float(m[z, y + 1, x]) - float(m[z, y0, x])) if y_in else 0.0
+                    gmz = 0.5 * (float(m[z + 1, y, x]) - float(m[z0, y, x])) if z_in else 0.0
                     ufx[z, y, x] = dt.type(cf * gfx)
                     ufy[z, y, x] = dt.type(cf * gfy)
                     ufz[z, y, x] = dt.type(cf * gfz)
@@ -5620,9 +5624,6 @@ def local_cc_update_cpu(
     else:
         sums5 = ch5
 
-    scale = max(float(np.abs(f_np).max()), float(np.abs(m_np).max()), 1e-10)
-    thr = local_cc_eps * scale * scale
-    thr_r2 = thr * scale * scale
     tiny_val = float(torch.finfo(f.dtype).tiny)
 
     ufx = np.empty_like(f_np)
@@ -5640,8 +5641,8 @@ def local_cc_update_cpu(
         w_np,
         n_np,
         sums5,
-        thr,
-        thr_r2,
+        local_cc_eps,
+        local_cc_eps,
         tiny_val,
         ufx,
         ufy,
