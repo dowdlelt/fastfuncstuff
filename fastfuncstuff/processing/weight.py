@@ -32,6 +32,7 @@ def compute_weight_image(
     edge_before_smoothing: bool = False,
     gauss_sigma: float | None = None,
     erode: str = "6conn",
+    afni_filters: bool = False,
 ) -> Tensor:
     """Create a weight image from the base image.
 
@@ -54,6 +55,9 @@ def compute_weight_image(
         erode: the cleanup erosion between the two cluster passes. ``"6conn"``: a
             plain 6-connected erosion. ``"afni"``: AFNI's peel with re-dilation
             (:func:`mask.erode_many`, an opening), which keeps the boundary.
+        afni_filters: filter as ``mri_weightize`` does: the median over nonzero
+            voxels only, and AFNI's FIR Gaussian. Counting the zeros around a
+            stripped brain pulled the weight of its rim down by up to 13%.
 
     Returns:
         (nz, ny, nx) weight image in [0, 1].
@@ -73,12 +77,12 @@ def compute_weight_image(
 
     # Median pre-filter: smashes localised spikes before the Gaussian blur.
     if median_radius > 0:
-        w = _median_filter_ball(w, median_radius)
+        w = _median_filter_ball(w, median_radius, within=w > 0 if afni_filters else None)
 
     # Gaussian smooth
     sigma = gauss_sigma if gauss_sigma is not None else gauss_fwhm / 2.355
     if sigma > 0 and w.sum() > 0:
-        w = _gaussian_smooth_3d(w, sigma)
+        w = _gaussian_smooth_3d(w, sigma, afni=afni_filters)
 
     # Drop small values + isolated background: keep the largest cluster of
     # supra-threshold voxels (AFNI THD_mask_clust → erode → clust). Without this
@@ -250,8 +254,9 @@ def _thd_cliplevel(vol: Tensor, mfrac: float = 0.5) -> float:
     return _afni_cliplevel(vol.detach().cpu().numpy(), mfrac)
 
 
-def _median_filter_ball(vol: Tensor, radius: float) -> Tensor:
-    """Median filter over a ball of the given radius (AFNI mri_medianfilter).
+def _median_filter_ball(vol: Tensor, radius: float, within: Tensor | None = None) -> Tensor:
+    """Median filter over a ball of the given radius (AFNI mri_medianfilter). ``within``
+    is its mask: the median is over voxels inside it, and outside it the output is zero.
 
     Compiled on the CPU. Elsewhere in z-slabs, so peak memory stays bounded regardless of
     volume size.
@@ -271,7 +276,10 @@ def _median_filter_ball(vol: Tensor, radius: float) -> Tensor:
         from .volume_cpu import median_ball_cpu
 
         out = median_ball_cpu(vol.to(host).contiguous().numpy(), np.array(offs))
-        return torch.from_numpy(out).to(vol.device)
+        med = torch.from_numpy(out)
+        if within is not None:
+            med = _masked_median_at_rim(med, vol.to(host), within.to(host), offs)
+        return med.to(vol.device)
     vp = replicate_pad_3d(vol[None, None], (r, r, r, r, r, r))[0, 0]
 
     # Bound the stacked-neighbourhood tensor to ~256 MB.
@@ -285,15 +293,43 @@ def _median_filter_ball(vol: Tensor, radius: float) -> Tensor:
             for (dz, dy, dx) in offs
         ]
         out[z0:z1] = torch.stack(stack, dim=0).median(dim=0).values
+    return out if within is None else _masked_median_at_rim(out, vol, within, offs)
+
+
+def _masked_median_at_rim(out: Tensor, vol: Tensor, within: Tensor, offs: list) -> Tensor:
+    """Correct an unmasked ball median where the ball leaves ``within`` (a thin rim)."""
+    r = max(abs(c) for o in offs for c in o)
+    pad = (r,) * 6
+    inside = torch.nn.functional.pad(within, pad, value=False)
+    values = torch.nn.functional.pad(vol, pad, value=0.0)
+    ny, nx = values.shape[1:]
+    step = torch.tensor([(dz * ny + dy) * nx + dx for dz, dy, dx in offs], device=vol.device)
+    whole = within.clone()
+    for dz, dy, dx in offs:
+        whole &= inside[r + dz : r + dz + vol.shape[0], r + dy : r + dy + vol.shape[1],
+                        r + dx : r + dx + vol.shape[2]]  # fmt: skip
+    rim = (within & ~whole).nonzero()
+    at = ((rim[:, 0] + r) * ny + rim[:, 1] + r) * nx + rim[:, 2] + r
+    out = out * within
+    for lo in range(0, at.numel(), 500_000):
+        near = at[lo : lo + 500_000, None] + step
+        ok = inside.reshape(-1)[near]
+        ball = torch.where(ok, values.reshape(-1)[near], float("inf")).sort(dim=1).values
+        n = ok.sum(1, keepdim=True)
+        mid = 0.5 * (ball.gather(1, (n - 1) // 2) + ball.gather(1, n // 2))
+        z, y, x = rim[lo : lo + 500_000].unbind(1)
+        out[z, y, x] = mid[:, 0].to(out.dtype)
     return out
 
 
-def _gaussian_smooth_3d(vol: Tensor, sigma: float | tuple[float, float, float]) -> Tensor:
+def _gaussian_smooth_3d(
+    vol: Tensor, sigma: float | tuple[float, float, float], afni: bool = False
+) -> Tensor:
     """Separable 3-D Gaussian, edges repeated. ``sigma`` in voxels: one value, or one per
-    tensor axis (z, y, x)."""
+    tensor axis (z, y, x). ``afni`` uses AFNI's FIR taps."""
     sigmas = tuple(sigma) if isinstance(sigma, (tuple, list)) else (sigma,) * 3
     if max(sigmas) <= 0:
         return vol
     from .cost import _separable_smooth_3d
 
-    return _separable_smooth_3d(vol, sigmas)
+    return _separable_smooth_3d(vol, sigmas, "afni" if afni else "gauss")

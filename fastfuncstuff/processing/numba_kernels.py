@@ -1862,9 +1862,9 @@ def _apply_clip_scalar(val, mode, c0, c1, c2, c3):
         if val > c1:
             return c1, 0, False
         return val, 0, True
-    if val < c0:
+    if val <= c0:  # AFNI clips a value on the limit too: on integer images, a whole grey level
         return c2, 1, False
-    if val > c1:
+    if val >= c1:
         return c3, 1, False
     return val, 0, True
 

@@ -13,12 +13,14 @@ Supported cost functions:
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.utils import replicate_pad_3d, to_linalg_f64
+from fastfuncstuff.utils import cpu_if_mps, replicate_pad_3d, to_linalg_f64
 
 
 def pearson_correlation(base: Tensor, source: Tensor, weight: Tensor | None = None) -> Tensor:
@@ -149,8 +151,11 @@ def incor_clipate(data: Tensor, weight: Tensor | None = None) -> tuple[float, fl
         lo, hi = float(d.min()), float(d.max())
         return lo, hi, lo, hi
     cbot = _thd_cliplevel(d, 0.321)
-    pos = d[d > 0]
-    ctop = float(torch.quantile(pos.float()[:: max(1, pos.numel() // 2_000_000)], 0.987))
+    # mri_quantile over everything in the mask, its zeros included
+    order = d.to(cpu_if_mps(d.device, "weight_image")).float().sort().values
+    at = 0.987 * order.numel()
+    i = min(int(at), order.numel() - 2)
+    ctop = float(order[i] + (at - i) * (order[i + 1] - order[i]))
     if cbot > 0:
         ctop = min(ctop, 6.543 * cbot)
     dmin, dmax = float(d.min()), float(d.max())
@@ -171,7 +176,7 @@ def apply_incor_clip(x: Tensor, clip: tuple[float, ...] | None) -> tuple[Tensor,
     if len(clip) == 2:
         return x.clamp(clip[0], clip[1]), None
     cbot, ctop, dbot, dtop = clip
-    lo, hi = x < cbot, x > ctop
+    lo, hi = x <= cbot, x >= ctop  # on the limit counts: on integer images, a whole grey level
     out = torch.where(lo, torch.full_like(x, dbot), torch.where(hi, torch.full_like(x, dtop), x))
     return out, (lo | hi).to(x.dtype)
 
@@ -212,6 +217,18 @@ def _box_kernel_1d(radius: int, device: torch.device) -> Tensor:
     return torch.ones(size, dtype=torch.float32, device=device) / size
 
 
+def _afni_fir_kernel_1d(sigma: float, device: torch.device) -> Tensor:
+    """AFNI's FIR Gaussian (``fir_gaussian_load``): each tap is the Gaussian integrated
+    over its voxel, cut at 2.5 sigma where ours samples it out to 3."""
+    radius = max(1, math.ceil(2.5 * sigma))
+    sub = torch.arange(-11, 12, dtype=torch.float64) / 22.0
+    x = torch.arange(-radius, radius + 1, dtype=torch.float64)[:, None] + sub
+    ends = torch.ones(23, dtype=torch.float64)
+    ends[[0, -1]] = 0.5  # trapezoid
+    k = (torch.exp(-0.5 * (x / sigma) ** 2) * ends).sum(1)
+    return (k / k.sum()).to(device=device, dtype=torch.float32)
+
+
 def _make_kernel_1d(
     kernel_type: str,
     param: float,
@@ -220,12 +237,14 @@ def _make_kernel_1d(
     """Create a 1D kernel from a type string and parameter.
 
     Args:
-        kernel_type: ``"gauss"`` (param=sigma) or ``"box"`` (param=radius).
+        kernel_type: ``"gauss"`` or ``"afni"`` (param=sigma), or ``"box"`` (param=radius).
         param: Sigma for Gaussian, half-width radius for box.
         device: Torch device.
     """
     if kernel_type == "box":
         return _box_kernel_1d(int(round(param)), device)
+    if kernel_type == "afni":
+        return _afni_fir_kernel_1d(param, device)
     return _gauss_kernel_1d(param, device)
 
 
@@ -1223,3 +1242,37 @@ class BatchedIncrementalCorrelation:
         if live is not None:
             grad = grad * live
         return r, grad
+
+    def evaluate_for_newton(
+        self,
+        base_patches: Tensor,
+        source_patches: Tensor,
+        weight_patches: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """What a Gauss-Newton step on *this* cost needs: ``(grad, weight, curv)``.
+
+        ``grad`` (B, V) is :meth:`evaluate_with_grad`'s derivative; the curvature of
+        ``-r`` in the source values is, to Gauss-Newton order, ``curv * diag(weight)``
+        with ``weight`` (B, V) the voxel weights after clipping (zero where the clip
+        replaced the value) and ``curv`` (B,) positive. The mean and spread are the
+        whole volume's, as in the cost, not the patch's own.
+        """
+        _, grad = self.evaluate_with_grad(base_patches, source_patches, weight_patches)
+        x, nx_ = apply_incor_clip(base_patches, self.base_clip)
+        y, ny_ = apply_incor_clip(source_patches, self.source_clip)
+        w = _clip_weight(weight_patches, nx_, ny_)
+        sw = (self._sw_fixed + w.sum(dim=1)).clamp(min=1e-10)
+        xbar = (self._swx_fixed + (w * x).sum(dim=1)) / sw
+        ybar = (self._swy_fixed + (w * y).sum(dim=1)) / sw
+        vxx = ((self._swxx_fixed + (w * x * x).sum(dim=1)) / sw - xbar**2).clamp(min=1e-20)
+        vyy = ((self._swyy_fixed + (w * y * y).sum(dim=1)) / sw - ybar**2).clamp(min=1e-20)
+        r = ((self._swxy_fixed + (w * x * y).sum(dim=1)) / sw - xbar * ybar) / (vxx * vyy).sqrt()
+        curv = r.abs().clamp(min=0.1) / (sw * vyy)
+        if self.fisher_z:
+            curv = curv / (1.0 - r.clamp(-0.9999, 0.9999) ** 2)
+        if ny_ is not None:
+            w = w * (ny_ == 0)
+        elif self.source_clip:
+            lo, hi = self.source_clip[0], self.source_clip[1]
+            w = w * ((source_patches >= lo) & (source_patches <= hi))
+        return grad, w, curv

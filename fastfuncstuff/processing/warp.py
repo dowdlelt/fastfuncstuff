@@ -48,6 +48,7 @@ from fastfuncstuff import policy_linalg as plinalg
 from .basis import (
     build_3d_basis_cubic,
     build_3d_basis_quintic,
+    build_3d_basis_sincc,
     compute_half_widths_cubic,
     evaluate_patch_warp,
     evaluate_patch_warp_batched,
@@ -317,7 +318,7 @@ class QwarpConfig:
     until measured."""
 
     weight_afni: bool = False
-    """3dQwarp's weight and box: blur the weight with a *sigma* of 4.5 (ffs used
+    """3dQwarp's weight, box and blur taps: blur the weight with a *sigma* of 4.5 (ffs used
     FWHM 4.5), erode with AFNI's peel-and-redilate (ffs: a plain 6-connected
     erosion, a voxel smaller everywhere), and take the patch ladder's box from
     ``MRI_autobbox`` (cluster + peel, no clip) instead of the nonzero extent. With
@@ -333,6 +334,13 @@ class QwarpConfig:
     1/(1 - r^2). ffs's pearclp clamps at the 1st/99th percentiles at full weight and
     scores raw r. Batched path only; opt-in until measured."""
 
+    gn_target: str = "patch"
+    """What the Gauss-Newton step heads for, with the plain correlations. ``"patch"``:
+    the patch's own zero-normalised residual, the penalty left to accept/reject.
+    ``"cost"``: the exact gradient of the reported cost -- the correlation over the
+    whole volume, clips and Fisher z included, plus the penalty -- so the step and
+    the score agree."""
+
     gn_step_search: bool = False
     """Try the Gauss-Newton step at full, half and quarter length each iteration
     and keep whichever gives the lowest true cost (correlation + penalty) per patch.
@@ -341,12 +349,20 @@ class QwarpConfig:
     rougher than 3dQwarp's (det J < 0.5 in 12.4% of voxels against 4.8%). Costs two
     extra cost evaluations per iteration; opt-in until measured."""
 
+    penalty_carry: bool = False
+    """3dQwarp's running penalty. It works the energy field out once per level, then after
+    each patch stores that patch's energies as seen from inside the patch, where the
+    edge voxels lack their outer neighbours, and never refreshes them. The errors add up
+    over the level (NIREP level 8: a total 20x the warp's own), and since the penalty is
+    the fourth root of that total, each new distortion costs several times less. Off, the
+    total is the warp's own at every phase."""
+
     lev0_schedule: str = "ffs"
     """Bases and bounds of the global level 0. ``"ffs"``: cubic_lite, cubic,
     quintic_lite, all under the per-parameter box. ``"afni"``: 3dQwarp's order and
-    bounds -- cubic_lite under the box, then cubic, quintic_lite and the full
-    quintic (81 parameters) under the L2 ball -- less AFNI's opening SINCC pass,
-    which needs a basis port. Gauss-Newton path; opt-in until measured."""
+    bounds -- sincc and cubic_lite under the box, then cubic, quintic_lite and the full
+    quintic (81 parameters) under the L2 ball. The last does next to nothing on patches
+    under ~9 million voxels, as in 3dQwarp (:data:`AFNI_BASIS_BYTES`)."""
 
     patch_sweep: str = "ffs"
     """How each level's patches are laid out. ``"ffs"``: a lattice from the bottom of
@@ -544,6 +560,9 @@ class WarpState:
     source_grad_3ch: Tensor = field(default_factory=lambda: torch.empty(0))
     source_grad_of: Tensor | None = None
 
+    # The energy field of ``QwarpConfig.penalty_carry``; None when it is off.
+    carried_energy: Tensor | None = None
+
     # Per-level optimizer-budget telemetry (batched path only); reset each level.
     opt_steps_weighted: int = 0  # sum over batches of steps_run * B
     opt_patches_counted: int = 0  # patches that went through the batched optimizer
@@ -715,8 +734,9 @@ def _blur_for_patch(
     fixed_fwhm: float,
     progressive_fraction: float,
     patch_shape: tuple[int, int, int],
+    afni: bool = False,
 ) -> Tensor:
-    """Return AFNI's registration-only blur for one patch level.
+    """Return AFNI's registration-only blur for one patch level (``afni``: with its taps).
 
     ``patch_shape`` is ``(nz, ny, nx)``.  AFNI defines progressive FWHM as the
     fraction times the geometric mean patch width, then combines it in quadrature
@@ -741,7 +761,7 @@ def _blur_for_patch(
     sign = 1.0 if fixed >= 0.0 else -1.0
     actual_fwhm = sign * math.hypot(progressive_fwhm, fixed)
     if actual_fwhm >= 0.5:
-        return _gaussian_smooth_3d(vol, actual_fwhm / 2.355)
+        return _gaussian_smooth_3d(vol, actual_fwhm / 2.355, afni=afni)
     if actual_fwhm <= -1.0:
         return _median_filter_ball(vol, -actual_fwhm)
     return vol
@@ -750,9 +770,10 @@ def _blur_for_patch(
 def _compute_qwarp_weight(base: Tensor, afni: bool = False) -> Tensor:
     """AFNI 3dQwarp's default ``mri_weightize`` pipeline.
 
-    ``afni`` fixes the two places it departed from 3dQwarp: the blur is a sigma of
-    4.5 (ffs read it as a FWHM, sigma 1.91), and the erosion is AFNI's peel with
-    re-dilation rather than a plain one, which was a voxel smaller everywhere.
+    ``afni`` fixes the places it departed from 3dQwarp: the blur is a sigma of
+    4.5 (ffs read it as a FWHM, sigma 1.91), the erosion is AFNI's peel with
+    re-dilation rather than a plain one, which was a voxel smaller everywhere, and
+    the median leaves the zeros around the brain out.
     """
     return compute_weight_image(
         base,
@@ -763,6 +784,7 @@ def _compute_qwarp_weight(base: Tensor, afni: bool = False) -> Tensor:
         edge_before_smoothing=True,
         gauss_sigma=4.5 if afni else None,
         erode="afni" if afni else "6conn",
+        afni_filters=afni,
     )
 
 
@@ -1086,6 +1108,7 @@ QWARP_RECIPES: dict[str, dict[str, object]] = {
         "polish_grad": "analytic",
         "lev0_schedule": "afni",
         "ball_constraint": True,
+        "penalty_carry": True,
         "incor_afni": True,
         "weight_afni": True,
         "background_band": 0,
@@ -1321,6 +1344,12 @@ def _filter_patches(
 BALL_PARAM_MAX = {"cubic_lite": 0.1141, "cubic": 0.0790, "quintic_lite": 0.1111, "quintic": 0.0611}
 
 
+# 3dQwarp's limit for keeping a patch's 3-D basis arrays (hidden -Bmaxmem, 1 GB). Below it the
+# full quintic is evaluated by HQwarp_eval_B, which leaves out the half-width scale, so
+# that pass can only move things by hundredths of a voxel. Its slow twin has the scale.
+AFNI_BASIS_BYTES = 1000 * 2**20
+
+
 def _ball_applies(basis_type: str, widths: tuple[int, int, int]) -> bool:
     """AFNI's switch to the ball: any patch side under 15, or 19 for quintic.
     Axes of one voxel (a 2-D volume) carry no patch and are ignored."""
@@ -1357,6 +1386,10 @@ def _get_basis_config(
         basis = build_3d_basis_quintic(nxh, nyh, nzh, device, lite=False)
         half_widths = compute_half_widths_cubic(nxh, nyh, nzh)
         param_max = 0.0099
+    elif basis_type == "sincc":
+        basis = build_3d_basis_sincc(nxh, nyh, nzh, device)
+        half_widths = compute_half_widths_cubic(nxh, nyh, nzh)
+        param_max = 0.1666
     else:
         raise ValueError(f"Unknown basis type: {basis_type}")
 
@@ -1602,15 +1635,27 @@ def _warpomatic(
         kbbb = kttt = 0
 
     level0_shape = (kttt - kbbb + 1, jttt - jbbb + 1, ittt - ibbb + 1)
-    base_fixed = _blur_for_patch(base_original, config.blur_base, 0.0, level0_shape)
-    source_fixed = _blur_for_patch(source_original, config.blur_source, 0.0, level0_shape)
+    base_fixed = _blur_for_patch(
+        base_original, config.blur_base, 0.0, level0_shape, config.weight_afni
+    )
+    source_fixed = _blur_for_patch(
+        source_original, config.blur_source, 0.0, level0_shape, config.weight_afni
+    )
     base = (
-        _blur_for_patch(base_original, config.blur_base, config.pblur_base, level0_shape)
+        _blur_for_patch(
+            base_original, config.blur_base, config.pblur_base, level0_shape, config.weight_afni
+        )
         if config.pblur_base > 0.0
         else base_fixed
     )
     source = (
-        _blur_for_patch(source_original, config.blur_source, config.pblur_source, level0_shape)
+        _blur_for_patch(
+            source_original,
+            config.blur_source,
+            config.pblur_source,
+            level0_shape,
+            config.weight_afni,
+        )
         if config.pblur_source > 0.0
         else source_fixed
     )
@@ -1640,9 +1685,8 @@ def _warpomatic(
         lev0_ball: set[str] = set()
         if config.lev0_schedule == "afni":
             # 3dQwarp: SINCC and CUBIC_LITE under the box, then CUBIC, QUINTIC_LITE
-            # and QUINTIC under the ball. SINCC needs its own basis port and is
-            # left out; the rest is AFNI's order and bounds.
-            lev0_bases = ["cubic_lite", "cubic", "quintic_lite", "quintic"]
+            # and QUINTIC under the ball.
+            lev0_bases = ["sincc", "cubic_lite", "cubic", "quintic_lite", "quintic"]
             lev0_ball = {"cubic", "quintic_lite", "quintic"}
         elif config.lev0_schedule != "ffs":
             raise ValueError(f"unknown lev0_schedule {config.lev0_schedule!r}")
@@ -1693,6 +1737,12 @@ def _warpomatic(
                     device,
                     hfactor=1.0,
                 )
+                if (
+                    basis_type == "quintic"
+                    and config.lev0_schedule == "afni"
+                    and 27 * 4 * nxh0 * nyh0 * nzh0 <= AFNI_BASIS_BYTES
+                ):
+                    half_widths0 = (1.0, 1.0, 1.0)
                 _improve_warp_batched(
                     base,
                     source,
@@ -1885,12 +1935,20 @@ def _warpomatic(
 
         patch_shape = (zwid, ywid, xwid)
         base = (
-            _blur_for_patch(base_original, config.blur_base, config.pblur_base, patch_shape)
+            _blur_for_patch(
+                base_original, config.blur_base, config.pblur_base, patch_shape, config.weight_afni
+            )
             if config.pblur_base > 0.0
             else base_fixed
         )
         source = (
-            _blur_for_patch(source_original, config.blur_source, config.pblur_source, patch_shape)
+            _blur_for_patch(
+                source_original,
+                config.blur_source,
+                config.pblur_source,
+                patch_shape,
+                config.weight_afni,
+            )
             if config.pblur_source > 0.0
             else source_fixed
         )
@@ -1912,6 +1970,11 @@ def _warpomatic(
         use_pen = pen_fff > 0 and lev >= config.penalty_first_level
         if lev == config.penalty_first_level:
             pen_fff *= 0.5
+        state.carried_energy = (
+            hexahedron_penalty_energy(state.xd, state.yd, state.zd).contiguous()
+            if config.penalty_carry and use_pen
+            else None
+        )
 
         # Basis type
         basis_type = "cubic_lite" if config.use_lite else "cubic"
@@ -2751,7 +2814,9 @@ def _improve_warp_batched(
     external_pen = torch.zeros(B, device=device)
     if use_penalty:
         with torch.no_grad():
-            energy_global = hexahedron_penalty_energy(state.xd, state.yd, state.zd)
+            energy_global = state.carried_energy
+            if energy_global is None:
+                energy_global = hexahedron_penalty_energy(state.xd, state.yd, state.zd)
             global_energy_sum = plinalg.stable_sum(energy_global)
             # Per-patch energy sums via the same summed-area table _filter_patches
             # uses: eight gathers for the whole phase instead of B slice-and-reduce
@@ -2978,6 +3043,49 @@ def _improve_warp_batched(
                     torch.where(m, tr[3], prev[3]),
                 )
 
+        def newton_eqs(active_params: Tensor) -> tuple[Tensor, Tensor]:
+            """Normal equations of the reported cost (``gn_target="cost"``)."""
+            assert batch_incor is not None
+            with torch.no_grad():
+                cached = _best_compose[0]
+                if cached is not None:
+                    w_, ax_, ay_, az_ = cached
+                else:
+                    hxd_, hyd_, hzd_ = _eval_warp(
+                        basis, active_params @ expand_mat, half_widths, do_xyz
+                    )
+                    w_, ax_, ay_, az_ = _compose(
+                        source, state.xd, state.yd, state.zd, hxd_, hyd_, hzd_,
+                        ii_flat, jj_flat, kk_flat, ibots, jbots, kbots, nx, ny, nz,
+                        global_warp_3ch=global_warp_3ch,
+                        base_i=base_i, base_j=base_j, base_k=base_k,
+                    )  # fmt: skip
+                sx = (ax_ + base_i).clamp(-0.499, nx - 0.501)
+                sy = (ay_ + base_j).clamp(-0.499, ny - 0.501)
+                sz = (az_ + base_k).clamp(-0.499, nz - 0.501)
+                gall = batched_interp_3ch_packed(source_grad_3ch, sx, sy, sz).permute(1, 0, 2)
+                gall = gall[list(active_dims)]
+                dcdw, w_eff, curv = batch_incor.evaluate_for_newton(
+                    base_patches, w_ * mask_patches, weight_patches * mask_patches
+                )
+                root = curv.sqrt().unsqueeze(1)
+                res = torch.where(w_eff > 0, dcdw / (w_eff.clamp_min(1e-20) * root), 0.0)
+                hmat, grad = _gn_accumulate(
+                    gall, hw_active, bt, (1.0 / root).expand_as(w_), w_eff, res, None,
+                    gn_normal_eqs_voxel_chunk(B, _V, n_active, device), gn_columns,
+                )  # fmt: skip
+            if use_penalty and pen_fac > 0:
+                _, pgrad = penalty_value_and_grad(
+                    ax_.reshape(B, nzh, nyh, nxh),
+                    ay_.reshape(B, nzh, nyh, nxh),
+                    az_.reshape(B, nzh, nyh, nxh),
+                    pen_fac,
+                    external_pen,
+                )
+                gp = torch.matmul(pgrad.reshape(3, B, -1)[list(active_dims)], bt) * hw_active
+                grad = grad - gp.permute(1, 0, 2).reshape(B, n_active)
+            return hmat, grad
+
         def gn_normal_eqs(active_params: Tensor) -> tuple[Tensor, Tensor]:
             with torch.no_grad():
                 cached = _best_compose[0]
@@ -3186,8 +3294,10 @@ def _improve_warp_batched(
         )
         if gn_max_iter is not None:
             gn_budget = gn_max_iter
+        if config.gn_target not in ("patch", "cost"):
+            raise ValueError(f"unknown gn_target {config.gn_target!r}")
         best_params, _best_costs, opt_stats = optimize_warp_params_gauss_newton(
-            gn_normal_eqs,
+            newton_eqs if config.gn_target == "cost" and batch_incor is not None else gn_normal_eqs,
             gn_cost,
             B,
             n_active,
@@ -3301,6 +3411,14 @@ def _improve_warp_batched(
                 (state.warped_source, warped_vals),
             ):
                 field.reshape(-1)[_w_dst] = vals.reshape(-1)[_w_src]
+
+        if use_penalty and state.carried_energy is not None:
+            shape = (B, nzh, nyh, nxh)
+            energy = hexahedron_penalty_energy(
+                ah_xd.reshape(shape), ah_yd.reshape(shape), ah_zd.reshape(shape)
+            )
+            dst, src = _dedup_last_wins(_gather_idx.reshape(-1))
+            state.carried_energy.view(-1)[dst] = energy.reshape(-1)[src]
 
     state.patches_done += B
 

@@ -87,6 +87,18 @@ def compute_basis_coords(n: int, device: torch.device) -> Tensor:
     return ca + cb * indices
 
 
+def build_3d_basis_sincc(nx: int, ny: int, nz: int, device: torch.device) -> Tensor:
+    """3dQwarp's SINCC basis, ``(1, nz*ny*nx)``: one bump per axis, so a patch warp of 3
+    parameters, mostly a shift. AFNI opens level 0 with it."""
+
+    def bump(n: int) -> Tensor:
+        aa = compute_basis_coords(n, device).abs()
+        return 0.5 * (1.0 + torch.sinc(aa) - torch.sinc(1.0 - aa)) * (aa < 1.0)
+
+    b = bump(nz)[:, None, None] * bump(ny)[None, :, None] * bump(nx)[None, None, :]
+    return b.reshape(1, -1)
+
+
 def build_3d_basis_cubic(
     nx: int, ny: int, nz: int, device: torch.device, lite: bool = True
 ) -> Tensor:
