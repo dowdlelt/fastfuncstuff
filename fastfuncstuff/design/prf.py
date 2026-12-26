@@ -25,7 +25,6 @@ import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TypeVar
 
 import torch
 import torch.nn.functional as F
@@ -34,9 +33,6 @@ from tqdm.auto import tqdm
 from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.glm.core import nuisance_basis, orthogonalize_design
 from fastfuncstuff.utils import linalg_device, shape_bucket, widest_float_dtype
-
-_Response = TypeVar("_Response")
-_Predicted = TypeVar("_Predicted")
 
 
 @dataclass(frozen=True)
@@ -448,6 +444,38 @@ class _HRFApplier:
             matrices = self._matrices(values.shape[0], nuisance_basis=nuisance_basis)
         else:
             matrices = self._matrices(run.n_timepoints, run, nuisance_basis=nuisance_basis)
+        return self._convolve(matrices, values, block)
+
+    def session_matrices(
+        self,
+        runs: Sequence[_ApertureRun],
+        sets: Sequence[int],
+        bases: Sequence[torch.Tensor | None],
+    ) -> torch.Tensor:
+        """Every run's operator in one: ``(n_hrfs, all timepoints, all distinct frames)``.
+
+        ``sets[i]`` numbers the distinct frame set run ``i`` shows; the columns hold the
+        sets in that order.
+        """
+        key = tuple(
+            (r.key, r.n_frames, s, id(b)) for r, s, b in zip(runs, sets, bases, strict=True)
+        )
+        cached = self._matrix_cache.get(key)
+        if cached is None:
+            sizes = dict(zip(sets, (run.n_frames for run in runs), strict=True))
+            offsets = [sum(sizes[i] for i in range(s)) for s in sets]
+            cached = self.hrfs.new_zeros(
+                (self.hrfs.shape[0], sum(r.n_timepoints for r in runs), sum(sizes.values()))
+            )
+            row = 0
+            for run, column, basis in zip(runs, offsets, bases, strict=True):
+                block = cached[:, row : row + run.n_timepoints, column : column + run.n_frames]
+                block.copy_(self._matrices(run.n_timepoints, run, basis))
+                row += run.n_timepoints
+            self._matrix_cache[key] = cached
+        return cached
+
+    def _convolve(self, matrices: torch.Tensor, values: torch.Tensor, block: int) -> torch.Tensor:
         # TF32 would perturb the prediction by ~2e-4 relative, enough to push
         # ill-conditioned voxels into a different local optimum of the flat
         # sigma/exponent valley. See _hrf_convolve_columns.
@@ -716,7 +744,7 @@ def _nuisance_bases(
     bases: list[torch.Tensor | None] = []
     for index, nuisance in enumerate(nuisance_per_run):
         # Equal designs (drift alone, say) share one basis, which is how
-        # _once_per_distinct_run knows that two runs predict the same.
+        # _predict_runs knows that two runs predict the same.
         twin = next(
             (i for i in range(index) if _same_nuisance(nuisance_per_run[i], nuisance)), None
         )
@@ -1337,33 +1365,84 @@ def _gemm_drives(
     return outputs
 
 
-def _once_per_distinct_run(
+#: Where the runs' HRF operators are merged into one, and how many multiplications by zero
+#: that may add per launch it saves. A small product costs a GPU more to launch than to
+#: compute, until the zeros outweigh it, and where that happens depends on every size
+#: involved: over 108 shapes merging ran from 7.7x faster to 7.7x slower on an M4 Max. This
+#: rule was within 5% of the best choice's total there (anything from 8e6 to 1.8e7 within 2% of
+#: that). The CPU is absent because separate runs were within 5% of the best on it, CUDA
+#: because it is unmeasured. Re-measure with scripts/bench_prf_merge.py.
+_MERGE_WORK_PER_LAUNCH: dict[str, float] = {"mps": 1e7}
+
+
+def _merging_pays(
+    runs: Sequence[_ApertureRun],
+    sets: Sequence[int],
+    bases: Sequence[torch.Tensor | None],
+    applier: _HRFApplier,
+    n_columns: int,
+    n_tables: int,
+) -> bool:
+    """Whether one operator for all runs beats one per run (:data:`_MERGE_WORK_PER_LAUNCH`)."""
+    work_per_launch = _MERGE_WORK_PER_LAUNCH.get(runs[0].frames.device.type)
+    if work_per_launch is None or len(runs) < 2:
+        return False
+    alone = {
+        (s, run.key, id(basis)): run.n_timepoints * run.n_frames
+        for run, s, basis in zip(runs, sets, bases, strict=True)
+    }
+    merged = sum(run.n_timepoints for run in runs) * sum(
+        dict(zip(sets, (run.n_frames for run in runs), strict=True)).values()
+    )
+    bounds = applier.bounds
+    n_hrfs = 1 if bounds is None else sum(b > a for a, b in zip(bounds, bounds[1:], strict=False))
+    saved = (len(alone) - 1) * n_hrfs * n_tables
+    return (merged - sum(alone.values())) * n_columns <= work_per_launch * saved
+
+
+def _predict_runs(
     runs: Sequence[_ApertureRun],
     nuisance_bases: Sequence[torch.Tensor | None] | None,
-    respond: Callable[[_ApertureRun], _Response],
-    convolve: Callable[[_ApertureRun, torch.Tensor | None, _Response], _Predicted],
-) -> list[_Predicted]:
-    """Each run's prediction, with nothing computed twice for runs that repeat a stimulus.
+    applier: _HRFApplier,
+    n_voxels: int,
+    respond: Callable[[_ApertureRun], Sequence[torch.Tensor]],
+    blocks: Sequence[int],
+) -> list[torch.Tensor]:
+    """Convolve each run's responses and join the runs, computing nothing twice.
 
-    ``respond`` depends only on the frames a run shows; ``convolve`` also on their order and
+    ``respond(run)`` gives one ``(n_frames, voxels * block)`` table per entry of ``blocks``,
+    and depends only on which frames the run shows; the convolution also on their order and
     on the run's nuisance basis. The numbers are the ones each run would have got alone.
     """
-    uses = Counter(run.frame_set for run in runs)
-    responses: dict[object, _Response] = {}
-    done: dict[tuple, _Predicted] = {}
-    out = []
-    for index, run in enumerate(runs):
-        nb = None if nuisance_bases is None else nuisance_bases[index]
-        key = (run.frame_set, run.key, id(nb))
+    bases = [None] * len(runs) if nuisance_bases is None else list(nuisance_bases)
+    order: dict[object, int] = {}
+    sets = [order.setdefault(run.frame_set, len(order)) for run in runs]
+    if _merging_pays(runs, sets, bases, applier, n_voxels * sum(blocks), len(blocks)):
+        tables = zip(*(respond(runs[sets.index(s)]) for s in range(len(order))), strict=True)
+        matrices = applier.session_matrices(runs, sets, bases)
+        return [
+            applier._convolve(matrices, torch.cat(table), block)
+            for table, block in zip(tables, blocks, strict=True)
+        ]
+
+    uses = Counter(sets)
+    responses: dict[int, Sequence[torch.Tensor]] = {}
+    done: dict[tuple, list[torch.Tensor]] = {}
+    parts = []
+    for run, s, basis in zip(runs, sets, bases, strict=True):
+        key = (s, run.key, id(basis))
         if key not in done:
-            if run.frame_set not in responses:
-                responses[run.frame_set] = respond(run)
-            done[key] = convolve(run, nb, responses[run.frame_set])
-        out.append(done[key])
-        uses[run.frame_set] -= 1
-        if not uses[run.frame_set]:  # working memory: gone as soon as no later run needs it
-            responses.pop(run.frame_set, None)
-    return out
+            if s not in responses:
+                responses[s] = respond(run)
+            done[key] = [
+                applier.apply(table, block, run, basis)
+                for table, block in zip(responses[s], blocks, strict=True)
+            ]
+        parts.append(done[key])
+        uses[s] -= 1
+        if not uses[s]:  # working memory: gone as soon as no later run needs it
+            responses.pop(s, None)
+    return [torch.cat(tables) for tables in zip(*parts, strict=True)]
 
 
 def _separable_gaussian(
@@ -1482,24 +1561,12 @@ def _css_prediction_and_derivatives(
             neural_derivatives[:, :, 3] = torch.where(
                 positive, neural * torch.where(positive, drive, torch.ones_like(drive)).log(), 0.0
             )
-        return neural, neural_derivatives
+        return neural, neural_derivatives.reshape(run.n_frames, n_voxels * n_derivatives)
 
-    def convolved(
-        run: _ApertureRun, nb: torch.Tensor | None, response: tuple[torch.Tensor, torch.Tensor]
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        neural, neural_derivatives = response
-        return (
-            applier.apply(neural, run=run, nuisance_basis=nb),
-            applier.apply(
-                neural_derivatives.reshape(run.n_frames, n_voxels * n_derivatives),
-                block=n_derivatives,
-                run=run,
-                nuisance_basis=nb,
-            ).view(run.n_timepoints, n_voxels, n_derivatives),
-        )
-
-    parts = _once_per_distinct_run(runs, nuisance_bases, responses, convolved)
-    return torch.cat([p for p, _ in parts], dim=0), torch.cat([d for _, d in parts], dim=0)
+    prediction, derivatives = _predict_runs(
+        runs, nuisance_bases, applier, n_voxels, responses, (1, n_derivatives)
+    )
+    return prediction, derivatives.view(-1, n_voxels, n_derivatives)
 
 
 def _css_prediction(
@@ -1517,14 +1584,11 @@ def _css_prediction(
     )
     exponent = parameters[:, 3].clamp_min(torch.finfo(parameters.dtype).eps)
 
-    def response(run: _ApertureRun) -> torch.Tensor:
+    def responses(run: _ApertureRun) -> tuple[torch.Tensor]:
         (field,) = _separable_drives(run, column_profile.unsqueeze(0), [(row_profile, 0)])
-        return (field * normalization.T).clamp_min(0).pow(exponent)
+        return ((field * normalization.T).clamp_min(0).pow(exponent),)
 
-    def convolved(run: _ApertureRun, nb: torch.Tensor | None, neural: torch.Tensor) -> torch.Tensor:
-        return applier.apply(neural, run=run, nuisance_basis=nb)
-
-    return torch.cat(_once_per_distinct_run(runs, nuisance_bases, response, convolved), dim=0)
+    return _predict_runs(runs, nuisance_bases, applier, len(parameters), responses, (1,))[0]
 
 
 def css_prediction_by_type(

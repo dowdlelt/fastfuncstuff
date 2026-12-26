@@ -4053,26 +4053,32 @@ def test_graded_drives_sum_columns_before_weighting_rows():
     torch.testing.assert_close(drive[:, 0], expected, rtol=1e-2, atol=0)
 
 
-def test_runs_repeating_a_stimulus_predict_what_they_would_alone(monkeypatch):
-    """Shared work must not share what differs: frame order, and each run's nuisance."""
+@pytest.mark.parametrize("n_hrfs", [1, 2])
+@pytest.mark.parametrize("merged", [False, True])
+def test_runs_repeating_a_stimulus_predict_what_they_would_alone(monkeypatch, merged, n_hrfs):
+    """Shared work must not share what differs: frame order, and each run's nuisance.
+
+    ``merged`` is the one-operator route that Metal takes when launches cost more than zeros.
+    """
     from fastfuncstuff.design import prf
 
+    monkeypatch.setattr(prf, "_MERGE_WORK_PER_LAUNCH", {"cpu": math.inf} if merged else {})
     shape = (26, 30)
     run = _grey_wedge_run()
     movie = run.frames.view(run.n_frames, -1)
     order = torch.arange(run.n_frames)
     generator = torch.Generator().manual_seed(3)
-    movies = [movie, movie, movie[order.flip(0)], movie]
+    movies = [movie, movie, movie[order.flip(0)], movie, movie.flip(1)]
     drift = torch.ones(run.n_frames, 1, dtype=torch.float64)
     other = torch.randn(run.n_frames, 2, generator=generator, dtype=torch.float64)
-    nuisance = [drift, drift.clone(), drift, other]
+    nuisance = [drift, drift.clone(), drift, other, drift]
     parameters = torch.tensor([[9.0, 12.0, 4.0, 0.3], [15.0, 17.0, 2.0, 0.8]], dtype=torch.float64)
-    hrf = torch.tensor([0.0, 1.0, 0.5, 0.1], dtype=torch.float64)
+    hrfs = torch.tensor([[0.0, 1.0, 0.5, 0.1], [0.0, 0.2, 1.0, 0.3]], dtype=torch.float64)
 
     def predict(movies, nuisance):
         runs = prf._compress_aperture_runs(movies, shape)
         bases = prf._nuisance_bases(nuisance, movie.device, movie.dtype)
-        applier = prf._HRFApplier(hrf)
+        applier = prf._HRFApplier(hrfs[:n_hrfs], [0, 2] if n_hrfs == 1 else [0, 1, 2])
         return (
             _css_prediction(runs, parameters, applier, shape, nuisance_bases=bases.bases),
             *_css_prediction_and_derivatives(
@@ -4085,11 +4091,30 @@ def test_runs_repeating_a_stimulus_predict_what_they_would_alone(monkeypatch):
     drives = prf._separable_drives
     monkeypatch.setattr(prf, "_separable_drives", lambda *a: calls.append(1) or drives(*a))
     together = predict(movies, nuisance)
-    assert len(calls) == 2  # one stimulus: once for the prediction, once for the derivatives
+    assert len(calls) == 4  # two stimuli, each for the prediction and for the derivatives
     for i, got in enumerate(together):
         # a thread split may reorder a matrix product's sums; nothing larger may differ
         torch.testing.assert_close(got, torch.cat([a[i] for a in alone]), rtol=1e-12, atol=1e-12)
-    assert not torch.allclose(together[0][: run.n_frames], together[0][-run.n_frames :])
+    first, fourth = (together[0][i * run.n_frames :][: run.n_frames] for i in (0, 3))
+    assert not torch.allclose(first, fourth)  # same stimulus, other nuisance
+
+
+def test_runs_merge_only_while_the_zeros_are_cheaper_than_the_launches(monkeypatch):
+    """Merging was up to 7x slower at the sizes this has to turn down."""
+    from fastfuncstuff.design import prf
+
+    monkeypatch.setattr(prf, "_MERGE_WORK_PER_LAUNCH", {"cpu": 1e7})
+    runs = prf._compress_aperture_runs([torch.eye(60), torch.eye(60) * 2.0], (6, 10))
+    applier = prf._HRFApplier(torch.ones(3, 4), [0, 10, 10, 20])  # two HRFs in use
+
+    def pays(columns, runs=runs, sets=(0, 1)):
+        return prf._merging_pays(runs, sets, [None] * len(runs), applier, columns, 1)
+
+    # merged 120 x 120, alone 2 x 60 x 60: 7,200 more per column, against two launches
+    assert pays(2777) and not pays(2778)
+    assert not pays(1, runs[:1], (0,))
+    monkeypatch.setattr(prf, "_MERGE_WORK_PER_LAUNCH", {"mps": 1e7})
+    assert not pays(1)  # a device nobody has measured keeps its runs apart
 
 
 def test_interval_plan_refuses_gapped_or_graded_lines():
