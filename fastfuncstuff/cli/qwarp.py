@@ -1865,6 +1865,10 @@ def _select_device(args: argparse.Namespace) -> torch.device:
     if cpu_if_mps(device, "qwarp_registration_afni" if afni else "qwarp_registration") != device:
         print("ffs_qwarp: the CPU beats Metal on -qwarp_recipe afni; running there.")
         device = setup_device("cpu", tf32=REGISTRATION_TF32)
+    if device.type == "cpu":
+        from fastfuncstuff.utils import keep_freed_memory_in_process
+
+        keep_freed_memory_in_process()
     if (
         device.type == "cpu"
         and args.device is None

@@ -3085,15 +3085,17 @@ def _improve_warp_batched(
                 return
             if _best_compose[0] is None or bool(better.all()):
                 _best_compose[0] = tr
+            elif device.type == "cpu":
+                # The trial is ours to write on: put back the few patches that refused it.
+                refused = (~better).nonzero()[:, 0]
+                for new, old in zip(tr, _best_compose[0], strict=True):
+                    new[refused] = old[refused]
+                _best_compose[0] = tr
             else:
                 m = better.unsqueeze(-1)
-                prev = _best_compose[0]
-                _best_compose[0] = (
-                    torch.where(m, tr[0], prev[0]),
-                    torch.where(m, tr[1], prev[1]),
-                    torch.where(m, tr[2], prev[2]),
-                    torch.where(m, tr[3], prev[3]),
-                )
+                for new, old in zip(tr, _best_compose[0], strict=True):
+                    torch.where(m, new, old, out=new)
+                _best_compose[0] = tr
 
         if config.gn_target not in ("patch", "cost"):
             raise ValueError(f"unknown gn_target {config.gn_target!r}")
@@ -3128,14 +3130,15 @@ def _improve_warp_batched(
                     sy = (ay_ + base_j).clamp(-0.499, ny - 0.501)
                     sz = (az_ + base_k).clamp(-0.499, nz - 0.501)
                     gall = batched_interp_3ch_packed(source_grad_3ch, sx, sy, sz).permute(1, 0, 2)
-                gall = gall[list(active_dims)]
-                warped = w_ * mask_patches
-                if batch_incor.fused(base_patches, warped, omega):
+                if len(active_dims) < 3:
+                    gall = gall[list(active_dims)]
+                # omega is zero outside the mask, so the source needs no masking here
+                if batch_incor.fused(base_patches, w_, omega):
                     hmat, grad = batch_incor.newton_eqs(
-                        base_patches, warped, omega, gall, hw_active, bt
+                        base_patches, w_, omega, gall, hw_active, bt
                     )
                 else:
-                    _, dcdw, w_eff, curv = batch_incor.evaluate_parts(base_patches, warped, omega)
+                    _, dcdw, w_eff, curv = batch_incor.evaluate_parts(base_patches, w_, omega)
                     root = curv.sqrt().unsqueeze(1)
                     res = torch.where(w_eff > 0, dcdw / (w_eff.clamp_min(1e-20) * root), 0.0)
                     hmat, grad = _gn_accumulate(
