@@ -1114,6 +1114,8 @@ def _generate_patch_grid(
 #   gn_target        steps towards the cost 3dQwarp scores, penalty included. Towards the
 #                    patch's own correlation GN stopped short (level 3 image r .714 vs
 #                    AFNI .740) and needed an Adam polish to make up for it
+#   gn_iters         where score and roughness come out level with 3dQwarp's, which
+#                    stops its optimiser well short of the best score
 #   penalty_carry    3dQwarp's running total, which makes new distortion cheaper
 #   lev0_schedule    3dQwarp's level-0 bases and ball (level 0 then matches AFNI's Dice)
 #   ball_constraint  3dQwarp's L2 ball for patches with a side under 15
@@ -1125,6 +1127,7 @@ QWARP_RECIPES: dict[str, dict[str, object]] = {
         "patch_sweep": "afni",
         "gn_stop_rule": "freeze",
         "gn_target": "cost",
+        "gn_iters": 6,
         "lev0_schedule": "afni",
         "ball_constraint": True,
         "penalty_carry": True,
@@ -1404,10 +1407,12 @@ BALL_PARAM_MAX = {"cubic_lite": 0.1141, "cubic": 0.0790, "quintic_lite": 0.1111,
 
 
 # Damping and stop rule of the ``gn_target="cost"`` steps: brake hard when a step is
-# refused (the penalty is a wall, not a slope), and call a patch done when a step gains
+# refused (the penalty is a wall, not a slope), start with the brake half on (a big patch
+# has directions the score hardly feels, and a free step runs off along them where
+# 3dQwarp's optimiser stays put), and call a patch done when a step gains
 # under 1% of what the patch has gained. The stop rule of the other target compares with
 # the whole volume's cost, which one small patch never moves by the 1e-5 it asks for.
-NEWTON_STEPS = {"lam0": 0.01, "lam_up": 10.0, "lam_down": 0.2, "gain_tolerance": 0.01}
+NEWTON_STEPS = {"lam0": 1.0, "lam_up": 10.0, "lam_down": 0.5, "gain_tolerance": 0.01}
 
 # Levels of up to this many patches follow 3dQwarp's order exactly (_afni_waves).
 AFNI_SERIAL_PATCHES = 200

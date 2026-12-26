@@ -8,7 +8,7 @@ BASE = ["-base", "b.nii.gz", "-source", "s.nii.gz", "-prefix", "out"]
 DESTS = {"patch_sweep": "patch_sweep", "gn_stop": "gn_stop_rule", "optimizer": "optimizer", "polish_grad": "polish_grad",
          "lev0": "lev0_schedule", "ball": "ball_constraint", "incor_afni": "incor_afni",
          "weight_afni": "weight_afni", "background_band": "background_band",
-         "gn_target": "gn_target", "penalty_carry": "penalty_carry"}  # fmt: skip
+         "gn_target": "gn_target", "gn_iters": "gn_iters", "penalty_carry": "penalty_carry"}  # fmt: skip
 
 
 def _resolved(args):
