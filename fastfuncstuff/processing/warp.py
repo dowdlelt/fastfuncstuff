@@ -105,9 +105,9 @@ from .weight import (
 )
 
 try:
-    from .gn_triton import gn_normal_eqs_triton, gn_rows_triton
+    from .gn_triton import gn_normal_eqs_triton
 except Exception:  # pragma: no cover - Triton is optional and CUDA-only
-    gn_normal_eqs_triton = gn_rows_triton = None
+    gn_normal_eqs_triton = None
 
 # Set when a fused launch actually fails on this machine (see _gn_accumulate).
 _gn_triton_unavailable = False
@@ -1100,7 +1100,6 @@ def _generate_patch_grid(
 #   gn_target        steps towards the cost 3dQwarp scores, penalty included. Towards the
 #                    patch's own correlation GN stopped short (level 3 image r .714 vs
 #                    AFNI .740) and needed an Adam polish to make up for it
-#   gn_iters         where the final cost levels off with 3dQwarp's
 #   penalty_carry    3dQwarp's running total, which makes new distortion cheaper
 #   lev0_schedule    3dQwarp's level-0 bases and ball (level 0 then matches AFNI's Dice)
 #   ball_constraint  3dQwarp's L2 ball for patches with a side under 15
@@ -1112,7 +1111,6 @@ QWARP_RECIPES: dict[str, dict[str, object]] = {
         "patch_sweep": "afni",
         "gn_stop_rule": "freeze",
         "gn_target": "cost",
-        "gn_iters": 12,
         "lev0_schedule": "afni",
         "ball_constraint": True,
         "penalty_carry": True,
@@ -3119,15 +3117,23 @@ def _improve_warp_batched(
                         global_warp_3ch=global_warp_3ch,
                         base_i=base_i, base_j=base_j, base_k=base_k,
                     )  # fmt: skip
-                sx = (ax_ + base_i).clamp(-0.499, nx - 0.501)
-                sy = (ay_ + base_j).clamp(-0.499, ny - 0.501)
-                sz = (az_ + base_k).clamp(-0.499, nz - 0.501)
-                gall = batched_interp_3ch_packed(source_grad_3ch, sx, sy, sz).permute(1, 0, 2)
+                if _compose_cpu_applies(source, global_warp_3ch, base_i, ax_):
+                    from .numba_kernels import sample_grad_3ch_cpu
+
+                    gall = sample_grad_3ch_cpu(
+                        source_grad_3ch, ax_, ay_, az_, base_i, base_j, base_k
+                    )
+                else:
+                    sx = (ax_ + base_i).clamp(-0.499, nx - 0.501)
+                    sy = (ay_ + base_j).clamp(-0.499, ny - 0.501)
+                    sz = (az_ + base_k).clamp(-0.499, nz - 0.501)
+                    gall = batched_interp_3ch_packed(source_grad_3ch, sx, sy, sz).permute(1, 0, 2)
                 gall = gall[list(active_dims)]
                 warped = w_ * mask_patches
-                if gn_rows_triton is not None and batch_incor.fused(base_patches, warped, omega):
-                    inv, rwres = batch_incor.newton_rows(base_patches, warped, omega)
-                    hmat, grad = gn_rows_triton(gall, hw_active, bt, inv, rwres)
+                if batch_incor.fused(base_patches, warped, omega):
+                    hmat, grad = batch_incor.newton_eqs(
+                        base_patches, warped, omega, gall, hw_active, bt
+                    )
                 else:
                     _, dcdw, w_eff, curv = batch_incor.evaluate_parts(base_patches, warped, omega)
                     root = curv.sqrt().unsqueeze(1)

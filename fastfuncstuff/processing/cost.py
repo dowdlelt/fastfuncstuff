@@ -1056,6 +1056,23 @@ class BatchedIncrementalCorrelation:
         _B = len(patch_slices)
         _device = base.device
 
+        if (
+            base.device.type == "cpu"
+            and base.dtype == warped_source.dtype == weight.dtype == torch.float32
+            and base_patches is not None
+            and source_patches is not None
+            and weight_patches is not None
+        ):
+            from .newton_cpu import moments_cpu
+
+            clips = (self.base_clip, self.source_clip)
+            planes = (v.reshape(v.shape[0], -1) for v in (base, warped_source, weight))
+            whole = moments_cpu(*planes, *clips).sum(0)
+            self._set_fixed(
+                whole - moments_cpu(base_patches, source_patches, weight_patches, *clips)
+            )
+            return
+
         b = base.reshape(-1)
         s = warped_source.reshape(-1)
         w = weight.reshape(-1)
@@ -1140,16 +1157,42 @@ class BatchedIncrementalCorrelation:
         )
 
     def fused(self, *patches: Tensor) -> bool:
-        return self._fixed is not None and _fused(*patches)
+        """Whether :meth:`newton_eqs` has a kernel for these patches."""
+        cpu = all(t.device.type == "cpu" and t.dtype == torch.float32 for t in patches)
+        return self._fixed is not None and (cpu or _fused(*patches))
 
-    def newton_rows(
-        self, base_patches: Tensor, source_patches: Tensor, weight_patches: Tensor
+    def newton_eqs(
+        self,
+        base_patches: Tensor,
+        source_patches: Tensor,
+        weight_patches: Tensor,
+        grad: Tensor,
+        half_widths: Tensor,
+        bt: Tensor,
     ) -> tuple[Tensor, Tensor]:
-        """:meth:`evaluate_parts` folded into what ``gn_triton.gn_rows_triton`` reads. CUDA."""
-        _, stats = self._statistics(base_patches, source_patches, weight_patches)
-        return newton_rows_triton(
-            base_patches, source_patches, weight_patches, stats, self.base_clip, self.source_clip
-        )
+        """Gauss-Newton normal equations ``(hmat, grad)`` of ``-r`` in the parameters, by a
+        fused kernel (CUDA or CPU). ``grad`` is the (D, B, V) source gradient."""
+        patches = (base_patches, source_patches, weight_patches)
+        clips = (self.base_clip, self.source_clip)
+        if base_patches.device.type == "cuda":
+            from .gn_triton import gn_rows_triton
+
+            _, stats = self._statistics(*patches)
+            rows = newton_rows_triton(*patches, stats, *clips)
+            return gn_rows_triton(grad, half_widths, bt, *rows)
+        from .newton_cpu import moments_cpu, newton_eqs_cpu
+
+        m = moments_cpu(*patches, *clips) + self._fixed
+        inv = m[:, 0].clamp(min=1e-10).reciprocal()
+        xbar, ybar = m[:, 1] * inv, m[:, 2] * inv
+        vxx = (m[:, 3] * inv - xbar * xbar).clamp(min=1e-20)
+        vyy = (m[:, 4] * inv - ybar * ybar).clamp(min=1e-20)
+        sd = (vxx * vyy).sqrt()
+        r = (m[:, 5] * inv - xbar * ybar) / sd
+        fz = (r.abs() < 0.9999) / (1.0 - r * r) if self.fisher_z else 1.0
+        a, c = inv / sd * fz, inv / vyy * fz
+        stats = torch.stack([a, c * r, xbar, ybar, c * r.clamp(min=0.1)]).float()
+        return newton_eqs_cpu(*patches, stats, *clips, grad, half_widths, bt)
 
     def evaluate(
         self,
@@ -1193,7 +1236,7 @@ class BatchedIncrementalCorrelation:
                 False,
             )
             return corr
-        if self.fused(base_patches, source_patches, weight_patches):
+        if self._fixed is not None and _fused(base_patches, source_patches, weight_patches):
             corr = self._statistics(base_patches, source_patches, weight_patches)[0]
             return corr.clamp(-0.9999, 0.9999).atanh() if self.fisher_z else corr
         x, nx_ = apply_incor_clip(base_patches, self.base_clip)

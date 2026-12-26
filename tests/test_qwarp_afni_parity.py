@@ -163,56 +163,70 @@ def test_a_wall_ahead_does_not_eat_the_budget():
     assert torch.allclose(p, torch.full_like(p, best), atol=0.01)
 
 
-@pytest.mark.gpu
+DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)]
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("dims", [[0, 1, 2], [1]])
-def test_penalty_step_agrees_on_cpu_and_gpu(dims):
-    if not torch.cuda.is_available():
+def test_fused_penalty_step_matches_the_plain_one(device, dims):
+    if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA kernels")
-    d, n = _squeezed(5), 9
+    d, n = _squeezed(5).double(), 9
     d[:, 0] *= 0.1  # a patch with nothing past the deadband
     basis = build_3d_basis_cubic(n, n, n, CPU)
     ext, db = torch.full((5,), 3.0, dtype=torch.float64), basis_differences(basis, (n, n, n))
     hw = torch.tensor([4.5, 5.5, 6.5])[dims]
-    cpu = penalty_newton(*d, 0.07, ext, db, hw, dims)
-    gpu = penalty_newton(*d.cuda(), 0.07, ext.cuda(), db.cuda(), hw.cuda(), dims)
-    for a, b in zip(cpu, gpu, strict=True):
+    plain = penalty_newton(*d, 0.07, ext, db.double(), hw.double(), dims)  # float64: no kernel
+    d = d.float().to(device)
+    fused = penalty_newton(*d, 0.07, ext.to(device), db.to(device), hw.to(device), dims)
+    for a, b in zip(plain, fused, strict=True):
+        a = a.float()
         torch.testing.assert_close(b.cpu(), a, rtol=1e-4, atol=1e-4 * float(a.abs().max()))
-    assert not gpu[0][0].any()
+    assert not fused[0][0].any()
+    total = compute_penalty_batched(*d, 0.07, ext.to(device))
+    want = compute_penalty_batched(*d.double().cpu(), 0.07, ext)
+    torch.testing.assert_close(total.cpu().double(), want, rtol=1e-5, atol=0)
 
 
-@pytest.mark.gpu
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("clip", [None, (20.0, 90.0), (20.0, 90.0, 15.0, 95.0)])
-def test_score_step_agrees_on_cpu_and_gpu(clip):
-    if not torch.cuda.is_available():
+def test_fused_score_step_matches_the_plain_one(device, clip):
+    if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA kernels")
-    from fastfuncstuff.processing.gn_triton import gn_rows_triton
     from fastfuncstuff.processing.warp import _gn_accumulate
 
     g = torch.Generator().manual_seed(1)
-    b, v = 5, 3000
-    base = (100 * torch.rand(b, v, generator=g)).round()
-    src = (0.6 * base + 50 * torch.rand(b, v, generator=g)).round()
-    w = torch.rand(b, v, generator=g) * (torch.arange(v) > 300)
-    fixed = torch.tensor([1.0, 50, 50, 3400, 3300, 3100], dtype=torch.float64).repeat(b, 1) * 2e4
-    grad3, bt = torch.randn(3, b, v, generator=g), torch.randn(v, 4, generator=g)
+    b, side = 5, 14
+    v = side**3
+    vols = [(100 * torch.rand(30, 30, 30, generator=g)).round() for _ in range(2)]
+    vols[1] = (0.6 * vols[0] + 0.5 * vols[1]).round()
+    vols.append(torch.rand(30, 30, 30, generator=g) * (torch.arange(30) > 5))
+    boxes = [(k, k + side - 1) * 3 for k in range(b)]
+    patches = [
+        torch.stack([x[lo : hi + 1, lo : hi + 1, lo : hi + 1].reshape(-1) for lo, hi, *_ in boxes])
+        for x in vols
+    ]
+    slope3, bt = torch.randn(3, b, v, generator=g), torch.randn(v, 4, generator=g)
     hw = torch.tensor([4.0, 5.0, 6.0]).view(3, 1, 1)
 
-    cpu = BatchedIncrementalCorrelation("pearclp", clip, clip, fisher_z=True)
-    cpu._set_fixed(fixed)
-    _, slope, weight, curv = cpu.evaluate_parts(base, src, w)
-    root = curv.sqrt()[:, None]
-    res = torch.where(weight > 0, slope / (weight.clamp_min(1e-20) * root), 0.0)
-    want = _gn_accumulate(grad3, hw, bt, (1 / root).expand(b, v), weight, res, None, v, None)
+    def made(dtype, dev):
+        c = BatchedIncrementalCorrelation("pearclp", clip, clip, fisher_z=True)
+        whole, part = ([t.to(dev, dtype) for t in x] for x in (vols, patches))
+        c.precompute_fixed_parts(*whole, boxes, part[0], part[2], part[1])
+        return c, part
 
-    gpu = BatchedIncrementalCorrelation("pearclp", clip, clip, fisher_z=True)
-    gpu._set_fixed(fixed.cuda())
-    args = (base.cuda(), src.cuda(), w.cuda())
-    got = gn_rows_triton(grad3.cuda(), hw.cuda(), bt.cuda(), *gpu.newton_rows(*args))
-    torch.testing.assert_close(
-        gpu.evaluate(*args).cpu(), cpu.evaluate(base, src, w), rtol=1e-6, atol=0
-    )
-    for x, y in zip(got, want, strict=True):
-        torch.testing.assert_close(x.cpu(), y, rtol=1e-4, atol=1e-5 * float(y.abs().max()))
+    plain, part = made(torch.float64, CPU)
+    r, grad, weight, curv = plain.evaluate_parts(*part)
+    root = curv.sqrt()[:, None]
+    res = torch.where(weight > 0, grad / (weight.clamp_min(1e-20) * root), 0.0)
+    want = _gn_accumulate(slope3.double(), hw.double(), bt.double(), (1 / root).expand(b, v),
+                          weight, res, None, v, None)  # fmt: skip
+    fused, part = made(torch.float32, device)
+    assert fused.fused(*part)
+    torch.testing.assert_close(fused.evaluate(*part).cpu().double(), r, rtol=1e-6, atol=0)
+    got = fused.newton_eqs(*part, slope3.to(device), hw.to(device), bt.to(device))
+    for x, y in zip(got, (t.double() for t in want), strict=True):
+        torch.testing.assert_close(x.cpu().double(), y, rtol=1e-4, atol=1e-5 * float(y.abs().max()))
 
 
 def test_fir_gaussian_is_afnis():

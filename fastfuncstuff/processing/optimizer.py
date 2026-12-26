@@ -442,13 +442,13 @@ def optimize_warp_params_gauss_newton(
         if freeze:
             capped = (~better) & (lam.view(B) * lam_up >= lam_cap)
             frozen = frozen | (better & small) | capped
-            stop = frozen.all()
+            done = frozen.sum()
         else:
-            stop = ((~better) | small).all()
-        stop, moved = torch.stack([stop, better.any()]).tolist()  # one sync for both
+            done = ((~better) | small).sum()
+        n_done, moved = torch.stack([done, better.any()]).tolist()  # one sync for both
         if on_accept is not None and moved:
             on_accept(better)
-        if stop:
+        if n_done == B:
             break
         # Classic Levenberg feedback, per patch: trust the model more when it
         # worked, less when it did not.

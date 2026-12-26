@@ -1022,7 +1022,7 @@ def parse_args(
         "'default': ffs's tuning -- Dice level with 3dQwarp, fastest, but a rougher "
         "warp (more voxels squeezed or stretched past 2x). 'afni': every 3dQwarp "
         "behaviour ffs reproduces (-patch_sweep afni -lev0 afni -ball -incor_afni "
-        "-weight_afni -background_band 0 -gn_stop freeze -gn_target cost -gn_iters 12 "
+        "-weight_afni -background_band 0 -gn_stop freeze -gn_target cost "
         "-penalty_carry). On 5 NIREP pairs it matches 3dQwarp's Dice (0.619 vs "
         "0.621) and smoothness (log det J sd 0.357 vs 0.363) at about 2x the default's "
         "time (21 s on an RTX 5070 Ti; 3dQwarp takes 25 min to 2 h on a CPU) "
@@ -1034,7 +1034,7 @@ def parse_args(
         default=None,
         metavar="N",
         help="Gauss-Newton iteration ceiling per patch at every level after 0 "
-        f"(experimental) [default: {QwarpConfig().gn_iters}; -qwarp_recipe afni: 12]",
+        f"(experimental) [default: {QwarpConfig().gn_iters}]",
     )
     g_opt.add_argument(
         "-polish_maxlev",
