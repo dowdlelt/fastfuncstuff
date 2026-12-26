@@ -1894,6 +1894,8 @@ def _incor_eval_kernel(
     want_grad,
     out_r,
     out_g,
+    out_w,
+    out_c,
 ):
     B, V = base.shape
     for b in prange(B):  # ty: ignore[not-iterable]
@@ -1958,14 +1960,18 @@ def _incor_eval_kernel(
                 else:
                     a = 0.0
                     bb = 0.0
+            # the curvature of -r in the source values, over the weights (evaluate_parts)
+            out_c[b] = bb if r > 0.1 else 0.1 * a * sd / vyy
             for v in range(V):
                 wv = float(wt[b, v])
                 if wv == 0.0:
                     out_g[b, v] = _F0
+                    out_w[b, v] = _F0
                     continue
                 yv, ns, live = _apply_clip_scalar(float(src[b, v]), s_mode, s0, s1, s2, s3)
                 if not live:
                     out_g[b, v] = _F0
+                    out_w[b, v] = _F0
                     continue
                 xv, nb, _ = _apply_clip_scalar(float(base[b, v]), b_mode, b0, b1, b2, b3)
                 n = nb + ns
@@ -1974,6 +1980,7 @@ def _incor_eval_kernel(
                 elif n == 2:
                     wv *= 1.0 / 3.0
                 out_g[b, v] = wv * (a * (xv - xbar) - bb * (yv - ybar))
+                out_w[b, v] = wv
 
 
 def _unpack_clip(clip: tuple[float, ...] | None) -> tuple[int, float, float, float, float]:
@@ -1998,13 +2005,16 @@ def incor_eval_cpu(
     source_clip: tuple[float, ...] | None,
     fisher_z: bool,
     want_grad: bool,
-) -> tuple[Tensor, Tensor | None]:
-    """Fused CPU ``BatchIncor.evaluate`` / ``evaluate_with_grad`` (zero temp volumes)."""
+) -> tuple[Tensor, Tensor | None, Tensor | None, Tensor | None]:
+    """Fused CPU ``evaluate`` / ``evaluate_parts`` (zero temp volumes); without
+    ``want_grad`` only the first is worked out."""
     B, V = base_patches.shape
     bm, b0, b1, b2, b3 = _unpack_clip(base_clip)
     sm, s0, s1, s2, s3 = _unpack_clip(source_clip)
     out_r = np.empty(B, dtype=np.float64)
-    out_g = np.empty((B, V), dtype=np.float32) if want_grad else np.empty((1, 1), dtype=np.float32)
+    shape = (B, V) if want_grad else (1, 1)
+    out_g, out_w = np.empty(shape, dtype=np.float32), np.empty(shape, dtype=np.float32)
+    out_c = np.empty(B, dtype=np.float32)
     _with_threads(
         _incor_eval_kernel,
         base_patches.detach().contiguous().numpy(),
@@ -2030,8 +2040,12 @@ def incor_eval_cpu(
         want_grad,
         out_r,
         out_g,
+        out_w,
+        out_c,
     )
-    return torch.from_numpy(out_r), (torch.from_numpy(out_g) if want_grad else None)
+    if not want_grad:
+        return torch.from_numpy(out_r), None, None, None
+    return tuple(torch.from_numpy(o) for o in (out_r, out_g, out_w, out_c))  # type: ignore
 
 
 @njit(cache=True)

@@ -94,7 +94,7 @@ from .penalty import (
     compute_hexahedron_energy,
     compute_penalty_batched,
     hexahedron_penalty_energy,
-    penalty_curvature,
+    penalty_newton,
     penalty_value_and_grad,
 )
 from .weight import (
@@ -3077,7 +3077,7 @@ def _improve_warp_batched(
                 sz = (az_ + base_k).clamp(-0.499, nz - 0.501)
                 gall = batched_interp_3ch_packed(source_grad_3ch, sx, sy, sz).permute(1, 0, 2)
                 gall = gall[list(active_dims)]
-                dcdw, w_eff, curv = batch_incor.evaluate_for_newton(
+                _, dcdw, w_eff, curv = batch_incor.evaluate_parts(
                     base_patches, w_ * mask_patches, weight_patches * mask_patches
                 )
                 root = curv.sqrt().unsqueeze(1)
@@ -3087,27 +3087,16 @@ def _improve_warp_batched(
                     gn_normal_eqs_voxel_chunk(B, _V, n_active, device), gn_columns,
                 )  # fmt: skip
             if use_penalty and pen_fac > 0:
-                _, pgrad = penalty_value_and_grad(
-                    ax_.reshape(B, nzh, nyh, nxh),
-                    ay_.reshape(B, nzh, nyh, nxh),
-                    az_.reshape(B, nzh, nyh, nxh),
-                    pen_fac,
-                    external_pen,
-                )
+                shape = (B, nzh, nyh, nxh)
+                # Without the curvature the first steps run far into the penalty and are
+                # refused: at the finest levels five of eight went that way.
+                pgrad, pcurv = penalty_newton(
+                    ax_.reshape(shape), ay_.reshape(shape), az_.reshape(shape),
+                    pen_fac, external_pen, dbasis, hw_active.reshape(-1), list(active_dims),
+                )  # fmt: skip
                 gp = torch.matmul(pgrad.reshape(3, B, -1)[list(active_dims)], bt) * hw_active
                 grad = grad - gp.permute(1, 0, 2).reshape(B, n_active)
-                # Without it the first steps run far into the penalty and are refused:
-                # at the finest levels five of eight went that way.
-                hmat = hmat + penalty_curvature(
-                    ax_.reshape(B, nzh, nyh, nxh),
-                    ay_.reshape(B, nzh, nyh, nxh),
-                    az_.reshape(B, nzh, nyh, nxh),
-                    pen_fac,
-                    external_pen,
-                    dbasis,
-                    hw_active.reshape(-1),
-                    list(active_dims),
-                )
+                hmat = hmat + pcurv
             return hmat, grad
 
         def gn_normal_eqs(active_params: Tensor) -> tuple[Tensor, Tensor]:

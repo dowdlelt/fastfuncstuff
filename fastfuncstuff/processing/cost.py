@@ -1131,7 +1131,7 @@ class BatchedIncrementalCorrelation:
         ):
             from .numba_kernels import incor_eval_cpu
 
-            corr, _ = incor_eval_cpu(
+            corr, _, _, _ = incor_eval_cpu(
                 base_patches,
                 source_patches,
                 weight_patches,
@@ -1177,9 +1177,23 @@ class BatchedIncrementalCorrelation:
         source_patches: Tensor,
         weight_patches: Tensor,
     ) -> tuple[Tensor, Tensor]:
-        """:meth:`evaluate` and its derivative with respect to ``source_patches``,
-        ``(B,)`` and ``(B, V)``, in closed form -- for the hybrid polish, where
+        """:meth:`evaluate` and its derivative: the first two of :meth:`evaluate_parts`."""
+        return self.evaluate_parts(base_patches, source_patches, weight_patches)[:2]
+
+    def evaluate_parts(
+        self,
+        base_patches: Tensor,
+        source_patches: Tensor,
+        weight_patches: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """:meth:`evaluate`, its derivative with respect to ``source_patches``, and what a
+        Gauss-Newton step on it needs, ``(r, grad, weight, curv)``, in closed form:
         autograd through these thirty-odd small passes was a large share of a step.
+
+        To Gauss-Newton order the curvature of ``-r`` in the source values is ``curv *
+        diag(weight)``: ``weight`` (B, V) the voxel weights after clipping, zero where the
+        clip replaced the value, and ``curv`` (B,) positive. The mean and spread are the
+        whole volume's, as in the cost, not the patch's own.
 
         With ``r = vxy / sqrt(vxx vyy)`` over the weighted sums,
         ``dr/dy_v = w_v / sw * ((x_v - xbar) / sqrt(vxx vyy) - r (y_v - ybar) / vyy)``;
@@ -1194,7 +1208,7 @@ class BatchedIncrementalCorrelation:
         ):
             from .numba_kernels import incor_eval_cpu
 
-            r, grad = incor_eval_cpu(
+            r, grad, w_live, b = incor_eval_cpu(
                 base_patches,
                 source_patches,
                 weight_patches,
@@ -1209,8 +1223,8 @@ class BatchedIncrementalCorrelation:
                 self.fisher_z,
                 True,
             )
-            assert grad is not None
-            return r, grad
+            assert grad is not None and w_live is not None and b is not None
+            return r, grad, w_live, b
         x, nx_ = apply_incor_clip(base_patches, self.base_clip)
         y, ny_ = apply_incor_clip(source_patches, self.source_clip)
         w = _clip_weight(weight_patches, nx_, ny_)
@@ -1244,49 +1258,9 @@ class BatchedIncrementalCorrelation:
             fz = torch.where(inside, 1.0 / (1.0 - r * r), torch.zeros_like(r))
             a, b = a * fz, b * fz
             r = r.clamp(-0.9999, 0.9999).atanh()
+        curv = torch.where(r > 0.1, b, a * 0.1 * sd / vyy).to(w.dtype)
         a, b, xbar, ybar = (t.to(w.dtype)[:, None] for t in (a, b, xbar, ybar))
         grad = w * (a * (x - xbar) - b * (y - ybar))
         if live is not None:
-            grad = grad * live
-        return r, grad
-
-    def evaluate_for_newton(
-        self,
-        base_patches: Tensor,
-        source_patches: Tensor,
-        weight_patches: Tensor,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """What a Gauss-Newton step on *this* cost needs: ``(grad, weight, curv)``.
-
-        ``grad`` (B, V) is :meth:`evaluate_with_grad`'s derivative; the curvature of
-        ``-r`` in the source values is, to Gauss-Newton order, ``curv * diag(weight)``
-        with ``weight`` (B, V) the voxel weights after clipping (zero where the clip
-        replaced the value) and ``curv`` (B,) positive. The mean and spread are the
-        whole volume's, as in the cost, not the patch's own.
-        """
-        _, grad = self.evaluate_with_grad(base_patches, source_patches, weight_patches)
-        x, nx_ = apply_incor_clip(base_patches, self.base_clip)
-        y, ny_ = apply_incor_clip(source_patches, self.source_clip)
-        w = _clip_weight(weight_patches, nx_, ny_)
-        sw = (self._sw_fixed + w.sum(dim=1, dtype=self._sw_fixed.dtype)).clamp(min=1e-10)
-        xbar = (self._swx_fixed + (w * x).sum(dim=1, dtype=self._sw_fixed.dtype)) / sw
-        ybar = (self._swy_fixed + (w * y).sum(dim=1, dtype=self._sw_fixed.dtype)) / sw
-        vxx = (
-            (self._swxx_fixed + (w * x * x).sum(dim=1, dtype=self._sw_fixed.dtype)) / sw - xbar**2
-        ).clamp(min=1e-20)
-        vyy = (
-            (self._swyy_fixed + (w * y * y).sum(dim=1, dtype=self._sw_fixed.dtype)) / sw - ybar**2
-        ).clamp(min=1e-20)
-        r = (
-            (self._swxy_fixed + (w * x * y).sum(dim=1, dtype=self._sw_fixed.dtype)) / sw
-            - xbar * ybar
-        ) / (vxx * vyy).sqrt()
-        curv = r.abs().clamp(min=0.1) / (sw * vyy)
-        if self.fisher_z:
-            curv = curv / (1.0 - r.clamp(-0.9999, 0.9999) ** 2)
-        if ny_ is not None:
-            w = w * (ny_ == 0)
-        elif self.source_clip:
-            lo, hi = self.source_clip[0], self.source_clip[1]
-            w = w * ((source_patches >= lo) & (source_patches <= hi))
-        return grad, w, curv.to(w.dtype)
+            grad, w = grad * live, w * live
+        return r, grad, w, curv

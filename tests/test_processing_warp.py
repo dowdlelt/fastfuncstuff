@@ -243,7 +243,7 @@ class TestRegistrationBlur:
 
         seen = []
 
-        def fake_gaussian(vol, sigma):
+        def fake_gaussian(vol, sigma, afni=False):
             seen.append(sigma)
             return vol + 1
 
@@ -1858,7 +1858,7 @@ def test_ball_applies_on_afni_patch_widths(basis, widths, expected):
     "schedule,expected",
     [
         ("ffs", [(12, None), (24, None), (30, None)]),
-        ("afni", [(12, None), (24, 0.0790), (30, 0.1111), (81, 0.0611)]),
+        ("afni", [(3, None), (12, None), (24, 0.0790), (30, 0.1111), (81, 0.0611)]),
     ],
 )
 def test_level0_schedule_bases_and_bounds(monkeypatch, schedule, expected):
