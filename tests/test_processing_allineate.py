@@ -2606,25 +2606,6 @@ def test_inverse_rescue_keeps_distinct_correlation_leaders():
     assert score == 7
 
 
-def test_batch_is_free_respects_cpu_routed_non_linear_interp(monkeypatch):
-    import fastfuncstuff.processing.allineate as al
-
-    assert al._batch_is_free(torch.device("cpu"), "linear") is False
-    assert al._batch_is_free(torch.device("cpu"), "cubic") is False
-
-    fake_mps = torch.device("mps")
-    monkeypatch.setattr(
-        al,
-        "cpu_if_mps",
-        lambda dev, op: (
-            torch.device("cpu") if dev.type == "mps" and op == "separable_resample" else dev
-        ),
-    )
-    assert al._batch_is_free(fake_mps, "linear") is True
-    assert al._batch_is_free(fake_mps, "cubic") is False
-    assert al._batch_is_free(fake_mps, "wsinc5") is False
-
-
 def test_onepass_uses_cobyqa_by_default_and_honours_explicit_optimizer(monkeypatch):
     import fastfuncstuff.processing.allineate as al
 

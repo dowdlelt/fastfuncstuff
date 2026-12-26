@@ -950,29 +950,26 @@ _MAX_COARSE_ROT_SAMPLES = 19
 # The CPU pays for every seed (59k seeds x 35k points was 31 s of a 110 s EPI -> T1
 # run), so it gets a coarser rotation lattice: 7 per axis is ~9k seeds, still two
 # orders above AFNI's 2-per-axis grid plus ~50 random starts. An explicit
-# -coarse_n_rot is honoured as given.
+# -coarse_n_rot is honoured as given. Metal follows the CPU: see _batch_is_free.
 _CPU_MAX_COARSE_ROT_SAMPLES = 7
-# CMA-ES population on the CPU. 19 is free on a GPU; on the CPU a generation costs
+# CMA-ES population on the CPU. 19 is free on CUDA; on the CPU a generation costs
 # lambda x trials evaluations. On an EPI -> T1 pair 8 took the run 131 -> 97 s with
 # the benchmark judges unchanged (19 and 10 measured alongside).
 _CPU_CMA_LAM = 8
 
 
-def _batch_is_free(device: torch.device, interp: str = "linear") -> bool:
+def _batch_is_free(device: torch.device) -> bool:
     """Whether scoring many candidates in one call costs about what one does.
 
-    True on a GPU, where the refinement is launch-bound (B=1 and B=64 take the same
+    True on CUDA, where the refinement is launch-bound (B=1 and B=64 take the same
     wall time) -- the premise of the CMA-ES population, the coarse seed counts and
     the match-point floor. False on the CPU, where every candidate is paid for
     point by point: one candidate over 629k points is ~15 ms at any batch size.
-    Also False when a non-linear kernel routes ``separable_resample`` onto the CPU
-    (e.g. MPS), where inflating the batch dimension just multiplies CPU work.
+    False on Metal too, so a Mac runs one search whichever device it picks. The bigger
+    one bought nothing there: five pairs from seven starts up to 18 degrees and 17 mm
+    away all came back to the same fit with either, and it took up to 1.4 times as long.
     """
-    if device.type == "cpu":
-        return False
-    if interp != "linear" and cpu_if_mps(device, "separable_resample").type == "cpu":
-        return False
-    return True
+    return device.type == "cuda"
 
 
 def _build_sample_set(
@@ -1874,11 +1871,7 @@ def _coarse_search_joint(
         n_r = config.coarse_n_rot
     else:
         span = float(bounds[3, 1] - bounds[3, 0])
-        cap = (
-            _MAX_COARSE_ROT_SAMPLES
-            if _batch_is_free(device, ctx_c.interp)
-            else _CPU_MAX_COARSE_ROT_SAMPLES
-        )
+        cap = _MAX_COARSE_ROT_SAMPLES if _batch_is_free(device) else _CPU_MAX_COARSE_ROT_SAMPLES
         n_r = int(min(cap, max(3, round(span / max(config.coarse_step, 0.5)) + 1)))
     tax = [_axis(bounds[a, 0], bounds[a, 1], n_t) for a in range(3)]
     rax = [_axis(bounds[3 + a, 0], bounds[3 + a, 1], n_r) for a in range(3)]
@@ -2726,7 +2719,7 @@ def _refine_cmaes_batched(
         (params_phys, costs): (T, 12) refined params and (T,) best costs.
     """
     p2m_b = _p2m_fns()[1]
-    batch_free = _batch_is_free(device, config.interp)
+    batch_free = _batch_is_free(device)
     device, batched_cost_fn = _state_on_cpu(device, batched_cost_fn)
 
     free_mask = _get_free_mask(config.dof)
