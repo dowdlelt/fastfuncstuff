@@ -136,7 +136,7 @@ def _apply_config(cfg_obj: Any, backend: str, config: dict[str, Any]) -> None:
             setattr(cfg_obj, spec.param(key).config_attr, value)
 
 
-def _run_qwarp(base, source, config, recipe, device):
+def _run_qwarp(base, source, config, recipe, device, voxdims=None):
     from .warp import QwarpConfig, qwarp
 
     cfg = QwarpConfig(verb=0, optimizer=QWARP_TUNE_OPTIMIZER)
@@ -161,19 +161,19 @@ class _QwarpLevel:
         return dict(self._rec)
 
 
-def _run_formwarp(base, source, config, recipe, device):
+def _run_formwarp(base, source, config, recipe, device, voxdims=None):
     from .formwarp import SynConfig, formwarp
 
     cfg = SynConfig(verb=0)
     if recipe is not None:
         cfg.metric = _syn_metric(recipe.warp_metric or recipe.optimize)
     _apply_config(cfg, "formwarp", config)
-    res = formwarp(base, source, config=cfg, device=device)
+    res = formwarp(base, source, config=cfg, device=device, spacing=voxdims)
     return res.warped, res.fwd, res.levels
 
 
 def _run_optiwarp(force: str):
-    def run(base, source, config, recipe, device):
+    def run(base, source, config, recipe, device, voxdims=None):
         from .optiwarp import OptiwarpConfig, optiwarp
 
         cfg = OptiwarpConfig(verb=0, force=force)
@@ -800,7 +800,7 @@ def run_trial(
     t0 = time.time()
     try:
         warped, field, levels = DRIVERS[backend](
-            referee.base, source, engine_config, recipe, referee.device
+            referee.base, source, engine_config, recipe, referee.device, referee.voxdims
         )
         moving_labels = None
         seg = volumes.source_labels(pair)
@@ -875,7 +875,12 @@ def run_group_trial(
         t0 = time.time()
         try:
             warped, field, lv = DRIVERS[backend](
-                referee.base, volumes.source(pair), engine_config, recipe, referee.device
+                referee.base,
+                volumes.source(pair),
+                engine_config,
+                recipe,
+                referee.device,
+                referee.voxdims,
             )
             seg = volumes.source_labels(pair)
             if seg is not None and field is not None:
@@ -1872,6 +1877,7 @@ def group_diagnostics(
                 config_in_voxel_units(backend, config, referee.voxdims),
                 recipe,
                 referee.device,
+                referee.voxdims,
             )
             fit_seconds = time.time() - t0
             if cache_dir is not None:

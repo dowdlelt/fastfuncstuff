@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 import torch
+from scipy import ndimage
 
 from fastfuncstuff.processing import cost, formwarp, optiwarp
 from fastfuncstuff.processing import volume_cpu as vc
@@ -39,6 +40,37 @@ def test_smoothing_is_three_single_axis_passes(shape, sigma, dtype):
             kernel = cost._make_kernel_1d("gauss", s, bank.device)
             want = cost._conv1d_along_axis(want, kernel, axis, 2)
     assert torch.equal(cost._separable_smooth_3d(bank, sigma), want)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("shape", SHAPES)
+def test_ants_blurs_are_three_single_axis_passes(shape, dtype, torch_only):
+    a, *field = _volumes(shape, 4, dtype)
+    got = [*formwarp._smooth_field(*field, 1.7, "discrete")]
+    want = [*torch_only(formwarp._smooth_field, *field, 1.7, "discrete")]
+    got.append(formwarp._smooth_image(a, 2.0, "recursive"))
+    want.append(torch_only(formwarp._smooth_image, a, 2.0, "recursive"))
+    for g, w in zip(got, want, strict=True):
+        assert torch.equal(g, w)
+
+
+@pytest.mark.parametrize("out", [(12, 9, 50), (46, 62, 74), (23, 1, 3), (1, 5, 1)])
+def test_moving_to_a_level_grid_is_a_trilinear_sample(out, torch_only):
+    """On finer and coarser grids, single-voxel axes and points past the ends."""
+    vols = tuple(_volumes((23, 31, 37), 2, torch.float64))
+    step = (1.5, 0.5, 0.75)
+    at = [
+        ((n - 1) / 2 + (np.arange(m) - (m - 1) / 2) * s).clip(0, n - 1)
+        for n, m, s in zip(vols[0].shape, out, step, strict=True)
+    ]
+    grid = np.stack(np.meshgrid(*at, indexing="ij"))
+    for got in (
+        formwarp._itk_sample(vols, out, step),
+        torch_only(formwarp._itk_sample, vols, out, step),
+    ):
+        for g, v in zip(got, vols, strict=True):
+            want = ndimage.map_coordinates(v.numpy(), grid, order=1, mode="nearest")
+            np.testing.assert_allclose(g.numpy(), want, atol=1e-12)
 
 
 def test_smoothing_gradient():

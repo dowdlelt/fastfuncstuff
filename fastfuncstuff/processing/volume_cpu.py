@@ -148,6 +148,44 @@ def smooth3d_cpu(volume: np.ndarray, kernels, out: np.ndarray | None = None) -> 
     return out
 
 
+# --- Resampling between grids that line up -------------------------------------------------
+
+
+@njit
+def _linear_slice(v, at, share, k, out):
+    """Slice ``k`` of the output: four rows of ``v`` make one, read twice a voxel."""
+    (az, ay, ax), (sz, sy, sx) = at, share
+    nz, ny, nx = v.shape
+    row = np.empty(nx, np.float64)
+    z0, z1, w = az[k], min(az[k] + 1, nz - 1), sz[k]
+    for j in range(ay.size):
+        y0, y1, u = ay[j], min(ay[j] + 1, ny - 1), sy[j]
+        a, b, c, d = v[z0, y0], v[z0, y1], v[z1, y0], v[z1, y1]
+        wa, wb, wc, wd = (1 - w) * (1 - u), (1 - w) * u, w * (1 - u), w * u
+        for i in range(nx):
+            row[i] = wa * a[i] + wb * b[i] + wc * c[i] + wd * d[i]
+        for i in range(ax.size):
+            q = ax[i]
+            out[j, i] = row[q] + sx[i] * (row[min(q + 1, nx - 1)] - row[q])
+
+
+@njit(parallel=True)
+def _linear_slices(v, at, share, out):
+    for k in prange(out.shape[0]):  # ty: ignore[not-iterable]  # numba prange
+        _linear_slice(v, at, share, k, out[k])
+
+
+def resample_linear_cpu(volume: np.ndarray, points) -> np.ndarray:
+    """``volume`` (z, y, x) read linearly at every combination of three axes of ``points``
+    (in voxels), its edge values repeated."""
+    points = [np.clip(p, 0.0, n - 1.0) for p, n in zip(points, volume.shape, strict=True)]
+    at = tuple(p.astype(np.int64) for p in points)
+    share = tuple(p - a for p, a in zip(points, at, strict=True))
+    out = np.empty(tuple(a.size for a in at), volume.dtype)
+    _with_threads(_linear_slices, volume, at, share, out)
+    return out
+
+
 # --- Gradient and step size ---------------------------------------------------------------
 
 

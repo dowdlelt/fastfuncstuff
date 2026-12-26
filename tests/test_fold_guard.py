@@ -207,7 +207,7 @@ class TestLevelStats:
         s = LevelStats(
             iters_run=10, best_iter=0, n_iter_cap=10, early_stopped=False, fold_fallback=True
         )
-        assert "NO LEGAL ITERATE" in s.describe()
+        assert "FOLDED" in s.describe()
 
 
 class TestConvergenceReport:

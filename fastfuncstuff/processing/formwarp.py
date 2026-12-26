@@ -41,14 +41,17 @@ differentiable form. See ``../fmri_wiki/concepts/SyN.md``.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
 from fastfuncstuff.memory import plan_nonlinear_memory
+from fastfuncstuff.units import voxel_scale
 from fastfuncstuff.utils import _prefers_cuda_batching
 
 try:
@@ -56,6 +59,14 @@ try:
 except ImportError:  # pragma: no cover - tqdm is a hard dep in practice
     _tqdm = None
 
+from .ants_metrics import (
+    ANTS_METRICS,
+    ants_intensities,
+    ants_update,
+    combine_updates,
+    rest_at_zero,
+)
+from .bspline_field import BSplineFieldSmoother, mesh_for_knots
 from .cost import (
     LocalCorrelationCPU,
     _fused_on_cpu,
@@ -81,6 +92,7 @@ _EPS = 1e-6
 
 # A displacement field as a (xd, yd, zd) triple, each (nz, ny, nx) in voxel units.
 Field = tuple[Tensor, Tensor, Tensor]
+Knots = float | tuple[int, int, int]
 
 # Bit flags shared with the qwarp engine's warp_flags (no-displacement per axis).
 NO_X_DISP = 1
@@ -100,6 +112,10 @@ def _all_metrics() -> tuple[str, ...]:
 
 
 METRICS = _all_metrics()
+
+# mi and demons exist only as ANTs' update fields, so only SyN can run them; METRICS is
+# shared with the optical-flow engine, which needs a differentiable cost.
+SYN_METRICS = tuple(dict.fromkeys((*METRICS, *ANTS_METRICS)))
 
 
 # The fold guard's own target: the flow/SyN solvers damp an update wherever the
@@ -132,6 +148,24 @@ class SynConfig:
 
     cc_radius: int = 4
     """Neighborhood half-width (voxels) for the CC metric; window is (2r+1)^3."""
+
+    mi_bins: int = 32
+    """Histogram bins for the 'mi' metric: the last number of ANTs' MI[f,m,1,32]."""
+
+    axis_weight: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    """How much of the metric's force along x, y, z is kept (ANTs -g 1x1x0). Applied before
+    the update is smoothed and scaled, so 0.5 is not half the motion: it is half the pull
+    against the other axes. The warp_flags switch an axis off altogether."""
+
+    metric_weight: float = 1.0
+    """Weight of the main pair when there are further :class:`SynChannel` pairs."""
+
+    winsorize: tuple[float, float] = (0.0, 1.0)
+    """Quantiles both images are clipped at before the metric sees them (ANTs -w; (0, 1)
+    clips nothing). The written image is not clipped."""
+
+    histogram_match: bool = False
+    """Match the moving image's histogram to the fixed one's for the metric (ANTs -u 1)."""
 
     lpa_sigma: float = 4.0
     """Neighborhood size (voxels) for the lpa/lpc metrics (Gaussian sigma or box radius)."""
@@ -167,6 +201,16 @@ class SynConfig:
     (LNCC 0.374 against 0.549): it re-smooths the *accumulated* field on every
     iteration, so the warp decays as fast as it is built. If it is useful at all it will
     be at one level, which is what the per-level form is for."""
+
+    update_knots: Knots = 0.0
+    """Smooth the update field with a B-spline lattice instead, as ANTs' BSplineSyN[,26]:
+    the knot distance at the first level in voxels, or the spans per axis (x, y, z) there.
+    Halved (doubled) at every level. 0 = the Gaussian of :attr:`update_var`."""
+
+    total_knots: Knots = 0.0
+    """The same for the accumulated field, in place of :attr:`total_var`."""
+
+    spline_order: int = 3
 
     shrink_factors: tuple[int, ...] = (8, 4, 2, 1)
     """Per-level isotropic downsample factor (ANTs -f). Coarse-to-fine."""
@@ -338,14 +382,14 @@ class SynConfig:
     """
 
     metric_gradient: str = "auto"
-    """How the update field is computed: 'exact', 'local', or 'auto' (local for cc,
-    exact for every other metric).
+    """How the update field is computed: 'exact', 'local', or 'auto' (local for the metrics
+    ANTs has -- cc, mi, mse, demons -- and exact for every other).
 
     'exact' is the autograd gradient of the windowed-CC cost: every voxel collects a
     term from each of the (2r+1)^3 windows that contain it. 'local' is what ANTs'
     ``antsRegistration`` does (ITK ``ANTSNeighborhoodCorrelationImageToImageMetricv4``):
     only the window centred on the voxel, times the central-difference gradient of the
-    warped image. Only the 'cc' metric has a 'local' form.
+    warped image. ``ants_metrics.py`` has the same for ANTs' other metrics.
 
     The difference matters because the update is normalised by its maximum. Measured on
     NIREP na16 -> na09 at identity, the exact gradient peaks outside the brain, at
@@ -391,6 +435,12 @@ class SynConfig:
     displaced points (zero outside). Interpolating the shrunk image instead matches ANTs
     at identity and drifts from it as soon as the points move (measured: 9% larger
     displacement after three level-1 iterations)."""
+
+    image_kernel: str = "recursive"
+    """Blur of the images before each level: 'recursive' is ITK's
+    ``SmoothingRecursiveGaussianImageFilter``, a fourth-order recursion that only comes
+    close to a Gaussian (0.2% rms); 'sampled' is a truncated sampled Gaussian, nearer the
+    true one. The difference is visible in the warp: 0.08 mm on a NIREP pair at 2 mm."""
 
     field_kernel: str = "discrete"
     """Kernel for the update/total field smoothing: 'sampled' (a sampled Gaussian of
@@ -440,12 +490,42 @@ LEGACY_SYN: dict = {
     "pin_boundary": False,
     "convergence_rule": "window",
     "pyramid": "corners",
+    "image_kernel": "sampled",
     "field_kernel": "sampled",
     "restore_best": True,
 }
 """The engine before ANTs parity (2026-11-26), as :class:`SynConfig` overrides --
 ``replace(SynConfig(), **LEGACY_SYN)``, or ``ffs_formwarp -style legacy``. For callers
 whose settings were chosen against it (autoproc's nonlinear steps)."""
+
+
+_LOCAL_METRICS = ("cc", *ANTS_METRICS)
+
+
+def _uses_local_gradient(config: SynConfig) -> bool:
+    return config.metric_gradient == "local" or (
+        config.metric_gradient == "auto" and config.metric in _LOCAL_METRICS
+    )
+
+
+@dataclass
+class SynChannel:
+    """A further image pair driving the same warp, as another ``-m`` does for ANTs."""
+
+    fixed: Tensor
+    """(nz, ny, nx) on the base grid."""
+
+    moving: Tensor
+    """(nz, ny, nx) on the base grid, aligned with the main moving image."""
+
+    metric: str = "cc"
+    """'cc', 'mi', 'mse' or 'demons'."""
+
+    weight: float = 1.0
+    """Share of the force, against :attr:`SynConfig.metric_weight` and the other channels."""
+
+    cc_radius: int = 4
+    mi_bins: int = 32
 
 
 # ---------------------------------------------------------------------------
@@ -476,6 +556,14 @@ def _warp_diff(
         from .numba_kernels import WarpLinearCPU
 
         return WarpLinearCPU.apply(source, xd, yd, zd)
+    if (
+        source.device.type == "mps"
+        and source.dtype == torch.float32
+        and not (torch.is_grad_enabled() and any(t.requires_grad for t in (source, xd, yd, zd)))
+    ):
+        from ..metal_kernels import warp_image_metal
+
+        return warp_image_metal(source, (xd, yd, zd), replicate=True)
     nz, ny, nx = source.shape
     device = source.device
     dtype = source.dtype
@@ -532,19 +620,87 @@ def _local_cc_cost(a: Tensor, b: Tensor, radius: int, weight: Tensor) -> Tensor:
 _LOCAL_CC_EPS = 2.220446049250313e-16
 
 
-def _central_diff_zero_edge(vol: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-    """(gx, gy, gz) central differences with a zero derivative on the outer faces, as
-    ITK's ``CentralDifferenceImageFunction`` returns for an out-of-bounds neighbour."""
+def _itk_gradient(vol: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """(gx, gy, gz) as ITK's metrics take them at a voxel centre.
+
+    ``CentralDifferenceImageFunction::Evaluate`` interpolates half a voxel to either side
+    and gives up (zero) when a side is outside the image, whose extent is
+    ``[-0.5, n - 0.5)``: closed below, open above. So the first face has half its one-sided
+    difference and the last face has nothing. The faces themselves never move, but the
+    smoothing carries that force inwards, and on a coarse grid it is worth 3% of the cost
+    within a few steps."""
     gz = torch.zeros_like(vol)
     gy = torch.zeros_like(vol)
     gx = torch.zeros_like(vol)
-    if vol.shape[0] > 2:
+    if vol.shape[0] > 1:
         gz[1:-1] = 0.5 * (vol[2:] - vol[:-2])
-    if vol.shape[1] > 2:
+        gz[0] = 0.5 * (vol[1] - vol[0])
+    if vol.shape[1] > 1:
         gy[:, 1:-1] = 0.5 * (vol[:, 2:] - vol[:, :-2])
-    if vol.shape[2] > 2:
+        gy[:, 0] = 0.5 * (vol[:, 1] - vol[:, 0])
+    if vol.shape[2] > 1:
         gx[..., 1:-1] = 0.5 * (vol[..., 2:] - vol[..., :-2])
+        gx[..., 0] = 0.5 * (vol[..., 1] - vol[..., 0])
     return gx, gy, gz
+
+
+def _tilt(axes: np.ndarray | None, sizes: Sequence[float] | None) -> np.ndarray | None:
+    """ITK's view of a tilted grid: ``Q[d, i]``, how many "voxels" along scanner axis ``d``
+    one voxel along ``i`` is, or None where that is one for one.
+
+    ``axes`` has the voxel axes as columns in scanner space. ITK measures a vector by its
+    scanner components, each over the voxel size of the grid axis *of the same number*. For
+    a tilted scan with uneven voxels that is no length anyone would choose, and for a
+    sagittal one it divides by the wrong axis's size; ANTs' step and its inversion follow it."""
+    if axes is None:
+        return None
+    s = np.asarray(sizes if sizes is not None else (1.0, 1.0, 1.0), dtype=np.float64)
+    q = np.asarray(axes, dtype=np.float64) * s[None, :] / s[:, None]
+    a = np.abs(q)
+    whole = np.abs(a - np.round(a)).max() < 1e-5 and (np.round(a).sum(0) == 1).all()
+    return None if whole and (np.round(a).sum(1) == 1).all() else q
+
+
+def _tilted_gradient(vol: Tensor, tilt: np.ndarray) -> Field:
+    """:func:`_itk_gradient` of a tilted grid. ITK steps half a voxel along the *scanner's*
+    axes and interpolates there, so its gradient is not ours turned: it is a little smoother.
+    Returned along the voxel axes, on the same scale."""
+    step = 0.5 * np.linalg.inv(tilt)
+    if vol.device.type == "cpu" and not torch.compiler.is_compiling():
+        from .numba_kernels import tilted_gradient_cpu
+
+        return tilted_gradient_cpu(vol, step, tilt.T)
+    if vol.device.type == "mps" and vol.dtype == torch.float32:
+        from ..metal_kernels import tilted_gradient_metal
+
+        return tilted_gradient_metal(vol, step, tilt.T)
+    nz, ny, nx = vol.shape
+    zz, yy, xx = torch.meshgrid(
+        *(torch.arange(n, dtype=vol.dtype, device=vol.device) for n in vol.shape), indexing="ij"
+    )
+    out = [torch.zeros_like(vol) for _ in range(3)]
+    for d in range(3):
+        sides, inside = [], torch.ones_like(vol, dtype=torch.bool)
+        for sign in (1.0, -1.0):
+            at = [g + sign * float(o) for g, o in zip((xx, yy, zz), step[:, d], strict=True)]
+            for p, n in zip(at, (nx, ny, nz), strict=True):
+                inside &= (p >= -0.5 - _FACE) & (p < n - 0.5 - _FACE)
+            grid = torch.stack(
+                [2 * p / max(n - 1, 1) - 1 for p, n in zip(at, (nx, ny, nz), strict=True)], -1
+            )
+            sides.append(
+                F.grid_sample(
+                    vol[None, None], grid[None], padding_mode="border", align_corners=True
+                )
+            )
+        diff = (sides[0] - sides[1])[0, 0] * inside
+        for i in range(3):
+            out[i] += float(tilt[d, i]) * diff
+    return out[0], out[1], out[2]
+
+
+# A step that ends exactly on a face is a coin toss of rounding in ITK; ours is always the same.
+_FACE = 1e-6
 
 
 def _box_sum_3d_separable(stack: Tensor, radius: int) -> Tensor:
@@ -579,6 +735,8 @@ def _local_cc_update(
     weight: Tensor,
     radius: int,
     n_box: Tensor | None = None,
+    tilt: np.ndarray | None = None,
+    scratch: dict | None = None,
 ) -> tuple[Tensor, Field, Field]:
     """ANTs' neighbourhood-CC value and its centre-window update fields for both halves.
 
@@ -588,11 +746,35 @@ def _local_cc_update(
     with the roles swapped -- the derivative of the voxel's own window, ignoring the
     other windows it belongs to. Returns ``(cost, u_fixed, u_moving)``, cost = -mean r^2
     over weighted voxels, a degenerate (flat) window counting as r^2 = 1 like ANTs.
+
+    The images are on [0, 1] (:func:`ants_metrics.ants_intensities`) with their background at
+    exactly 0 (:func:`ants_metrics.rest_at_zero`), because "flat" is an absolute variance and
+    the blurred background sits right at it: a threshold that followed the images' own
+    maximum moved with every step and cost 0.03 mm.
+
+    ``tilt`` (:func:`_tilt`) takes the gradients ITK's way on a tilted grid. ``scratch``: one
+    dict for a run of calls lets the CPU keep its working memory.
     """
+
+    def tilted(out: tuple[Tensor, Field, Field]) -> tuple[Tensor, Field, Field]:
+        # The fused kernels leave each half's factor in x, for these gradients.
+        if tilt is None:
+            return out
+        cost, (cf, _, _), (cm, _, _) = out
+        gf, gm = _tilted_gradient(f, tilt), _tilted_gradient(m, tilt)
+        return cost, (cf * gf[0], cf * gf[1], cf * gf[2]), (cm * gm[0], cm * gm[1], cm * gm[2])
+
+    bare = tilt is not None
     if f.device.type == "cpu" and not torch.compiler.is_compiling():
         from .numba_kernels import local_cc_update_cpu
 
-        return local_cc_update_cpu(f, m, weight, radius, _LOCAL_CC_EPS, n_box)
+        return tilted(
+            local_cc_update_cpu(f, m, weight, radius, _LOCAL_CC_EPS, n_box, bare, scratch)
+        )
+    if f.device.type == "mps" and f.dtype == torch.float32:
+        from ..metal_kernels import local_cc_update_metal
+
+        return tilted(local_cc_update_metal(f, m, weight, radius, _EPS, _LOCAL_CC_EPS, n_box, bare))
 
     w = weight
     wf = w * f
@@ -611,27 +793,25 @@ def _local_cc_update(
     vff = sff - sf * mean_f
     vmm = smm - sm * mean_m
     vfm = sfm - sf * mean_m
-    # ANTs' tests, on intensities it has rescaled to [0, 1]: a window's r^2 is 1 unless
-    # |sFF sMM| > eps, and its derivative is zero unless sFF > eps and sMM > eps, with
-    # eps the double epsilon. Expressed here in the images' own units.
-    scale = torch.maximum(f.abs().max(), m.abs().max()).clamp(min=_EPS)
-    thr = _LOCAL_CC_EPS * scale * scale
+    # ANTs' tests: a window's r^2 is 1 unless |sFF sMM| > eps, and its derivative is zero
+    # unless sFF > eps and sMM > eps, with eps the double epsilon.
+    thr = _LOCAL_CC_EPS
     ok = (vff > thr) & (vmm > thr) & (w > 0)
     raw_prod = vff * vmm
     prod = raw_prod.clamp(min=torch.finfo(f.dtype).tiny)
     # Require both variances positive: float32 cancellation on a flat bright window
     # can make vff slightly negative while vmm > 0, giving raw_prod < 0 with
-    # |raw_prod| > thr * scale^2, which previously clamped prod to tiny (~1e-38)
+    # |raw_prod| > thr, which previously clamped prod to tiny (~1e-38)
     # and blew r^2 up to ~1e13.
-    r2_ok = (vff > 0) & (vmm > 0) & (raw_prod > thr * scale * scale)
+    r2_ok = (vff > 0) & (vmm > 0) & (raw_prod > thr)
     r2 = torch.where(r2_ok, vfm * vfm / prod, torch.ones_like(prod))
     common = 2.0 * vfm / prod
     fa, ma = f - mean_f, m - mean_m
     zero = torch.zeros_like(f)
     coef_m = torch.where(ok, common * (fa - vfm / vmm.clamp(min=thr) * ma), zero)
     coef_f = torch.where(ok, common * (ma - vfm / vff.clamp(min=thr) * fa), zero)
-    gmx, gmy, gmz = _central_diff_zero_edge(m)
-    gfx, gfy, gfz = _central_diff_zero_edge(f)
+    gmx, gmy, gmz = _itk_gradient(m) if tilt is None else _tilted_gradient(m, tilt)
+    gfx, gfy, gfz = _itk_gradient(f) if tilt is None else _tilted_gradient(f, tilt)
     valid = (w > 0) & (n > 0)
     cost = -(r2 * valid).sum() / valid.sum().clamp(min=1)
     return (
@@ -849,6 +1029,77 @@ def _discrete_gaussian_kernel(
     return out
 
 
+_RECURSIVE_GAUSS_CACHE: dict[tuple, Tensor] = {}
+
+
+def _recursive_gaussian_kernel(sigma: float, device: torch.device, dtype: torch.dtype) -> Tensor:
+    """The impulse response of ITK's ``RecursiveGaussianImageFilter`` (order zero).
+
+    ITK runs a causal and an anticausal fourth-order recursion (Deriche's coefficients as
+    Farneback and Westin 2006 fitted them), each started as if the edge value went on for
+    ever. That is a convolution with this symmetric kernel on a replicated edge, which
+    runs on any device; it is cut where the response is below 1e-9 of its peak."""
+    key = (float(sigma), str(device), dtype)
+    cached = _RECURSIVE_GAUSS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    a1, b1, w1, l1 = 1.3530, 1.8151, 0.6681, -1.3932
+    a2, b2, w2, l2 = -0.3531, 0.0902, 2.0787, -1.3732
+    s1, c1, e1 = math.sin(w1 / sigma), math.cos(w1 / sigma), math.exp(l1 / sigma)
+    s2, c2, e2 = math.sin(w2 / sigma), math.cos(w2 / sigma), math.exp(l2 / sigma)
+    num = [
+        a1 + a2,
+        e2 * (b2 * s2 - (a2 + 2 * a1) * c2) + e1 * (b1 * s1 - (a1 + 2 * a2) * c1),
+        2 * e1 * e2 * ((a1 + a2) * c2 * c1 - b1 * c2 * s1 - b2 * c1 * s2)
+        + a2 * e1 * e1
+        + a1 * e2 * e2,
+        e2 * e1 * e1 * (b2 * s2 - a2 * c2) + e1 * e2 * e2 * (b1 * s1 - a1 * c1),
+    ]
+    den = [
+        -2 * (e2 * c2 + e1 * c1),
+        4 * c2 * c1 * e1 * e2 + e1 * e1 + e2 * e2,
+        -2 * c1 * e1 * e2 * e2 - 2 * c2 * e2 * e1 * e1,
+        e1 * e1 * e2 * e2,
+    ]
+    half: list[float] = []
+    for i in range(max(8, math.ceil(16.0 * sigma))):
+        h = num[i] if i < 4 else 0.0
+        half.append(h - sum(d * half[i - 1 - j] for j, d in enumerate(den) if i - 1 - j >= 0))
+    full = torch.tensor(half[:0:-1] + half, dtype=torch.float64)
+    out = (full / full.sum()).to(device=device, dtype=dtype)
+    if len(_RECURSIVE_GAUSS_CACHE) > 64:
+        _RECURSIVE_GAUSS_CACHE.clear()
+    _RECURSIVE_GAUSS_CACHE[key] = out
+    return out
+
+
+def _blur(volumes: Field | tuple[Tensor], kernel: Tensor) -> tuple[Tensor, ...]:
+    """Each volume correlated with one symmetric ``kernel`` along its three axes, edges
+    repeated; an axis one voxel long is left alone."""
+    from .cost import _conv1d_along_axis
+
+    if _fused_on_cpu(*volumes):
+        from .volume_cpu import smooth3d_cpu
+
+        taps = kernel.to(torch.float64).numpy()
+        axes = [taps if n > 1 else None for n in volumes[0].shape]
+        return tuple(torch.from_numpy(smooth3d_cpu(v.contiguous().numpy(), axes)) for v in volumes)
+    vol = torch.stack(volumes)[None]
+    for axis in (2, 3, 4):
+        if vol.shape[axis] > 1:
+            vol = _conv1d_along_axis(vol, kernel, axis, len(volumes))
+    return vol[0].unbind(0)
+
+
+def _smooth_image(vol: Tensor, sigma: float, kernel: str = "sampled") -> Tensor:
+    """Blur one image for a pyramid level (no-op if sigma<=0)."""
+    if sigma <= 0:
+        return vol
+    if kernel != "recursive":
+        return _separable_smooth_3d(vol, sigma)
+    return _blur((vol,), _recursive_gaussian_kernel(sigma, vol.device, vol.dtype))[0]
+
+
 def _smooth_field(
     xd: Tensor, yd: Tensor, zd: Tensor, sigma: float, kernel: str = "sampled"
 ) -> Field:
@@ -856,19 +1107,35 @@ def _smooth_field(
     if sigma <= 0:
         return xd, yd, zd
     if kernel == "discrete":
-        from .cost import _conv1d_along_axis
-
         k = _discrete_gaussian_kernel(sigma * sigma, xd.device, xd.dtype)
-        vol = torch.stack((xd, yd, zd), dim=0)[None]
-        for axis in (2, 3, 4):
-            if vol.shape[axis] > 1:
-                vol = _conv1d_along_axis(vol, k, axis, 3)
-        return vol[0, 0], vol[0, 1], vol[0, 2]
+        x, y, z = _blur((xd, yd, zd), k)
+        return x, y, z
     if xd.device.type == "cpu":  # one at a time there: a bank only adds a copy
         return tuple(_separable_smooth_3d(c, sigma) for c in (xd, yd, zd))  # type: ignore[return-value]
     packed = torch.stack((xd, yd, zd), dim=0)[None]
     smoothed = _separable_smooth_3d(packed, sigma, kernel_type="gauss")[0]
     return smoothed[0], smoothed[1], smoothed[2]
+
+
+def _regularize_field(field: Field, sigma: float, config: SynConfig) -> Field:
+    """One Gaussian regularization of an update or total field, as the style asks.
+
+    With the ITK pieces on this is ``GaussianSmoothDisplacementField``: below a variance
+    of 0.5 the smoothed field is mixed back with the unsmoothed one, ``1 - v/0.5`` of the
+    former, and the volume faces are set to zero. Both apply to either field, and only when
+    there is a variance at all."""
+    if sigma <= 0:
+        return field
+    out = _smooth_field(*field, sigma, config.field_kernel)
+    variance = sigma * sigma
+    if config.field_kernel == "discrete" and variance < 0.5:
+        keep = 1.0 - variance / 0.5
+        out = (
+            torch.lerp(field[0], out[0], keep),
+            torch.lerp(field[1], out[1], keep),
+            torch.lerp(field[2], out[2], keep),
+        )
+    return _zero_faces(out, inplace=True) if config.pin_boundary else out
 
 
 def _void_guard_field(cover: Tensor, sigma: float = 2.0) -> tuple[Tensor, ...] | None:
@@ -1031,11 +1298,51 @@ def _zero_faces(field: Field, *, inplace: bool = False) -> Field:
 def _compose_update(
     update: Field,
     warping: Field,
+    scale: float = 1.0,
     voxel_grid: tuple[Tensor, Tensor, Tensor] | None = None,
 ) -> Field:
-    """ITK ``ComposeDisplacementFieldsImageFilter``: ``w(x) + u(x + w(x))``."""
+    """ITK ``ComposeDisplacementFieldsImageFilter``: ``w(x) + scale * u(x + w(x))``."""
+    if warping[0].device.type == "mps" and warping[0].dtype == torch.float32:
+        from ..metal_kernels import compose_field_metal
+
+        return compose_field_metal(update, warping, scale)
+    if warping[0].device.type == "cpu" and not torch.compiler.is_compiling():
+        from .numba_kernels import compose_scaled_cpu
+
+        return compose_scaled_cpu(update, warping, scale)
     s = _sample_field_zeros(update, *warping, voxel_grid=voxel_grid)
-    return warping[0] + s[0], warping[1] + s[1], warping[2] + s[2]
+    x, y, z = (w + scale * c for w, c in zip(warping, s, strict=True))
+    return x, y, z
+
+
+def _ruler(tilt: np.ndarray | None) -> tuple[float, ...]:
+    """``(xx, yy, zz, xy, xz, yz)`` such that a displacement's squared length, as ITK takes
+    it on a tilted grid (:func:`_tilt`), is ``xx x^2 + ... + xy x y + ...``."""
+    if tilt is None:
+        return (1.0, 1.0, 1.0, 0.0, 0.0, 0.0)
+    g = tilt.T @ tilt
+    return tuple(float(v) for v in (*np.diag(g), 2 * g[0, 1], 2 * g[0, 2], 2 * g[1, 2]))
+
+
+def _square_length(d: Field, ruler: tuple[float, ...]) -> Tensor:
+    x, y, z = d
+    a, b, c, ab, ac, bc = ruler
+    if not (ab or ac or bc):
+        return a * x**2 + b * y**2 + c * z**2
+    return a * x**2 + b * y**2 + c * z**2 + ab * x * y + ac * x * z + bc * y * z
+
+
+def _peak_length(d: Field, ruler: tuple[float, ...] = _ruler(None)) -> float:
+    """Length of the longest vector of a field."""
+    if d[0].device.type == "cpu":
+        from .numba_kernels import field_peak_cpu
+
+        return field_peak_cpu(d, ruler)
+    if d[0].device.type == "mps" and d[0].dtype == torch.float32:
+        from ..metal_kernels import field_peak_metal
+
+        return field_peak_metal(d, ruler)
+    return float(_square_length(d, ruler).max().sqrt())
 
 
 def _invert_field_itk(
@@ -1043,14 +1350,23 @@ def _invert_field_itk(
     init: Field | None,
     max_iter: int = 20,
     mean_tol: float = 1e-3,
-    max_tol: float = 0.1,
+    max_tol: float = 0.1 * (1.0 - 1e-6),
     voxel_grid: tuple[Tensor, Tensor, Tensor] | None = None,
+    ruler: tuple[float, ...] = _ruler(None),
 ) -> Field:
-    """ITK ``InvertDisplacementFieldImageFilter`` with SyN's settings (see SynConfig.inverter)."""
+    """ITK ``InvertDisplacementFieldImageFilter`` with SyN's settings (see SynConfig.inverter).
+
+    ``max_tol`` is ITK's 0.1 voxel a hair short, because SyN's usual step is also 0.1: the
+    first inversion starts exactly on the tolerance, and rounding would pick between one
+    sweep and two (7% of the first step). ANTs, in double precision, takes two."""
     if d[0].device.type == "cpu" and not torch.compiler.is_compiling():
         from .numba_kernels import invert_field_itk_cpu
 
-        return invert_field_itk_cpu(d, init, max_iter, mean_tol, max_tol)
+        return invert_field_itk_cpu(d, init, max_iter, mean_tol, max_tol, ruler)
+    if d[0].device.type == "mps" and d[0].dtype == torch.float32:
+        from ..metal_kernels import invert_field_itk_metal
+
+        return invert_field_itk_metal(d, init, max_iter, mean_tol, max_tol, ruler)
     nz, ny, nx = d[0].shape
     if voxel_grid is None:
         voxel_grid = torch.meshgrid(
@@ -1062,7 +1378,7 @@ def _invert_field_itk(
     for it in range(max_iter):
         s = _sample_field_zeros(d, *e, voxel_grid=voxel_grid, field_stacked=d_stacked)
         cx, cy, cz = e[0] + s[0], e[1] + s[1], e[2] + s[2]
-        norms = torch.sqrt(cx * cx + cy * cy + cz * cz)
+        norms = torch.sqrt(_square_length((cx, cy, cz), ruler))
         max_n, mean_n = torch.stack((norms.max(), norms.mean())).tolist()
         eps = 0.75 if it == 0 else 0.5
         factor = torch.where(
@@ -1200,62 +1516,138 @@ def _resize_field(xd: Tensor, yd: Tensor, zd: Tensor, target: tuple[int, int, in
     return rx, ry, rz
 
 
-def _itk_level_shape(shape: tuple[int, int, int], factor: int) -> tuple[int, int, int]:
-    nz, ny, nx = shape
-    return max(1, nz // factor), max(1, ny // factor), max(1, nx // factor)
+Factors = tuple[int, int, int]
 
 
-def _itk_sample(vol: Tensor, out_shape: tuple[int, int, int], out_spacing_in_src: float) -> Tensor:
-    """Trilinear sample of ``vol`` on a centred grid of ``out_shape`` whose voxels are
-    ``out_spacing_in_src`` source voxels apart (border-clamped)."""
-    axes = []
-    for n_src, n_out in zip(vol.shape, out_shape, strict=True):
-        c_src, c_out = (n_src - 1) / 2.0, (n_out - 1) / 2.0
-        pos = (
-            c_src
-            + (torch.arange(n_out, dtype=vol.dtype, device=vol.device) - c_out) * out_spacing_in_src
+def _axis_factors(factor: int, spacing: Sequence[float] | None) -> Factors:
+    """The (z, y, x) shrink of one level, ANTs' ``CalculateShrinkFactorsPerDimension``.
+
+    The finest axis takes the whole factor and each other one the factor that brings it
+    nearest that voxel size (the smaller of two equals), so 2 x 2 x 5 mm at 4 becomes
+    8 x 8 x 10 and not 8 x 8 x 20. ``spacing`` is (dx, dy, dz)."""
+    if spacing is None:
+        return factor, factor, factor
+    sizes = [float(s) for s in spacing]
+    fine = sizes.index(min(sizes))
+    goal = sizes[fine] * factor
+    out = []
+    for n, s in enumerate(sizes):
+        best = factor
+        if n != fine:
+            for f in range(factor - 1, 0, -1):
+                if abs(s * f - goal) <= abs(s * best - goal):
+                    best = f
+        out.append(best)
+    return out[2], out[1], out[0]
+
+
+def _itk_level_shape(shape: tuple[int, int, int], factors: Factors) -> tuple[int, int, int]:
+    nz, ny, nx = (max(1, n // f) for n, f in zip(shape, factors, strict=True))
+    return nz, ny, nx
+
+
+def _itk_sample(
+    volumes: tuple[Tensor, ...], out_shape: tuple[int, int, int], step: Sequence[float]
+) -> tuple[Tensor, ...]:
+    """Trilinear samples of ``volumes`` on a centred grid of ``out_shape`` whose voxels are
+    ``step`` (z, y, x) source voxels apart (border-clamped). The grids line up, so an axis at
+    a time does it, and no position is rounded through grid_sample's -1 to 1."""
+
+    def points(axis: int, index):
+        n_src, n_out = volumes[0].shape[axis], out_shape[axis]
+        return (n_src - 1) / 2.0 + (index - (n_out - 1) / 2.0) * step[axis]
+
+    if _fused_on_cpu(*volumes):
+        from .volume_cpu import resample_linear_cpu
+
+        at = [points(a, np.arange(n)) for a, n in enumerate(out_shape)]
+        return tuple(
+            torch.from_numpy(resample_linear_cpu(v.contiguous().numpy(), at)) for v in volumes
         )
-        axes.append(2.0 * pos / (n_src - 1) - 1.0 if n_src > 1 else pos * 0.0)
-    gz, gy, gx = torch.meshgrid(*axes, indexing="ij")
-    grid = torch.stack([gx, gy, gz], dim=-1)[None]
-    return F.grid_sample(
-        vol[None, None], grid, mode="bilinear", padding_mode="border", align_corners=True
-    )[0, 0]
+    out = torch.stack(volumes)
+    for axis, n_out in enumerate(out_shape):
+        last = out.shape[axis + 1] - 1
+        p = points(axis, torch.arange(n_out, dtype=out.dtype, device=out.device)).clamp(0, last)
+        i = p.floor()
+        w = (p - i).view([-1 if a == axis else 1 for a in range(3)])
+        i = i.long()
+        out = torch.lerp(
+            out.index_select(axis + 1, i), out.index_select(axis + 1, (i + 1).clamp(max=last)), w
+        )
+    return out.unbind(0)
 
 
-def _warp_level_from_full(full: Tensor, xd: Tensor, yd: Tensor, zd: Tensor, factor: int) -> Tensor:
-    """Sample a full-resolution image at an ITK level grid's points displaced by
-    ``(xd, yd, zd)`` (level voxels), zero outside: ITK SyN's
-    ``DownsampleImagesForMetricDerivatives`` resampling. Differentiable in the field."""
-    pos = []
-    for n_src, n_out, d, ax in zip(full.shape, xd.shape, (zd, yd, xd), range(3), strict=True):
+def _level_positions(
+    full_shape: Sequence[int], xd: Tensor, yd: Tensor, zd: Tensor, factors: Factors
+) -> list[Tensor]:
+    """Where a level grid's displaced points fall on the full grid, (z, y, x) in voxels."""
+    out = []
+    for ax, (n_src, n_out, d, f) in enumerate(
+        zip(full_shape, xd.shape, (zd, yd, xd), factors, strict=True)
+    ):
         shape = [1, 1, 1]
         shape[ax] = n_out
         idx = torch.arange(n_out, dtype=xd.dtype, device=xd.device).reshape(shape)
-        p = (n_src - 1) / 2.0 + (idx + d - (n_out - 1) / 2.0) * factor
-        pos.append(2.0 * p / (n_src - 1) - 1.0 if n_src > 1 else p * 0.0)
+        out.append((n_src - 1) / 2.0 + (idx + d - (n_out - 1) / 2.0) * f)
+    return out
+
+
+def _warp_level_from_full(
+    full: Tensor, xd: Tensor, yd: Tensor, zd: Tensor, factors: Factors, beyond: float = 0.0
+) -> Tensor:
+    """Sample a full-resolution image at an ITK level grid's points displaced by
+    ``(xd, yd, zd)`` (level voxels), its edge value for half a voxel past it and
+    ``beyond`` after that: ITK SyN's
+    ``DownsampleImagesForMetricDerivatives`` resampling. Differentiable in the field."""
+    if not torch.compiler.is_compiling() and not (
+        torch.is_grad_enabled() and any(t.requires_grad for t in (full, xd, yd, zd))
+    ):
+        if full.device.type == "cpu":
+            from .numba_kernels import warp_level_cpu
+
+            return warp_level_cpu(full, xd, yd, zd, factors, beyond)
+        if full.device.type == "mps" and full.dtype == torch.float32:
+            from ..metal_kernels import warp_image_metal
+
+            return warp_image_metal(full, (xd, yd, zd), factors, beyond=beyond)
+    pos, inside = [], torch.ones_like(xd)
+    for p, n in zip(_level_positions(full.shape, xd, yd, zd, factors), full.shape, strict=True):
+        pos.append(2.0 * p / (n - 1) - 1.0 if n > 1 else p * 0.0)
+        inside = inside * ((p >= -0.5) & (p < n - 0.5))
     grid = torch.stack([pos[2], pos[1], pos[0]], dim=-1)[None]
-    return F.grid_sample(
-        full[None, None], grid, mode="bilinear", padding_mode="zeros", align_corners=True
+    out = F.grid_sample(
+        full[None, None], grid, mode="bilinear", padding_mode="border", align_corners=True
     )[0, 0]
+    return torch.where(inside > 0, out, beyond)
 
 
-def _itk_to_level(vol: Tensor, factor: int) -> Tensor:
+def _warp_mask(mask: Tensor, field: Field, factors: Factors) -> Tensor:
+    """A full-grid mask at a level's displaced points: nearest voxel, halves upwards, and
+    nothing outside the grid, as ITK resamples a metric mask at every step."""
+    index = torch.zeros(field[0].shape, dtype=torch.long, device=mask.device)
+    inside = torch.ones(field[0].shape, dtype=torch.bool, device=mask.device)
+    for p, n in zip(_level_positions(mask.shape, *field, factors), mask.shape, strict=True):
+        i = torch.floor(p + 0.5).long()
+        inside &= (i >= 0) & (i < n)
+        index = index * n + i.clamp(0, n - 1)
+    return (mask.reshape(-1)[index] > 0) & inside
+
+
+def _itk_to_level(vol: Tensor, factors: Factors) -> Tensor:
     shape: tuple[int, int, int] = tuple(vol.shape)  # type: ignore[assignment]
-    return _itk_sample(vol, _itk_level_shape(shape, factor), float(factor))
+    return _itk_sample((vol,), _itk_level_shape(shape, factors), factors)[0]
 
 
 def _itk_field_between(
-    field: Field, from_factor: int, to_factor: int, full_shape: tuple[int, int, int]
+    field: Field, have: Factors, want: Factors, full_shape: tuple[int, int, int]
 ) -> Field:
     """Move a level field (voxel units of its own grid) onto another ITK level grid."""
-    target = full_shape if to_factor == 1 else _itk_level_shape(full_shape, to_factor)
-    if tuple(field[0].shape) == target and from_factor == to_factor:
+    target = _itk_level_shape(full_shape, want)
+    if tuple(field[0].shape) == target and have == want:
         return field
-    ratio = to_factor / from_factor
-    scale = from_factor / to_factor
-    out = tuple(_itk_sample(c, target, ratio) * scale for c in field)
-    return out[0], out[1], out[2]
+    step = [w / h for w, h in zip(want, have, strict=True)]
+    x, y, z = _itk_sample(field, target, step)
+    return x / step[2], y / step[1], z / step[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1297,7 +1689,8 @@ class LevelStats:
     which is consistent with them; only the extra re-derivation is dropped."""
 
     fold_fallback: bool = False
-    """No iterate at this level was fold-free, so the best *illegal* one was kept.
+    """The field this level kept is folded: no iterate was legal, so the best illegal one
+    was kept, or the level keeps its last iterate (ANTs) and that one is.
 
     Usually means the level above handed down an already-folded field, which the
     guard cannot undo — it damps updates, it does not repair history. A config that
@@ -1348,7 +1741,7 @@ class LevelStats:
         if self.patience_stopped:
             bits.append("stopped: no legal improvement")
         if self.fold_fallback:
-            bits.append("NO LEGAL ITERATE (kept a folded one)")
+            bits.append("FOLDED (det J below the floor in the field kept)")
         bits.append(f"best cost {self.best_cost:.5f}")
         return ", ".join(bits)
 
@@ -1639,8 +2032,12 @@ def _convergence_value_itk(costs: list[float], window: int) -> float:
     The last ``window`` costs, each divided by the sum of |cost| over the whole level so
     far, are fitted on a [0, 1] abscissa by a linear B-spline with two control points --
     ITK's ``BSplineScatteredDataPointSetToImageFilter``, i.e. the Lee-Wolberg-Shin
-    approximation, not least squares -- and minus its slope is returned. Reproduces the
-    values antsRegistration logs to ~0.1%.
+    approximation, not least squares -- and minus its slope is returned.
+
+    ITK moves the last point in from the end of its interval by 1e-4 (its spline epsilon
+    times the 0.1 grid step). That tilts even a constant profile, by 3.2e-5 over the step
+    number, which is nothing early on and more than half the usual 1e-6 threshold by step
+    50: without it a level stopped 4 to 10 steps short of ANTs.
     """
     if len(costs) < window:
         return float("inf")
@@ -1648,6 +2045,7 @@ def _convergence_value_itk(costs: list[float], window: int) -> float:
     if total <= 0:
         return 0.0
     u = [n / (window - 1) for n in range(window)]
+    u[-1] -= 1e-4
     phi = []
     for basis in ((lambda t: 1.0 - t), (lambda t: t)):
         num = den = 0.0
@@ -1657,6 +2055,26 @@ def _convergence_value_itk(costs: list[float], window: int) -> float:
             den += b**2
         phi.append(num / den)
     return -(phi[1] - phi[0])
+
+
+def _weigh_axes(
+    u: Field,
+    weight: tuple[float, float, float],
+    axes: np.ndarray | None,
+    voxel: tuple[float, float, float] | None,
+) -> Field:
+    """Keep a share of each axis's push: the grid's axes, or with ``axes`` the scanner's, as
+    ANTs' ``-g`` does."""
+    if axes is None:
+        return weight[0] * u[0], weight[1] * u[1], weight[2] * u[2]
+    s = np.asarray(voxel if voxel is not None else (1.0, 1.0, 1.0))
+    mix = (np.asarray(axes).T @ np.diag(weight) @ np.asarray(axes)) * s[None, :] / s[:, None]
+    a, b, c = mix.tolist()
+    return (
+        a[0] * u[0] + a[1] * u[1] + a[2] * u[2],
+        b[0] * u[0] + b[1] * u[1] + b[2] * u[2],
+        c[0] * u[0] + c[1] * u[1] + c[2] * u[2],
+    )
 
 
 def _syn_level(
@@ -1669,13 +2087,25 @@ def _syn_level(
     level_tag: str = "",
     guard: tuple[Tensor, ...] | None = None,
     recorder: WarpMovieRecorder | None = None,
-    full_images: tuple[Tensor, Tensor, int] | None = None,
+    full_images: tuple[Tensor, Tensor, Factors] | None = None,
+    beyond: tuple[float, float] = (0.0, 0.0),
+    channels: Sequence[tuple[SynChannel, SynChannel | None, tuple[float, float]]] = (),
+    voxel: tuple[float, float, float] | None = None,
+    masks: tuple[Tensor | None, Tensor | None] = (None, None),
+    splines: tuple[BSplineFieldSmoother | None, BSplineFieldSmoother | None] = (None, None),
+    axes: np.ndarray | None = None,
 ) -> tuple[tuple[Field, Field, Field, Field], LevelStats]:
     """Run up to ``n_iter`` symmetric SyN updates at one resolution.
 
     ``full_images`` = (fixed, moving, factor) makes every warp sample those
     full-resolution images at this level's displaced points (``pyramid='itk'``)
-    instead of interpolating the shrunk ``fixed``/``moving``.
+    instead of interpolating the shrunk ``fixed``/``moving``, and ``beyond`` is what those
+    two hold outside their grid. ``channels`` holds each further pair twice, on this
+    level's grid and smoothed at full resolution (or None), and its own ``beyond``.
+    ``voxel`` is this level's (x, y, z) voxel size, or None for cubic. ``masks`` are the
+    fixed and moving images' own, on the full grid; they are warped with their images.
+    ``splines`` smooth the update and total fields in place of the Gaussians. ``axes``: the
+    voxel axes in scanner space, to treat a tilted grid as ITK does (:func:`_tilt`).
 
     ``fields`` is ``(phi_f, inv_f, phi_m, inv_m)`` as (xd, yd, zd) triples on this
     grid. Returns the **best-cost** fields seen, not the last: greedy SyN overshoots
@@ -1723,17 +2153,34 @@ def _syn_level(
     legals: list[bool] = []
     jac_mins: list[float] = []
     patience_stopped = False
-    jac_f = jacobian_determinant(fxd, fyd, fzd)
-    jac_m = jacobian_determinant(mxd, myd, mzd)
+    # A third of a finest-level step on Metal, so only where an iterate is judged or damped
+    # by it. A level that keeps its last field looks at that one, once, at the end.
+    need_jac_per_iter = (
+        config.update_rule != "compose"
+        or config.fold_guard > 0
+        or config.fold_penalty > 0
+        or (config.fold_aware_best and (config.restore_best or patience > 0))
+    )
+    if need_jac_per_iter:
+        jac_f = jacobian_determinant(fxd, fyd, fzd)
+        jac_m = jacobian_determinant(mxd, myd, mzd)
+    else:
+        jac_f = jac_m = torch.ones(1)
     n_damped = n_refused = n_sym_rejected = 0
 
     if config.update_rule == "compose" and config.inverter != "itk":
         raise ValueError("update_rule='compose' needs inverter='itk'")
-    local_grad = config.metric_gradient == "local" or (
-        config.metric_gradient == "auto" and config.metric == "cc"
-    )
-    if local_grad and config.metric != "cc":
-        raise ValueError("metric_gradient='local' is only defined for the cc metric")
+    if any(s is not None for s in splines) and config.update_rule != "compose":
+        raise ValueError("update_knots and total_knots need update_rule='compose'")
+    local_grad = _uses_local_gradient(config)
+    asked = [config.metric, *(c.metric for c, *_ in channels)]
+    if local_grad and any(m not in _LOCAL_METRICS for m in asked):
+        raise ValueError(f"metric_gradient='local' has {', '.join(_LOCAL_METRICS)}; got {asked}")
+    if not local_grad and (channels or config.metric in ("mi", "demons")):
+        raise ValueError(
+            "several image pairs, and the mi and demons metrics, need ANTs' own update "
+            "(metric_gradient 'auto' or 'local')"
+        )
 
     # The weight sits on the midpoint grid and never moves, so its filtered copy -- one
     # of the six local-correlation moments -- is the same every iteration.
@@ -1746,44 +2193,111 @@ def _syn_level(
             smoothed_weight = _separable_smooth_3d(weight, fused[0], kernel_type=fused[1])
 
     # Cache constant weight box sum once per level for local CC.
-    local_cc_n_box: Tensor | None = None
-    if local_grad:
-        if weight.device.type == "cpu" and not torch.compiler.is_compiling():
-            from .numba_kernels import box_sum_3d_cpu
+    n_box: dict[int, Tensor] = {}
+    scratch: dict = {}
 
-            local_cc_n_box = box_sum_3d_cpu(weight[None], config.cc_radius)[0]
-        else:
-            local_cc_n_box = _box_sum_3d_separable(weight[None, None], config.cc_radius)[0, 0]
-    need_jac_per_iter = (
-        config.fold_aware_best
-        or config.fold_guard > 0
-        or config.fold_penalty > 0
-        or config.update_rule != "compose"
-    )
+    def per_mm(v: Field) -> Field:
+        # ANTs' forces are gradients per mm, and a displacement of so many mm is fewer
+        # voxels along a long one: this runs once for each, so uneven voxels weigh 1/s^2.
+        return v if voxel is None else (v[0] / voxel[0], v[1] / voxel[1], v[2] / voxel[2])
+
+    tilt = _tilt(axes, voxel)
+    ruler = _ruler(tilt)
+
+    def gradient(v: Tensor) -> Field:
+        return per_mm(_itk_gradient(v) if tilt is None else _tilted_gradient(v, tilt))
+
+    def regularize_total(v: Field) -> Field:
+        return _regularize_field(v, total_var, config) if splines[1] is None else splines[1](v)
+
+    mean_sq = 1.0 if voxel is None else sum(s * s for s in voxel) / 3.0
+    masked = masks[0] is not None or masks[1] is not None
+
+    def force(
+        f: Tensor,
+        m: Tensor,
+        weight: Tensor,
+        support: tuple[Tensor, Tensor] | None,
+        metric: str,
+        radius: int,
+        bins: int,
+    ) -> tuple[Tensor, Field, Field]:
+        if metric != "cc":
+            return ants_update(f, m, weight, metric, gradient, bins, mean_sq, support)
+        if masked:
+            cost, uf, um = _local_cc_update(f, m, weight, radius, None, tilt, scratch)
+            return cost, per_mm(uf), per_mm(um)
+        if radius not in n_box:
+            if weight.device.type == "cpu" and not torch.compiler.is_compiling():
+                from .numba_kernels import box_sum_3d_cpu
+
+                n_box[radius] = box_sum_3d_cpu(weight[None], radius)[0]
+            else:
+                n_box[radius] = _box_sum_3d_separable(weight[None, None], radius)[0, 0]
+        cost, uf, um = _local_cc_update(f, m, weight, radius, n_box[radius], tilt, scratch)
+        return cost, per_mm(uf), per_mm(um)
+
     bar = None
     if _tqdm is not None and config.verb >= 1 and n_iter >= 5:
         bar = _tqdm(total=n_iter, desc=f"SyN {level_tag}", leave=True)
 
-    def warp(level_img: Tensor, which: int, d: Field) -> Tensor:
-        if full_images is not None and full_images[2] > 1:
-            return _warp_level_from_full(full_images[which], d[0], d[1], d[2], full_images[2])
+    factors = full_images[2] if full_images is not None else (1, 1, 1)
+
+    def warp(level_img: Tensor, full_img: Tensor | None, d: Field, out: float) -> Tensor:
+        if full_img is not None:
+            return _warp_level_from_full(full_img, d[0], d[1], d[2], factors, out)
         return _warp_diff(level_img, d[0], d[1], d[2], voxel_grid)
 
+    full_f, full_m = full_images[:2] if full_images is not None else (None, None)
+
+    converged = False
     for _ in range(n_iter):
+        if converged:
+            break
         # Leaf copies for this step's gradient.
         leaves = [t.detach().requires_grad_(True) for t in (fxd, fyd, fzd, mxd, myd, mzd)]
         lf, lm = leaves[:3], leaves[3:]
 
         if local_grad:
             with torch.no_grad():
-                fmid = warp(fixed, 0, (fxd, fyd, fzd))
-                mmid = warp(moving, 1, (mxd, myd, mzd))
-                cost, local_f, local_m = _local_cc_update(
-                    fmid, mmid, weight, config.cc_radius, n_box=local_cc_n_box
+                w_now, support = weight, None
+                if masked:
+                    everywhere = weight > 0
+                    in_f, in_m = (
+                        everywhere if k is None else _warp_mask(k, d, factors)
+                        for k, d in zip(masks, ((fxd, fyd, fzd), (mxd, myd, mzd)), strict=True)
+                    )
+                    support = (in_f, in_m)
+                    w_now = weight * (in_f & in_m)
+                parts = [
+                    force(
+                        warp(fixed, full_f, (fxd, fyd, fzd), beyond[0]),
+                        warp(moving, full_m, (mxd, myd, mzd), beyond[1]),
+                        w_now,
+                        support,
+                        config.metric,
+                        config.cc_radius,
+                        config.mi_bins,
+                    )
+                ]
+                for ch, full, (out_f, out_m) in channels:
+                    parts.append(
+                        force(
+                            warp(ch.fixed, full.fixed if full else None, (fxd, fyd, fzd), out_f),
+                            warp(ch.moving, full.moving if full else None, (mxd, myd, mzd), out_m),
+                            w_now,
+                            support,
+                            ch.metric,
+                            ch.cc_radius,
+                            ch.mi_bins,
+                        )
+                    )
+                cost, local_f, local_m = combine_updates(
+                    parts, [config.metric_weight, *(ch.weight for ch, *_ in channels)]
                 )
         else:
-            fmid = warp(fixed, 0, (lf[0], lf[1], lf[2]))
-            mmid = warp(moving, 1, (lm[0], lm[1], lm[2]))
+            fmid = warp(fixed, full_f, (lf[0], lf[1], lf[2]), beyond[0])
+            mmid = warp(moving, full_m, (lm[0], lm[1], lm[2]), beyond[1])
             cost = _metric_cost(fmid, mmid, weight, config, smoothed_weight)
         # The image term is what the level is judged and best-restored on; the penalty
         # only steers the step. Folding lowers the image metric, so scoring the two
@@ -1830,7 +2344,11 @@ def _syn_level(
                 else _convergence_value(costs, window)
             )
             if conv < config.convergence_threshold:
-                break
+                # ITK measures, steps, and only then tests: the level ends on the field
+                # this last step makes, not on the one just measured.
+                if config.convergence_rule != "itk":
+                    break
+                converged = True
         # Nothing after the kept iterate is ever returned, so once it has stood for
         # ``patience`` iterations the rest of the level is work for nothing. Only once a
         # legal best exists: a level that inherits a folded field keeps going in the
@@ -1843,20 +2361,38 @@ def _syn_level(
             (ufx, ufy, ufz), (umx, umy, umz) = local_f, local_m
             if config.fold_penalty > 0:
                 pg = torch.autograd.grad(cost, leaves)
-                ufx, ufy, ufz = ufx - pg[0], ufy - pg[1], ufz - pg[2]
-                umx, umy, umz = umx - pg[3], umy - pg[4], umz - pg[5]
+                gx, gy, gz = per_mm((pg[0], pg[1], pg[2]))
+                ufx, ufy, ufz = ufx - gx, ufy - gy, ufz - gz
+                gx, gy, gz = per_mm((pg[3], pg[4], pg[5]))
+                umx, umy, umz = umx - gx, umy - gy, umz - gz
         else:
             grads = torch.autograd.grad(cost, leaves)
             # Descent direction (cost is lower=better) for each half-field.
             ufx, ufy, ufz = -grads[0], -grads[1], -grads[2]
             umx, umy, umz = -grads[3], -grads[4], -grads[5]
+            ufx, ufy, ufz = per_mm((ufx, ufy, ufz))
+            umx, umy, umz = per_mm((umx, umy, umz))
+
+        if config.axis_weight != (1.0, 1.0, 1.0):
+            ufx, ufy, ufz = _weigh_axes((ufx, ufy, ufz), config.axis_weight, axes, voxel)
+            umx, umy, umz = _weigh_axes((umx, umy, umz), config.axis_weight, axes, voxel)
+        ufx, ufy, ufz = per_mm((ufx, ufy, ufz))
+        umx, umy, umz = per_mm((umx, umy, umz))
 
         # Fluid regularization of the update fields.
-        ufx, ufy, ufz = _smooth_field(ufx, ufy, ufz, update_var, config.field_kernel)
-        umx, umy, umz = _smooth_field(umx, umy, umz, update_var, config.field_kernel)
-        if config.pin_boundary and update_var > 0:
-            ufx, ufy, ufz = _zero_faces((ufx, ufy, ufz))
-            umx, umy, umz = _zero_faces((umx, umy, umz))
+        if splines[0] is None:
+            ufx, ufy, ufz = _regularize_field((ufx, ufy, ufz), update_var, config)
+            umx, umy, umz = _regularize_field((umx, umy, umz), update_var, config)
+        else:
+            # A mask is a confidence here, resampled linearly; the metric takes it nearest.
+            # The force along the moving image's gradient gets the fixed image's, and the
+            # other way round: it is the fixed half that it moves.
+            trust = [
+                None if k is None else _warp_level_from_full(k.to(ufx.dtype), *d, factors)
+                for k, d in zip(masks, ((fxd, fyd, fzd), (mxd, myd, mzd)), strict=True)
+            ]
+            ufx, ufy, ufz = splines[0]((ufx, ufy, ufz), trust[1])
+            umx, umy, umz = splines[0]((umx, umy, umz), trust[0])
 
         # Then drop whatever of that update points into a no-data region, leaving the
         # two tangential directions untouched. After the smoothing, so the fluid step
@@ -1878,37 +2414,30 @@ def _syn_level(
         # sqrt after max: one scalar instead of a volume, and bit-identical
         # because IEEE sqrt is monotone and correctly rounded.
         if config.step_norm == "per_half":
-            scale_f = config.grad_step / (ufx**2 + ufy**2 + ufz**2).max().sqrt().clamp(min=_EPS)
-            scale_m = config.grad_step / (umx**2 + umy**2 + umz**2).max().sqrt().clamp(min=_EPS)
+            # No floor under the peak, as in ITK: a force smoothed as widely as BSplineSyN's
+            # is under 1e-6 within a few steps, and a floor there quietly shortened them.
+            scale_f, scale_m = (
+                config.grad_step / (_peak_length(u, ruler) or 1.0)
+                for u in ((ufx, ufy, ufz), (umx, umy, umz))
+            )
         else:
             norm_sq = ufx**2 + ufy**2 + ufz**2 + umx**2 + umy**2 + umz**2
-            scale_f = scale_m = config.grad_step / norm_sq.max().sqrt().clamp(min=_EPS)
+            scale_f = scale_m = config.grad_step / max(float(norm_sq.max().sqrt()), _EPS)
 
         if config.update_rule == "compose":
             # ITK SyN: the moving image's update moves the fixed half and vice versa,
             # composed onto each half's image->middle field, then both re-derived.
-            inv_f_tmp = _smooth_field(
-                *_compose_update(
-                    (scale_m * umx, scale_m * umy, scale_m * umz),
-                    (ifxd, ifyd, ifzd),
-                    voxel_grid=voxel_grid,
-                ),
-                total_var,
-                config.field_kernel,
+            inv_f_tmp = regularize_total(
+                _compose_update((umx, umy, umz), (ifxd, ifyd, ifzd), scale_m, voxel_grid=voxel_grid)
             )
-            inv_m_tmp = _smooth_field(
-                *_compose_update(
-                    (scale_f * ufx, scale_f * ufy, scale_f * ufz),
-                    (imxd, imyd, imzd),
-                    voxel_grid=voxel_grid,
-                ),
-                total_var,
-                config.field_kernel,
+            inv_m_tmp = regularize_total(
+                _compose_update((ufx, ufy, ufz), (imxd, imyd, imzd), scale_f, voxel_grid=voxel_grid)
             )
-            fxd, fyd, fzd = _invert_field_itk(inv_f_tmp, (fxd, fyd, fzd), voxel_grid=voxel_grid)
-            ifxd, ifyd, ifzd = _invert_field_itk((fxd, fyd, fzd), inv_f_tmp, voxel_grid=voxel_grid)
-            mxd, myd, mzd = _invert_field_itk(inv_m_tmp, (mxd, myd, mzd), voxel_grid=voxel_grid)
-            imxd, imyd, imzd = _invert_field_itk((mxd, myd, mzd), inv_m_tmp, voxel_grid=voxel_grid)
+            how = {"voxel_grid": voxel_grid, "ruler": ruler}
+            fxd, fyd, fzd = _invert_field_itk(inv_f_tmp, (fxd, fyd, fzd), **how)
+            ifxd, ifyd, ifzd = _invert_field_itk((fxd, fyd, fzd), inv_f_tmp, **how)
+            mxd, myd, mzd = _invert_field_itk(inv_m_tmp, (mxd, myd, mzd), **how)
+            imxd, imyd, imzd = _invert_field_itk((mxd, myd, mzd), inv_m_tmp, **how)
             if flags:
                 fxd, fyd, fzd = _apply_axis_flags(fxd, fyd, fzd, flags)
                 mxd, myd, mzd = _apply_axis_flags(mxd, myd, mzd, flags)
@@ -1999,6 +2528,12 @@ def _syn_level(
         best_cost, best_fields, best_iter = any_cost, any_fields, any_iter
     if not config.restore_best:
         best_fields, best_iter = _snapshot(), len(costs) - 1
+        if not need_jac_per_iter:
+            jac_mins[-1] = min(
+                float(jacobian_determinant(*d).min()) for d in ((fxd, fyd, fzd), (mxd, myd, mzd))
+            )
+            legals[-1] = jac_mins[-1] >= config.jac_floor
+            fold_fallback = config.fold_aware_best and not legals[-1]
 
     stats = LevelStats(
         iters_run=len(costs),
@@ -2086,6 +2621,11 @@ def formwarp(
     config: SynConfig | None = None,
     device: torch.device | None = None,
     recorder: WarpMovieRecorder | None = None,
+    channels: Sequence[SynChannel] = (),
+    spacing: Sequence[float] | None = None,
+    fixed_mask: Tensor | None = None,
+    moving_mask: Tensor | None = None,
+    axes: np.ndarray | None = None,
 ) -> SynResult:
     """Register ``moving`` to ``fixed`` with symmetric SyN.
 
@@ -2102,6 +2642,18 @@ def formwarp(
         recorder: Optional :class:`~fastfuncstuff.viz.warp_movie.WarpMovieRecorder`
             on the full grid. Captures the moving image through the composed half-warps
             during each level, plus each level's returned (best) fields, pinned.
+        channels: Further :class:`SynChannel` pairs that drive the same warp. Only the
+            main ``moving`` is resampled into the result, and only the main pair's cost
+            decides when a level stops (as in ANTs).
+        spacing: Voxel size (dx, dy, dz). When they differ, each level shrinks the axes
+            towards cubic and the force is per mm, as in ANTs; None takes them as equal.
+            Steps and smoothing stay in voxels.
+        fixed_mask, moving_mask: Where each image counts for the metric, on the base grid
+            (ANTs ``-x``). They move with their images, unlike ``mask`` and ``weight``,
+            which stay put on the middle grid.
+        axes: (3, 3) unit vectors, the voxel axes as columns in scanner space (RAS or LPS
+            alike). Given, a tilted grid is treated as ITK treats it (:func:`_tilt`) and
+            ``axis_weight`` means the scanner's axes; None works along the voxel axes.
 
     Returns:
         :class:`SynResult` with the moving->fixed warp, its inverse, the warped image,
@@ -2153,7 +2705,31 @@ def formwarp(
     # other image, so the void presents no edge for the warp to chase. The fill is for
     # the METRIC ONLY -- ``moving`` is untouched, so the warped output below keeps
     # honest zeros where the source had no data. See mask.cross_fill_no_data.
-    f_metric, m_metric, cover = cross_fill_no_data(fixed, moving, fixed_cover, moving_cover)
+    f_metric, m_metric = fixed, moving
+
+    def scaled(f: Tensor, m: Tensor, metric: str) -> tuple[Tensor, Tensor, tuple[float, float]]:
+        a, b = ants_intensities(f, m, config.winsorize, config.histogram_match)
+        if metric != "cc":
+            return a, b, (0.0, 0.0)
+        (a, out_a), (b, out_b) = rest_at_zero(a, f), rest_at_zero(b, m)
+        return a, b, (out_a, out_b)
+
+    beyond = (0.0, 0.0)
+    if _uses_local_gradient(config):
+        f_metric, m_metric, beyond = scaled(fixed, moving, config.metric)
+    elif config.histogram_match or config.winsorize != (0.0, 1.0):
+        raise ValueError(
+            "winsorize and histogram_match go with ANTs' metrics (cc, mi, mse, demons)"
+        )
+    f_metric, m_metric, cover = cross_fill_no_data(f_metric, m_metric, fixed_cover, moving_cover)
+    pairs = []
+    for ch in channels:
+        cf, cm = (torch.nan_to_num(v.float().to(device)) for v in (ch.fixed, ch.moving))
+        if tuple(cf.shape) != full_shape or tuple(cm.shape) != full_shape:
+            raise ValueError(f"a further image pair is not on the base grid {full_shape}")
+        cf, cm, out = scaled(cf, cm, ch.metric)
+        cf, cm, _ = cross_fill_no_data(cf, cm, fixed_cover, moving_cover)
+        pairs.append((replace(ch, fixed=cf, moving=cm), out))
     if cover is not None:
         # Fold the shared support into whichever restriction the caller supplied.
         if weight is not None:
@@ -2176,15 +2752,25 @@ def formwarp(
     level_stats: list[LevelStats] = []
 
     itk_pyramid = config.pyramid == "itk"
-    prev_factor = config.shrink_factors[0]
+    if spacing is not None and max(spacing) - min(spacing) <= 1e-4 * min(spacing):
+        spacing = None
+    if not itk_pyramid:
+        spacing = None  # the legacy grids are the same factor on every axis
+    metric_masks = tuple(
+        None if v is None else (v.to(device) > 0) for v in (fixed_mask, moving_mask)
+    )
+    if any(v is not None for v in metric_masks) and not _uses_local_gradient(config):
+        raise ValueError("fixed_mask and moving_mask go with ANTs' metrics; use mask or weight")
+    prev_factors = _axis_factors(config.shrink_factors[0], spacing)
     for lev in range(n_levels):
         factor = config.shrink_factors[lev]
         sigma = config.smoothing_sigmas[lev]
         n_iter = config.iterations[lev]
+        factors = _axis_factors(factor, spacing)
         if itk_pyramid:
-            target = _itk_level_shape(full_shape, factor)  # type: ignore[arg-type]
+            target = _itk_level_shape(full_shape, factors)  # type: ignore[arg-type]
 
-            def to_level(v: Tensor, _f: int = factor) -> Tensor:
+            def to_level(v: Tensor, _f: Factors = factors) -> Tensor:
                 return _itk_to_level(v, _f)
         else:
             target = _shrunk_shape(full_shape, factor)  # type: ignore[arg-type]
@@ -2193,9 +2779,16 @@ def formwarp(
                 return _resize_volume(v, _t)
 
         # Pre-smooth (anti-alias) then shrink the images for this level.
-        f_smooth = _separable_smooth_3d(f_metric, sigma) if sigma > 0 else f_metric
-        m_smooth = _separable_smooth_3d(m_metric, sigma) if sigma > 0 else m_metric
+        def presmooth(v: Tensor, _s: float = sigma) -> Tensor:
+            return _smooth_image(v, _s, config.image_kernel)
+
+        f_smooth, m_smooth = presmooth(f_metric), presmooth(m_metric)
         f_lvl, m_lvl = to_level(f_smooth), to_level(m_smooth)
+        lvl_pairs = []
+        for ch, out in pairs:
+            full = replace(ch, fixed=presmooth(ch.fixed), moving=presmooth(ch.moving))
+            on_level = replace(ch, fixed=to_level(full.fixed), moving=to_level(full.moving))
+            lvl_pairs.append((on_level, full if itk_pyramid else None, out))
 
         if weight is not None:
             w_lvl = to_level(weight).clamp(min=0.0)
@@ -2207,7 +2800,7 @@ def formwarp(
         # Bring the running fields onto this level's grid.
         if itk_pyramid:
             phi_f, inv_f, phi_m, inv_m = (
-                _itk_field_between(fld, prev_factor, factor, full_shape)  # type: ignore[arg-type]
+                _itk_field_between(fld, prev_factors, factors, full_shape)  # type: ignore[arg-type]
                 for fld in (phi_f, inv_f, phi_m, inv_m)
             )
         else:
@@ -2215,7 +2808,25 @@ def formwarp(
             inv_f = _resize_field(*inv_f, target)
             phi_m = _resize_field(*phi_m, target)
             inv_m = _resize_field(*inv_m, target)
-        prev_factor = factor
+
+        def level_spline(
+            knots: Knots, _lev: int = lev, _shape=target
+        ) -> BSplineFieldSmoother | None:
+            if not any(knots) if isinstance(knots, tuple) else knots <= 0:
+                return None
+            if isinstance(knots, tuple):
+                spans = list(knots)
+            else:
+                sizes = spacing or (1.0, 1.0, 1.0)
+                gap = knots * (voxel_scale(sizes) if spacing else 1.0)
+                spans = mesh_for_knots(full_shape, sizes, gap)
+            mesh = [k << _lev for k in spans]
+            return BSplineFieldSmoother(_shape, mesh, config.spline_order, device, fixed.dtype)
+
+        prev_factors = factors
+        if n_iter <= 0:  # ANTs' "x0": the level's grid, and nothing done on it
+            level_stats.append(LevelStats(0, 0, 0, early_stopped=False))
+            continue
 
         if config.verb >= 1:
             print(
@@ -2245,7 +2856,19 @@ def formwarp(
             level_tag=f"L{lev + 1}",
             guard=guard,
             recorder=recorder,
-            full_images=(f_smooth, m_smooth, factor) if itk_pyramid else None,
+            full_images=(f_smooth, m_smooth, factors) if itk_pyramid else None,
+            beyond=beyond,
+            channels=lvl_pairs,
+            voxel=None
+            if spacing is None
+            else (
+                spacing[0] * factors[2] / min(spacing),
+                spacing[1] * factors[1] / min(spacing),
+                spacing[2] * factors[0] / min(spacing),
+            ),
+            masks=metric_masks,  # type: ignore[arg-type]
+            splines=(level_spline(config.update_knots), level_spline(config.total_knots)),
+            axes=axes,
         )
         level_stats.append(stats)
         if recorder is not None:
@@ -2258,7 +2881,7 @@ def formwarp(
     # Restore to full resolution if the finest level was still shrunk.
     if itk_pyramid:
         phi_f, inv_f, phi_m, inv_m = (
-            _itk_field_between(fld, prev_factor, 1, full_shape)  # type: ignore[arg-type]
+            _itk_field_between(fld, prev_factors, (1, 1, 1), full_shape)  # type: ignore[arg-type]
             for fld in (phi_f, inv_f, phi_m, inv_m)
         )
     else:

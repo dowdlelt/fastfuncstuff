@@ -273,6 +273,7 @@ _MPS_CPU_OPS: dict[str, str] = {
     # The whole tool, not one op, and only for -qwarp_recipe afni: its patch sweep keeps
     # overlapping patches out of one batch, so Metal gets small batches and loses at EPI
     # sizes. The default recipe and -type MNI_T1a stay on Metal (_MPS_KEEP_OPS).
+    "label_resample": "torch 2.14 M4 Max, 34 labels onto 256x300x256: 164 ms vs 20 ms CPU (8x)",
     "qwarp_registration_afni": "torch 2.14 M4 Max, 12 threads, T1->MNI resampled pair, "
     "-minpatch 9 -blur 0 3 -qwarp_recipe afni: 64x76x64 25.1 s MPS vs 18.1 s CPU (1.4x); "
     "193x229x193 121 vs 135 s (Metal 1.1x, a tie kept on the CPU)",
@@ -296,6 +297,10 @@ _MPS_CPU_OPS: dict[str, str] = {
     "weight_image": "torch 2.14 M4 Max, 192x256x256: median 413 ms vs 48 ms CPU (8.6x), "
     "histogram clip level 986 vs 29 ms (34x; the boolean gather falls off a cliff between "
     "3M and 12M voxels), the rest a tie",
+    # Metal's bincount serialises on a crowded bin, and most of a brain volume is one: the
+    # background. Random values do not show it (39 ms at 6.7M). index_add_ is not affected.
+    "bincount": "torch 2.14 M4 Max, 256 bins, a T1 that is 74% zeros: 107k voxels 483 ms vs "
+    "0.2 ms CPU, 850k 6084 vs 1.1 ms (5500x)",
     # Measured 2026-11-01, same machine, the shapes these actually arrive in. Metal
     # lost every one. See fastfuncstuff/policy_linalg.py, which is how they get used.
     "inv": "torch 2.14: (100,100) 0.60 ms vs 0.04 ms CPU (14x); (4,4) 33x; batched (1000,12,12) 1.5x",

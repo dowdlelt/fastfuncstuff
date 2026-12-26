@@ -43,7 +43,7 @@ from .affine import (  # noqa: E402
 )
 from .cost import _separable_smooth_3d, lpa_correlation  # noqa: E402
 from .interp import _separable_resample_3d, no_gather_compile, warp_image  # noqa: E402
-from .prefiltered_interp import PREFILTERED  # noqa: E402
+from .prefiltered_interp import TAPS  # noqa: E402
 from .shear import (  # noqa: E402
     FOURIER_POLY,
     batched_shear_available,
@@ -1531,9 +1531,9 @@ def resample_timeseries(
         nz, ny, nx, nt, device, interp=config.final_interp
     )
     poly_final = split_fourier_mode(config.final_interp)[1]  # for the gather fallbacks
-    # A shear passes over the volume four times and an o-Moms pass must filter first; read
-    # directly, omoms3 costs what four wsinc5 shears do.
-    use_shear = config.use_shear and config.final_interp not in PREFILTERED
+    # The shears have none of these kernels. For o-Moms that is no loss: four passes would
+    # each have to filter first, and read directly omoms3 costs what four wsinc5 shears do.
+    use_shear = config.use_shear and config.final_interp not in TAPS
     if config.verb >= 1:
         print(f"  Resampling batch size: {batch_size} volumes")
 

@@ -57,11 +57,17 @@ def canonical_option_strings(option_strings: list[str]) -> list[str]:
 
 
 #: Help shared by every tool that writes images through ``processing.interp``.
-OMOMS_HELP = (
+KERNEL_HELP = (
     "omoms3 and omoms5 filter the image first and then read 4 or 6 voxels an axis where "
     "wsinc5 reads 10: 2.5-4x and 2x faster than wsinc5 on a CPU, but about 2x slower on an "
     "NVIDIA GPU. On 60 real runs they left as little motion-locked variance as wsinc5 at "
-    "equal smoothness. They blur slightly less, so voxel noise is 1-3%% higher."
+    "equal smoothness. They blur slightly less, so voxel noise is 1-3%% higher. "
+    "bspline3, bspline5, lanczos, hamming, welch, cosine and blackman give what "
+    "antsApplyTransforms gives (its BSpline[3] and WindowedSinc modes), to match a pipeline "
+    "that uses them. ANTs' sincs do not keep a flat image flat: between voxels it changes by "
+    "up to 1.7%% (lanczos), 1.3%% (cosine), 0.8%% (welch), 0.7%% (hamming) or 0.1%% "
+    "(blackman), so in a time series motion becomes signal. Prefer wsinc5, omoms or bspline "
+    "there."
 )
 
 _REQUIRED_TITLE = re.compile(r"(?i)^required(?:\s+(?:arguments?|inputs?))?(?=\s*(?:\(|$))")

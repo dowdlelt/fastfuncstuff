@@ -1,4 +1,5 @@
-"""o-Moms kernels: the filter really undoes the kernel, every route gives one answer."""
+"""Tabled kernels: the filter really undoes the kernel, every route gives one answer, and
+ANTs' kernels are ITK's."""
 
 import numpy as np
 import pytest
@@ -10,6 +11,7 @@ from fastfuncstuff.processing.interp import _separable_resample_3d, wsinc5_resam
 from fastfuncstuff.processing.numba_kernels import prefilter_cpu
 
 names = pytest.mark.parametrize("name", P.PREFILTERED)
+every = pytest.mark.parametrize("name", P.TAPS)
 
 
 def _grid(shape):
@@ -41,7 +43,7 @@ def test_passes_through_every_sample(name):
         torch.testing.assert_close(out, vol, atol=2e-3 if eps else 2e-5, rtol=0)
 
 
-@names
+@every
 def test_routes_agree_and_outside_is_zero(name):
     vol = torch.randn(14, 30, 27, generator=torch.Generator().manual_seed(3))
     z, y, x = _grid((16, 32, 29))
@@ -57,8 +59,10 @@ def test_routes_agree_and_outside_is_zero(name):
     torch.testing.assert_close(aligned, fast, atol=1e-5, rtol=0)
 
 
-@names
-def test_gradient_reaches_the_coordinates(name):
+@every
+def test_gradient_reaches_the_coordinates(name, monkeypatch):
+    # gradcheck goes backward twice, which the compiled gather (once warm) cannot
+    monkeypatch.setenv("FFS_NWARP_NO_COMPILE", "1")
     vol = torch.randn(8, 9, 10, generator=torch.Generator().manual_seed(4), dtype=torch.float64)
     z, y, x = (c.double()[2:5, 2:5, 2:5] + 0.3 for c in _grid(vol.shape))
     x.requires_grad_(True)
@@ -77,3 +81,49 @@ def test_quintic_omoms_beats_wsinc5_on_a_fine_wave():
         "wsinc5": (wsinc5_resample_3d(wave, at, y, z) - truth)[inner].abs().max(),
     }
     assert err["omoms5"] < 0.5 * err["wsinc5"], err
+
+
+def _points(n, k=400):
+    """Anywhere within half a voxel of an ``n``-voxel axis, so every edge rule is used."""
+    g = np.random.default_rng(5)
+    return g.uniform(-0.5, np.array(n)[:, None] - 0.5001, (3, k))
+
+
+@pytest.mark.parametrize("order", [3, 5])
+def test_b_splines_are_scipys_mirrored_ones(order):
+    from scipy.ndimage import map_coordinates
+
+    vol = np.random.default_rng(6).standard_normal((9, 17, 12))
+    at = _points(vol.shape)
+    want = map_coordinates(vol, at, order=order, mode="mirror")
+    z, y, x = torch.from_numpy(at)
+    got = _separable_resample_3d(torch.from_numpy(vol), x, y, z, f"bspline{order}")
+    np.testing.assert_allclose(got, want, atol=1e-10)
+
+
+WINDOWS = {  # itk::Function::*WindowFunction<3>
+    "lanczos": lambda x: np.sinc(x / 3),
+    "hamming": lambda x: 0.54 + 0.46 * np.cos(np.pi * x / 3),
+    "welch": lambda x: 1 - x * x / 9,
+    "cosine": lambda x: np.cos(np.pi * x / 6),
+    "blackman": lambda x: 0.42 + 0.5 * np.cos(np.pi * x / 3) + 0.08 * np.cos(2 * np.pi * x / 3),
+}
+
+
+@pytest.mark.parametrize("name", WINDOWS)
+def test_sincs_are_itks_with_nothing_outside(name):
+    """Every voxel less than three away, its weight as it comes: ITK does not rescale the
+    sum to 1, so a flat image does not stay flat."""
+    vol = 50 + np.random.default_rng(7).standard_normal((9, 17, 12))
+    at = _points(vol.shape)
+
+    def weight(p, n):
+        d = p[:, None] - np.arange(n)
+        return np.where(np.abs(d) < 3, WINDOWS[name](d) * np.sinc(d), 0.0)
+
+    want = np.einsum(
+        "zyx,pz,py,px->p", vol, *(weight(p, n) for p, n in zip(at, vol.shape, strict=True))
+    )
+    z, y, x = torch.from_numpy(at)
+    got = _separable_resample_3d(torch.from_numpy(vol), x, y, z, name)
+    np.testing.assert_allclose(got, want, atol=1e-4)  # the polynomials are good to 4e-8 of 50

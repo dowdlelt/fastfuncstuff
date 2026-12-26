@@ -19,7 +19,14 @@ import torch
 from numba import prange
 from torch import Tensor
 
-from .prefiltered_interp import PREFILTERED, prefilter_bands, tap_polynomials
+from .prefiltered_interp import (
+    PREFILTERED,
+    TAPS,
+    edge_margin,
+    edge_table,
+    prefilter_bands,
+    tap_polynomials,
+)
 
 # Python's division rules put a zero check, hence a branch that can raise, inside every
 # loop that divides, and LLVM will not vectorise those. NumPy's rules give inf/nan instead.
@@ -3098,8 +3105,9 @@ def _poly_block(nt: int, lanes: int, nc: int):
 
     @njit
     def block(
-        p0, p1, vol, nz, ny, nx, sz, xs, ys, zs, coef, zero_outside, out
+        p0, p1, vol, nz, ny, nx, sz, margin, xs, ys, zs, coef, zero_outside, out
     ):  # pragma: no cover - compiled
+        ex, ey, ez = nx - 2 * margin - 0.5, ny - 2 * margin - 0.5, nz - 2 * margin - 0.5
         yo = np.empty(nt, np.int64)
         zo = np.empty(nt, np.int64)
         w = np.empty(lanes, np.float32)
@@ -3107,14 +3115,12 @@ def _poly_block(nt: int, lanes: int, nc: int):
         patch = np.zeros(nt * nt * lanes, np.float32)
         for p in range(p0, p1):
             x, y, z = xs[p], ys[p], zs[p]
-            if zero_outside and not (
-                -0.5 <= x <= nx - 0.5 and -0.5 <= y <= ny - 0.5 and -0.5 <= z <= nz - 0.5
-            ):
+            if zero_outside and not (-0.5 <= x <= ex and -0.5 <= y <= ey and -0.5 <= z <= ez):
                 out[p] = 0.0
                 continue
             bx, by, bz = math.floor(x), math.floor(y), math.floor(z)
             fx, fy, fz = x - bx, y - by, z - bz
-            ix, iy, iz = int(bx), int(by), int(bz)
+            ix, iy, iz = int(bx) + margin, int(by) + margin, int(bz) + margin
             if zero_outside == 1 and fx < 1e-4 and fy < 1e-4 and fz < 1e-4:  # on a node
                 out[p] = vol[iz * sz + iy * nx + ix]
                 continue
@@ -3147,11 +3153,12 @@ _POLY_DEGREE = {4: 3, 6: 5, 8: 7, 10: 11}
 _poly_block_4, _poly_block_6, _poly_block_8, _poly_block_10 = (
     _poly_block(nt, _POLY_LANES[nt], _POLY_DEGREE[nt] + 1) for nt in (4, 6, 8, 10)
 )
+_poly_block_sinc = _poly_block(6, _POLY_LANES[6], len(tap_polynomials("lanczos")))
 
 
 @njit(parallel=True, cache=True)
 def _poly_resample_kernel(
-    vol, nz, ny, nx, sz, xs, ys, zs, nt, coef, zero_outside, out
+    vol, nz, ny, nx, sz, margin, xs, ys, zs, nt, coef, zero_outside, out
 ):  # pragma: no cover - compiled
     npt = xs.shape[0]
     blk = 2048
@@ -3163,11 +3170,14 @@ def _poly_resample_kernel(
         step += 1
     for bi in prange(nb):  # ty: ignore[not-iterable]  # numba prange
         p0 = (bi * step) % nb * blk
-        a = (p0, min(npt, p0 + blk), vol, nz, ny, nx, sz, xs, ys, zs, coef, zero_outside, out)
+        p1 = min(npt, p0 + blk)
+        a = (p0, p1, vol, nz, ny, nx, sz, margin, xs, ys, zs, coef, zero_outside, out)
         if nt == 10:
             _poly_block_10(*a)
         elif nt == 8:
             _poly_block_8(*a)
+        elif nt == 6 and coef.size > 48:
+            _poly_block_sinc(*a)
         elif nt == 6:
             _poly_block_6(*a)
         else:
@@ -3270,6 +3280,33 @@ def prefilter_cpu(vol: np.ndarray, name: str) -> tuple[np.ndarray, int]:
     return out, sz
 
 
+@njit(parallel=True, cache=True)
+def _pad_kernel(src, sy, sz, tz, ty, tx, margin, plane, out):  # pragma: no cover - compiled
+    ny, nx = ty.size, tx.size
+    for k in prange(tz.size):  # ty: ignore[not-iterable]  # numba prange
+        for j in range(ny):
+            row = out[k * plane + j * nx : k * plane + j * nx + nx]
+            if tz[k] < 0 or ty[j] < 0:
+                row[:] = _f32(0)
+                continue
+            line = src[tz[k] * sz + ty[j] * sy :]
+            row[margin : nx - margin] = line[: nx - 2 * margin]
+            for i in range(margin):
+                for at in (i, nx - 1 - i):
+                    row[at] = line[tx[at]] if tx[at] >= 0 else _f32(0)
+
+
+def _pad_edges_cpu(flat, shape, sz, name) -> tuple[np.ndarray, tuple[int, int, int], int]:
+    """``prefiltered_interp.pad_edges`` for a volume whose planes are ``sz`` apart:
+    ``(flat, padded shape, plane stride)``."""
+    m = edge_margin(name)
+    tz, ty, tx = (edge_table(name, n, m) for n in shape)
+    plane = _friendly_stride(ty.size * tx.size)
+    out = np.empty(plane * tz.size, np.float32)
+    _with_threads(_pad_kernel, flat, shape[2], sz, tz, ty, tx, m, plane, out)
+    return out, (tz.size, ty.size, tx.size), plane
+
+
 @njit(cache=True)
 def _taps_table(f, kid, wrad, hamming, ck, sk):  # pragma: no cover - compiled
     out = np.empty((f.shape[0], 10 if kid == 0 else 2 + 2 * kid))
@@ -3318,16 +3355,23 @@ def separable_resample_cpu(
     out = np.empty((src.shape[0], xs.shape[0]), dtype=src.dtype)
     irad, wrad, wcut, hamming = wsinc5
     pts = [t.detach().contiguous().numpy() for t in (xs, ys, zs)]
-    if kernel_name in PREFILTERED:
-        nt = tap_polynomials(kernel_name).shape[1]
-        coef = np.zeros((nt, _POLY_LANES[nt]), np.float32)
-        coef[:, :nt] = tap_polynomials(kernel_name)
+    if kernel_name in TAPS:
+        table, nt = tap_polynomials(kernel_name), TAPS[kernel_name]
+        coef = np.zeros((len(table), _POLY_LANES[nt]), np.float32)
+        coef[:, :nt] = table
+        margin, filtered = edge_margin(kernel_name), kernel_name in PREFILTERED
         for ch in range(src.shape[0]):
-            vol, plane = prefilter_cpu(src[ch], kernel_name)
+            shape = src.shape[1:]
+            if filtered:
+                vol, plane = prefilter_cpu(src[ch], kernel_name)
+            else:
+                vol, plane = src[ch].reshape(-1), shape[1] * shape[2]
+            if margin:
+                vol, shape, plane = _pad_edges_cpu(vol, shape, plane, kernel_name)
             # 2: a coefficient is not the sample, so no shortcut on the grid nodes
             _with_threads(
-                _poly_resample_kernel, vol, *src.shape[1:], plane, *pts,
-                nt, coef.reshape(-1), 2 * zero_outside, out[ch],
+                _poly_resample_kernel, vol, *shape, plane, margin, *pts,
+                nt, coef.reshape(-1), (1 + filtered) * zero_outside, out[ch],
             )  # fmt: skip
         res = torch.from_numpy(out)
         return res if batched else res[0]
@@ -3336,7 +3380,7 @@ def separable_resample_cpu(
         for ch in range(src.shape[0]):
             vol, plane = _cache_friendly_planes(src[ch], xs.shape[0])
             _with_threads(
-                _poly_resample_kernel, vol, *src.shape[1:], plane, *pts,
+                _poly_resample_kernel, vol, *src.shape[1:], plane, 0, *pts,
                 nt, coef, int(zero_outside), out[ch],
             )  # fmt: skip
         res = torch.from_numpy(out)
@@ -5488,177 +5532,304 @@ def box_sum_3d_cpu(vol_4d: Tensor, radius: int) -> Tensor:
     return torch.from_numpy(tmp)
 
 
-@njit(parallel=True, cache=True)
-def _local_cc_prepare_5ch_kernel(f, m, w, out5):
-    nz, ny, nx = f.shape
-    for z in prange(nz):  # ty: ignore[not-iterable]
-        for y in range(ny):
-            for x in range(nx):
-                wv = w[z, y, x]
-                fv = f[z, y, x]
-                mv = m[z, y, x]
-                wf = wv * fv
-                wm = wv * mv
-                out5[0, z, y, x] = wf
-                out5[1, z, y, x] = wm
-                out5[2, z, y, x] = wf * fv
-                out5[3, z, y, x] = wm * mv
-                out5[4, z, y, x] = wf * mv
+@njit(inline="always")
+def _clamped_linear(v, nz, ny, nx, x, y, z):  # pragma: no cover - compiled
+    x, y, z = (min(max(x, 0.0), nx - 1.0), min(max(y, 0.0), ny - 1.0), min(max(z, 0.0), nz - 1.0))
+    i, j, k = int(x), int(y), int(z)
+    fx, fy, fz = x - i, y - j, z - k
+    i1, j1, k1 = min(i + 1, nx - 1), min(j + 1, ny - 1), min(k + 1, nz - 1)
+    near = (1 - fy) * ((1 - fx) * v[k, j, i] + fx * v[k, j, i1])
+    near += fy * ((1 - fx) * v[k, j1, i] + fx * v[k, j1, i1])
+    far = (1 - fy) * ((1 - fx) * v[k1, j, i] + fx * v[k1, j, i1])
+    far += fy * ((1 - fx) * v[k1, j1, i] + fx * v[k1, j1, i1])
+    return (1 - fz) * near + fz * far
+
+
+@njit(cache=True)
+def _tilted_gradient_slice(z, v, step, back, at, wt, reach, face, out):  # pragma: no cover
+    nz, ny, nx = v.shape
+    ends = (nx - 0.5 - face, ny - 0.5 - face, nz - 0.5 - face)
+    flat, plane = v.reshape(-1), ny * nx
+    out[:, z] = 0
+    for y in range(ny):
+        gx, gy, gz = out[0, z, y], out[1, z, y], out[2, z, y]
+        inner = reach[2] <= z < nz - reach[2] and reach[1] <= y < ny - reach[1]
+        x0, x1 = (reach[0], nx - reach[0]) if inner and nx > 2 * reach[0] else (nx, nx)
+        if x1 > x0:
+            for e in range(at.size):
+                here = flat[z * plane + y * nx + at[e] + x0 : z * plane + y * nx + at[e] + x1]
+                a, b, c = wt[0, e], wt[1, e], wt[2, e]
+                for i in range(x1 - x0):
+                    gx[x0 + i] += a * here[i]
+                    gy[x0 + i] += b * here[i]
+                    gz[x0 + i] += c * here[i]
+        for x in range(nx):
+            if x0 <= x < x1:
+                continue
+            for d in range(3):
+                ok, diff = True, 0.0
+                for sign in (1.0, -1.0):
+                    px, py, pz = x + sign * step[0, d], y + sign * step[1, d], z + sign * step[2, d]
+                    ok = ok and (
+                        -0.5 - face <= px < ends[0]
+                        and -0.5 - face <= py < ends[1]
+                        and -0.5 - face <= pz < ends[2]
+                    )
+                    if ok:
+                        diff += sign * _clamped_linear(v, nz, ny, nx, px, py, pz)
+                if ok:
+                    gx[x] += back[0, d] * diff
+                    gy[x] += back[1, d] * diff
+                    gz[x] += back[2, d] * diff
 
 
 @njit(parallel=True, cache=True)
-def _local_cc_finish_kernel(
-    f,
-    m,
-    w,
-    n_box,
-    sums5,
-    thr,
-    thr_r2,
-    tiny_val,
-    ufx,
-    ufy,
-    ufz,
-    umx,
-    umy,
-    umz,
-    slice_r2,
-    slice_cnt,
-):
-    nz, ny, nx = f.shape
-    dt = f.dtype
-    for z in prange(nz):  # ty: ignore[not-iterable]
-        z_r2 = 0.0
-        z_cnt = np.int64(0)
-        z_in = 0 < z < nz - 1
-        for y in range(ny):
-            y_in = 0 < y < ny - 1
+def _tilted_gradient_kernel(v, step, back, at, wt, reach, face, out):  # pragma: no cover
+    # The slice is its own function: written out here, the row views raced between threads.
+    for z in prange(v.shape[0]):  # ty: ignore[not-iterable]
+        _tilted_gradient_slice(z, v, step, back, at, wt, reach, face, out)
+
+
+def tilted_gradient_cpu(
+    vol: Tensor, step: np.ndarray, back: np.ndarray
+) -> tuple[Tensor, Tensor, Tensor]:
+    """``formwarp._tilted_gradient``: the volume ``step[:, d]`` voxels either side, then the
+    three differences ``d`` mixed by ``back[i, d]``. Away from the faces those six samples
+    are one fixed stencil, summed a row at a time."""
+    v = np.ascontiguousarray(vol.detach().numpy())
+    _, ny, nx = v.shape
+    stencil: dict[tuple[int, int, int], np.ndarray] = {}
+    for d in range(3):
+        for sign in (1.0, -1.0):
+            p = sign * step[:, d]
+            base = np.floor(p).astype(int)
+            for corner in np.ndindex(2, 2, 2):
+                w = np.prod(np.where(corner, p - base, 1 - (p - base)))
+                if w > 0:
+                    key = tuple(int(c) for c in base + np.array(corner))
+                    stencil[key] = stencil.get(key, np.zeros(3)) + sign * w * back[:, d]
+    keep = [(k, w) for k, w in stencil.items() if np.abs(w).max() > 1e-12]
+    at = np.array([x + nx * (y + ny * z) for (x, y, z), _ in keep], np.int64)
+    wt = np.array([w for _, w in keep]).T.astype(v.dtype)
+    reach = np.maximum(1, np.floor(np.abs(step).max(1)).astype(np.int64) + 1)
+    out = np.empty((3, *v.shape), v.dtype)
+    _with_threads(
+        _tilted_gradient_kernel, v, step.astype(np.float64), back.astype(np.float64), at,
+        np.ascontiguousarray(wt), reach, 1e-6, out,
+    )  # fmt: skip
+    gx, gy, gz = torch.from_numpy(out).unbind(0)
+    return gx, gy, gz
+
+
+@njit(inline="always")
+def _block_tails(rows, first, n, k, tails):  # pragma: no cover - compiled
+    """``tails[t]``: the sum of rows ``first + t .. first + k - 1`` of ``rows`` (n, ...), those
+    outside it being zero."""
+    m = tails.shape[1]
+    for t in range(k - 1, -1, -1):
+        here, at = tails[t], first + t
+        if t == k - 1:
+            for i in range(m):
+                here[i] = 0.0
+        else:
+            later = tails[t + 1]
+            for i in range(m):
+                here[i] = later[i]
+        if 0 <= at < n:
+            row = rows[at]
+            for i in range(m):
+                here[i] += row[i]
+
+
+@njit(inline="always")
+def _add_row(total, rows, at, n):  # pragma: no cover - compiled
+    if at < n:
+        row = rows[at]
+        for i in range(total.shape[0]):
+            total[i] += row[i]
+
+
+@njit(cache=True)
+def _cc_plane(z, f, m, w, r, out):  # pragma: no cover - compiled
+    """Window sums over x and y of w f, w m, w f^2, w m^2, w f m on plane ``z``, into
+    ``out`` (ny, 5 nx)."""
+    _, ny, nx = f.shape
+    k, wide = 2 * r + 1, nx + 2 * r
+    pad = np.zeros((5, wide))
+    rows = np.empty((ny, 5 * nx))
+    for y in range(ny):
+        fv, mv, wv = f[z, y], m[z, y], w[z, y]
+        for c in range(5):
+            pad[c, :r] = 0.0
+            pad[c, r + nx :] = 0.0
+        p0, p1, p2, p3, p4 = pad[0, r:], pad[1, r:], pad[2, r:], pad[3, r:], pad[4, r:]
+        for x in range(nx):
+            a, b, c = float(fv[x]), float(mv[x]), float(wv[x])
+            p0[x] = c * a
+            p1[x] = c * b
+            p2[x] = c * a * a
+            p3[x] = c * b * b
+            p4[x] = c * a * b
+        for c in range(5):
+            # k voxels as runs of 1, 2, 4, ..., each run the sum of two half as long
+            row, run = rows[y, c * nx : (c + 1) * nx], pad[c]
             for x in range(nx):
-                wv = float(w[z, y, x])
-                nv = float(n_box[z, y, x])
-                if wv <= 0.0 or nv <= 0.0:
-                    ufx[z, y, x] = dt.type(0.0)
-                    ufy[z, y, x] = dt.type(0.0)
-                    ufz[z, y, x] = dt.type(0.0)
-                    umx[z, y, x] = dt.type(0.0)
-                    umy[z, y, x] = dt.type(0.0)
-                    umz[z, y, x] = dt.type(0.0)
-                    continue
-                n_safe = nv if nv > 1e-10 else 1e-10
-                sf = float(sums5[0, z, y, x])
-                sm = float(sums5[1, z, y, x])
-                sff = float(sums5[2, z, y, x])
-                smm = float(sums5[3, z, y, x])
-                sfm = float(sums5[4, z, y, x])
-                mean_f = sf / n_safe
-                mean_m = sm / n_safe
-                vff = sff - sf * mean_f
-                vmm = smm - sm * mean_m
-                vfm = sfm - sf * mean_m
-                raw_prod = vff * vmm
-                prod = raw_prod if raw_prod > tiny_val else tiny_val
-                if vff > 0.0 and vmm > 0.0 and raw_prod > thr_r2:
-                    r2 = (vfm * vfm) / prod
-                else:
-                    r2 = 1.0
-                z_r2 += r2
-                z_cnt += 1
-                if vff > thr and vmm > thr:
-                    common = 2.0 * vfm / prod
-                    fa = float(f[z, y, x]) - mean_f
-                    ma = float(m[z, y, x]) - mean_m
-                    vmm_c = vmm if vmm > thr else thr
-                    vff_c = vff if vff > thr else thr
-                    cm = common * (fa - (vfm / vmm_c) * ma)
-                    cf = common * (ma - (vfm / vff_c) * fa)
-                    x_in = 0 < x < nx - 1
-                    gfx = 0.5 * (float(f[z, y, x + 1]) - float(f[z, y, x - 1])) if x_in else 0.0
-                    gfy = 0.5 * (float(f[z, y + 1, x]) - float(f[z, y - 1, x])) if y_in else 0.0
-                    gfz = 0.5 * (float(f[z + 1, y, x]) - float(f[z - 1, y, x])) if z_in else 0.0
-                    gmx = 0.5 * (float(m[z, y, x + 1]) - float(m[z, y, x - 1])) if x_in else 0.0
-                    gmy = 0.5 * (float(m[z, y + 1, x]) - float(m[z, y - 1, x])) if y_in else 0.0
-                    gmz = 0.5 * (float(m[z + 1, y, x]) - float(m[z - 1, y, x])) if z_in else 0.0
-                    ufx[z, y, x] = dt.type(cf * gfx)
-                    ufy[z, y, x] = dt.type(cf * gfy)
-                    ufz[z, y, x] = dt.type(cf * gfz)
-                    umx[z, y, x] = dt.type(cm * gmx)
-                    umy[z, y, x] = dt.type(cm * gmy)
-                    umz[z, y, x] = dt.type(cm * gmz)
-                else:
-                    ufx[z, y, x] = dt.type(0.0)
-                    ufy[z, y, x] = dt.type(0.0)
-                    ufz[z, y, x] = dt.type(0.0)
-                    umx[z, y, x] = dt.type(0.0)
-                    umy[z, y, x] = dt.type(0.0)
-                    umz[z, y, x] = dt.type(0.0)
-        slice_r2[z] = z_r2
-        slice_cnt[z] = z_cnt
+                row[x] = 0.0
+            done, size = 0, 1
+            while done < k:
+                if k & size:
+                    for x in range(nx):
+                        row[x] += run[done + x]
+                    done += size
+                if done < k:
+                    for x in range(wide - 2 * size + 1):
+                        run[x] += run[x + size]
+                size *= 2
+    tails, head = np.empty((k, 5 * nx)), np.empty(5 * nx)
+    for first in range(-r, ny - r, k):
+        _block_tails(rows, first, ny, k, tails)
+        head[:] = 0.0
+        for t in range(k):
+            y = first + r + t
+            if y < ny:
+                total, tail = out[y], tails[t]
+                for i in range(5 * nx):
+                    total[i] = tail[i] + head[i]
+            _add_row(head, rows, first + k + t, ny)
+
+
+@njit(parallel=True, cache=True)
+def _cc_planes(f, m, w, r, out):  # pragma: no cover - compiled
+    for z in prange(f.shape[0]):  # ty: ignore[not-iterable]
+        _cc_plane(z, f, m, w, r, out[z])
+
+
+@njit(inline="always")
+def _cc_slope(factor, v, x_at, y0, y1, z0, z1, y_in, z_in, ux, uy, uz):  # pragma: no cover
+    # formwarp._itk_gradient: half a difference on the first face, none on the last
+    nx, one = factor.shape[0], v.dtype.type
+    for x in range(nx):
+        uy[x] = one(factor[x] * y_in * (float(y1[x]) - float(y0[x])))
+        uz[x] = one(factor[x] * z_in * (float(z1[x]) - float(z0[x])))
+    for x in range(1, nx - 1):
+        ux[x] = one(factor[x] * 0.5 * (float(x_at[x + 1]) - float(x_at[x - 1])))
+    ux[nx - 1] = one(0.0)
+    if nx > 1:
+        ux[0] = one(factor[0] * 0.5 * (float(x_at[1]) - float(x_at[0])))
+
+
+@njit(cache=True, error_model="numpy")
+def _cc_force_row(z, y, f, m, w, n_box, s, thr, tiny, bare, uf, um, cf, cm):  # pragma: no cover
+    """The force on row ``(z, y)`` from its window sums ``s`` (5 nx,); ``(sum r2, count)``."""
+    nz, ny, nx = f.shape
+    fv, mv, wv, nv = f[z, y], m[z, y], w[z, y], n_box[z, y]
+    s0, s1, s2, s3, s4 = s[:nx], s[nx : 2 * nx], s[2 * nx : 3 * nx], s[3 * nx : 4 * nx], s[4 * nx :]
+    total, count = 0.0, 0.0
+    for x in range(nx):
+        n = float(nv[x])
+        counts = 1.0 if (float(wv[x]) > 0.0) & (n > 0.0) else 0.0
+        inv = 1.0 / max(n, 1e-10)
+        mean_f, mean_m = s0[x] * inv, s1[x] * inv
+        vff = s2[x] - s0[x] * mean_f
+        vmm = s3[x] - s1[x] * mean_m
+        vfm = s4[x] - s0[x] * mean_m
+        prod = vff * vmm
+        over = 1.0 / max(prod, tiny)
+        r2 = vfm * vfm * over
+        r2 = r2 if (vff > 0.0) & (vmm > 0.0) & (prod > thr) else 1.0
+        total += counts * r2
+        count += counts
+        common = 2.0 * vfm * over
+        common = common if (vff > thr) & (vmm > thr) & (counts > 0.0) else 0.0
+        fa, ma = float(fv[x]) - mean_f, float(mv[x]) - mean_m
+        cf[x] = common * (ma - vfm / max(vff, thr) * fa)
+        cm[x] = common * (fa - vfm / max(vmm, thr) * ma)
+    if bare:
+        uf[0, z, y, :] = cf
+        um[0, z, y, :] = cm
+        return total, count
+    y0, y1, z0, z1 = max(y - 1, 0), min(y + 1, ny - 1), max(z - 1, 0), min(z + 1, nz - 1)
+    y_in, z_in = 0.5 * (y < ny - 1), 0.5 * (z < nz - 1)
+    for v, c, u in ((f, cf, uf), (m, cm, um)):
+        _cc_slope(
+            c, v, v[z, y], v[z, y0], v[z, y1], v[z0, y], v[z1, y], y_in, z_in,
+            u[0, z, y], u[1, z, y], u[2, z, y],
+        )  # fmt: skip
+    return total, count
+
+
+@njit(cache=True)
+def _cc_column(y, f, m, w, n_box, sums, r, thr, tiny, bare, uf, um, tally):  # pragma: no cover
+    """Sum the plane sums along z for every x of row ``y``, and use each at once."""
+    nz, _, nx = f.shape
+    k = 2 * r + 1
+    tails, head, s = np.empty((k, 5 * nx)), np.empty(5 * nx), np.empty(5 * nx)
+    cf, cm = np.empty(nx), np.empty(nx)
+    lines = sums[:, y]
+    tally[y] = 0.0
+    for first in range(-r, nz - r, k):
+        _block_tails(lines, first, nz, k, tails)
+        head[:] = 0.0
+        for t in range(k):
+            z = first + r + t
+            if z < nz:
+                tail = tails[t]
+                for i in range(5 * nx):
+                    s[i] = tail[i] + head[i]
+                a, c = _cc_force_row(z, y, f, m, w, n_box, s, thr, tiny, bare, uf, um, cf, cm)
+                tally[y, 0] += a
+                tally[y, 1] += c
+            _add_row(head, lines, first + k + t, nz)
+
+
+@njit(parallel=True, cache=True)
+def _cc_columns(f, m, w, n_box, sums, r, thr, tiny, bare, uf, um, tally):  # pragma: no cover
+    for y in prange(f.shape[1]):  # ty: ignore[not-iterable]
+        _cc_column(y, f, m, w, n_box, sums, r, thr, tiny, bare, uf, um, tally)
 
 
 def local_cc_update_cpu(
-    f: Tensor, m: Tensor, weight: Tensor, radius: int, local_cc_eps: float, n_box: Tensor | None
+    f: Tensor,
+    m: Tensor,
+    weight: Tensor,
+    radius: int,
+    local_cc_eps: float,
+    n_box: Tensor | None,
+    bare: bool = False,
+    scratch: dict[str, np.ndarray] | None = None,
 ) -> tuple[Tensor, tuple[Tensor, Tensor, Tensor], tuple[Tensor, Tensor, Tensor]]:
-    """Fused O(1)-sliding-window CPU implementation of ``formwarp._local_cc_update``."""
+    """``formwarp._local_cc_update`` on the CPU: two sweeps, the sums in float64.
+
+    A window is summed as the end of one run of voxels and the start of the next, by adding
+    only. Sliding it along, adding a voxel and taking one off, leaves dust of 1e-14 beside a
+    bright edge; ANTs calls a window flat below 2e-16, so windows of nothing but background
+    counted as signal, and a fit could drift 0.01 mm from ANTs' over a level.
+    ``bare`` leaves out the gradients: x holds each half's factor, y and z are undefined.
+    ``scratch`` keeps the sums' 40 bytes a voxel between calls: fresh pages are a fifth of
+    the time."""
     f_np = np.ascontiguousarray(f.detach().numpy())
     m_np = np.ascontiguousarray(m.detach().numpy())
     w_np = np.ascontiguousarray(weight.detach().numpy())
     nz, ny, nx = f_np.shape
-    np_dt = f_np.dtype
     if n_box is None:
         n_np = box_sum_3d_cpu(weight[None], radius)[0].numpy()
     else:
         n_np = np.ascontiguousarray(n_box.detach().numpy())
-
-    ch5 = np.empty((5, nz, ny, nx), dtype=np_dt)
-    _with_threads(_local_cc_prepare_5ch_kernel, f_np, m_np, w_np, ch5)
-    if radius > 0:
-        tmp = np.empty_like(ch5)
-        _with_threads(_box_sum_x_zero_pad, ch5, tmp, radius)
-        _with_threads(_box_sum_y_zero_pad, tmp, ch5, radius)
-        _with_threads(_box_sum_z_zero_pad, ch5, tmp, radius)
-        sums5 = tmp
-    else:
-        sums5 = ch5
-
-    scale = max(float(np.abs(f_np).max()), float(np.abs(m_np).max()), 1e-10)
-    thr = local_cc_eps * scale * scale
-    thr_r2 = thr * scale * scale
-    tiny_val = float(torch.finfo(f.dtype).tiny)
-
-    ufx = np.empty_like(f_np)
-    ufy = np.empty_like(f_np)
-    ufz = np.empty_like(f_np)
-    umx = np.empty_like(f_np)
-    umy = np.empty_like(f_np)
-    umz = np.empty_like(f_np)
-    slice_r2 = np.empty(nz, dtype=np.float64)
-    slice_cnt = np.empty(nz, dtype=np.int64)
+    scratch = {} if scratch is None else scratch
+    sums = scratch.get("sums")
+    if sums is None or sums.shape != (nz, ny, 5 * nx):
+        sums = scratch["sums"] = np.empty((nz, ny, 5 * nx))
+    uf, um = np.empty((3, nz, ny, nx), f_np.dtype), np.empty((3, nz, ny, nx), f_np.dtype)
+    tally = np.empty((ny, 2))
+    _with_threads(_cc_planes, f_np, m_np, w_np, radius, sums)
     _with_threads(
-        _local_cc_finish_kernel,
-        f_np,
-        m_np,
-        w_np,
-        n_np,
-        sums5,
-        thr,
-        thr_r2,
-        tiny_val,
-        ufx,
-        ufy,
-        ufz,
-        umx,
-        umy,
-        umz,
-        slice_r2,
-        slice_cnt,
-    )
-    cnt = max(int(slice_cnt.sum()), 1)
-    cost = torch.tensor(-float(slice_r2.sum()) / float(cnt), dtype=f.dtype)
-    return (
-        cost,
-        (torch.from_numpy(ufx), torch.from_numpy(ufy), torch.from_numpy(ufz)),
-        (torch.from_numpy(umx), torch.from_numpy(umy), torch.from_numpy(umz)),
-    )
+        _cc_columns, f_np, m_np, w_np, n_np, sums, radius, local_cc_eps,
+        float(torch.finfo(f.dtype).tiny), bare, uf, um, tally,
+    )  # fmt: skip
+    total, count = tally.sum(0)
+    cost = torch.tensor(-float(total) / max(float(count), 1.0), dtype=f.dtype)
+    (fx, fy, fz), (mx, my, mz) = torch.from_numpy(uf), torch.from_numpy(um)
+    return cost, (fx, fy, fz), (mx, my, mz)
 
 
 @njit(inline="always")
@@ -5748,6 +5919,211 @@ def _trilinear_zeros_3ch(d, nx, ny, nz, x, y, z):
 
 
 @njit(parallel=True, cache=True)
+def _warp_level_kernel(v, ex, ey, ez, step, beyond, out):
+    nz, ny, nx = v.shape
+    mz, my, mx = ex.shape
+    dt = ex.dtype
+    sz, sy, sx = step
+    # both grids share their centre
+    z0 = 0.5 * (nz - 1) - 0.5 * (mz - 1) * sz
+    y0 = 0.5 * (ny - 1) - 0.5 * (my - 1) * sy
+    x0 = 0.5 * (nx - 1) - 0.5 * (mx - 1) * sx
+    for k in prange(mz):  # ty: ignore[not-iterable]
+        for j in range(my):
+            for i in range(mx):
+                x = x0 + (i + float(ex[k, j, i])) * sx
+                y = y0 + (j + float(ey[k, j, i])) * sy
+                z = z0 + (k + float(ez[k, j, i])) * sz
+                s = beyond
+                if (
+                    x >= -0.5
+                    and x < nx - 0.5
+                    and y >= -0.5
+                    and y < ny - 0.5
+                    and z >= -0.5
+                    and z < nz - 0.5
+                ):
+                    s = 0.0
+                    x = min(max(x, 0.0), nx - 1.0)
+                    y = min(max(y, 0.0), ny - 1.0)
+                    z = min(max(z, 0.0), nz - 1.0)
+                    ix = int(x)
+                    iy = int(y)
+                    iz = int(z)
+                    fx = x - ix
+                    fy = y - iy
+                    fz = z - iz
+                    for c in range(8):
+                        cx = ix + (c & 1)
+                        cy = iy + ((c >> 1) & 1)
+                        cz = iz + (c >> 2)
+                        if cx >= nx or cy >= ny or cz >= nz:
+                            continue
+                        w = fx if c & 1 else 1.0 - fx
+                        w *= fy if c & 2 else 1.0 - fy
+                        w *= fz if c & 4 else 1.0 - fz
+                        s += w * v[cz, cy, cx]
+                out[k, j, i] = dt.type(s)
+
+
+def warp_level_cpu(
+    full: Tensor,
+    xd: Tensor,
+    yd: Tensor,
+    zd: Tensor,
+    factors: tuple[int, int, int],
+    beyond: float = 0.0,
+) -> Tensor:
+    """Fused CPU ``formwarp._warp_level_from_full``."""
+    v, ex, ey, ez = (np.ascontiguousarray(t.detach().numpy()) for t in (full, xd, yd, zd))
+    out = np.empty_like(ex)
+    step = tuple(float(f) for f in factors)
+    _with_threads(_warp_level_kernel, v, ex, ey, ez, step, float(beyond), out)
+    return torch.from_numpy(out)
+
+
+@njit(inline="always")
+def _mattes_bins(a, b, a_lo, a_width, b_lo, b_width, bins):
+    """(fixed bin, first of the four moving bins, offset in [0, 1) into the spline)."""
+    fi = min(max(int((a - a_lo) / a_width + 2.0), 2), bins - 3)
+    term = (b - b_lo) / b_width + 2.0
+    mi = min(max(int(term), 2), bins - 3)
+    return fi, mi - 1, mi + 1.0 - term
+
+
+@njit(parallel=True, cache=True)
+def _mattes_histogram_kernel(f, m, inside, f_lo, f_width, m_lo, m_width, bins, parts):
+    nz, ny, nx = f.shape
+    for k in prange(nz):  # ty: ignore[not-iterable]
+        h = parts[k]
+        for j in range(ny):
+            for i in range(nx):
+                if not inside[k, j, i] > 0:
+                    continue
+                fi, b, t = _mattes_bins(
+                    float(f[k, j, i]), float(m[k, j, i]), f_lo, f_width, m_lo, m_width, bins
+                )
+                s = 1.0 - t
+                h[fi, b] += t * t * t / 6.0
+                h[fi, b + 1] += (4.0 + s * s * (3.0 * s - 6.0)) / 6.0
+                h[fi, b + 2] += (4.0 + t * t * (3.0 * t - 6.0)) / 6.0
+                h[fi, b + 3] += s * s * s / 6.0
+
+
+@njit(parallel=True, cache=True)
+def _mattes_force_kernel(f, m, inside, f_lo, f_width, m_lo, m_width, bins, table, out):
+    nz, ny, nx = f.shape
+    dt = out.dtype
+    for k in prange(nz):  # ty: ignore[not-iterable]
+        for j in range(ny):
+            for i in range(nx):
+                if not inside[k, j, i] > 0:
+                    out[k, j, i] = 0.0
+                    continue
+                fi, b, t = _mattes_bins(
+                    float(f[k, j, i]), float(m[k, j, i]), f_lo, f_width, m_lo, m_width, bins
+                )
+                s = 1.0 - t
+                row = table[fi]
+                out[k, j, i] = dt.type(
+                    0.5 * s * s * row[b + 3]
+                    + t * (2.0 - 1.5 * t) * row[b + 2]
+                    - s * (2.0 - 1.5 * s) * row[b + 1]
+                    - 0.5 * t * t * row[b]
+                )
+
+
+def mattes_histogram_cpu(
+    f: Tensor, m: Tensor, inside: Tensor, scale: tuple[float, float, float, float], bins: int
+) -> Tensor:
+    """``(fixed, moving)`` counts of ``ants_metrics._mattes_force``; ``scale`` is the low end
+    and bin width of each image. One part per slice, so the thread count cannot show."""
+    a, b, w = (np.ascontiguousarray(t.detach().numpy()) for t in (f, m, inside))
+    parts = np.zeros((a.shape[0], bins, bins))
+    _with_threads(_mattes_histogram_kernel, a, b, w, *scale, bins, parts)
+    return torch.from_numpy(parts.sum(axis=0))
+
+
+def mattes_force_cpu(
+    f: Tensor,
+    m: Tensor,
+    inside: Tensor,
+    scale: tuple[float, float, float, float],
+    table: Tensor,
+) -> Tensor:
+    """Each voxel's spline slopes against its row of ``table``."""
+    a, b, w = (np.ascontiguousarray(t.detach().numpy()) for t in (f, m, inside))
+    out = np.empty_like(a)
+    tab = np.ascontiguousarray(table.detach().numpy())
+    _with_threads(_mattes_force_kernel, a, b, w, *scale, tab.shape[0], tab, out)
+    return torch.from_numpy(out)
+
+
+@njit(cache=True)
+def _label_run(v, x, y, z, out):  # pragma: no cover - compiled
+    """``interp.label_resample_3d`` at a run of points, for each volume of ``v``."""
+    n_ch, nz, ny, nx = v.shape
+    lab, w = np.empty(8), np.empty(8)
+    for p in range(x.size):
+        a, b, c = float(x[p]), float(y[p]), float(z[p])
+        if not (
+            a >= -0.5 and a <= nx - 0.5 and b >= -0.5 and b <= ny - 0.5
+            and c >= -0.5 and c <= nz - 0.5
+        ):  # fmt: skip
+            out[:, p] = 0
+            continue
+        i, j, k = math.floor(a), math.floor(b), math.floor(c)
+        fx, fy, fz = a - i, b - j, c - k
+        i0, j0, k0 = max(int(i), 0), max(int(j), 0), max(int(k), 0)
+        i1, j1, k1 = min(int(i) + 1, nx - 1), min(int(j) + 1, ny - 1), min(int(k) + 1, nz - 1)
+        w[0], w[1] = (1 - fz) * (1 - fy) * (1 - fx), (1 - fz) * (1 - fy) * fx
+        w[2], w[3] = (1 - fz) * fy * (1 - fx), (1 - fz) * fy * fx
+        w[4], w[5] = fz * (1 - fy) * (1 - fx), fz * (1 - fy) * fx
+        w[6], w[7] = fz * fy * (1 - fx), fz * fy * fx
+        for ch in range(n_ch):
+            u = v[ch]
+            lab[0], lab[1], lab[2], lab[3] = (
+                u[k0, j0, i0],
+                u[k0, j0, i1],
+                u[k0, j1, i0],
+                u[k0, j1, i1],
+            )
+            lab[4], lab[5], lab[6], lab[7] = (
+                u[k1, j0, i0],
+                u[k1, j0, i1],
+                u[k1, j1, i0],
+                u[k1, j1, i1],
+            )
+            best, top, mixed = lab[0], -1.0, False
+            for q in range(1, 8):
+                mixed |= lab[q] != best
+            if mixed:
+                for q in range(8):
+                    vote = 0.0
+                    for r in range(8):
+                        if lab[r] == lab[q]:
+                            vote += w[r]
+                    if vote > top or (vote == top and lab[q] < best):
+                        best, top = lab[q], vote
+            out[ch, p] = best
+
+
+@njit(parallel=True, cache=True)
+def _label_runs(v, x, y, z, run, out):  # pragma: no cover - compiled
+    for g in prange((x.size + run - 1) // run):  # ty: ignore[not-iterable]
+        s = slice(g * run, min((g + 1) * run, x.size))
+        _label_run(v, x[s], y[s], z[s], out[:, s])
+
+
+def label_resample_cpu(volumes: Tensor, x: Tensor, y: Tensor, z: Tensor) -> Tensor:
+    """``volumes`` (C, z, y, x) at flat points: the label most of each point belongs to."""
+    v, *at = (np.ascontiguousarray(t.detach().numpy()) for t in (volumes, x, y, z))
+    out = np.empty((v.shape[0], at[0].size), v.dtype)
+    _with_threads(_label_runs, v, *at, 4096, out)
+    return torch.from_numpy(out)
+
+
+@njit(parallel=True, cache=True)
 def _sample_field_zeros_kernel(d, ex, ey, ez, ox, oy, oz):
     _, nz, ny, nx = d.shape
     dt = ex.dtype
@@ -5786,8 +6162,59 @@ def sample_field_zeros_cpu(
 
 
 @njit(parallel=True, cache=True)
-def _invert_itk_residual_kernel(d, ex, ey, ez, cx, cy, cz, norms, slice_max, slice_sum):
+def _compose_scaled_kernel(d, ex, ey, ez, scale, ox, oy, oz):
     _, nz, ny, nx = d.shape
+    dt = ex.dtype
+    for z in prange(nz):  # ty: ignore[not-iterable]
+        for y in range(ny):
+            for x in range(nx):
+                vx = float(ex[z, y, x])
+                vy = float(ey[z, y, x])
+                vz = float(ez[z, y, x])
+                s0, s1, s2 = _trilinear_zeros_3ch(d, nx, ny, nz, x + vx, y + vy, z + vz)
+                ox[z, y, x] = dt.type(vx + scale * s0)
+                oy[z, y, x] = dt.type(vy + scale * s1)
+                oz[z, y, x] = dt.type(vz + scale * s2)
+
+
+def compose_scaled_cpu(
+    update: tuple[Tensor, Tensor, Tensor], warping: tuple[Tensor, Tensor, Tensor], scale: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Fused CPU ``formwarp._compose_update``."""
+    d = np.ascontiguousarray(torch.stack(update).detach().numpy())
+    e = [np.ascontiguousarray(c.detach().numpy()) for c in warping]
+    ox, oy, oz = (np.empty_like(c) for c in e)
+    _with_threads(_compose_scaled_kernel, d, *e, float(scale), ox, oy, oz)
+    return torch.from_numpy(ox), torch.from_numpy(oy), torch.from_numpy(oz)
+
+
+@njit(parallel=True, cache=True)
+def _field_peak_kernel(dx, dy, dz, ruler, tops):
+    nz, ny, nx = dx.shape
+    xx, yy, zz, xy, xz, yz = ruler
+    for z in prange(nz):  # ty: ignore[not-iterable]
+        top = 0.0
+        for y in range(ny):
+            for x in range(nx):
+                a = float(dx[z, y, x])
+                b = float(dy[z, y, x])
+                c = float(dz[z, y, x])
+                top = max(top, a * (xx * a + xy * b + xz * c) + b * (yy * b + yz * c) + zz * c * c)
+        tops[z] = top
+
+
+def field_peak_cpu(d: tuple[Tensor, Tensor, Tensor], ruler: tuple[float, ...]) -> float:
+    """Length of a field's longest vector by ``formwarp._ruler``."""
+    tops = np.zeros(d[0].shape[0])
+    parts = (np.ascontiguousarray(c.detach().numpy()) for c in d)
+    _with_threads(_field_peak_kernel, *parts, ruler, tops)
+    return float(tops.max()) ** 0.5
+
+
+@njit(parallel=True, cache=True)
+def _invert_itk_residual_kernel(d, ex, ey, ez, cx, cy, cz, norms, ruler, slice_max, slice_sum):
+    _, nz, ny, nx = d.shape
+    xx, yy, zz, xy, xz, yz = ruler
     dt = ex.dtype
     for z in prange(nz):  # ty: ignore[not-iterable]
         fz = float(z)
@@ -5806,7 +6233,9 @@ def _invert_itk_residual_kernel(d, ex, ey, ez, cx, cy, cz, norms, slice_max, sli
                 cx[z, y, x] = dt.type(rx)
                 cy[z, y, x] = dt.type(ry)
                 cz[z, y, x] = dt.type(rz)
-                nrm = math.sqrt(rx * rx + ry * ry + rz * rz)
+                nrm = math.sqrt(
+                    rx * (xx * rx + xy * ry + xz * rz) + ry * (yy * ry + yz * rz) + zz * rz * rz
+                )
                 norms[z, y, x] = dt.type(nrm)
                 if nrm > z_max:
                     z_max = nrm
@@ -5842,6 +6271,7 @@ def invert_field_itk_cpu(
     max_iter: int,
     mean_tol: float,
     max_tol: float,
+    ruler: tuple[float, ...],
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Fused in-place CPU ``formwarp._invert_field_itk`` (zero meshgrids, zero clones)."""
     d_np = np.ascontiguousarray(torch.stack(d).detach().numpy())
@@ -5864,8 +6294,9 @@ def invert_field_itk_cpu(
     inv_n = 1.0 / float(max(nz * ny * nx, 1))
     for it in range(max_iter):
         _with_threads(
-            _invert_itk_residual_kernel, d_np, ex, ey, ez, cx, cy, cz, norms, slice_max, slice_sum
-        )
+            _invert_itk_residual_kernel, d_np, ex, ey, ez, cx, cy, cz, norms, ruler,
+            slice_max, slice_sum,
+        )  # fmt: skip
         max_n = float(slice_max.max())
         mean_n = float(slice_sum.sum()) * inv_n
         eps = 0.75 if it == 0 else 0.5

@@ -289,6 +289,7 @@ CASES: dict[str, tuple[str, object]] = {
             )
         ),
     ),
+    "label_resample": ("label vote, 30 labels, (128,128,128)", lambda d, t: _label_vote(d, t)),
     "reduce_ss": (
         "sum-of-squares (50k,1000)",
         lambda d, t: lambda A=_build((50000, 1000), d, t): (A * A).sum(dim=-1),
@@ -317,6 +318,18 @@ def _unpoliced_wsinc5_affine():
     interp.cpu_if_mps = lambda device, op: device
     interp._one_pass_on_metal = lambda *a: False  # the row is about the torch gather
     return affine.apply_affine_wsinc5
+
+
+def _label_vote(device: str, dtype: torch.dtype):
+    """The CPU's compiled kernel against the torch vote its routing hides."""
+    from fastfuncstuff.processing.interp import _label_votes, label_resample_3d
+
+    v = (_build((128, 128, 128), device, dtype) * 5).round()
+    ijk = torch.meshgrid(*[torch.arange(128, dtype=dtype, device=device)] * 3, indexing="ij")
+    at = [c.reshape(-1) * 0.97 + 1.3 for c in reversed(ijk)]
+    if torch.device(device).type == "cpu":
+        return lambda: label_resample_3d(v, *at)
+    return lambda: _label_votes(v[None], *at)
 
 
 def _warm_metal() -> None:
