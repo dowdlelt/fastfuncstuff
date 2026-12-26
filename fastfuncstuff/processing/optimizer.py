@@ -382,7 +382,6 @@ def optimize_warp_params_gauss_newton(
         on_accept(torch.ones(B, dtype=torch.bool, device=device))
     best_params = params.clone()
     lam = torch.full((B, 1, 1), lam0, device=device, dtype=torch.float32)
-    eye = torch.eye(n_params, device=device, dtype=torch.float32).expand(B, -1, -1)
 
     if stop_rule not in ("first_reject", "freeze"):
         raise ValueError(f"unknown GN stop rule {stop_rule!r}")
@@ -403,8 +402,9 @@ def optimize_warp_params_gauss_newton(
         # Marquardt scaling: damp each parameter by its own curvature rather than
         # by a shared absolute value, so the step is invariant to how the basis
         # happens to be scaled.
-        diag = torch.diagonal(hmat, dim1=-2, dim2=-1).clamp_min(1e-12)
-        damped = hmat + lam * torch.diag_embed(diag) + 1e-9 * eye
+        damped = hmat.clone()
+        diag = torch.diagonal(damped, dim1=-2, dim2=-1)
+        diag += lam[:, 0] * diag.clamp_min(1e-12) + 1e-9
         try:
             delta = plinalg.solve(damped, grad.unsqueeze(-1)).squeeze(-1)
         except RuntimeError:
@@ -439,27 +439,22 @@ def optimize_warp_params_gauss_newton(
             small = gain < gain_tolerance * (start_costs - trial_costs)
         best_params = torch.where(better.unsqueeze(-1), trial, best_params)
         best_costs = torch.where(better, trial_costs, best_costs)
-        if on_accept is not None and bool(better.any()):
+        if freeze:
+            capped = (~better) & (lam.view(B) * lam_up >= lam_cap)
+            frozen = frozen | (better & small) | capped
+            stop = frozen.all()
+        else:
+            stop = ((~better) | small).all()
+        stop, moved = torch.stack([stop, better.any()]).tolist()  # one sync for both
+        if on_accept is not None and moved:
             on_accept(better)
+        if stop:
+            break
         # Classic Levenberg feedback, per patch: trust the model more when it
         # worked, less when it did not.
-        lam = torch.where(
-            better.view(B, 1, 1),
-            (lam * lam_down).clamp_min(1e-9),
-            (lam * lam_up).clamp_max(lam_cap),
-        )
-
-        if freeze:
-            capped = (~better) & (lam.view(B) >= lam_cap)
-            frozen = frozen | (better & small) | capped
-            if bool(frozen.all()):
-                break
-            if bool(better.any()):
-                hmat = grad = None
-        else:
+        lam = (lam * torch.where(better, lam_down, lam_up).view(B, 1, 1)).clamp_(1e-9, lam_cap)
+        if moved or not freeze:
             hmat = grad = None
-            if bool(((~better) | small).all()):
-                break
 
     stats = BatchOptStats(
         steps_run=iters_done,

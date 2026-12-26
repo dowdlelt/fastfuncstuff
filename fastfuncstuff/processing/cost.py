@@ -24,9 +24,9 @@ from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.utils import accum_dtype, cpu_if_mps, replicate_pad_3d, to_linalg_f64
 
 try:
-    from .newton_triton import moments_triton, newton_rows_triton
+    from .newton_triton import moments_triton, newton_rows_triton, statistics_triton
 except Exception:  # pragma: no cover - Triton is optional and CUDA-only
-    moments_triton = newton_rows_triton = None
+    moments_triton = newton_rows_triton = statistics_triton = None
 
 
 def pearson_correlation(base: Tensor, source: Tensor, weight: Tensor | None = None) -> Tensor:
@@ -1134,20 +1134,10 @@ class BatchedIncrementalCorrelation:
         (self._sw_fixed, self._swx_fixed, self._swy_fixed,
          self._swxx_fixed, self._swyy_fixed, self._swxy_fixed) = m.unbind(1)  # fmt: skip
 
-    def _statistics(self, x: Tensor, y: Tensor, w: Tensor) -> tuple[Tensor, ...]:
-        """``r, a, b, xbar, ybar, curv`` per patch (see :meth:`evaluate_parts`; ``r`` before
-        the Fisher z) from the fused sums. CUDA."""
-        m = moments_triton(x, y, w, self.base_clip, self.source_clip) + self._fixed
-        inv = m[:, 0].clamp(min=1e-10).reciprocal()
-        mean = m[:, 1:3] * inv[:, None]
-        var = (m[:, 3:5] * inv[:, None] - mean * mean).clamp(min=1e-20)
-        r = (m[:, 5] * inv - mean[:, 0] * mean[:, 1]) / (var[:, 0] * var[:, 1]).sqrt()
-        a = inv / (var[:, 0] * var[:, 1]).sqrt()
-        c = inv / var[:, 1]
-        if self.fisher_z:
-            fz = (r.abs() < 0.9999) / (1.0 - r * r)
-            a, c = a * fz, c * fz
-        return r, a, c * r, mean[:, 0], mean[:, 1], c * r.clamp(min=0.1)
+    def _statistics(self, x: Tensor, y: Tensor, w: Tensor) -> tuple[Tensor, Tensor]:
+        return statistics_triton(
+            x, y, w, self.base_clip, self.source_clip, self._fixed, self.fisher_z
+        )
 
     def fused(self, *patches: Tensor) -> bool:
         return self._fixed is not None and _fused(*patches)
@@ -1156,11 +1146,10 @@ class BatchedIncrementalCorrelation:
         self, base_patches: Tensor, source_patches: Tensor, weight_patches: Tensor
     ) -> tuple[Tensor, Tensor]:
         """:meth:`evaluate_parts` folded into what ``gn_triton.gn_rows_triton`` reads. CUDA."""
-        _, *stats = self._statistics(base_patches, source_patches, weight_patches)
+        _, stats = self._statistics(base_patches, source_patches, weight_patches)
         return newton_rows_triton(
-            base_patches, source_patches, weight_patches, torch.stack(stats).float(),
-            self.base_clip, self.source_clip,
-        )  # fmt: skip
+            base_patches, source_patches, weight_patches, stats, self.base_clip, self.source_clip
+        )
 
     def evaluate(
         self,

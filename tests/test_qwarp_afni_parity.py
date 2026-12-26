@@ -18,7 +18,6 @@ from fastfuncstuff.processing.penalty import (
     _strain_energy_grads,
     basis_differences,
     compute_penalty_batched,
-    penalty_curvature,
     penalty_newton,
 )
 from fastfuncstuff.processing.weight import _median_filter_ball
@@ -133,9 +132,11 @@ def test_penalty_curvature_points_where_the_true_one_does(outside):
 
     full = torch.autograd.functional.hessian(penalty, torch.zeros(3, 12))
     true = torch.stack([full[i, :, i] for i in range(3)])
-    ours = penalty_curvature(
+    slope, ours = penalty_newton(
         *d, 0.07, ext, basis_differences(basis, (n, n, n)), torch.full((3,), 4.5), [0, 1, 2]
     )
+    want = torch.autograd.functional.jacobian(penalty, torch.zeros(3, 12))
+    torch.testing.assert_close(slope, want, rtol=1e-3, atol=1e-4)
     r = torch.corrcoef(torch.stack([true.flatten(), ours.flatten()]))[0, 1]
     assert r > 0.99
     assert torch.linalg.eigvalsh(ours).min() > -1e-4 * ours.abs().max()
@@ -163,15 +164,55 @@ def test_a_wall_ahead_does_not_eat_the_budget():
 
 
 @pytest.mark.gpu
-def test_newton_pieces_agree_on_cpu_and_gpu():
+@pytest.mark.parametrize("dims", [[0, 1, 2], [1]])
+def test_penalty_step_agrees_on_cpu_and_gpu(dims):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA kernels")
     d, n = _squeezed(5), 9
+    d[:, 0] *= 0.1  # a patch with nothing past the deadband
     basis = build_3d_basis_cubic(n, n, n, CPU)
-    args = (torch.full((5,), 3.0, dtype=torch.float64), basis_differences(basis, (n, n, n)))
-    hw = torch.full((3,), 4.5)
-    cpu = penalty_newton(*d, 0.07, *args, hw, [0, 1, 2])
-    gpu = penalty_newton(*d.cuda(), 0.07, *(a.cuda() for a in args), hw.cuda(), [0, 1, 2])
+    ext, db = torch.full((5,), 3.0, dtype=torch.float64), basis_differences(basis, (n, n, n))
+    hw = torch.tensor([4.5, 5.5, 6.5])[dims]
+    cpu = penalty_newton(*d, 0.07, ext, db, hw, dims)
+    gpu = penalty_newton(*d.cuda(), 0.07, ext.cuda(), db.cuda(), hw.cuda(), dims)
     for a, b in zip(cpu, gpu, strict=True):
         torch.testing.assert_close(b.cpu(), a, rtol=1e-4, atol=1e-4 * float(a.abs().max()))
+    assert not gpu[0][0].any()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("clip", [None, (20.0, 90.0), (20.0, 90.0, 15.0, 95.0)])
+def test_score_step_agrees_on_cpu_and_gpu(clip):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA kernels")
+    from fastfuncstuff.processing.gn_triton import gn_rows_triton
+    from fastfuncstuff.processing.warp import _gn_accumulate
+
+    g = torch.Generator().manual_seed(1)
+    b, v = 5, 3000
+    base = (100 * torch.rand(b, v, generator=g)).round()
+    src = (0.6 * base + 50 * torch.rand(b, v, generator=g)).round()
+    w = torch.rand(b, v, generator=g) * (torch.arange(v) > 300)
+    fixed = torch.tensor([1.0, 50, 50, 3400, 3300, 3100], dtype=torch.float64).repeat(b, 1) * 2e4
+    grad3, bt = torch.randn(3, b, v, generator=g), torch.randn(v, 4, generator=g)
+    hw = torch.tensor([4.0, 5.0, 6.0]).view(3, 1, 1)
+
+    cpu = BatchedIncrementalCorrelation("pearclp", clip, clip, fisher_z=True)
+    cpu._set_fixed(fixed)
+    _, slope, weight, curv = cpu.evaluate_parts(base, src, w)
+    root = curv.sqrt()[:, None]
+    res = torch.where(weight > 0, slope / (weight.clamp_min(1e-20) * root), 0.0)
+    want = _gn_accumulate(grad3, hw, bt, (1 / root).expand(b, v), weight, res, None, v, None)
+
+    gpu = BatchedIncrementalCorrelation("pearclp", clip, clip, fisher_z=True)
+    gpu._set_fixed(fixed.cuda())
+    args = (base.cuda(), src.cuda(), w.cuda())
+    got = gn_rows_triton(grad3.cuda(), hw.cuda(), bt.cuda(), *gpu.newton_rows(*args))
+    torch.testing.assert_close(
+        gpu.evaluate(*args).cpu(), cpu.evaluate(base, src, w), rtol=1e-6, atol=0
+    )
+    for x, y in zip(got, want, strict=True):
+        torch.testing.assert_close(x.cpu(), y, rtol=1e-4, atol=1e-5 * float(y.abs().max()))
 
 
 def test_fir_gaussian_is_afnis():

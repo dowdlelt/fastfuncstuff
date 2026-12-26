@@ -77,6 +77,42 @@ def _moments_kernel(
 
 
 @triton.jit
+def _statistics_kernel(
+    part_ptr,  # (B, NSPLIT, 6) float64
+    fixed_ptr,  # (B, 6) float64
+    r_ptr,  # (B,) float64
+    stat_ptr,  # (5, B) float32
+    B, n_split,
+    FISHER: tl.constexpr, NSPLIT_PAD: tl.constexpr,
+):  # fmt: skip
+    b = tl.program_id(0)
+    at = tl.arange(0, NSPLIT_PAD)
+    ok = at < n_split
+    p = part_ptr + b * n_split * 6 + at * 6
+    f = fixed_ptr + b * 6
+    sw = tl.load(f) + tl.sum(tl.load(p, mask=ok, other=0.0))
+    inv = 1.0 / tl.maximum(sw, 1e-10)
+    xbar = (tl.load(f + 1) + tl.sum(tl.load(p + 1, mask=ok, other=0.0))) * inv
+    ybar = (tl.load(f + 2) + tl.sum(tl.load(p + 2, mask=ok, other=0.0))) * inv
+    vxx = (tl.load(f + 3) + tl.sum(tl.load(p + 3, mask=ok, other=0.0))) * inv - xbar * xbar
+    vyy = (tl.load(f + 4) + tl.sum(tl.load(p + 4, mask=ok, other=0.0))) * inv - ybar * ybar
+    vxy = (tl.load(f + 5) + tl.sum(tl.load(p + 5, mask=ok, other=0.0))) * inv - xbar * ybar
+    vxx, vyy = tl.maximum(vxx, 1e-20), tl.maximum(vyy, 1e-20)
+    sd = tl.sqrt(vxx * vyy)
+    r = vxy / sd
+    a, c = inv / sd, inv / vyy
+    if FISHER:
+        fz = tl.where((r > -0.9999) & (r < 0.9999), 1.0 / (1.0 - r * r), 0.0)
+        a, c = a * fz, c * fz
+    tl.store(r_ptr + b, r)
+    tl.store(stat_ptr + b, a.to(tl.float32))
+    tl.store(stat_ptr + B + b, (c * r).to(tl.float32))
+    tl.store(stat_ptr + 2 * B + b, xbar.to(tl.float32))
+    tl.store(stat_ptr + 3 * B + b, ybar.to(tl.float32))
+    tl.store(stat_ptr + 4 * B + b, (c * tl.maximum(r, 0.1)).to(tl.float32))
+
+
+@triton.jit
 def _rows_kernel(
     x_ptr, y_ptr, w_ptr,  # (B, V)
     stat_ptr,  # (5, B): a, b, xbar, ybar, curv
@@ -119,6 +155,27 @@ def _split(b: int, v: int, block: int) -> int:
 
 def moments_triton(x: Tensor, y: Tensor, w: Tensor, x_clip, y_clip) -> Tensor:
     """(B, 6) float64 weighted sums ``w, wx, wy, wxx, wyy, wxy`` of clipped (B, V) patches."""
+    return _moments(x, y, w, x_clip, y_clip).sum(1)
+
+
+def statistics_triton(
+    x: Tensor, y: Tensor, w: Tensor, x_clip, y_clip, fixed: Tensor, fisher_z: bool
+) -> tuple[Tensor, Tensor]:
+    """``r`` (B,), float64 and before the Fisher z, and ``a, b, xbar, ybar, curv`` as a
+    (5, B) float32 table (see ``BatchedIncrementalCorrelation.evaluate_parts``), from the
+    patches' sums added to the (B, 6) ones outside them."""
+    part = _moments(x, y, w, x_clip, y_clip)
+    b, n = part.shape[:2]
+    r = torch.empty(b, device=x.device, dtype=torch.float64)
+    stats = torch.empty((5, b), device=x.device, dtype=torch.float32)
+    _statistics_kernel[(b,)](
+        part, fixed.contiguous(), r, stats, b, n,
+        FISHER=fisher_z, NSPLIT_PAD=triton.next_power_of_2(n),
+    )  # fmt: skip
+    return r, stats
+
+
+def _moments(x: Tensor, y: Tensor, w: Tensor, x_clip, y_clip) -> Tensor:
     b, v = x.shape
     n = _split(b, v, 128)
     xm, xa = _clip_args(x_clip)
@@ -128,7 +185,7 @@ def moments_triton(x: Tensor, y: Tensor, w: Tensor, x_clip, y_clip) -> Tensor:
         x.contiguous(), y.contiguous(), w.contiguous(), out, v, n, *xa, *ya,
         XMODE=xm, YMODE=ym, BLOCK=128,
     )  # fmt: skip
-    return out.sum(1)
+    return out
 
 
 def newton_rows_triton(
