@@ -316,7 +316,9 @@ _MPS_CPU_OPS: dict[str, str] = {
 
 # Ops that either side wins by size: up to this many units on the CPU, above it on Metal,
 # where a call costs ~1 ms however little it does. Measured with scripts/bench_mps_sizes.py,
-# copies between the two included. torch 2.14 M4 Max.
+# copies between the two included. torch 2.14 M4 Max. Only for calls a run makes many of:
+# ffs_util_blur -mask makes one, and there the CPU wins the call by up to 10x below 1M voxels
+# a volume but loses the run (1.4 vs 1.1 s), loading its compiled kernel.
 _MPS_CPU_UP_TO: dict[str, tuple[float, str]] = {
     "blok_score": (
         3e6,
@@ -328,12 +330,6 @@ _MPS_CPU_UP_TO: dict[str, tuple[float, str]] = {
         1.5e6,
         "the same with its gradient. 10k x 1 0.46 ms CPU vs 2.5 Metal, 300k x 5 a tie, "
         "300k x 17 12.6 vs 3.9, 2M x 17 69 vs 16",
-    ),
-    "masked_blur": (
-        1.1e6,
-        "voxels a volume of ffs_util_blur -mask, however many volumes. 96x96x64 x 200 "
-        "68 ms CPU vs 92 Metal (4 mm), 128x128x90 x 20 28 vs 14, 200x200x120 x 20 71 vs 42 "
-        "(180 vs 50 at 8 mm)",
     ),
 }
 
