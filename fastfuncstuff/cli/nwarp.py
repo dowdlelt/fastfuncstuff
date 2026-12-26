@@ -17,7 +17,7 @@ import time
 
 import torch
 
-from fastfuncstuff.cli_help import OMOMS_HELP, FfsArgumentParser, FfsHelpFormatter
+from fastfuncstuff.cli_help import KERNEL_HELP, FfsArgumentParser, FfsHelpFormatter
 from fastfuncstuff.cli_utils import (
     add_batch_args,
     add_device_arg,
@@ -36,6 +36,7 @@ from fastfuncstuff.processing.nwarpforge import (
     nwarpforge,
     parse_nwarp_string,
 )
+from fastfuncstuff.processing.prefiltered_interp import TAPS
 from fastfuncstuff.surface.ribbon_args import add_depth_args, depth_requested
 from fastfuncstuff.utils import REGISTRATION_TF32
 
@@ -425,12 +426,11 @@ Examples:
             "quintic",
             "heptic",
             "wsinc5",
-            "omoms3",
-            "omoms5",
+            *TAPS,
         ],
         default="wsinc5",
         help="Final interpolation for source data (default: wsinc5). Use NN for "
-        "atlas/label data (only mode that preserves integer labels). " + OMOMS_HELP,
+        "atlas/label data (only mode that preserves integer labels). " + KERNEL_HELP,
     )
     interp_group.add_argument(
         "-ainterp",

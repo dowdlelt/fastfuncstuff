@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from fastfuncstuff.cli_help import OMOMS_HELP, FfsArgumentParser, FfsHelpFormatter, suggest
+from fastfuncstuff.cli_help import KERNEL_HELP, FfsArgumentParser, FfsHelpFormatter, suggest
 from fastfuncstuff.cli_utils import (
     add_batch_args,
     add_device_arg,
@@ -66,6 +66,7 @@ from fastfuncstuff.processing.motsim import (
 from fastfuncstuff.processing.motsim import (
     save_1d as save_motsim_1D,
 )
+from fastfuncstuff.processing.prefiltered_interp import TAPS
 from fastfuncstuff.processing.shiftcorr import (
     ShiftEstimate,
     apply_shift,
@@ -508,8 +509,7 @@ def parse_args(
             "quintic",
             "heptic",
             "wsinc5",
-            "omoms3",
-            "omoms5",
+            *TAPS,
             "fourier",
             "fourier3d",
         ],
@@ -517,7 +517,7 @@ def parse_args(
         dest="final_interp",
         help=(
             "For the output (default: wsinc5). On real runs the Fourier modes "
-            "(EXPERIMENTAL) left 3-4%% more motion-locked variance than wsinc5. " + OMOMS_HELP
+            "(EXPERIMENTAL) left 3-4%% more motion-locked variance than wsinc5. " + KERNEL_HELP
         ),
     )
     interp_group.add_argument(

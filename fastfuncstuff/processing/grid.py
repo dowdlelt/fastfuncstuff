@@ -36,7 +36,7 @@ from .interp import (
     _separable_resample_3d,
     trilinear_interpolate_multi,
 )
-from .prefiltered_interp import PREFILTERED, prefilter_matrix
+from .prefiltered_interp import PREFILTERED, TAPS, edge_table, prefilter_matrix
 
 # AFNI orientation letters name the side each axis *starts* from, so they are the
 # opposite of nibabel's axcodes (which name the side an axis points toward):
@@ -63,8 +63,7 @@ RMODES = {
     "quintic": "quintic",
     "heptic": "heptic",
     "wsinc5": "wsinc5",
-    "omoms3": "omoms3",
-    "omoms5": "omoms5",
+    **{name: name for name in TAPS},
 }
 
 
@@ -495,15 +494,17 @@ def _sample_batch(source: Tensor, sx: Tensor, sy: Tensor, sz: Tensor, interp: st
 
 def _axis_matrix(kernel_name: str, step: float, start: float, n_in: int, n_out: int) -> Tensor:
     """(n_out, n_in) weights that resample one axis at ``start + step * i``: the separable
-    kernel's taps, clamped at the ends, and a zero row where the point leaves the grid."""
+    kernel's taps, by its own rule past the ends, and a zero row where the point leaves the grid."""
     kernel_fn = _KERNELS[kernel_name][0]
     half = _kernel_half_width(kernel_name)
     # float32 points, as the voxel-wise route has them; float64 weights
     x = (torch.arange(n_out, dtype=torch.float32) * step + start).double()
     base = x.floor()
     w = kernel_fn(x - base)
-    idx = (base.long()[:, None] + torch.arange(-(half - 1), half + 1)).clamp(0, n_in - 1)
-    m = torch.zeros(n_out, n_in, dtype=torch.float64).scatter_add_(1, idx, w)
+    at = base.long()[:, None] + torch.arange(1, 2 * half + 1)
+    idx = torch.from_numpy(edge_table(kernel_name, n_in, half))[at.clamp(0, n_in + 2 * half - 1)]
+    m = torch.zeros(n_out, n_in, dtype=torch.float64)
+    m.scatter_add_(1, idx.clamp(min=0), w * (idx >= 0))
     if kernel_name in PREFILTERED:
         m = m @ torch.from_numpy(prefilter_matrix(kernel_name, n_in))
     m[(x < -0.5) | (x > n_in - 0.5)] = 0.0

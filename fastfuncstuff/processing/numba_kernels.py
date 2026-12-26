@@ -19,7 +19,14 @@ import torch
 from numba import prange
 from torch import Tensor
 
-from .prefiltered_interp import PREFILTERED, prefilter_bands, tap_polynomials
+from .prefiltered_interp import (
+    PREFILTERED,
+    TAPS,
+    edge_margin,
+    edge_table,
+    prefilter_bands,
+    tap_polynomials,
+)
 
 # Python's division rules put a zero check, hence a branch that can raise, inside every
 # loop that divides, and LLVM will not vectorise those. NumPy's rules give inf/nan instead.
@@ -3098,8 +3105,9 @@ def _poly_block(nt: int, lanes: int, nc: int):
 
     @njit
     def block(
-        p0, p1, vol, nz, ny, nx, sz, xs, ys, zs, coef, zero_outside, out
+        p0, p1, vol, nz, ny, nx, sz, margin, xs, ys, zs, coef, zero_outside, out
     ):  # pragma: no cover - compiled
+        ex, ey, ez = nx - 2 * margin - 0.5, ny - 2 * margin - 0.5, nz - 2 * margin - 0.5
         yo = np.empty(nt, np.int64)
         zo = np.empty(nt, np.int64)
         w = np.empty(lanes, np.float32)
@@ -3107,14 +3115,12 @@ def _poly_block(nt: int, lanes: int, nc: int):
         patch = np.zeros(nt * nt * lanes, np.float32)
         for p in range(p0, p1):
             x, y, z = xs[p], ys[p], zs[p]
-            if zero_outside and not (
-                -0.5 <= x <= nx - 0.5 and -0.5 <= y <= ny - 0.5 and -0.5 <= z <= nz - 0.5
-            ):
+            if zero_outside and not (-0.5 <= x <= ex and -0.5 <= y <= ey and -0.5 <= z <= ez):
                 out[p] = 0.0
                 continue
             bx, by, bz = math.floor(x), math.floor(y), math.floor(z)
             fx, fy, fz = x - bx, y - by, z - bz
-            ix, iy, iz = int(bx), int(by), int(bz)
+            ix, iy, iz = int(bx) + margin, int(by) + margin, int(bz) + margin
             if zero_outside == 1 and fx < 1e-4 and fy < 1e-4 and fz < 1e-4:  # on a node
                 out[p] = vol[iz * sz + iy * nx + ix]
                 continue
@@ -3147,11 +3153,12 @@ _POLY_DEGREE = {4: 3, 6: 5, 8: 7, 10: 11}
 _poly_block_4, _poly_block_6, _poly_block_8, _poly_block_10 = (
     _poly_block(nt, _POLY_LANES[nt], _POLY_DEGREE[nt] + 1) for nt in (4, 6, 8, 10)
 )
+_poly_block_sinc = _poly_block(6, _POLY_LANES[6], len(tap_polynomials("lanczos")))
 
 
 @njit(parallel=True, cache=True)
 def _poly_resample_kernel(
-    vol, nz, ny, nx, sz, xs, ys, zs, nt, coef, zero_outside, out
+    vol, nz, ny, nx, sz, margin, xs, ys, zs, nt, coef, zero_outside, out
 ):  # pragma: no cover - compiled
     npt = xs.shape[0]
     blk = 2048
@@ -3163,11 +3170,14 @@ def _poly_resample_kernel(
         step += 1
     for bi in prange(nb):  # ty: ignore[not-iterable]  # numba prange
         p0 = (bi * step) % nb * blk
-        a = (p0, min(npt, p0 + blk), vol, nz, ny, nx, sz, xs, ys, zs, coef, zero_outside, out)
+        p1 = min(npt, p0 + blk)
+        a = (p0, p1, vol, nz, ny, nx, sz, margin, xs, ys, zs, coef, zero_outside, out)
         if nt == 10:
             _poly_block_10(*a)
         elif nt == 8:
             _poly_block_8(*a)
+        elif nt == 6 and coef.size > 48:
+            _poly_block_sinc(*a)
         elif nt == 6:
             _poly_block_6(*a)
         else:
@@ -3270,6 +3280,33 @@ def prefilter_cpu(vol: np.ndarray, name: str) -> tuple[np.ndarray, int]:
     return out, sz
 
 
+@njit(parallel=True, cache=True)
+def _pad_kernel(src, sy, sz, tz, ty, tx, margin, plane, out):  # pragma: no cover - compiled
+    ny, nx = ty.size, tx.size
+    for k in prange(tz.size):  # ty: ignore[not-iterable]  # numba prange
+        for j in range(ny):
+            row = out[k * plane + j * nx : k * plane + j * nx + nx]
+            if tz[k] < 0 or ty[j] < 0:
+                row[:] = _f32(0)
+                continue
+            line = src[tz[k] * sz + ty[j] * sy :]
+            row[margin : nx - margin] = line[: nx - 2 * margin]
+            for i in range(margin):
+                for at in (i, nx - 1 - i):
+                    row[at] = line[tx[at]] if tx[at] >= 0 else _f32(0)
+
+
+def _pad_edges_cpu(flat, shape, sz, name) -> tuple[np.ndarray, tuple[int, int, int], int]:
+    """``prefiltered_interp.pad_edges`` for a volume whose planes are ``sz`` apart:
+    ``(flat, padded shape, plane stride)``."""
+    m = edge_margin(name)
+    tz, ty, tx = (edge_table(name, n, m) for n in shape)
+    plane = _friendly_stride(ty.size * tx.size)
+    out = np.empty(plane * tz.size, np.float32)
+    _with_threads(_pad_kernel, flat, shape[2], sz, tz, ty, tx, m, plane, out)
+    return out, (tz.size, ty.size, tx.size), plane
+
+
 @njit(cache=True)
 def _taps_table(f, kid, wrad, hamming, ck, sk):  # pragma: no cover - compiled
     out = np.empty((f.shape[0], 10 if kid == 0 else 2 + 2 * kid))
@@ -3318,16 +3355,23 @@ def separable_resample_cpu(
     out = np.empty((src.shape[0], xs.shape[0]), dtype=src.dtype)
     irad, wrad, wcut, hamming = wsinc5
     pts = [t.detach().contiguous().numpy() for t in (xs, ys, zs)]
-    if kernel_name in PREFILTERED:
-        nt = tap_polynomials(kernel_name).shape[1]
-        coef = np.zeros((nt, _POLY_LANES[nt]), np.float32)
-        coef[:, :nt] = tap_polynomials(kernel_name)
+    if kernel_name in TAPS:
+        table, nt = tap_polynomials(kernel_name), TAPS[kernel_name]
+        coef = np.zeros((len(table), _POLY_LANES[nt]), np.float32)
+        coef[:, :nt] = table
+        margin, filtered = edge_margin(kernel_name), kernel_name in PREFILTERED
         for ch in range(src.shape[0]):
-            vol, plane = prefilter_cpu(src[ch], kernel_name)
+            shape = src.shape[1:]
+            if filtered:
+                vol, plane = prefilter_cpu(src[ch], kernel_name)
+            else:
+                vol, plane = src[ch].reshape(-1), shape[1] * shape[2]
+            if margin:
+                vol, shape, plane = _pad_edges_cpu(vol, shape, plane, kernel_name)
             # 2: a coefficient is not the sample, so no shortcut on the grid nodes
             _with_threads(
-                _poly_resample_kernel, vol, *src.shape[1:], plane, *pts,
-                nt, coef.reshape(-1), 2 * zero_outside, out[ch],
+                _poly_resample_kernel, vol, *shape, plane, margin, *pts,
+                nt, coef.reshape(-1), (1 + filtered) * zero_outside, out[ch],
             )  # fmt: skip
         res = torch.from_numpy(out)
         return res if batched else res[0]
@@ -3336,7 +3380,7 @@ def separable_resample_cpu(
         for ch in range(src.shape[0]):
             vol, plane = _cache_friendly_planes(src[ch], xs.shape[0])
             _with_threads(
-                _poly_resample_kernel, vol, *src.shape[1:], plane, *pts,
+                _poly_resample_kernel, vol, *src.shape[1:], plane, 0, *pts,
                 nt, coef, int(zero_outside), out[ch],
             )  # fmt: skip
         res = torch.from_numpy(out)

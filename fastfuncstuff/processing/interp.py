@@ -28,7 +28,14 @@ from torch import Tensor
 
 from fastfuncstuff.utils import cpu_if_mps
 
-from .prefiltered_interp import PREFILTERED, prefilter, tap_weights
+from .prefiltered_interp import (
+    PREFILTERED,
+    TAPS,
+    edge_margin,
+    pad_edges,
+    prefilter,
+    tap_weights,
+)
 
 try:
     from .interp_triton import separable_resample_3d_triton
@@ -372,7 +379,7 @@ def warp_image_wsinc5(
 # Selectable warp interpolation kernels, in increasing cost order. "linear" is
 # the fast grid_sample path; the rest are AFNI's separable Lagrange / windowed-
 # sinc interpolants (see _KERNELS below).
-WARP_INTERP_MODES = ("nearest", "linear", "cubic", "quintic", "heptic", "wsinc5", *PREFILTERED)
+WARP_INTERP_MODES = ("nearest", "linear", "cubic", "quintic", "heptic", "wsinc5", *TAPS)
 
 # Accept AFNI's "NN" spelling for nearest-neighbor.
 _INTERP_ALIASES = {"nn": "nearest"}
@@ -814,9 +821,10 @@ _KERNELS = {
     "cubic": (_cubic_kernel, 2, True),  # floor convention
     "quintic": (_quintic_kernel, 3, True),  # floor convention
     "heptic": (_heptic_kernel, 4, True),  # floor convention
-    # These read coefficients, not samples: prefiltered_interp.prefilter comes first
-    "omoms3": (functools.partial(tap_weights, "omoms3"), 2, True),
-    "omoms5": (functools.partial(tap_weights, "omoms5"), 3, True),
+    # Those in PREFILTERED read coefficients, not samples: prefilter comes first
+    **{
+        name: (functools.partial(tap_weights, name), taps // 2, True) for name, taps in TAPS.items()
+    },
 }
 
 
@@ -1286,7 +1294,8 @@ def _separable_resample_3d(
             and only the gather+contract repeats per channel. Output gains the same
             leading ``C`` axis then.
         x_coords, y_coords, z_coords: output sample locations in index space.
-        kernel_name: one of "wsinc5", "cubic", "quintic", "heptic", "omoms3", "omoms5".
+        kernel_name: one of "wsinc5", "cubic", "quintic", "heptic", or a name in
+            ``prefiltered_interp.TAPS``.
 
     Returns:
         Resampled volume with same shape as coordinate arrays (a leading ``C`` axis
@@ -1330,7 +1339,7 @@ def _separable_resample_3d(
         and x_coords.numel() >= 65536
         and not needs_grad
         and default_wsinc
-        and kernel_name not in PREFILTERED
+        and kernel_name not in TAPS
         and not _already_compiling()
         and os.environ.get("FFS_INTERP_NO_TRITON") != "1"
     ):
@@ -1387,6 +1396,9 @@ def _separable_resample_3d(
     samples = source
     if kernel_name in PREFILTERED:
         source = prefilter(source, kernel_name)
+    margin = 0
+    if kernel_name in TAPS:
+        margin, source = edge_margin(kernel_name), pad_edges(source, kernel_name)
 
     # Per-point bases (cheap elementwise) for the OOB and grid-node masks below.
     if use_floor:
@@ -1449,6 +1461,8 @@ def _separable_resample_3d(
     # bounded (and makes the kernel affordable on MPS/CPU and auto-padded grids).
     # The channel count scales the slab, so shrink the chunk to match.
     chunk = max(1, _resample_chunk_size(M, ntaps, device) // n_ch)
+    offsets = offsets + margin
+    nz, ny, nx = nz + 2 * margin, ny + 2 * margin, nx + 2 * margin
     if fused:
         # A non-default wsinc5 (AFNI_WSINC5_RADIUS, _TAPERCUT): same idea, any tap count.
         from .numba_kernels import separable_resample_cpu

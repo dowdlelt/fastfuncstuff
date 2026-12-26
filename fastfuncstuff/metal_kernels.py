@@ -460,15 +460,16 @@ kernel void resample(device const float* src [[buffer(0)]],
                      device const float* ys [[buffer(2)]],
                      device const float* zs [[buffer(3)]],
                      constant float* coef [[buffer(4)]],
-                     constant int* n [[buffer(5)]],  // nx, ny, nz, sample is exact on a node
+                     // nx, ny, nz, sample is exact on a node, voxels added on every side
+                     constant int* n [[buffer(5)]],
                      device float* out [[buffer(6)]],
                      uint p [[thread_position_in_grid]]) {
     const int3 size(n[0], n[1], n[2]);
     const float3 s(xs[p], ys[p], zs[p]);
     // Zero beyond half a voxel outside; a NaN coordinate fails the test as well.
-    if (!(all(s >= -0.5f) && all(s <= float3(size) - 0.5f))) { out[p] = 0; return; }
+    if (!(all(s >= -0.5f) && all(s <= float3(size - 2 * n[4]) - 0.5f))) { out[p] = 0; return; }
     const float3 b = floor(s), f = s - b;
-    const int3 q = int3(b);
+    const int3 q = int3(b) + n[4];
     if (n[3] && all(f < 1e-4f)) {
         const int3 k = clamp(q, 0, size - 1);
         out[p] = src[k.x + long(size.x) * (k.y + long(size.y) * k.z)];
@@ -612,9 +613,9 @@ def blok_pull_metal(
 def _resampler(kernel_name: str, wrad: float, hamming: bool):
     """The compiled kernel and its tap polynomials, on the device."""
     from .processing.numba_kernels import _POLY_LANES, SEPARABLE_KERNEL_IDS, _tap_polynomials
-    from .processing.prefiltered_interp import PREFILTERED, tap_polynomials
+    from .processing.prefiltered_interp import TAPS, tap_polynomials
 
-    if kernel_name in PREFILTERED:
+    if kernel_name in TAPS:
         table = np.ascontiguousarray(tap_polynomials(kernel_name), np.float32)
         taps = lanes = table.shape[1]
         coef = table.reshape(-1)
@@ -633,18 +634,20 @@ def separable_resample_metal(
     """``interp._separable_resample_3d`` in one pass on Metal: float32 ``source``
     ``(nz, ny, nx)`` or ``(C, nz, ny, nx)`` at flat coordinates ``(M,)`` -> ``(M,)`` or
     ``(C, M)``. ``wrad`` and ``hamming`` shape wsinc5's window (radius 5 only)."""
-    from .processing.prefiltered_interp import PREFILTERED, prefilter
+    from .processing.prefiltered_interp import PREFILTERED, TAPS, edge_margin, pad_edges, prefilter
 
     kernel, coef, taps = _resampler(kernel_name, wrad, hamming)
     prefiltered = kernel_name in PREFILTERED
-    nz, ny, nx = source.shape[-3:]
-    n = _ints(nx, ny, nz, not prefiltered)  # a coefficient is not the sample
+    margin = edge_margin(kernel_name) if kernel_name in TAPS else 0
+    nz, ny, nx = (s + 2 * margin for s in source.shape[-3:])
+    n = _ints(nx, ny, nz, not prefiltered, margin)  # a coefficient is not the sample
     pts = [c.to(torch.float32).contiguous() for c in (x, y, z)]
     m, step = x.numel(), _MAX_SAMPLES * 16 // taps**3
     channels = source if source.dim() == 4 else source[None]
     out = torch.empty(channels.shape[0], m, dtype=torch.float32, device=source.device)
     for vol, res in zip(channels, out, strict=True):
-        vol = (prefilter(vol, kernel_name) if prefiltered else vol).contiguous()
+        vol = prefilter(vol, kernel_name) if prefiltered else vol
+        vol = (pad_edges(vol, kernel_name) if margin else vol).contiguous()
         for s in range(0, m, step):
             e = min(m, s + step)
             kernel(vol, *(c[s:e] for c in pts), coef, n, res[s:e], threads=(e - s,))

@@ -41,7 +41,7 @@ from pathlib import Path
 
 import torch
 
-from fastfuncstuff.cli_help import FfsArgumentParser, FfsHelpFormatter
+from fastfuncstuff.cli_help import KERNEL_HELP, FfsArgumentParser, FfsHelpFormatter
 from fastfuncstuff.cli_utils import (
     add_batch_args,
     add_coverage_args,
@@ -628,7 +628,7 @@ def parse_args(
         "-final-interp",
         choices=WARP_INTERP_MODES,
         default="wsinc5",
-        help="Interpolation for the final warped image.",
+        help="Interpolation for the final warped image. " + KERNEL_HELP,
     )
 
     add_warp_movie_args(p)
