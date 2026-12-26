@@ -788,3 +788,27 @@ def test_one_changed_method_ages_alone(tmp_path, monkeypatch):
     assert sides == [{"ffs_warm", "ref"}, {"ffs_warm", "ffs_auto", "ffs_auto_warm", "ref"}]
     runs, *_ = load_check(root, "toy", include_stale=True, **kw)
     assert runs["truth.ok_ffs_auto"].notna().all() and runs.aged_arm.sum() == 1
+
+
+def test_since_device_finds_a_numbered_device_and_an_unrecorded_one(tmp_path, monkeypatch):
+    """Runs say "mps,0", and allineate_mni records no device at all: neither aged."""
+    from fastfuncstuff.benchmark import report as R
+
+    root = tmp_path / "bench"
+    wl = Worklist(root / "worklist.sqlite")
+    wl.add_units("toy", "dsA", [({"sub": s}, ["x"]) for s in ("01", "02", "03")])
+    for said, timed in (("mps,0", "mps,0"), (None, "mps"), ("cpu", "cpu")):
+        uid = wl.claim_next()["id"]
+        wl.record_metrics(uid, "truth", {"ok_ffs": 1})
+        wl.record_timing(uid, "ffs", timed, 5.0, 6)
+        wl.record_provenance(uid, "host", {"cpu_model": "M4"})
+        wl.record_provenance(
+            uid, "ffs", {"ffs_sha": "before", **({"device": said} if said else {})}
+        )
+        wl.finish(uid, "done")
+    wl.close()
+    monkeypatch.setattr(R, "contains", lambda sha, since: False)
+    monkeypatch.setattr(R, "version_state", lambda *a: (False, False))
+    kw = {"code": ("fastfuncstuff.cli.allineate",), "since_device": (("mps", "c0ffee"),)}
+    runs, *_ = load_check(root, "toy", include_stale=True, **kw)
+    assert runs.sort_values("unit_id").stale.tolist() == [True, True, False]

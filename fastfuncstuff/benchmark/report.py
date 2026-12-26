@@ -396,6 +396,16 @@ def is_arm_score(key: str, side: str) -> bool:
     return re.search(rf"_{re.escape(side.removeprefix('ffs_'))}(_|$)", key) is not None
 
 
+def ffs_device(runs: pd.DataFrame, tim: pd.DataFrame) -> pd.Series:
+    """cpu, cuda or mps for every run: what it recorded, "mps,0" without its number, or for a
+    check that records none the device its ffs times were taken on."""
+    seen = tim[tim.side.str.startswith("ffs")].groupby(["host", "unit_id"]).device.first()
+    timed = runs[["host", "unit_id"]].merge(seen.reset_index(), how="left")["device"]
+    said = runs.get("ffs.device", pd.Series(None, index=runs.index, dtype=object))
+    both = said.where(said.notna(), pd.Series(timed.to_numpy(), index=runs.index))
+    return both.astype("string").str.split(",").str[0].fillna("")
+
+
 def fair_timings(tim: pd.DataFrame, marks: tuple[tuple[str, str], ...]) -> pd.DataFrame:
     """Drop times of a marked side recorded without its mark (``ReportSpec.timing_marks``)."""
     for side, mark in marks:
@@ -524,7 +534,7 @@ def load_check(
         ]
         allruns["stale"] |= np.array(old, bool)
     for dev, sha in since_device:
-        on = allruns.get("ffs.device", pd.Series(None, index=allruns.index)).eq(dev)
+        on = ffs_device(allruns, tim).eq(dev)
         old = [not contains(s if isinstance(s, str) else None, sha) for s in allruns["ffs.ffs_sha"]]
         allruns["stale"] |= on.to_numpy(bool) & np.array(old, bool)
     allruns["aged_arm"] = False
