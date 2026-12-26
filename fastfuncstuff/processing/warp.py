@@ -36,7 +36,7 @@ from torch import Tensor
 
 from .._compile import safe_compile
 from ..memory import gn_normal_eqs_voxel_chunk, plan_nonlinear_memory
-from ..utils import _prefers_cuda_batching, cpu_if_mps, linalg_device
+from ..utils import _prefers_cuda_batching, accum_dtype, cpu_if_mps, linalg_device
 
 try:
     from tqdm import tqdm as _tqdm
@@ -90,9 +90,11 @@ from .optimizer import (
     optimize_warp_params_torch,
 )
 from .penalty import (
+    basis_differences,
     compute_hexahedron_energy,
     compute_penalty_batched,
     hexahedron_penalty_energy,
+    penalty_curvature,
     penalty_value_and_grad,
 )
 from .weight import (
@@ -1088,13 +1090,11 @@ def _generate_patch_grid(
 # Outcome; qwarp is not where you think it spends time, 2026-11-27). Why each is in:
 #   patch_sweep      3dQwarp's layout; without it overlapping patches share a batch (seams)
 #   gn_stop_rule     retry a rejected GN step instead of ending the phase
-#   optimizer        GN alone stops short of NEWUOA's optimum on the big early patches
-#                    (level 3 image r .714 vs AFNI .740); the Adam polish on the true
-#                    cost closes it (.741). Its gain is spread over every level
-#                    (polishing only levels <= 5 kept 0.020 of Dice on the table).
-#   polish_grad      the polish's gradient without autograd, so the fused kernels stay
-#                    on: 46 -> 21 s, Dice 0.620 -> 0.619 (autograd's exact global-warp
-#                    Jacobian is the only term it drops). 5 steps: 17 s, 0.617.
+#   gn_target        steps towards the cost 3dQwarp scores, penalty included. Towards the
+#                    patch's own correlation GN stopped short (level 3 image r .714 vs
+#                    AFNI .740) and needed an Adam polish to make up for it
+#   gn_iters         where the final cost levels off with 3dQwarp's
+#   penalty_carry    3dQwarp's running total, which makes new distortion cheaper
 #   lev0_schedule    3dQwarp's level-0 bases and ball (level 0 then matches AFNI's Dice)
 #   ball_constraint  3dQwarp's L2 ball for patches with a side under 15
 #   incor_afni       3dQwarp's pearclp clip and atanh(r) scoring
@@ -1104,8 +1104,8 @@ QWARP_RECIPES: dict[str, dict[str, object]] = {
     "afni": {
         "patch_sweep": "afni",
         "gn_stop_rule": "freeze",
-        "optimizer": "hybrid",
-        "polish_grad": "analytic",
+        "gn_target": "cost",
+        "gn_iters": 12,
         "lev0_schedule": "afni",
         "ball_constraint": True,
         "penalty_carry": True,
@@ -1343,6 +1343,12 @@ def _filter_patches(
 # half-widths in _get_basis_config.
 BALL_PARAM_MAX = {"cubic_lite": 0.1141, "cubic": 0.0790, "quintic_lite": 0.1111, "quintic": 0.0611}
 
+
+# Damping and stop rule of the ``gn_target="cost"`` steps: brake hard when a step is
+# refused (the penalty is a wall, not a slope), and call a patch done when a step gains
+# under 1% of what the patch has gained. The stop rule of the other target compares with
+# the whole volume's cost, which one small patch never moves by the 1e-5 it asks for.
+NEWTON_STEPS = {"lam0": 0.01, "lam_up": 10.0, "lam_down": 0.2, "gain_tolerance": 0.01}
 
 # 3dQwarp's limit for keeping a patch's 3-D basis arrays (hidden -Bmaxmem, 1 GB). Below it the
 # full quintic is evaluated by HQwarp_eval_B, which leaves out the half-width scale, so
@@ -2817,7 +2823,8 @@ def _improve_warp_batched(
             energy_global = state.carried_energy
             if energy_global is None:
                 energy_global = hexahedron_penalty_energy(state.xd, state.yd, state.zd)
-            global_energy_sum = plinalg.stable_sum(energy_global)
+            # float64 like the correlation's totals: see precompute_fixed_parts
+            global_energy_sum = energy_global.sum(dtype=accum_dtype(device))
             # Per-patch energy sums via the same summed-area table _filter_patches
             # uses: eight gathers for the whole phase instead of B slice-and-reduce
             # pairs. float64 accumulation because this feeds a penalty compared
@@ -2834,7 +2841,7 @@ def _improve_warp_batched(
                 dim=1,
             )
             patch_energies = _box_sums(energy_global, _pen_bounds).to(
-                device=energy_global.device, dtype=energy_global.dtype
+                device=energy_global.device, dtype=global_energy_sum.dtype
             )
             external_pen = global_energy_sum - patch_energies
 
@@ -3043,6 +3050,11 @@ def _improve_warp_batched(
                     torch.where(m, tr[3], prev[3]),
                 )
 
+        if config.gn_target not in ("patch", "cost"):
+            raise ValueError(f"unknown gn_target {config.gn_target!r}")
+        if config.gn_target == "cost" and use_penalty and pen_fac > 0:
+            dbasis = basis_differences(basis, (nzh, nyh, nxh))
+
         def newton_eqs(active_params: Tensor) -> tuple[Tensor, Tensor]:
             """Normal equations of the reported cost (``gn_target="cost"``)."""
             assert batch_incor is not None
@@ -3084,6 +3096,18 @@ def _improve_warp_batched(
                 )
                 gp = torch.matmul(pgrad.reshape(3, B, -1)[list(active_dims)], bt) * hw_active
                 grad = grad - gp.permute(1, 0, 2).reshape(B, n_active)
+                # Without it the first steps run far into the penalty and are refused:
+                # at the finest levels five of eight went that way.
+                hmat = hmat + penalty_curvature(
+                    ax_.reshape(B, nzh, nyh, nxh),
+                    ay_.reshape(B, nzh, nyh, nxh),
+                    az_.reshape(B, nzh, nyh, nxh),
+                    pen_fac,
+                    external_pen,
+                    dbasis,
+                    hw_active.reshape(-1),
+                    list(active_dims),
+                )
             return hmat, grad
 
         def gn_normal_eqs(active_params: Tensor) -> tuple[Tensor, Tensor]:
@@ -3294,10 +3318,9 @@ def _improve_warp_batched(
         )
         if gn_max_iter is not None:
             gn_budget = gn_max_iter
-        if config.gn_target not in ("patch", "cost"):
-            raise ValueError(f"unknown gn_target {config.gn_target!r}")
+        newton = config.gn_target == "cost" and batch_incor is not None
         best_params, _best_costs, opt_stats = optimize_warp_params_gauss_newton(
-            newton_eqs if config.gn_target == "cost" and batch_incor is not None else gn_normal_eqs,
+            newton_eqs if newton else gn_normal_eqs,
             gn_cost,
             B,
             n_active,
@@ -3307,6 +3330,7 @@ def _improve_warp_batched(
             stop_rule=config.gn_stop_rule,
             ball_radius=ball_radius,
             step_fracs=(1.0, 0.5, 0.25) if config.gn_step_search else (1.0,),
+            **(NEWTON_STEPS if newton else {}),
             on_trial_take=_on_trial_take,
             on_accept=_on_accept,
         )

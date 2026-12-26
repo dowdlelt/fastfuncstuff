@@ -893,7 +893,7 @@ def parse_args(
         "runs gn then a short adam polish, reaching adam's answer at about 3x its "
         "speed. gn and hybrid need a cost with a least-squares form (the correlations, "
         "and lpa/lncc via locally normalised residuals) and fall back to adam for "
-        f"anything else [default: {QwarpConfig().optimizer}; -qwarp_recipe afni: hybrid]",
+        f"anything else [default: {QwarpConfig().optimizer}]",
     )
     g_opt.add_argument(
         "-gn_stop",
@@ -940,6 +940,23 @@ def parse_args(
         "down-weighted, and both score atanh(r) instead of r (on in -qwarp_recipe afni)",
     )
     g_opt.add_argument(
+        "-gn_target",
+        choices=("patch", "cost"),
+        default=None,
+        help="What Gauss-Newton steps towards, with -pcl or Pearson. 'patch': a better "
+        "correlation inside the patch. 'cost': the score itself, which is the whole "
+        "volume's correlation plus the penalty "
+        f"[default: {QwarpConfig().gn_target}; -qwarp_recipe afni: cost]",
+    )
+    g_opt.add_argument(
+        "-penalty_carry",
+        action="store_true",
+        default=None,
+        help="Add the penalty up as 3dQwarp does, patch by patch without refreshing the "
+        "voxels around a patch. The total grows over a level, and a larger total makes "
+        "new distortion cheaper (on in -qwarp_recipe afni)",
+    )
+    g_opt.add_argument(
         "-gn_step_search",
         action="store_true",
         help="Try each Gauss-Newton step at full, half and quarter length and keep the "
@@ -951,7 +968,7 @@ def parse_args(
         default=None,
         help="Global level-0 schedule. 'ffs': cubic_lite, cubic, quintic_lite under the "
         "box. 'afni': 3dQwarp's cubic_lite (box) then cubic, quintic_lite and quintic "
-        "under its wider ball, without its opening SINCC pass "
+        "under its wider ball, after its opening SINCC pass "
         f"[default: {QwarpConfig().lev0_schedule}; -qwarp_recipe afni: afni]",
     )
     g_opt.add_argument(
@@ -972,8 +989,8 @@ def parse_args(
         "'default': ffs's tuning -- Dice level with 3dQwarp, fastest, but a rougher "
         "warp (more voxels squeezed or stretched past 2x). 'afni': every 3dQwarp "
         "behaviour ffs reproduces (-patch_sweep afni -lev0 afni -ball -incor_afni "
-        "-weight_afni -background_band 0 -gn_stop freeze -optimizer hybrid "
-        "-polish_grad analytic). On 5 NIREP pairs it matches 3dQwarp's Dice (0.619 vs "
+        "-weight_afni -background_band 0 -gn_stop freeze -gn_target cost -gn_iters 12 "
+        "-penalty_carry). On 5 NIREP pairs it matches 3dQwarp's Dice (0.619 vs "
         "0.621) and smoothness (log det J sd 0.357 vs 0.363) at about 2x the default's "
         "time (21 s on an RTX 5070 Ti; 3dQwarp takes 25 min to 2 h on a CPU) "
         "[default: %(default)s]",
@@ -984,7 +1001,7 @@ def parse_args(
         default=None,
         metavar="N",
         help="Gauss-Newton iteration ceiling per patch at every level after 0 "
-        f"(experimental) [default: {QwarpConfig().gn_iters}]",
+        f"(experimental) [default: {QwarpConfig().gn_iters}; -qwarp_recipe afni: 12]",
     )
     g_opt.add_argument(
         "-polish_maxlev",
@@ -1866,6 +1883,11 @@ def _build_config(
         polish_grad=_recipe_value(args, "polish_grad", "polish_grad"),
         gn_stop_rule=_recipe_value(args, "gn_stop", "gn_stop_rule"),
         gn_iters_lev0=args.gn_iters_lev0,
+        # one ceiling for every level: the coarse taper stays off
+        gn_iters=_recipe_value(args, "gn_iters", "gn_iters"),
+        gn_iters_coarse=_recipe_value(args, "gn_iters", "gn_iters"),
+        gn_target=_recipe_value(args, "gn_target", "gn_target"),
+        penalty_carry=_recipe_value(args, "penalty_carry", "penalty_carry"),
         ball_constraint=_recipe_value(args, "ball", "ball_constraint"),
         lev0_schedule=_recipe_value(args, "lev0", "lev0_schedule"),
         patch_sweep=_recipe_value(args, "patch_sweep", "patch_sweep"),
@@ -1893,8 +1915,6 @@ def _build_config(
         config = replace(config, hybrid_polish_iters=args.polish_iters)
     if args.polish_maxlev is not None:
         config = replace(config, hybrid_polish_maxlev=args.polish_maxlev)
-    if args.gn_iters is not None:  # both ceilings: the coarse taper stays off
-        config = replace(config, gn_iters=args.gn_iters, gn_iters_coarse=args.gn_iters)
 
     if args.blur is not None:
         config.blur_base = to_voxels(args.blur[0], voxdims)

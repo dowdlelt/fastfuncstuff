@@ -133,6 +133,21 @@ def compute_hexahedron_energy(xd: Tensor, yd: Tensor, zd: Tensor) -> tuple[Tenso
     fzy = 0.5 * ((yc[4] - yc[0]) + (yc[7] - yc[3]))
     fzz = 0.5 * ((zc[4] - zc[0]) + (zc[7] - zc[3])) + 1.0
 
+    je, se = _strain_energies(fxx, fxy, fxz, fyx, fyy, fyz, fzx, fzy, fzz)
+    return je.reshape(shape), se.reshape(shape)
+
+
+def strain_energy(f: Tensor) -> tuple[Tensor, Tensor]:
+    """Bulk and shear energy of (axis, N, direction) strain matrices, ``f[a, :, d]`` the
+    derivative of displacement ``d`` along axis ``a`` (plus one on the diagonal)."""
+    return _strain_energies(*(f[a, :, d] for a in range(3) for d in range(3)))
+
+
+def _strain_energies(
+    fxx: Tensor, fxy: Tensor, fxz: Tensor,
+    fyx: Tensor, fyy: Tensor, fyz: Tensor,
+    fzx: Tensor, fzy: Tensor, fzz: Tensor,
+) -> tuple[Tensor, Tensor]:  # fmt: skip
     det = (
         fxx * (fyy * fzz - fyz * fzy)
         - fxy * (fyx * fzz - fyz * fzx)
@@ -143,10 +158,6 @@ def compute_hexahedron_energy(xd: Tensor, yd: Tensor, zd: Tensor) -> tuple[Tenso
     matrix_norm = sum(f.square() for f in (fxx, fxy, fxz, fyx, fyy, fyz, fzx, fzy, fzz))
     vorticity = 2.0 * ((fyz - fzy).square() + (fxz - fzx).square() + (fxy - fyx).square())
     se = ((matrix_norm + vorticity) / det.pow(2.0 / 3.0) - 3.0).clamp_min(0.0)
-
-    je = je.reshape(shape)
-    se = se.reshape(shape)
-
     return je, se
 
 
@@ -267,6 +278,91 @@ def compute_penalty_batched(
     hsum = (external_sums + patch_sums).clamp(min=0)
 
     return pen_fac * hsum.pow(0.25)
+
+
+def _corner_values(vol: Tensor, b: Tensor, z: Tensor, y: Tensor, x: Tensor) -> Tensor:
+    """(8, N) values at the corners of N hexahedra of a (B, nz, ny, nx) field, in the order
+    and with the edge clamping of :func:`compute_hexahedron_energy`."""
+    nz, ny, nx = vol.shape[1:]
+    xp, yp, zp = (x + 1).clamp(max=nx - 1), (y + 1).clamp(max=ny - 1), (z + 1).clamp(max=nz - 1)
+    flat = vol.reshape(-1)
+    at = lambda k, j, i: flat[((b * nz + k) * ny + j) * nx + i]  # noqa: E731
+    return torch.stack([at(k, j, i) for k in (z, zp) for j in (y, yp) for i in (x, xp)])
+
+
+def _corner_differences(c: Tensor) -> Tensor:
+    """(8, ...) corner values -> (3, ...) derivatives along x, y, z, each the mean of the
+    first differences at the 000 and 111 corners."""
+    return 0.5 * torch.stack(
+        [
+            (c[1] - c[0]) + (c[7] - c[6]),
+            (c[2] - c[0]) + (c[7] - c[5]),
+            (c[4] - c[0]) + (c[7] - c[3]),
+        ]
+    )
+
+
+def basis_differences(basis: Tensor, shape: tuple[int, int, int]) -> Tensor:
+    """(nb, V) basis functions -> (3, nb, V): how each hexahedron's strain follows them."""
+    nz, ny, nx = shape
+    vol = torch.nn.functional.pad(
+        basis.reshape(-1, 1, nz, ny, nx), (0, 1, 0, 1, 0, 1), mode="replicate"
+    )[:, 0]
+    c = torch.stack(
+        [vol[:, k : k + nz, j : j + ny, i : i + nx] for k in (0, 1) for j in (0, 1) for i in (0, 1)]
+    )
+    return _corner_differences(c).reshape(3, basis.shape[0], -1)
+
+
+def penalty_curvature(
+    xd: Tensor,
+    yd: Tensor,
+    zd: Tensor,
+    pen_fac: float,
+    external_sums: Tensor,
+    dbasis: Tensor,
+    half_widths: Tensor,
+    dims: list[int],
+    cut: float = HPEN_CUT,
+) -> Tensor:
+    """Gauss-Newton curvature of :func:`compute_penalty_batched` in a patch's parameters,
+    (B, n, n) with ``n = len(dims) * nb`` (direction, then basis function).
+
+    Only voxels past the deadband curve it, and they are few, so their strains are
+    worked out one by one. With ``S`` the sum of ``(e - cut)^4`` and ``P = f S^(1/4)``:
+    ``P'' = f/4 S^(-3/4) (sum 12 (e - cut)^2 e'e'^T - 3/4 S'S'^T / S)``, never negative.
+    ``dbasis`` is :func:`basis_differences`; ``half_widths`` one per direction in ``dims``.
+    """
+    b, nz, ny, nx = xd.shape
+    nb = dbasis.shape[1]
+    n = len(dims) * nb
+    out = torch.zeros((b, n, n), device=xd.device, dtype=torch.float32)
+    energy = hexahedron_penalty_energy(xd, yd, zd, cut)
+    at = energy.nonzero()
+    if at.shape[0] == 0:
+        return out
+    pb, z, y, x = at.unbind(1)
+    corners = torch.stack([_corner_values(v, pb, z, y, x) for v in (xd, yd, zd)], -1)
+    eye = torch.eye(3, device=xd.device, dtype=xd.dtype)[:, None]
+    with torch.enable_grad():
+        f = (_corner_differences(corners) + eye).requires_grad_(True)  # (axis, N, direction)
+        je, se = strain_energy(f)
+        dje = torch.autograd.grad(je.sum(), f, retain_graph=True)[0]
+        dse = torch.autograd.grad(se.sum(), f)[0]
+    db = dbasis[:, :, (z * ny + y) * nx + x]  # (axis, nb, N)
+    ds = torch.zeros((b, n), device=xd.device, dtype=torch.float32)
+    for e, de in ((je.detach(), dje), (se.detach(), dse)):
+        over = (e - cut).clamp(min=0.0)
+        g = torch.einsum("and,amn->ndm", de[:, :, dims], db) * half_widths.view(1, -1, 1)
+        g = g.reshape(-1, n)
+        ds.index_add_(0, pb, 4.0 * over[:, None] ** 3 * g)
+        h = g * (12.0**0.5 * over)[:, None]
+        for lo in range(0, h.shape[0], 1 << 18):
+            part = h[lo : lo + (1 << 18)]
+            out.index_add_(0, pb[lo : lo + (1 << 18)], part[:, :, None] * part[:, None, :])
+    total = (external_sums + energy.sum((1, 2, 3))).clamp_min(1e-30)
+    out -= (ds[:, :, None] * ds[:, None, :]) * (0.75 / total).float()[:, None, None]
+    return out * (0.25 * pen_fac * total.pow(-0.75)).float()[:, None, None]
 
 
 def penalty_value_and_grad(

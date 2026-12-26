@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.utils import cpu_if_mps, replicate_pad_3d, to_linalg_f64
+from fastfuncstuff.utils import accum_dtype, cpu_if_mps, replicate_pad_3d, to_linalg_f64
 
 
 def pearson_correlation(base: Tensor, source: Tensor, weight: Tensor | None = None) -> Tensor:
@@ -1048,13 +1048,19 @@ class BatchedIncrementalCorrelation:
         mask = w > 0
         wm = _clip_weight(w * mask.float(), nb, ns)
 
-        # Global sums (once)
-        sw_g = plinalg.stable_sum(wm)
-        swx_g = plinalg.stable_sum(wm * b)
-        swy_g = plinalg.stable_sum(wm * s)
-        swxx_g = plinalg.stable_sum(wm * b * b)
-        swyy_g = plinalg.stable_sum(wm * s * s)
-        swxy_g = plinalg.stable_sum(wm * b * s)
+        # Totals in float64: a patch of the finest level is worth ~1e-6 of the whole
+        # volume's correlation, which float32 totals round away.
+        acc = accum_dtype(b.device)
+
+        def total(v: Tensor) -> Tensor:
+            return v.sum(dtype=acc)
+
+        sw_g = total(wm)
+        swx_g = total(wm * b)
+        swy_g = total(wm * s)
+        swxx_g = total(wm * b * b)
+        swyy_g = total(wm * s * s)
+        swxy_g = total(wm * b * s)
 
         # Subtract each patch's contribution (vectorized: gather all patches at once)
         # Use pre-extracted patches if available, otherwise extract from volumes
@@ -1092,12 +1098,12 @@ class BatchedIncrementalCorrelation:
         wpm_all = _clip_weight(wp_all * (wp_all > 0).float(), nbp, nsp)
 
         # (B,) sums over voxel dim
-        self._sw_fixed = sw_g - plinalg.stable_sum(wpm_all, dim=-1)
-        self._swx_fixed = swx_g - plinalg.stable_sum((wpm_all * bp_all), dim=-1)
-        self._swy_fixed = swy_g - plinalg.stable_sum((wpm_all * sp_all), dim=-1)
-        self._swxx_fixed = swxx_g - plinalg.stable_sum((wpm_all * bp_all * bp_all), dim=-1)
-        self._swyy_fixed = swyy_g - plinalg.stable_sum((wpm_all * sp_all * sp_all), dim=-1)
-        self._swxy_fixed = swxy_g - plinalg.stable_sum((wpm_all * bp_all * sp_all), dim=-1)
+        self._sw_fixed = sw_g - wpm_all.sum(dim=-1, dtype=acc)
+        self._swx_fixed = swx_g - (wpm_all * bp_all).sum(dim=-1, dtype=acc)
+        self._swy_fixed = swy_g - (wpm_all * sp_all).sum(dim=-1, dtype=acc)
+        self._swxx_fixed = swxx_g - (wpm_all * bp_all * bp_all).sum(dim=-1, dtype=acc)
+        self._swyy_fixed = swyy_g - (wpm_all * sp_all * sp_all).sum(dim=-1, dtype=acc)
+        self._swxy_fixed = swxy_g - (wpm_all * bp_all * sp_all).sum(dim=-1, dtype=acc)
 
     def evaluate(
         self,
@@ -1146,12 +1152,12 @@ class BatchedIncrementalCorrelation:
         w = _clip_weight(weight_patches, nx_, ny_)
 
         # Sum over voxels (dim=1), keep batch dim → (B,)
-        sw = self._sw_fixed + w.sum(dim=1)
-        swx = self._swx_fixed + (w * x).sum(dim=1)
-        swy = self._swy_fixed + (w * y).sum(dim=1)
-        swxx = self._swxx_fixed + (w * x * x).sum(dim=1)
-        swyy = self._swyy_fixed + (w * y * y).sum(dim=1)
-        swxy = self._swxy_fixed + (w * x * y).sum(dim=1)
+        sw = self._sw_fixed + w.sum(dim=1, dtype=self._sw_fixed.dtype)
+        swx = self._swx_fixed + (w * x).sum(dim=1, dtype=self._sw_fixed.dtype)
+        swy = self._swy_fixed + (w * y).sum(dim=1, dtype=self._sw_fixed.dtype)
+        swxx = self._swxx_fixed + (w * x * x).sum(dim=1, dtype=self._sw_fixed.dtype)
+        swyy = self._swyy_fixed + (w * y * y).sum(dim=1, dtype=self._sw_fixed.dtype)
+        swxy = self._swxy_fixed + (w * x * y).sum(dim=1, dtype=self._sw_fixed.dtype)
 
         sw_safe = sw.clamp(min=1e-10)
         xbar = swx / sw_safe
@@ -1215,12 +1221,12 @@ class BatchedIncrementalCorrelation:
         else:
             live = None
 
-        sw = self._sw_fixed + w.sum(dim=1)
-        swx = self._swx_fixed + (w * x).sum(dim=1)
-        swy = self._swy_fixed + (w * y).sum(dim=1)
-        swxx = self._swxx_fixed + (w * x * x).sum(dim=1)
-        swyy = self._swyy_fixed + (w * y * y).sum(dim=1)
-        swxy = self._swxy_fixed + (w * x * y).sum(dim=1)
+        sw = self._sw_fixed + w.sum(dim=1, dtype=self._sw_fixed.dtype)
+        swx = self._swx_fixed + (w * x).sum(dim=1, dtype=self._sw_fixed.dtype)
+        swy = self._swy_fixed + (w * y).sum(dim=1, dtype=self._sw_fixed.dtype)
+        swxx = self._swxx_fixed + (w * x * x).sum(dim=1, dtype=self._sw_fixed.dtype)
+        swyy = self._swyy_fixed + (w * y * y).sum(dim=1, dtype=self._sw_fixed.dtype)
+        swxy = self._swxy_fixed + (w * x * y).sum(dim=1, dtype=self._sw_fixed.dtype)
 
         sw_safe = sw.clamp(min=1e-10)
         xbar = swx / sw_safe
@@ -1238,7 +1244,8 @@ class BatchedIncrementalCorrelation:
             fz = torch.where(inside, 1.0 / (1.0 - r * r), torch.zeros_like(r))
             a, b = a * fz, b * fz
             r = r.clamp(-0.9999, 0.9999).atanh()
-        grad = w * (a[:, None] * (x - xbar[:, None]) - b[:, None] * (y - ybar[:, None]))
+        a, b, xbar, ybar = (t.to(w.dtype)[:, None] for t in (a, b, xbar, ybar))
+        grad = w * (a * (x - xbar) - b * (y - ybar))
         if live is not None:
             grad = grad * live
         return r, grad
@@ -1261,12 +1268,19 @@ class BatchedIncrementalCorrelation:
         x, nx_ = apply_incor_clip(base_patches, self.base_clip)
         y, ny_ = apply_incor_clip(source_patches, self.source_clip)
         w = _clip_weight(weight_patches, nx_, ny_)
-        sw = (self._sw_fixed + w.sum(dim=1)).clamp(min=1e-10)
-        xbar = (self._swx_fixed + (w * x).sum(dim=1)) / sw
-        ybar = (self._swy_fixed + (w * y).sum(dim=1)) / sw
-        vxx = ((self._swxx_fixed + (w * x * x).sum(dim=1)) / sw - xbar**2).clamp(min=1e-20)
-        vyy = ((self._swyy_fixed + (w * y * y).sum(dim=1)) / sw - ybar**2).clamp(min=1e-20)
-        r = ((self._swxy_fixed + (w * x * y).sum(dim=1)) / sw - xbar * ybar) / (vxx * vyy).sqrt()
+        sw = (self._sw_fixed + w.sum(dim=1, dtype=self._sw_fixed.dtype)).clamp(min=1e-10)
+        xbar = (self._swx_fixed + (w * x).sum(dim=1, dtype=self._sw_fixed.dtype)) / sw
+        ybar = (self._swy_fixed + (w * y).sum(dim=1, dtype=self._sw_fixed.dtype)) / sw
+        vxx = (
+            (self._swxx_fixed + (w * x * x).sum(dim=1, dtype=self._sw_fixed.dtype)) / sw - xbar**2
+        ).clamp(min=1e-20)
+        vyy = (
+            (self._swyy_fixed + (w * y * y).sum(dim=1, dtype=self._sw_fixed.dtype)) / sw - ybar**2
+        ).clamp(min=1e-20)
+        r = (
+            (self._swxy_fixed + (w * x * y).sum(dim=1, dtype=self._sw_fixed.dtype)) / sw
+            - xbar * ybar
+        ) / (vxx * vyy).sqrt()
         curv = r.abs().clamp(min=0.1) / (sw * vyy)
         if self.fisher_z:
             curv = curv / (1.0 - r.clamp(-0.9999, 0.9999) ** 2)
@@ -1275,4 +1289,4 @@ class BatchedIncrementalCorrelation:
         elif self.source_clip:
             lo, hi = self.source_clip[0], self.source_clip[1]
             w = w * ((source_patches >= lo) & (source_patches <= hi))
-        return grad, w, curv
+        return grad, w, curv.to(w.dtype)

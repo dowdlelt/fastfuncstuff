@@ -7,7 +7,8 @@ BASE = ["-base", "b.nii.gz", "-source", "s.nii.gz", "-prefix", "out"]
 # CLI dest -> QwarpConfig field, for every field a recipe can set
 DESTS = {"patch_sweep": "patch_sweep", "gn_stop": "gn_stop_rule", "optimizer": "optimizer", "polish_grad": "polish_grad",
          "lev0": "lev0_schedule", "ball": "ball_constraint", "incor_afni": "incor_afni",
-         "weight_afni": "weight_afni", "background_band": "background_band"}  # fmt: skip
+         "weight_afni": "weight_afni", "background_band": "background_band",
+         "gn_target": "gn_target", "gn_iters": "gn_iters", "penalty_carry": "penalty_carry"}  # fmt: skip
 
 
 def _resolved(args):
@@ -28,10 +29,10 @@ def test_afni_recipe_sets_its_fields_and_flags_win():
     assert got == {
         f: QWARP_RECIPES["afni"].get(f, getattr(QwarpConfig(), f)) for f in DESTS.values()
     }
-    assert got["optimizer"] == "hybrid" and got["patch_sweep"] == "afni"
-    over = _resolved(parse_args([*BASE, "-qwarp_recipe", "afni", "-optimizer", "gn",
+    assert got["gn_target"] == "cost" and got["patch_sweep"] == "afni"
+    over = _resolved(parse_args([*BASE, "-qwarp_recipe", "afni", "-gn_target", "patch",
                                  "-background_band", "15"]))  # fmt: skip
-    assert over["optimizer"] == "gn" and over["background_band"] == 15
+    assert over["gn_target"] == "patch" and over["background_band"] == 15
     assert over["patch_sweep"] == "afni"  # the rest of the recipe stays
 
 
@@ -40,4 +41,4 @@ def test_batch_job_line_recipe_applies_over_top_level_defaults():
     on the job line must still take effect for flags the top level left unset."""
     top = parse_args(BASE)
     job = parse_args([*BASE, "-qwarp_recipe", "afni"], top)
-    assert _recipe_value(job, "optimizer", "optimizer") == "hybrid"
+    assert _recipe_value(job, "gn_target", "gn_target") == "cost"

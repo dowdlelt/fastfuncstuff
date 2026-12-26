@@ -315,12 +315,15 @@ def optimize_warp_params_gauss_newton(
     device: torch.device,
     max_iter: int = 8,
     lam0: float = 1e-3,
+    lam_up: float = 4.0,
+    lam_down: float = 0.33,
     tolerance: float = 1e-5,
     stop_rule: str = "first_reject",
     ball_radius: float | None = None,
     step_fracs: tuple[float, ...] = (1.0,),
     on_trial_take: Callable[[Tensor | None], None] | None = None,
     on_accept: Callable[[Tensor], None] | None = None,
+    gain_tolerance: float | None = None,
 ) -> tuple[Tensor, Tensor, BatchOptStats]:
     """Levenberg-damped Gauss-Newton over B patches at once.
 
@@ -364,12 +367,15 @@ def optimize_warp_params_gauss_newton(
             model sees only the correlation residual, so the full step can buy
             correlation at a disproportionate penalty and still be accepted; a short
             search on the true total lets the penalty choose the step length too.
+        gain_tolerance: replace ``tolerance`` by a share of the patch's own gain so
+            far: a step is too small when it gains less than this much of it.
 
     Returns:
         (best_params, best_costs, stats).
     """
     params = torch.zeros(B, n_params, device=device, dtype=torch.float32)
     best_costs = cost_fn(params).detach()
+    start_costs = best_costs
     if on_trial_take is not None:
         on_trial_take(None)
     if on_accept is not None:
@@ -426,7 +432,11 @@ def optimize_warp_params_gauss_newton(
         better = trial_costs < best_costs
         if freeze:
             better = better & ~frozen
-        rel = (best_costs - trial_costs).abs() / best_costs.abs().clamp_min(1e-12)
+        gain = (best_costs - trial_costs).abs()
+        if gain_tolerance is None:
+            small = gain / best_costs.abs().clamp_min(1e-12) < tolerance
+        else:
+            small = gain < gain_tolerance * (start_costs - trial_costs)
         best_params = torch.where(better.unsqueeze(-1), trial, best_params)
         best_costs = torch.where(better, trial_costs, best_costs)
         if on_accept is not None and bool(better.any()):
@@ -434,19 +444,21 @@ def optimize_warp_params_gauss_newton(
         # Classic Levenberg feedback, per patch: trust the model more when it
         # worked, less when it did not.
         lam = torch.where(
-            better.view(B, 1, 1), (lam * 0.33).clamp_min(1e-9), (lam * 4.0).clamp_max(lam_cap)
+            better.view(B, 1, 1),
+            (lam * lam_down).clamp_min(1e-9),
+            (lam * lam_up).clamp_max(lam_cap),
         )
 
         if freeze:
             capped = (~better) & (lam.view(B) >= lam_cap)
-            frozen = frozen | (better & (rel < tolerance)) | capped
+            frozen = frozen | (better & small) | capped
             if bool(frozen.all()):
                 break
             if bool(better.any()):
                 hmat = grad = None
         else:
             hmat = grad = None
-            if bool(((~better) | (rel < tolerance)).all()):
+            if bool(((~better) | small).all()):
                 break
 
     stats = BatchOptStats(

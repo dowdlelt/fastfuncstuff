@@ -2003,7 +2003,7 @@ def incor_eval_cpu(
     B, V = base_patches.shape
     bm, b0, b1, b2, b3 = _unpack_clip(base_clip)
     sm, s0, s1, s2, s3 = _unpack_clip(source_clip)
-    out_r = np.empty(B, dtype=np.float32)
+    out_r = np.empty(B, dtype=np.float64)
     out_g = np.empty((B, V), dtype=np.float32) if want_grad else np.empty((1, 1), dtype=np.float32)
     _with_threads(
         _incor_eval_kernel,
