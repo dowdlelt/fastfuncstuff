@@ -4062,7 +4062,8 @@ def test_runs_repeating_a_stimulus_predict_what_they_would_alone(monkeypatch, me
     """
     from fastfuncstuff.design import prf
 
-    monkeypatch.setattr(prf, "_MERGE_WORK_PER_LAUNCH", {"cpu": math.inf} if merged else {})
+    always = {("cpu", torch.float64): math.inf}
+    monkeypatch.setattr(prf, "_MERGE_WORK_PER_LAUNCH", always if merged else {})
     shape = (26, 30)
     run = _grey_wedge_run()
     movie = run.frames.view(run.n_frames, -1)
@@ -4103,7 +4104,7 @@ def test_runs_merge_only_while_the_zeros_are_cheaper_than_the_launches(monkeypat
     """Merging was up to 7x slower at the sizes this has to turn down."""
     from fastfuncstuff.design import prf
 
-    monkeypatch.setattr(prf, "_MERGE_WORK_PER_LAUNCH", {"cpu": 1e7})
+    monkeypatch.setattr(prf, "_MERGE_WORK_PER_LAUNCH", {("cpu", torch.float32): 1e7})
     runs = prf._compress_aperture_runs([torch.eye(60), torch.eye(60) * 2.0], (6, 10))
     applier = prf._HRFApplier(torch.ones(3, 4), [0, 10, 10, 20])  # two HRFs in use
 
@@ -4113,8 +4114,8 @@ def test_runs_merge_only_while_the_zeros_are_cheaper_than_the_launches(monkeypat
     # merged 120 x 120, alone 2 x 60 x 60: 7,200 more per column, against two launches
     assert pays(2777) and not pays(2778)
     assert not pays(1, runs[:1], (0,))
-    monkeypatch.setattr(prf, "_MERGE_WORK_PER_LAUNCH", {"mps": 1e7})
-    assert not pays(1)  # a device nobody has measured keeps its runs apart
+    monkeypatch.setattr(prf, "_MERGE_WORK_PER_LAUNCH", {("cpu", torch.float64): 1e7})
+    assert not pays(1)  # nothing measured for this device and dtype: runs stay apart
 
 
 def test_interval_plan_refuses_gapped_or_graded_lines():

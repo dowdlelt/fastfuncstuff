@@ -1368,11 +1368,15 @@ def _gemm_drives(
 #: Where the runs' HRF operators are merged into one, and how many multiplications by zero
 #: that may add per launch it saves. A small product costs a GPU more to launch than to
 #: compute, until the zeros outweigh it, and where that happens depends on every size
-#: involved: over 108 shapes merging ran from 7.7x faster to 7.7x slower on an M4 Max. This
-#: rule was within 5% of the best choice's total there (anything from 8e6 to 1.8e7 within 2% of
-#: that). The CPU is absent because separate runs were within 5% of the best on it, CUDA
-#: because it is unmeasured. Re-measure with scripts/bench_prf_merge.py.
-_MERGE_WORK_PER_LAUNCH: dict[str, float] = {"mps": 1e7}
+#: involved: over 108 shapes merging ran from 7.7x faster to 7.7x slower on an M4 Max. There
+#: the rule came within 5% of always choosing right (8e6 to 1.8e7 are as good), on CUDA
+#: within 1% (2.2e8 to 7.1e8). Absent, so never merged: the CPU, where separate runs were
+#: within 5% of the best, and CUDA in float64, within 8%. Measured with
+#: scripts/bench_prf_merge.py.
+_MERGE_WORK_PER_LAUNCH: dict[tuple[str, torch.dtype], float] = {
+    ("mps", torch.float32): 1e7,
+    ("cuda", torch.float32): 4e8,
+}
 
 
 def _merging_pays(
@@ -1384,7 +1388,8 @@ def _merging_pays(
     n_tables: int,
 ) -> bool:
     """Whether one operator for all runs beats one per run (:data:`_MERGE_WORK_PER_LAUNCH`)."""
-    work_per_launch = _MERGE_WORK_PER_LAUNCH.get(runs[0].frames.device.type)
+    frames = runs[0].frames
+    work_per_launch = _MERGE_WORK_PER_LAUNCH.get((frames.device.type, frames.dtype))
     if work_per_launch is None or len(runs) < 2:
         return False
     alone = {
