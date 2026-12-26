@@ -2501,7 +2501,7 @@ def test_auto_keeps_the_fit_whose_edges_agree_with_the_base(monkeypatch):
 
 def test_auto_gives_the_headers_no_vote_against_two_fits_that_agree(monkeypatch):
     """Headers 1-20 mm off scored a hundredth above lpc and lpa fits that had landed
-    together, and auto returned the headers untouched (451 of 2,786 bench EPIs)."""
+    together, and auto returned the headers untouched (420 of 2,555 bench EPIs)."""
     import fastfuncstuff.processing.allineate as al
 
     g = torch.Generator().manual_seed(3)

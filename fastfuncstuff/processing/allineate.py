@@ -4881,7 +4881,7 @@ def _auto_choose(base, source, config, base_header, source_header, saves, info):
     vox = _voxdims_from_header(base_header) if base_header is not None else (1.0, 1.0, 1.0)
     # Two costs that want opposite contrast meet only on the anatomy, so then the headers get
     # no vote. Edge agreement reads a few mm of slip as a hundredth, inside what distortion
-    # adds: headers 1-20 mm off outvoted such a pair of fits on 451 of 2,786 bench EPIs.
+    # adds: headers 1-20 mm off outvoted such a pair of fits on 420 of 2,555 bench EPIs.
     agree = _corner_motion_mm(m1.cpu(), m2.cpu(), tuple(source.shape), vox) < _COSTS_AGREE_MM
     if agree and verb >= 1:
         print("  -cost auto: the lpc and lpa fits agree; the headers get no vote")
