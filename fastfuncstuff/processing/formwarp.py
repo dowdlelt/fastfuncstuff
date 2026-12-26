@@ -2378,8 +2378,12 @@ def _syn_level(
         # sqrt after max: one scalar instead of a volume, and bit-identical
         # because IEEE sqrt is monotone and correctly rounded.
         if config.step_norm == "per_half":
-            scale_f = config.grad_step / max(_peak_length((ufx, ufy, ufz), ruler), _EPS)
-            scale_m = config.grad_step / max(_peak_length((umx, umy, umz), ruler), _EPS)
+            # No floor under the peak, as in ITK: a force smoothed as widely as BSplineSyN's
+            # is under 1e-6 within a few steps, and a floor there quietly shortened them.
+            scale_f, scale_m = (
+                config.grad_step / (_peak_length(u, ruler) or 1.0)
+                for u in ((ufx, ufy, ufz), (umx, umy, umz))
+            )
         else:
             norm_sq = ufx**2 + ufy**2 + ufz**2 + umx**2 + umy**2 + umz**2
             scale_f = scale_m = config.grad_step / max(float(norm_sq.max().sqrt()), _EPS)

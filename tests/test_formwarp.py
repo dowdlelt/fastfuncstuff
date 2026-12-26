@@ -1753,3 +1753,21 @@ def test_a_tilted_grid_recovers_the_shift_and_a_straight_one_is_untouched(metric
     before = float(((moving - fixed) ** 2).mean())
     assert float(((tilted - fixed) ** 2).mean()) < 0.1 * before
     assert float((tilted - plain).abs().max()) > 1e-4
+
+
+def test_a_faint_force_still_takes_the_full_step():
+    # A step is the force over its own peak, however small that is. One hot voxel leaves the
+    # rest of the image at a thousandth of full scale, and a 1e-6 floor under the peak then
+    # all but stopped the fit (and shortened BSplineSyN's later steps on ordinary images).
+    fixed, moving = _blobs(20, 22, 24), _blobs(20, 22, 24, shift=(0.0, 1.0, 1.5))
+    cfg = SynConfig(
+        metric="mse", shrink_factors=(1,), smoothing_sigmas=(0.0,), iterations=(6,), verb=0
+    )
+
+    def moved(hot: float) -> float:
+        for v in (fixed, moving):
+            v[0, 0, 0] = hot
+        fit = formwarp(fixed, moving, config=cfg, device=torch.device("cpu"))
+        return float(torch.stack(fit.fwd).abs().max())
+
+    assert moved(2000.0) > 0.9 * moved(1.0) > 0.3
