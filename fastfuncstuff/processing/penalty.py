@@ -23,9 +23,10 @@ import torch
 from torch import Tensor
 
 try:
+    from .newton_triton import penalty_newton_triton
     from .penalty_triton import penalty_sums_triton
 except Exception:  # pragma: no cover - Triton is optional and CUDA-only
-    penalty_sums_triton = None
+    penalty_newton_triton = penalty_sums_triton = None
 
 _penalty_triton_unavailable = False
 
@@ -133,6 +134,15 @@ def compute_hexahedron_energy(xd: Tensor, yd: Tensor, zd: Tensor) -> tuple[Tenso
     fzy = 0.5 * ((yc[4] - yc[0]) + (yc[7] - yc[3]))
     fzz = 0.5 * ((zc[4] - zc[0]) + (zc[7] - zc[3])) + 1.0
 
+    je, se = _strain_energies(fxx, fxy, fxz, fyx, fyy, fyz, fzx, fzy, fzz)
+    return je.reshape(shape), se.reshape(shape)
+
+
+def _strain_energies(
+    fxx: Tensor, fxy: Tensor, fxz: Tensor,
+    fyx: Tensor, fyy: Tensor, fyz: Tensor,
+    fzx: Tensor, fzy: Tensor, fzz: Tensor,
+) -> tuple[Tensor, Tensor]:  # fmt: skip
     det = (
         fxx * (fyy * fzz - fyz * fzy)
         - fxy * (fyx * fzz - fyz * fzx)
@@ -143,10 +153,6 @@ def compute_hexahedron_energy(xd: Tensor, yd: Tensor, zd: Tensor) -> tuple[Tenso
     matrix_norm = sum(f.square() for f in (fxx, fxy, fxz, fyx, fyy, fyz, fzx, fzy, fzz))
     vorticity = 2.0 * ((fyz - fzy).square() + (fxz - fzx).square() + (fxy - fyx).square())
     se = ((matrix_norm + vorticity) / det.pow(2.0 / 3.0) - 3.0).clamp_min(0.0)
-
-    je = je.reshape(shape)
-    se = se.reshape(shape)
-
     return je, se
 
 
@@ -261,12 +267,64 @@ def compute_penalty_batched(
                 "falling back to the tensor implementation"
             )
 
+    if (
+        xd.device.type == "cpu"
+        and xd.ndim == 4
+        and xd.dtype == yd.dtype == zd.dtype == torch.float32
+        and not (
+            torch.is_grad_enabled() and (xd.requires_grad or yd.requires_grad or zd.requires_grad)
+        )
+        and not torch.compiler.is_compiling()
+    ):
+        from .newton_cpu import penalty_sums_cpu
+
+        patch_sums = penalty_sums_cpu(xd, yd, zd, HPEN_CUT)
+
     if patch_sums is None:
         patch_sums = hexahedron_penalty_energy(xd, yd, zd).sum(dim=(-3, -2, -1))
 
     hsum = (external_sums + patch_sums).clamp(min=0)
 
     return pen_fac * hsum.pow(0.25)
+
+
+# (3 axes, 8 corners): a hexahedron's derivatives along x, y, z, each the mean of the first
+# differences at its 000 and 111 corners; corners ordered as in compute_hexahedron_energy.
+_CORNER_DIFFERENCES = 0.5 * torch.tensor(
+    [[-1, 1, 0, 0, 0, 0, -1, 1], [-1, 0, 1, 0, 0, -1, 0, 1], [-1, 0, 0, -1, 1, 0, 0, 1]],
+    dtype=torch.float32,
+)
+
+
+def basis_differences(basis: Tensor, shape: tuple[int, int, int]) -> Tensor:
+    """(nb, V) basis functions -> (3, nb, V): how each hexahedron's strain follows them."""
+    nz, ny, nx = shape
+    vol = torch.nn.functional.pad(
+        basis.reshape(-1, 1, nz, ny, nx), (0, 1, 0, 1, 0, 1), mode="replicate"
+    )[:, 0]
+    c = torch.stack(
+        [vol[:, k : k + nz, j : j + ny, i : i + nx] for k in (0, 1) for j in (0, 1) for i in (0, 1)]
+    )
+    diff = _CORNER_DIFFERENCES.to(basis.device)
+    return torch.tensordot(diff, c, 1).reshape(3, basis.shape[0], -1)
+
+
+def _strain_energy_grads(f: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """:func:`_strain_energies` of (axis, direction, N) strains, with the derivative of each
+    energy: ``(je, se, dje, dse)``."""
+    cof = torch.stack([torch.linalg.cross(f[i - 2], f[i - 1], dim=0) for i in range(3)])
+    raw = (f[0] * cof[0]).sum(0)
+    det = raw.clamp(0.1, 10.0)
+    cof = cof * (raw == det)  # no pull past the clamp, as in the cost
+    inv = det.reciprocal()
+    je = (det - inv).square() / 3.0
+    dje = cof * (2.0 / 3.0 * (det - inv) * (1.0 + inv * inv))
+    twist = f - f.transpose(0, 1)
+    total = (f.square() + twist.square()).sum((0, 1))
+    scale = det.pow(-2.0 / 3.0)
+    se = (total * scale - 3.0).clamp_min(0.0)
+    dse = (2.0 * f + 4.0 * twist) * scale - cof * (2.0 / 3.0 * total * scale * inv)
+    return je, se, dje, dse
 
 
 def penalty_value_and_grad(
@@ -305,3 +363,87 @@ def penalty_value_and_grad(
         grads = torch.autograd.grad(value.sum(), leaves)
     # hsum == 0 gives inf * 0 from the fourth root; nothing bites there, so zero.
     return value.detach(), torch.nan_to_num(torch.stack(grads), nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def penalty_newton(
+    xd: Tensor,
+    yd: Tensor,
+    zd: Tensor,
+    pen_fac: float,
+    external_sums: Tensor,
+    dbasis: Tensor,
+    half_widths: Tensor,
+    dims: list[int],
+) -> tuple[Tensor, Tensor]:
+    """Slope ``(B, n)`` and Gauss-Newton curvature ``(B, n, n)`` of
+    :func:`compute_penalty_batched` in a patch's parameters, ``n = len(dims) * nb``
+    (direction, then basis function).
+
+    Only voxels past the deadband count, and they are few, so their strains are worked out
+    one by one (CUDA and the CPU have a fused kernel each). With ``S`` the sum of ``(e -
+    cut)^4`` and ``P = f S^(1/4)``: ``P'' = f/4 S^(-3/4) (sum 12 (e - cut)^2 e'e'^T - 3/4
+    S'S'^T / S)``, never negative. ``dbasis`` is :func:`basis_differences`;
+    ``half_widths`` one per direction in ``dims``.
+    """
+    if (
+        penalty_newton_triton is not None
+        and not _penalty_triton_unavailable
+        and xd.device.type == "cuda"
+        and xd.dtype == torch.float32
+        and len(dims) * dbasis.shape[1] <= 32
+        and os.environ.get("FFS_PENALTY_NO_TRITON") != "1"
+    ):
+        return penalty_newton_triton(
+            xd, yd, zd, HPEN_CUT, pen_fac, external_sums, dbasis, half_widths, dims
+        )
+    if xd.device.type == "cpu" and xd.dtype == torch.float32:
+        from .newton_cpu import penalty_newton_cpu
+
+        return penalty_newton_cpu(
+            xd, yd, zd, HPEN_CUT, pen_fac, external_sums, dbasis, half_widths, dims
+        )
+    b, nz, ny, nx = xd.shape
+    nb = dbasis.shape[1]
+    n = len(dims) * nb
+    out = torch.zeros((b, n, n), device=xd.device, dtype=xd.dtype)
+    slope = torch.zeros((b, n), device=xd.device, dtype=xd.dtype)
+    energy = hexahedron_penalty_energy(xd, yd, zd).reshape(b, -1)
+    at = energy.nonzero()
+    if at.shape[0] == 0:
+        return slope, out
+    pb, v = at.unbind(1)
+    z, y, x = v // (ny * nx), v // nx % ny, v % nx
+    cz, cy, cx = (
+        torch.stack([i, (i + 1).clamp(max=m - 1)]) for i, m in ((z, nz), (y, ny), (x, nx))
+    )
+    corner = ((pb * nz + cz[:, None, None]) * ny + cy[:, None]) * nx + cx
+    moved = torch.stack([xd, yd, zd]).reshape(3, -1)[:, corner.reshape(8, -1)]  # (dir, 8, N)
+    f = torch.einsum("ac,dcv->adv", _CORNER_DIFFERENCES.to(xd), moved)
+    f = f + torch.eye(3, device=xd.device, dtype=xd.dtype)[:, :, None]
+    je, se, dje, dse = _strain_energy_grads(f)
+    db = dbasis[:, :, v]  # (axis, nb, N)
+    rows = []
+    for e, de in ((je, dje), (se, dse)):
+        over = (e - HPEN_CUT).clamp(min=0.0)
+        g = torch.einsum("adv,amv->vdm", de[:, dims], db)
+        g = (g * half_widths.view(1, -1, 1)).reshape(-1, n)
+        slope.index_add_(0, pb, g * (4.0 * over**3)[:, None])
+        rows.append(g * (12.0**0.5 * over)[:, None])
+    # Line the voxels up by patch, so the products are one batched multiply. A patch far
+    # fuller than the rest would pad the others out; then they go in one by one.
+    count = torch.bincount(pb, minlength=b)
+    widest = int(count.max())
+    if b * widest <= 4 * pb.shape[0] + (1 << 20):
+        slot = torch.arange(pb.shape[0], device=pb.device) - (count.cumsum(0) - count)[pb]
+        h = torch.zeros((b, 2 * widest, n), device=xd.device, dtype=xd.dtype)
+        h[pb, slot], h[pb, slot + widest] = rows
+        out = torch.bmm(h.transpose(1, 2), h)
+    else:
+        step = 1 << 18
+        for lo in range(0, pb.shape[0], step):
+            h = torch.stack([r[lo : lo + step] for r in rows], 2)  # (N, n, 2)
+            out.index_add_(0, pb[lo : lo + step], h @ h.transpose(1, 2))
+    total = (external_sums + energy.sum(1)).clamp_min(1e-30)
+    coef = (0.25 * pen_fac * total.pow(-0.75)).to(xd.dtype)
+    out -= (slope[:, :, None] * slope[:, None, :]) * (0.75 / total).to(xd.dtype)[:, None, None]
+    return slope * coef[:, None], out * coef[:, None, None]

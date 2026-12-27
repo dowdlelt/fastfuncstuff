@@ -387,6 +387,7 @@ class CrossrunWarpCheck(_PairCheck):
                  ("ffs_formwarp", "ref"), ("ffs_optiwarp", "ref"), ("ffs_optiwarp_hs", "ref")),
         code=("fastfuncstuff.cli.qwarp", "fastfuncstuff.cli.optiwarp", "fastfuncstuff.cli.formwarp",
               "fastfuncstuff.benchmark.checks.crossrun"),
+        since_arm=(("ffs_qwarp_afni", "132c6b5a"),),  # the recipe follows 3dQwarp's own cost
         info=(
             ("agreement.image_r_qwarp_afni", "", ""),
             ("consistency.nrms_{tool}", "qwarp_afni", "3dqwarp"),

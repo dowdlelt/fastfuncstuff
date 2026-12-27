@@ -137,6 +137,7 @@ def assign_bloks(
     blokrad: float | None = None,
     mask: Tensor | None = None,
     device: torch.device | None = None,
+    min_share: float = 0.456,
 ) -> BlokSet:
     """Assign every voxel of a (nz, ny, nx) grid to a space-filling blok.
 
@@ -148,6 +149,8 @@ def assign_bloks(
         mask: optional (nz, ny, nx) tensor; voxels where ``mask <= 0`` are
             excluded and do not count toward the sparse-blok threshold.
         device: torch device (defaults to mask's / cpu).
+        min_share: drop bloks holding less than this much of the fullest one: 0.456 in
+            3dAllineate, 0.321 in 3dQwarp.
 
     Returns:
         :class:`BlokSet` with a flat (N,) blok index per voxel (row-major,
@@ -162,7 +165,7 @@ def assign_bloks(
 
     valid_mask = None if mask is None else (mask.reshape(-1) > 0)
     index, nblok, n_populated = _assign_to_bloks(
-        None, (nz, ny, nx), (dx, dy, dz), bloktype, blokrad, device, valid_mask
+        None, (nz, ny, nx), (dx, dy, dz), bloktype, blokrad, device, valid_mask, min_share
     )
     return BlokSet(
         index=index, nblok=nblok, bloktype=bloktype, blokrad=float(blokrad), n_populated=n_populated
@@ -206,6 +209,7 @@ def _assign_to_bloks(
     blokrad: float,
     device: torch.device,
     valid_mask: Tensor | None,
+    min_share: float = 0.456,
 ) -> tuple[Tensor, int, int]:
     """Core blok assignment over points ``xyz`` (N, 3) mm or a whole voxel ``grid``.
 
@@ -223,7 +227,7 @@ def _assign_to_bloks(
         None if xyz is None else xyz.detach().cpu().double().numpy(),
         grid, step, lat, np.linalg.inv(lat), bloktype, siz,
         None if valid_mask is None else valid_mask.cpu().numpy(),
-        _MIN_BLOK_PTS,
+        _MIN_BLOK_PTS, min_share,
     )  # fmt: skip
     return torch.from_numpy(index).to(device), nblok, n_populated
 

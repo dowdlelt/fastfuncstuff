@@ -13,12 +13,20 @@ Supported cost functions:
 
 from __future__ import annotations
 
+import math
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.utils import replicate_pad_3d, to_linalg_f64
+from fastfuncstuff.utils import accum_dtype, cpu_if_mps, replicate_pad_3d, to_linalg_f64
+
+try:
+    from .newton_triton import moments_triton, newton_rows_triton, statistics_triton
+except Exception:  # pragma: no cover - Triton is optional and CUDA-only
+    moments_triton = newton_rows_triton = statistics_triton = None
 
 
 def pearson_correlation(base: Tensor, source: Tensor, weight: Tensor | None = None) -> Tensor:
@@ -149,8 +157,11 @@ def incor_clipate(data: Tensor, weight: Tensor | None = None) -> tuple[float, fl
         lo, hi = float(d.min()), float(d.max())
         return lo, hi, lo, hi
     cbot = _thd_cliplevel(d, 0.321)
-    pos = d[d > 0]
-    ctop = float(torch.quantile(pos.float()[:: max(1, pos.numel() // 2_000_000)], 0.987))
+    # mri_quantile over everything in the mask, its zeros included
+    order = d.to(cpu_if_mps(d.device, "weight_image")).float().sort().values
+    at = 0.987 * order.numel()
+    i = min(int(at), order.numel() - 2)
+    ctop = float(order[i] + (at - i) * (order[i + 1] - order[i]))
     if cbot > 0:
         ctop = min(ctop, 6.543 * cbot)
     dmin, dmax = float(d.min()), float(d.max())
@@ -171,7 +182,7 @@ def apply_incor_clip(x: Tensor, clip: tuple[float, ...] | None) -> tuple[Tensor,
     if len(clip) == 2:
         return x.clamp(clip[0], clip[1]), None
     cbot, ctop, dbot, dtop = clip
-    lo, hi = x < cbot, x > ctop
+    lo, hi = x <= cbot, x >= ctop  # on the limit counts: on integer images, a whole grey level
     out = torch.where(lo, torch.full_like(x, dbot), torch.where(hi, torch.full_like(x, dtop), x))
     return out, (lo | hi).to(x.dtype)
 
@@ -212,6 +223,18 @@ def _box_kernel_1d(radius: int, device: torch.device) -> Tensor:
     return torch.ones(size, dtype=torch.float32, device=device) / size
 
 
+def _afni_fir_kernel_1d(sigma: float, device: torch.device) -> Tensor:
+    """AFNI's FIR Gaussian (``fir_gaussian_load``): each tap is the Gaussian integrated
+    over its voxel, cut at 2.5 sigma where ours samples it out to 3."""
+    radius = max(1, math.ceil(2.5 * sigma))
+    sub = torch.arange(-11, 12, dtype=torch.float64) / 22.0
+    x = torch.arange(-radius, radius + 1, dtype=torch.float64)[:, None] + sub
+    ends = torch.ones(23, dtype=torch.float64)
+    ends[[0, -1]] = 0.5  # trapezoid
+    k = (torch.exp(-0.5 * (x / sigma) ** 2) * ends).sum(1)
+    return (k / k.sum()).to(device=device, dtype=torch.float32)
+
+
 def _make_kernel_1d(
     kernel_type: str,
     param: float,
@@ -220,12 +243,14 @@ def _make_kernel_1d(
     """Create a 1D kernel from a type string and parameter.
 
     Args:
-        kernel_type: ``"gauss"`` (param=sigma) or ``"box"`` (param=radius).
+        kernel_type: ``"gauss"`` or ``"afni"`` (param=sigma), or ``"box"`` (param=radius).
         param: Sigma for Gaussian, half-width radius for box.
         device: Torch device.
     """
     if kernel_type == "box":
         return _box_kernel_1d(int(round(param)), device)
+    if kernel_type == "afni":
+        return _afni_fir_kernel_1d(param, device)
     return _gauss_kernel_1d(param, device)
 
 
@@ -975,6 +1000,17 @@ class IncrementalCorrelation:
 # ---------------------------------------------------------------------------
 
 
+def _fused(*tensors: Tensor) -> bool:
+    """Whether the fused CUDA sums serve these (B, V) patches: they carry no gradient."""
+    return (
+        moments_triton is not None
+        and os.environ.get("FFS_INCOR_NO_TRITON") != "1"
+        and all(t.device.type == "cuda" and t.dtype == torch.float32 for t in tensors)
+        and not (torch.is_grad_enabled() and any(t.requires_grad for t in tensors))
+        and not torch.compiler.is_compiling()
+    )
+
+
 class BatchedIncrementalCorrelation:
     """Batched incremental correlation for B patches simultaneously.
 
@@ -1003,6 +1039,7 @@ class BatchedIncrementalCorrelation:
         self._swxx_fixed: Tensor | None = None
         self._swyy_fixed: Tensor | None = None
         self._swxy_fixed: Tensor | None = None
+        self._fixed: Tensor | None = None  # the six above, (B, 6), on the fused route
 
     def precompute_fixed_parts(
         self,
@@ -1029,6 +1066,23 @@ class BatchedIncrementalCorrelation:
         _B = len(patch_slices)
         _device = base.device
 
+        if (
+            base.device.type == "cpu"
+            and base.dtype == warped_source.dtype == weight.dtype == torch.float32
+            and base_patches is not None
+            and source_patches is not None
+            and weight_patches is not None
+        ):
+            from .newton_cpu import moments_cpu
+
+            clips = (self.base_clip, self.source_clip)
+            planes = (v.reshape(v.shape[0], -1) for v in (base, warped_source, weight))
+            whole = moments_cpu(*planes, *clips).sum(0)
+            self._set_fixed(
+                whole - moments_cpu(base_patches, source_patches, weight_patches, *clips)
+            )
+            return
+
         b = base.reshape(-1)
         s = warped_source.reshape(-1)
         w = weight.reshape(-1)
@@ -1039,13 +1093,19 @@ class BatchedIncrementalCorrelation:
         mask = w > 0
         wm = _clip_weight(w * mask.float(), nb, ns)
 
-        # Global sums (once)
-        sw_g = plinalg.stable_sum(wm)
-        swx_g = plinalg.stable_sum(wm * b)
-        swy_g = plinalg.stable_sum(wm * s)
-        swxx_g = plinalg.stable_sum(wm * b * b)
-        swyy_g = plinalg.stable_sum(wm * s * s)
-        swxy_g = plinalg.stable_sum(wm * b * s)
+        # Totals in float64: a patch of the finest level is worth ~1e-6 of the whole
+        # volume's correlation, which float32 totals round away.
+        acc = accum_dtype(b.device)
+
+        def total(v: Tensor) -> Tensor:
+            return v.sum(dtype=acc)
+
+        sw_g = total(wm)
+        swx_g = total(wm * b)
+        swy_g = total(wm * s)
+        swxx_g = total(wm * b * b)
+        swyy_g = total(wm * s * s)
+        swxy_g = total(wm * b * s)
 
         # Subtract each patch's contribution (vectorized: gather all patches at once)
         # Use pre-extracted patches if available, otherwise extract from volumes
@@ -1077,18 +1137,75 @@ class BatchedIncrementalCorrelation:
                 ]
             )
 
+        if _fused(bp_all, sp_all, wp_all):
+            assert moments_triton is not None
+            mine = moments_triton(bp_all, sp_all, wp_all, self.base_clip, self.source_clip)
+            whole = torch.stack([sw_g, swx_g, swy_g, swxx_g, swyy_g, swxy_g])
+            self._set_fixed(whole - mine)
+            return
         bp_all, nbp = apply_incor_clip(bp_all, self.base_clip)
         sp_all, nsp = apply_incor_clip(sp_all, self.source_clip)
 
         wpm_all = _clip_weight(wp_all * (wp_all > 0).float(), nbp, nsp)
 
         # (B,) sums over voxel dim
-        self._sw_fixed = sw_g - plinalg.stable_sum(wpm_all, dim=-1)
-        self._swx_fixed = swx_g - plinalg.stable_sum((wpm_all * bp_all), dim=-1)
-        self._swy_fixed = swy_g - plinalg.stable_sum((wpm_all * sp_all), dim=-1)
-        self._swxx_fixed = swxx_g - plinalg.stable_sum((wpm_all * bp_all * bp_all), dim=-1)
-        self._swyy_fixed = swyy_g - plinalg.stable_sum((wpm_all * sp_all * sp_all), dim=-1)
-        self._swxy_fixed = swxy_g - plinalg.stable_sum((wpm_all * bp_all * sp_all), dim=-1)
+        self._sw_fixed = sw_g - wpm_all.sum(dim=-1, dtype=acc)
+        self._swx_fixed = swx_g - (wpm_all * bp_all).sum(dim=-1, dtype=acc)
+        self._swy_fixed = swy_g - (wpm_all * sp_all).sum(dim=-1, dtype=acc)
+        self._swxx_fixed = swxx_g - (wpm_all * bp_all * bp_all).sum(dim=-1, dtype=acc)
+        self._swyy_fixed = swyy_g - (wpm_all * sp_all * sp_all).sum(dim=-1, dtype=acc)
+        self._swxy_fixed = swxy_g - (wpm_all * bp_all * sp_all).sum(dim=-1, dtype=acc)
+
+    def _set_fixed(self, m: Tensor) -> None:
+        """Take (B, 6) outside-patch sums, ordered as ``newton_triton.moments_triton``."""
+        self._fixed = m
+        (self._sw_fixed, self._swx_fixed, self._swy_fixed,
+         self._swxx_fixed, self._swyy_fixed, self._swxy_fixed) = m.unbind(1)  # fmt: skip
+
+    def _statistics(self, x: Tensor, y: Tensor, w: Tensor) -> tuple[Tensor, Tensor]:
+        assert statistics_triton is not None
+        return statistics_triton(
+            x, y, w, self.base_clip, self.source_clip, self._fixed, self.fisher_z
+        )
+
+    def fused(self, *patches: Tensor) -> bool:
+        """Whether :meth:`newton_eqs` has a kernel for these patches."""
+        cpu = all(t.device.type == "cpu" and t.dtype == torch.float32 for t in patches)
+        return self._fixed is not None and (cpu or _fused(*patches))
+
+    def newton_eqs(
+        self,
+        base_patches: Tensor,
+        source_patches: Tensor,
+        weight_patches: Tensor,
+        grad: Tensor,
+        half_widths: Tensor,
+        bt: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Gauss-Newton normal equations ``(hmat, grad)`` of ``-r`` in the parameters, by a
+        fused kernel (CUDA or CPU). ``grad`` is the (D, B, V) source gradient."""
+        patches = (base_patches, source_patches, weight_patches)
+        clips = (self.base_clip, self.source_clip)
+        if base_patches.device.type == "cuda":
+            from .gn_triton import gn_rows_triton
+
+            assert newton_rows_triton is not None
+            _, stats = self._statistics(*patches)
+            rows = newton_rows_triton(*patches, stats, *clips)
+            return gn_rows_triton(grad, half_widths, bt, *rows)
+        from .newton_cpu import moments_cpu, newton_eqs_cpu
+
+        m = moments_cpu(*patches, *clips) + self._fixed
+        inv = m[:, 0].clamp(min=1e-10).reciprocal()
+        xbar, ybar = m[:, 1] * inv, m[:, 2] * inv
+        vxx = (m[:, 3] * inv - xbar * xbar).clamp(min=1e-20)
+        vyy = (m[:, 4] * inv - ybar * ybar).clamp(min=1e-20)
+        sd = (vxx * vyy).sqrt()
+        r = (m[:, 5] * inv - xbar * ybar) / sd
+        fz = (r.abs() < 0.9999) / (1.0 - r * r) if self.fisher_z else 1.0
+        a, c = inv / sd * fz, inv / vyy * fz
+        stats = torch.stack([a, c * r, xbar, ybar, c * r.clamp(min=0.1)]).float()
+        return newton_eqs_cpu(*patches, stats, *clips, grad, half_widths, bt)
 
     def evaluate(
         self,
@@ -1116,7 +1233,7 @@ class BatchedIncrementalCorrelation:
         ):
             from .numba_kernels import incor_eval_cpu
 
-            corr, _ = incor_eval_cpu(
+            corr, _, _, _ = incor_eval_cpu(
                 base_patches,
                 source_patches,
                 weight_patches,
@@ -1132,17 +1249,22 @@ class BatchedIncrementalCorrelation:
                 False,
             )
             return corr
+        if self._fixed is not None and _fused(base_patches, source_patches, weight_patches):
+            corr = self._statistics(base_patches, source_patches, weight_patches)[0]
+            return corr.clamp(-0.9999, 0.9999).atanh() if self.fisher_z else corr
         x, nx_ = apply_incor_clip(base_patches, self.base_clip)
         y, ny_ = apply_incor_clip(source_patches, self.source_clip)
         w = _clip_weight(weight_patches, nx_, ny_)
 
         # Sum over voxels (dim=1), keep batch dim → (B,)
-        sw = self._sw_fixed + w.sum(dim=1)
-        swx = self._swx_fixed + (w * x).sum(dim=1)
-        swy = self._swy_fixed + (w * y).sum(dim=1)
-        swxx = self._swxx_fixed + (w * x * x).sum(dim=1)
-        swyy = self._swyy_fixed + (w * y * y).sum(dim=1)
-        swxy = self._swxy_fixed + (w * x * y).sum(dim=1)
+        assert self._sw_fixed is not None
+        acc = self._sw_fixed.dtype
+        sw = self._sw_fixed + w.sum(dim=1, dtype=acc)
+        swx = self._swx_fixed + (w * x).sum(dim=1, dtype=acc)
+        swy = self._swy_fixed + (w * y).sum(dim=1, dtype=acc)
+        swxx = self._swxx_fixed + (w * x * x).sum(dim=1, dtype=acc)
+        swyy = self._swyy_fixed + (w * y * y).sum(dim=1, dtype=acc)
+        swxy = self._swxy_fixed + (w * x * y).sum(dim=1, dtype=acc)
 
         sw_safe = sw.clamp(min=1e-10)
         xbar = swx / sw_safe
@@ -1162,9 +1284,23 @@ class BatchedIncrementalCorrelation:
         source_patches: Tensor,
         weight_patches: Tensor,
     ) -> tuple[Tensor, Tensor]:
-        """:meth:`evaluate` and its derivative with respect to ``source_patches``,
-        ``(B,)`` and ``(B, V)``, in closed form -- for the hybrid polish, where
+        """:meth:`evaluate` and its derivative: the first two of :meth:`evaluate_parts`."""
+        return self.evaluate_parts(base_patches, source_patches, weight_patches)[:2]
+
+    def evaluate_parts(
+        self,
+        base_patches: Tensor,
+        source_patches: Tensor,
+        weight_patches: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """:meth:`evaluate`, its derivative with respect to ``source_patches``, and what a
+        Gauss-Newton step on it needs, ``(r, grad, weight, curv)``, in closed form:
         autograd through these thirty-odd small passes was a large share of a step.
+
+        To Gauss-Newton order the curvature of ``-r`` in the source values is ``curv *
+        diag(weight)``: ``weight`` (B, V) the voxel weights after clipping, zero where the
+        clip replaced the value, and ``curv`` (B,) positive. The mean and spread are the
+        whole volume's, as in the cost, not the patch's own.
 
         With ``r = vxy / sqrt(vxx vyy)`` over the weighted sums,
         ``dr/dy_v = w_v / sw * ((x_v - xbar) / sqrt(vxx vyy) - r (y_v - ybar) / vyy)``;
@@ -1179,7 +1315,7 @@ class BatchedIncrementalCorrelation:
         ):
             from .numba_kernels import incor_eval_cpu
 
-            r, grad = incor_eval_cpu(
+            r, grad, w_live, b = incor_eval_cpu(
                 base_patches,
                 source_patches,
                 weight_patches,
@@ -1194,8 +1330,8 @@ class BatchedIncrementalCorrelation:
                 self.fisher_z,
                 True,
             )
-            assert grad is not None
-            return r, grad
+            assert grad is not None and w_live is not None and b is not None
+            return r, grad, w_live, b
         x, nx_ = apply_incor_clip(base_patches, self.base_clip)
         y, ny_ = apply_incor_clip(source_patches, self.source_clip)
         w = _clip_weight(weight_patches, nx_, ny_)
@@ -1206,12 +1342,14 @@ class BatchedIncrementalCorrelation:
         else:
             live = None
 
-        sw = self._sw_fixed + w.sum(dim=1)
-        swx = self._swx_fixed + (w * x).sum(dim=1)
-        swy = self._swy_fixed + (w * y).sum(dim=1)
-        swxx = self._swxx_fixed + (w * x * x).sum(dim=1)
-        swyy = self._swyy_fixed + (w * y * y).sum(dim=1)
-        swxy = self._swxy_fixed + (w * x * y).sum(dim=1)
+        assert self._sw_fixed is not None
+        acc = self._sw_fixed.dtype
+        sw = self._sw_fixed + w.sum(dim=1, dtype=acc)
+        swx = self._swx_fixed + (w * x).sum(dim=1, dtype=acc)
+        swy = self._swy_fixed + (w * y).sum(dim=1, dtype=acc)
+        swxx = self._swxx_fixed + (w * x * x).sum(dim=1, dtype=acc)
+        swyy = self._swyy_fixed + (w * y * y).sum(dim=1, dtype=acc)
+        swxy = self._swxy_fixed + (w * x * y).sum(dim=1, dtype=acc)
 
         sw_safe = sw.clamp(min=1e-10)
         xbar = swx / sw_safe
@@ -1229,7 +1367,9 @@ class BatchedIncrementalCorrelation:
             fz = torch.where(inside, 1.0 / (1.0 - r * r), torch.zeros_like(r))
             a, b = a * fz, b * fz
             r = r.clamp(-0.9999, 0.9999).atanh()
-        grad = w * (a[:, None] * (x - xbar[:, None]) - b[:, None] * (y - ybar[:, None]))
+        curv = torch.where(r > 0.1, b, a * 0.1 * sd / vyy).to(w.dtype)
+        a, b, xbar, ybar = (t.to(w.dtype)[:, None] for t in (a, b, xbar, ybar))
+        grad = w * (a * (x - xbar) - b * (y - ybar))
         if live is not None:
-            grad = grad * live
-        return r, grad
+            grad, w = grad * live, w * live
+        return r, grad, w, curv

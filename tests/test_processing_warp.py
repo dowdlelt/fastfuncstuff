@@ -243,7 +243,7 @@ class TestRegistrationBlur:
 
         seen = []
 
-        def fake_gaussian(vol, sigma):
+        def fake_gaussian(vol, sigma, afni=False):
             seen.append(sigma)
             return vol + 1
 
@@ -1603,20 +1603,57 @@ class TestHybridOptimizer:
         )
         assert float(cost(warm)) < float(cost(cold))
 
-    def test_warm_start_never_returns_worse_than_its_init(self):
+    @pytest.mark.parametrize("analytic", [False, True])
+    def test_returned_point_is_the_one_that_was_scored(self, analytic):
+        """The point used to be saved after the Adam step, under the cost from before
+        it: a polish handed the exact optimum came back one step away from it."""
         import torch
 
         from fastfuncstuff.processing.optimizer import optimize_warp_params_batched
 
-        good = torch.tensor([[0.5, 0.5]])
+        good = torch.tensor([[0.5, 0.5], [0.1, -0.4]])
 
         def cost(p):
             return ((p - good) ** 2).sum(dim=1)
 
         out, costs, _ = optimize_warp_params_batched(
-            cost, 1, 2, 1.0, torch.device("cpu"), max_iter=3, lr=0.5, init=good.clone()
+            cost, 2, 2, 1.0, torch.device("cpu"), max_iter=3, lr=0.5, init=good.clone(),
+            value_and_grad_fn=(lambda p: (cost(p), 2 * (p - good) + 1e-3)) if analytic else None,
+        )  # fmt: skip
+        assert torch.equal(out, good)
+        torch.testing.assert_close(cost(out), costs)
+
+    def test_last_step_of_the_budget_is_scored(self):
+        """One step from zero lands nearer the target; it must not be thrown away."""
+        import torch
+
+        from fastfuncstuff.processing.optimizer import optimize_warp_params_batched
+
+        def cost(p):
+            return ((p - 0.5) ** 2).sum(dim=1)
+
+        out, costs, _ = optimize_warp_params_batched(
+            cost, 1, 2, 1.0, torch.device("cpu"), max_iter=1, lr=0.1
         )
-        assert float(costs[0]) <= 1e-6
+        torch.testing.assert_close(out, torch.full((1, 2), 0.1))
+        torch.testing.assert_close(cost(out), costs)
+
+    def test_polish_keeps_to_the_ball_not_the_box(self):
+        """AFNI's ball lets one coefficient go well past the box limit; a polish that
+        clamped to the box cut a Gauss-Newton answer back on its first step."""
+        import torch
+
+        from fastfuncstuff.processing.optimizer import optimize_warp_params_batched
+
+        def cost(p):
+            return ((p - torch.tensor([[1.0, 0.0]])) ** 2).sum(dim=1)
+
+        out, _, _ = optimize_warp_params_batched(
+            cost, 1, 2, 0.04, torch.device("cpu"), max_iter=20, lr=0.02,
+            init=torch.tensor([[0.08, 0.0]]), ball_radius=0.11,
+        )  # fmt: skip
+        assert float(out.norm()) <= 0.11 + 1e-6
+        assert float(out[0, 0]) > 0.1
 
 
 class TestGnScheduleResolution:
@@ -1821,7 +1858,7 @@ def test_ball_applies_on_afni_patch_widths(basis, widths, expected):
     "schedule,expected",
     [
         ("ffs", [(12, None), (24, None), (30, None)]),
-        ("afni", [(12, None), (24, 0.0790), (30, 0.1111), (81, 0.0611)]),
+        ("afni", [(3, None), (12, None), (24, 0.0790), (30, 0.1111), (81, 0.0611)]),
     ],
 )
 def test_level0_schedule_bases_and_bounds(monkeypatch, schedule, expected):

@@ -161,6 +161,15 @@ def _coordinate_descent(
     return params, best_cost
 
 
+def _project_params(params: Tensor, param_max: float, ball_radius: float | None) -> Tensor:
+    """Bring (B, n) parameters back inside their limits: the box ``|p_i| <= param_max``,
+    or, with ``ball_radius``, the L2 ball of that radius per row."""
+    if ball_radius is None:
+        return params.clamp(-param_max, param_max)
+    norm = params.norm(dim=-1, keepdim=True)
+    return params * (ball_radius / norm.clamp_min(ball_radius))
+
+
 def optimize_warp_params_batched(
     batched_cost_fn: Callable[[Tensor], Tensor],
     B: int,
@@ -174,6 +183,7 @@ def optimize_warp_params_batched(
     clip_group_size: int | None = None,
     init: Tensor | None = None,
     value_and_grad_fn: Callable[[Tensor], tuple[Tensor, Tensor]] | None = None,
+    ball_radius: float | None = None,
 ) -> tuple[Tensor, Tensor, BatchOptStats]:
     """Optimize parameters for B patches simultaneously using autograd.
 
@@ -195,8 +205,10 @@ def optimize_warp_params_batched(
             omitted.
         value_and_grad_fn: Optional params (B, n_params) -> (costs (B,), grad
             (B, n_params)) used instead of ``batched_cost_fn`` plus a backward
-            pass inside the loop -- for callers that can form the gradient without
-            autograd. ``batched_cost_fn`` still scores the starting point.
+            pass -- for callers that can form the gradient without autograd. Every
+            point is then scored by it alone, so two scores never differ by route.
+        ball_radius: constrain each patch to the L2 ball of this radius instead of
+            the box, as :func:`optimize_warp_params_gauss_newton` does.
         clip_group_size: If set, clip the gradient norm independently over
             consecutive groups of this many rows (to ``max_norm=1.0`` each),
             instead of one global norm over the whole batch. Used by the
@@ -210,8 +222,8 @@ def optimize_warp_params_batched(
         (best_params, best_costs, stats): (B, n_params), (B,), and budget stats.
     """
     # ``init`` warm-starts from another optimiser's answer (the hybrid hands over
-    # Gauss-Newton's). Safe in either direction: the initial point is evaluated
-    # below and only ever replaced by something better, so a polish pass cannot
+    # Gauss-Newton's). Safe in either direction: the first pass scores it and it is
+    # only ever replaced by a point that scored better, so a polish pass cannot
     # return worse than what it was given.
     start = (
         torch.zeros(B, n_params, device=device, dtype=torch.float32)
@@ -223,12 +235,9 @@ def optimize_warp_params_batched(
     optimizer = torch.optim.Adam([params], lr=lr)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max_iter)
 
-    # Avoid torch.no_grad() for initial eval — if building-block functions
-    # are compiled, the grad_mode toggle triggers a dynamo recompilation.
-    # params.detach() already prevents gradient tracking.
-    best_costs = batched_cost_fn(params.detach()).detach()
+    best_costs = torch.full((B,), float("inf"), device=device, dtype=torch.float32)
     best_params = params.detach().clone()
-    prev_costs = best_costs.clone()
+    prev_costs = best_costs
 
     # Per-patch early stopping: each patch tracks its OWN no-improvement streak,
     # and the loop only stops once EVERY patch has stalled (or the budget is
@@ -250,6 +259,23 @@ def optimize_warp_params_batched(
         else:
             costs = batched_cost_fn(params)  # (B,) differentiable
             costs.sum().backward()
+        costs = costs.detach()
+
+        # Keep the point these costs belong to, before the step below moves it: saved
+        # after the step, the answer was always one unscored step past the best one.
+        improved = costs < best_costs
+        best_costs = torch.where(improved, costs, best_costs)
+        best_params = torch.where(improved.unsqueeze(1), params.detach(), best_params)
+
+        # Per-patch relative improvement vs the previous step (never "stalled" on the
+        # first, which has no previous)
+        rel = (prev_costs - costs).abs() / prev_costs.abs().clamp_min(1e-6)
+        no_improve = torch.where(rel < tolerance, no_improve + 1, torch.zeros_like(no_improve))
+        prev_costs = costs
+
+        # One GPU→CPU sync per step (same cadence as the old loss.item())
+        if bool((no_improve >= patience).all()):
+            break
 
         # Gradient clipping to prevent explosion. Grouped clipping keeps each
         # group's step size identical to running that group as its own batch
@@ -264,25 +290,16 @@ def optimize_warp_params_batched(
 
         optimizer.step()
         scheduler.step()
-
-        with torch.no_grad():
-            # Project back into box constraints
-            params.data.clamp_(-param_max, param_max)
-
-            # Per-patch best tracking (torch.where is a no-op when all-False)
-            improved = costs < best_costs
-            best_costs = torch.where(improved, costs.detach(), best_costs)
-            best_params = torch.where(improved.unsqueeze(1), params.detach(), best_params)
-
-            # Per-patch relative improvement vs the previous step
-            rel = (prev_costs - costs).abs() / prev_costs.abs().clamp_min(1e-6)
-            stalled = rel < tolerance
-            no_improve = torch.where(stalled, no_improve + 1, torch.zeros_like(no_improve))
-            prev_costs = costs.detach().clone()
-
-            # One GPU→CPU sync per step (same cadence as the old loss.item())
-            if bool((no_improve >= patience).all()):
-                break
+        params.data.copy_(_project_params(params.detach(), param_max, ball_radius))
+    else:
+        # Out of budget: the last step has not been scored yet.
+        last = params.detach()
+        costs = (
+            value_and_grad_fn(last)[0] if value_and_grad_fn is not None else batched_cost_fn(last)
+        ).detach()
+        improved = costs < best_costs
+        best_costs = torch.where(improved, costs, best_costs)
+        best_params = torch.where(improved.unsqueeze(1), last, best_params)
 
     # Patches still improving (not yet stalled) when we ran out of budget.
     hit_budget = int((no_improve < patience).sum().item()) if steps_run >= max_iter else 0
@@ -298,12 +315,16 @@ def optimize_warp_params_gauss_newton(
     device: torch.device,
     max_iter: int = 8,
     lam0: float = 1e-3,
+    lam_up: float = 4.0,
+    lam_down: float = 0.33,
     tolerance: float = 1e-5,
     stop_rule: str = "first_reject",
     ball_radius: float | None = None,
     step_fracs: tuple[float, ...] = (1.0,),
     on_trial_take: Callable[[Tensor | None], None] | None = None,
     on_accept: Callable[[Tensor], None] | None = None,
+    gain_tolerance: float | None = None,
+    even_damping: bool = False,
 ) -> tuple[Tensor, Tensor, BatchOptStats]:
     """Levenberg-damped Gauss-Newton over B patches at once.
 
@@ -347,19 +368,23 @@ def optimize_warp_params_gauss_newton(
             model sees only the correlation residual, so the full step can buy
             correlation at a disproportionate penalty and still be accepted; a short
             search on the true total lets the penalty choose the step length too.
+        gain_tolerance: replace ``tolerance`` by a share of the patch's own gain so
+            far: a step is too small when it gains less than this much of it.
+        even_damping: brake every direction by the patch's average curvature rather than by
+            its own, so directions the cost hardly feels stay near where they started.
 
     Returns:
         (best_params, best_costs, stats).
     """
     params = torch.zeros(B, n_params, device=device, dtype=torch.float32)
     best_costs = cost_fn(params).detach()
+    start_costs = best_costs
     if on_trial_take is not None:
         on_trial_take(None)
     if on_accept is not None:
         on_accept(torch.ones(B, dtype=torch.bool, device=device))
     best_params = params.clone()
     lam = torch.full((B, 1, 1), lam0, device=device, dtype=torch.float32)
-    eye = torch.eye(n_params, device=device, dtype=torch.float32).expand(B, -1, -1)
 
     if stop_rule not in ("first_reject", "freeze"):
         raise ValueError(f"unknown GN stop rule {stop_rule!r}")
@@ -380,8 +405,10 @@ def optimize_warp_params_gauss_newton(
         # Marquardt scaling: damp each parameter by its own curvature rather than
         # by a shared absolute value, so the step is invariant to how the basis
         # happens to be scaled.
-        diag = torch.diagonal(hmat, dim1=-2, dim2=-1).clamp_min(1e-12)
-        damped = hmat + lam * torch.diag_embed(diag) + 1e-9 * eye
+        damped = hmat.clone()
+        diag = torch.diagonal(damped, dim1=-2, dim2=-1)
+        size = diag.mean(-1, keepdim=True) if even_damping else diag
+        diag += lam[:, 0] * size.clamp_min(1e-12) + 1e-9
         try:
             delta = plinalg.solve(damped, grad.unsqueeze(-1)).squeeze(-1)
         except RuntimeError:
@@ -391,11 +418,7 @@ def optimize_warp_params_gauss_newton(
         trial = trial_costs = None
         for frac in step_fracs:
             cand = best_params + delta if frac == 1.0 else best_params + frac * delta
-            if ball_radius is None:
-                cand = cand.clamp(-param_max, param_max)
-            else:
-                norm = cand.norm(dim=-1, keepdim=True)
-                cand = cand * (ball_radius / norm.clamp_min(ball_radius))
+            cand = _project_params(cand, param_max, ball_radius)
             cand_costs = cost_fn(cand).detach()
             n_evals += 1
             if trial is None or trial_costs is None:
@@ -413,28 +436,29 @@ def optimize_warp_params_gauss_newton(
         better = trial_costs < best_costs
         if freeze:
             better = better & ~frozen
-        rel = (best_costs - trial_costs).abs() / best_costs.abs().clamp_min(1e-12)
+        gain = (best_costs - trial_costs).abs()
+        if gain_tolerance is None:
+            small = gain / best_costs.abs().clamp_min(1e-12) < tolerance
+        else:
+            small = gain < gain_tolerance * (start_costs - trial_costs)
         best_params = torch.where(better.unsqueeze(-1), trial, best_params)
         best_costs = torch.where(better, trial_costs, best_costs)
-        if on_accept is not None and bool(better.any()):
+        if freeze:
+            capped = (~better) & (lam.view(B) * lam_up >= lam_cap)
+            frozen = frozen | (better & small) | capped
+            done = frozen.sum()
+        else:
+            done = ((~better) | small).sum()
+        n_done, moved = torch.stack([done, better.any()]).tolist()  # one sync for both
+        if on_accept is not None and moved:
             on_accept(better)
+        if n_done == B:
+            break
         # Classic Levenberg feedback, per patch: trust the model more when it
         # worked, less when it did not.
-        lam = torch.where(
-            better.view(B, 1, 1), (lam * 0.33).clamp_min(1e-9), (lam * 4.0).clamp_max(lam_cap)
-        )
-
-        if freeze:
-            capped = (~better) & (lam.view(B) >= lam_cap)
-            frozen = frozen | (better & (rel < tolerance)) | capped
-            if bool(frozen.all()):
-                break
-            if bool(better.any()):
-                hmat = grad = None
-        else:
+        lam = (lam * torch.where(better, lam_down, lam_up).view(B, 1, 1)).clamp_(1e-9, lam_cap)
+        if moved or not freeze:
             hmat = grad = None
-            if bool(((~better) | (rel < tolerance)).all()):
-                break
 
     stats = BatchOptStats(
         steps_run=iters_done,

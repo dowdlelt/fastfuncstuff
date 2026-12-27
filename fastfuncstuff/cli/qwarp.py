@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 import shlex
 import sys
 import time
@@ -192,6 +193,22 @@ DIAGNOSING A BAD RUN
 "movie", and -partial_warps saves the per-level fields. Scrub through them to see
 which level introduced the damage, then cut there with -maxlev (or -early_stop).
 """
+
+
+def _split_level_args(argv: list[str]) -> list[str]:
+    """3dQwarp's ``-workhard:0:4`` (or ``:4``, from level 0) as ``-workhard 0 4``."""
+    out = []
+    for a in argv:
+        m = re.fullmatch(r"(-workhard|-superhard)(?::(\d+))?:(\d+)", a)
+        out += [m[1], m[2] or "0", m[3]] if m else [a]
+    return out
+
+
+def _level_range(levels: list[int] | None) -> tuple[int, int] | None:
+    """-workhard's arguments as (first, last): none means every level, one means from 0."""
+    if levels is None:
+        return None
+    return (0, -1) if not levels else (0, levels[0]) if len(levels) == 1 else (levels[0], levels[1])
 
 
 def parse_args(
@@ -452,13 +469,22 @@ def parse_args(
     )
     g_reg.add_argument(
         "-workhard",
-        nargs=2,
+        nargs="*",
         type=int,
         default=None,
-        metavar=("START", "END"),
-        help="Double-pass optimization for levels START..END (inclusive). "
-        "END < 0 means through the last level, so -workhard 0 -1 works "
-        "hard on every level. E.g. -workhard 0 2 = first 3 levels",
+        metavar="LEV",
+        help="Go over levels START..END twice, e.g. -workhard 0 2 for the first three; "
+        "END < 0 means through the last level, and -workhard alone means every level. "
+        "3dQwarp's -workhard:0:2 works too",
+    )
+    g_reg.add_argument(
+        "-superhard",
+        nargs="*",
+        type=int,
+        default=None,
+        metavar="LEV",
+        help="Like -workhard with each of the two passes run twice, as 3dQwarp's hidden "
+        "option does. Needs -patch_sweep afni (on in -qwarp_recipe afni and anat)",
     )
     g_reg.add_argument(
         "-pyramid",
@@ -543,9 +569,16 @@ def parse_args(
     )
     g_basis.add_argument(
         "-quintic",
+        "-Qfinal",
         action="store_true",
         help="Use quintic (5th order) Hermite basis at the final "
         "refinement level. More flexible but slower [default: cubic]",
+    )
+    g_basis.add_argument(
+        "-Qonly",
+        action="store_true",
+        help="Use the quintic basis at every level. Needs -patch_sweep afni (on in "
+        "-qwarp_recipe afni and anat)",
     )
     g_basis.add_argument(
         "-nolite",
@@ -742,12 +775,12 @@ def parse_args(
     g_cost.add_argument(
         "-penfac",
         type=float,
-        default=0.033,
+        default=None,
         metavar="FACTOR",
         help="Warp distortion penalty factor (Jacobian-energy based). "
         "Prevents excessive warp folding / high-frequency rippling. "
-        "Matches AFNI's Hpen_fbase default. Lower values (~0.001) "
-        "produce more visibly warped outputs [default: %(default)s]",
+        "AFNI's Hpen_fbase default is 0.033. Lower values (~0.001) "
+        "produce more visibly warped outputs [default: 0.033; -qwarp_recipe anat: 0.004]",
     )
     g_cost.add_argument(
         "-penalty_first_level",
@@ -832,8 +865,8 @@ def parse_args(
         "base in the automatic weight, at the median brain weight, so tissue "
         "pushed past the template edge costs correlation. 0 disables it (AFNI's "
         "weight). No effect when the base background is not exactly zero or "
-        "with -useweight/-autoweight [default: {QwarpConfig().background_band}; "
-        "-qwarp_recipe afni: 0]",
+        f"with -useweight/-autoweight [default: "
+        f"{QwarpConfig().background_band}; -qwarp_recipe afni or anat: 0]",
     )
     g_wt.add_argument(
         "-autoweight",
@@ -893,7 +926,7 @@ def parse_args(
         "runs gn then a short adam polish, reaching adam's answer at about 3x its "
         "speed. gn and hybrid need a cost with a least-squares form (the correlations, "
         "and lpa/lncc via locally normalised residuals) and fall back to adam for "
-        f"anything else [default: {QwarpConfig().optimizer}; -qwarp_recipe afni: hybrid]",
+        f"anything else [default: {QwarpConfig().optimizer}]",
     )
     g_opt.add_argument(
         "-gn_stop",
@@ -904,7 +937,7 @@ def parse_args(
         "patches of level 0 and the coarse levels often happens after 2 iterations. "
         "'freeze' raises the damping and retries after a rejection, stopping a patch "
         "only on an accepted step that gains under the tolerance "
-        f"[default: {QwarpConfig().gn_stop_rule}; -qwarp_recipe afni: freeze]",
+        f"[default: {QwarpConfig().gn_stop_rule}; -qwarp_recipe afni or anat: freeze]",
     )
     g_opt.add_argument(
         "-gn_iters_lev0",
@@ -921,7 +954,7 @@ def parse_args(
         default=None,
         help="AFNI's ball constraint: from the first level whose patch has a side under "
         "15 voxels (19 quintic), bound each patch's parameters by an L2 ball instead of "
-        "a per-parameter box, as 3dQwarp does (on in -qwarp_recipe afni)",
+        "a per-parameter box, as 3dQwarp does (on in -qwarp_recipe afni and anat)",
     )
     g_opt.add_argument(
         "-weight_afni",
@@ -929,7 +962,7 @@ def parse_args(
         default=None,
         help="3dQwarp's weight image and box: blur sigma 4.5 (not FWHM), AFNI's "
         "peel-and-redilate erosion, and its autobox of the weight for the patch "
-        "ladder (on in -qwarp_recipe afni)",
+        "ladder (on in -qwarp_recipe afni and anat)",
     )
     g_opt.add_argument(
         "-incor_afni",
@@ -937,7 +970,36 @@ def parse_args(
         default=None,
         help="AFNI's INCOR scoring for pearclp/pearson: pearclp clips at THD_cliplevel "
         "and the 0.987 quantile with clipped voxels replaced past the clip and "
-        "down-weighted, and both score atanh(r) instead of r (on in -qwarp_recipe afni)",
+        "down-weighted, and both score atanh(r) instead of r (on in -qwarp_recipe afni and anat)",
+    )
+    g_opt.add_argument(
+        "-gn_target",
+        choices=("patch", "cost"),
+        default=None,
+        help="What Gauss-Newton steps towards, with -pcl or Pearson. 'patch': a better "
+        "correlation inside the patch. 'cost': the score itself, which is the whole "
+        "volume's correlation plus the penalty "
+        f"[default: {QwarpConfig().gn_target}; -qwarp_recipe afni or anat: cost]",
+    )
+    g_opt.add_argument(
+        "-penalty_carry",
+        action="store_true",
+        default=None,
+        help="Add the penalty up as 3dQwarp does, patch by patch without refreshing the "
+        "voxels around a patch. The total grows over a level, and a larger total makes "
+        "new distortion cheaper (on in -qwarp_recipe afni and anat)",
+    )
+    g_opt.add_argument(
+        "-noneg",
+        nargs="?",
+        const="all",
+        default=None,
+        choices=("all", "leftover", "off"),
+        help="Set negative values in the base and source to zero first. Bare -noneg does "
+        "what 3dQwarp's does (all of them); 'leftover' only acts on an image where they "
+        "hold under 2%% of the total, as resampling leaves them. Like 3dQwarp, "
+        "-incor_afni drops the clipped correlation for the plain one when a "
+        "negative value remains [default: off; -qwarp_recipe anat: leftover]",
     )
     g_opt.add_argument(
         "-gn_step_search",
@@ -951,8 +1013,8 @@ def parse_args(
         default=None,
         help="Global level-0 schedule. 'ffs': cubic_lite, cubic, quintic_lite under the "
         "box. 'afni': 3dQwarp's cubic_lite (box) then cubic, quintic_lite and quintic "
-        "under its wider ball, without its opening SINCC pass "
-        f"[default: {QwarpConfig().lev0_schedule}; -qwarp_recipe afni: afni]",
+        "under its wider ball, after its opening SINCC pass "
+        f"[default: {QwarpConfig().lev0_schedule}; -qwarp_recipe afni or anat: afni]",
     )
     g_opt.add_argument(
         "-patch_sweep",
@@ -962,20 +1024,23 @@ def parse_args(
         "a last patch near the edge stretched to it, pulled-back patches solved after "
         "the rest so overlapping patches never share a batch. 'ffs' can let two "
         "overlapping patches overwrite each other, leaving seams "
-        f"[default: {QwarpConfig().patch_sweep}; -qwarp_recipe afni: afni]",
+        f"[default: {QwarpConfig().patch_sweep}; -qwarp_recipe afni or anat: afni]",
     )
     g_opt.add_argument(
         "-qwarp_recipe",
         choices=tuple(QWARP_RECIPES),
         default="default",
         help="A tested bundle of settings; any flag given explicitly still wins. "
-        "'default': ffs's tuning -- Dice level with 3dQwarp, fastest, but a rougher "
-        "warp (more voxels squeezed or stretched past 2x). 'afni': every 3dQwarp "
+        "'default': ffs's tuning -- fastest on a GPU, Dice level with 3dQwarp, a slightly "
+        "lower error between EPI runs, but a rougher warp on T1s (more voxels squeezed or "
+        "stretched past 2x). 'anat': the best label overlap from T1 to T1 (3dQwarp's "
+        "method with -penfac 0.004 -gn_iters 8 -noneg leftover). "
+        "'afni': every 3dQwarp "
         "behaviour ffs reproduces (-patch_sweep afni -lev0 afni -ball -incor_afni "
-        "-weight_afni -background_band 0 -gn_stop freeze -optimizer hybrid "
-        "-polish_grad analytic). On 5 NIREP pairs it matches 3dQwarp's Dice (0.619 vs "
-        "0.621) and smoothness (log det J sd 0.357 vs 0.363) at about 2x the default's "
-        "time (21 s on an RTX 5070 Ti; 3dQwarp takes 25 min to 2 h on a CPU) "
+        "-weight_afni -background_band 0 -gn_stop freeze -gn_target cost -gn_iters 6 "
+        "-penalty_carry). On 12 brain pairs it gives 3dQwarp's Dice (0.571 vs 0.567), "
+        "final score and smoothness, and on 15 EPI pairs its held-out error, in 12 s on an RTX 5070 Ti or 2 min on 6 CPU cores "
+        "(3dQwarp: 13 min) "
         "[default: %(default)s]",
     )
     g_opt.add_argument(
@@ -984,7 +1049,7 @@ def parse_args(
         default=None,
         metavar="N",
         help="Gauss-Newton iteration ceiling per patch at every level after 0 "
-        f"(experimental) [default: {QwarpConfig().gn_iters}]",
+        f"(experimental) [default: {QwarpConfig().gn_iters}; -qwarp_recipe afni: 6, anat: 8]",
     )
     g_opt.add_argument(
         "-polish_maxlev",
@@ -1066,7 +1131,8 @@ def parse_args(
     add_deterministic_arg(g_hw)
     add_device_arg(
         g_hw,
-        extra="On Apple Silicon -qwarp_recipe afni runs on the CPU, which beats Metal there.",
+        extra="On Apple Silicon -patch_sweep afni (on in -qwarp_recipe afni and anat) runs "
+        "on the CPU, which beats Metal there.",
     )
     g_hw.add_argument(
         "-gpu_mem",
@@ -1089,7 +1155,14 @@ def parse_args(
         help="Print GPU memory estimate for the input data and exit without running registration",
     )
 
+    argv = _split_level_args(sys.argv[1:] if argv is None else argv)
     args = p.parse_args(argv, namespace or argparse.Namespace())
+    for name in ("workhard", "superhard"):
+        if len(getattr(args, name) or []) > 2:
+            p.error(f"-{name} takes at most two levels, START END")
+    if args.Qonly or args.superhard is not None:
+        if _recipe_value(args, "patch_sweep", "patch_sweep") != "afni":
+            p.error("-Qonly and -superhard need -patch_sweep afni (or -qwarp_recipe afni)")
     if args.blur is not None and len(args.blur) not in (1, 2):
         p.error("-blur accepts one or two values")
     if args.pblur is not None and len(args.pblur) > 2:
@@ -1804,10 +1877,14 @@ def main(argv: list[str] | None = None) -> int:
 def _select_device(args: argparse.Namespace) -> torch.device:
     """Device for a run or a whole batch: the accelerator, except where the CPU wins."""
     device = setup_device(args.device, tf32=REGISTRATION_TF32)
-    afni = (getattr(args, "qwarp_recipe", None) or "default") == "afni"
+    afni = _recipe_value(args, "patch_sweep", "patch_sweep") == "afni"
     if cpu_if_mps(device, "qwarp_registration_afni" if afni else "qwarp_registration") != device:
-        print("ffs_qwarp: the CPU beats Metal on -qwarp_recipe afni; running there.")
+        print("ffs_qwarp: the CPU beats Metal on -patch_sweep afni; running there.")
         device = setup_device("cpu", tf32=REGISTRATION_TF32)
+    if device.type == "cpu":
+        from fastfuncstuff.utils import keep_freed_memory_in_process
+
+        keep_freed_memory_in_process()
     if (
         device.type == "cpu"
         and args.device is None
@@ -1830,6 +1907,10 @@ def _build_config(
         warp_flags |= 2
     if args.noZdis:
         warp_flags |= 4
+    elif args.noYdis and args.qwarp_recipe == "afni":
+        # Its z parameters are switched by the y flag (HCwarp_setup_basis and the others).
+        warp_flags |= 4
+        print("-noYdis: 3dQwarp switches z off as well, and so does -qwarp_recipe afni")
 
     axis_weights = (1.0, 1.0, 1.0)
     if args.axweight is not None:
@@ -1852,9 +1933,12 @@ def _build_config(
         start_level=args.inilev,
         use_quintic=args.quintic,
         use_lite=not args.nolite,
-        workhard=tuple(args.workhard) if args.workhard else None,
+        quintic_only=args.Qonly,
+        noneg=_recipe_value(args, "noneg", "noneg"),
+        workhard=_level_range(args.workhard),
+        superhard=_level_range(args.superhard),
         cost_method=_resolve_cost(args),
-        penalty_factor=args.penfac,
+        penalty_factor=_recipe_value(args, "penfac", "penalty_factor"),
         coverage=args.coverage,
         flatten_sigma=tuple(args.flatten / d for d in voxdims) if args.flatten > 0 else None,
         background_band=_recipe_value(args, "background_band", "background_band"),
@@ -1866,6 +1950,11 @@ def _build_config(
         polish_grad=_recipe_value(args, "polish_grad", "polish_grad"),
         gn_stop_rule=_recipe_value(args, "gn_stop", "gn_stop_rule"),
         gn_iters_lev0=args.gn_iters_lev0,
+        # one ceiling for every level: the coarse taper stays off
+        gn_iters=_recipe_value(args, "gn_iters", "gn_iters"),
+        gn_iters_coarse=_recipe_value(args, "gn_iters", "gn_iters"),
+        gn_target=_recipe_value(args, "gn_target", "gn_target"),
+        penalty_carry=_recipe_value(args, "penalty_carry", "penalty_carry"),
         ball_constraint=_recipe_value(args, "ball", "ball_constraint"),
         lev0_schedule=_recipe_value(args, "lev0", "lev0_schedule"),
         patch_sweep=_recipe_value(args, "patch_sweep", "patch_sweep"),
@@ -1893,8 +1982,6 @@ def _build_config(
         config = replace(config, hybrid_polish_iters=args.polish_iters)
     if args.polish_maxlev is not None:
         config = replace(config, hybrid_polish_maxlev=args.polish_maxlev)
-    if args.gn_iters is not None:  # both ceilings: the coarse taper stays off
-        config = replace(config, gn_iters=args.gn_iters, gn_iters_coarse=args.gn_iters)
 
     if args.blur is not None:
         config.blur_base = to_voxels(args.blur[0], voxdims)
@@ -2093,7 +2180,12 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
     use_pad = not args.nopad
     warp_margin = (args.work_margin,) * 3 if args.work_margin is not None else None
     warp_padding = (
-        _compute_support_padding(base_3d, initial_warp=initial_warp, margin_xyz=warp_margin)
+        _compute_support_padding(
+            base_3d,
+            initial_warp=initial_warp,
+            margin_xyz=warp_margin,
+            afni_box=_recipe_value(args, "weight_afni", "weight_afni"),
+        )
         if use_pad
         else None
     )

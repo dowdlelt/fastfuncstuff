@@ -131,16 +131,24 @@ def gn_normal_eqs_triton(
     ``g`` is (D, B, V), ``hw`` (D, 1, 1), ``bt`` (V, nb), ``scale`` (B, V) or
     (B, 1), ``omega`` and ``res`` (B, V), ``mean_cols`` (B, 1, D*nb) or None.
     """
+    b, v = g.shape[1:]
+    rw = omega.clamp_min(0.0).sqrt()
+    inv = (rw / scale.expand(b, v)).contiguous()
+    rwres = (rw * res).contiguous()
+    return gn_rows_triton(g, hw, bt, inv, rwres, mean_cols)
+
+
+def gn_rows_triton(
+    g: Tensor, hw: Tensor, bt: Tensor, inv: Tensor, rwres: Tensor, mean_cols: Tensor | None = None
+) -> tuple[Tensor, Tensor]:
+    """:func:`gn_normal_eqs_triton` from the two per-voxel factors its kernel reads,
+    ``sqrt(omega) / scale`` and ``sqrt(omega) * res``, both contiguous (B, V)."""
     d, b, v = g.shape
     nb = bt.shape[1]
     ncol = d * nb
     # tl.dot needs at least a 16-wide tile; the padded columns are masked to zero
     # and sliced off the result.
     ncol_pad = max(16, triton.next_power_of_2(ncol))
-
-    rw = omega.clamp_min(0.0).sqrt()
-    inv = (rw / scale.expand(b, v)).contiguous()
-    rwres = (rw * res).contiguous()
 
     if mean_cols is None:
         mean_pad = torch.empty(0, device=g.device, dtype=torch.float32)

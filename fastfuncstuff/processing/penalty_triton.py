@@ -412,7 +412,7 @@ def penalty_value_and_grad_triton(
     value = pen_fac * hsum.pow(0.25)
     # d value / d sum = pen_fac / 4 * hsum^-3/4; zero where nothing bites (as autograd
     # would give inf * 0 there, the patch has no offending voxel to push anyway).
-    coef = torch.where(hsum > 0, 0.25 * pen_fac * hsum.clamp_min(1e-30).pow(-0.75), 0.0)
+    coef = torch.where(hsum > 0, 0.25 * pen_fac * hsum.clamp_min(1e-30).pow(-0.75), 0.0).float()
     grad = torch.empty((3, b, v), device=xd.device, dtype=torch.float32)
     _penalty_gather_kernel[(b, triton.cdiv(v, block))](
         g9, coef.contiguous(), grad, v, b * v, nx, ny, nz, BLOCK=block

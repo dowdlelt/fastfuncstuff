@@ -111,12 +111,14 @@ def _fit_qwarp(cli, ns, base: Tensor, source: Tensor, device: torch.device, voxd
     if used:
         raise ValueError(f"synthbench does not run qwarp with {', '.join(used)}")
     margin = (ns.work_margin,) * 3 if ns.work_margin is not None else None
-    pad = (0, 0, 0) if ns.nopad else _compute_support_padding(base.cpu(), margin_xyz=margin)
+    config = cli._build_config(ns, voxdims)
+    pad = (0, 0, 0) if ns.nopad else _compute_support_padding(
+        base.cpu(), margin_xyz=margin, afni_box=config.weight_afni)  # fmt: skip
     x0, x1, y0, y1, z0, z1 = _padding_faces(pad)
     if min(x0, x1, y0, y1, z0, z1) < 0:
         raise ValueError("synthbench does not run qwarp on a cropped work grid (-work_margin)")
     with torch.enable_grad():
-        _, xd, yd, zd = qwarp(base.to(device), source.to(device), config=cli._build_config(ns, voxdims),
+        _, xd, yd, zd = qwarp(base.to(device), source.to(device), config=config,
                               device=device, padding=pad, pad=not ns.nopad)  # fmt: skip
     nz, ny, nx = base.shape
     box = (slice(z0, z0 + nz), slice(y0, y0 + ny), slice(x0, x0 + nx))
