@@ -1139,10 +1139,10 @@ def _drop_negatives(vol: Tensor, how: str) -> Tensor:
 # as it stands: Dice level with 3dQwarp's but rougher (log det J sd 0.50 vs 0.38, det J < 0.5
 # in 14% of the brain vs 6%), and the lowest held-out error of the three between EPI runs.
 # "anat" is "afni" freed to fit T1s better: an eighth of the penalty, two more steps, and
-# resampling's negatives zeroed. Chosen on the pairs below (Dice 0.580); on 24 others 0.565
+# resampling's negatives zeroed. Chosen on the pairs below (Dice 0.581); on 24 others 0.565
 # vs the default's 0.552, with less of the brain past 2x. Not for EPIs: it does no better
 # there than 3dQwarp. "afni" copies 3dQwarp, its quirks included. Over 12 pairs from
-# six labelled sets (-minpatch 9): mean Dice 0.570 vs 0.567, log det J sd 0.390 vs 0.382,
+# six labelled sets (-minpatch 9): mean Dice 0.571 vs 0.567, log det J sd 0.390 vs 0.382,
 # det J < 0.5 in 6.2% vs 5.7%, and 1.4 mm rms from 3dQwarp's warp, which itself moves by
 # 1.0 mm when the source changes in its 7th digit. 12 s on an RTX 5070 Ti (wiki: Matching
 # 3dQwarp). Why each is in:
