@@ -1138,6 +1138,7 @@ class BatchedIncrementalCorrelation:
             )
 
         if _fused(bp_all, sp_all, wp_all):
+            assert moments_triton is not None
             mine = moments_triton(bp_all, sp_all, wp_all, self.base_clip, self.source_clip)
             whole = torch.stack([sw_g, swx_g, swy_g, swxx_g, swyy_g, swxy_g])
             self._set_fixed(whole - mine)
@@ -1162,6 +1163,7 @@ class BatchedIncrementalCorrelation:
          self._swxx_fixed, self._swyy_fixed, self._swxy_fixed) = m.unbind(1)  # fmt: skip
 
     def _statistics(self, x: Tensor, y: Tensor, w: Tensor) -> tuple[Tensor, Tensor]:
+        assert statistics_triton is not None
         return statistics_triton(
             x, y, w, self.base_clip, self.source_clip, self._fixed, self.fisher_z
         )
@@ -1187,6 +1189,7 @@ class BatchedIncrementalCorrelation:
         if base_patches.device.type == "cuda":
             from .gn_triton import gn_rows_triton
 
+            assert newton_rows_triton is not None
             _, stats = self._statistics(*patches)
             rows = newton_rows_triton(*patches, stats, *clips)
             return gn_rows_triton(grad, half_widths, bt, *rows)
@@ -1254,12 +1257,14 @@ class BatchedIncrementalCorrelation:
         w = _clip_weight(weight_patches, nx_, ny_)
 
         # Sum over voxels (dim=1), keep batch dim → (B,)
-        sw = self._sw_fixed + w.sum(dim=1, dtype=self._sw_fixed.dtype)
-        swx = self._swx_fixed + (w * x).sum(dim=1, dtype=self._sw_fixed.dtype)
-        swy = self._swy_fixed + (w * y).sum(dim=1, dtype=self._sw_fixed.dtype)
-        swxx = self._swxx_fixed + (w * x * x).sum(dim=1, dtype=self._sw_fixed.dtype)
-        swyy = self._swyy_fixed + (w * y * y).sum(dim=1, dtype=self._sw_fixed.dtype)
-        swxy = self._swxy_fixed + (w * x * y).sum(dim=1, dtype=self._sw_fixed.dtype)
+        assert self._sw_fixed is not None
+        acc = self._sw_fixed.dtype
+        sw = self._sw_fixed + w.sum(dim=1, dtype=acc)
+        swx = self._swx_fixed + (w * x).sum(dim=1, dtype=acc)
+        swy = self._swy_fixed + (w * y).sum(dim=1, dtype=acc)
+        swxx = self._swxx_fixed + (w * x * x).sum(dim=1, dtype=acc)
+        swyy = self._swyy_fixed + (w * y * y).sum(dim=1, dtype=acc)
+        swxy = self._swxy_fixed + (w * x * y).sum(dim=1, dtype=acc)
 
         sw_safe = sw.clamp(min=1e-10)
         xbar = swx / sw_safe
@@ -1337,12 +1342,14 @@ class BatchedIncrementalCorrelation:
         else:
             live = None
 
-        sw = self._sw_fixed + w.sum(dim=1, dtype=self._sw_fixed.dtype)
-        swx = self._swx_fixed + (w * x).sum(dim=1, dtype=self._sw_fixed.dtype)
-        swy = self._swy_fixed + (w * y).sum(dim=1, dtype=self._sw_fixed.dtype)
-        swxx = self._swxx_fixed + (w * x * x).sum(dim=1, dtype=self._sw_fixed.dtype)
-        swyy = self._swyy_fixed + (w * y * y).sum(dim=1, dtype=self._sw_fixed.dtype)
-        swxy = self._swxy_fixed + (w * x * y).sum(dim=1, dtype=self._sw_fixed.dtype)
+        assert self._sw_fixed is not None
+        acc = self._sw_fixed.dtype
+        sw = self._sw_fixed + w.sum(dim=1, dtype=acc)
+        swx = self._swx_fixed + (w * x).sum(dim=1, dtype=acc)
+        swy = self._swy_fixed + (w * y).sum(dim=1, dtype=acc)
+        swxx = self._swxx_fixed + (w * x * x).sum(dim=1, dtype=acc)
+        swyy = self._swyy_fixed + (w * y * y).sum(dim=1, dtype=acc)
+        swxy = self._swxy_fixed + (w * x * y).sum(dim=1, dtype=acc)
 
         sw_safe = sw.clamp(min=1e-10)
         xbar = swx / sw_safe

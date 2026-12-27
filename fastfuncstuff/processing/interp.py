@@ -1746,7 +1746,7 @@ def linear_slope(vol: Tensor, x: Tensor, y: Tensor, z: Tensor) -> Tensor:
     if x.device.type == "cuda":
         try:
             from .newton_triton import linear_slope_triton
-        except ImportError:
+        except Exception:  # pragma: no cover - Triton is optional and CUDA-only
             pass
         else:
             return linear_slope_triton(vol, x, y, z)
