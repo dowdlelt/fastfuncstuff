@@ -1137,11 +1137,13 @@ def _drop_negatives(vol: Tensor, how: str) -> Tensor:
 
 # Named bundles of QwarpConfig fields (``ffs_qwarp -qwarp_recipe``). "default", QwarpConfig
 # as it stands: Dice level with 3dQwarp's but rougher (log det J sd 0.50 vs 0.38, det J < 0.5
-# in 14% of the brain vs 6%), and the lowest held-out error of the three between EPI runs.
+# in 14% of the brain vs 6%). Between EPI runs (15 pairs, 5 studies, fitted on odd volumes
+# and scored on even ones) its error is the lowest: 9.98% against 3dQwarp's 10.30, "afni"
+# 10.23 and "anat" 10.13, and it is the fastest there.
 # "anat" is "afni" freed to fit T1s better: an eighth of the penalty, two more steps, and
 # resampling's negatives zeroed. Chosen on the pairs below (Dice 0.581); on 24 others 0.565
-# vs the default's 0.552, with less of the brain past 2x. Not for EPIs: it does no better
-# there than 3dQwarp. "afni" copies 3dQwarp, its quirks included. Over 12 pairs from
+# vs the default's 0.552, with less of the brain past 2x. "afni" copies 3dQwarp, its quirks
+# included. Over 12 pairs from
 # six labelled sets (-minpatch 9): mean Dice 0.571 vs 0.567, log det J sd 0.390 vs 0.382,
 # det J < 0.5 in 6.2% vs 5.7%, and 1.4 mm rms from 3dQwarp's warp, which itself moves by
 # 1.0 mm when the source changes in its 7th digit. 12 s on an RTX 5070 Ti (wiki: Matching

@@ -1031,15 +1031,15 @@ def parse_args(
         choices=tuple(QWARP_RECIPES),
         default="default",
         help="A tested bundle of settings; any flag given explicitly still wins. "
-        "'default': ffs's tuning -- fastest on a GPU, Dice level with 3dQwarp, the lowest error "
-        "between EPI runs, but a rougher warp on T1s (more voxels squeezed or stretched "
-        "past 2x). 'anat': the best label overlap from T1 to T1 "
-        "(3dQwarp's method with -penfac 0.004 -gn_iters 8 -noneg leftover); not for EPIs. "
+        "'default': ffs's tuning -- fastest on a GPU, Dice level with 3dQwarp, a slightly "
+        "lower error between EPI runs, but a rougher warp on T1s (more voxels squeezed or "
+        "stretched past 2x). 'anat': the best label overlap from T1 to T1 (3dQwarp's "
+        "method with -penfac 0.004 -gn_iters 8 -noneg leftover). "
         "'afni': every 3dQwarp "
         "behaviour ffs reproduces (-patch_sweep afni -lev0 afni -ball -incor_afni "
         "-weight_afni -background_band 0 -gn_stop freeze -gn_target cost -gn_iters 6 "
         "-penalty_carry). On 12 brain pairs it gives 3dQwarp's Dice (0.571 vs 0.567), "
-        "final score and smoothness, in 12 s on an RTX 5070 Ti or 2 min on 6 CPU cores "
+        "final score and smoothness, and on 15 EPI pairs its held-out error, in 12 s on an RTX 5070 Ti or 2 min on 6 CPU cores "
         "(3dQwarp: 13 min) "
         "[default: %(default)s]",
     )
