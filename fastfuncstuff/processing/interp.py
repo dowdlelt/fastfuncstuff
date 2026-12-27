@@ -1736,6 +1736,47 @@ def batched_interp_3ch_packed(
     return result.reshape(B, 3, V)
 
 
+def linear_slope(vol: Tensor, x: Tensor, y: Tensor, z: Tensor) -> Tensor:
+    """(3, B, V) slope of ``vol``'s linear interpolation at (B, V) voxel positions, along x,
+    y and z: from the two voxels it lies between, on a voxel from that one and the next.
+
+    Interpolating central differences instead (:func:`torch.gradient`) hides a cost's rise
+    when a shift of part of a voxel averages neighbours and blurs noise away. For moves
+    under a voxel in unsmoothed EPIs that is much of the cost."""
+    if x.device.type == "cuda":
+        try:
+            from .newton_triton import linear_slope_triton
+        except ImportError:
+            pass
+        else:
+            return linear_slope_triton(vol, x, y, z)
+    elif x.device.type == "cpu":
+        from .newton_cpu import linear_slope_cpu
+
+        return linear_slope_cpu(vol, x, y, z)
+    return _linear_slope_torch(vol, x, y, z)
+
+
+def _linear_slope_torch(vol: Tensor, x: Tensor, y: Tensor, z: Tensor) -> Tensor:
+    nz, ny, nx = vol.shape
+    flat = vol.reshape(-1)
+    lo = [c.floor() for c in (x, y, z)]
+    u, v, w = (c - f for c, f in zip((x, y, z), lo, strict=True))
+    i, j, k = (
+        [(f.long() + d).clamp(0, n - 1) for d in (0, 1)]
+        for f, n in zip(lo, (nx, ny, nz), strict=True)
+    )
+    c = [[[flat[(kk * ny + jj) * nx + ii] for ii in i] for jj in j] for kk in k]
+    q, s, t = 1 - u, 1 - v, 1 - w
+    (a00, b00), (a10, b10) = c[0]
+    (a01, b01), (a11, b11) = c[1]
+    return torch.stack([
+        t * (s * (b00 - a00) + v * (b10 - a10)) + w * (s * (b01 - a01) + v * (b11 - a11)),
+        t * (q * (a10 - a00) + u * (b10 - b00)) + w * (q * (a11 - a01) + u * (b11 - b01)),
+        s * (q * (a01 - a00) + u * (b01 - b00)) + v * (q * (a11 - a10) + u * (b11 - b10)),
+    ])  # fmt: skip
+
+
 def _compose_cpu_applies(
     source: Tensor, warp_3ch: Tensor | None, base_i: Tensor | None, patch_xd: Tensor
 ) -> bool:

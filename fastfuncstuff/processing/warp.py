@@ -78,6 +78,7 @@ from .interp import (
     batched_interp_3ch_packed,
     batched_sample_scaled,
     batched_trilinear_interpolate,
+    linear_slope,
     no_gather_compile,
     trilinear_interpolate,
     warp_image,
@@ -642,6 +643,7 @@ def _compute_support_padding(
     minimum_xyz: tuple[int, int, int] = (9, 9, 9),
     initial_warp: tuple[Tensor, Tensor, Tensor] | None = None,
     margin_xyz: tuple[int, int, int] | None = None,
+    afni_box: bool = False,
 ) -> tuple[int, int, int, int, int, int]:
     """qwarp work-grid geometry relative to the base's support, per volume face.
 
@@ -651,6 +653,10 @@ def _compute_support_padding(
     at least three newly padded slices on every face. An initial warp enlarges the
     minimum from displacement inside the fixed-image support only; unconstrained
     values in air cannot inflate the work grid.
+
+    ``afni_box`` measures the box as 3dQwarp does, around the largest cluster after an
+    erosion (``MRI_autobbox``). Boxing every bright voxel lets ghosts and noise around an
+    unstripped EPI stretch the grid, and with it the size and number of patches.
 
     ``margin_xyz`` replaces that rule with an explicit number of blank voxels to
     leave on each face, and drops the "at least three more" floor -- so a face
@@ -666,6 +672,10 @@ def _compute_support_padding(
     nz, ny, nx = base.shape
     clip = 0.33 * _thd_cliplevel(base, 0.22)
     support = (base >= clip) & (base != 0)
+    if afni_box:
+        from .autobox import autobox_mask
+
+        support = autobox_mask(support.float(), clip=False)
     if not bool(support.any()):
         i0 = j0 = k0 = 0
         i1, j1, k1 = nx - 1, ny - 1, nz - 1
@@ -899,6 +909,7 @@ def qwarp(
                 base_in,
                 initial_warp=initial_warp,
                 margin_xyz=(config.work_margin,) * 3 if config.work_margin is not None else None,
+                afni_box=config.weight_afni,
             )
             if pad
             else (0, 0, 0)
@@ -3211,17 +3222,7 @@ def _improve_warp_batched(
                         global_warp_3ch=global_warp_3ch,
                         base_i=base_i, base_j=base_j, base_k=base_k,
                     )  # fmt: skip
-                if _compose_cpu_applies(source, global_warp_3ch, base_i, ax_):
-                    from .numba_kernels import sample_grad_3ch_cpu
-
-                    gall = sample_grad_3ch_cpu(
-                        source_grad_3ch, ax_, ay_, az_, base_i, base_j, base_k
-                    )
-                else:
-                    sx = (ax_ + base_i).clamp(-0.499, nx - 0.501)
-                    sy = (ay_ + base_j).clamp(-0.499, ny - 0.501)
-                    sz = (az_ + base_k).clamp(-0.499, nz - 0.501)
-                    gall = batched_interp_3ch_packed(source_grad_3ch, sx, sy, sz).permute(1, 0, 2)
+                gall = linear_slope(source, ax_ + base_i, ay_ + base_j, az_ + base_k)
                 if len(active_dims) < 3:
                     gall = gall[list(active_dims)]
                 chunk = gn_normal_eqs_voxel_chunk(B, _V, n_active, device)

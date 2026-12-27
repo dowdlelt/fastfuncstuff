@@ -141,6 +141,50 @@ def _rows_kernel(
     tl.store(rwres_ptr + at, rw * (a * (x - xbar) - b * (y - ybar)) / root, mask=ok)
 
 
+@triton.jit
+def _slope_kernel(
+    src_ptr,  # (nz, ny, nx)
+    x_ptr, y_ptr, z_ptr,  # (N,)
+    out_ptr,  # (3, N)
+    N, nx, ny, nz, BLOCK: tl.constexpr,
+):  # fmt: skip
+    at = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    ok = at < N
+    x = tl.load(x_ptr + at, mask=ok, other=0.0)
+    y = tl.load(y_ptr + at, mask=ok, other=0.0)
+    z = tl.load(z_ptr + at, mask=ok, other=0.0)
+    fx, fy, fz = tl.floor(x), tl.floor(y), tl.floor(z)
+    u, v, w = x - fx, y - fy, z - fz
+    i, j, k = fx.to(tl.int32), fy.to(tl.int32), fz.to(tl.int32)
+    i0, i1 = tl.minimum(tl.maximum(i, 0), nx - 1), tl.minimum(tl.maximum(i + 1, 0), nx - 1)
+    j0, j1 = tl.minimum(tl.maximum(j, 0), ny - 1), tl.minimum(tl.maximum(j + 1, 0), ny - 1)
+    k0, k1 = tl.minimum(tl.maximum(k, 0), nz - 1), tl.minimum(tl.maximum(k + 1, 0), nz - 1)
+    r00, r10 = (k0 * ny + j0) * nx, (k0 * ny + j1) * nx
+    r01, r11 = (k1 * ny + j0) * nx, (k1 * ny + j1) * nx
+    a00, b00 = tl.load(src_ptr + r00 + i0, mask=ok), tl.load(src_ptr + r00 + i1, mask=ok)
+    a10, b10 = tl.load(src_ptr + r10 + i0, mask=ok), tl.load(src_ptr + r10 + i1, mask=ok)
+    a01, b01 = tl.load(src_ptr + r01 + i0, mask=ok), tl.load(src_ptr + r01 + i1, mask=ok)
+    a11, b11 = tl.load(src_ptr + r11 + i0, mask=ok), tl.load(src_ptr + r11 + i1, mask=ok)
+    q, s, t = 1.0 - u, 1.0 - v, 1.0 - w
+    gx = t * (s * (b00 - a00) + v * (b10 - a10)) + w * (s * (b01 - a01) + v * (b11 - a11))
+    gy = t * (q * (a10 - a00) + u * (b10 - b00)) + w * (q * (a11 - a01) + u * (b11 - b01))
+    gz = s * (q * (a01 - a00) + u * (b01 - b00)) + v * (q * (a11 - a10) + u * (b11 - b10))
+    tl.store(out_ptr + at, gx, mask=ok)
+    tl.store(out_ptr + N + at, gy, mask=ok)
+    tl.store(out_ptr + 2 * N + at, gz, mask=ok)
+
+
+def linear_slope_triton(vol: Tensor, x: Tensor, y: Tensor, z: Tensor) -> Tensor:
+    """:func:`interp.linear_slope` in one launch."""
+    n = x.numel()
+    out = torch.empty((3, *x.shape), device=vol.device, dtype=torch.float32)
+    _slope_kernel[(triton.cdiv(n, 1024),)](
+        vol.contiguous(), x.contiguous(), y.contiguous(), z.contiguous(), out,
+        n, vol.shape[2], vol.shape[1], vol.shape[0], BLOCK=1024,
+    )  # fmt: skip
+    return out
+
+
 def _clip_args(clip: tuple[float, ...] | None) -> tuple[int, tuple[float, float, float, float]]:
     if not clip:
         return 0, (0.0, 0.0, 0.0, 0.0)

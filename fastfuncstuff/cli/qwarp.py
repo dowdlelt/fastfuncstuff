@@ -2172,7 +2172,12 @@ def _dispatch_run(args: argparse.Namespace, device: torch.device) -> int:
     use_pad = not args.nopad
     warp_margin = (args.work_margin,) * 3 if args.work_margin is not None else None
     warp_padding = (
-        _compute_support_padding(base_3d, initial_warp=initial_warp, margin_xyz=warp_margin)
+        _compute_support_padding(
+            base_3d,
+            initial_warp=initial_warp,
+            margin_xyz=warp_margin,
+            afni_box=_recipe_value(args, "weight_afni", "weight_afni"),
+        )
         if use_pad
         else None
     )

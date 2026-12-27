@@ -57,6 +57,39 @@ def _moments_kernel(x, y, w, xm, xc, ym, yc, piece, out):
         out[b, s, 3], out[b, s, 4], out[b, s, 5] = t3, t4, t5
 
 
+@njit(parallel=True, cache=True, fastmath=_FAST)
+def _slope_kernel(src, x, y, z, out):
+    nz, ny, nx = src.shape
+    n = x.size
+    for blk in prange((n + 4095) // 4096):  # ty: ignore[not-iterable]
+        for p in range(blk * 4096, min(n, (blk + 1) * 4096)):
+            fx, fy, fz = np.floor(x[p]), np.floor(y[p]), np.floor(z[p])
+            u, v, w = x[p] - fx, y[p] - fy, z[p] - fz
+            i0, i1 = min(max(int(fx), 0), nx - 1), min(max(int(fx) + 1, 0), nx - 1)
+            j0, j1 = min(max(int(fy), 0), ny - 1), min(max(int(fy) + 1, 0), ny - 1)
+            k0, k1 = min(max(int(fz), 0), nz - 1), min(max(int(fz) + 1, 0), nz - 1)
+            a00, b00, a10, b10 = src[k0, j0, i0], src[k0, j0, i1], src[k0, j1, i0], src[k0, j1, i1]
+            a01, b01, a11, b11 = src[k1, j0, i0], src[k1, j0, i1], src[k1, j1, i0], src[k1, j1, i1]
+            q, s, t = np.float32(1) - u, np.float32(1) - v, np.float32(1) - w
+            out[0, p] = t * (s * (b00 - a00) + v * (b10 - a10)) + w * (
+                s * (b01 - a01) + v * (b11 - a11)
+            )
+            out[1, p] = t * (q * (a10 - a00) + u * (b10 - b00)) + w * (
+                q * (a11 - a01) + u * (b11 - b01)
+            )
+            out[2, p] = s * (q * (a01 - a00) + u * (b01 - b00)) + v * (
+                q * (a11 - a10) + u * (b11 - b10)
+            )
+
+
+def linear_slope_cpu(vol: Tensor, x: Tensor, y: Tensor, z: Tensor) -> Tensor:
+    """:func:`interp.linear_slope` in one compiled loop."""
+    out = np.empty((3, x.numel()), dtype=np.float32)
+    at = [t.contiguous().reshape(-1).numpy() for t in (x, y, z)]
+    _with_threads(_slope_kernel, vol.contiguous().numpy(), *at, out)
+    return torch.from_numpy(out).reshape(3, *x.shape)
+
+
 def _clip_args(clip: tuple[float, ...] | None) -> tuple[int, np.ndarray]:
     c = tuple(clip or ())
     return {0: 0, 2: 1, 4: 2}[len(c)], np.array((c + (0.0,) * 4)[:4], dtype=np.float32)

@@ -411,3 +411,31 @@ def test_an_initial_warp_goes_on_into_the_padding():
     torch.testing.assert_close(
         _crop_padding(_extend_volume_faces(ramp, faces), faces, (8, 9, 10))[1:], ramp[1:]
     )
+
+
+@pytest.mark.parametrize("device", [*DEVICES, "torch"])
+def test_linear_slope_is_the_interpolations_own_derivative(device):
+    """3dQwarp's score moves with the interpolation's slope, not with a central difference:
+    on unsmoothed EPIs the difference left our fit short at every level."""
+    from fastfuncstuff.processing import interp
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA")
+    dev = torch.device("cuda" if device == "cuda" else "cpu")
+    slope = interp._linear_slope_torch if device == "torch" else interp.linear_slope
+    gen = torch.Generator().manual_seed(3)
+    vol = torch.rand((7, 8, 9), generator=gen)
+    at = [torch.rand((2, 300), generator=gen) * (n - 1) for n in (9, 8, 7)]
+    want = []
+    for d in range(3):  # exact within a cell: the interpolation is linear along each axis
+        lo, hi = ([a.clone() for a in at] for _ in range(2))
+        lo[d], hi[d] = at[d].floor(), at[d].floor() + 1
+        want.append(interp.batched_trilinear_interpolate(vol, *hi)
+                    - interp.batched_trilinear_interpolate(vol, *lo))  # fmt: skip
+    got = slope(vol.to(dev), *(a.to(dev) for a in at)).cpu()
+    torch.testing.assert_close(got, torch.stack(want), atol=2e-5, rtol=0)
+    # on a voxel: towards the next one; past the edge, where the value is held: flat
+    on = [torch.tensor([[2.0, 8.0, 12.5]]), torch.tensor([[3.0, 1.0, 1.0]]), torch.tensor([[4.0, 1.0, 1.0]])]
+    got = slope(vol.to(dev), *(a.to(dev) for a in on)).cpu()
+    assert got[0, 0, 0] == pytest.approx(float(vol[4, 3, 3] - vol[4, 3, 2]), abs=1e-6)
+    assert got[0, 0, 1:].abs().max() == 0
