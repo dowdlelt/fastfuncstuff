@@ -1114,12 +1114,12 @@ def _generate_patch_grid(
 
 
 # Named bundles of QwarpConfig fields (``ffs_qwarp -qwarp_recipe``). "default" is ffs's
-# own tuning: Dice level with 3dQwarp's, ~2x faster than "afni", but rougher (log det J
-# sd 0.48 vs 0.36 on NIREP). "afni" turns on every 3dQwarp behaviour ffs reproduces and
-# the hybrid solver that makes them land where 3dQwarp does: over 5 NIREP pairs, mean
-# Dice 0.619 vs 3dQwarp's 0.621, log det J sd 0.357 vs 0.363, det J < 0.5 in ~1% of
-# brain for both, 21 s on an RTX 5070 Ti (wiki: qwarp vs 3dQwarp review 2026-11-26,
-# Outcome; qwarp is not where you think it spends time, 2026-11-27). Why each is in:
+# own tuning: Dice level with 3dQwarp's but rougher (log det J sd 0.50 vs 0.38, det J < 0.5
+# in 14% of the brain vs 6%). "afni" copies 3dQwarp, its quirks included. Over 12 pairs from
+# six labelled sets (-minpatch 9): mean Dice 0.570 vs 0.567, log det J sd 0.390 vs 0.382,
+# det J < 0.5 in 6.2% vs 5.7%, and 1.4 mm rms from 3dQwarp's warp, which itself moves by
+# 1.0 mm when the source changes in its 7th digit. 12 s on an RTX 5070 Ti (wiki: Matching
+# 3dQwarp). Why each is in:
 #   patch_sweep      3dQwarp's layout; without it overlapping patches share a batch (seams)
 #   gn_stop_rule     retry a rejected GN step instead of ending the phase
 #   gn_target        steps towards the cost 3dQwarp scores, penalty included. Towards the

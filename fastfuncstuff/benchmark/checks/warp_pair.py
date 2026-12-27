@@ -244,6 +244,7 @@ class WarpPairCheck(QwarpCheck):
         since="e494c2ac",
         # ecb7d972: qwarp/optiwarp/formwarp off the Metal-slow ops; older Mac runs timed those
         since_device=(("mps", "ecb7d972"),),
+        since_arm=(("ffs_qwarp_afni", "c8542294"),),  # the recipe follows 3dQwarp's own cost
         summary="NIREP16 brain to brain, from one shared affine: ANTs SyN (every pair) and 3dQwarp "
         "(every 4th) against every ffs warp tool; manual labels judge the overlap.",
         tools={"affine": "affine only", "ants": "ANTs SyN", "3dqwarp": "3dQwarp", "qwarp": "ffs_qwarp",
