@@ -484,7 +484,7 @@ def parse_args(
         default=None,
         metavar="LEV",
         help="Like -workhard with each of the two passes run twice, as 3dQwarp's hidden "
-        "option does. Needs -patch_sweep afni (on in -qwarp_recipe afni)",
+        "option does. Needs -patch_sweep afni (on in -qwarp_recipe afni and anat)",
     )
     g_reg.add_argument(
         "-pyramid",
@@ -578,7 +578,7 @@ def parse_args(
         "-Qonly",
         action="store_true",
         help="Use the quintic basis at every level. Needs -patch_sweep afni (on in "
-        "-qwarp_recipe afni)",
+        "-qwarp_recipe afni and anat)",
     )
     g_basis.add_argument(
         "-nolite",
@@ -775,12 +775,12 @@ def parse_args(
     g_cost.add_argument(
         "-penfac",
         type=float,
-        default=0.033,
+        default=None,
         metavar="FACTOR",
         help="Warp distortion penalty factor (Jacobian-energy based). "
         "Prevents excessive warp folding / high-frequency rippling. "
-        "Matches AFNI's Hpen_fbase default. Lower values (~0.001) "
-        "produce more visibly warped outputs [default: %(default)s]",
+        "AFNI's Hpen_fbase default is 0.033. Lower values (~0.001) "
+        "produce more visibly warped outputs [default: 0.033; -qwarp_recipe anat: 0.004]",
     )
     g_cost.add_argument(
         "-penalty_first_level",
@@ -865,8 +865,8 @@ def parse_args(
         "base in the automatic weight, at the median brain weight, so tissue "
         "pushed past the template edge costs correlation. 0 disables it (AFNI's "
         "weight). No effect when the base background is not exactly zero or "
-        "with -useweight/-autoweight [default: {QwarpConfig().background_band}; "
-        "-qwarp_recipe afni: 0]",
+        f"with -useweight/-autoweight [default: "
+        f"{QwarpConfig().background_band}; -qwarp_recipe afni or anat: 0]",
     )
     g_wt.add_argument(
         "-autoweight",
@@ -937,7 +937,7 @@ def parse_args(
         "patches of level 0 and the coarse levels often happens after 2 iterations. "
         "'freeze' raises the damping and retries after a rejection, stopping a patch "
         "only on an accepted step that gains under the tolerance "
-        f"[default: {QwarpConfig().gn_stop_rule}; -qwarp_recipe afni: freeze]",
+        f"[default: {QwarpConfig().gn_stop_rule}; -qwarp_recipe afni or anat: freeze]",
     )
     g_opt.add_argument(
         "-gn_iters_lev0",
@@ -954,7 +954,7 @@ def parse_args(
         default=None,
         help="AFNI's ball constraint: from the first level whose patch has a side under "
         "15 voxels (19 quintic), bound each patch's parameters by an L2 ball instead of "
-        "a per-parameter box, as 3dQwarp does (on in -qwarp_recipe afni)",
+        "a per-parameter box, as 3dQwarp does (on in -qwarp_recipe afni and anat)",
     )
     g_opt.add_argument(
         "-weight_afni",
@@ -962,7 +962,7 @@ def parse_args(
         default=None,
         help="3dQwarp's weight image and box: blur sigma 4.5 (not FWHM), AFNI's "
         "peel-and-redilate erosion, and its autobox of the weight for the patch "
-        "ladder (on in -qwarp_recipe afni)",
+        "ladder (on in -qwarp_recipe afni and anat)",
     )
     g_opt.add_argument(
         "-incor_afni",
@@ -970,7 +970,7 @@ def parse_args(
         default=None,
         help="AFNI's INCOR scoring for pearclp/pearson: pearclp clips at THD_cliplevel "
         "and the 0.987 quantile with clipped voxels replaced past the clip and "
-        "down-weighted, and both score atanh(r) instead of r (on in -qwarp_recipe afni)",
+        "down-weighted, and both score atanh(r) instead of r (on in -qwarp_recipe afni and anat)",
     )
     g_opt.add_argument(
         "-gn_target",
@@ -979,7 +979,7 @@ def parse_args(
         help="What Gauss-Newton steps towards, with -pcl or Pearson. 'patch': a better "
         "correlation inside the patch. 'cost': the score itself, which is the whole "
         "volume's correlation plus the penalty "
-        f"[default: {QwarpConfig().gn_target}; -qwarp_recipe afni: cost]",
+        f"[default: {QwarpConfig().gn_target}; -qwarp_recipe afni or anat: cost]",
     )
     g_opt.add_argument(
         "-penalty_carry",
@@ -987,15 +987,19 @@ def parse_args(
         default=None,
         help="Add the penalty up as 3dQwarp does, patch by patch without refreshing the "
         "voxels around a patch. The total grows over a level, and a larger total makes "
-        "new distortion cheaper (on in -qwarp_recipe afni)",
+        "new distortion cheaper (on in -qwarp_recipe afni and anat)",
     )
     g_opt.add_argument(
         "-noneg",
-        action="store_true",
-        help="Set negative values in the base and source to zero first, as 3dQwarp's "
-        "-noneg does. They are often left over from resampling. With -qwarp_recipe afni "
-        "it matters: like 3dQwarp, it drops the clipped correlation for the plain one "
-        "when either image has a negative value",
+        nargs="?",
+        const="all",
+        default=None,
+        choices=("all", "leftover", "off"),
+        help="Set negative values in the base and source to zero first. Bare -noneg does "
+        "what 3dQwarp's does (all of them); 'leftover' only acts on an image where they "
+        "hold under 2%% of the total, as resampling leaves them. Like 3dQwarp, "
+        "-incor_afni drops the clipped correlation for the plain one when a "
+        "negative value remains [default: off; -qwarp_recipe anat: leftover]",
     )
     g_opt.add_argument(
         "-gn_step_search",
@@ -1010,7 +1014,7 @@ def parse_args(
         help="Global level-0 schedule. 'ffs': cubic_lite, cubic, quintic_lite under the "
         "box. 'afni': 3dQwarp's cubic_lite (box) then cubic, quintic_lite and quintic "
         "under its wider ball, after its opening SINCC pass "
-        f"[default: {QwarpConfig().lev0_schedule}; -qwarp_recipe afni: afni]",
+        f"[default: {QwarpConfig().lev0_schedule}; -qwarp_recipe afni or anat: afni]",
     )
     g_opt.add_argument(
         "-patch_sweep",
@@ -1020,15 +1024,18 @@ def parse_args(
         "a last patch near the edge stretched to it, pulled-back patches solved after "
         "the rest so overlapping patches never share a batch. 'ffs' can let two "
         "overlapping patches overwrite each other, leaving seams "
-        f"[default: {QwarpConfig().patch_sweep}; -qwarp_recipe afni: afni]",
+        f"[default: {QwarpConfig().patch_sweep}; -qwarp_recipe afni or anat: afni]",
     )
     g_opt.add_argument(
         "-qwarp_recipe",
         choices=tuple(QWARP_RECIPES),
         default="default",
         help="A tested bundle of settings; any flag given explicitly still wins. "
-        "'default': ffs's tuning -- Dice level with 3dQwarp, fastest, but a rougher "
-        "warp (more voxels squeezed or stretched past 2x). 'afni': every 3dQwarp "
+        "'default': ffs's tuning -- fastest, Dice level with 3dQwarp, the lowest error "
+        "between EPI runs, but a rougher warp on T1s (more voxels squeezed or stretched "
+        "past 2x). 'anat': the best label overlap for T1 to T1 or to a template "
+        "(3dQwarp's method with -penfac 0.004 -gn_iters 8 -noneg leftover); not for EPIs. "
+        "'afni': every 3dQwarp "
         "behaviour ffs reproduces (-patch_sweep afni -lev0 afni -ball -incor_afni "
         "-weight_afni -background_band 0 -gn_stop freeze -gn_target cost -gn_iters 6 "
         "-penalty_carry). On 12 brain pairs it gives 3dQwarp's Dice (0.570 vs 0.567), "
@@ -1042,7 +1049,7 @@ def parse_args(
         default=None,
         metavar="N",
         help="Gauss-Newton iteration ceiling per patch at every level after 0 "
-        f"(experimental) [default: {QwarpConfig().gn_iters}; -qwarp_recipe afni: 6]",
+        f"(experimental) [default: {QwarpConfig().gn_iters}; -qwarp_recipe afni: 6, anat: 8]",
     )
     g_opt.add_argument(
         "-polish_maxlev",
@@ -1124,7 +1131,8 @@ def parse_args(
     add_deterministic_arg(g_hw)
     add_device_arg(
         g_hw,
-        extra="On Apple Silicon -qwarp_recipe afni runs on the CPU, which beats Metal there.",
+        extra="On Apple Silicon -patch_sweep afni (on in -qwarp_recipe afni and anat) runs "
+        "on the CPU, which beats Metal there.",
     )
     g_hw.add_argument(
         "-gpu_mem",
@@ -1869,9 +1877,9 @@ def main(argv: list[str] | None = None) -> int:
 def _select_device(args: argparse.Namespace) -> torch.device:
     """Device for a run or a whole batch: the accelerator, except where the CPU wins."""
     device = setup_device(args.device, tf32=REGISTRATION_TF32)
-    afni = (getattr(args, "qwarp_recipe", None) or "default") == "afni"
+    afni = _recipe_value(args, "patch_sweep", "patch_sweep") == "afni"
     if cpu_if_mps(device, "qwarp_registration_afni" if afni else "qwarp_registration") != device:
-        print("ffs_qwarp: the CPU beats Metal on -qwarp_recipe afni; running there.")
+        print("ffs_qwarp: the CPU beats Metal on -patch_sweep afni; running there.")
         device = setup_device("cpu", tf32=REGISTRATION_TF32)
     if device.type == "cpu":
         from fastfuncstuff.utils import keep_freed_memory_in_process
@@ -1926,11 +1934,11 @@ def _build_config(
         use_quintic=args.quintic,
         use_lite=not args.nolite,
         quintic_only=args.Qonly,
-        noneg=args.noneg,
+        noneg=_recipe_value(args, "noneg", "noneg"),
         workhard=_level_range(args.workhard),
         superhard=_level_range(args.superhard),
         cost_method=_resolve_cost(args),
-        penalty_factor=args.penfac,
+        penalty_factor=_recipe_value(args, "penfac", "penalty_factor"),
         coverage=args.coverage,
         flatten_sigma=tuple(args.flatten / d for d in voxdims) if args.flatten > 0 else None,
         background_band=_recipe_value(args, "background_band", "background_band"),

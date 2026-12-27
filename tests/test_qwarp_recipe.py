@@ -8,7 +8,8 @@ BASE = ["-base", "b.nii.gz", "-source", "s.nii.gz", "-prefix", "out"]
 DESTS = {"patch_sweep": "patch_sweep", "gn_stop": "gn_stop_rule", "optimizer": "optimizer", "polish_grad": "polish_grad",
          "lev0": "lev0_schedule", "ball": "ball_constraint", "incor_afni": "incor_afni",
          "weight_afni": "weight_afni", "background_band": "background_band",
-         "gn_target": "gn_target", "gn_iters": "gn_iters", "penalty_carry": "penalty_carry"}  # fmt: skip
+         "gn_target": "gn_target", "gn_iters": "gn_iters", "penalty_carry": "penalty_carry",
+         "penfac": "penalty_factor", "noneg": "noneg"}  # fmt: skip
 
 
 def _resolved(args):
@@ -19,16 +20,18 @@ def test_every_recipe_field_has_a_flag():
     assert {f for r in QWARP_RECIPES.values() for f in r} <= set(DESTS.values())
 
 
+def _fields(name):
+    return {f: QWARP_RECIPES[name].get(f, getattr(QwarpConfig(), f)) for f in DESTS.values()}
+
+
 def test_default_recipe_is_qwarpconfig():
-    cfg = QwarpConfig()
-    assert _resolved(parse_args(BASE)) == {f: getattr(cfg, f) for f in DESTS.values()}
+    assert _resolved(parse_args(BASE)) == _fields("default")
+    assert not QWARP_RECIPES["default"]
 
 
 def test_afni_recipe_sets_its_fields_and_flags_win():
     got = _resolved(parse_args([*BASE, "-qwarp_recipe", "afni"]))
-    assert got == {
-        f: QWARP_RECIPES["afni"].get(f, getattr(QwarpConfig(), f)) for f in DESTS.values()
-    }
+    assert got == _fields("afni")
     assert got["gn_target"] == "cost" and got["patch_sweep"] == "afni"
     over = _resolved(parse_args([*BASE, "-qwarp_recipe", "afni", "-gn_target", "patch",
                                  "-background_band", "15"]))  # fmt: skip

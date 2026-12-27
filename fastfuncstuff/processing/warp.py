@@ -346,10 +346,12 @@ class QwarpConfig:
     1/(1 - r^2). ffs's pearclp clamps at the 1st/99th percentiles at full weight and
     scores raw r. Batched path only; opt-in until measured."""
 
-    noneg: bool = False
-    """Zero the images' negative values first (3dQwarp's -noneg). They are often left over
-    from resampling, and one is enough to make 3dQwarp, and so ``incor_afni``, drop
-    pearclp for the plain correlation."""
+    noneg: str = "off"
+    """Zero the images' negative values first: ``"all"`` (3dQwarp's -noneg), ``"off"``, or
+    ``"leftover"``, only in an image where they hold under 2% of the total, as sharp
+    resampling leaves (0.7% at most in 36 brain pairs) and an MP2RAGE or demeaned image does
+    not. One is enough to make 3dQwarp, and so ``incor_afni``, drop pearclp for the plain
+    correlation."""
 
     gn_target: str = "patch"
     """What the Gauss-Newton step heads for, with the plain correlations. ``"patch"``:
@@ -879,9 +881,8 @@ def qwarp(
     base = base.float().to(device)
     source = source.float().to(device)
     nz_orig, ny_orig, nx_orig = base.shape
-    if config.noneg:
-        base, source = base.clamp(min=0.0), source.clamp(min=0.0)
-    elif config.incor_afni and config.cost_method == "pearclp":
+    base, source = (_drop_negatives(v, config.noneg) for v in (base, source))
+    if config.incor_afni and config.cost_method == "pearclp":
         if float(base.min()) < 0 or float(source.min()) < 0:
             if config.verb >= 1:
                 print("Negative values in the images: plain Pearson, as 3dQwarp does (see -noneg)")
@@ -1124,9 +1125,23 @@ def _generate_patch_grid(
     return patches
 
 
-# Named bundles of QwarpConfig fields (``ffs_qwarp -qwarp_recipe``). "default" is ffs's
-# own tuning: Dice level with 3dQwarp's but rougher (log det J sd 0.50 vs 0.38, det J < 0.5
-# in 14% of the brain vs 6%). "afni" copies 3dQwarp, its quirks included. Over 12 pairs from
+def _drop_negatives(vol: Tensor, how: str) -> Tensor:
+    """``vol`` with its negative values zeroed, as ``QwarpConfig.noneg`` says."""
+    if how == "leftover":
+        below, total = vol.clamp(max=0.0).sum(), vol.abs().sum()
+        how = "all" if bool(-below < 0.02 * total) else "off"
+    if how not in ("all", "off"):
+        raise ValueError(f"unknown noneg {how!r}")
+    return vol.clamp(min=0.0) if how == "all" else vol
+
+
+# Named bundles of QwarpConfig fields (``ffs_qwarp -qwarp_recipe``). "default", QwarpConfig
+# as it stands: Dice level with 3dQwarp's but rougher (log det J sd 0.50 vs 0.38, det J < 0.5
+# in 14% of the brain vs 6%), and the lowest held-out error of the three between EPI runs.
+# "anat" is "afni" freed to fit T1s better: an eighth of the penalty, two more steps, and
+# resampling's negatives zeroed. Chosen on the pairs below (Dice 0.580); on 24 others 0.565
+# vs the default's 0.552, with less of the brain past 2x. Not for EPIs: it does no better
+# there than 3dQwarp. "afni" copies 3dQwarp, its quirks included. Over 12 pairs from
 # six labelled sets (-minpatch 9): mean Dice 0.570 vs 0.567, log det J sd 0.390 vs 0.382,
 # det J < 0.5 in 6.2% vs 5.7%, and 1.4 mm rms from 3dQwarp's warp, which itself moves by
 # 1.0 mm when the source changes in its 7th digit. 12 s on an RTX 5070 Ti (wiki: Matching
@@ -1157,6 +1172,11 @@ QWARP_RECIPES: dict[str, dict[str, object]] = {
         "weight_afni": True,
         "background_band": 0,
     },
+}
+QWARP_RECIPES["anat"] = QWARP_RECIPES["afni"] | {
+    "penalty_factor": 0.004,
+    "gn_iters": 8,
+    "noneg": "leftover",
 }
 
 

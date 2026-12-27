@@ -278,10 +278,11 @@ def test_workhard_takes_3dqwarps_spelling(given, want):
     assert _level_range(args.workhard) == want and args.prefix == "out"
 
 
-@pytest.mark.parametrize("low,noneg,want", [(0.0, False, "pearclp"), (-1.0, False, "pearson"), (-1.0, True, "pearclp")])  # fmt: skip
+@pytest.mark.parametrize("low,noneg,want", [(0.0, "off", "pearclp"), (-1.0, "off", "pearson"), (-1.0, "all", "pearclp"), (-1.0, "leftover", "pearclp"), (-9e4, "leftover", "pearson")])  # fmt: skip
 def test_negative_values_mean_plain_pearson(monkeypatch, low, noneg, want):
     """3dQwarp drops its clipped correlation when either image has a negative value, and
-    says so in one line of its log; -noneg is its way out."""
+    says so in one line of its log; -noneg is its way out. "leftover" takes that way only
+    where the negatives are a trace, so an image meant to go below zero is left alone."""
     from fastfuncstuff.processing import warp
 
     seen = []
