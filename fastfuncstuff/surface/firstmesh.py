@@ -48,7 +48,9 @@ class Tissue:
     vessels: np.ndarray  #: bool, bright arteries, never white matter
 
 
-def segment_t1(volume, affine, tpm_path, atlas, atlas_affine, device, verbose=False) -> Tissue:
+def segment_t1(
+    volume, affine, tpm_path, atlas, atlas_affine, device, dither=0.0, verbose=False
+) -> Tissue:
     """Even the brightness, find the brain, and carry the atlas's labels over."""
     import torch
 
@@ -67,7 +69,7 @@ def segment_t1(volume, affine, tpm_path, atlas, atlas_affine, device, verbose=Fa
     # one of 40 mm turns the brightest rims too dark.
     fit, out = segment_image(
         vol, aff, prior, tpm_affine, low, high,
-        biasfwhm=45.0, biasreg=1e-3, device=device, verbose=verbose,
+        biasfwhm=45.0, biasreg=1e-3, dither=dither, device=device, verbose=verbose,
     )  # fmt: skip
     tissue = out["posteriors"][:3].cpu().numpy().transpose(0, 3, 2, 1)
     image = out["corrected"].cpu().numpy().transpose(2, 1, 0).astype(np.float32)

@@ -78,6 +78,7 @@ def geometry(header, name: str = "orig.mgz") -> dict:
 
 def prepare(t1, folder: Path, tpm, atlas, device, log: Log) -> None:
     """Write the volumes every later step reads."""
+    from fastfuncstuff.processing.presurf import quantisation_step
     from fastfuncstuff.surface.firstmesh import segment_t1
 
     step = Steps(log)
@@ -88,7 +89,9 @@ def prepare(t1, folder: Path, tpm, atlas, device, log: Log) -> None:
     size = np.asarray(orig.header.get_zooms()[:3])
     if size.max() > 1.5:
         log(f"warning: voxels of {size.max():.2f} mm are too coarse for good surfaces")
-    tissue = segment_t1(data, orig.affine, tpm, atlas.dataobj, atlas.affine, device)
+    tissue = segment_t1(
+        data, orig.affine, tpm, atlas.dataobj, atlas.affine, device, quantisation_step(t1.header)
+    )
     write_volumes(orig, tissue, folder)
     step("brain, tissue, labels", f"white {tissue.white:.4g}, gray {tissue.gray:.4g}")
 

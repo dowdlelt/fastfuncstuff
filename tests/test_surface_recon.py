@@ -8,6 +8,7 @@ from scipy.spatial.transform import Rotation
 
 from fastfuncstuff.cli import surffast
 from fastfuncstuff.io.freesurfer import tkr_to_scanner
+from fastfuncstuff.processing.presurf import quantisation_step
 from fastfuncstuff.surface.firstmesh import (
     Tissue,
     evened,
@@ -205,3 +206,13 @@ def test_a_recon_all_folder_is_never_written(tmp_path, monkeypatch):
             ["-input", "x.nii", "-subject", "bert", "-outdir", str(tmp_path), "-overwrite"]
         )
     assert [p.name for p in log.parent.iterdir()] == ["recon-all.log"]
+
+
+def test_a_whole_number_scan_is_dithered_by_its_step_and_a_float_one_is_not():
+    # Without it an 8-bit scan lost a third of its white surface in the segmentation.
+    for kind, step in ((np.uint8, 1.0), (np.int16, 1.0), (np.float32, 0.0)):
+        image = nib.MGHImage(np.zeros((4, 4, 4), kind), np.eye(4))
+        assert quantisation_step(image.header) == step
+    scaled = nib.Nifti1Image(np.zeros((4, 4, 4), np.int16), np.eye(4))
+    scaled.header.set_slope_inter(0.5, 0)
+    assert quantisation_step(scaled.header) == 0.5

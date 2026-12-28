@@ -157,6 +157,21 @@ def warped_brain_prior(
     return out[0] if out.ndim == 4 else out
 
 
+def quantisation_step(header) -> float:
+    """Step to dither an integer-stored image by (SPM's ``scrand``); 0 for floating point.
+
+    ``spm_preproc8.m:212-217`` takes ``V.pinfo(1)``, the scaling slope, for integer
+    datatypes and adds uniform noise of one step to the sampled intensities. They lie on a
+    lattice otherwise, and a Gaussian will happily collapse onto one of its spikes, leaving
+    the bias field an aliasing pattern to chase: an 8-bit T1 lost a third of its white
+    surface that way.
+    """
+    if not np.issubdtype(np.dtype(header.get_data_dtype()), np.integer):
+        return 0.0
+    slope = header.get_slope_inter()[0]
+    return float(slope) if slope else 1.0
+
+
 def segment_image(
     volume: Tensor,
     subj_affine: Tensor,
