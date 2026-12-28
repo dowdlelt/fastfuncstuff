@@ -166,6 +166,7 @@ class PlaceParams:
     gray_depth: float = 1.0  # mm outside it where the gray is read
     local_smooth: int = 30  # neighbour averagings of the two
     room: tuple[float, float] = (1.2, 1.6)  # mm of gray outside the white: too little, enough
+    too_bright: float = 0.8  # this much contrast above the white mean is no brain, read as gray
     pial_level: float = 1.4  # pial border: this many gray SDs below the gray mean
     rise: float = 0.35  # rise that marks the far bank of a sulcus, of the contrast
     fill: int = 20  # neighbour averagings that carry the distance to where none was found
@@ -553,6 +554,9 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log, white=No
     x_np = uncross(x_np.astype(np.float32), faces_np, may)
     mesh = _Mesh(faces_np, len(x_np), device)
     vol = torch.as_tensor(np.asarray(image, np.float32), device=device)
+    # Vessels and fat can outshine white matter, and would draw the white out to them.
+    top = stats.white_mean + params.too_bright * (stats.white_mean - stats.gray_mean)
+    vol = torch.where(vol > top, stats.gray_mean, vol)
     inv = torch.as_tensor(np.linalg.inv(tkr), dtype=f32, device=device)
     voxel = float(np.abs(np.linalg.det(tkr[:3, :3])) ** (1 / 3))
     free = torch.as_tensor(may, dtype=f32, device=device)

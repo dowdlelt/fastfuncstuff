@@ -495,3 +495,14 @@ def test_a_first_mesh_too_deep_in_places_does_not_widen_the_gray():
     got = BorderStats.measure(v, f, noisy, tkr)
     # 8% wider; the median distance from the median came out 90% wider.
     assert got.gray_std == pytest.approx(good.gray_std, rel=0.15)
+
+
+def test_a_vessel_brighter_than_white_matter_does_not_draw_the_white_out():
+    image, tkr = _ball()
+    at = np.stack(np.indices(image.shape)) - 23.5
+    vessel = (np.hypot(at[0], at[1]) < 2.5) & (at[2] > 12) & (at[2] < 15)
+    image[vessel] = 200
+    v, f = _sphere(12.6)
+    x = place_surface(v, f, image, tkr, STATS, WHITE, device=CPU)
+    under = (np.hypot(x[:, 0], x[:, 1]) < 1.5) & (x[:, 2] > 0)
+    assert np.linalg.norm(x[under], axis=1).max() < 12.3
