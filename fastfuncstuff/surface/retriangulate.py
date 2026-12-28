@@ -269,6 +269,77 @@ def _tables(faces, n_cap):
     return vf, count, True
 
 
+def _cut_bubbles(pos, faces, shortest: float, largest: int = 60) -> np.ndarray:
+    """``faces`` without the tiny pockets that hang on a ring of three edges.
+
+    Two corners of such a ring cannot be merged, as that would pinch the surface, so its
+    short edges stayed for good and drew together until triangles had no area. The side with
+    at most ``largest`` triangles goes and one triangle closes the ring.
+    """
+    faces = np.array(faces)
+    e = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    e = e[e[:, 0] < e[:, 1]]  # a closed mesh has every edge once in each direction
+    short = e[np.linalg.norm(pos[e[:, 0]] - pos[e[:, 1]], axis=1) < shortest]
+    if not len(short):
+        return faces
+    order = np.argsort(faces.ravel(), kind="stable")
+    first = np.searchsorted(faces.ravel()[order], np.arange(len(pos) + 1))
+    at: dict[int, list[int]] = {}
+
+    def around(v):
+        if v not in at:
+            at[v] = [int(i) for i in order[first[v] : first[v + 1]] // 3]
+        return [i for i in at[v] if faces[i, 0] >= 0]
+
+    def across(i, ring):
+        """The triangles beside i, not over an edge of the ring."""
+        corners = [int(x) for x in faces[i]]
+        for k in range(3):
+            a, b = corners[k], corners[(k + 1) % 3]
+            if a in ring and b in ring:
+                continue
+            for j in around(a):
+                if j != i and b in faces[j]:
+                    yield j
+
+    def pocket(start, ring):
+        """Every triangle reached from ``start``, or None if they are too many."""
+        seen, todo = {start}, [start]
+        while todo:
+            for j in across(todo.pop(), ring):
+                if j not in seen:
+                    seen.add(j)
+                    todo.append(j)
+            if len(seen) > largest:
+                return None
+        return seen
+
+    for a, b in short.tolist():
+        beside = [i for i in around(a) if b in faces[i]]
+        if len(beside) != 2:
+            continue
+        tips = {int(x) for i in beside for x in faces[i]} - {a, b}
+        near = {int(x) for i in around(a) for x in faces[i]}
+        for c in near & {int(x) for i in around(b) for x in faces[i]} - {a, b} - tips:
+            ring = (a, b, c)
+            sides = [p for p in (pocket(i, ring) for i in beside) if p]
+            if not sides:
+                continue
+            gone = min(sides, key=len)
+            # The new triangle runs along a-b as the one it replaces.
+            old = next(i for i in beside if i in gone)
+            k = [int(x) for x in faces[old]].index(a)
+            new = (a, b, c) if faces[old, (k + 1) % 3] == b else (b, a, c)
+            faces[list(gone)] = -1
+            faces[old] = new
+            for v in ring:
+                around(v)
+                if old not in at[v]:
+                    at[v].append(old)
+            break
+    return faces[faces[:, 0] >= 0]
+
+
 def even_triangles(
     vertices: np.ndarray, faces: np.ndarray, edge_mm: float | None = None, rounds: int = 5
 ) -> Retriangulated:
@@ -287,7 +358,8 @@ def even_triangles(
     surface = MeshDistance(start, old_faces)
 
     pos, f = start, old_faces
-    for _ in range(rounds):
+    for done in range(1, rounds + 4):
+        f = _cut_bubbles(pos, f, 0.5 * shortest)
         # Splitting halves edges, so a coarse mesh needs several goes to get there.
         while True:
             # Room for twice the triangles that edges of the shortest kept length would make.
@@ -313,11 +385,17 @@ def even_triangles(
         f = index[g[:nf][g[:nf, 0] >= 0]]
         at = surface(p[used])
         pos = (start[old_faces[at.face]] * np.asarray(at.bary, np.float64)[..., None]).sum(1)
-
-    crossed = crossing_faces(pos, f)
-    if crossed.any():
-        pos = np.asarray(uncross(pos, f, np.ones(len(pos), bool)), np.float64)
+        if done < rounds:
+            continue
         crossed = crossing_faces(pos, f)
-        at = surface(pos)
+        if not crossed.any():
+            break
+        loose = np.asarray(uncross(pos, f, np.ones(len(pos), bool)), np.float64)
+        crossed = crossing_faces(loose, f)
+        # A knot that does not come loose needs other triangles: up to three more rounds.
+        if not crossed.any() or done == rounds + 3:
+            pos, at = loose, surface(loose)
+            break
+
     source = SphereLookup(old_faces, np.asarray(at.face), np.asarray(at.bary, np.float64))
     return Retriangulated(pos, f, source, int(crossed.sum()))

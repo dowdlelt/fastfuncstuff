@@ -23,6 +23,7 @@ from fastfuncstuff.surface.handles import edge_table, euler_number
 from fastfuncstuff.surface.retriangulate import _add, _drop, _joined, _tables
 
 _RING = 12  # neighbours a vertex may have when it is taken out
+FULL = 0.25  # area over longest side squared: half a square; 0.43 for equal sides
 
 
 @dataclass
@@ -64,20 +65,23 @@ def _side(faces, lengths, f, a, b):
 
 
 @njit(cache=True)
-def _thin(faces, lengths, vf, count, alive, start_n, log_v, log_f, log_old, log_len, ends):
-    """Take vertices out, level by level, until four are left or nothing can go.
+def _thin(
+    faces, lengths, vf, count, alive, start_n, stop, luck, log_v, log_f, log_old, log_len, ends
+):
+    """Take vertices out, level by level, until ``stop`` are left or nothing can go.
 
     Every level's vertices have no neighbour in common use: once one goes, its ring stays.
     Those with the least surface around them go first, and few at a time towards the end:
     the last vertices must lie far apart. Left to chance they can end up together on one
-    speck, which then takes a large share of the sphere for good.
+    speck, which then takes a large share of the sphere for good. ``luck``, a factor per
+    vertex, changes the order.
     """
     n_v = len(count)
     ring, fan = np.empty(_RING, np.int64), np.empty(_RING, np.int64)
     px, py, reach = np.empty(_RING), np.empty(_RING), np.empty(_RING)
     locked = np.zeros(n_v, np.bool_)
     left, done, levels, any_shape = start_n, 0, 0, False
-    while left > 4 and levels < len(ends):
+    while left > stop and levels < len(ends):
         before = done
         locked[:] = False
         ids = np.nonzero(alive)[0]
@@ -86,7 +90,8 @@ def _thin(faces, lengths, vf, count, alive, start_n, log_v, log_f, log_old, log_
         for i in range(len(ids)):
             around[i] = 0.0
             for j in range(count[ids[i]]):
-                around[i] += _measure(lengths, vf[ids[i], j])
+                around[i] += _measure(lengths, vf[ids[i], j], FULL)
+            around[i] *= luck[ids[i]]
         order = ids[np.argsort(around)]
         for most in (4, 6, _RING):
             if few and most < _RING:
@@ -94,7 +99,7 @@ def _thin(faces, lengths, vf, count, alive, start_n, log_v, log_f, log_old, log_
             if most == _RING and done - before > 0.1 * left:
                 break
             for v in order:
-                if left <= 4 or (few and done - before > 0.1 * left):
+                if left <= stop or (few and done - before > 0.1 * left):
                     break
                 if not alive[v] or locked[v] or count[v] > most:
                     continue
@@ -196,15 +201,21 @@ def _facing(p, q, r):
 
 
 @njit(cache=True)
-def _measure(lengths, f):
+def _measure(lengths, f, fullest=0.01):
+    """Area of a triangle from its sides, at least ``fullest`` of the longest one squared.
+
+    Thinning leaves slivers, some with sides that cannot close. Taken as they are, each
+    counts many times its share in the energy, and a few hold the whole layout in a bad
+    shape, with a region blown up fourfold. Hence ``FULL`` until every vertex is back.
+    """
     a, b, c = lengths[f, 0], lengths[f, 1], lengths[f, 2]
     s = (a + b + c) / 2
     area = np.sqrt(max(s * (s - a) * (s - b) * (s - c), 0.0))
-    return max(area, 0.01 * max(a, b, c) ** 2)
+    return max(area, fullest * max(a, b, c) ** 2)
 
 
 @njit(cache=True)
-def _energy(p, v, faces, vf, count, lengths, pos, slope, scale2):
+def _energy(p, v, faces, vf, count, lengths, pos, slope, scale2, fullest):
     """Energy of the triangles at v were it at p; ``slope`` gets gradient and curvature."""
     total = 0.0
     slope[:] = 0
@@ -217,7 +228,7 @@ def _energy(p, v, faces, vf, count, lengths, pos, slope, scale2):
         seen = _facing(p, q, r)
         if seen <= 1e-17:
             return np.inf
-        ref = _measure(lengths, f) * scale2
+        ref = _measure(lengths, f, fullest) * scale2
         a2 = lengths[f, k] ** 2 * scale2
         b2 = lengths[f, (k + 1) % 3] ** 2 * scale2  # v-r, opposite q
         c2 = lengths[f, (k + 2) % 3] ** 2 * scale2  # v-q, opposite r
@@ -260,15 +271,14 @@ def _energy(p, v, faces, vf, count, lengths, pos, slope, scale2):
 
 
 @njit(cache=True)
-def _relax(faces, vf, count, lengths, pos, alive, scale2, sweeps):
+def _relax(faces, vf, count, lengths, pos, alive, scale2, sweeps, fullest):
     """Move one vertex at a time downhill, never past a point where a triangle would turn."""
     slope, other, new = np.empty(10), np.empty(10), np.empty(3)
+    there = np.nonzero(alive)[0]
     for _ in range(sweeps):
-        for v in range(len(pos)):
-            if not alive[v]:
-                continue
+        for v in there:
             p = pos[v]
-            now = _energy(p, v, faces, vf, count, lengths, pos, slope, scale2)
+            now = _energy(p, v, faces, vf, count, lengths, pos, slope, scale2, fullest)
             # Two directions along the sphere at p.
             if abs(p[0]) < 0.6:
                 a0, a1, a2 = 0.0, p[2], -p[1]
@@ -299,7 +309,7 @@ def _relax(faces, vf, count, lengths, pos, alive, scale2, sweeps):
                 new[1] = p[1] + step * (da * a1 + db * b1)
                 new[2] = p[2] + step * (da * a2 + db * b2)
                 new /= np.sqrt(new[0] ** 2 + new[1] ** 2 + new[2] ** 2)
-                if _energy(new, v, faces, vf, count, lengths, pos, other, scale2) < now:
+                if _energy(new, v, faces, vf, count, lengths, pos, other, scale2, fullest) < now:
                     pos[v] = new
                     break
                 step *= 0.5
@@ -375,11 +385,11 @@ def _put_back(faces, lengths, vf, count, alive, pos, log_v, log_f, log_old, log_
 
 
 @njit(cache=True)
-def _area(faces, lengths):
+def _area(faces, lengths, fullest):
     total = 0.0
     for f in range(len(faces)):
         if faces[f, 0] >= 0:
-            total += _measure(lengths, f)
+            total += _measure(lengths, f, fullest)
     return total
 
 
@@ -440,13 +450,96 @@ def match_density(
     return size * pos
 
 
+@njit(cache=True)
+def _spread(faces, lengths, pos):
+    """How unevenly triangles grew or shrank: SD of the log2 area ratio, weighted by area."""
+    total = first = second = 0.0
+    for f in range(len(faces)):
+        a, b, c = faces[f]
+        if a < 0:
+            continue
+        p, q = pos[b] - pos[a], pos[c] - pos[a]
+        x = p[1] * q[2] - p[2] * q[1]
+        y = p[2] * q[0] - p[0] * q[2]
+        z = p[0] * q[1] - p[1] * q[0]
+        true = _measure(lengths, f, FULL)
+        ratio = np.log2(max(np.sqrt(x * x + y * y + z * z), 1e-12) / true)
+        total += true
+        first += true * ratio
+        second += true * ratio * ratio
+    return np.sqrt(max(second / total - (first / total) ** 2, 0.0))
+
+
+def _log(n: int) -> tuple:
+    return (
+        np.empty((n, 3), np.int64),
+        np.empty((n, _RING), np.int64),
+        np.empty((n, _RING, 3), np.int64),
+        np.empty((n, _RING, 3)),
+        np.zeros(400, np.int64),
+    )
+
+
+def _bring_back(f, lengths, vf, count, alive, pos, log, levels: int, sweeps: int) -> None:
+    """Return the vertices of ``log``, last ones first, settling after every level."""
+    *rows, ends = log
+    whole = (lengths[:, 0] > 0).sum() // 2 + 2  # vertices of the mesh before any went
+    for level in range(levels, 0, -1):
+        lo = ends[level - 2] if level > 1 else 0
+        if _put_back(f, lengths, vf, count, alive, pos, *rows, lo, ends[level - 1]):
+            raise RuntimeError("no room for a vertex on the sphere")
+        # Large shifts are settled while there are few vertices, where passes cost little.
+        there = alive.sum()
+        passes = sweeps * (10 if there < 3000 else 1)
+        fullest = 0.01 if there == whole else FULL
+        scale2 = 4 * np.pi / _area(f, lengths, fullest)
+        _relax(f, vf, count, lengths, pos, alive, scale2, passes, fullest)
+
+
+def _lay_out(state, n: int, tries: int, sweeps: int) -> tuple[np.ndarray, int]:
+    """The best of several layouts of a mesh of few vertices, and how many levels it took.
+
+    Which vertices are the last four, and where the next ones settle, is chance, and a layout
+    keeps its large-scale faults from a few hundred vertices on. How unevenly the areas are
+    spread tells them: 0.49-0.54 for sound layouts of one difficult cortex, 0.61-0.70 for poor
+    ones. The energy does not: thinning leaves triangles with one side longer than the other
+    two together, and theirs falls below zero as they are crushed, so that one of the worst
+    came out as the best.
+    """
+    rng = np.random.default_rng(0)
+    best, least, took = None, np.inf, 0
+    for k in range(tries):
+        f, lengths, vf, count, alive = (x.copy() for x in state)
+        luck = np.exp(rng.normal(0, 0.3, len(count))) if k else np.ones(len(count))
+        log = _log(n)
+        _, levels, left = _thin(f, lengths, vf, count, alive, n, 4, luck, *log)
+        if left != 4:
+            continue
+        pos = np.zeros((len(count), 3))
+        a, b, c = f[f[:, 0] >= 0][0]
+        d = next(i for i in np.nonzero(alive)[0] if i not in (a, b, c))
+        corners = np.array([[1, 1, 1], [-1, 1, -1], [1, -1, -1], [-1, -1, 1]]) / np.sqrt(3)
+        pos[[a, b, c, d]] = corners
+        if _facing(pos[a], pos[b], pos[c]) < 0:
+            pos[[a, b]] = pos[[b, a]]
+        _bring_back(f, lengths, vf, count, alive, pos, log, levels, sweeps)
+        spread = _spread(f, lengths, pos)
+        if best is None or spread < least:
+            best, least, took = pos, spread, levels
+    if best is None:
+        raise RuntimeError("the surface could not be thinned to four vertices")
+    return best, took
+
+
 def to_sphere(
-    vertices: np.ndarray, faces: np.ndarray, radius: float = 100.0, sweeps: int = 4
+    vertices: np.ndarray, faces: np.ndarray, radius: float = 100.0, sweeps: int = 4, tries: int = 8
 ) -> SphereMap:
     """Lay a closed surface without handles out on a sphere.
 
     ``sweeps`` is the number of passes over the vertices per level; on cortex
     50 lower the typical area error by only about 0.01 (log2) more than 4 do.
+    ``tries``: layouts made of the mesh thinned to 1000 vertices, of which the one with the
+    most even areas is kept.
     """
     v = np.asarray(vertices, np.float64)
     f = np.array(faces, np.int64)
@@ -463,32 +556,13 @@ def to_sphere(
         raise ValueError("a vertex has too many triangles")
     alive = count > 0
     n = int(alive.sum())
-    log_v = np.empty((n, 3), np.int64)
-    log_f = np.empty((n, _RING), np.int64)
-    log_old = np.empty((n, _RING, 3), np.int64)
-    log_len = np.empty((n, _RING, 3))
-    ends = np.zeros(400, np.int64)
-    log = (log_v, log_f, log_old, log_len)
-    _, levels, left = _thin(f, lengths, vf, count, alive, n, *log, ends)
-    if left != 4:
-        raise RuntimeError(f"thinning stopped at {left} vertices")
-
-    pos = np.zeros((len(v), 3))
-    a, b, c = f[f[:, 0] >= 0][0]
-    d = next(i for i in np.nonzero(alive)[0] if i not in (a, b, c))
-    pos[[a, b, c, d]] = np.array([[1, 1, 1], [-1, 1, -1], [1, -1, -1], [-1, -1, 1]]) / np.sqrt(3)
-    if _facing(pos[a], pos[b], pos[c]) < 0:
-        pos[[a, b]] = pos[[b, a]]
-    for level in range(levels, 0, -1):
-        lo = ends[level - 2] if level > 1 else 0
-        if _put_back(f, lengths, vf, count, alive, pos, *log, lo, ends[level - 1]):
-            raise RuntimeError("no room for a vertex on the sphere")
-        # Large shifts are settled while there are few vertices, where passes cost little.
-        passes = sweeps * (10 if alive.sum() < 3000 else 1)
-        _relax(f, vf, count, lengths, pos, alive, 4 * np.pi / _area(f, lengths), passes)
+    log = _log(n)
+    _, levels, left = _thin(f, lengths, vf, count, alive, n, min(n, 1000), np.ones(len(v)), *log)
+    pos, first = _lay_out((f, lengths, vf, count, alive), left, tries, sweeps)
+    _bring_back(f, lengths, vf, count, alive, pos, log, levels, sweeps)
     p, q, r = pos[f].transpose(1, 0, 2)
     folded = int((~(np.einsum("ij,ij->i", p, np.cross(q - p, r - p)) > 0)).sum())
-    return SphereMap(radius * pos, folded, levels)
+    return SphereMap(radius * pos, folded, levels + first)
 
 
 @njit(cache=True)

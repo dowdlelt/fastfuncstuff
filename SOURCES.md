@@ -53,6 +53,8 @@ program for this step was read. It uses the segmentation file (aseg) only as lab
 | Split long edges, merge short ones, flip towards six neighbours, slide in the tangent plane, project back | Botsch & Kobbelt 2004, "A remeshing approach to multiresolution modeling"; from memory of the paper, not re-read |
 | Edge limits 4/3 and 4/5 of the wanted length | The same paper, from memory |
 | Merging only where the two ends share exactly two neighbours | Standard link condition for edge collapse; from memory |
+| Pockets of at most 60 triangles on a ring of three edges cut off where an edge is under 0.4 of the wanted length | own choice, after finding which check kept the collapsed edges of three hemispheres |
+| Up to three rounds more while triangles cross that `uncross` cannot free | own choice; one hemisphere of eight needed it |
 | Limits on turning (0.7 for a merge, 0.85 for a flip), at most 9 neighbours after a merge, 5 rounds | own choice; first values tried, not tuned |
 | Carrying data over by the closest point on the input | `surface/voxelize.py` and `surface/remesh.py`, already in this repository |
 
@@ -67,6 +69,7 @@ program for this step was read. It uses the segmentation file (aseg) only as lab
 | Lengths on thinned meshes measured in the flattened ring | Idea of intrinsic simplification, Liu et al. 2023, "Surface simplification using intrinsic error metrics"; from memory |
 | Goal of a sphere with little metric distortion | Fischl, Sereno & Dale 1999; its method (project, then undo folds) is not used |
 | Before registration, broadly crowded regions flow into empty ones until as crowded as on fsaverage's `sphere.reg` with `white.avg.area` | Gastner & Newman 2004, "Diffusion-based method for producing density-equalizing maps"; the idea from memory, not re-read. Harmonics up to degree 6, stopping at a density difference of 0.1 (SD): own choice, compared by labels on three hemispheres, checked on eight |
+| Thin triangles count as fuller ones until every vertex is back; eight layouts from 1000 vertices, the one with the most even areas kept | own choice, from tracing layouts of one difficult hemisphere: good or bad is settled below 1000 vertices |
 | Triangle size as seen from the centre, direction into a hole, step of 1.7 with halving, passes per level | own choice; step and passes compared on one hemisphere and a ball |
 
 ## From a T1 to the first mesh
@@ -85,6 +88,7 @@ program for this step was read. It uses the segmentation file (aseg) only as lab
 | Segmentation's warp solver: stops at a millionfold smaller residual, and takes its cosine transform as a matrix product when a grid length has a prime factor over 61 | own measurements, 2026-12-28, for speed only: past that residual the warp moves by about 1e-5 voxels or less; transform timed on grids of 60 to 109 nodes. On a Mac no voxel swaps gray and white on sub-IS4134 or ds001555-sub-001. On Linux 640 of 1.33 M do on ds001555-sub-001: that fit sits at the edge of its stopping rule, where rounding decides on one round more; with the input moved by 1e-7, old and new code differ by 43 and 60 voxels, as the old code does from itself |
 | Shading divided out along the white matter the segmentation is sure of, Gaussian of 10 mm, before the first mesh | own choice; the 10 mm as in `place.even_white` |
 | Front 5 mm of the amygdala inside the white surface | own choice, from FreeSurfer's output surfaces; 5, 8 and 12 mm did nearly the same |
+| Left out: a rule against bright tissue at the brain's edge | Own measurements, 2026-12-29. In low-contrast scans marrow or fat brighter than white matter, just inside the brain mask, is taken for white (about 0.2% of cortex on ds001555-sub-001). Seven rules on distance to the mask's edge and brightness each took more real white matter there than false (at best 98 against 15 mm3), so it stays as a known limit |
 | Leaving out arteries: over 1.2 on the gray-to-white scale where the segmentation sees no white matter | own choice, after seeing the middle cerebral artery in the first mesh of one person |
 | Surface of the solid | Marching cubes, `skimage`; filling the cell where two sheets share an edge is our own |
 | File formats and the axis order (left, inferior, anterior) | nibabel's code and documentation, and FreeSurfer's output files |

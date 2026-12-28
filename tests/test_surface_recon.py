@@ -21,7 +21,7 @@ from fastfuncstuff.surface.firstmesh import (
     whole_ventricles,
 )
 from fastfuncstuff.surface.handles import edge_table, euler_number
-from fastfuncstuff.surface.recon import as_stored, geometry
+from fastfuncstuff.surface.recon import as_stored, geometry, step_between
 
 SHAPE = (70, 60, 50)
 I, J, K = np.meshgrid(*map(np.arange, SHAPE), indexing="ij")
@@ -216,3 +216,13 @@ def test_a_whole_number_scan_is_dithered_by_its_step_and_a_float_one_is_not():
     scaled = nib.Nifti1Image(np.zeros((4, 4, 4), np.int16), np.eye(4))
     scaled.header.set_slope_inter(0.5, 0)
     assert quantisation_step(scaled.header) == 0.5
+
+
+def test_whole_numbers_stored_as_floating_point_are_found_out():
+    rng = np.random.default_rng(0)
+    whole = rng.integers(0, 1800, 20000)
+    for scale, shift in ((1, 0), (0.00231, 0), (3.7, 11)):
+        stored = (whole * scale + shift).astype(np.float32)
+        assert step_between(stored) == pytest.approx(scale, rel=1e-4)
+    assert step_between(rng.normal(800, 200, 20000).astype(np.float32)) == 0
+    assert step_between(np.ones(10)) == 0

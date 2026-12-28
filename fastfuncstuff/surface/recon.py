@@ -23,9 +23,10 @@ Log = Callable[[str], None]
 EDGE_MM = 0.87
 
 #: Mean squared difference of the folds from fsaverage's after alignment, in SDs squared.
-#: At most 0.62 where over 87% of region labels agree with FreeSurfer's; at 0.67 it was 81%,
-#: at 0.84-0.88 67-72%. Folded triangles do not tell a failure.
-POOR_MATCH = 0.65
+#: 0.52-0.69 where 81-94% of region labels agree with FreeSurfer's, in no clear order: some
+#: brains fold unlike the average. 0.83-0.88 where the alignment failed, at 67-74%. Folded
+#: triangles do not tell a failure.
+POOR_MATCH = 0.75
 
 
 class Steps:
@@ -60,6 +61,24 @@ def as_stored(image):
     return nib.MGHImage(np.ascontiguousarray(data, np.float32), affine)
 
 
+def step_between(values: np.ndarray) -> float:
+    """The step all brightness values are whole multiples of apart, 0 if there is none.
+
+    Many programs store as floating point what they read as whole numbers, so the file's
+    type does not tell whether the scan needs the dither of ``quantisation_step``.
+    """
+    levels = np.unique(np.asarray(values, np.float64))
+    if len(levels) < 2:
+        return 0.0
+    gaps = np.diff(levels)
+    whole = np.round(gaps / gaps.min())
+    if whole.sum() > 1e5:  # finer than 16-bit storage
+        return 0.0
+    step = float(gaps.sum() / whole.sum())
+    off = (levels - levels[0]) / step - np.r_[0, np.cumsum(whole)]
+    return step if np.abs(off).max() < 0.1 else 0.0
+
+
 def geometry(header, name: str = "orig.mgz") -> dict:
     """The volume a surface belongs to, as nibabel writes it into surface files."""
     axes = np.asarray(header["Mdc"], float)
@@ -89,9 +108,8 @@ def prepare(t1, folder: Path, tpm, atlas, device, log: Log) -> None:
     size = np.asarray(orig.header.get_zooms()[:3])
     if size.max() > 1.5:
         log(f"warning: voxels of {size.max():.2f} mm are too coarse for good surfaces")
-    tissue = segment_t1(
-        data, orig.affine, tpm, atlas.dataobj, atlas.affine, device, quantisation_step(t1.header)
-    )
+    dither = quantisation_step(t1.header) or step_between(data)
+    tissue = segment_t1(data, orig.affine, tpm, atlas.dataobj, atlas.affine, device, dither)
     write_volumes(orig, tissue, folder)
     step("brain, tissue, labels", f"white {tissue.white:.4g}, gray {tissue.gray:.4g}")
 
@@ -293,6 +311,53 @@ def write_regions(folder: Path, hemi: str, sphere, cortex, maps, fsaverage: Path
         )
 
 
+def _aligned(template, moving, device):
+    """``spherewarp.register`` with its default levels, the first three on a coarser grid.
+
+    Those compare folds smoothed over 6 mm and more, for which the full grid is a waste: on
+    a CPU they take most of the time. Distortion still counts from the turned sphere, not
+    from what the first levels made of it.
+    """
+    from dataclasses import replace
+
+    from fastfuncstuff.surface import spherewarp
+    from fastfuncstuff.surface.icosphere import icosphere
+
+    fine, coarse = template.grid_level, template.grid_level - 1
+    grid = icosphere(fine)
+    n, m = grid.n_vertices(coarse), icosphere(moving.grid_level).n_vertices(moving.grid_level - 1)
+    first = spherewarp.register(
+        replace(template, mean=template.mean[:n], mask=template.mask[:n], grid_level=coarse),
+        replace(
+            moving,
+            data=moving.data[:m],
+            mask=moving.mask[:m],
+            anat=moving.anat[:m],
+            grid_level=moving.grid_level - 1,
+        ),
+        levels=spherewarp.DEFAULT_LEVELS[:3],
+        rotation_search=True,
+        device=device,
+        verbose=False,
+    )
+    corners, share = (np.asarray(x) for x in grid.upsample_weights(coarse, fine))
+
+    def finer(x):
+        x = (x[corners] * share[..., None]).sum(1)
+        return (x / np.linalg.norm(x, axis=1, keepdims=True)).astype(np.float32)
+
+    return spherewarp.register(
+        template,
+        moving,
+        levels=spherewarp.DEFAULT_LEVELS[3:],
+        start=finer(first.forward),
+        start_inverse=finer(first.inverse),
+        strain_reference=finer(first.start),
+        device=device,
+        verbose=False,
+    )
+
+
 def onto_fsaverage(
     white, pial, faces, sphere, depth, bend, cortex, fsaverage: Path, hemi: str, device
 ) -> tuple[np.ndarray, int, float]:
@@ -338,7 +403,7 @@ def onto_fsaverage(
         look.interpolate((white + pial) / 2).astype(np.float32),
         7,
     )
-    warp = spherewarp.register(template, moving, rotation_search=True, device=device, verbose=False)
+    warp = _aligned(template, moving, device)
     out = spherewarp.apply_to_points(warp, start, "inverse")
     # The warp lives on a grid coarser than a sub-millimetre mesh, and folds a few triangles.
     return *unfold(100 * out, faces), float(warp.history[-1]["data_after"])

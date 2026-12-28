@@ -7,6 +7,7 @@ from skimage.measure import marching_cubes
 
 from fastfuncstuff.surface.crossing import crossing_faces
 from fastfuncstuff.surface.handles import edge_table, euler_number
+from fastfuncstuff.surface.icosphere import icosphere
 from fastfuncstuff.surface.retriangulate import even_triangles
 
 AX = np.arange(48) - 23.7
@@ -74,3 +75,58 @@ def test_source_carries_values_and_labels_over():
     upper = r.source.nearest(v[:, 2] > 0)
     clear = abs(r.vertices[:, 2]) > 1.2
     assert np.array_equal(upper[clear], r.vertices[clear, 2] > 0)
+
+
+def _with_spikes(n_spikes, rings, width):
+    """A ball of 10 mm with three-sided spikes standing on some of its triangles."""
+    ball = icosphere(4)
+    v, f = ball.vertices / np.linalg.norm(ball.vertices, axis=1)[:, None] * 10, ball.top_faces
+    v, f = [*v], [tuple(t) for t in f.tolist()]
+    for at in range(0, len(f), len(f) // n_spikes)[:n_spikes]:
+        ring = f[at]
+        mid = np.mean([v[i] for i in ring], axis=0)
+        out = mid / np.linalg.norm(mid)
+        sides = [(v[i] - mid) / np.linalg.norm(v[i] - mid) for i in ring]
+        for k in range(rings):
+            new = range(len(v), len(v) + 3)
+            v += [mid + out * 0.5 * (k + 1) + width * s for s in sides]
+            for i in range(3):
+                j = (i + 1) % 3
+                wall = [(ring[i], ring[j], new[j]), (ring[i], new[j], new[i])]
+                if k == 0 and i == 0:
+                    f[at] = wall.pop()
+                f += wall
+            ring = tuple(new)
+        f.append(ring)
+    return np.array(v), np.array(f, np.int64)
+
+
+def test_no_edge_collapses_on_a_ring_of_three():
+    # Merging two corners of such a ring would pinch the surface, so its short edges stayed
+    # and drew together: triangles without area, and white surfaces crossing there.
+    v, f = _with_spikes(12, 6, 0.1)
+    assert euler_number(f, len(v)) == 2
+    even = even_triangles(v, f, edge_mm=0.87)
+    assert euler_number(even.faces, len(even.vertices)) == 2
+    corners = even.vertices[even.faces]
+    edges = np.linalg.norm(corners - np.roll(corners, 1, axis=1), axis=2)
+    assert edges.min() > 0.3
+
+
+def test_a_knot_that_stays_gets_new_triangles(monkeypatch):
+    # One cortex kept 5 crossing triangles after the last round, and its white surface too.
+    from fastfuncstuff.surface import retriangulate
+
+    ball = icosphere(4)
+    v, f = ball.vertices * 10.0, ball.top_faces.astype(np.int64)
+    seen = []
+
+    def knotted(pos, faces):
+        seen.append(len(seen))
+        return np.full(len(faces), len(seen) <= 2)  # the first round and its untangling
+
+    monkeypatch.setattr(retriangulate, "crossing_faces", knotted)
+    monkeypatch.setattr(retriangulate, "uncross", lambda pos, faces, free: pos)
+    even = even_triangles(v, f, edge_mm=0.87)
+    assert len(seen) == 3
+    assert even.crossings == 0

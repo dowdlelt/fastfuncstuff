@@ -106,7 +106,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_spikehunt": "1.0.0",
     "ffs_util_surf2layers": "1.0.0",
     "ffs_util_placesurf": "4.0.0",  # 4.0.0: pial looks again, further, where it stopped short; 3.2.0: pial without -stats measures beside the white; 3.1.0: -even_along
-    "ffs_surffast": "0.1.2",
+    "ffs_surffast": "0.2.1",  # 0.2.1: segmentation a quarter faster on the CPU; 0.2.0: sound sphere layouts from any start; no collapsed or crossing triangles in the starting mesh; faster segmentation, same labels up to rounding
     "ffs_util_surfmask": "1.0.0",
     "ffs_util_surf2vox": "1.0.0",
     "ffs_util_surfplot": "1.0.0",
