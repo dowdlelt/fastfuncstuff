@@ -484,3 +484,14 @@ def test_gray_volume_is_that_of_the_solid_between_the_surfaces():
     got = gray_volume(white, pial, f)
     assert (got > 0).all()
     assert got.sum() == pytest.approx(inside(pial) - inside(white), rel=1e-9)
+
+
+def test_a_first_mesh_too_deep_in_places_does_not_widen_the_gray():
+    image, tkr = _ball()
+    noisy = image + np.random.default_rng(0).normal(0, 10, image.shape)
+    v, f = _sphere(12.0)
+    good = BorderStats.measure(v, f, noisy, tkr)
+    v[v[:, 2] > 6] *= 8 / 12  # a quarter of it, now deep in white matter
+    got = BorderStats.measure(v, f, noisy, tkr)
+    # 8% wider; the median distance from the median came out 90% wider.
+    assert got.gray_std == pytest.approx(good.gray_std, rel=0.15)
