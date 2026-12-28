@@ -23,9 +23,10 @@ Log = Callable[[str], None]
 EDGE_MM = 0.87
 
 #: Mean squared difference of the folds from fsaverage's after alignment, in SDs squared.
-#: At most 0.62 where over 87% of region labels agree with FreeSurfer's; at 0.67 it was 81%,
-#: at 0.84-0.88 67-72%. Folded triangles do not tell a failure.
-POOR_MATCH = 0.65
+#: 0.52-0.69 where 81-94% of region labels agree with FreeSurfer's, in no clear order: some
+#: brains fold unlike the average. 0.83-0.88 where the alignment failed, at 67-74%. Folded
+#: triangles do not tell a failure.
+POOR_MATCH = 0.75
 
 
 class Steps:
