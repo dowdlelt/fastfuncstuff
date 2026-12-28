@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from fastfuncstuff.surface.crossing import crossing_faces, folded_faces
+from fastfuncstuff.surface.mesh import MeshTopology, vertex_normals
 from fastfuncstuff.surface.voxelize import MeshDistance
 
 __all__ = ["compare_surfaces", "gray_volume", "surface_faults", "thickness"]
@@ -43,8 +44,35 @@ def compare_surfaces(
 
 
 def thickness(white: np.ndarray, pial: np.ndarray, faces: np.ndarray) -> np.ndarray:
-    """(V,) mm: mean of white-to-pial and pial-to-white closest distances (Fischl & Dale 2000)."""
-    return 0.5 * (_to_surface(white, pial, faces) + _to_surface(pial, white, faces))
+    """(V,) mm: distance to the closest vertex of the other surface, averaged both ways.
+
+    Fischl & Dale 2000. Only vertices that face the same way count: across a thin gyrus or a
+    narrow sulcus the closest one belongs to another piece of cortex.
+    """
+    topo = MeshTopology.from_faces(faces, len(white))
+    white, pial = np.asarray(white, np.float64), np.asarray(pial, np.float64)
+    nw, np_ = vertex_normals(white, topo), vertex_normals(pial, topo)
+    return 0.5 * (_to_facing(white, nw, pial, np_) + _to_facing(pial, np_, white, nw))
+
+
+def _to_facing(points, normals, others, other_normals) -> np.ndarray:
+    """Distance from each point to the closest of ``others`` with a normal within 90 degrees."""
+    from scipy.spatial import KDTree
+
+    tree = KDTree(others)
+    out = np.full(len(points), np.nan)
+    left = np.arange(len(points))
+    for k in (8, 64, 512):
+        k = min(k, len(others))
+        d, i = tree.query(points[left], k=k)
+        same = np.einsum("vkj,vj->vk", other_normals[i], normals[left]) > 0
+        got = same.any(axis=1)
+        out[left[got]] = d[got, same[got].argmax(axis=1)]
+        left = left[~got]
+        if not len(left):
+            return out
+    out[left] = tree.query(points[left])[0]  # nothing around faces that way: a knot
+    return out
 
 
 def gray_volume(white: np.ndarray, pial: np.ndarray, faces: np.ndarray) -> np.ndarray:
