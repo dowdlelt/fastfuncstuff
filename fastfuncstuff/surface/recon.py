@@ -61,6 +61,24 @@ def as_stored(image):
     return nib.MGHImage(np.ascontiguousarray(data, np.float32), affine)
 
 
+def step_between(values: np.ndarray) -> float:
+    """The step all brightness values are whole multiples of apart, 0 if there is none.
+
+    Many programs store as floating point what they read as whole numbers, so the file's
+    type does not tell whether the scan needs the dither of ``quantisation_step``.
+    """
+    levels = np.unique(np.asarray(values, np.float64))
+    if len(levels) < 2:
+        return 0.0
+    gaps = np.diff(levels)
+    whole = np.round(gaps / gaps.min())
+    if whole.sum() > 1e5:  # finer than 16-bit storage
+        return 0.0
+    step = float(gaps.sum() / whole.sum())
+    off = (levels - levels[0]) / step - np.r_[0, np.cumsum(whole)]
+    return step if np.abs(off).max() < 0.1 else 0.0
+
+
 def geometry(header, name: str = "orig.mgz") -> dict:
     """The volume a surface belongs to, as nibabel writes it into surface files."""
     axes = np.asarray(header["Mdc"], float)
@@ -90,9 +108,8 @@ def prepare(t1, folder: Path, tpm, atlas, device, log: Log) -> None:
     size = np.asarray(orig.header.get_zooms()[:3])
     if size.max() > 1.5:
         log(f"warning: voxels of {size.max():.2f} mm are too coarse for good surfaces")
-    tissue = segment_t1(
-        data, orig.affine, tpm, atlas.dataobj, atlas.affine, device, quantisation_step(t1.header)
-    )
+    dither = quantisation_step(t1.header) or step_between(data)
+    tissue = segment_t1(data, orig.affine, tpm, atlas.dataobj, atlas.affine, device, dither)
     write_volumes(orig, tissue, folder)
     step("brain, tissue, labels", f"white {tissue.white:.4g}, gray {tissue.gray:.4g}")
 
