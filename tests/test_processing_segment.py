@@ -1731,3 +1731,46 @@ def test_brain_mask_from_tissues_keeps_one_filled_brain():
     assert bool(m[hole].all()), "interior hole not filled"
     assert not bool(m[island].any()), "island outside the brain kept"
     assert int(m.sum()) == int(ball.sum())
+
+
+def test_dct_precond_is_the_same_by_fft_and_by_matrix(monkeypatch):
+    """Grid lengths with a large prime take the matrix route; both must be one operator."""
+    from fastfuncstuff.processing import segment as seg
+
+    torch.manual_seed(0)
+    shape = (7, 11, 9)
+    r = torch.randn(*shape, 3, dtype=torch.float64)
+    out = []
+    for max_prime in (61, 2):
+        monkeypatch.setattr(seg, "_DCT_FFT_MAX_PRIME", max_prime)
+        apply = seg._dct_precond(
+            (0.0, 0.0, 0.1, 0.01, 0.04),
+            (3.0, 2.5, 3.5),
+            shape,
+            torch.tensor([0.01, 0.02, 0.03], dtype=torch.float64),
+            device=torch.device("cpu"),
+            dtype=torch.float64,
+        )
+        out.append(apply(r))
+    torch.testing.assert_close(out[0], out[1], rtol=1e-10, atol=1e-10)
+    assert [seg._largest_prime_factor(n) for n in (1, 2, 64, 67, 82)] == [1, 2, 2, 67, 41]
+
+
+def test_growing_in_a_box_matches_the_whole_volume():
+    """The box must follow growth, shrink after erosion and keep the volume's own edges."""
+    from fastfuncstuff.processing.segment import _grow_through, _smooth3
+
+    kernel = torch.tensor([0.3, 0.4, 0.3])
+    g = torch.Generator().manual_seed(1)
+    mass = torch.rand(20, 24, 22, generator=g) * 0.5 + 0.5
+    mass[:, 14:16] = 0.0  # a wall the growth may not cross
+    blob = torch.zeros_like(mass)
+    blob[0:5, 3:9, 8:14] = 1.0  # touches the edge of the volume
+    blob[18, 20, 20] = 1.0  # a lone voxel the erosion removes
+    thresholds = [0.6] * 2 + [0.15] * 10
+    for seed in (blob, torch.zeros_like(blob)):
+        want = seed
+        for th in thresholds:
+            want = _smooth3((want > th).float() * mass, kernel)
+        assert torch.equal(_grow_through(seed, mass, kernel, thresholds), want)
+    assert (_grow_through(blob, mass, kernel, thresholds) > 0.15).sum() > (blob > 0).sum()

@@ -4289,7 +4289,11 @@ def segment_cg_solve_cpu(
     n_iter: int,
     precond_np,
 ) -> Tensor:
-    """In-place fused CPU PCG solver for ``segment.py`` (zero intermediate allocations)."""
+    """In-place fused CPU PCG solver for ``segment.py`` (zero intermediate allocations).
+
+    Stops before ``n_iter`` once the preconditioned residual has fallen a millionfold:
+    from there on the rounds only move the answer by float32 rounding.
+    """
     x = torch.zeros_like(beta, memory_format=torch.contiguous_format)
     r = beta.detach().contiguous().clone()
     z = precond_np(r)
@@ -4303,6 +4307,7 @@ def segment_cg_solve_cpu(
     blk_sums = np.empty(n_blk, dtype=np.float64)
     _with_threads(_cg_dot_kernel, r_flat, z.numpy().reshape(-1), blk_sums)
     rz = float(blk_sums.sum())
+    rz_done = 1e-12 * rz  # rz is the residual squared
     for _ in range(n_iter):
         pap = segment_cg_apply_a_cpu(p, g_data, w, sk, pe_axis, ap)
         alpha = rz / max(pap, 1e-30)
@@ -4311,6 +4316,8 @@ def segment_cg_solve_cpu(
         z_flat = z.numpy().reshape(-1)
         _with_threads(_cg_dot_kernel, r_flat, z_flat, blk_sums)
         rz_new = float(blk_sums.sum())
+        if rz_new <= rz_done:
+            break
         beta_cg = rz_new / max(rz, 1e-30)
         _with_threads(_cg_update_p_kernel, p_flat, z_flat, beta_cg)
         rz = rz_new
