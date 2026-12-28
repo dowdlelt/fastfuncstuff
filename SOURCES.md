@@ -44,6 +44,18 @@ program for this step was read. It uses the segmentation file (aseg) only as lab
 | `brain_weight`, `neck`, `min_gain_mm2` | 2, 2, 10 | own choice; first values tried, not tuned |
 | labels outside the brain | 0, 24, 30, 62, 85 | nothing, CSF, vessels, optic chiasm in the aseg label table |
 
+## Even triangles
+
+`fastfuncstuff/surface/retriangulate.py`.
+
+| Part | Source |
+|---|---|
+| Split long edges, merge short ones, flip towards six neighbours, slide in the tangent plane, project back | Botsch & Kobbelt 2004, "A remeshing approach to multiresolution modeling"; from memory of the paper, not re-read |
+| Edge limits 4/3 and 4/5 of the wanted length | The same paper, from memory |
+| Merging only where the two ends share exactly two neighbours | Standard link condition for edge collapse; from memory |
+| Limits on turning (0.7 for a merge, 0.85 for a flip), at most 9 neighbours after a merge, 5 rounds | own choice; first values tried, not tuned |
+| Carrying data over by the closest point on the input | `surface/voxelize.py` and `surface/remesh.py`, already in this repository |
+
 ## Constants
 
 All were chosen by judgement and tried on three people. None has been tuned in a sweep.
