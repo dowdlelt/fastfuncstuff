@@ -79,6 +79,7 @@ class Round:
     reach_out: float
     iterations: int
     deeper: float = 0.0  # mm further inwards that the white is read, but no border looked for
+    together: int = 0  # neighbour averagings of each step
 
 
 @dataclass(frozen=True)
@@ -118,7 +119,8 @@ class PlaceParams:
 
 WHITE = PlaceParams("white", (Round(0.0, 2.5, 2.5, 6, deeper=2.0), Round(0.0, 1.0, 1.0, 6)))
 PIAL = PlaceParams(
-    "pial", (Round(0.4, 0.0, 6.0, 20), Round(0.4, 1.0, 1.5, 10), Round(0.4, 1.0, 1.5, 10))
+    "pial",
+    (Round(0.4, 0.0, 6.0, 20, together=8), Round(0.4, 1.0, 1.5, 10), Round(0.4, 1.0, 1.5, 10)),
 )
 
 _STEP = 0.1  # mm between samples along a normal
@@ -513,6 +515,11 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log, white=No
             if white is not None:
                 lack = params.min_depth - ((x + velocity - base) * base_n).sum(1, keepdim=True)
                 velocity = velocity + params.image * lack.clamp_min(0) * base_n
+            # On a long way out, vertices that each go their own way jam against their
+            # neighbours and stop half-way in plain gray matter.
+            for _ in range(look.together):
+                velocity = velocity * free[:, None]
+                velocity = 0.5 * (velocity + mesh.mean(velocity))
             size = velocity.norm(dim=1, keepdim=True).clamp_min(1e-12)
             velocity = velocity * (params.max_step / size).clamp(max=1.0) * free[:, None]
             new, short = guard.move(x_np, velocity.cpu().numpy())
