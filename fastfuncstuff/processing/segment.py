@@ -26,6 +26,8 @@ and the EM driver follow.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 from torch import Tensor
 
@@ -1347,6 +1349,21 @@ def _dct3(x: Tensor, mats: tuple[Tensor, Tensor, Tensor], *, inverse: bool) -> T
     return torch.matmul(mz, y).reshape(c, gz, gy, gx)
 
 
+def _largest_prime_factor(n: int) -> int:
+    largest, f = 1, 2
+    while f * f <= n:
+        while n % f == 0:
+            largest, n = f, n // f
+        f += 1
+    return max(largest, n)
+
+
+# A fast transform is only fast on lengths made of small primes. scipy.fft against the
+# matrix product, 3 threads on an M-series Mac: level at a largest prime of 61 (3 ms), and
+# 2x slower at 67 and 3x at 109.
+_DCT_FFT_MAX_PRIME = 61
+
+
 def _dct_precond(
     reg: tuple[float, ...],
     vox: tuple[float, float, float],
@@ -1378,7 +1395,7 @@ def _dct_precond(
     if sym_scale is not None:
         sym = sym * sym_scale.reshape(3, 1, 1, 1).to(dtype)
     inv = 1.0 / (sym + shift.reshape(3, 1, 1, 1).to(dtype)).clamp_min(1e-20)
-    if device.type == "cpu":
+    if device.type == "cpu" and max(map(_largest_prime_factor, shape)) <= _DCT_FFT_MAX_PRIME:
         import numpy as np
         from scipy.fft import dctn, idctn
 
@@ -1398,7 +1415,9 @@ def _dct_precond(
 
     def apply(r: Tensor) -> Tensor:
         s = r.permute(3, 0, 1, 2).contiguous()
-        s = _dct3(_dct3(s, mats, inverse=False) * inv, mats, inverse=True)
+        # one BLAS thread on the CPU: MKL splits sums by thread count
+        with plinalg._blas_one_thread() if device.type == "cpu" else nullcontext():
+            s = _dct3(_dct3(s, mats, inverse=False) * inv, mats, inverse=True)
         return s.permute(1, 2, 3, 0).contiguous()
 
     return apply
@@ -3011,6 +3030,35 @@ def _role_maps(
     )
 
 
+def _grow_through(b: Tensor, mass: Tensor, kernel: Tensor, thresholds: list[float]) -> Tensor:
+    """Threshold ``b``, fill it with ``mass`` and smooth, once per threshold.
+
+    On the CPU each round works in a box around the thresholded region, one voxel wider
+    for the 3-tap smoothing; all is zero beyond it, so the result is that of the whole
+    volume. Finding the box needs values on the host, so a GPU does the whole volume.
+    """
+    if b.device.type != "cpu":
+        for th in thresholds:
+            b = _smooth3((b > th).to(b.dtype) * mass, kernel)
+        return b
+    box = tuple(slice(0, n) for n in b.shape)  # b is zero outside
+    for th in thresholds:
+        keep = b[box] > th
+        inner = []
+        for axis, s in enumerate(box):
+            on = keep.amax(dim=[a for a in range(3) if a != axis]).nonzero()
+            if on.numel() == 0:
+                return torch.zeros_like(b)
+            lo, hi = s.start + int(on[0]) - 1, s.start + int(on[-1]) + 2
+            inner.append(slice(max(lo, 0), min(hi, b.shape[axis])))
+        new_box = tuple(inner)
+        part = _smooth3((b[new_box] > th).to(b.dtype) * mass[new_box], kernel)
+        b = torch.zeros_like(b)
+        b[new_box] = part
+        box = new_box
+    return b
+
+
 def clean_gwc(
     posteriors: Tensor,
     level: int = 1,
@@ -3050,15 +3098,9 @@ def clean_gwc(
     kernel = torch.tensor([0.3, 0.4, 0.3], dtype=dtype, device=out.device)  # [.75 1 .75]/2.5
     th1 = 0.2 if level >= 2 else 0.15
 
-    b = wm.clone()
-    for j in range(32):
-        th = 0.6 if j < 2 else th1  # erode twice, then conditionally dilate
-        b = (b > th).to(dtype) * (wm + gm)
-        b = _smooth3(b, kernel)
-    c = b.clone()
-    for _ in range(32):
-        c = (c > th1).to(dtype) * (wm + gm + csf)
-        c = _smooth3(c, kernel)
+    # erode twice, then conditionally dilate
+    b = _grow_through(wm, wm + gm, kernel, [0.6] * 2 + [th1] * 30)
+    c = _grow_through(b, wm + gm + csf, kernel, [th1] * 32)
 
     th = 0.05
     brain = ((b > th).to(dtype) * (gm + wm)) > th
