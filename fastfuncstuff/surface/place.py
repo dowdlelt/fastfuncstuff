@@ -35,6 +35,7 @@ __all__ = [
     "PlaceParams",
     "Round",
     "average_with_neighbours",
+    "even_white",
     "held_near_subcortex",
     "place_surface",
     "smoothed_start",
@@ -122,6 +123,57 @@ class BorderStats:
             )
         # Brighter than halfway is white matter, where the mesh lies too deep.
         return cls(white, gray, float(beside[beside < (white + gray) / 2].std()))
+
+
+def even_white(vertices, faces, image, tkr, reach: float = 10.0, passes: int = 2) -> np.ndarray:
+    """``image`` with the slow changes of white matter brightness along a first mesh divided out.
+
+    BorderStats is one pair of numbers for a hemisphere, so shading left in the image moves
+    the border, and the more so the lower the contrast of the scan. The white just inside the
+    mesh is averaged with a Gaussian of SD ``reach`` mm; shorter changes stay, as white matter
+    differs between regions for real. Measure the BorderStats on the image this returns, and
+    place both surfaces on it.
+    """
+    from scipy.ndimage import gaussian_filter, map_coordinates
+
+    image = np.asarray(image, np.float32)
+    x = np.asarray(vertices, np.float64)
+    x = smoothed_start(x, faces, 5, np.ones(len(x), bool))
+    normals = vertex_normals(x, MeshTopology.from_faces(faces))
+    inv = np.linalg.inv(tkr)
+    p = np.concatenate([x + t * normals for t in WHITE_AT]) @ inv[:3, :3].T + inv[:3, 3]
+    p = p[((p >= 0) & (p <= np.array(image.shape) - 1)).all(1)]
+    read = map_coordinates(image, p.T, order=1)
+    stats = BorderStats.measure(vertices, faces, image, tkr)
+    white, contrast = stats.white_mean, stats.white_mean - stats.gray_mean
+
+    # The field is smooth, so a grid of some 4 mm holds it.
+    step = np.maximum(np.round(4.0 / np.linalg.norm(tkr[:3, :3], axis=0)), 1)
+    shape = np.ceil(np.array(image.shape) / step).astype(int) + 1
+    at = p / step
+    cell = tuple(np.round(at).astype(int).T)
+    sd = reach / (step * np.linalg.norm(tkr[:3, :3], axis=0))
+    gain = np.ones(shape)
+    for _ in range(passes):
+        # Gray matter, where the mesh lies too far out or cuts through the brain, and vessels
+        # are no white; the second pass tells them apart with the shading already gone.
+        now = read / map_coordinates(gain, at.T, order=1)
+        ok = (now > white - contrast / 2) & (now < white + contrast)
+        total, count = np.zeros(shape), np.zeros(shape)
+        np.add.at(total, tuple(c[ok] for c in cell), read[ok])
+        np.add.at(count, tuple(c[ok] for c in cell), 1.0)
+        total, count = gaussian_filter(total, sd), gaussian_filter(count, sd)
+        # Far from the mesh nothing was read: no change there.
+        little = 1e-4 * count.max()
+        gain = (total + little * white) / ((count + little) * white)
+
+    field = gain
+    for axis, n in enumerate(image.shape):
+        where = np.arange(n) / step[axis]
+        low = np.floor(where).astype(int)
+        part = (where - low).reshape([-1 if k == axis else 1 for k in range(3)])
+        field = field.take(low, axis) * (1 - part) + field.take(low + 1, axis) * part
+    return (image / field).astype(np.float32)
 
 
 @dataclass(frozen=True)
