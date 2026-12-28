@@ -24,7 +24,7 @@ from torch import Tensor
 
 from fastfuncstuff.processing.interp import trilinear_interpolate
 from fastfuncstuff.processing.weight import _gaussian_smooth_3d
-from fastfuncstuff.surface.crossing import gap_ahead, move_without_crossing
+from fastfuncstuff.surface.crossing import CrossingGuard, gap_ahead
 from fastfuncstuff.surface.mesh import MeshTopology
 
 __all__ = [
@@ -84,11 +84,11 @@ class PlaceParams:
 
     kind: str  # "white" or "pial"
     rounds: tuple[Round, ...]
-    image: float = 0.5
-    tangential: float = 0.2
-    curvature: float = 0.3
+    image: float = 0.3
+    tangential: float = 0.8
+    curvature: float = 0.1
     momentum: float = 0.3
-    max_step: float = 0.5  # mm per iteration
+    max_step: float = 0.3  # mm per iteration
     target_smooth: int = 2  # neighbour averagings of the distance to the border
     white_level: float = 0.55  # white border: gray mean + this much of the contrast
     pial_level: float = 1.4  # pial border: this many gray SDs below the gray mean
@@ -264,6 +264,7 @@ def place_surface(
         free[torch.as_tensor(np.asarray(hold, bool), device=device)] = 0
     faces_np = np.asarray(faces, np.int32)
     contrast = stats.white_mean - stats.gray_mean
+    guard = CrossingGuard(faces_np, free.cpu().numpy() > 0)
 
     smooth, last_sigma = vol, 0.0
     velocity = torch.zeros((len(x_np), 3), dtype=f32, device=device)
@@ -284,8 +285,10 @@ def place_surface(
             # Neither bank may take more than half of the space between them.
             gap = gap_ahead(x_np, faces_np, n.cpu().numpy(), 2 * look.reach_out)
             half = torch.as_tensor(gap, dtype=f32, device=device) / 2
-            found = found | (half < look.reach_out)
+            # A vertex that found nothing is told to stay: pushed on through the gray matter
+            # it only jams against its neighbours.
             s = torch.minimum(torch.where(found, s, 0.0), half)
+            found = found | (half < look.reach_out)
         # The distance, averaged with the neighbours that found one.
         w = found.to(f32)
         s = s * w
@@ -304,7 +307,7 @@ def place_surface(
             velocity = params.momentum * velocity + f[:, None] * n + params.tangential * along
             size = velocity.norm(dim=1, keepdim=True).clamp_min(1e-12)
             velocity = velocity * (params.max_step / size).clamp(max=1.0) * free[:, None]
-            new, short = move_without_crossing(x_np, faces_np, velocity.cpu().numpy())
+            new, short = guard.move(x_np, velocity.cpu().numpy())
             cut += short
             velocity = torch.as_tensor(new - x_np, dtype=f32, device=device)
             x_np = new

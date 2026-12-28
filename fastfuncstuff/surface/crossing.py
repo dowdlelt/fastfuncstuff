@@ -21,6 +21,7 @@ import numpy as np
 from numba import njit, prange
 
 __all__ = [
+    "CrossingGuard",
     "crossing_faces",
     "crossing_pairs",
     "folded_faces",
@@ -66,9 +67,7 @@ def _plane(t, j):
 @njit(cache=True, inline="always")
 def _height(t, i, a, j, n):
     return (
-        n[0] * (t[i, a] - t[j, 0])
-        + n[1] * (t[i, a + 1] - t[j, 1])
-        + n[2] * (t[i, a + 2] - t[j, 2])
+        n[0] * (t[i, a] - t[j, 0]) + n[1] * (t[i, a + 1] - t[j, 1]) + n[2] * (t[i, a + 2] - t[j, 2])
     )
 
 
@@ -113,8 +112,11 @@ def _faces_cross(t, f, i, j):
 
 
 @njit(cache=True)
-def _face_table(v, f, cell):
-    """Faces listed per cell: (lo, hi) of every face's box, grid shape, start, items."""
+def _face_table(v, f, cell, w=None):
+    """Faces listed per cell: (lo, hi) of every face's box, grid shape, start, items.
+
+    With ``w``, a box covers its face at both positions, and so on any straight way between.
+    """
     nf = len(f)
     lo = np.empty((nf, 3))
     hi = np.empty((nf, 3))
@@ -123,6 +125,10 @@ def _face_table(v, f, cell):
             a, b, d = v[f[i, 0], c], v[f[i, 1], c], v[f[i, 2], c]
             lo[i, c] = min(a, b, d)
             hi[i, c] = max(a, b, d)
+            if w is not None:
+                a, b, d = w[f[i, 0], c], w[f[i, 1], c], w[f[i, 2], c]
+                lo[i, c] = min(lo[i, c], a, b, d)
+                hi[i, c] = max(hi[i, c], a, b, d)
     origin = np.array([lo[:, 0].min(), lo[:, 1].min(), lo[:, 2].min()])
     dims = np.empty(3, np.int64)
     for c in range(3):
@@ -152,14 +158,98 @@ def _face_table(v, f, cell):
 
 
 @njit(cache=True, parallel=True)
-def _first_partner(v, f, cell, test):
-    """For each face to test, one face it crosses, or -1."""
-    lo, hi, clo, chi, dims, start, items = _face_table(v, f, cell)
+def _corners(v, f):
+    """Each face's corners as nine numbers in a row."""
     t = np.empty((len(f), 9))
     for i in prange(len(f)):
         for a in range(3):
             for c in range(3):
                 t[i, 3 * a + c] = v[f[i, a], c]
+    return t
+
+
+@njit(cache=True, parallel=True)
+def _boxes(t, faces, lo, hi):
+    """Bring the boxes of ``faces`` up to date with their corners."""
+    for m in prange(len(faces)):
+        i = faces[m]
+        for c in range(3):
+            lo[i, c] = min(t[i, c], t[i, 3 + c], t[i, 6 + c])
+            hi[i, c] = max(t[i, c], t[i, 3 + c], t[i, 6 + c])
+
+
+@njit(cache=True, parallel=True)
+def _mark_crossing(t, f, lo, hi, clo, chi, dims, start, items, todo, fresh, hit):
+    """Set ``hit`` on the corners of every crossing pair with a face in ``todo``.
+
+    ``clo``/``chi`` and the table are those of the whole move; ``lo``/``hi`` are the boxes
+    as the faces stand now.
+    """
+    for m in prange(len(todo)):
+        i = todo[m]
+        for x in range(clo[i, 0], chi[i, 0] + 1):
+            for y in range(clo[i, 1], chi[i, 1] + 1):
+                for z in range(clo[i, 2], chi[i, 2] + 1):
+                    k = (x * dims[1] + y) * dims[2] + z
+                    for n in range(start[k], start[k + 1]):
+                        j = items[n]
+                        if fresh[j] and j <= i:  # itself, or tested from j's side
+                            continue
+                        if (
+                            lo[i, 0] > hi[j, 0]
+                            or lo[j, 0] > hi[i, 0]
+                            or lo[i, 1] > hi[j, 1]
+                            or lo[j, 1] > hi[i, 1]
+                            or lo[i, 2] > hi[j, 2]
+                            or lo[j, 2] > hi[i, 2]
+                        ):
+                            continue
+                        # A pair sharing several cells is taken in the first one only.
+                        if (
+                            x != max(clo[i, 0], clo[j, 0])
+                            or y != max(clo[i, 1], clo[j, 1])
+                            or z != max(clo[i, 2], clo[j, 2])
+                        ):
+                            continue
+                        if _faces_cross(t, f, i, j):
+                            for a in range(3):  # several threads may write the same 1
+                                hit[f[i, a]] = 1
+                                hit[f[j, a]] = 1
+
+
+@njit(cache=True)
+def _shorten_hit(v, w, out, hit, count, halvings, faces_at, face_list, f, t, fresh):
+    """Shorten the steps of the hit vertices in place; the faces that moved."""
+    fresh[:] = False
+    todo = []
+    for i in np.flatnonzero(hit):
+        if count[i] > halvings:
+            continue
+        if v[i, 0] == w[i, 0] and v[i, 1] == w[i, 1] and v[i, 2] == w[i, 2]:
+            continue
+        count[i] += 1
+        scale = 0.0 if count[i] > halvings else 0.5 ** count[i]
+        for c in range(3):
+            out[i, c] = v[i, c] + scale * (w[i, c] - v[i, c])
+        for n in range(faces_at[i], faces_at[i + 1]):
+            k = face_list[n]
+            if not fresh[k]:
+                fresh[k] = True
+                todo.append(k)
+    changed = np.empty(len(todo), np.int64)
+    for m in range(len(todo)):
+        i = changed[m] = todo[m]
+        for a in range(3):
+            for c in range(3):
+                t[i, 3 * a + c] = out[f[i, a], c]
+    return changed
+
+
+@njit(cache=True, parallel=True)
+def _first_partner(v, f, cell, test):
+    """For each face to test, one face it crosses, or -1."""
+    lo, hi, clo, chi, dims, start, items = _face_table(v, f, cell)
+    t = _corners(v, f)
     out = np.full(len(f), -1, np.int32)
     for i in prange(len(f)):
         if not test[i]:
@@ -295,34 +385,57 @@ def folded_faces(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
     return (others * unit).sum(axis=1) < 0
 
 
+class CrossingGuard:
+    """Moves a mesh step by step without ever letting two faces cross.
+
+    ``free`` marks the vertices that may move; faces that all hold still are not tested
+    against each other.
+    """
+
+    def __init__(self, faces: np.ndarray, free: np.ndarray):
+        self.faces = np.asarray(faces, np.int32)
+        self.free = np.asarray(free, bool)
+        self._free_faces = self.free[self.faces].any(axis=1)
+        flat = self.faces.ravel()
+        self._face_list = np.argsort(flat, kind="stable") // 3
+        self._faces_at = np.r_[0, np.cumsum(np.bincount(flat, minlength=len(self.free)))]
+
+    def move(
+        self, vertices: np.ndarray, step: np.ndarray, halvings: int = 3
+    ) -> tuple[np.ndarray, int]:
+        """``vertices + step``, with steps shortened wherever they would make faces cross.
+
+        Returns the new positions and how many vertices had their step shortened. A vertex
+        whose faces cross has its step halved up to ``halvings`` times, then dropped. Faces
+        that already cross in ``vertices`` cannot be fixed here.
+        """
+        v = np.array(vertices, np.float64, order="C")
+        w = v + np.where(self.free[:, None], step, 0.0)
+        if not np.isfinite(w).all():
+            raise ValueError("a move is not a finite number")
+        f, out = self.faces, w.copy()
+        # Every shortened position lies inside the boxes of the whole move, so one table
+        # serves all the retests.
+        lo, hi, clo, chi, dims, start, items = _face_table(v, f, CELL_MM, w)
+        count = np.zeros(len(v), np.int32)
+        corners = _corners(out, f)
+        _boxes(corners, np.arange(len(f)), lo, hi)
+        fresh = self._free_faces.copy()  # faces moved since they were last tested
+        todo = np.flatnonzero(fresh)
+        # The loop is plain Python: numba 0.65 crashed with it inside one parallel function
+        # that rebound `todo`.
+        while len(todo):
+            hit = np.zeros(len(v), np.uint8)
+            _mark_crossing(corners, f, lo, hi, clo, chi, dims, start, items, todo, fresh, hit)
+            todo = _shorten_hit(
+                v, w, out, hit, count, halvings, self._faces_at, self._face_list, f, corners, fresh
+            )
+            _boxes(corners, todo, lo, hi)
+        return out, int((count > 0).sum())
+
+
 def move_without_crossing(
     vertices: np.ndarray, faces: np.ndarray, step: np.ndarray, halvings: int = 3
 ) -> tuple[np.ndarray, int]:
-    """``vertices + step``, with steps shortened wherever they would make faces cross.
-
-    Returns the new positions and how many vertices had their step shortened. A vertex
-    whose faces cross has its step halved up to ``halvings`` times, then dropped. Faces that
-    already cross in ``vertices`` cannot be fixed here; the loop stops once every vertex
-    they touch is back where it started.
-    """
-    v = np.asarray(vertices, np.float64)
-    step = np.asarray(step, np.float64)
-    count = np.zeros(len(v), np.int32)
-    out = v + step
-    test = None
-    while True:
-        partner = _partners(out, faces, test)
-        bad = np.flatnonzero(partner >= 0)
-        hit = np.unique(faces[np.concatenate([bad, partner[bad]])]) if len(bad) else bad
-        hit = hit[(count[hit] <= halvings) & (step[hit] != 0).any(axis=1)] if len(hit) else hit
-        if len(hit) == 0:
-            return out, int((count > 0).sum())
-        count[hit] += 1
-        scale = np.where(count[hit] > halvings, 0.0, 0.5 ** count[hit])
-        out[hit] = v[hit] + step[hit] * scale[:, None]
-        # Only faces that changed can have started or stopped crossing; the crossing ones
-        # left over have a changed vertex or cannot be helped.
-        moved = np.zeros(len(v), bool)
-        moved[hit] = True
-        test = moved[faces].any(axis=1)
-        test[bad] = True
+    """One :meth:`CrossingGuard.move` of a whole mesh."""
+    return CrossingGuard(faces, np.asarray(step).any(axis=1)).move(vertices, step, halvings)
