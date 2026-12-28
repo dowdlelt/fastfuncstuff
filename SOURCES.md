@@ -56,6 +56,18 @@ program for this step was read. It uses the segmentation file (aseg) only as lab
 | Limits on turning (0.7 for a merge, 0.85 for a flip), at most 9 neighbours after a merge, 5 rounds | own choice; first values tried, not tuned |
 | Carrying data over by the closest point on the input | `surface/voxelize.py` and `surface/remesh.py`, already in this repository |
 
+## Layout on a sphere
+
+`fastfuncstuff/surface/sphere.py`.
+
+| Part | Source |
+|---|---|
+| Thin to four vertices, put them on the sphere, bring the rest back inside their holes | Praun & Hoppe 2003, "Spherical parametrization and remeshing"; from memory of the paper, not re-read |
+| Symmetric Dirichlet energy, never stepping past a turned triangle | Smith & Schaefer 2015, "Bijective parameterization with free boundaries"; from memory |
+| Lengths on thinned meshes measured in the flattened ring | Idea of intrinsic simplification, Liu et al. 2023, "Surface simplification using intrinsic error metrics"; from memory |
+| Goal of a sphere with little metric distortion | Fischl, Sereno & Dale 1999; its method (project, then undo folds) is not used |
+| Triangle size as seen from the centre, direction into a hole, step of 1.7 with halving, passes per level | own choice; step and passes compared on one hemisphere and a ball |
+
 ## Constants
 
 All were chosen by judgement and tried on three people. None has been tuned in a sweep.
