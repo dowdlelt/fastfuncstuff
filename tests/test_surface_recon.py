@@ -1,0 +1,105 @@
+"""First mesh from labels and brightness, and files that lie where the input scan lies."""
+
+import nibabel as nib
+import nibabel.freesurfer as nfs
+import numpy as np
+import pytest
+from scipy.spatial.transform import Rotation
+
+from fastfuncstuff.cli import surffast
+from fastfuncstuff.io.freesurfer import tkr_to_scanner
+from fastfuncstuff.surface.firstmesh import Tissue, first_mesh, measure_tissue, mesh_of
+from fastfuncstuff.surface.handles import edge_table, euler_number
+from fastfuncstuff.surface.recon import as_stored, geometry
+
+SHAPE = (70, 60, 50)
+I, J, K = np.meshgrid(*map(np.arange, SHAPE), indexing="ij")
+
+
+def ball(centre, radius):
+    c = np.asarray(centre)
+    return (I - c[0]) ** 2 + (J - c[1]) ** 2 + (K - c[2]) ** 2 < radius**2
+
+
+def two_sides():
+    """Two balls of white matter in gray shells, each with a ventricle; right one smaller."""
+    labels = np.zeros(SHAPE, np.int32)
+    image = np.full(SHAPE, 20, np.float32)
+    for x, r, white, gray, ventricle in ((52, 13, 2, 3, 4), (18, 11, 41, 42, 43)):
+        at = (x, 30, 25)
+        labels[ball(at, r + 3)], image[ball(at, r + 3)] = gray, 70
+        labels[ball(at, r)], image[ball(at, r)] = white, 110
+        labels[ball(at, 4)] = ventricle
+        image[ball(at, 5)] = 20  # larger than its label, as with a warped atlas
+    return Tissue(image, labels > 0, labels, 110.0, 70.0)
+
+
+def test_first_mesh_is_the_right_side_without_its_ventricle():
+    tissue = two_sides()
+    for hemi, x, r in (("lh", 52, 13), ("rh", 18, 11)):
+        v, f = first_mesh(tissue, hemi, np.eye(4), (1.0, 1.0, 1.0))
+        assert euler_number(f, len(v)) == 2
+        away = np.linalg.norm(v - (x, 30, 25), axis=1)
+        assert abs(away - r).max() < 1.2  # no cavity wall inside, nothing of the other side
+        a, b, c = v[f].transpose(1, 0, 2)
+        assert np.einsum("ij,ij->i", a, np.cross(b, c)).sum() > 0
+
+
+def test_triangles_face_out_when_the_axes_are_mirrored():
+    flip = np.diag([-1.0, 1, 1, 1])
+    v, f = first_mesh(two_sides(), "lh", flip, (1.0, 1.0, 1.0))
+    a, b, c = v[f].transpose(1, 0, 2)
+    assert np.einsum("ij,ij->i", a, np.cross(b, c)).sum() > 0
+
+
+def test_mesh_is_closed_where_two_voxels_touch_along_an_edge():
+    rng = np.random.default_rng(3)
+    # Noise is full of voxels that meet only along edges and corners.
+    field = np.where(rng.random((24, 24, 24)) < 0.5, 0.52, 0.48)
+    v, f = mesh_of(field)
+    edge_table(f, len(v))  # raises unless every edge has two triangles
+
+
+@pytest.mark.parametrize("axes", ["RAS", "LIA", "PSR"])
+def test_surfaces_lie_where_a_tilted_scan_lies(axes, tmp_path):
+    tilt = np.eye(4)
+    tilt[:3, :3] = Rotation.from_euler("xyz", [17, -9, 6], degrees=True).as_matrix()
+    tilt[:3, :3] *= [0.8, 0.9, 1.1]
+    tilt[:3, 3] = [-31, 12, 40]
+    data = np.zeros(SHAPE, np.float32)
+    data[52, 30, 25] = 5
+    from nibabel import orientations as ori
+
+    turn = ori.ornt_transform(ori.io_orientation(tilt), ori.axcodes2ornt(axes))
+    scan = nib.Nifti1Image(ori.apply_orientation(data, turn), tilt @ ori.inv_ornt_aff(turn, SHAPE))
+    stored = as_stored(scan)
+    assert nib.aff2axcodes(stored.affine) == ("L", "I", "A")
+    spot = np.argwhere(np.asarray(stored.dataobj) == 5)
+    assert len(spot) == 1  # values moved, not resampled
+    mesh_xyz = nib.affines.apply_affine(stored.header.get_vox2ras_tkr(), spot)
+    path = tmp_path / "lh.test"
+    faces = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+    points = mesh_xyz + np.r_[np.zeros((1, 3)), np.eye(3)]
+    nfs.write_geometry(str(path), points, faces, "test", geometry(stored.header))
+    back, _, info = nfs.read_geometry(str(path), read_metadata=True)
+    where = nib.affines.apply_affine(tkr_to_scanner(info), back[:1])
+    np.testing.assert_allclose(where[0], tilt[:3] @ [52, 30, 25, 1], atol=1e-3)
+
+
+def test_wrong_contrast_is_refused():
+    tissue = two_sides()
+    shares = np.stack([tissue.labels == 3, tissue.labels == 2, tissue.labels == 0]).astype(float)
+    with pytest.raises(ValueError, match="T1-weighted"):
+        measure_tissue(200 - tissue.image, shares, tissue.labels)
+
+
+def test_a_recon_all_folder_is_never_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(surffast, "_files", lambda args: (tmp_path, tmp_path, None))
+    log = tmp_path / "bert" / "scripts" / "recon-all.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("made by recon-all")
+    with pytest.raises(SystemExit, match="recon-all"):
+        surffast.main(
+            ["-input", "x.nii", "-subject", "bert", "-outdir", str(tmp_path), "-overwrite"]
+        )
+    assert [p.name for p in log.parent.iterdir()] == ["recon-all.log"]

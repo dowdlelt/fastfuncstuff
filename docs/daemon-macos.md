@@ -56,7 +56,7 @@ need testing. New tools default to this group.
 | Laminar analysis. Inspect nested process pools, thread limits and model state. | `ffs_laminar`, `ffs_z_laminar_sbi`, `ffs_z_laminar_tdv`, `ffs_laminascope` |
 | Subject-specific inputs and external dependencies. In particular, reface caches a loaded reference by path. Try replacing a file at the same path. | `ffs_medic`, `ffs_phasereg`, `ffs_physio`, `ffs_segment`, `ffs_util_presurf`, `ffs_util_extwarp`, `ffs_util_reface`, `ffs_veinmask` |
 | Plotting and reports. Check rendering backends, style changes and retained figures. | `ffs_hrftdv_plot`, `ffs_qc_report`, `ffs_qc_stack`, `ffs_qc_table`, `ffs_spatial_xcorr`, `ffs_util_prfplot`, `ffs_util_surfplot` |
-| Surface placement | `ffs_util_placesurf` |
+| Surface placement | `ffs_surffast`, `ffs_util_placesurf` |
 
 ## Run normally (6)
 

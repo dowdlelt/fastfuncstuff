@@ -1,0 +1,183 @@
+"""From a T1 image to the first mesh of each hemisphere's white matter.
+
+Segmentation gives the evened image and a warp to template space, a labelled average brain
+gives the deep structures and the two sides, and brightness gives the white matter itself.
+The tissue map of the segmentation is not used for that: it misses the thin white matter
+of the insula and the occipital lobe, where the prior says gray.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy import ndimage as ndi
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+
+# Label numbers are those of FreeSurfer's public colour table.
+SIDES = {
+    "lh": (2, 3, 4, 5, 10, 11, 12, 13, 17, 18, 26, 28, 30, 31),
+    "rh": (41, 42, 43, 44, 49, 50, 51, 52, 53, 54, 58, 60, 62, 63),
+}
+WHITE_LABEL = {"lh": 2, "rh": 41}
+CORTEX_LABEL = {"lh": 3, "rh": 42}
+#: Ventricles and deep gray matter, made part of the solid inside the white surface.
+FILLED = {
+    "lh": (4, 5, 10, 11, 12, 13, 26, 28, 31),
+    "rh": (43, 44, 49, 50, 51, 52, 58, 60, 63),
+}
+CALLOSUM = (251, 252, 253, 254, 255)
+THIRD_VENTRICLE = 14
+NOT_CEREBRUM = (7, 8, 15, 16, 46, 47)  # cerebellum, fourth ventricle, brainstem
+
+
+@dataclass
+class Tissue:
+    """What the later steps need of a scan; volumes share one grid, ``(i, j, k)`` order."""
+
+    image: np.ndarray  #: T1 with even brightness, any scale
+    brain: np.ndarray  #: bool, generous: gray, white and the fluid between
+    labels: np.ndarray  #: aseg numbers
+    white: float  #: brightness of white matter
+    gray: float  #: brightness of cortex
+
+
+def segment_t1(volume, affine, tpm_path, atlas, atlas_affine, device, verbose=False) -> Tissue:
+    """Even the brightness, find the brain, and carry the atlas's labels over."""
+    import torch
+
+    from fastfuncstuff.processing.presurf import segment_image
+    from fastfuncstuff.processing.segment import cast_template_to_input, load_tpm
+
+    vol = torch.as_tensor(np.array(volume, np.float32).transpose(2, 1, 0), device=device)
+    aff = torch.as_tensor(np.asarray(affine), dtype=torch.float64).to(device)
+    prior, tpm_affine, low, high, _ = load_tpm(
+        str(tpm_path), add_background="no", device=device, verbose=False
+    )
+    fit, out = segment_image(vol, aff, prior, tpm_affine, low, high, device=device, verbose=verbose)
+    tissue = out["posteriors"][:3].cpu().numpy().transpose(0, 3, 2, 1)
+    image = out["corrected"].cpu().numpy().transpose(2, 1, 0).astype(np.float32)
+    del out
+
+    atlas = np.asarray(atlas).astype(np.int32)
+    atlas = np.where(np.isin(atlas, CALLOSUM), CALLOSUM[0], atlas)
+    at_affine = torch.as_tensor(np.asarray(atlas_affine), dtype=torch.float64).to(device)
+    best = labels = None
+    # One label at a time: the highest smoothly sampled share wins, so borders stay smooth.
+    for i in np.unique(atlas):
+        one = torch.as_tensor((atlas == i).transpose(2, 1, 0).astype(np.float32), device=device)
+        share = cast_template_to_input(
+            one, at_affine, tpm_affine, fit, tuple(vol.shape), device=device
+        )
+        if best is None or labels is None:
+            best, labels = share, torch.full_like(share, int(i), dtype=torch.int32)
+        else:
+            more = share > best
+            best[more] = share[more]
+            labels[more] = int(i)
+    assert labels is not None
+    return measure_tissue(image, tissue, labels.cpu().numpy().transpose(2, 1, 0))
+
+
+def measure_tissue(image: np.ndarray, tissue: np.ndarray, labels: np.ndarray) -> Tissue:
+    """``tissue`` holds the shares of gray, white and fluid, ``(3, i, j, k)``."""
+    sure_white = (tissue[1] > 0.9) & np.isin(labels, list(WHITE_LABEL.values()))
+    sure_gray = (tissue[0] > 0.9) & np.isin(labels, list(CORTEX_LABEL.values()))
+    if min(sure_white.sum(), sure_gray.sum()) < 1000:
+        raise ValueError("hardly any gray or white matter found; is this a whole-brain T1?")
+    white, gray = float(np.median(image[sure_white])), float(np.median(image[sure_gray]))
+    if not white > gray:
+        raise ValueError("white matter is no brighter than gray; is this T1-weighted?")
+    return Tissue(image, tissue.sum(0) > 0.3, labels, white, gray)
+
+
+def white_solid(tissue: Tissue, hemi: str, voxel_mm, deep_mm: float = 2.5) -> np.ndarray:
+    """A field above 0.5 inside the white surface of one hemisphere, without cavities.
+
+    ``deep_mm``: whatever lies this far from cortex and everything outside the cerebrum
+    counts as inside, which closes ventricles the atlas does not quite cover.
+    """
+    lab = tissue.labels
+    both = SIDES["lh"] + SIDES["rh"]
+    known = np.isin(lab, both + NOT_CEREBRUM)
+    at = ndi.distance_transform_edt(
+        ~known, sampling=voxel_mm, return_distances=False, return_indices=True
+    )
+    side = np.isin(lab[tuple(at)], SIDES[hemi])
+    middle = np.isin(lab, (CALLOSUM[0], THIRD_VENTRICLE))
+    inside = (WHITE_LABEL[hemi], *FILLED[hemi])
+    outside = (side & ~np.isin(lab, inside) & ~middle) | (~side & ~middle)
+    fill = np.isin(lab, (*FILLED[hemi], CALLOSUM[0]))
+    fill |= ndi.distance_transform_edt(~outside, sampling=voxel_mm) > deep_mm
+
+    level = (tissue.image - tissue.gray) / (tissue.white - tissue.gray)
+    field = np.where(tissue.brain, np.clip(level, 0, 1), 0).astype(np.float32)
+    field[fill] = 1
+    field[~side] = 0
+    solid = field > 0.5
+    pieces, _ = ndi.label(solid)
+    count = np.bincount(pieces[solid]) if solid.any() else np.zeros(1)
+    if count.max() < 1000:
+        raise ValueError(f"no white matter found in {hemi}")
+    largest = pieces == count.argmax()
+    field[solid & ~largest] = 0
+    field[ndi.binary_fill_holes(largest) & ~largest] = 1
+    # A value on the level itself puts several mesh vertices on one point.
+    return np.where(field > 0.5, np.maximum(field, 0.52), np.minimum(field, 0.48))
+
+
+def mesh_of(field: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The closed surface of ``field`` > 0.5 in voxel indices, triangles facing out.
+
+    Marching cubes at times joins two sheets along one edge, which then has four
+    triangles. The cell around such an edge is filled and the surface taken again.
+    """
+    from skimage.measure import marching_cubes
+
+    field = np.pad(field, 1).astype(np.float32)
+    for _ in range(50):
+        v, f, _, _ = marching_cubes(field, 0.5)
+        f = f.astype(np.int64)
+        e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+        key, times = np.unique(e[:, 0] * len(v) + e[:, 1], return_counts=True)
+        bad = key[times != 2]
+        if not len(bad):
+            break
+        cell = np.floor((v[bad // len(v)] + v[bad % len(v)]) / 2).astype(np.int64)
+        for corner in np.ndindex(2, 2, 2):
+            i = tuple((cell + corner).T)
+            field[i] = np.maximum(field[i], 0.52)
+    else:
+        raise RuntimeError("could not make a closed first mesh")
+    ones = np.ones(len(e), np.int8)
+    piece = connected_components(coo_matrix((ones, (e[:, 0], e[:, 1])), (len(v), len(v))))[1]
+    keep = piece == np.bincount(piece).argmax()
+    index = np.cumsum(keep) - 1
+    f = index[f[keep[f[:, 0]]]]
+    v = v[keep].astype(np.float64) - 1
+    a, b, c = v[f].transpose(1, 0, 2)
+    if np.einsum("ij,ij->i", a, np.cross(b, c)).sum() < 0:
+        f = f[:, ::-1].copy()
+    return v, f
+
+
+def first_mesh(
+    tissue: Tissue, hemi: str, to_mesh: np.ndarray, voxel_mm
+) -> tuple[np.ndarray, np.ndarray]:
+    """White matter of one hemisphere as a closed mesh, handles and all.
+
+    ``to_mesh``: 4x4 from voxel indices to mesh coordinates.
+    """
+    where = np.nonzero(tissue.brain)
+    # Distances over the empty part of the field of view would take most of the time.
+    lo = [max(int(w.min()) - 3, 0) for w in where]
+    box = tuple(slice(a, int(w.max()) + 4) for a, w in zip(lo, where, strict=True))
+    part = Tissue(
+        tissue.image[box], tissue.brain[box], tissue.labels[box], tissue.white, tissue.gray
+    )
+    v, f = mesh_of(white_solid(part, hemi, voxel_mm))
+    v = (v + lo) @ to_mesh[:3, :3].T + to_mesh[:3, 3]
+    if np.linalg.det(to_mesh[:3, :3]) < 0:
+        f = f[:, ::-1].copy()
+    return v, f

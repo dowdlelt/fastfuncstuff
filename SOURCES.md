@@ -68,6 +68,19 @@ program for this step was read. It uses the segmentation file (aseg) only as lab
 | Goal of a sphere with little metric distortion | Fischl, Sereno & Dale 1999; its method (project, then undo folds) is not used |
 | Triangle size as seen from the centre, direction into a hole, step of 1.7 with halving, passes per level | own choice; step and passes compared on one hemisphere and a ball |
 
+## From a T1 to the first mesh
+
+`fastfuncstuff/surface/firstmesh.py`, `recon.py` and `cli/surffast.py`.
+
+| Part | Source |
+|---|---|
+| Even brightness, brain and tissue maps, warp to template space | `processing/segment.py`, already in this repository; needs SPM's `TPM.nii` from the user |
+| Deep structures and sides from a labelled average brain | `cvs_avg35_inMNI152/mri/aseg.mgz` of the user's FreeSurfer, read in place, not copied into this repository |
+| White matter where brightness is over half way from gray to white | own choice; compared with the tissue maps on the left side of two people: 0.5-1.3% of FreeSurfer's white missed by over 2 mm, against 3.2-6.3% |
+| Filling what lies over 2.5 mm from cortex and everything outside the cerebrum | own choice, first value tried |
+| Surface of the solid | Marching cubes, `skimage`; filling the cell where two sheets share an edge is our own |
+| File formats and the axis order (left, inferior, anterior) | nibabel's code and documentation, and FreeSurfer's output files |
+
 ## Inflation, sulcal depth, curvature, first turn
 
 `fastfuncstuff/surface/folding.py`.
