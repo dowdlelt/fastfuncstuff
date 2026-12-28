@@ -68,6 +68,9 @@ def _thin(faces, lengths, vf, count, alive, start_n, log_v, log_f, log_old, log_
     """Take vertices out, level by level, until four are left or nothing can go.
 
     Every level's vertices have no neighbour in common use: once one goes, its ring stays.
+    Those with the least surface around them go first, and few at a time towards the end:
+    the last vertices must lie far apart. Left to chance they can end up together on one
+    speck, which then takes a large share of the sphere for good.
     """
     n_v = len(count)
     ring, fan = np.empty(_RING, np.int64), np.empty(_RING, np.int64)
@@ -77,11 +80,21 @@ def _thin(faces, lengths, vf, count, alive, start_n, log_v, log_f, log_old, log_
     while left > 4 and levels < len(ends):
         before = done
         locked[:] = False
+        ids = np.nonzero(alive)[0]
+        few = left < 1000
+        around = np.empty(len(ids))
+        for i in range(len(ids)):
+            around[i] = 0.0
+            for j in range(count[ids[i]]):
+                around[i] += _measure(lengths, vf[ids[i], j])
+        order = ids[np.argsort(around)]
         for most in (4, 6, _RING):
+            if few and most < _RING:
+                continue
             if most == _RING and done - before > 0.1 * left:
                 break
-            for v in range(n_v):
-                if left <= 4:
+            for v in order:
+                if left <= 4 or (few and done - before > 0.1 * left):
                     break
                 if not alive[v] or locked[v] or count[v] > most:
                     continue

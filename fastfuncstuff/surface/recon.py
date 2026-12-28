@@ -22,6 +22,11 @@ Log = Callable[[str], None]
 #: median thickness fell from 2.34 to 2.14 mm (FreeSurfer 2.37).
 EDGE_MM = 0.87
 
+#: Mean squared difference of the folds from fsaverage's after alignment, in SDs squared.
+#: 0.57-0.69 where the alignment worked, 0.96-1.02 where it had failed; folded triangles
+#: do not tell the two apart.
+POOR_MATCH = 0.85
+
 
 class Steps:
     """Logs the seconds each step took."""
@@ -250,11 +255,13 @@ def finish_side(folder: Path, hemi: str, device, fsaverage: Path | None, log: Lo
     side.save("sphere", sphere.vertices, f)
     step("sphere", f"{sphere.folded} folded triangles")
     if fsaverage is not None:
-        registered, folded = onto_fsaverage(
+        registered, folded, mismatch = onto_fsaverage(
             white, pial, f, sphere.vertices, depth, bend, cortex, fsaverage, hemi, device
         )
         side.save("sphere.reg", registered, f)
-        step("alignment to fsaverage", f"{folded} folded triangles")
+        step("alignment to fsaverage", f"mismatch {mismatch:.2f}, {folded} folded triangles")
+        if mismatch > POOR_MATCH:
+            log(f"warning: {hemi} folds match fsaverage's poorly; check its region labels")
         maps = [nfs.read_morph_data(side.path(n)) for n in ("area", "volume", "thickness")]
         write_regions(folder, hemi, registered, cortex, maps, fsaverage)
         step("region labels and tables")
@@ -287,8 +294,8 @@ def write_regions(folder: Path, hemi: str, sphere, cortex, maps, fsaverage: Path
 
 def onto_fsaverage(
     white, pial, faces, sphere, depth, bend, cortex, fsaverage: Path, hemi: str, device
-) -> tuple[np.ndarray, int]:
-    """The sphere turned and warped onto fsaverage's, and how many triangles stay folded."""
+) -> tuple[np.ndarray, int, float]:
+    """The sphere warped onto fsaverage's, triangles still folded, and the folds' mismatch."""
     import nibabel.freesurfer as nfs
 
     from fastfuncstuff.surface import spherewarp
@@ -329,4 +336,4 @@ def onto_fsaverage(
     warp = spherewarp.register(template, moving, rotation_search=True, device=device, verbose=False)
     out = spherewarp.apply_to_points(warp, start, "inverse")
     # The warp lives on a grid coarser than a sub-millimetre mesh, and folds a few triangles.
-    return unfold(100 * out, faces)
+    return *unfold(100 * out, faces), float(warp.history[-1]["data_after"])

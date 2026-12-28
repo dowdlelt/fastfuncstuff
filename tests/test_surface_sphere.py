@@ -62,7 +62,8 @@ def test_a_ball_keeps_its_shape():
     few = np.median(edge_ratio(v, to_sphere(v, f).vertices, f))
     many = np.median(edge_ratio(v, to_sphere(v, f, sweeps=40).vertices, f))
     assert many < 0.03
-    assert many < few < 0.15
+    # 0.17; brains gain more from thinning the smallest patches first than a ball loses.
+    assert many < few < 0.2
 
 
 def test_order_of_vertices_does_not_matter_much():
@@ -78,6 +79,41 @@ def test_order_of_vertices_does_not_matter_much():
 def test_handles_are_refused():
     with pytest.raises(ValueError, match="handles"):
         to_sphere(*mesh(TORUS))
+
+
+@pytest.mark.parametrize("crowding", [1, 5])
+def test_the_last_four_vertices_lie_far_apart(crowding):
+    # Together on one speck they gave it a fifth of the sphere for good, and region labels
+    # on that brain fell from 92 to 56%. Thinned in file order: 38-47 degrees here.
+    from fastfuncstuff.surface import sphere
+    from fastfuncstuff.surface.icosphere import icosphere
+
+    ico = icosphere(5)
+    v = ico.vertices[: ico.n_vertices(5)].astype(float)
+    f = np.asarray(ico.faces[5]).astype(np.int64).copy()
+    pole = v[0]
+    side = v - (v @ pole)[:, None] * pole
+    side /= np.maximum(np.linalg.norm(side, axis=1, keepdims=True), 1e-12)
+    angle = np.pi * (np.arccos(np.clip(v @ pole, -1, 1)) / np.pi) ** crowding
+    v = np.cos(angle)[:, None] * pole + np.sin(angle)[:, None] * side
+    t = v[f]
+    lengths = np.stack(
+        [np.linalg.norm(t[:, (k + 1) % 3] - t[:, (k + 2) % 3], axis=1) for k in range(3)], 1
+    )
+    vf, count, _ = sphere._tables(f, len(v))
+    alive, n, r = count > 0, len(v), sphere._RING
+    ends = np.zeros(400, np.int64)
+    logs = (
+        np.empty((n, 3), np.int64),
+        np.empty((n, r), np.int64),
+        np.empty((n, r, 3), np.int64),
+        np.empty((n, r, 3)),
+    )
+    sphere._thin(f, lengths, vf, count, alive, n, *logs, ends)
+    last = v[alive]
+    assert len(last) == 4
+    apart = np.degrees(np.arccos(np.clip(last @ last.T, -1, 1)))
+    assert apart[np.triu_indices(4, 1)].min() > 60
 
 
 def test_unfold_repairs_folds_and_leaves_the_rest():

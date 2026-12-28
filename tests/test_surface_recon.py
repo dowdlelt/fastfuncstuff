@@ -15,6 +15,8 @@ from fastfuncstuff.surface.firstmesh import (
     measure_tissue,
     mesh_of,
     white_solid,
+    whiteness,
+    whole_ventricles,
 )
 from fastfuncstuff.surface.handles import edge_table, euler_number
 from fastfuncstuff.surface.recon import as_stored, geometry
@@ -89,6 +91,29 @@ def test_dark_white_matter_label_becomes_cortex_but_not_beside_a_ventricle():
     assert (out[tissue.labels == 3] == 3).all()
     near = ball((52, 30, 25), 5) & (tissue.labels == 2)  # dark rim of the ventricle
     assert near.any() and (out[near] == 2).all()
+
+
+def test_ventricle_grows_into_its_horn_but_not_into_a_sulcus():
+    tissue = two_sides()
+    horn = (abs(J - 30) < 2) & (abs(K - 25) < 2) & (I >= 52) & (I < 61)
+    sulcus = (abs(J - 30) < 2) & (abs(K - 25) < 2) & (I >= 61)
+    tissue.image[horn | sulcus] = 20  # they touch: only what encloses them differs
+    level = (tissue.image - 70) / 40
+    labels = tissue.labels.copy()
+    labels[(I > 60) & (labels == 2)] = 3
+    out = whole_ventricles(level, labels, tissue.brain, (1.0, 1.0, 1.0))
+    assert (out[horn & (I < 58)] == 4).all()
+    assert not np.isin(out[sulcus & (I > 64)], (4, 43)).any()
+
+
+def test_a_faint_thin_blade_is_white_and_plain_cortex_is_not():
+    tissue = two_sides()
+    blade = (abs(J - 30) < 1) & (I > 66) & (I < 69) & (abs(K - 25) < 5)
+    tissue.brain[:] = True
+    tissue.image[blade] = 70 + 0.45 * 40
+    fixed, near = (whiteness(tissue, (1.0, 1.0, 1.0), x) for x in (1.0, 0.8))
+    assert fixed[blade].max() < 0.5 < near[blade].min()
+    assert near[(tissue.labels == 3) & (tissue.image == 70)].max() < 0.1
 
 
 def test_mesh_is_closed_where_two_voxels_touch_along_an_edge():

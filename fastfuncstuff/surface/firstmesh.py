@@ -27,6 +27,9 @@ FILLED = {
     "lh": (4, 5, 10, 11, 12, 13, 26, 28, 31),
     "rh": (43, 44, 49, 50, 51, 52, 58, 60, 63),
 }
+VENTRICLES = (4, 5, 43, 44)
+CHOROID = (31, 63)
+MEDIAL_TEMPORAL = (17, 18, 53, 54)  # hippocampus and amygdala
 CALLOSUM = (251, 252, 253, 254, 255)
 THIRD_VENTRICLE = 14
 NOT_CEREBRUM = (7, 8, 15, 16, 46, 47)  # cerebellum, fourth ventricle, brainstem
@@ -50,9 +53,12 @@ def segment_t1(volume, affine, tpm_path, atlas, atlas_affine, device, verbose=Fa
 
     from fastfuncstuff.processing.presurf import segment_image
     from fastfuncstuff.processing.segment import cast_template_to_input, load_tpm
+    from fastfuncstuff.utils import linalg_device
+
+    device = linalg_device(device)  # float64 throughout, which Metal does not have
 
     vol = torch.as_tensor(np.array(volume, np.float32).transpose(2, 1, 0), device=device)
-    aff = torch.as_tensor(np.asarray(affine), dtype=torch.float64).to(device)
+    aff = torch.as_tensor(np.asarray(affine), dtype=torch.float64, device=device)
     prior, tpm_affine, low, high, _ = load_tpm(
         str(tpm_path), add_background="no", device=device, verbose=False
     )
@@ -63,7 +69,7 @@ def segment_t1(volume, affine, tpm_path, atlas, atlas_affine, device, verbose=Fa
 
     atlas = np.asarray(atlas).astype(np.int32)
     atlas = np.where(np.isin(atlas, CALLOSUM), CALLOSUM[0], atlas)
-    at_affine = torch.as_tensor(np.asarray(atlas_affine), dtype=torch.float64).to(device)
+    at_affine = torch.as_tensor(np.asarray(atlas_affine), dtype=torch.float64, device=device)
     best = labels = None
     # One label at a time: the highest smoothly sampled share wins, so borders stay smooth.
     for i in np.unique(atlas):
@@ -93,6 +99,7 @@ def measure_tissue(image: np.ndarray, tissue: np.ndarray, labels: np.ndarray, vo
         raise ValueError("white matter is no brighter than gray; is this T1-weighted?")
     brain = tissue.sum(0) > 0.3
     level = np.where(brain, (image - gray) / (white - gray), 0)
+    labels = whole_ventricles(level, labels, brain, voxel_mm)
     labels = gray_by_brightness(level, labels, brain, voxel_mm)
     return Tissue(image, brain, labels, white, gray, arteries(level, tissue[1], voxel_mm))
 
@@ -115,6 +122,37 @@ def arteries(level: np.ndarray, white_share: np.ndarray, voxel_mm, reach_mm=1.5)
     return near & (white_share < 0.5)
 
 
+def whole_ventricles(
+    level: np.ndarray, labels: np.ndarray, brain: np.ndarray, voxel_mm
+) -> np.ndarray:
+    """The labels with the lateral ventricles grown to their full extent in this scan.
+
+    The average brain covers little more than half of them, and the white surface runs into
+    the horns it misses. They are followed through dark voxels from the part it does cover,
+    as long as white matter or deep structures, not cortex, enclose them.
+    """
+    size = np.asarray(voxel_mm, float)
+    known = np.isin(labels, VENTRICLES)
+    dark = level < -0.3
+    deep = np.isin(labels, (*FILLED["lh"], *FILLED["rh"], *MEDIAL_TEMPORAL, CALLOSUM[0]))
+
+    def around(x):
+        return ndi.gaussian_filter(x.astype(np.float32), 3 / size)
+
+    enclosed = around((level > 0.5) | deep) > 0.65 * around(~dark | deep)
+    barred = np.isin(labels, (0, *NOT_CEREBRUM, THIRD_VENTRICLE))
+    seed = known & dark
+    grown = ndi.binary_propagation(seed, mask=seed | (dark & enclosed & brain & ~barred))
+    # The rim, half fluid, unless it is called cortex or deep gray matter.
+    rim = np.isin(labels, (*WHITE_LABEL.values(), *CHOROID)) & (level < 0.5)
+    grown |= ndi.binary_dilation(grown) & rim
+    side = np.isin(labels, SIDES["lh"])
+    out = labels.copy()
+    new = grown & ~known
+    out[new & side], out[new & ~side] = VENTRICLES[0], VENTRICLES[2]
+    return out
+
+
 def gray_by_brightness(
     level: np.ndarray, labels: np.ndarray, brain: np.ndarray, voxel_mm, near_mm: float = 5.0
 ) -> np.ndarray:
@@ -131,8 +169,35 @@ def gray_by_brightness(
     return out
 
 
+def whiteness(tissue: Tissue, voxel_mm, faintest: float, reach_mm: float = 2.0) -> np.ndarray:
+    """Brightness from 0 in cortex to 1 in the white matter nearby.
+
+    A blade of white matter thinner than two voxels never reaches full brightness, so
+    halfway to the scan's white level cuts it short. Halfway to the brightest point within
+    ``reach_mm`` does not. That point counts as at least ``faintest``, or cortex far from
+    any white matter would be measured against itself.
+    """
+    level = (tissue.image - tissue.gray) / (tissue.white - tissue.gray)
+    level = np.where(tissue.brain, np.clip(level, 0, 1), 0).astype(np.float32)
+    if faintest >= 1:
+        return level
+    size = np.asarray(voxel_mm, float)
+    steps = [
+        np.arange(-n, n + 1) * v
+        for n, v in zip(np.ceil(reach_mm / size).astype(int), size, strict=True)
+    ]
+    ball = sum(g**2 for g in np.meshgrid(*steps, indexing="ij")) <= reach_mm**2
+    peak = ndi.maximum_filter(ndi.gaussian_filter(level, 0.5 / size), footprint=ball)
+    return np.minimum(level / np.clip(peak, faintest, 1), 1)
+
+
 def white_solid(
-    tissue: Tissue, hemi: str, voxel_mm, deep_mm: float = 2.5, near_mm: float = 5.0
+    tissue: Tissue,
+    hemi: str,
+    voxel_mm,
+    deep_mm: float = 2.5,
+    near_mm: float = 5.0,
+    faintest: float = 0.8,
 ) -> np.ndarray:
     """A field above 0.5 inside the white surface of one hemisphere, without cavities.
 
@@ -154,8 +219,7 @@ def white_solid(
     near = ndi.distance_transform_edt(~fill, sampling=voxel_mm) < near_mm
     fill |= near & (ndi.distance_transform_edt(~outside, sampling=voxel_mm) > deep_mm)
 
-    level = (tissue.image - tissue.gray) / (tissue.white - tissue.gray)
-    field = np.where(tissue.brain, np.clip(level, 0, 1), 0).astype(np.float32)
+    field = whiteness(tissue, voxel_mm, faintest)
     field[tissue.vessels] = 0
     field[fill] = 1
     field[~side] = 0
