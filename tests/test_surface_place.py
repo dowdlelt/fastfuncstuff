@@ -221,6 +221,37 @@ def test_a_short_second_look_does_not_undo_the_first(start, shelf_end, steps):
     assert abs(np.median(np.linalg.norm(out, axis=1)[v[:, 0] > 7]) - 12.0) < 0.3
 
 
+def _layers(*steps):
+    """A ball of white matter whose brightness falls by ``drop`` at each radius ``at``."""
+    tkr = np.eye(4)
+    tkr[:3, 3] = -23.5
+    r = np.linalg.norm(np.stack(np.indices((48,) * 3)) - 23.5, axis=0)
+    image = 110 - sum(drop * np.clip(r - at + 0.5, 0, 1) for at, drop in steps)
+    return image.astype(np.float32), tkr
+
+
+def test_white_moves_in_where_it_leaves_no_room_for_gray():
+    """Beyond a narrow shelf, 0.7 mm from the dark, only the missing room gives it away."""
+    image, tkr = _layers((12.0, 18), (13.2, 22), (13.9, 50))
+    v, f = _sphere(13.2)
+    v = v.astype(np.float32).astype(np.float64)
+    hold = v[:, 0] < -5
+    x = place_surface(v, f, image, tkr, STATS, WHITE, hold=hold, device=CPU)
+    np.testing.assert_array_equal(x[hold], v[hold])
+    radius = np.linalg.norm(x, axis=1)[v[:, 0] > 0]
+    assert abs(np.median(radius) - 12.0) < 0.25
+    unmended = place_surface(v, f, image, tkr, STATS, replace(WHITE, room=(0.0, 0.0)), device=CPU)
+    assert np.median(np.linalg.norm(unmended, axis=1)) > 12.6
+
+
+def test_truly_thin_cortex_keeps_its_white():
+    """It has little room too. The known cost is 0.2-0.3 mm, not the whole of the lack."""
+    image, tkr = _layers((12.0, 40), (13.0, 50))
+    v, f = _sphere(12.5)
+    x = place_surface(v, f, image, tkr, STATS, WHITE, device=CPU)
+    assert abs(np.median(np.linalg.norm(x, axis=1)) - 12.0) < 0.3
+
+
 def test_a_steady_slope_is_no_shelf():
     """Bright past the first drop, but with no second fall: the ordinary level holds."""
     image, tkr = _ball()

@@ -16,7 +16,7 @@ scan, so one weight serves every image.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -114,6 +114,7 @@ class PlaceParams:
     white_depth: float = 1.5  # mm inside the first guess where the white around is read
     gray_depth: float = 1.0  # mm outside it where the gray is read
     local_smooth: int = 30  # neighbour averagings of the two
+    room: tuple[float, float] = (1.2, 1.6)  # mm of gray outside the white: too little, enough
     pial_level: float = 1.4  # pial border: this many gray SDs below the gray mean
     rise: float = 0.35  # rise that marks the far bank of a sulcus, of the contrast
     fill: int = 20  # neighbour averagings that carry the distance to where none was found
@@ -430,6 +431,10 @@ def place_surface(
     """
     from fastfuncstuff.processing.numba_kernels import numba_threads
 
+    if params.kind == "white" and params.room[0] > 0:
+        plain = replace(params, room=(0.0, 0.0))
+        out = place_surface(vertices, faces, image, tkr, stats, plain, hold, device, log)
+        return _make_room(out, faces, image, tkr, stats, params, hold, device, log)
     device = device or torch.device("cpu")
     given = np.asarray(vertices, np.float64)
     may = np.ones(len(given), bool) if hold is None else ~np.asarray(hold, bool)
@@ -446,6 +451,46 @@ def place_surface(
         inner = None if white is None else white[near]
         moved = _place(given[near], sub, may[near], *args, inner)
         out[may] = moved[may[near]]
+    return out
+
+
+def _make_room(x, faces, image, tkr, stats, params, hold, device, log) -> np.ndarray:
+    """Move the white inwards where it leaves too little gray matter for cortex.
+
+    There it often stands on the far side of a shelf too narrow or too dark for
+    :func:`_shelf_level`. These places are placed again as if on a shelf, with the gray read
+    closer by, but a vertex goes in only until it has room enough: truly thin cortex looks
+    the same, and would be pulled in too far.
+    """
+    from scipy.ndimage import map_coordinates
+
+    from fastfuncstuff.surface.mesh import vertex_normals
+
+    mesh = MeshTopology.from_faces(faces, len(x))
+    n = vertex_normals(x, mesh)
+    inv = np.linalg.inv(tkr)
+    dark = stats.gray_mean - params.pial_level * stats.gray_std
+    room = np.full(len(x), 4.0)
+    for t in np.arange(4.0, -0.01, -_STEP):
+        p = (x + t * n) @ inv[:3, :3].T + inv[:3, 3]
+        room[map_coordinates(image, p.T, order=1) < dark] = t
+    room = average_with_neighbours(room[:, None], faces, 3)[:, 0]
+    may = np.ones(len(x), bool) if hold is None else ~np.asarray(hold, bool)
+    free = (room < params.room[0]) & may
+    if not free.any():
+        return x
+    adj = mesh.adjacency().tocsr()
+    for _ in range(3):
+        free |= (adj @ free.astype(np.float32)) > 0
+    free &= may
+    again = replace(params, room=(0.0, 0.0), shelf=(-9.0, -8.0), gray_depth=0.5, shelf_top=1.0)
+    step = place_surface(x, faces, image, tkr, stats, again, ~free, device) - x
+    inwards = -(step * n).sum(1)
+    lack = np.maximum(params.room[1] - room, 0)
+    step *= np.where(inwards > lack, lack / np.maximum(inwards, 1e-6), 1.0)[:, None]
+    out, _ = CrossingGuard(faces, free).move(x, step)
+    if log is not None:
+        log(f"too little gray matter outside: {int(free.sum())} vertices placed again")
     return out
 
 
