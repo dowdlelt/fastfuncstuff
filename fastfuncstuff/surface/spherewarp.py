@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from fastfuncstuff import policy_linalg as plinalg
+from fastfuncstuff.utils import cpu_if_mps
 
 from .icosphere import Icosphere, icosphere, mean_spacing_mm
 
@@ -241,6 +242,8 @@ def _smooth(level: int, data: np.ndarray, fwhm: float, mask: np.ndarray | None, 
 
     if fwhm <= 0:
         return np.asarray(data, np.float64).copy()
+    if device is not None:
+        device = cpu_if_mps(device, "sparse_csr_mm")
     ico = icosphere(level)
     v = ico.vertices[: ico.n_vertices(level)] * 100.0
     f = ico.faces[level]

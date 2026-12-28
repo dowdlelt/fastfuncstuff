@@ -45,7 +45,7 @@ class Tissue:
     labels: np.ndarray  #: aseg numbers
     white: float  #: brightness of white matter
     gray: float  #: brightness of cortex
-    vessels: np.ndarray  #: bool, bright arteries, never white matter
+    vessels: np.ndarray  #: bool, vessels and what lies beside fluid, never white matter
 
 
 def segment_t1(volume, affine, tpm_path, atlas, atlas_affine, device, verbose=False) -> Tissue:
@@ -89,34 +89,69 @@ def segment_t1(volume, affine, tpm_path, atlas, atlas_affine, device, verbose=Fa
     return measure_tissue(image, tissue, labels.cpu().numpy().transpose(2, 1, 0), size)
 
 
-def evened(image: np.ndarray, sure: np.ndarray, voxel_mm, reach_mm: float = 10.0) -> np.ndarray:
-    """``image`` with slow changes of brightness over the white matter ``sure`` divided out.
+def _slow_gain(shares, voxel_mm, reach_mm: float) -> np.ndarray:
+    """Local mean of the first of ``shares`` over the second, both summed voxel by voxel.
 
-    One cutoff serves the whole hemisphere, so shading the segmentation leaves behind moves
-    the first mesh, and placement cannot come back from more than about a millimetre.
+    A Gaussian of SD ``reach_mm``; 1 where there is nothing to go by.
     """
     size = np.asarray(voxel_mm, float)
-    step = np.maximum(np.round(3 / size), 1).astype(int)
-    pad = [(0, -n % k) for n, k in zip(image.shape, step, strict=True)]
+    step = np.maximum(np.round(reach_mm / 3 / size), 1).astype(int)
+    shape = shares[0].shape
 
     def blocks(x):
-        x = np.pad(x.astype(np.float32), pad)
+        x = np.pad(x.astype(np.float32), [(0, -n % k) for n, k in zip(shape, step, strict=True)])
         a, b, c = np.array(x.shape) // step
         x = x.reshape(a, step[0], b, step[1], c, step[2]).sum((1, 3, 5))
         return ndi.gaussian_filter(x, reach_mm / (step * size))
 
-    white = float(np.median(image[sure]))
-    count, total = blocks(sure), blocks(np.where(sure, image, 0))
-    little = 1e-4 * count.max()  # far from white matter nothing changes
-    gain = (total + little * white) / ((count + little) * white)
-    for axis, (n, k) in enumerate(zip(image.shape, step, strict=True)):
+    total, count = blocks(shares[0]), blocks(shares[1])
+    little = 1e-4 * count.max()
+    gain = (total + little) / (count + little)
+    for axis, (n, k) in enumerate(zip(shape, step, strict=True)):
         last = gain.shape[axis] - 1
         at = np.clip((np.arange(n) + 0.5) / k - 0.5, 0, last)
         low = at.astype(int)
         part = (at - low).astype(np.float32).reshape([-1 if i == axis else 1 for i in range(3)])
         high = np.minimum(low + 1, last)
         gain = gain.take(low, axis) * (1 - part) + gain.take(high, axis) * part
-    return (image / gain).astype(np.float32)
+    return gain
+
+
+def evened(
+    image: np.ndarray, sure_white: np.ndarray, sure_gray: np.ndarray, voxel_mm
+) -> np.ndarray:
+    """``image`` with slow changes of brightness divided out.
+
+    One cutoff serves the whole hemisphere, so shading the segmentation leaves behind moves
+    the first mesh, and placement cannot come back from more than about a millimetre. First
+    along deep white matter over 10 mm. Then over 6 mm with cortex as well: near a surface
+    coil brightness rises steeply in the outer 10 mm, where hardly any white matter is
+    sure. Cortex counts a fifth, as its own brightness differs between regions.
+    """
+    deep = ndi.binary_erosion(sure_white)
+    out = image / _slow_gain(
+        (np.where(deep, image / np.median(image[deep]), 0), deep), voxel_mm, 10
+    )
+    for _ in range(2):
+        white, gray = float(np.median(out[sure_white])), float(np.median(out[sure_gray]))
+        contrast = white - gray
+        w = sure_white & (np.abs(out - white) < contrast)
+        g = 0.2 * (sure_gray & (np.abs(out - gray) < 0.75 * contrast))
+        gain = _slow_gain((w * out / white + g * out / gray, w + g), voxel_mm, 6) - 1
+        # A few percent is cortex differing from cortex, not shading.
+        out = out / (1 + np.sign(gain) * np.maximum(np.abs(gain) - 0.03, 0))
+    return out.astype(np.float32)
+
+
+def beside_fluid(level: np.ndarray, labels: np.ndarray, brain: np.ndarray, voxel_mm) -> np.ndarray:
+    """Voxels too close to dark fluid to be white matter: vessels in the sulci.
+
+    Cortex, some 2 mm of it, always lies between the two, except around the deep structures.
+    """
+    deep = np.isin(labels, (*FILLED["lh"], *FILLED["rh"], *MEDIAL_TEMPORAL, CALLOSUM[0]))
+    fluid = ~brain | (level < -0.7)
+    near = ndi.distance_transform_edt(~fluid, sampling=voxel_mm) <= 1.5
+    return near & (ndi.distance_transform_edt(~deep, sampling=voxel_mm) > 5)
 
 
 def measure_tissue(image: np.ndarray, tissue: np.ndarray, labels: np.ndarray, voxel_mm) -> Tissue:
@@ -125,15 +160,16 @@ def measure_tissue(image: np.ndarray, tissue: np.ndarray, labels: np.ndarray, vo
     sure_gray = (tissue[0] > 0.9) & np.isin(labels, list(CORTEX_LABEL.values()))
     if min(sure_white.sum(), sure_gray.sum()) < 1000:
         raise ValueError("hardly any gray or white matter found; is this a whole-brain T1?")
-    image = evened(image, ndi.binary_erosion(sure_white), voxel_mm)
-    white, gray = float(np.median(image[sure_white])), float(np.median(image[sure_gray]))
-    if not white > gray:
+    if not np.median(image[sure_white]) > np.median(image[sure_gray]):
         raise ValueError("white matter is no brighter than gray; is this T1-weighted?")
+    image = evened(image, sure_white, sure_gray, voxel_mm)
+    white, gray = float(np.median(image[sure_white])), float(np.median(image[sure_gray]))
     brain = tissue.sum(0) > 0.3
     level = np.where(brain, (image - gray) / (white - gray), 0)
     labels = whole_ventricles(level, labels, brain, voxel_mm)
     labels = gray_by_brightness(level, labels, brain, voxel_mm)
-    return Tissue(image, brain, labels, white, gray, arteries(level, tissue[1], voxel_mm))
+    vessels = arteries(level, tissue[1], voxel_mm) | beside_fluid(level, labels, brain, voxel_mm)
+    return Tissue(image, brain, labels, white, gray, vessels)
 
 
 def arteries(level: np.ndarray, white_share: np.ndarray, voxel_mm, reach_mm=1.5) -> np.ndarray:

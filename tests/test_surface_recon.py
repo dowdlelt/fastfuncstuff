@@ -10,6 +10,7 @@ from fastfuncstuff.cli import surffast
 from fastfuncstuff.io.freesurfer import tkr_to_scanner
 from fastfuncstuff.surface.firstmesh import (
     Tissue,
+    beside_fluid,
     evened,
     first_mesh,
     gray_by_brightness,
@@ -120,13 +121,23 @@ def test_a_faint_thin_blade_is_white_and_plain_cortex_is_not():
 def test_shading_is_evened_and_an_even_image_left_alone():
     tissue = two_sides()
     white = np.isin(tissue.labels, (2, 41)) & (tissue.image == 110)
+    gray = np.isin(tissue.labels, (3, 42))
+    even = evened(tissue.image, white, gray, (1.0, 1.0, 1.0))
+    np.testing.assert_allclose(even, tissue.image, rtol=1e-3)
     shaded = tissue.image * (1 + 0.2 * (I - 35) / 35)  # the sides differ by about a fifth
-    fixed = evened(shaded, white, (1.0, 1.0, 1.0))
-    assert np.std(shaded[white]) > 5
+    fixed = evened(shaded, white, gray, (1.0, 1.0, 1.0))
     assert np.std(fixed[white]) < 0.4 * np.std(shaded[white])
-    np.testing.assert_allclose(
-        evened(tissue.image, white, (1.0, 1.0, 1.0)), tissue.image, rtol=1e-3
-    )
+
+
+def test_a_vessel_beside_fluid_is_not_white_but_a_blade_under_cortex_is():
+    tissue = two_sides()
+    level = np.where(tissue.brain, (tissue.image - 70) / 40, -1.5)
+    vessel = (abs(J - 30) < 1) & (abs(K - 25) < 4) & (I == 66)
+    level[(abs(J - 30) < 3) & (abs(K - 25) < 6) & (I > 64)] = -1.5
+    level[vessel] = 0.8
+    out = beside_fluid(level, tissue.labels, tissue.brain, (1.0, 1.0, 1.0))
+    assert out[vessel].all()
+    assert not out[ball((52, 22, 25), 3)].any()  # white matter with its cortex
 
 
 def test_only_the_front_of_the_amygdala_is_inside():
