@@ -28,6 +28,7 @@ from fastfuncstuff.surface.place import (
     BorderStats,
     Round,
     average_with_neighbours,
+    even_white,
     held_near_subcortex,
     place_surface,
 )
@@ -506,3 +507,28 @@ def test_a_vessel_brighter_than_white_matter_does_not_draw_the_white_out():
     x = place_surface(v, f, image, tkr, STATS, WHITE, device=CPU)
     under = (np.hypot(x[:, 0], x[:, 1]) < 1.5) & (x[:, 2] > 0)
     assert np.linalg.norm(x[under], axis=1).max() < 12.3
+
+
+def test_shading_along_the_white_is_divided_out():
+    # Large against the 10 mm reach. Without noise the gray spread is near zero, and the rule
+    # that makes room for gray, which counts in it, would answer to the smallest shading.
+    image, tkr = _ball(36.0, 39.0, 96)
+    image = image + np.random.default_rng(0).normal(0, 5, image.shape)
+    v, f = _sphere(36.0)
+    # From 15% too dark on one side of the ball to 15% too bright on the other.
+    z = np.arange(image.shape[2]) + tkr[2, 3]
+    shaded = image * (1 + 0.15 * z / 36)
+
+    def error(img):
+        out = place_surface(v, f, img, tkr, BorderStats.measure(v, f, img, tkr), WHITE)
+        return np.percentile(abs(np.linalg.norm(out, axis=1) - 36), 90)
+
+    plain, before, after = error(image), error(shaded), error(even_white(v, f, shaded, tkr))
+    assert before > plain + 0.05
+    assert after < plain + 0.3 * (before - plain)
+
+
+def test_evening_leaves_an_even_image_alone():
+    image, tkr = _ball()
+    v, f = _sphere(12.0)
+    np.testing.assert_allclose(even_white(v, f, image, tkr), image, rtol=0.01)

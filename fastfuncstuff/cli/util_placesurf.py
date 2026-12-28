@@ -47,6 +47,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    "The pial and -patch need the file the white was placed with.")  # fmt: skip
     p.add_argument("-save_stats", metavar="DAT",
                    help="Write the tissue brightness used, for the pial's -stats.")  # fmt: skip
+    p.add_argument("-even_along", metavar="SURFACE",
+                   help="Divide slow changes of the white matter brightness along this first "
+                   "mesh (?h.orig) out of the image, for a scan with shading left in it. Give "
+                   "the same mesh for white, pial and -patch: -stats belong to the evened "
+                   "image, so take them from -save_stats, not from autodet.gw.stats.")  # fmt: skip
     p.add_argument("-out", required=True, help="Surface to write; never the input itself.")
     p.add_argument("-seg", help="aseg.presurf.mgz: hold vertices beside subcortical structures "
                    "still; for the pial also beside hippocampus and amygdala.")  # fmt: skip
@@ -78,6 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         SUBCORTICAL,
         WHITE,
         BorderStats,
+        even_white,
         held_near_subcortex,
         place_surface,
         smoothed_start,
@@ -140,11 +146,16 @@ def main(argv: list[str] | None = None) -> int:
     tkr = to_mesh @ np.asarray(image.affine)
     if args.stats:
         stats = BorderStats.read(args.stats)
-    else:
-        try:
+    try:
+        if args.even_along:
+            first = read_surface(args.even_along)
+            # Its own way to scanner space: it may come from another run than -in.
+            own = np.linalg.inv(tkr_to_scanner(first.volume_info)) @ np.asarray(image.affine)
+            data = even_white(first.vertices, first.faces, data, own)
+        if not args.stats:
             stats = BorderStats.measure(given, surf.faces, data, tkr)
-        except ValueError as err:
-            raise SystemExit(f"ffs_util_placesurf: {err}") from None
+    except ValueError as err:
+        raise SystemExit(f"ffs_util_placesurf: {err}") from None
     if args.save_stats:
         stats.write(args.save_stats)
     log = None if args.quiet else lambda m: print(f"  {m}", flush=True)
