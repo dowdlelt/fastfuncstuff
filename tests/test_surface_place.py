@@ -256,6 +256,17 @@ def test_pial_goes_out_to_the_dark_and_gives_the_thickness():
     assert surface_faults(x, f) == {"crossing": 0, "folded": 0}
 
 
+def test_an_uneven_white_does_not_jam_the_way_to_the_pial():
+    """Moving each vertex for itself left 38% of this one stuck in plain gray matter."""
+    image, tkr = _ball(white=12.0, pial=17.0)
+    v, f = _sphere(12.0)
+    ripple = average_with_neighbours(np.random.default_rng(0).normal(size=(len(v), 1)), f, 3)
+    white = v * (1 + 0.05 * ripple / ripple.std())
+    x = place_surface(white, f, image, tkr, STATS, PIAL, device=CPU, white=white)
+    assert (np.linalg.norm(x, axis=1) < 16.3).mean() < 0.02
+    assert not crossing_faces(x, f).any()
+
+
 def test_two_banks_with_no_dark_between_them_meet_halfway():
     """A sulcus too tight to see: all gray between two white blocks 5 mm apart."""
     v, f = _two_sheets(5.0)
@@ -309,6 +320,11 @@ def test_a_patch_moves_alone_and_as_it_would_in_the_whole_mesh():
 
     whole = _place(v, f, ~hold, image, tkr, STATS, WHITE, CPU, None)
     np.testing.assert_allclose(x, whole, atol=2e-5)
+    # A pial step is averaged over neighbours too, and must not reach past the held ones.
+    pial = place_surface(v, f, image, tkr, STATS, PIAL, hold=hold, device=CPU)
+    np.testing.assert_array_equal(pial[hold], v[hold])
+    whole = _place(v, f, ~hold, image, tkr, STATS, PIAL, CPU, None)
+    np.testing.assert_allclose(pial, whole, atol=2e-5)
 
 
 def test_vertices_beside_a_subcortical_structure_are_held():
