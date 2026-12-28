@@ -95,6 +95,7 @@ class PlaceParams:
     image: float = 0.3
     tangential: float = 0.8
     curvature: float = 0.1
+    bend_around: int = 4  # neighbour averagings of the bend that is left alone
     momentum: float = 0.3
     max_step: float = 0.3  # mm per iteration
     target_smooth: int = 2  # neighbour averagings of the distance to the border
@@ -483,7 +484,14 @@ def _make_room(x, faces, image, tkr, stats, params, hold, device, log) -> np.nda
     for _ in range(3):
         free |= (adj @ free.astype(np.float32)) > 0
     free &= may
-    again = replace(params, room=(0.0, 0.0), shelf=(-9.0, -8.0), gray_depth=0.5, shelf_top=1.0)
+    again = replace(
+        params,
+        rounds=tuple(replace(r, together=8) for r in params.rounds),
+        room=(0.0, 0.0),
+        shelf=(-9.0, -8.0),
+        gray_depth=0.5,
+        shelf_top=1.0,
+    )
     step = place_surface(x, faces, image, tkr, stats, again, ~free, device) - x
     inwards = -(step * n).sum(1)
     lack = np.maximum(params.room[1] - room, 0)
@@ -566,7 +574,12 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log, white=No
             pull = ((goal - x) * n).sum(1) * sure
             m = mesh.mean(x) - x
             along = m - (m * n).sum(1, keepdim=True) * n
-            f = params.image * pull + params.curvature * mesh.bend(x, n)
+            # A wiggle bends against its neighbours, a crown bends with them. Flattening the
+            # crown too held the white 0.2 mm inside its border there.
+            bend = around = mesh.bend(x, n)
+            for _ in range(params.bend_around):
+                around = mesh.mean(around)
+            f = params.image * pull + params.curvature * (bend - around)
             velocity = params.momentum * velocity + f[:, None] * n + params.tangential * along
             if white is not None:
                 lack = params.min_depth - ((x + velocity - base) * base_n).sum(1, keepdim=True)
