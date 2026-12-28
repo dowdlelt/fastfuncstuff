@@ -95,6 +95,12 @@ class PlaceParams:
     white_level: float = 0.55  # first guess of the white border: gray mean + this much contrast
     local_level: float = 0.5  # the border itself: this far from the gray around to the white
     level_range: tuple[float, float] = (0.45, 0.65)  # of the contrast; beyond, a misreading
+    # Where gray matter is bright, as fractions of the contrast:
+    drop: float = 0.25  # the first clear drop: this far below the brightest white inside
+    white_reach: float = 2.5  # mm inwards in which that white is looked for
+    shelf: tuple[float, float] = (0.4, 0.5)  # gray past the drop this bright: no shelf, a shelf
+    shelf_smooth: int = 10  # neighbour averagings of white, gray and whether it is a shelf
+    shelf_top: float = 0.8  # highest level of the border on a shelf
     white_depth: float = 1.5  # mm inside the first guess where the white around is read
     gray_depth: float = 1.0  # mm outside it where the gray is read
     local_smooth: int = 30  # neighbour averagings of the two
@@ -264,6 +270,46 @@ def _local_level(
     return torch.where(w > 1e-3, gray + params.local_level * (white - gray), level)
 
 
+def _spread(mesh: _Mesh, times: int, w: Tensor, *fields: Tensor) -> list[Tensor]:
+    """Weighted averages over the surface around each vertex."""
+    fields = [torch.where(w > 0, a, 0.0) * w for a in fields]
+    for _ in range(times):
+        w, *fields = (0.5 * (a + mesh.mean(a)) for a in (w, *fields))
+    return [a / w.clamp_min(1e-6) for a in fields]
+
+
+def _shelf_level(
+    mesh: _Mesh,
+    profile: Tensor,
+    t: Tensor,
+    level: Tensor,
+    params: PlaceParams,
+    stats: BorderStats,
+) -> Tensor:
+    """``level``, raised where bright gray matter makes a shelf outside the white.
+
+    In heavily myelinated cortex the brightness falls in two steps, white to bright gray and
+    only a millimetre or more later to the dark; the ordinary level lies on the shelf between
+    or on the second step. So the first clear drop is looked for from the white side, and
+    where the gray just past it is still bright, the border is halfway down that drop.
+    """
+    contrast = stats.white_mean - stats.gray_mean
+    s, found = _white_edge(profile, t, level)
+    inside = (t[None] <= s[:, None]) & (t[None] >= s[:, None] - params.white_reach)
+    top = torch.where(inside, profile, -torch.inf).max(1).values
+    (top,) = _spread(mesh, params.shelf_smooth, (found & torch.isfinite(top)).to(t.dtype), top)
+    s, found = _white_edge(profile, t, top - params.drop * contrast)
+    k = ((s + params.gray_depth - t[0]) / _STEP).round().long().clamp(0, len(t) - 1)
+    past = profile.gather(1, k[:, None])[:, 0]
+    low, high = params.shelf
+    bright = (past - stats.gray_mean) / contrast
+    is_shelf = ((bright - low) / (high - low)).clamp(0, 1)
+    past, is_shelf = _spread(mesh, params.shelf_smooth, found.to(t.dtype), past, is_shelf)
+    first = past + params.local_level * (top - past)
+    first = first.clamp(max=stats.gray_mean + params.shelf_top * contrast)
+    return level + is_shelf * (first - level).clamp_min(0)
+
+
 def _white_edge(profile: Tensor, t: Tensor, level: Tensor) -> tuple[Tensor, Tensor]:
     """Distance to the nearest place where the brightness falls through each ``level``."""
     level = level[:, None]
@@ -382,7 +428,8 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log, white=No
             level = torch.full_like(prof[:, 0], stats.gray_mean + params.white_level * contrast)
             level = _local_level(mesh, prof, t, level, params)
             low, high = (stats.gray_mean + part * contrast for part in params.level_range)
-            s, found = _white_edge(prof, t, level.clamp(low, high))
+            level = _shelf_level(mesh, prof, t, level.clamp(low, high), params, stats)
+            s, found = _white_edge(prof, t, level)
         else:
             level = stats.gray_mean - params.pial_level * stats.gray_std
             s, found = _pial_edge(prof, t, level, params.rise * contrast, params.flat * contrast)

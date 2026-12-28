@@ -173,6 +173,20 @@ def test_white_border_does_not_depend_on_how_bright_the_gray_is_there():
         assert abs(np.median(radius[side]) - 12.0) < 0.12
 
 
+def test_white_stops_at_the_first_drop_where_bright_gray_makes_a_shelf():
+    """White, 2 mm of bright gray, then darker gray, on one side: the border is the first."""
+    image, tkr = _ball()
+    r = np.linalg.norm(np.stack(np.indices(image.shape)) - 23.5, axis=0)
+    near = np.where(np.indices(image.shape)[0] > 23.5, 94.0, 70.0)
+    drops = [np.clip(r - at + 0.5, 0, 1) for at in (12.0, 14.0, 15.5)]
+    image = 110 - (110 - near) * drops[0] - (near - 70) * drops[1] - 50 * drops[2]
+    v, f = _sphere(11.5)
+    out = place_surface(v, f, image.astype(np.float32), tkr, STATS, WHITE, device=CPU)
+    radius = np.linalg.norm(out, axis=1)
+    for side in (v[:, 0] > 7, v[:, 0] < -7):
+        assert abs(np.median(radius[side]) - 12.0) < 0.12
+
+
 def test_pial_goes_out_to_the_dark_and_gives_the_thickness():
     image, tkr = _ball()
     v, f = _sphere(12.0)
