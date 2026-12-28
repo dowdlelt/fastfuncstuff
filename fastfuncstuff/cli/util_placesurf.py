@@ -43,15 +43,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("-image", required=True, help="T1-weighted brain, e.g. brain.finalsurfs.mgz.")
     p.add_argument("-stats", metavar="DAT",
                    help="Tissue brightness, autodet.gw.stats.?h.dat or a -save_stats file. "
-                   "Default for white: measured beside the start mesh, on any brightness scale. "
-                   "The pial and -patch need the file the white was placed with.")  # fmt: skip
+                   "Default: measured, on any brightness scale, for white beside the start mesh "
+                   "and for the pial beside the white surface. -patch needs the file its "
+                   "surface was placed with.")  # fmt: skip
     p.add_argument("-save_stats", metavar="DAT",
-                   help="Write the tissue brightness used, for the pial's -stats.")  # fmt: skip
+                   help="Write the tissue brightness used, for a later -patch.")  # fmt: skip
     p.add_argument("-even_along", metavar="SURFACE",
                    help="Divide slow changes of the white matter brightness along this first "
                    "mesh (?h.orig) out of the image, for a scan with shading left in it. Give "
-                   "the same mesh for white, pial and -patch: -stats belong to the evened "
-                   "image, so take them from -save_stats, not from autodet.gw.stats.")  # fmt: skip
+                   "the same mesh for white, pial and -patch. -stats then belong to the "
+                   "evened image: leave them out, or give a -save_stats file made with it.")  # fmt: skip
     p.add_argument("-out", required=True, help="Surface to write; never the input itself.")
     p.add_argument("-seg", help="aseg.presurf.mgz: hold vertices beside subcortical structures "
                    "still; for the pial also beside hippocampus and amygdala.")  # fmt: skip
@@ -89,10 +90,10 @@ def main(argv: list[str] | None = None) -> int:
         smoothed_start,
     )
 
-    if not args.stats and (args.surf == "pial" or args.patch):
+    if not args.stats and args.patch:
         raise SystemExit(
-            "ffs_util_placesurf: give -stats. The brightness is measured beside the first mesh "
-            "only; use -save_stats when placing the white, then -stats here"
+            "ffs_util_placesurf: -patch needs -stats, the -save_stats file of the surface it "
+            "repairs; measured anew, the patch would not fit the rest"
         )
     start = time.perf_counter()
     device = setup_device(args.device)
@@ -153,7 +154,10 @@ def main(argv: list[str] | None = None) -> int:
             own = np.linalg.inv(tkr_to_scanner(first.volume_info)) @ np.asarray(image.affine)
             data = even_white(first.vertices, first.faces, data, own)
         if not args.stats:
-            stats = BorderStats.measure(given, surf.faces, data, tkr)
+            if white is None:
+                stats = BorderStats.measure(given, surf.faces, data, tkr)
+            else:
+                stats = BorderStats.measure_for_pial(white, surf.faces, data, tkr)
     except ValueError as err:
         raise SystemExit(f"ffs_util_placesurf: {err}") from None
     if args.save_stats:
