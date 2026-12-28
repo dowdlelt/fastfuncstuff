@@ -100,7 +100,11 @@ class PlaceParams:
     drop: float = 0.25  # the first clear drop: this far below the brightest white inside
     white_reach: float = 4.0  # mm inwards of the first guess in which that white is looked for
     shelf: tuple[float, float] = (0.4, 0.5)  # gray past the drop this bright: no shelf, a shelf
-    shelf_smooth: int = 10  # neighbour averagings of white, gray and whether it is a shelf
+    shelf_smooth: int = 10  # neighbour averagings of the white and the gray there
+    second_fall: tuple[float, float] = (0.15, 0.3)  # steeper than the first: no shelf, a shelf
+    shelf_vote: int = 3  # neighbour averagings of whether it is a shelf
+    shelf_width: float = 3.0  # mm past the first drop within which the second fall begins
+    see_out: float = 4.5  # mm outwards the brightness is read at least, to see the second fall
     shelf_top: float = 0.8  # highest level of the border on a shelf
     white_depth: float = 1.5  # mm inside the first guess where the white around is read
     gray_depth: float = 1.0  # mm outside it where the gray is read
@@ -249,7 +253,12 @@ def held_near_subcortex(
 
 
 def _local_level(
-    mesh: _Mesh, profile: Tensor, t: Tensor, level: Tensor, params: PlaceParams, reach: float
+    mesh: _Mesh,
+    profile: Tensor,
+    t: Tensor,
+    level: Tensor,
+    params: PlaceParams,
+    reach: tuple[float, float],
 ) -> Tensor:
     """The white border's brightness from the white and gray matter around each vertex.
 
@@ -286,37 +295,56 @@ def _shelf_level(
     level: Tensor,
     params: PlaceParams,
     stats: BorderStats,
-    reach: float,
+    reach: tuple[float, float],
 ) -> Tensor:
     """``level``, raised where bright gray matter makes a shelf outside the white.
 
     In heavily myelinated cortex the brightness falls in two steps, white to bright gray and
     only a millimetre or more later to the dark; the ordinary level lies on the shelf between
     or on the second step. So the first clear drop is looked for from the white side, and
-    where the gray just past it is still bright, the border is halfway down that drop.
+    where the gray just past it is still bright and then falls more steeply, the border is
+    halfway down that drop.
     """
     contrast = stats.white_mean - stats.gray_mean
-    s, found = _white_edge(profile, t, level, reach)
+    # Without a crossing in reach, as once a vertex has left the far end of a shelf, s is 0
+    # and the white is read from where the vertex stands.
+    s, _ = _white_edge(profile, t, level, reach)
     inside = (t[None] <= s[:, None]) & (t[None] >= s[:, None] - params.white_reach)
     top = torch.where(inside, profile, -torch.inf).max(1).values
-    (top,) = _spread(mesh, params.shelf_smooth, (found & torch.isfinite(top)).to(t.dtype), top)
+    (top,) = _spread(mesh, params.shelf_smooth, torch.isfinite(top).to(t.dtype), top)
     s, found = _white_edge(profile, t, top - params.drop * contrast, reach)
     k = ((s + params.gray_depth - t[0]) / _STEP).round().long().clamp(0, len(t) - 1)
     past = profile.gather(1, k[:, None])[:, 0]
     low, high = params.shelf
     bright = (past - stats.gray_mean) / contrast
     is_shelf = ((bright - low) / (high - low)).clamp(0, 1)
-    past, is_shelf = _spread(mesh, params.shelf_smooth, found.to(t.dtype), past, is_shelf)
+    # A shelf ends in a second fall, steeper than the first; a steady slope has none.
+    mm = round(1 / _STEP)
+    fall = profile[:, :-mm] - profile[:, mm:]
+    at = ((s - t[0]) / _STEP).round().long()
+    first_fall = fall.gather(1, (at - mm // 2).clamp(0, fall.shape[1] - 1)[:, None])[:, 0]
+    order = torch.arange(fall.shape[1], device=t.device)[None]
+    after = (order >= at[:, None] + mm // 2) & (
+        order <= at[:, None] + round(params.shelf_width / _STEP)
+    )
+    later = torch.where(after, fall, -torch.inf).max(1).values
+    low, high = params.second_fall
+    steeper = ((later - first_fall) / contrast - low) / (high - low)
+    is_shelf = is_shelf * steeper.clamp(0, 1)
+    (past,) = _spread(mesh, params.shelf_smooth, found.to(t.dtype), past)
+    (is_shelf,) = _spread(mesh, params.shelf_vote, found.to(t.dtype), is_shelf)
     first = past + params.local_level * (top - past)
     first = first.clamp(max=stats.gray_mean + params.shelf_top * contrast)
     return level + is_shelf * (first - level).clamp_min(0)
 
 
-def _white_edge(profile: Tensor, t: Tensor, level: Tensor, reach: float) -> tuple[Tensor, Tensor]:
+def _white_edge(
+    profile: Tensor, t: Tensor, level: Tensor, reach: tuple[float, float]
+) -> tuple[Tensor, Tensor]:
     """Distance to the nearest place where the brightness falls through each ``level``."""
     level = level[:, None]
     a, b = profile[:, :-1], profile[:, 1:]
-    falls = (a > level) & (b <= level) & (t[:-1] >= -reach - 1e-4)
+    falls = (a > level) & (b <= level) & (t[:-1] >= -reach[0] - 1e-4) & (t[1:] <= reach[1] + 1e-4)
     best, k = torch.where(falls, t[:-1].abs(), torch.inf).min(1)
     rows = torch.arange(len(k), device=k.device)
     a, b = a[rows, k], b[rows, k]
@@ -422,19 +450,28 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log, white=No
             smooth = _gaussian_smooth_3d(vol, look.sigma / voxel) if look.sigma > 0 else vol
             last_sigma = look.sigma
         inwards = look.reach_in + look.deeper
-        t = torch.arange(round(-inwards / _STEP), round(look.reach_out / _STEP) + 1)
+        outwards = look.reach_out
+        if params.kind == "white":
+            outwards = max(outwards, params.see_out)
+        t = torch.arange(round(-inwards / _STEP), round(outwards / _STEP) + 1)
         t = t.to(device, f32) * _STEP
         x = torch.as_tensor(x_np, dtype=f32, device=device)
         n = mesh.normals(x)
         prof = _along(smooth, inv, x, n, t)
         if params.kind == "white":
             level = torch.full_like(prof[:, 0], stats.gray_mean + params.white_level * contrast)
-            level = _local_level(mesh, prof, t, level, params, look.reach_in)
+            level = _local_level(mesh, prof, t, level, params, (look.reach_in, look.reach_out))
             low, high = (stats.gray_mean + part * contrast for part in params.level_range)
             level = _shelf_level(
-                mesh, prof, t, level.clamp(low, high), params, stats, look.reach_in
+                mesh,
+                prof,
+                t,
+                level.clamp(low, high),
+                params,
+                stats,
+                (look.reach_in, look.reach_out),
             )
-            s, found = _white_edge(prof, t, level, look.reach_in)
+            s, found = _white_edge(prof, t, level, (look.reach_in, look.reach_out))
         else:
             level = stats.gray_mean - params.pial_level * stats.gray_std
             s, found = _pial_edge(prof, t, level, params.rise * contrast, params.flat * contrast)
