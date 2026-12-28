@@ -46,6 +46,10 @@ __all__ = [
 #: brainstem, accumbens, ventral diencephalon, choroid plexus, and the corpus callosum.
 SUBCORTICAL = (4, 5, 10, 11, 14, 15, 16, 26, 28, 31, 43, 44, 49, 50, 58, 60, 63, *range(251, 256))
 
+#: Hippocampus and amygdala: gray matter, but no cortex with a pial surface of its own to
+#: find. The white has a border beside them, so only the pial is held there, on the white.
+NO_PIAL = (17, 18, 53, 54)
+
 
 @dataclass(frozen=True)
 class BorderStats:
@@ -111,16 +115,18 @@ class PlaceParams:
     gray_depth: float = 1.0  # mm outside it where the gray is read
     local_smooth: int = 30  # neighbour averagings of the two
     pial_level: float = 1.4  # pial border: this many gray SDs below the gray mean
-    rise: float = 0.25  # rise that marks the far bank of a sulcus, of the contrast
+    rise: float = 0.35  # rise that marks the far bank of a sulcus, of the contrast
     fill: int = 20  # neighbour averagings that carry the distance to where none was found
     min_depth: float = 0.8  # mm the pial keeps from the white
     flat: float = 0.05  # floor of a sulcus: this close to its lowest point, of the contrast
 
 
 WHITE = PlaceParams("white", (Round(0.0, 2.5, 2.5, 6, deeper=2.0), Round(0.0, 1.0, 1.0, 6)))
+# Smoothing helps the long first search, but wipes out the thin dark line between cortex and
+# dura, so the last two read the image as it is.
 PIAL = PlaceParams(
     "pial",
-    (Round(0.4, 0.0, 6.0, 20, together=8), Round(0.4, 1.0, 1.5, 10), Round(0.4, 1.0, 1.5, 10)),
+    (Round(0.4, 0.0, 6.0, 20, together=8), Round(0.0, 1.0, 1.5, 10), Round(0.0, 1.0, 1.5, 10)),
 )
 
 _STEP = 0.1  # mm between samples along a normal
@@ -237,16 +243,21 @@ def _along(volume: Tensor, inv: Tensor, x: Tensor, n: Tensor, t: Tensor) -> Tens
 
 
 def held_near_subcortex(
-    vertices: np.ndarray, faces: np.ndarray, seg: np.ndarray, tkr: np.ndarray, depth: float = 2.0
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    seg: np.ndarray,
+    tkr: np.ndarray,
+    depth: float = 2.0,
+    structures: tuple[int, ...] = SUBCORTICAL,
 ) -> np.ndarray:
-    """(V,) bool: vertices with a subcortical structure within ``depth`` mm outwards."""
+    """(V,) bool: vertices with one of ``structures`` within ``depth`` mm outwards."""
     from scipy.ndimage import map_coordinates
 
     from fastfuncstuff.surface.mesh import vertex_normals
 
     n = vertex_normals(vertices, MeshTopology.from_faces(faces, len(vertices)))
     inv = np.linalg.inv(tkr)
-    mask = np.isin(np.asarray(seg).astype(np.int32), SUBCORTICAL).astype(np.uint8)
+    mask = np.isin(np.asarray(seg).astype(np.int32), structures).astype(np.uint8)
     held = np.zeros(len(vertices), bool)
     for t in np.arange(0.0, depth + 1e-6, 0.5):
         p = (vertices + t * n) @ inv[:3, :3].T + inv[:3, 3]
