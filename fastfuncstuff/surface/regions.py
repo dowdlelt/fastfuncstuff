@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 
-__all__ = ["carry_labels", "region_table"]
+from fastfuncstuff.io.freesurfer import NOT_A_REGION
+
+__all__ = ["carry_labels", "region_table", "write_region_stats"]
 
 
 def carry_labels(
@@ -47,3 +49,34 @@ def region_table(
             "thickness_sd": float(thickness[at].std()),
         }
     return out
+
+
+def write_region_stats(
+    path, table: dict[int, dict[str, float]], names: list[str], hemi: str, atlas: str
+) -> None:
+    """Save ``region_table`` in the layout of ``?h.<atlas>.stats``, for programs that read those.
+
+    ``names`` are indexed by label. The curvature columns of FreeSurfer's own file are not
+    measured here and are left out.
+    """
+    table = {k: row for k, row in table.items() if names[k] not in NOT_A_REGION}
+    total = [sum(row[k] for row in table.values()) for k in ("vertices", "area")]
+    mean = sum(row["thickness"] * row["vertices"] for row in table.values()) / max(total[0], 1)
+    columns = ("StructName", "NumVert", "SurfArea", "GrayVol", "ThickAvg", "ThickStd")
+    lines = [
+        "# Table of cortical region statistics, written by fastfuncstuff",
+        f"# hemi {hemi}",
+        f"# AnnotationFile ../label/{hemi}.{atlas}.annot",
+        f"# Measure Cortex, NumVert, Number of Vertices, {total[0]}, unitless",
+        f"# Measure Cortex, WhiteSurfArea, White Surface Total Area, {total[1]:.1f}, mm^2",
+        f"# Measure Cortex, MeanThickness, Mean Thickness, {mean:.5f}, mm",
+        f"# NTableCols {len(columns)}",
+        "# ColHeaders " + " ".join(columns),
+    ]
+    for label, row in table.items():
+        lines.append(
+            f"{names[label]:<40}{row['vertices']:>6}{row['area']:>7.0f}{row['volume']:>7.0f}"
+            f"{row['thickness']:>7.3f}{row['thickness_sd']:>6.3f}"
+        )
+    with open(path, "w") as fh:
+        fh.write("\n".join(lines) + "\n")

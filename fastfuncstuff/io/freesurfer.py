@@ -445,6 +445,17 @@ def read_annotation(path: str | os.PathLike, n_vertices: int | None = None) -> A
     return Annotation(labels, [n.decode() if isinstance(n, bytes) else str(n) for n in names], rgba)
 
 
+def write_annotation(path: str | os.PathLike, annotation: Annotation) -> None:
+    """Write ``?h.<name>.annot``, so that :func:`read_annotation` gives it back."""
+    import nibabel.freesurfer as nfs
+
+    ctab = np.zeros((len(annotation.names), 5), np.int32)
+    ctab[:, :3] = annotation.rgba[:, :3]
+    nfs.write_annot(
+        str(path), np.asarray(annotation.labels, np.int32), ctab, annotation.names, fill_ctab=True
+    )
+
+
 def available_annotations(subject_dir: str | os.PathLike) -> list[str]:
     """Parcellations present for both hemispheres, e.g. ``aparc``, ``aparc.a2009s``."""
     label = Path(subject_dir) / "label"

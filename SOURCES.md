@@ -82,6 +82,7 @@ on through gray matter where no border is found (vertices jam).
 |---|---|
 | A region label is that of the nearest vertex of fsaverage on the aligned sphere | Alignment by folding: Fischl 1999 (folding alignment). Labels are read from the user's own fsaverage, never copied. On four sides, with FreeSurfer's alignment: `aparc` agrees with FreeSurfer's per-person label on 93% of cortex, `aparc.a2009s` on 83%. A vote of the 8 nearest and smoothing gain 0.1% and are not used |
 | Vertices, area, volume, mean and SD of thickness per region | Plain sums and means; equal `?h.aparc.stats` to its rounding on two sides, given the same thickness |
+| Layout of the stats file | FreeSurfer's finished `?h.aparc.stats` files; `aparcstats2table`, run as a closed box, reads ours |
 
 ## Thickness, area and volume
 

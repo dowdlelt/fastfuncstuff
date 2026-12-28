@@ -5,7 +5,7 @@ import pytest
 
 from fastfuncstuff.surface.agreement import thickness
 from fastfuncstuff.surface.icosphere import icosphere
-from fastfuncstuff.surface.regions import carry_labels, region_table
+from fastfuncstuff.surface.regions import carry_labels, region_table, write_region_stats
 
 
 def test_labels_land_in_the_same_place_on_another_mesh():
@@ -49,3 +49,23 @@ def test_thickness_is_not_measured_to_the_other_side_of_a_thin_blade():
     near[len(top) :, 2] = 1.0  # now the lower pial, facing down, lies close above the top white
     np.testing.assert_allclose(thickness(white, np.r_[pial[: len(top)], near[len(top) :]],
                                          faces)[: len(top)], 3.0)  # fmt: skip
+
+
+def test_annotation_and_stats_files_can_be_read_back(tmp_path):
+    from fastfuncstuff.io.freesurfer import Annotation, read_annotation, write_annotation
+
+    names = ["unknown", "cuneus", "insula"]
+    rgba = np.array([[25, 5, 25, 255], [220, 20, 100, 255], [255, 192, 32, 255]], np.uint8)
+    labels = np.array([1, 1, 2, -1, 0])
+    write_annotation(tmp_path / "lh.x.annot", Annotation(labels, names, rgba))
+    back = read_annotation(tmp_path / "lh.x.annot")
+    assert back.names == names
+    np.testing.assert_array_equal(back.labels[:3], labels[:3])
+    assert back.name_at(3) is None and back.name_at(4) is None
+    np.testing.assert_array_equal(back.rgba, rgba)
+
+    table = region_table(np.array([1, 1, 2]), np.ones(3), np.full(3, 2.0), np.array([2.0, 3, 4]))
+    write_region_stats(tmp_path / "lh.x.stats", table, names, "lh", "x")
+    rows = [r.split() for r in (tmp_path / "lh.x.stats").read_text().splitlines() if r[0] != "#"]
+    assert rows == [["cuneus", "2", "2", "4", "2.500", "0.500"],
+                    ["insula", "1", "1", "2", "4.000", "0.000"]]  # fmt: skip
