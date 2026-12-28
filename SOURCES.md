@@ -20,6 +20,10 @@ FreeSurfer was used only through its output files, its run logs and its programs
 | Holding each vertex near its voxel while smoothing | Gibson 1998 (constrained elastic surface nets); from memory; a distance limit here, not a box |
 | Everything in `surface/crossing.py` (crossing test, moves that cannot cross) | Written by another session, clean_mac, which names as sources Dale, Fischl & Sereno 1999, section 2.7 (cell table, shortened moves) and its own ideas (the rest) |
 
+`fastfuncstuff/surface/place.py` was written by the clean_mac session and is used unchanged. Its
+docstring names its papers (Dale, Fischl & Sereno 1999, section 2.7; Fischl & Dale 2000, Methods).
+The origin of its constants is in that session's own SOURCES.md, still to be merged here.
+
 ## Constants
 
 All were chosen by judgement and tried on three people. None has been tuned in a sweep.
