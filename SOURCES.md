@@ -67,6 +67,7 @@ program for this step was read. It uses the segmentation file (aseg) only as lab
 | Lengths on thinned meshes measured in the flattened ring | Idea of intrinsic simplification, Liu et al. 2023, "Surface simplification using intrinsic error metrics"; from memory |
 | Goal of a sphere with little metric distortion | Fischl, Sereno & Dale 1999; its method (project, then undo folds) is not used |
 | Before registration, broadly crowded regions flow into empty ones until as crowded as on fsaverage's `sphere.reg` with `white.avg.area` | Gastner & Newman 2004, "Diffusion-based method for producing density-equalizing maps"; the idea from memory, not re-read. Harmonics up to degree 6, stopping at a density difference of 0.1 (SD): own choice, compared by labels on three hemispheres, checked on eight |
+| Thin triangles count as fuller ones until every vertex is back; four layouts from 1000 vertices, the one of least energy kept | own choice, from tracing layouts of one difficult hemisphere: good or bad is settled below 1000 vertices |
 | Triangle size as seen from the centre, direction into a hole, step of 1.7 with halving, passes per level | own choice; step and passes compared on one hemisphere and a ball |
 
 ## From a T1 to the first mesh

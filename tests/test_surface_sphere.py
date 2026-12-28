@@ -2,10 +2,11 @@
 
 import numpy as np
 import pytest
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter, map_coordinates
 from skimage.measure import marching_cubes
 
 from fastfuncstuff.surface.icosphere import icosphere
+from fastfuncstuff.surface.mesh import vertex_areas
 from fastfuncstuff.surface.sphere import match_density, to_sphere, unfold
 
 AX = np.arange(48) - 23.7
@@ -110,11 +111,11 @@ def test_the_last_four_vertices_lie_far_apart(crowding):
         np.empty((n, r, 3), np.int64),
         np.empty((n, r, 3)),
     )
-    sphere._thin(f, lengths, vf, count, alive, n, *logs, ends)
+    sphere._thin(f, lengths, vf, count, alive, n, 4, np.ones(n), *logs, ends)
     last = v[alive]
     assert len(last) == 4
     apart = np.degrees(np.arccos(np.clip(last @ last.T, -1, 1)))
-    assert apart[np.triu_indices(4, 1)].min() > 60
+    assert apart[np.triu_indices(4, 1)].min() > 50  # 109 at best
 
 
 def test_unfold_repairs_folds_and_leaves_the_rest():
@@ -153,3 +154,19 @@ def test_a_crowded_side_flows_out_to_the_density_of_the_other_sphere():
     assert (np.einsum("ij,ij->i", a, np.cross(b - a, c - a)) > 0).all()
     # As uneven as the other sphere is what is wanted, not even.
     np.testing.assert_allclose(match_density(drawn(0.2), share, drawn(0.2), share), drawn(0.2))
+
+
+def test_a_crumpled_surface_gets_a_sound_layout_from_any_start():
+    # Slivers of the thinned mesh held some layouts in a bad shape: 0.54, 0.42 and 0.47 here.
+    ax = np.arange(64) - 31.7
+    at = np.stack(np.meshgrid(ax, ax, ax, indexing="ij"))
+    far = np.linalg.norm(at, axis=0)
+    bumps = gaussian_filter(np.random.default_rng(0).normal(size=(40, 40, 40)), 1.6)
+    bumps = map_coordinates(bumps / bumps.std(), 13 * at / far + 19.5, order=1)
+    v, f = mesh(far - 20 - 4 * np.clip(bumps, -2, 2))
+    true = vertex_areas(v, f)
+    for start in (0, 1, 4):
+        nudge = 0.01 * np.random.default_rng(start).normal(size=v.shape) if start else 0
+        got = vertex_areas(to_sphere(v + nudge, f).vertices, f)
+        error = np.log2(got / got.sum() / (true / true.sum()))
+        assert np.sqrt(np.average(error**2, weights=true)) < 0.38
