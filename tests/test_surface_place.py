@@ -177,12 +177,12 @@ def test_white_border_does_not_depend_on_how_bright_the_gray_is_there():
 
 
 def _ball_with_shelf(shelf_end):
-    """The ball with bright gray up to ``shelf_end`` on one side, then ordinary gray."""
+    """The ball with bright gray up to ``shelf_end`` on one side, then a steep second fall."""
     image, tkr = _ball()
     r = np.linalg.norm(np.stack(np.indices(image.shape)) - 23.5, axis=0)
     near = np.where(np.indices(image.shape)[0] > 23.5, 94.0, 70.0)
     drops = [np.clip(r - at + 0.5, 0, 1) for at in (12.0, shelf_end, 17.0)]
-    image = 110 - (110 - near) * drops[0] - (near - 70) * drops[1] - 50 * drops[2]
+    image = 110 - (110 - near) * drops[0] - (near - 60) * drops[1] - 40 * drops[2]
     return image.astype(np.float32), tkr
 
 
@@ -194,10 +194,29 @@ def test_white_stops_at_the_first_drop_where_bright_gray_makes_a_shelf(start, sh
     """
     image, tkr = _ball_with_shelf(shelf_end)
     v, f = _sphere(start)
-    out = place_surface(v, f, image, tkr, STATS, WHITE, device=CPU)
-    radius = np.linalg.norm(out, axis=1)
-    for side in (v[:, 0] > 7, v[:, 0] < -7):
-        assert abs(np.median(radius[side]) - 12.0) < 0.12
+    shelf_side, plain_side = v[:, 0] > 7, v[:, 0] < -7
+    radius, unruled = (
+        np.linalg.norm(place_surface(v, f, image, tkr, STATS, p, device=CPU), axis=1)
+        for p in (WHITE, replace(WHITE, shelf=(8.0, 9.0)))
+    )
+    assert abs(np.median(radius[plain_side]) - 12.0) < 0.12
+    # On so small a ball the averaging mixes in the plain side, and one unit of brightness is
+    # 0.06 mm on the shallow first drop.
+    assert abs(np.median(radius[shelf_side]) - 12.0) < 0.3
+    assert np.median(radius[shelf_side]) < np.median(unruled[shelf_side]) - 1.0
+
+
+def test_a_steady_slope_is_no_shelf():
+    """Bright past the first drop, but with no second fall: the ordinary level holds."""
+    image, tkr = _ball()
+    r = np.linalg.norm(np.stack(np.indices(image.shape)) - 23.5, axis=0)
+    image = np.clip(110 - 11 * (r - 11), 20, 110).astype(np.float32)
+    v, f = _sphere(12.0)
+    with_rule, without = (
+        np.median(np.linalg.norm(place_surface(v, f, image, tkr, STATS, p, device=CPU), axis=1))
+        for p in (WHITE, replace(WHITE, shelf=(8.0, 9.0)))
+    )
+    assert abs(with_rule - without) < 0.1
 
 
 def test_white_is_read_deeper_than_the_border_is_looked_for():
