@@ -10,6 +10,7 @@ from fastfuncstuff.cli import surffast
 from fastfuncstuff.io.freesurfer import tkr_to_scanner
 from fastfuncstuff.surface.firstmesh import (
     Tissue,
+    evened,
     first_mesh,
     gray_by_brightness,
     measure_tissue,
@@ -114,6 +115,18 @@ def test_a_faint_thin_blade_is_white_and_plain_cortex_is_not():
     fixed, near = (whiteness(tissue, (1.0, 1.0, 1.0), x) for x in (1.0, 0.8))
     assert fixed[blade].max() < 0.5 < near[blade].min()
     assert near[(tissue.labels == 3) & (tissue.image == 70)].max() < 0.1
+
+
+def test_shading_is_evened_and_an_even_image_left_alone():
+    tissue = two_sides()
+    white = np.isin(tissue.labels, (2, 41)) & (tissue.image == 110)
+    shaded = tissue.image * (1 + 0.2 * (I - 35) / 35)  # the sides differ by about a fifth
+    fixed = evened(shaded, white, (1.0, 1.0, 1.0))
+    assert np.std(shaded[white]) > 5
+    assert np.std(fixed[white]) < 0.4 * np.std(shaded[white])
+    np.testing.assert_allclose(
+        evened(tissue.image, white, (1.0, 1.0, 1.0)), tissue.image, rtol=1e-3
+    )
 
 
 def test_mesh_is_closed_where_two_voxels_touch_along_an_edge():

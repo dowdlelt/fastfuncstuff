@@ -166,7 +166,13 @@ def start_side(folder: Path, hemi: str, threads: int, log: Log) -> None:
     """The mesh the surfaces grow from, ``surf/?h.orig``, and the brightness beside it."""
     from fastfuncstuff.surface.firstmesh import first_mesh
     from fastfuncstuff.surface.handles import euler_number, remove_handles, smooth_staircase
-    from fastfuncstuff.surface.place import NO_PIAL, SUBCORTICAL, BorderStats, smoothed_start
+    from fastfuncstuff.surface.place import (
+        NO_PIAL,
+        SUBCORTICAL,
+        BorderStats,
+        even_white,
+        smoothed_start,
+    )
     from fastfuncstuff.surface.retriangulate import even_triangles
     from fastfuncstuff.surface.tubes import remove_tubes
 
@@ -185,7 +191,8 @@ def start_side(folder: Path, hemi: str, threads: int, log: Log) -> None:
     v = smoothed_start(v, bare.faces, 3, side.beside(v, bare.faces, SUBCORTICAL + NO_PIAL))
     even = even_triangles(v, bare.faces, edge_mm=EDGE_MM)
     side.save("orig", even.vertices, even.faces)
-    BorderStats.measure(even.vertices, even.faces, tissue.image, side.tkr).write(side.brightness)
+    image = even_white(even.vertices, even.faces, tissue.image, side.tkr)
+    BorderStats.measure(even.vertices, even.faces, image, side.tkr).write(side.brightness)
     step("even triangles", f"{len(even.vertices)} vertices")
 
 
@@ -214,6 +221,7 @@ def finish_side(folder: Path, hemi: str, device, fsaverage: Path | None, log: Lo
         SUBCORTICAL,
         WHITE,
         BorderStats,
+        even_white,
         place_surface,
         smoothed_start,
     )
@@ -221,9 +229,10 @@ def finish_side(folder: Path, hemi: str, device, fsaverage: Path | None, log: Lo
 
     step = Steps(lambda m: log(f"{hemi} {m}"))
     side = _Side(folder, hemi)
-    image, tkr, deep = side.tissue.image, side.tkr, SUBCORTICAL + NO_PIAL
+    tkr, deep = side.tkr, SUBCORTICAL + NO_PIAL
     v, f = nfs.read_geometry(side.path("orig"))[:2]
     v, f = np.asarray(v, float), np.asarray(f, np.int64)
+    image = even_white(v, f, side.tissue.image, tkr)
     stats = BorderStats.read(side.brightness)
     white = place_surface(v, f, image, tkr, stats, WHITE, side.beside(v, f, SUBCORTICAL), device)
     white = smoothed_start(white, f, 3, side.beside(white, f, deep))

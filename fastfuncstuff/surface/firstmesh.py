@@ -88,12 +88,43 @@ def segment_t1(volume, affine, tpm_path, atlas, atlas_affine, device, verbose=Fa
     return measure_tissue(image, tissue, labels.cpu().numpy().transpose(2, 1, 0), size)
 
 
+def evened(image: np.ndarray, sure: np.ndarray, voxel_mm, reach_mm: float = 10.0) -> np.ndarray:
+    """``image`` with slow changes of brightness over the white matter ``sure`` divided out.
+
+    One cutoff serves the whole hemisphere, so shading the segmentation leaves behind moves
+    the first mesh, and placement cannot come back from more than about a millimetre.
+    """
+    size = np.asarray(voxel_mm, float)
+    step = np.maximum(np.round(3 / size), 1).astype(int)
+    pad = [(0, -n % k) for n, k in zip(image.shape, step, strict=True)]
+
+    def blocks(x):
+        x = np.pad(x.astype(np.float32), pad)
+        a, b, c = np.array(x.shape) // step
+        x = x.reshape(a, step[0], b, step[1], c, step[2]).sum((1, 3, 5))
+        return ndi.gaussian_filter(x, reach_mm / (step * size))
+
+    white = float(np.median(image[sure]))
+    count, total = blocks(sure), blocks(np.where(sure, image, 0))
+    little = 1e-4 * count.max()  # far from white matter nothing changes
+    gain = (total + little * white) / ((count + little) * white)
+    for axis, (n, k) in enumerate(zip(image.shape, step, strict=True)):
+        last = gain.shape[axis] - 1
+        at = np.clip((np.arange(n) + 0.5) / k - 0.5, 0, last)
+        low = at.astype(int)
+        part = (at - low).astype(np.float32).reshape([-1 if i == axis else 1 for i in range(3)])
+        high = np.minimum(low + 1, last)
+        gain = gain.take(low, axis) * (1 - part) + gain.take(high, axis) * part
+    return (image / gain).astype(np.float32)
+
+
 def measure_tissue(image: np.ndarray, tissue: np.ndarray, labels: np.ndarray, voxel_mm) -> Tissue:
     """``tissue`` holds the shares of gray, white and fluid, ``(3, i, j, k)``."""
     sure_white = (tissue[1] > 0.9) & np.isin(labels, list(WHITE_LABEL.values()))
     sure_gray = (tissue[0] > 0.9) & np.isin(labels, list(CORTEX_LABEL.values()))
     if min(sure_white.sum(), sure_gray.sum()) < 1000:
         raise ValueError("hardly any gray or white matter found; is this a whole-brain T1?")
+    image = evened(image, ndi.binary_erosion(sure_white), voxel_mm)
     white, gray = float(np.median(image[sure_white])), float(np.median(image[sure_gray]))
     if not white > gray:
         raise ValueError("white matter is no brighter than gray; is this T1-weighted?")
