@@ -419,3 +419,82 @@ def to_sphere(
     p, q, r = pos[f].transpose(1, 0, 2)
     folded = int((~(np.einsum("ij,ij->i", p, np.cross(q - p, r - p)) > 0)).sum())
     return SphereMap(radius * pos, folded, levels)
+
+
+@njit(cache=True)
+def _lack(p, v, faces, vf, count, pos, want):
+    """How much the triangles at v fall short of ``want`` volume, were v at p."""
+    total = 0.0
+    for i in range(count[v]):
+        f = vf[v, i]
+        k = 0
+        while faces[f, k] != v:
+            k += 1
+        total += max(want - _facing(p, pos[faces[f, (k + 1) % 3]], pos[faces[f, (k + 2) % 3]]), 0)
+    return total
+
+
+@njit(cache=True)
+def _untangle(faces, vf, count, pos, want, sweeps):
+    """Move corners of too small or folded triangles, only where that shrinks the shortfall."""
+    way, new = np.empty((2, 3)), np.empty(3)
+    for _ in range(sweeps):
+        moved = 0
+        for v in range(len(pos)):
+            now = _lack(pos[v], v, faces, vf, count, pos, want)
+            if now <= 0:
+                continue
+            way[:] = 0
+            for i in range(count[v]):
+                f = vf[v, i]
+                k = 0
+                while faces[f, k] != v:
+                    k += 1
+                q, r = pos[faces[f, (k + 1) % 3]], pos[faces[f, (k + 2) % 3]]
+                for x in range(3):
+                    way[0, x] += q[x] / count[v]
+                if _facing(pos[v], q, r) < want:  # up its slope: straight away from the far edge
+                    way[1, 0] += q[1] * r[2] - q[2] * r[1]
+                    way[1, 1] += q[2] * r[0] - q[0] * r[2]
+                    way[1, 2] += q[0] * r[1] - q[1] * r[0]
+            way[0] -= pos[v]
+            reach = np.sqrt((way[0] ** 2).sum()) + np.sqrt(want)
+            way[1] -= (way[1] * pos[v]).sum() * pos[v]
+            way[1] *= 2 * reach / max(np.sqrt((way[1] ** 2).sum()), 1e-30)
+            best, at = now * (1 - 1e-6), pos[v].copy()
+            for w in range(2):
+                step = 1.0
+                for _t in range(10):
+                    new[:] = pos[v] + step * way[w]
+                    new /= np.sqrt((new**2).sum())
+                    lack = _lack(new, v, faces, vf, count, pos, want)
+                    if lack < best:
+                        best = lack
+                        at[:] = new
+                    step *= 0.5
+            if best < now * (1 - 1e-6):
+                pos[v] = at
+                moved += 1
+        if not moved:
+            break
+
+
+def unfold(sphere: np.ndarray, faces: np.ndarray, sweeps: int = 200) -> tuple[np.ndarray, int]:
+    """Turn over folded triangles of a spherical mesh; returns it and how many are left.
+
+    For the few small triangles a warp on a coarser grid folds. A vertex moves only where
+    that brings its triangles nearer to a small wanted size, so nothing can get worse, and
+    vertices without folded or tiny triangles stay where they are.
+    """
+    pos = np.array(sphere, np.float64)
+    size = float(np.linalg.norm(pos, axis=1).mean())
+    pos /= np.linalg.norm(pos, axis=1, keepdims=True)
+    f = np.asarray(faces, np.int64)
+    vf, count, fits = _tables(f, len(pos))
+    if not fits:
+        raise ValueError("a vertex has too many triangles")
+    want = 0.02 * 8 * np.pi / len(f)  # of the volume a triangle of even size has
+    _untangle(f, vf, count, pos, want, sweeps)
+    a, b, c = pos[f].transpose(1, 0, 2)
+    left = int((~(np.einsum("ij,ij->i", a, np.cross(b - a, c - a)) > 0)).sum())
+    return size * pos, left

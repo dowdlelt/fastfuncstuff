@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -92,6 +93,7 @@ def write_volumes(orig, tissue, folder: Path) -> None:
     nib.save(nib.MGHImage(even, orig.affine), mri / "nu.mgz")
     nib.save(nib.MGHImage(np.where(tissue.brain, even, 0), orig.affine), mri / "brainmask.mgz")
     nib.save(nib.MGHImage(tissue.labels.astype(np.int32), orig.affine), mri / "aseg.presurf.mgz")
+    nib.save(nib.MGHImage(tissue.vessels.astype(np.uint8), orig.affine), mri / "vessels.mgz")
     gray = 110 * tissue.gray / tissue.white
     (folder / "scripts" / "tissue.dat").write_text(f"white 110\ngray {gray:.6f}\n")
 
@@ -104,24 +106,94 @@ def _read_volumes(folder: Path):
     image = nib.load(folder / "mri" / "brainmask.mgz")
     assert isinstance(image, nib.MGHImage)
     labels = np.asarray(nib.load(folder / "mri" / "aseg.presurf.mgz").dataobj)  # ty: ignore
+    vessels = np.asarray(nib.load(folder / "mri" / "vessels.mgz").dataobj) > 0  # ty: ignore
     level = dict(
         line.split() for line in (folder / "scripts" / "tissue.dat").read_text().splitlines()
     )
     data = np.asarray(image.dataobj, np.float32)
-    return image.header, Tissue(data, data > 0, labels, float(level["white"]), float(level["gray"]))
+    return image.header, Tissue(
+        data, data > 0, labels, float(level["white"]), float(level["gray"]), vessels
+    )
 
 
-def reconstruct_side(
-    folder: Path, hemi: str, device, fsaverage: Path | None, threads: int, log: Log
-) -> None:
-    """All surfaces of one hemisphere, from the volumes in ``folder``."""
+@dataclass
+class _Side:
+    """What both halves of a hemisphere's work read and write."""
+
+    folder: Path
+    hemi: str
+
+    def __post_init__(self):
+        header, self.tissue = _read_volumes(self.folder)
+        self.tkr = header.get_vox2ras_tkr()
+        self.size = np.asarray(header.get_zooms()[:3], float)
+        self.volume = geometry(header)
+        self.brightness = _brightness(self.folder, self.hemi)
+
+    def path(self, name: str) -> str:
+        return str(self.folder / "surf" / f"{self.hemi}.{name}")
+
+    def save(self, name: str, vertices, faces) -> None:
+        import nibabel.freesurfer as nfs
+
+        nfs.write_geometry(self.path(name), vertices, faces, "ffs_surffast", self.volume)
+
+    def beside(self, vertices, faces, structures) -> np.ndarray:
+        from fastfuncstuff.surface.place import held_near_subcortex
+
+        return held_near_subcortex(
+            vertices, faces, self.tissue.labels, self.tkr, structures=structures
+        )
+
+
+def _brightness(folder: Path, hemi: str) -> Path:
+    return folder / "surf" / f"autodet.gw.stats.{hemi}.dat"
+
+
+def start_side(folder: Path, hemi: str, threads: int, log: Log) -> None:
+    """The mesh the surfaces grow from, ``surf/?h.orig``, and the brightness beside it."""
+    from fastfuncstuff.surface.firstmesh import first_mesh
+    from fastfuncstuff.surface.handles import euler_number, remove_handles, smooth_staircase
+    from fastfuncstuff.surface.place import NO_PIAL, SUBCORTICAL, BorderStats, smoothed_start
+    from fastfuncstuff.surface.retriangulate import even_triangles
+    from fastfuncstuff.surface.tubes import remove_tubes
+
+    step = Steps(lambda m: log(f"{hemi} {m}"))
+    side = _Side(folder, hemi)
+    tissue, to_voxel = side.tissue, np.linalg.inv(side.tkr)
+    v, f = first_mesh(tissue, hemi, side.tkr, side.size)
+    handles = (2 - euler_number(f, len(v))) // 2
+    step("first mesh", f"{len(v)} vertices, {handles} handles")
+    fixed = remove_handles(v, f, tissue.image, to_voxel, threads=threads)
+    step("handles")
+    bare = remove_tubes(fixed.vertices, fixed.faces, tissue.labels, to_voxel, threads=threads)
+    step("arteries and optic nerve", f"{len(bare.tubes)} taken off")
+    v = smooth_staircase(bare.vertices, bare.faces, float(side.size.min()))
+    v = smoothed_start(v, bare.faces, 3, side.beside(v, bare.faces, SUBCORTICAL + NO_PIAL))
+    even = even_triangles(v, bare.faces)
+    side.save("orig", even.vertices, even.faces)
+    BorderStats.measure(even.vertices, even.faces, tissue.image, side.tkr).write(side.brightness)
+    step("even triangles", f"{len(even.vertices)} vertices")
+
+
+def share_brightness(folder: Path) -> None:
+    """Give both sides one gray spread: a side that measures low gets a worse pial."""
+    from fastfuncstuff.surface.place import BorderStats
+
+    paths = [_brightness(folder, h) for h in ("lh", "rh")]
+    left, right = (BorderStats.read(p) for p in paths)
+    left.sharing_spread(right).write(paths[0])
+    right.sharing_spread(left).write(paths[1])
+
+
+def finish_side(folder: Path, hemi: str, device, fsaverage: Path | None, log: Log) -> None:
+    """Every other surface of one hemisphere, once its ``orig`` and brightness are there."""
     import nibabel.freesurfer as nfs
 
     from fastfuncstuff.io.freesurfer import write_label
-    from fastfuncstuff.surface.agreement import surface_faults, thickness
-    from fastfuncstuff.surface.firstmesh import first_mesh
+    from fastfuncstuff.surface.agreement import gray_volume, surface_faults, thickness
+    from fastfuncstuff.surface.cortex import CORTEX, cortex_vertices
     from fastfuncstuff.surface.folding import inflate, mean_curvature
-    from fastfuncstuff.surface.handles import euler_number, remove_handles, smooth_staircase
     from fastfuncstuff.surface.mesh import vertex_areas
     from fastfuncstuff.surface.place import (
         NO_PIAL,
@@ -129,91 +201,65 @@ def reconstruct_side(
         SUBCORTICAL,
         WHITE,
         BorderStats,
-        held_near_subcortex,
         place_surface,
         smoothed_start,
     )
-    from fastfuncstuff.surface.retriangulate import even_triangles
     from fastfuncstuff.surface.sphere import to_sphere
-    from fastfuncstuff.surface.tubes import remove_tubes
 
     step = Steps(lambda m: log(f"{hemi} {m}"))
-    header, tissue = _read_volumes(folder)
-    tkr = header.get_vox2ras_tkr()
-    to_voxel = np.linalg.inv(tkr)
-    size = np.asarray(header.get_zooms()[:3], float)
-    volume = geometry(header)
-    surf = folder / "surf"
-
-    def save(name, vertices, faces):
-        nfs.write_geometry(str(surf / f"{hemi}.{name}"), vertices, faces, "ffs_surffast", volume)
-
-    def beside(vertices, faces, structures):
-        return held_near_subcortex(vertices, faces, tissue.labels, tkr, structures=structures)
-
-    deep = SUBCORTICAL + NO_PIAL
-    v, f = first_mesh(tissue, hemi, tkr, size)
-    handles = (2 - euler_number(f, len(v))) // 2
-    step("first mesh", f"{len(v)} vertices, {handles} handles")
-    fixed = remove_handles(v, f, tissue.image, to_voxel, threads=threads)
-    step("handles")
-    bare = remove_tubes(fixed.vertices, fixed.faces, tissue.labels, to_voxel, threads=threads)
-    step("arteries and optic nerve", f"{len(bare.tubes)} taken off")
-    v = smooth_staircase(bare.vertices, bare.faces, float(size.min()))
-    v = smoothed_start(v, bare.faces, 3, beside(v, bare.faces, deep))
-    even = even_triangles(v, bare.faces)
-    v, f = even.vertices, even.faces
-    save("orig", v, f)
-    step("even triangles", f"{len(v)} vertices")
-
-    stats = BorderStats.measure(v, f, tissue.image, tkr)
-    stats.write(surf / f"autodet.gw.stats.{hemi}.dat")
-    white = place_surface(v, f, tissue.image, tkr, stats, WHITE, beside(v, f, SUBCORTICAL), device)
-    white = smoothed_start(white, f, 3, beside(white, f, deep))
-    save("white", white, f)
-    step("white", f"{surface_faults(white, f)['crossing']} crossing triangles")
-    held = beside(white, f, deep)
-    pial = place_surface(white, f, tissue.image, tkr, stats, PIAL, held, device, white=white)
-    save("pial", pial, f)
+    side = _Side(folder, hemi)
+    image, tkr, deep = side.tissue.image, side.tkr, SUBCORTICAL + NO_PIAL
+    v, f = nfs.read_geometry(side.path("orig"))[:2]
+    v, f = np.asarray(v, float), np.asarray(f, np.int64)
+    stats = BorderStats.read(side.brightness)
+    white = place_surface(v, f, image, tkr, stats, WHITE, side.beside(v, f, SUBCORTICAL), device)
+    white = smoothed_start(white, f, 3, side.beside(white, f, deep))
+    side.save("white", white, f)
+    cortex = cortex_vertices(white, f, side.tissue.labels, tkr, CORTEX[hemi])
+    ids = np.nonzero(cortex)[0]
+    write_label(
+        folder / "label" / f"{hemi}.cortex.label", ids, white[ids], np.zeros(len(ids)), folder.name
+    )
+    step("white, cortex label", f"{surface_faults(white, f)['crossing']} crossing triangles")
+    held = side.beside(white, f, deep) | ~cortex
+    pial = place_surface(white, f, image, tkr, stats, PIAL, held, device, white=white)
+    side.save("pial", pial, f)
     step("pial", f"{surface_faults(pial, f)['crossing']} crossing triangles")
 
     inflated, depth = inflate(white, f)
     bend = mean_curvature(white, f)
-    cortex = ~beside(white, f, SUBCORTICAL)
-    save("inflated", inflated, f)
+    side.save("inflated", inflated, f)
     for name, values in (
         ("sulc", depth),
         ("curv", bend),
         ("thickness", np.where(cortex, thickness(white, pial, f), 0)),
         ("area", vertex_areas(white, f)),
+        ("volume", np.where(cortex, gray_volume(white, pial, f), 0)),
     ):
-        nfs.write_morph_data(str(surf / f"{hemi}.{name}"), np.asarray(values, np.float32), len(f))
-    ids = np.nonzero(cortex)[0]
-    write_label(
-        folder / "label" / f"{hemi}.cortex.label", ids, white[ids], np.zeros(len(ids)), folder.name
-    )
-    step("inflated, folding, thickness")
+        nfs.write_morph_data(side.path(name), np.asarray(values, np.float32), len(f))
+    step("inflated and maps")
     sphere = to_sphere(white, f)
-    save("sphere", sphere.vertices, f)
+    side.save("sphere", sphere.vertices, f)
     step("sphere", f"{sphere.folded} folded triangles")
     if fsaverage is not None:
         registered, folded = onto_fsaverage(
             white, pial, f, sphere.vertices, depth, bend, cortex, fsaverage, hemi, device
         )
-        save("sphere.reg", registered, f)
+        side.save("sphere.reg", registered, f)
         step("alignment to fsaverage", f"{folded} folded triangles")
 
 
 def onto_fsaverage(
     white, pial, faces, sphere, depth, bend, cortex, fsaverage: Path, hemi: str, device
 ) -> tuple[np.ndarray, int]:
-    """The sphere turned and warped onto fsaverage's, and how many triangles it folds."""
+    """The sphere turned and warped onto fsaverage's, and how many triangles stay folded."""
     import nibabel.freesurfer as nfs
 
     from fastfuncstuff.surface import spherewarp
     from fastfuncstuff.surface.folding import turn_onto
     from fastfuncstuff.surface.icosphere import icosphere
     from fastfuncstuff.surface.remesh import sphere_lookup
+    from fastfuncstuff.surface.sphere import unfold
 
     def there(name):
         return str(fsaverage / "surf" / f"{hemi}.{name}")
@@ -246,6 +292,5 @@ def onto_fsaverage(
     )
     warp = spherewarp.register(template, moving, rotation_search=True, device=device, verbose=False)
     out = spherewarp.apply_to_points(warp, start, "inverse")
-    a, b, c = out[faces].transpose(1, 0, 2)
-    folded = int((~(np.einsum("ij,ij->i", a, np.cross(b - a, c - a)) > 0)).sum())
-    return 100 * out, folded
+    # The warp lives on a grid coarser than a sub-millimetre mesh, and folds a few triangles.
+    return unfold(100 * out, faces)

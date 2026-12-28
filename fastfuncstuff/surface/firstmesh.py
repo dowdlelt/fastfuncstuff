@@ -41,6 +41,7 @@ class Tissue:
     labels: np.ndarray  #: aseg numbers
     white: float  #: brightness of white matter
     gray: float  #: brightness of cortex
+    vessels: np.ndarray  #: bool, bright arteries, never white matter
 
 
 def segment_t1(volume, affine, tpm_path, atlas, atlas_affine, device, verbose=False) -> Tissue:
@@ -77,10 +78,11 @@ def segment_t1(volume, affine, tpm_path, atlas, atlas_affine, device, verbose=Fa
             best[more] = share[more]
             labels[more] = int(i)
     assert labels is not None
-    return measure_tissue(image, tissue, labels.cpu().numpy().transpose(2, 1, 0))
+    size = np.linalg.norm(np.asarray(affine)[:3, :3], axis=0)
+    return measure_tissue(image, tissue, labels.cpu().numpy().transpose(2, 1, 0), size)
 
 
-def measure_tissue(image: np.ndarray, tissue: np.ndarray, labels: np.ndarray) -> Tissue:
+def measure_tissue(image: np.ndarray, tissue: np.ndarray, labels: np.ndarray, voxel_mm) -> Tissue:
     """``tissue`` holds the shares of gray, white and fluid, ``(3, i, j, k)``."""
     sure_white = (tissue[1] > 0.9) & np.isin(labels, list(WHITE_LABEL.values()))
     sure_gray = (tissue[0] > 0.9) & np.isin(labels, list(CORTEX_LABEL.values()))
@@ -89,14 +91,37 @@ def measure_tissue(image: np.ndarray, tissue: np.ndarray, labels: np.ndarray) ->
     white, gray = float(np.median(image[sure_white])), float(np.median(image[sure_gray]))
     if not white > gray:
         raise ValueError("white matter is no brighter than gray; is this T1-weighted?")
-    return Tissue(image, tissue.sum(0) > 0.3, labels, white, gray)
+    brain = tissue.sum(0) > 0.3
+    level = np.where(brain, (image - gray) / (white - gray), 0)
+    return Tissue(image, brain, labels, white, gray, arteries(level, tissue[1], voxel_mm))
 
 
-def white_solid(tissue: Tissue, hemi: str, voxel_mm, deep_mm: float = 2.5) -> np.ndarray:
+def arteries(level: np.ndarray, white_share: np.ndarray, voxel_mm, reach_mm=1.5) -> np.ndarray:
+    """Vessels as bright as white matter, which in some scans run through the sulci.
+
+    ``level``: brightness with cortex at 0 and white matter at 1. Blood flowing in is
+    brighter than white matter in the middle of a vessel, where the segmentation, which
+    knows what to expect where, sees no white matter. The rim is no brighter, so what lies
+    within ``reach_mm`` goes too, unless the segmentation calls it white.
+    """
+    pieces, n = ndi.label((level > 1.2) & (white_share < 0.1), np.ones((3, 3, 3)))
+    if not n:
+        return np.zeros(level.shape, bool)
+    volume = np.bincount(pieces.ravel()) * float(np.prod(voxel_mm))
+    volume[0] = 0
+    bright = (volume > 5)[pieces]  # mm3; smaller specks are noise
+    near = ndi.distance_transform_edt(~bright, sampling=voxel_mm) <= reach_mm
+    return near & (white_share < 0.5)
+
+
+def white_solid(
+    tissue: Tissue, hemi: str, voxel_mm, deep_mm: float = 2.5, near_mm: float = 5.0
+) -> np.ndarray:
     """A field above 0.5 inside the white surface of one hemisphere, without cavities.
 
     ``deep_mm``: whatever lies this far from cortex and everything outside the cerebrum
-    counts as inside, which closes ventricles the atlas does not quite cover.
+    counts as inside, which closes ventricles the atlas does not quite cover. Only within
+    ``near_mm`` of a deep structure: elsewhere a misplaced atlas would fill sulci.
     """
     lab = tissue.labels
     both = SIDES["lh"] + SIDES["rh"]
@@ -109,10 +134,12 @@ def white_solid(tissue: Tissue, hemi: str, voxel_mm, deep_mm: float = 2.5) -> np
     inside = (WHITE_LABEL[hemi], *FILLED[hemi])
     outside = (side & ~np.isin(lab, inside) & ~middle) | (~side & ~middle)
     fill = np.isin(lab, (*FILLED[hemi], CALLOSUM[0]))
-    fill |= ndi.distance_transform_edt(~outside, sampling=voxel_mm) > deep_mm
+    near = ndi.distance_transform_edt(~fill, sampling=voxel_mm) < near_mm
+    fill |= near & (ndi.distance_transform_edt(~outside, sampling=voxel_mm) > deep_mm)
 
     level = (tissue.image - tissue.gray) / (tissue.white - tissue.gray)
     field = np.where(tissue.brain, np.clip(level, 0, 1), 0).astype(np.float32)
+    field[tissue.vessels] = 0
     field[fill] = 1
     field[~side] = 0
     solid = field > 0.5
@@ -174,7 +201,12 @@ def first_mesh(
     lo = [max(int(w.min()) - 3, 0) for w in where]
     box = tuple(slice(a, int(w.max()) + 4) for a, w in zip(lo, where, strict=True))
     part = Tissue(
-        tissue.image[box], tissue.brain[box], tissue.labels[box], tissue.white, tissue.gray
+        tissue.image[box],
+        tissue.brain[box],
+        tissue.labels[box],
+        tissue.white,
+        tissue.gray,
+        tissue.vessels[box],
     )
     v, f = mesh_of(white_solid(part, hemi, voxel_mm))
     v = (v + lo) @ to_mesh[:3, :3].T + to_mesh[:3, 3]

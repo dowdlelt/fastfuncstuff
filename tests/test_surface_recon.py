@@ -8,7 +8,7 @@ from scipy.spatial.transform import Rotation
 
 from fastfuncstuff.cli import surffast
 from fastfuncstuff.io.freesurfer import tkr_to_scanner
-from fastfuncstuff.surface.firstmesh import Tissue, first_mesh, measure_tissue, mesh_of
+from fastfuncstuff.surface.firstmesh import Tissue, first_mesh, measure_tissue, mesh_of, white_solid
 from fastfuncstuff.surface.handles import edge_table, euler_number
 from fastfuncstuff.surface.recon import as_stored, geometry
 
@@ -31,7 +31,7 @@ def two_sides():
         labels[ball(at, r)], image[ball(at, r)] = white, 110
         labels[ball(at, 4)] = ventricle
         image[ball(at, 5)] = 20  # larger than its label, as with a warped atlas
-    return Tissue(image, labels > 0, labels, 110.0, 70.0)
+    return Tissue(image, labels > 0, labels, 110.0, 70.0, np.zeros(SHAPE, bool))
 
 
 def test_first_mesh_is_the_right_side_without_its_ventricle():
@@ -50,6 +50,27 @@ def test_triangles_face_out_when_the_axes_are_mirrored():
     v, f = first_mesh(two_sides(), "lh", flip, (1.0, 1.0, 1.0))
     a, b, c = v[f].transpose(1, 0, 2)
     assert np.einsum("ij,ij->i", a, np.cross(b, c)).sum() > 0
+
+
+def test_a_bright_artery_is_left_out_and_bright_white_matter_is_not():
+    tissue = two_sides()
+    vessel = (abs(J - 30) < 2) & (abs(K - 25) < 2) & (I > 63) & (I < 69)
+    tissue.image[vessel] = 200
+    tissue.image[ball((52, 36, 25), 3)] = 200
+    shares = np.stack([(tissue.labels == 3) | vessel, tissue.labels == 2, vessel]).astype(float)
+    tissue = measure_tissue(tissue.image, shares, tissue.labels, (1.0, 1.0, 1.0))
+    solid = white_solid(tissue, "lh", (1.0, 1.0, 1.0)) > 0.5
+    assert not solid[67:].any()
+    assert solid[ball((52, 36, 25), 3)].all()
+
+
+def test_atlas_white_over_a_sulcus_does_not_fill_it():
+    tissue = two_sides()
+    for labelled in (ball((52, 30, 25), 13), ball((52, 42, 25), 6)):
+        tissue.labels[labelled & (tissue.labels != 4)] = 2  # reaches far beyond the white
+    dark = ball((52, 43, 25), 3) & (J > 43)
+    solid = white_solid(tissue, "lh", (1.0, 1.0, 1.0)) > 0.5
+    assert not solid[dark].any()
 
 
 def test_mesh_is_closed_where_two_voxels_touch_along_an_edge():
@@ -90,7 +111,7 @@ def test_wrong_contrast_is_refused():
     tissue = two_sides()
     shares = np.stack([tissue.labels == 3, tissue.labels == 2, tissue.labels == 0]).astype(float)
     with pytest.raises(ValueError, match="T1-weighted"):
-        measure_tissue(200 - tissue.image, shares, tissue.labels)
+        measure_tissue(200 - tissue.image, shares, tissue.labels, (1, 1, 1))
 
 
 def test_a_recon_all_folder_is_never_written(tmp_path, monkeypatch):

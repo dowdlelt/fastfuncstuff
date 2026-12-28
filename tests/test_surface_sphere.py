@@ -5,7 +5,7 @@ import pytest
 from scipy.ndimage import gaussian_filter
 from skimage.measure import marching_cubes
 
-from fastfuncstuff.surface.sphere import to_sphere
+from fastfuncstuff.surface.sphere import to_sphere, unfold
 
 AX = np.arange(48) - 23.7
 X, Y, Z = np.meshgrid(AX, AX, AX, indexing="ij")
@@ -78,3 +78,20 @@ def test_order_of_vertices_does_not_matter_much():
 def test_handles_are_refused():
     with pytest.raises(ValueError, match="handles"):
         to_sphere(*mesh(TORUS))
+
+
+def test_unfold_repairs_folds_and_leaves_the_rest():
+    v, f = mesh(BALL)
+    good = to_sphere(v, f).vertices
+    broken = good.copy()
+    spots = np.arange(100, len(v), 400)
+    for s in spots:  # push a vertex over its neighbours
+        other = f[(f == s).any(1)][0]
+        broken[s] = 3 * good[other].sum(0) - 6.5 * good[s]
+        broken[s] *= 100 / np.linalg.norm(broken[s])
+    assert (volumes(broken, f) <= 0).any()
+    fixed, left = unfold(broken, f)
+    assert left == 0
+    assert (volumes(fixed, f) > 0).all()
+    np.testing.assert_allclose(np.linalg.norm(fixed, axis=1), 100, rtol=1e-3)
+    assert (np.linalg.norm(fixed - broken, axis=1) > 1e-6).mean() < 0.2

@@ -64,17 +64,49 @@ def _files(args) -> tuple[Path, Path, Path | None]:
     return Path(found["tpm"]), Path(found["atlas"]), Path(average) if average else None
 
 
-def _side(folder: str, hemi: str, device: str, fsaverage: str | None, threads: int) -> list[str]:
-    """One hemisphere in its own process; returns its log."""
+def _start(folder: str, hemi: str, threads: int) -> list[str]:
+    """First half of a hemisphere, in its own process; returns its log."""
+    from fastfuncstuff.surface.recon import start_side
+
+    lines: list[str] = []
+    start_side(Path(folder), hemi, threads, lines.append)
+    return lines
+
+
+def _finish(folder: str, hemi: str, device: str, fsaverage: str | None, threads: int) -> list[str]:
     import torch
 
-    from fastfuncstuff.surface.recon import reconstruct_side
+    from fastfuncstuff.surface.recon import finish_side
 
     lines: list[str] = []
     torch.set_num_threads(threads)
     average = Path(fsaverage) if fsaverage else None
-    reconstruct_side(Path(folder), hemi, torch.device(device), average, threads, lines.append)
+    finish_side(Path(folder), hemi, torch.device(device), average, lines.append)
     return lines
+
+
+def make_surfaces(folder: Path, hemis, device, fsaverage: Path | None, threads: int, log) -> None:
+    """All surfaces from the volumes in ``folder``, the sides next to each other."""
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+
+    from fastfuncstuff.surface.recon import share_brightness
+
+    each = max(1, threads // len(hemis))
+    average = str(fsaverage) if fsaverage else None
+    # Processes, not threads: the mesh steps hold Python's lock. Spawned, because a forked
+    # child cannot use the GPU.
+    with ProcessPoolExecutor(len(hemis), mp_context=mp.get_context("spawn")) as pool:
+        jobs = [pool.submit(_start, str(folder), h, each) for h in hemis]
+        for job in jobs:
+            for line in job.result():
+                log(line)
+        if len(hemis) == 2:
+            share_brightness(folder)
+        jobs = [pool.submit(_finish, str(folder), h, str(device), average, each) for h in hemis]
+        for job in jobs:
+            for line in job.result():
+                log(line)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -85,9 +117,6 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"ffs_surffast: {folder} was made by recon-all; choose another name")
     if folder.exists() and any(folder.iterdir()) and not args.overwrite:
         raise SystemExit(f"ffs_surffast: {folder} exists; give -overwrite to write into it")
-
-    import multiprocessing as mp
-    from concurrent.futures import ProcessPoolExecutor, as_completed
 
     import torch
 
@@ -110,18 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         if device.type == "cuda":
             torch.cuda.empty_cache()
         hemis = ("lh", "rh") if args.hemi == "both" else (args.hemi,)
-        threads = max(1, torch.get_num_threads() // len(hemis))
-        # Processes, not threads: the mesh steps hold Python's lock. Spawned, because a
-        # forked child cannot use the GPU.
-        with ProcessPoolExecutor(len(hemis), mp_context=mp.get_context("spawn")) as pool:
-            jobs = [
-                pool.submit(_side, str(folder), h, str(device),
-                            str(fsaverage) if fsaverage else None, threads)
-                for h in hemis
-            ]  # fmt: skip
-            for job in as_completed(jobs):
-                for line in job.result():
-                    log(line)
+        make_surfaces(folder, hemis, device, fsaverage, torch.get_num_threads(), log)
         log(f"done in {time.perf_counter() - begin:.0f} s on {device} -> {folder}")
     return 0
 
