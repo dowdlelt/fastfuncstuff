@@ -1,0 +1,319 @@
+"""Placing the white and pial surfaces of a cortical hemisphere on a T1-weighted image.
+
+Written from the published descriptions only: Dale, Fischl & Sereno 1999 (section 2.7) for
+the energy -- a spring split into a part along the surface and a part across it, plus an
+image term -- and for the rule that the mesh may never cross itself; Fischl & Dale 2000
+(Methods) for the coarse-to-fine smoothing of the image, descent with momentum, and the
+smoothness term that keeps a patch's curvature instead of flattening it. What the papers
+leave open was settled by measuring finished surfaces; SOURCES.md has the origin of every
+rule and constant.
+
+The image term is a *place* here, not a brightness: each vertex looks along its normal for
+the edge and is drawn to it. Near the edge the two are the same (a brightness difference
+divided by the slope is a distance), but a distance does not depend on the contrast of the
+scan, so one weight serves every image.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from fastfuncstuff.processing.interp import trilinear_interpolate
+from fastfuncstuff.processing.weight import _gaussian_smooth_3d
+from fastfuncstuff.surface.crossing import gap_ahead, move_without_crossing
+from fastfuncstuff.surface.mesh import MeshTopology
+
+__all__ = [
+    "PIAL",
+    "WHITE",
+    "BorderStats",
+    "PlaceParams",
+    "Round",
+    "average_with_neighbours",
+    "held_near_subcortex",
+    "place_surface",
+]
+
+#: aseg structures whose border with the white matter is no cortex edge: beside them the
+#: white surface is a cut through the brain, not a boundary to be found in the image.
+#: Lateral ventricle and its inferior horn, thalamus, caudate, third and fourth ventricle,
+#: brainstem, accumbens, ventral diencephalon, choroid plexus, and the corpus callosum.
+SUBCORTICAL = (4, 5, 10, 11, 14, 15, 16, 26, 28, 31, 43, 44, 49, 50, 58, 60, 63, *range(251, 256))
+
+
+@dataclass(frozen=True)
+class BorderStats:
+    """Brightness of the two tissues in this scan, from mris_autodet_gwstats' file."""
+
+    white_mean: float
+    gray_mean: float
+    gray_std: float
+
+    @classmethod
+    def read(cls, path) -> BorderStats:
+        values = {}
+        with open(path) as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2:
+                    values[parts[0]] = parts[1]
+        try:
+            names = ("white_mean", "gray_mean", "gray_std")
+            return cls(*(float(values[k]) for k in names))
+        except KeyError as missing:
+            raise ValueError(f"{path} has no {missing} line; is it autodet.gw.stats?") from None
+
+
+@dataclass(frozen=True)
+class Round:
+    """One search for the border and the moves towards it."""
+
+    sigma: float  # image smoothing, mm
+    reach_in: float  # how far to look along the normal, mm
+    reach_out: float
+    iterations: int
+
+
+@dataclass(frozen=True)
+class PlaceParams:
+    """Weights are fractions of the remaining distance moved per iteration."""
+
+    kind: str  # "white" or "pial"
+    rounds: tuple[Round, ...]
+    image: float = 0.5
+    tangential: float = 0.2
+    curvature: float = 0.3
+    momentum: float = 0.3
+    max_step: float = 0.5  # mm per iteration
+    target_smooth: int = 2  # neighbour averagings of the distance to the border
+    white_level: float = 0.55  # white border: gray mean + this much of the contrast
+    pial_level: float = 1.4  # pial border: this many gray SDs below the gray mean
+    rise: float = 0.25  # rise that marks the far bank of a sulcus, of the contrast
+
+
+WHITE = PlaceParams("white", (Round(0.0, 2.5, 2.5, 6), Round(0.0, 1.0, 1.0, 6)))
+PIAL = PlaceParams(
+    "pial", (Round(0.4, 0.0, 6.0, 12), Round(0.4, 1.0, 1.5, 6), Round(0.4, 1.0, 1.5, 6))
+)
+
+_STEP = 0.1  # mm between samples along a normal
+
+
+class _Mesh:
+    """The neighbour tables the forces need, padded, on the device."""
+
+    def __init__(self, faces: np.ndarray, n: int, device: torch.device, second: int = 24):
+        adj = MeshTopology.from_faces(faces, n).adjacency().astype(np.float32).tocsr()
+        adj.data[:] = 1
+        two = (adj @ adj + adj).tocsr()
+        two.setdiag(0)
+        two.eliminate_zeros()
+        self.faces = torch.as_tensor(np.asarray(faces, np.int64), device=device)
+        self.n = n
+        self.ring, self.ring_w = self._pad(adj, None, device)
+        self.patch, self.patch_w = self._pad(two, second, device)
+
+    @staticmethod
+    def _pad(a, cap, device):
+        deg = np.diff(a.indptr)
+        k = int(deg.max()) if cap is None else int(min(cap, deg.max()))
+        rows = np.repeat(np.arange(a.shape[0]), deg)
+        # Past the cap, entries are taken evenly around the list, not from its start.
+        slot = np.arange(len(rows)) - a.indptr[rows]
+        slot = np.where(deg[rows] > k, slot * k // np.maximum(deg[rows], 1), slot)
+        idx = np.tile(np.arange(a.shape[0])[:, None], (1, k))
+        idx[rows, slot] = a.indices
+        w = np.zeros(idx.shape, np.float32)
+        w[rows, slot] = 1
+        return torch.as_tensor(idx, device=device), torch.as_tensor(w, device=device)
+
+    def mean(self, x: Tensor) -> Tensor:
+        """Mean over the direct neighbours of a (V,) or (V, 3) field."""
+        w = self.ring_w if x.ndim == 1 else self.ring_w[..., None]
+        return (x[self.ring] * w).sum(1) / self.ring_w.sum(1).reshape(-1, *[1] * (x.ndim - 1))
+
+    def normals(self, x: Tensor) -> Tensor:
+        a, b, c = x[self.faces].unbind(1)
+        fn = torch.linalg.cross(b - a, c - a)
+        n = torch.zeros_like(x)
+        for k in range(3):
+            n.index_add_(0, self.faces[:, k], fn)
+        return n / n.norm(dim=1, keepdim=True).clamp_min(1e-12)
+
+    def bend(self, x: Tensor, n: Tensor) -> Tensor:
+        """Signed distance along the normal from each vertex to its patch's own curve.
+
+        The patch (two rings) is fitted as height = c + k r^2 above the tangent plane, the
+        centre vertex left out; c is where a surface of the patch's curvature passes the
+        vertex. A sphere gives zero, so this does not shrink a gyrus as a spring does.
+        """
+        d = x[self.patch] - x[:, None]
+        h = (d * n[:, None]).sum(-1)
+        r2 = (d * d).sum(-1) - h * h
+        w = self.patch_w
+        s0, s1, s2 = w.sum(1), (w * r2).sum(1), (w * r2 * r2).sum(1)
+        t0, t1 = (w * h).sum(1), (w * h * r2).sum(1)
+        det = s0 * s2 - s1 * s1
+        return torch.where(
+            det > 1e-6, (t0 * s2 - t1 * s1) / det.clamp_min(1e-6), t0 / s0.clamp_min(1)
+        )
+
+
+def average_with_neighbours(vertices: np.ndarray, faces: np.ndarray, times: int) -> np.ndarray:
+    """Each vertex replaced by the mean of itself and its neighbours, ``times`` over."""
+    import scipy.sparse as sp
+
+    n = len(vertices)
+    a = MeshTopology.from_faces(faces, n).adjacency().astype(np.float64)
+    a.data[:] = 1
+    a = a + sp.identity(n)
+    w = sp.diags(1 / np.asarray(a.sum(1)).ravel()) @ a
+    x = np.asarray(vertices, np.float64)
+    for _ in range(times):
+        x = w @ x
+    return x
+
+
+def _to_voxels(x: Tensor, inv: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    p = x @ inv[:3, :3].T + inv[:3, 3]
+    return p[..., 0], p[..., 1], p[..., 2]
+
+
+def _along(volume: Tensor, inv: Tensor, x: Tensor, n: Tensor, t: Tensor) -> Tensor:
+    """(V, T) samples of an (i, j, k) volume at distances ``t`` along the normals."""
+    i, j, k = _to_voxels(x[:, None] + t[None, :, None] * n[:, None], inv)
+    # trilinear_interpolate reads (z, y, x) volumes; ours is (i, j, k), so i is its z.
+    return trilinear_interpolate(volume, k.ravel(), j.ravel(), i.ravel()).reshape(i.shape)
+
+
+def held_near_subcortex(
+    vertices: np.ndarray, faces: np.ndarray, seg: np.ndarray, tkr: np.ndarray, depth: float = 2.0
+) -> np.ndarray:
+    """(V,) bool: vertices with a subcortical structure within ``depth`` mm outwards."""
+    from scipy.ndimage import map_coordinates
+
+    from fastfuncstuff.surface.mesh import vertex_normals
+
+    n = vertex_normals(vertices, MeshTopology.from_faces(faces, len(vertices)))
+    inv = np.linalg.inv(tkr)
+    mask = np.isin(np.asarray(seg).astype(np.int32), SUBCORTICAL).astype(np.uint8)
+    held = np.zeros(len(vertices), bool)
+    for t in np.arange(0.0, depth + 1e-6, 0.5):
+        p = (vertices + t * n) @ inv[:3, :3].T + inv[:3, 3]
+        held |= map_coordinates(mask, p.T, order=0) > 0
+    return held
+
+
+def _white_edge(profile: Tensor, t: Tensor, level: float) -> tuple[Tensor, Tensor]:
+    """Distance to the nearest place where the brightness falls through ``level``."""
+    a, b = profile[:, :-1], profile[:, 1:]
+    falls = (a > level) & (b <= level)
+    best, k = torch.where(falls, t[:-1].abs(), torch.inf).min(1)
+    rows = torch.arange(len(k), device=k.device)
+    a, b = a[rows, k], b[rows, k]
+    part = ((a - level) / (a - b).clamp_min(1e-6)).clamp(0, 1)
+    found = torch.isfinite(best)
+    return torch.where(found, t[k] + part * _STEP, 0.0), found
+
+
+def _pial_edge(profile: Tensor, t: Tensor, level: float, rise: float) -> tuple[Tensor, Tensor]:
+    """Distance to where the brightness first falls to ``level``, or the floor of its dip.
+
+    Where two banks touch, the brightness never falls that far: it dips and rises again,
+    and the dip is the border.
+    """
+    n_t = len(t)
+    order = torch.arange(n_t, device=t.device)[None]
+    risen = profile > torch.cummin(profile, 1).values + rise
+    first_below = torch.where(profile < level, order, n_t).min(1).values
+    first_risen = torch.where(risen, order, n_t).min(1).values
+    before = torch.where(order <= first_risen[:, None], profile, torch.inf)
+    k = torch.where(first_below <= first_risen, first_below.clamp(max=n_t - 1), before.argmin(1))
+    return t[k], (first_below < n_t) | (first_risen < n_t)
+
+
+def place_surface(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    image: np.ndarray,
+    tkr: np.ndarray,
+    stats: BorderStats,
+    params: PlaceParams = WHITE,
+    hold: np.ndarray | None = None,
+    device: torch.device | None = None,
+    log=None,
+) -> np.ndarray:
+    """Move ``vertices`` (tkregister mm) onto the white or pial border in ``image``.
+
+    ``tkr`` takes voxel indices of ``image`` to the vertices' frame; ``hold`` marks vertices
+    that may not move. The mesh keeps its vertices and faces.
+    """
+    device = device or torch.device("cpu")
+    f32 = torch.float32
+    x_np = np.asarray(vertices, np.float64)
+    mesh = _Mesh(faces, len(x_np), device)
+    vol = torch.as_tensor(np.asarray(image, np.float32), device=device)
+    inv = torch.as_tensor(np.linalg.inv(tkr), dtype=f32, device=device)
+    voxel = float(np.abs(np.linalg.det(tkr[:3, :3])) ** (1 / 3))
+    free = torch.ones(len(x_np), dtype=f32, device=device)
+    if hold is not None:
+        free[torch.as_tensor(np.asarray(hold, bool), device=device)] = 0
+    faces_np = np.asarray(faces, np.int32)
+    contrast = stats.white_mean - stats.gray_mean
+
+    smooth, last_sigma = vol, 0.0
+    velocity = torch.zeros((len(x_np), 3), dtype=f32, device=device)
+    for r, look in enumerate(params.rounds):
+        if look.sigma != last_sigma:
+            smooth = _gaussian_smooth_3d(vol, look.sigma / voxel) if look.sigma > 0 else vol
+            last_sigma = look.sigma
+        t = torch.arange(round(-look.reach_in / _STEP), round(look.reach_out / _STEP) + 1)
+        t = t.to(device, f32) * _STEP
+        x = torch.as_tensor(x_np, dtype=f32, device=device)
+        n = mesh.normals(x)
+        prof = _along(smooth, inv, x, n, t)
+        if params.kind == "white":
+            s, found = _white_edge(prof, t, stats.gray_mean + params.white_level * contrast)
+        else:
+            level = stats.gray_mean - params.pial_level * stats.gray_std
+            s, found = _pial_edge(prof, t, level, params.rise * contrast)
+            # Neither bank may take more than half of the space between them.
+            gap = gap_ahead(x_np, faces_np, n.cpu().numpy(), 2 * look.reach_out)
+            half = torch.as_tensor(gap, dtype=f32, device=device) / 2
+            found = found | (half < look.reach_out)
+            s = torch.minimum(torch.where(found, s, 0.0), half)
+        # The distance, averaged with the neighbours that found one.
+        w = found.to(f32)
+        s = s * w
+        for _ in range(params.target_smooth):
+            s, w = 0.5 * (s + mesh.mean(s)), 0.5 * (w + mesh.mean(w))
+        s = torch.where(w > 0, s / w.clamp_min(1e-6), 0.0)
+        goal = x + s[:, None] * n
+        sure = w.clamp(max=1.0)
+        cut = 0
+        for _ in range(look.iterations):
+            n = mesh.normals(x)
+            pull = ((goal - x) * n).sum(1) * sure
+            m = mesh.mean(x) - x
+            along = m - (m * n).sum(1, keepdim=True) * n
+            f = params.image * pull + params.curvature * mesh.bend(x, n)
+            velocity = params.momentum * velocity + f[:, None] * n + params.tangential * along
+            size = velocity.norm(dim=1, keepdim=True).clamp_min(1e-12)
+            velocity = velocity * (params.max_step / size).clamp(max=1.0) * free[:, None]
+            new, short = move_without_crossing(x_np, faces_np, velocity.cpu().numpy())
+            cut += short
+            velocity = torch.as_tensor(new - x_np, dtype=f32, device=device)
+            x_np = new
+            x = torch.as_tensor(x_np, dtype=f32, device=device)
+        if log is not None:
+            left = float(((goal - x) * mesh.normals(x)).sum(1).abs().median())
+            log(
+                f"round {r + 1}/{len(params.rounds)}: border found at "
+                f"{float(found.float().mean()):.1%}, median distance left {left:.3f} mm, "
+                f"{cut} steps shortened"
+            )
+    return x_np
