@@ -483,7 +483,14 @@ def _make_room(x, faces, image, tkr, stats, params, hold, device, log) -> np.nda
     for _ in range(3):
         free |= (adj @ free.astype(np.float32)) > 0
     free &= may
-    again = replace(params, room=(0.0, 0.0), shelf=(-9.0, -8.0), gray_depth=0.5, shelf_top=1.0)
+    again = replace(
+        params,
+        rounds=tuple(replace(r, together=8) for r in params.rounds),
+        room=(0.0, 0.0),
+        shelf=(-9.0, -8.0),
+        gray_depth=0.5,
+        shelf_top=1.0,
+    )
     step = place_surface(x, faces, image, tkr, stats, again, ~free, device) - x
     inwards = -(step * n).sum(1)
     lack = np.maximum(params.room[1] - room, 0)
