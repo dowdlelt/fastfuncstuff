@@ -199,6 +199,7 @@ class Round:
     iterations: int
     deeper: float = 0.0  # mm further inwards that the white is read, but no border looked for
     together: int = 0  # neighbour averagings of each step
+    second_look: float = 0.0  # mm outwards, for a pial that finds no border within reach_out
 
 
 @dataclass(frozen=True)
@@ -236,6 +237,7 @@ class PlaceParams:
     rise: float = 0.35  # rise that marks the far bank of a sulcus, of the contrast
     fill: int = 20  # neighbour averagings that carry the distance to where none was found
     min_depth: float = 0.8  # mm the pial keeps from the white
+    no_rise: float = 0.1  # a second look ends where the brightness rises by this much contrast
     flat: float = 0.05  # floor of a sulcus: this close to its lowest point, of the contrast
 
 
@@ -244,7 +246,12 @@ WHITE = PlaceParams("white", (Round(0.0, 2.5, 2.5, 6, deeper=2.0), Round(0.0, 1.
 # dura, so the last two read the image as it is.
 PIAL = PlaceParams(
     "pial",
-    (Round(0.4, 0.0, 6.0, 20, together=8), Round(0.0, 1.0, 1.5, 10), Round(0.0, 1.0, 1.5, 10)),
+    (
+        Round(0.4, 0.0, 6.0, 20, together=8),
+        # Some places come to a halt more than 1.5 mm short of the border in the first round.
+        Round(0.0, 1.0, 1.5, 10, second_look=4.0),
+        Round(0.0, 1.0, 1.5, 10),
+    ),
 )
 
 _STEP = 0.1  # mm between samples along a normal
@@ -511,6 +518,22 @@ def _pial_edge(
     return t[k], (first_below < n_t) | (first_risen < n_t)
 
 
+def _falls_to(profile: Tensor, t: Tensor, level: float, rise: float) -> tuple[Tensor, Tensor]:
+    """Distance to where the brightness has fallen to ``level`` without rising on the way.
+
+    A rise means something else begins, most often dura behind a dark line too thin to show
+    as dark; the dark beyond it is not the edge of the cortex.
+    """
+    outside = t >= 0
+    profile, t = profile[:, outside], t[outside]
+    below = profile < level
+    first = below.to(torch.int8).argmax(1)
+    risen = profile > torch.cummin(profile, 1).values + rise
+    order = torch.arange(len(t), device=t.device)[None]
+    clear = ~(risen & (order <= first[:, None])).any(1)
+    return t[first], below.any(1) & clear
+
+
 def _around(vertices: np.ndarray, faces: np.ndarray, free: np.ndarray, reach: float):
     """Vertices within ``reach`` mm of a free one, and the faces wholly among them."""
     from scipy.spatial import KDTree
@@ -639,7 +662,7 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log, white=No
             smooth = _gaussian_smooth_3d(vol, look.sigma / voxel) if look.sigma > 0 else vol
             last_sigma = look.sigma
         inwards = look.reach_in + look.deeper
-        outwards = look.reach_out
+        outwards = max(look.reach_out, look.second_look)
         if params.kind == "white":
             outwards = max(outwards, params.see_out)
         t = torch.arange(round(-inwards / _STEP), round(outwards / _STEP) + 1)
@@ -664,7 +687,12 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log, white=No
             s, found = _white_edge(prof, t, level, (look.reach_in, look.reach_out))
         else:
             level = stats.gray_mean - params.pial_level * stats.gray_std
-            s, found = _pial_edge(prof, t, level, params.rise * contrast, params.flat * contrast)
+            near = int((t <= look.reach_out + 1e-4).sum())
+            rise, flat = params.rise * contrast, params.flat * contrast
+            s, found = _pial_edge(prof[:, :near], t[:near], level, rise, flat)
+            if look.second_look > look.reach_out:
+                far, seen = _falls_to(prof, t, level, params.no_rise * contrast)
+                s, found = torch.where(found, s, far), found | seen
             # Neither bank may take more than half of the space between them.
             gap = gap_ahead(x_np, faces_np, n.cpu().numpy(), 2 * look.reach_out)
             half = torch.as_tensor(gap, dtype=f32, device=device) / 2
