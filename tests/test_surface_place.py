@@ -329,6 +329,16 @@ def test_an_uneven_white_does_not_jam_the_way_to_the_pial():
     assert not crossing_faces(x, f).any()
 
 
+def test_a_pial_left_short_by_the_first_round_still_gets_there():
+    image, tkr = _ball()
+    v, f = _sphere(12.0)
+    # Two steps instead of twenty: far from the dark, as beside a crowded fold.
+    rounds = (replace(PIAL.rounds[0], iterations=2), *PIAL.rounds[1:])
+    stats = BorderStats(110.0, 70.0, 10.0)
+    out = place_surface(v, f, image, tkr, stats, replace(PIAL, rounds=rounds), white=v)
+    assert np.median(np.linalg.norm(out, axis=1)) == pytest.approx(15.0, abs=0.4)
+
+
 def test_two_banks_with_no_dark_between_them_meet_halfway():
     """A sulcus too tight to see: all gray between two white blocks 5 mm apart."""
     v, f = _two_sheets(5.0)
@@ -420,6 +430,17 @@ def test_pial_stops_at_a_thin_dark_line_before_dura():
     v, f = _sphere(12.0)
     x = place_surface(v, f, image + dura.astype(np.float32), tkr, STATS, PIAL, device=CPU, white=v)
     assert np.percentile(np.linalg.norm(x, axis=1), 95) < 15.6
+
+
+def test_the_second_look_does_not_see_past_a_faint_line():
+    from fastfuncstuff.surface.place import _falls_to
+
+    t = torch.arange(0, 5, 1.0)
+    # Gray, a line too faint to be dark, dura, and the dark behind it; then plain gray and dark.
+    profile = torch.tensor([[70.0, 60, 75, 75, 20], [70, 70, 65, 40, 20]])
+    s, seen = _falls_to(profile, t, level=50.0, rise=4.0)
+    assert seen.tolist() == [False, True]
+    assert s[1] == 3
 
 
 def test_averaging_counts_the_vertex_itself():

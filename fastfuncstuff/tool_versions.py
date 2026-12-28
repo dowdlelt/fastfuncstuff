@@ -105,7 +105,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_shiftcorr": "1.0.0",
     "ffs_util_spikehunt": "1.0.0",
     "ffs_util_surf2layers": "1.0.0",
-    "ffs_util_placesurf": "3.2.0",  # 3.2.0: pial without -stats measures beside the white; 3.1.0: -even_along
+    "ffs_util_placesurf": "4.0.0",  # 4.0.0: pial looks again, further, where it stopped short; 3.2.0: pial without -stats measures beside the white; 3.1.0: -even_along
     "ffs_util_surfmask": "1.0.0",
     "ffs_util_surf2vox": "1.0.0",
     "ffs_util_surfplot": "1.0.0",
