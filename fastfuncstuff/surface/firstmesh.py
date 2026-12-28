@@ -93,6 +93,7 @@ def measure_tissue(image: np.ndarray, tissue: np.ndarray, labels: np.ndarray, vo
         raise ValueError("white matter is no brighter than gray; is this T1-weighted?")
     brain = tissue.sum(0) > 0.3
     level = np.where(brain, (image - gray) / (white - gray), 0)
+    labels = gray_by_brightness(level, labels, brain, voxel_mm)
     return Tissue(image, brain, labels, white, gray, arteries(level, tissue[1], voxel_mm))
 
 
@@ -112,6 +113,22 @@ def arteries(level: np.ndarray, white_share: np.ndarray, voxel_mm, reach_mm=1.5)
     bright = (volume > 5)[pieces]  # mm3; smaller specks are noise
     near = ndi.distance_transform_edt(~bright, sampling=voxel_mm) <= reach_mm
     return near & (white_share < 0.5)
+
+
+def gray_by_brightness(
+    level: np.ndarray, labels: np.ndarray, brain: np.ndarray, voxel_mm, near_mm: float = 5.0
+) -> np.ndarray:
+    """The labels with dark "white matter" called cortex, away from the deep structures.
+
+    The average brain's white matter reaches past the subject's own in thin strips, and
+    those cut the cortex label into pieces.
+    """
+    deep = np.isin(labels, (*FILLED["lh"], *FILLED["rh"], CALLOSUM[0], THIRD_VENTRICLE))
+    away = ndi.distance_transform_edt(~deep, sampling=voxel_mm) > near_mm
+    out = labels.copy()
+    for hemi, white in WHITE_LABEL.items():
+        out[(labels == white) & (level < 0.5) & brain & away] = CORTEX_LABEL[hemi]
+    return out
 
 
 def white_solid(

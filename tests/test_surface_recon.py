@@ -8,7 +8,14 @@ from scipy.spatial.transform import Rotation
 
 from fastfuncstuff.cli import surffast
 from fastfuncstuff.io.freesurfer import tkr_to_scanner
-from fastfuncstuff.surface.firstmesh import Tissue, first_mesh, measure_tissue, mesh_of, white_solid
+from fastfuncstuff.surface.firstmesh import (
+    Tissue,
+    first_mesh,
+    gray_by_brightness,
+    measure_tissue,
+    mesh_of,
+    white_solid,
+)
 from fastfuncstuff.surface.handles import edge_table, euler_number
 from fastfuncstuff.surface.recon import as_stored, geometry
 
@@ -71,6 +78,17 @@ def test_atlas_white_over_a_sulcus_does_not_fill_it():
     dark = ball((52, 43, 25), 3) & (J > 43)
     solid = white_solid(tissue, "lh", (1.0, 1.0, 1.0)) > 0.5
     assert not solid[dark].any()
+
+
+def test_dark_white_matter_label_becomes_cortex_but_not_beside_a_ventricle():
+    tissue = two_sides()
+    level = (tissue.image - 70) / 40
+    wide = tissue.labels.copy()
+    wide[wide == 3] = 2  # the average brain's white matter covers the cortex
+    out = gray_by_brightness(level, wide, tissue.brain, (1.0, 1.0, 1.0))
+    assert (out[tissue.labels == 3] == 3).all()
+    near = ball((52, 30, 25), 5) & (tissue.labels == 2)  # dark rim of the ventricle
+    assert near.any() and (out[near] == 2).all()
 
 
 def test_mesh_is_closed_where_two_voxels_touch_along_an_edge():
