@@ -45,7 +45,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Tissue brightness, autodet.gw.stats.?h.dat.")  # fmt: skip
     p.add_argument("-out", required=True, help="Surface to write; never the input itself.")
     p.add_argument("-seg", help="aseg.presurf.mgz: hold vertices beside subcortical structures "
-                   "still (white).")  # fmt: skip
+                   "still; for the pial also beside hippocampus and amygdala.")  # fmt: skip
     p.add_argument("-cortex", metavar="LABEL",
                    help="?h.cortex.label: hold every vertex outside it still.")  # fmt: skip
     p.add_argument("-patch", metavar="LABEL", help="Move only the vertices in this label.")
@@ -69,7 +69,9 @@ def main(argv: list[str] | None = None) -> int:
     from fastfuncstuff.io.freesurfer import read_surface, tkr_to_scanner, write_surface_like
     from fastfuncstuff.surface.agreement import surface_faults
     from fastfuncstuff.surface.place import (
+        NO_PIAL,
         PIAL,
+        SUBCORTICAL,
         WHITE,
         BorderStats,
         held_near_subcortex,
@@ -109,7 +111,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.seg:
         seg = load_nifti(args.seg)
         hold |= held_near_subcortex(
-            x, surf.faces, np.asarray(seg.dataobj), to_mesh @ np.asarray(seg.affine)
+            x,
+            surf.faces,
+            np.asarray(seg.dataobj),
+            to_mesh @ np.asarray(seg.affine),
+            structures=SUBCORTICAL if args.surf == "white" else SUBCORTICAL + NO_PIAL,
         )
     white = None
     if args.surf == "pial":

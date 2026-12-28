@@ -17,6 +17,7 @@ from fastfuncstuff.surface.crossing import (
 from fastfuncstuff.surface.icosphere import icosphere
 from fastfuncstuff.surface.mesh import MeshTopology, vertex_normals
 from fastfuncstuff.surface.place import (
+    NO_PIAL,
     PIAL,
     WHITE,
     BorderStats,
@@ -337,6 +338,17 @@ def test_vertices_beside_a_subcortical_structure_are_held():
     n = vertex_normals(v, MeshTopology.from_faces(f, len(v)))
     assert held[n[:, 2] > 0.95].all()
     assert not held[n[:, 2] < 0.5].any()
+
+
+def test_hippocampus_holds_only_when_asked_for():
+    v, f = _sphere(10.0)
+    tkr = np.eye(4)
+    tkr[:3, 3] = -15
+    seg = np.zeros((31, 31, 31), np.int16)
+    seg[:, :, 25:29] = 17
+    top = v[:, 2] > 9.5
+    assert not held_near_subcortex(v, f, seg, tkr).any()
+    assert held_near_subcortex(v, f, seg, tkr, structures=NO_PIAL)[top].all()
 
 
 def test_averaging_counts_the_vertex_itself():

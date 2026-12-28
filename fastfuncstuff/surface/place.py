@@ -46,6 +46,10 @@ __all__ = [
 #: brainstem, accumbens, ventral diencephalon, choroid plexus, and the corpus callosum.
 SUBCORTICAL = (4, 5, 10, 11, 14, 15, 16, 26, 28, 31, 43, 44, 49, 50, 58, 60, 63, *range(251, 256))
 
+#: Hippocampus and amygdala: gray matter, but no cortex with a pial surface of its own to
+#: find. The white has a border beside them, so only the pial is held there, on the white.
+NO_PIAL = (17, 18, 53, 54)
+
 
 @dataclass(frozen=True)
 class BorderStats:
@@ -237,16 +241,21 @@ def _along(volume: Tensor, inv: Tensor, x: Tensor, n: Tensor, t: Tensor) -> Tens
 
 
 def held_near_subcortex(
-    vertices: np.ndarray, faces: np.ndarray, seg: np.ndarray, tkr: np.ndarray, depth: float = 2.0
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    seg: np.ndarray,
+    tkr: np.ndarray,
+    depth: float = 2.0,
+    structures: tuple[int, ...] = SUBCORTICAL,
 ) -> np.ndarray:
-    """(V,) bool: vertices with a subcortical structure within ``depth`` mm outwards."""
+    """(V,) bool: vertices with one of ``structures`` within ``depth`` mm outwards."""
     from scipy.ndimage import map_coordinates
 
     from fastfuncstuff.surface.mesh import vertex_normals
 
     n = vertex_normals(vertices, MeshTopology.from_faces(faces, len(vertices)))
     inv = np.linalg.inv(tkr)
-    mask = np.isin(np.asarray(seg).astype(np.int32), SUBCORTICAL).astype(np.uint8)
+    mask = np.isin(np.asarray(seg).astype(np.int32), structures).astype(np.uint8)
     held = np.zeros(len(vertices), bool)
     for t in np.arange(0.0, depth + 1e-6, 0.5):
         p = (vertices + t * n) @ inv[:3, :3].T + inv[:3, 3]
