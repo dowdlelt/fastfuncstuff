@@ -502,8 +502,9 @@ def _lay_out(state, n: int, tries: int, sweeps: int) -> tuple[np.ndarray, int]:
     Which vertices are the last four, and where the next ones settle, is chance, and a layout
     keeps its large-scale faults from a few hundred vertices on. How unevenly the areas are
     spread tells them: 0.49-0.54 for sound layouts of one difficult cortex, 0.61-0.70 for poor
-    ones. The energy does not: a folded triangle counts below zero there, so that one of the
-    worst came out as the best.
+    ones. The energy does not: thinning leaves triangles with one side longer than the other
+    two together, and theirs falls below zero as they are crushed, so that one of the worst
+    came out as the best.
     """
     rng = np.random.default_rng(0)
     best, least, took = None, np.inf, 0
