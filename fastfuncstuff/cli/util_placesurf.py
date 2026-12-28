@@ -7,7 +7,8 @@ Usage:
         -stats autodet.gw.stats.lh.dat -seg aseg.presurf.mgz -out lh.white
     ffs_util_placesurf -surf pial -in lh.white -image brain.finalsurfs.mgz \
         -stats autodet.gw.stats.lh.dat -cortex lh.cortex.label -out lh.pial
-    ffs_util_placesurf -surf pial -in lh.pial -patch bad_spot.label ... -out lh.pial.fixed
+    ffs_util_placesurf -surf pial -in lh.pial -patch bad_spot.label -white lh.white ... \
+        -out lh.pial.fixed
 """
 
 from __future__ import annotations
@@ -48,6 +49,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("-cortex", metavar="LABEL",
                    help="?h.cortex.label: hold every vertex outside it still.")  # fmt: skip
     p.add_argument("-patch", metavar="LABEL", help="Move only the vertices in this label.")
+    p.add_argument("-white", metavar="SURFACE",
+                   help="White surface a pial must stay outside of. Default: -in; with -patch "
+                   "give it, or nothing keeps the patch off the white.")  # fmt: skip
     p.add_argument("-nsmooth", type=int, default=None,
                    help="Average the start mesh with its neighbours this many times first. "
                    "Default: 5 for white without -patch or -cortex, else 0.")  # fmt: skip
@@ -107,6 +111,16 @@ def main(argv: list[str] | None = None) -> int:
         hold |= held_near_subcortex(
             x, surf.faces, np.asarray(seg.dataobj), to_mesh @ np.asarray(seg.affine)
         )
+    white = None
+    if args.surf == "pial":
+        if args.white:
+            white = read_surface(args.white).vertices
+            if len(white) != n:
+                raise SystemExit(
+                    f"ffs_util_placesurf: {args.white} is not the mesh of {args.input}"
+                )
+        elif not args.patch:
+            white = given
     log = None if args.quiet else lambda m: print(f"  {m}", flush=True)
     x = place_surface(
         x,
@@ -118,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
         hold,
         device,
         log,
+        white,
     )
     write_surface_like(args.out, args.input, x)
     if not args.quiet:

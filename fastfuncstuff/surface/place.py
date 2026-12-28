@@ -95,12 +95,14 @@ class PlaceParams:
     white_level: float = 0.55  # white border: gray mean + this much of the contrast
     pial_level: float = 1.4  # pial border: this many gray SDs below the gray mean
     rise: float = 0.25  # rise that marks the far bank of a sulcus, of the contrast
+    fill: int = 20  # neighbour averagings that carry the distance to where none was found
+    min_depth: float = 0.8  # mm the pial keeps from the white
     flat: float = 0.05  # floor of a sulcus: this close to its lowest point, of the contrast
 
 
 WHITE = PlaceParams("white", (Round(0.0, 2.5, 2.5, 6), Round(0.0, 1.0, 1.0, 6)))
 PIAL = PlaceParams(
-    "pial", (Round(0.4, 0.0, 6.0, 12), Round(0.4, 1.0, 1.5, 6), Round(0.4, 1.0, 1.5, 6))
+    "pial", (Round(0.4, 0.0, 6.0, 20), Round(0.4, 1.0, 1.5, 10), Round(0.4, 1.0, 1.5, 10))
 )
 
 _STEP = 0.1  # mm between samples along a normal
@@ -291,11 +293,13 @@ def place_surface(
     hold: np.ndarray | None = None,
     device: torch.device | None = None,
     log=None,
+    white: np.ndarray | None = None,
 ) -> np.ndarray:
     """Move ``vertices`` (tkregister mm) onto the white or pial border in ``image``.
 
     ``tkr`` takes voxel indices of ``image`` to the vertices' frame; ``hold`` marks vertices
-    that may not move; they come back exactly as they were given. The mesh keeps its vertices
+    that may not move; ``white``, for a pial surface, holds the white vertices it must stay
+    outside of. Held vertices come back exactly as they were given. The mesh keeps its vertices
     and faces. When few vertices are free, as in a repair, only their surroundings are
     worked on, with the same result.
     """
@@ -309,17 +313,18 @@ def place_surface(
     args = (image, tkr, stats, params, device, log)
     with numba_threads():
         if may.mean() > 0.5:
-            return _place(given, np.asarray(faces, np.int32), may, *args)
+            return _place(given, np.asarray(faces, np.int32), may, *args, white)
         # Far enough for a far bank to be seen, and two rings of long triangles beyond.
         reach = 2 * max(r.reach_out for r in params.rounds) + 3.0
         near, sub = _around(given, faces, may, reach)
         out = given.copy()
-        moved = _place(given[near], sub, may[near], *args)
+        inner = None if white is None else white[near]
+        moved = _place(given[near], sub, may[near], *args, inner)
         out[may] = moved[may[near]]
     return out
 
 
-def _place(x_np, faces_np, may, image, tkr, stats, params, device, log) -> np.ndarray:
+def _place(x_np, faces_np, may, image, tkr, stats, params, device, log, white=None) -> np.ndarray:
     f32 = torch.float32
     x_np = uncross(x_np.astype(np.float32), faces_np, may)
     mesh = _Mesh(faces_np, len(x_np), device)
@@ -329,6 +334,9 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log) -> np.nd
     free = torch.as_tensor(may, dtype=f32, device=device)
     contrast = stats.white_mean - stats.gray_mean
     guard = CrossingGuard(faces_np, may)
+    if white is not None:
+        base = torch.as_tensor(np.asarray(white), dtype=f32, device=device)
+        base_n = mesh.normals(base)
 
     smooth, last_sigma = vol, 0.0
     velocity = torch.zeros((len(x_np), 3), dtype=f32, device=device)
@@ -349,17 +357,20 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log) -> np.nd
             # Neither bank may take more than half of the space between them.
             gap = gap_ahead(x_np, faces_np, n.cpu().numpy(), 2 * look.reach_out)
             half = torch.as_tensor(gap, dtype=f32, device=device) / 2
-            # A vertex that found nothing is told to stay: pushed on through the gray matter
-            # it only jams against its neighbours.
-            s = torch.minimum(torch.where(found, s, 0.0), half)
-            found = found | (half < look.reach_out)
+            s = torch.minimum(s, half)
         # The distance, averaged with the neighbours that found one.
         w = found.to(f32)
         s = s * w
         for _ in range(params.target_smooth):
             s, w = 0.5 * (s + mesh.mean(s)), 0.5 * (w + mesh.mean(w))
+        for _ in range(params.fill):
+            # Where nothing was found, carry the distance in from around the place.
+            far_w, far_s = mesh.mean(w), mesh.mean(s)
+            s, w = torch.where(w > 0.05, s, far_s), torch.where(w > 0.05, w, far_w)
         s = torch.where(w > 0, s / w.clamp_min(1e-6), 0.0)
         goal = x + s[:, None] * n
+        # A distance carried in from around pulls weakly: at 0.25 to 1 of the full pull the
+        # insula and temporal pole came out worse.
         sure = w.clamp(max=1.0)
         cut = 0
         for _ in range(look.iterations):
@@ -369,6 +380,9 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log) -> np.nd
             along = m - (m * n).sum(1, keepdim=True) * n
             f = params.image * pull + params.curvature * mesh.bend(x, n)
             velocity = params.momentum * velocity + f[:, None] * n + params.tangential * along
+            if white is not None:
+                lack = params.min_depth - ((x + velocity - base) * base_n).sum(1, keepdim=True)
+                velocity = velocity + params.image * lack.clamp_min(0) * base_n
             size = velocity.norm(dim=1, keepdim=True).clamp_min(1e-12)
             velocity = velocity * (params.max_step / size).clamp(max=1.0) * free[:, None]
             new, short = guard.move(x_np, velocity.cpu().numpy())

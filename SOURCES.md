@@ -24,13 +24,15 @@ Fischl 2000 = Fischl & Dale, PNAS 97:11050-11055, Methods.
 | Dip where two banks touch, noticed by a rise of 0.25 of the contrast | Own idea; rises of 4, 8, 16 and none compared (8 best at contrast 37, 16 at contrast 60) |
 | Middle of the dip's floor, within 0.05 of the contrast | Own idea, for flat floors; no effect on distances up to 0.05 |
 | At most half of the gap to the far bank | Fischl 2000: opposing banks settle "at approximately the midpoint of the sulcus"; the ray search is our own |
+| Where no border is found: the distance is carried in from the cortex around, 20 averagings, and pulls weakly | Own idea; compared with staying put, going halfway to the far bank, and a fainter rise; stronger pulls (0.25, 0.5, 1) compared and worse |
+| Pial keeps 0.8 mm from the white | Own idea, below the 1 mm that 99% of cortex exceeds (Fischl 2000). 0, 0.5 and 0.8 compared: 0.8 left no pial-white crossing on tune01 lh, tune02 rh, tune03 lh |
 | White means, gray means, gray SD | Read from the run's `autodet.gw.stats.?h.dat` by name |
 | Five averagings of the start mesh (white) | The logged command (`--nsmooth 5`). That a vertex counts in its own mean: measured, this form reproduces the vertices FreeSurfer held still to under 0.001 mm |
 | Vertices held still beside subcortical structures | That it is done: help page (`--rip-bg`, `--rip-midline`). Which structures: measured on three left hemispheres, the share of still vertices within 2 mm of each aseg label. 0.83 to 1.00 for 4, 10, 14, 16, 26, 28, 43, 49, 60 and 251-255. Labels 5, 11, 15, 31, 44, 50, 58 and 63 were added as neighbours or by symmetry, not measured. Putamen (12) scored 0.85 to 0.90 and was left out by oversight; to be tested |
 | Outward probe of 2 mm in 0.5 mm steps | Own idea, from the 2 mm above |
 | Search 2.5 mm each way (white), 6 mm out (pial), then shorter | Own choice: white from the start distances (99% under 1.9 mm); pial from thickness, 99% under 4.5 mm (Fischl 2000), plus room |
 | Weights: image 0.3, tangential 0.8, curvature 0.1, momentum 0.3 | Measured: sweeps on one or more left hemispheres |
-| Largest step 0.3 mm; iterations per round | Measured for speed and distance |
+| Largest step 0.3 mm; iterations per round | Measured for speed and distance: 0.3 and 0.5 mm; 24 and 40 pial iterations |
 | Two averagings of the border distance | Own idea; 0, 1, 2 and 4 compared |
 
 ## Crossings (`crossing.py`)
@@ -50,3 +52,12 @@ Fischl 2000 = Fischl & Dale, PNAS 97:11050-11055, Methods.
 |---|---|
 | Thickness: mean of the closest distances both ways | Fischl 2000 |
 | Distance to the other surface | The hand-off, point 2 |
+
+## Tried and left out
+
+A gray level that follows the local gray brightness (worse on two of three brains); pushing
+on through gray matter where no border is found (vertices jam).
+
+The faults that led to the 0.8 mm floor and the filled-in distances were reported by the
+tester `mac_agent` as places on the brain, in plain words: no code, constants or account of how
+FreeSurfer does a step.

@@ -184,6 +184,30 @@ def test_two_banks_with_no_dark_between_them_meet_halfway():
     assert abs(low.mean() - 10.5) < 0.4 and abs(high.mean() - 10.5) < 0.4
 
 
+def test_pial_keeps_off_the_white_where_the_image_says_nothing():
+    v, f = _sphere(12.0)
+    _, tkr = _ball()
+    image = np.full((48, 48, 48), 70.0, np.float32)  # gray everywhere, no border to find
+    x = place_surface(v, f, image, tkr, STATS, PIAL, device=CPU, white=v)
+    assert np.linalg.norm(x, axis=1).min() > 12.5
+    both = np.concatenate([v, x])
+    assert not crossing_faces(both, np.concatenate([f, f + len(v)])).any()
+
+
+def test_a_place_without_a_border_follows_the_cortex_around_it():
+    image, tkr = _ball()
+    r = np.linalg.norm(np.stack(np.indices(image.shape)) - 23.5, axis=0)
+    image[24:][r[24:] > 13] = 70  # gray without end on the +x side
+    v, f = _sphere(12.0)
+    x = place_surface(v, f, image, tkr, STATS, PIAL, device=CPU, white=v)
+    r = np.linalg.norm(x, axis=1)
+    beside = (v[:, 0] > 1.0) & (v[:, 0] < 2.5)
+    assert beside.sum() > 50
+    # Left alone it would sit at the least depth, 12.8; the border around is at 14.78. The
+    # carried-in distance pulls weakly on purpose, so it need not arrive.
+    assert 13.4 < np.median(r[beside]) < 15.0
+
+
 def test_a_patch_moves_alone_and_as_it_would_in_the_whole_mesh():
     image, tkr = _ball()
     v, f = _sphere(11.2, level=5)
