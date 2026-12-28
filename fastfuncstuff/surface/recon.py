@@ -17,6 +17,11 @@ import numpy as np
 
 Log = Callable[[str], None]
 
+#: Edge length of the final mesh. Placement smooths over counted neighbours, set on meshes
+#: like FreeSurfer's: at half this triangle area the pial stops short on thick cortex, and
+#: median thickness fell from 2.34 to 2.14 mm (FreeSurfer 2.37).
+EDGE_MM = 0.87
+
 
 class Steps:
     """Logs the seconds each step took."""
@@ -103,7 +108,9 @@ def _read_volumes(folder: Path):
 
     from fastfuncstuff.surface.firstmesh import Tissue
 
-    image = nib.load(folder / "mri" / "brainmask.mgz")
+    # With the skull: placement reads past the edge of a brain mask, which cuts cortex short.
+    image = nib.load(folder / "mri" / "nu.mgz")
+    brain = np.asarray(nib.load(folder / "mri" / "brainmask.mgz").dataobj) > 0  # ty: ignore
     assert isinstance(image, nib.MGHImage)
     labels = np.asarray(nib.load(folder / "mri" / "aseg.presurf.mgz").dataobj)  # ty: ignore
     vessels = np.asarray(nib.load(folder / "mri" / "vessels.mgz").dataobj) > 0  # ty: ignore
@@ -112,7 +119,7 @@ def _read_volumes(folder: Path):
     )
     data = np.asarray(image.dataobj, np.float32)
     return image.header, Tissue(
-        data, data > 0, labels, float(level["white"]), float(level["gray"]), vessels
+        data, brain, labels, float(level["white"]), float(level["gray"]), vessels
     )
 
 
@@ -161,16 +168,17 @@ def start_side(folder: Path, hemi: str, threads: int, log: Log) -> None:
     step = Steps(lambda m: log(f"{hemi} {m}"))
     side = _Side(folder, hemi)
     tissue, to_voxel = side.tissue, np.linalg.inv(side.tkr)
+    inner = np.where(tissue.brain, tissue.image, 0)
     v, f = first_mesh(tissue, hemi, side.tkr, side.size)
     handles = (2 - euler_number(f, len(v))) // 2
     step("first mesh", f"{len(v)} vertices, {handles} handles")
-    fixed = remove_handles(v, f, tissue.image, to_voxel, threads=threads)
+    fixed = remove_handles(v, f, inner, to_voxel, threads=threads)
     step("handles")
     bare = remove_tubes(fixed.vertices, fixed.faces, tissue.labels, to_voxel, threads=threads)
     step("arteries and optic nerve", f"{len(bare.tubes)} taken off")
     v = smooth_staircase(bare.vertices, bare.faces, float(side.size.min()))
     v = smoothed_start(v, bare.faces, 3, side.beside(v, bare.faces, SUBCORTICAL + NO_PIAL))
-    even = even_triangles(v, bare.faces)
+    even = even_triangles(v, bare.faces, edge_mm=EDGE_MM)
     side.save("orig", even.vertices, even.faces)
     BorderStats.measure(even.vertices, even.faces, tissue.image, side.tkr).write(side.brightness)
     step("even triangles", f"{len(even.vertices)} vertices")
@@ -247,6 +255,34 @@ def finish_side(folder: Path, hemi: str, device, fsaverage: Path | None, log: Lo
         )
         side.save("sphere.reg", registered, f)
         step("alignment to fsaverage", f"{folded} folded triangles")
+        maps = [nfs.read_morph_data(side.path(n)) for n in ("area", "volume", "thickness")]
+        write_regions(folder, hemi, registered, cortex, maps, fsaverage)
+        step("region labels and tables")
+
+
+def write_regions(folder: Path, hemi: str, sphere, cortex, maps, fsaverage: Path) -> None:
+    """fsaverage's region labels on this surface, and a table of each region's size."""
+    import nibabel.freesurfer as nfs
+
+    from fastfuncstuff.io.freesurfer import Annotation, read_annotation, write_annotation
+    from fastfuncstuff.surface.regions import carry_labels, region_table, write_region_stats
+
+    target = nfs.read_geometry(str(fsaverage / "surf" / f"{hemi}.sphere.reg"))[0]
+    (folder / "stats").mkdir(exist_ok=True)
+    for atlas in ("aparc", "aparc.a2009s"):
+        source = fsaverage / "label" / f"{hemi}.{atlas}.annot"
+        if not source.exists():
+            continue
+        there = read_annotation(source)
+        labels = np.where(cortex, carry_labels(sphere, target, there.labels), -1)
+        write_annotation(
+            folder / "label" / f"{hemi}.{atlas}.annot",
+            Annotation(labels, there.names, there.rgba),
+        )
+        table = region_table(labels, *maps)
+        write_region_stats(
+            folder / "stats" / f"{hemi}.{atlas}.stats", table, there.names, hemi, atlas
+        )
 
 
 def onto_fsaverage(
