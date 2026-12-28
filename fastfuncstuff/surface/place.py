@@ -78,6 +78,14 @@ class BorderStats:
         except KeyError as missing:
             raise ValueError(f"{path} has no {missing} line; is it autodet.gw.stats?") from None
 
+    def sharing_spread(self, other: BorderStats) -> BorderStats:
+        """These numbers with the gray spread averaged with that of the other hemisphere.
+
+        Both are in one scan, and the pial hangs on the spread, so a chance difference
+        between the sides would show as a difference in thickness.
+        """
+        return replace(self, gray_std=(self.gray_std + other.gray_std) / 2)
+
     def write(self, path) -> None:
         """Save them so that ``read`` gives them back."""
         with open(path, "w") as fh:
