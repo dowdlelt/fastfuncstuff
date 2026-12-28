@@ -64,7 +64,7 @@ def test_a_ball_keeps_its_shape():
     few = np.median(edge_ratio(v, to_sphere(v, f).vertices, f))
     many = np.median(edge_ratio(v, to_sphere(v, f, sweeps=40).vertices, f))
     assert many < 0.03
-    # 0.17; brains gain more from thinning the smallest patches first than a ball loses.
+    # 0.05-0.17 over 24 starts; brains gain more from thinning the smallest patches first than a ball loses.
     assert many < few < 0.2
 
 
@@ -156,16 +156,18 @@ def test_a_crowded_side_flows_out_to_the_density_of_the_other_sphere():
     np.testing.assert_allclose(match_density(drawn(0.2), share, drawn(0.2), share), drawn(0.2))
 
 
-def test_a_crumpled_surface_gets_a_sound_layout_from_any_start():
-    # Slivers of the thinned mesh held some layouts in a bad shape: 0.54, 0.42 and 0.47 here.
+@pytest.mark.parametrize(("shape", "starts"), [(0, (0, 1, 4)), (2, (0,))])
+def test_a_crumpled_surface_gets_a_sound_layout_from_any_start(shape, starts):
+    # Slivers of the thinned mesh held some layouts in a bad shape: 0.54, 0.42 and 0.47 for
+    # the first. For the second a folded one, of negative energy, was taken as the best: 0.56.
     ax = np.arange(64) - 31.7
     at = np.stack(np.meshgrid(ax, ax, ax, indexing="ij"))
     far = np.linalg.norm(at, axis=0)
-    bumps = gaussian_filter(np.random.default_rng(0).normal(size=(40, 40, 40)), 1.6)
+    bumps = gaussian_filter(np.random.default_rng(shape).normal(size=(40, 40, 40)), 1.6)
     bumps = map_coordinates(bumps / bumps.std(), 13 * at / far + 19.5, order=1)
     v, f = mesh(far - 20 - 4 * np.clip(bumps, -2, 2))
     true = vertex_areas(v, f)
-    for start in (0, 1, 4):
+    for start in starts:
         nudge = 0.01 * np.random.default_rng(start).normal(size=v.shape) if start else 0
         got = vertex_areas(to_sphere(v + nudge, f).vertices, f)
         error = np.log2(got / got.sum() / (true / true.sum()))

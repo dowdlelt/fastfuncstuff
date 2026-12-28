@@ -451,12 +451,23 @@ def match_density(
 
 
 @njit(cache=True)
-def _total(faces, vf, count, lengths, pos, alive, scale2, fullest):
-    """Energy of the whole layout."""
-    slope, total = np.empty(10), 0.0
-    for v in np.nonzero(alive)[0]:
-        total += _energy(pos[v], v, faces, vf, count, lengths, pos, slope, scale2, fullest)
-    return total / 3
+def _spread(faces, lengths, pos):
+    """How unevenly triangles grew or shrank: SD of the log2 area ratio, weighted by area."""
+    total = first = second = 0.0
+    for f in range(len(faces)):
+        a, b, c = faces[f]
+        if a < 0:
+            continue
+        p, q = pos[b] - pos[a], pos[c] - pos[a]
+        x = p[1] * q[2] - p[2] * q[1]
+        y = p[2] * q[0] - p[0] * q[2]
+        z = p[0] * q[1] - p[1] * q[0]
+        true = _measure(lengths, f, FULL)
+        ratio = np.log2(max(np.sqrt(x * x + y * y + z * z), 1e-12) / true)
+        total += true
+        first += true * ratio
+        second += true * ratio * ratio
+    return np.sqrt(max(second / total - (first / total) ** 2, 0.0))
 
 
 def _log(n: int) -> tuple:
@@ -489,8 +500,10 @@ def _lay_out(state, n: int, tries: int, sweeps: int) -> tuple[np.ndarray, int]:
     """The best of several layouts of a mesh of few vertices, and how many levels it took.
 
     Which vertices are the last four, and where the next ones settle, is chance, and a layout
-    keeps its large-scale faults from a few hundred vertices on. The energy tells them: 53-58
-    for sound layouts of one difficult cortex, 66-67 for the two poor ones among eight.
+    keeps its large-scale faults from a few hundred vertices on. How unevenly the areas are
+    spread tells them: 0.49-0.54 for sound layouts of one difficult cortex, 0.61-0.70 for poor
+    ones. The energy does not: a folded triangle counts below zero there, so that one of the
+    worst came out as the best.
     """
     rng = np.random.default_rng(0)
     best, least, took = None, np.inf, 0
@@ -509,23 +522,23 @@ def _lay_out(state, n: int, tries: int, sweeps: int) -> tuple[np.ndarray, int]:
         if _facing(pos[a], pos[b], pos[c]) < 0:
             pos[[a, b]] = pos[[b, a]]
         _bring_back(f, lengths, vf, count, alive, pos, log, levels, sweeps)
-        scale2 = 4 * np.pi / _area(f, lengths, FULL)
-        energy = _total(f, vf, count, lengths, pos, alive, scale2, FULL)
-        if best is None or energy < least:
-            best, least, took = pos, energy, levels
+        spread = _spread(f, lengths, pos)
+        if best is None or spread < least:
+            best, least, took = pos, spread, levels
     if best is None:
         raise RuntimeError("the surface could not be thinned to four vertices")
     return best, took
 
 
 def to_sphere(
-    vertices: np.ndarray, faces: np.ndarray, radius: float = 100.0, sweeps: int = 4, tries: int = 4
+    vertices: np.ndarray, faces: np.ndarray, radius: float = 100.0, sweeps: int = 4, tries: int = 8
 ) -> SphereMap:
     """Lay a closed surface without handles out on a sphere.
 
     ``sweeps`` is the number of passes over the vertices per level; on cortex
     50 lower the typical area error by only about 0.01 (log2) more than 4 do.
-    ``tries``: layouts made of the mesh thinned to 1000 vertices, of which the best is kept.
+    ``tries``: layouts made of the mesh thinned to 1000 vertices, of which the one with the
+    most even areas is kept.
     """
     v = np.asarray(vertices, np.float64)
     f = np.array(faces, np.int64)
