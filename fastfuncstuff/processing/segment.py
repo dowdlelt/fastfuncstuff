@@ -3539,7 +3539,7 @@ def cast_labels_to_input(
     )
     disp = full_resolution_warp(fit, out_shape, device=device).reshape(-1, 3)
     to_source = plinalg.inv(source_affine.to(torch.float64)) @ tpm_affine.to(torch.float64)
-    to_source = to_source.to(device) @ fit["vox2vox"].to(device, torch.float64)
+    to_source = to_source.to(device) @ fit["vox2vox"].to(device).to(torch.float64)
 
     mz, my, mx = out_shape
     out = torch.empty(mz * my * mx, dtype=labels.dtype, device=device)
