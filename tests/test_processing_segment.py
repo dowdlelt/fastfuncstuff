@@ -17,6 +17,7 @@ from fastfuncstuff.processing.segment import (
     dct_basis,
     embed_in_full,
     eval_log_bias,
+    eval_log_bias_lattice,
     fit_segment,
     fudge_factor,
     gmm_moments,
@@ -25,6 +26,23 @@ from fastfuncstuff.processing.segment import (
     update_tissue_weights,
     warp_penalty,
 )
+
+
+def test_log_bias_on_a_lattice_matches_the_sum_per_sample():
+    # Unequal sizes on every axis, so that a mixed-up axis cannot pass.
+    gen = torch.Generator().manual_seed(0)
+    (nx, ny, nz), (kx, ky, kz) = (7, 9, 11), (3, 4, 5)
+    coef = torch.randn((2, kx, ky, kz), generator=gen, dtype=torch.float64)
+    x, y, z = (torch.arange(n, dtype=torch.float64) for n in (nx, ny, nz))
+    lattice = eval_log_bias_lattice(
+        coef, dct_basis(x + 1, nx, kx), dct_basis(y + 1, ny, ky), dct_basis(z + 1, nz, kz)
+    )
+    zz, yy, xx = (g.reshape(-1) for g in torch.meshgrid(z, y, x, indexing="ij"))
+    bases = dct_basis(xx + 1, nx, kx), dct_basis(yy + 1, ny, ky), dct_basis(zz + 1, nz, kz)
+    for channel in range(2):
+        torch.testing.assert_close(
+            lattice[channel].reshape(-1), eval_log_bias(coef[channel], *bases)
+        )
 
 
 def _fit_gmm(corrected, prior, means, covs, mix, tissue_of, *, iters=60):
