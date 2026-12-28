@@ -252,6 +252,30 @@ def test_truly_thin_cortex_keeps_its_white():
     assert abs(np.median(np.linalg.norm(x, axis=1)) - 12.0) < 0.3
 
 
+def test_smoothing_flattens_ripples_but_not_crowns():
+    """At full strength, flattening every bend held the rim of this lens 0.25 mm inside."""
+    axes = np.array([12.0, 12.0, 4.0])
+
+    def outside(p):
+        k = np.linalg.norm(p / axes, axis=-1)
+        return k * (k - 1) / np.linalg.norm(p / axes**2, axis=-1)
+
+    image, tkr = _ball()
+    r = outside(np.stack(np.indices(image.shape), -1) - 23.5)
+    lens = 110 - 40 * np.clip(r + 0.5, 0, 1) - 50 * np.clip(r - 2.5, 0, 1)
+    v, f = _sphere(1.0)
+    v = v * axes
+    strong = replace(WHITE, curvature=1.0, room=(0.0, 0.0))
+    x = place_surface(v, f, lens.astype(np.float32), tkr, STATS, strong, device=CPU)
+    rim = np.linalg.norm(v[:, :2], axis=1) > 11.8
+    assert abs(np.median(outside(x)[rim])) < 0.12
+
+    v, f = _sphere(12.0)
+    v *= 1 + np.random.default_rng(0).normal(0, 0.0125, (len(v), 1))
+    x = place_surface(v, f, image, tkr, STATS, replace(WHITE, image=0.0), device=CPU)
+    assert np.linalg.norm(x, axis=1).std() < 0.5 * np.linalg.norm(v, axis=1).std()
+
+
 def test_a_steady_slope_is_no_shelf():
     """Bright past the first drop, but with no second fall: the ordinary level holds."""
     image, tkr = _ball()

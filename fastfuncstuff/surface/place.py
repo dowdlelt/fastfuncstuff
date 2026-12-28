@@ -95,6 +95,7 @@ class PlaceParams:
     image: float = 0.3
     tangential: float = 0.8
     curvature: float = 0.1
+    bend_around: int = 4  # neighbour averagings of the bend that is left alone
     momentum: float = 0.3
     max_step: float = 0.3  # mm per iteration
     target_smooth: int = 2  # neighbour averagings of the distance to the border
@@ -573,7 +574,12 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log, white=No
             pull = ((goal - x) * n).sum(1) * sure
             m = mesh.mean(x) - x
             along = m - (m * n).sum(1, keepdim=True) * n
-            f = params.image * pull + params.curvature * mesh.bend(x, n)
+            # A wiggle bends against its neighbours, a crown bends with them. Flattening the
+            # crown too held the white 0.2 mm inside its border there.
+            bend = around = mesh.bend(x, n)
+            for _ in range(params.bend_around):
+                around = mesh.mean(around)
+            f = params.image * pull + params.curvature * (bend - around)
             velocity = params.momentum * velocity + f[:, None] * n + params.tangential * along
             if white is not None:
                 lack = params.min_depth - ((x + velocity - base) * base_n).sum(1, keepdim=True)
