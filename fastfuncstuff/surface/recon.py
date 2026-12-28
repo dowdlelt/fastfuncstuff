@@ -140,7 +140,7 @@ class _Side:
         self.tkr = header.get_vox2ras_tkr()
         self.size = np.asarray(header.get_zooms()[:3], float)
         self.volume = geometry(header)
-        self.brightness = _brightness(self.folder, self.hemi)
+        self.brightness = self.folder / "surf" / f"autodet.gw.stats.{self.hemi}.dat"
 
     def path(self, name: str) -> str:
         return str(self.folder / "surf" / f"{self.hemi}.{name}")
@@ -158,26 +158,25 @@ class _Side:
         )
 
 
-def _brightness(folder: Path, hemi: str) -> Path:
-    return folder / "surf" / f"autodet.gw.stats.{hemi}.dat"
+def reconstruct_side(
+    folder: Path, hemi: str, device, fsaverage: Path | None, threads: int, log: Log
+) -> None:
+    """All surfaces of one hemisphere, from the volumes in ``folder``."""
+    side = _Side(folder, hemi)
+    start_side(side, threads, log)
+    finish_side(side, device, fsaverage, log)
 
 
-def start_side(folder: Path, hemi: str, threads: int, log: Log) -> None:
-    """The mesh the surfaces grow from, ``surf/?h.orig``, and the brightness beside it."""
+def start_side(side: _Side, threads: int, log: Log) -> None:
+    """The mesh the surfaces grow from, ``surf/?h.orig``."""
     from fastfuncstuff.surface.firstmesh import first_mesh
     from fastfuncstuff.surface.handles import euler_number, remove_handles, smooth_staircase
-    from fastfuncstuff.surface.place import (
-        NO_PIAL,
-        SUBCORTICAL,
-        BorderStats,
-        even_white,
-        smoothed_start,
-    )
+    from fastfuncstuff.surface.place import NO_PIAL, SUBCORTICAL, smoothed_start
     from fastfuncstuff.surface.retriangulate import even_triangles
     from fastfuncstuff.surface.tubes import remove_tubes
 
+    hemi = side.hemi
     step = Steps(lambda m: log(f"{hemi} {m}"))
-    side = _Side(folder, hemi)
     tissue, to_voxel = side.tissue, np.linalg.inv(side.tkr)
     inner = np.where(tissue.brain, tissue.image, 0)
     v, f = first_mesh(tissue, hemi, side.tkr, side.size)
@@ -191,23 +190,11 @@ def start_side(folder: Path, hemi: str, threads: int, log: Log) -> None:
     v = smoothed_start(v, bare.faces, 3, side.beside(v, bare.faces, SUBCORTICAL + NO_PIAL))
     even = even_triangles(v, bare.faces, edge_mm=EDGE_MM)
     side.save("orig", even.vertices, even.faces)
-    image = even_white(even.vertices, even.faces, tissue.image, side.tkr)
-    BorderStats.measure(even.vertices, even.faces, image, side.tkr).write(side.brightness)
     step("even triangles", f"{len(even.vertices)} vertices")
 
 
-def share_brightness(folder: Path) -> None:
-    """Give both sides one gray spread: a side that measures low gets a worse pial."""
-    from fastfuncstuff.surface.place import BorderStats
-
-    paths = [_brightness(folder, h) for h in ("lh", "rh")]
-    left, right = (BorderStats.read(p) for p in paths)
-    left.sharing_spread(right).write(paths[0])
-    right.sharing_spread(left).write(paths[1])
-
-
-def finish_side(folder: Path, hemi: str, device, fsaverage: Path | None, log: Log) -> None:
-    """Every other surface of one hemisphere, once its ``orig`` and brightness are there."""
+def finish_side(side: _Side, device, fsaverage: Path | None, log: Log) -> None:
+    """Every other surface of one hemisphere, once its ``orig`` is there."""
     import nibabel.freesurfer as nfs
 
     from fastfuncstuff.io.freesurfer import write_label
@@ -227,13 +214,13 @@ def finish_side(folder: Path, hemi: str, device, fsaverage: Path | None, log: Lo
     )
     from fastfuncstuff.surface.sphere import to_sphere
 
+    folder, hemi = side.folder, side.hemi
     step = Steps(lambda m: log(f"{hemi} {m}"))
-    side = _Side(folder, hemi)
     tkr, deep = side.tkr, SUBCORTICAL + NO_PIAL
     v, f = nfs.read_geometry(side.path("orig"))[:2]
     v, f = np.asarray(v, float), np.asarray(f, np.int64)
     image = even_white(v, f, side.tissue.image, tkr)
-    stats = BorderStats.read(side.brightness)
+    stats = BorderStats.measure(v, f, image, tkr)
     white = place_surface(v, f, image, tkr, stats, WHITE, side.beside(v, f, SUBCORTICAL), device)
     white = smoothed_start(white, f, 3, side.beside(white, f, deep))
     side.save("white", white, f)
@@ -244,6 +231,8 @@ def finish_side(folder: Path, hemi: str, device, fsaverage: Path | None, log: Lo
     )
     step("white, cortex label", f"{surface_faults(white, f)['crossing']} crossing triangles")
     held = side.beside(white, f, deep) | ~cortex
+    stats = BorderStats.measure_for_pial(white, f, image, tkr)
+    stats.write(side.brightness)
     pial = place_surface(white, f, image, tkr, stats, PIAL, held, device, white=white)
     side.save("pial", pial, f)
     step("pial", f"{surface_faults(pial, f)['crossing']} crossing triangles")

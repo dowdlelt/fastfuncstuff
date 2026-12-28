@@ -129,6 +129,21 @@ def test_shading_is_evened_and_an_even_image_left_alone():
     )
 
 
+def test_only_the_front_of_the_amygdala_is_inside():
+    tissue = two_sides()
+    amygdala = (abs(I - 52) < 3) & (abs(J - 44) < 2) & (K > 13) & (K < 34)
+    tissue.labels[amygdala] = 18
+    tissue.image[amygdala], tissue.brain[amygdala] = 70, True
+    solid = white_solid(tissue, "lh", (1.0, 1.0, 1.0), near_mm=0.0) > 0.5
+    # Joined to the white matter, or it would be dropped as a loose piece.
+    assert not solid[amygdala & (K < 28)].any()
+    tissue.image[(abs(I - 52) < 3) & (J > 40) & (J < 44) & (K > 28) & (K < 34)] = 110
+    tissue.image[(abs(I - 52) < 3) & (J > 35) & (J < 44) & (abs(K - 30) < 3)] = 110
+    solid = white_solid(tissue, "lh", (1.0, 1.0, 1.0), near_mm=0.0) > 0.5
+    assert solid[amygdala & (K > 28)].all()
+    assert not solid[amygdala & (K < 26)].any()
+
+
 def test_mesh_is_closed_where_two_voxels_touch_along_an_edge():
     rng = np.random.default_rng(3)
     # Noise is full of voxels that meet only along edges and corners.

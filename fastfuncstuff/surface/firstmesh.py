@@ -30,6 +30,7 @@ FILLED = {
 VENTRICLES = (4, 5, 43, 44)
 CHOROID = (31, 63)
 MEDIAL_TEMPORAL = (17, 18, 53, 54)  # hippocampus and amygdala
+AMYGDALA = {"lh": 18, "rh": 54}
 CALLOSUM = (251, 252, 253, 254, 255)
 THIRD_VENTRICLE = 14
 NOT_CEREBRUM = (7, 8, 15, 16, 46, 47)  # cerebellum, fourth ventricle, brainstem
@@ -229,12 +230,16 @@ def white_solid(
     deep_mm: float = 2.5,
     near_mm: float = 5.0,
     faintest: float = 0.8,
+    amygdala_mm: float = 5.0,
 ) -> np.ndarray:
     """A field above 0.5 inside the white surface of one hemisphere, without cavities.
 
     ``deep_mm``: whatever lies this far from cortex and everything outside the cerebrum
     counts as inside, which closes ventricles the atlas does not quite cover. Only within
     ``near_mm`` of a deep structure: elsewhere a misplaced atlas would fill sulci.
+    ``amygdala_mm``: this much of the amygdala's front end is inside as well. Cortex wraps
+    around it there, and a surface that stops behind it loses the entorhinal cortex. The
+    volume's third axis must point to the front of the head.
     """
     lab = tissue.labels
     both = SIDES["lh"] + SIDES["rh"]
@@ -249,6 +254,10 @@ def white_solid(
     fill = np.isin(lab, (*FILLED[hemi], CALLOSUM[0]))
     near = ndi.distance_transform_edt(~fill, sampling=voxel_mm) < near_mm
     fill |= near & (ndi.distance_transform_edt(~outside, sampling=voxel_mm) > deep_mm)
+    amygdala = lab == AMYGDALA[hemi]
+    if amygdala.any():
+        front = np.nonzero(amygdala.any((0, 1)))[0].max() - amygdala_mm / voxel_mm[2]
+        fill |= amygdala & (np.arange(lab.shape[2]) > front)
 
     field = whiteness(tissue, voxel_mm, faintest)
     field[tissue.vessels] = 0

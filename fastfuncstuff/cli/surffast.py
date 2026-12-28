@@ -64,24 +64,16 @@ def _files(args) -> tuple[Path, Path, Path | None]:
     return Path(found["tpm"]), Path(found["atlas"]), Path(average) if average else None
 
 
-def _start(folder: str, hemi: str, threads: int) -> list[str]:
-    """First half of a hemisphere, in its own process; returns its log."""
-    from fastfuncstuff.surface.recon import start_side
-
-    lines: list[str] = []
-    start_side(Path(folder), hemi, threads, lines.append)
-    return lines
-
-
-def _finish(folder: str, hemi: str, device: str, fsaverage: str | None, threads: int) -> list[str]:
+def _side(folder: str, hemi: str, device: str, fsaverage: str | None, threads: int) -> list[str]:
+    """One hemisphere in its own process; returns its log."""
     import torch
 
-    from fastfuncstuff.surface.recon import finish_side
+    from fastfuncstuff.surface.recon import reconstruct_side
 
     lines: list[str] = []
     torch.set_num_threads(threads)
     average = Path(fsaverage) if fsaverage else None
-    finish_side(Path(folder), hemi, torch.device(device), average, lines.append)
+    reconstruct_side(Path(folder), hemi, torch.device(device), average, threads, lines.append)
     return lines
 
 
@@ -90,20 +82,12 @@ def make_surfaces(folder: Path, hemis, device, fsaverage: Path | None, threads: 
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor
 
-    from fastfuncstuff.surface.recon import share_brightness
-
     each = max(1, threads // len(hemis))
     average = str(fsaverage) if fsaverage else None
     # Processes, not threads: the mesh steps hold Python's lock. Spawned, because a forked
     # child cannot use the GPU.
     with ProcessPoolExecutor(len(hemis), mp_context=mp.get_context("spawn")) as pool:
-        jobs = [pool.submit(_start, str(folder), h, each) for h in hemis]
-        for job in jobs:
-            for line in job.result():
-                log(line)
-        if len(hemis) == 2:
-            share_brightness(folder)
-        jobs = [pool.submit(_finish, str(folder), h, str(device), average, each) for h in hemis]
+        jobs = [pool.submit(_side, str(folder), h, str(device), average, each) for h in hemis]
         for job in jobs:
             for line in job.result():
                 log(line)
