@@ -402,7 +402,7 @@ class CrossingGuard:
         self._faces_at = np.r_[0, np.cumsum(np.bincount(flat, minlength=len(self.free)))]
 
     def move(
-        self, vertices: np.ndarray, step: np.ndarray, halvings: int = 3
+        self, vertices: np.ndarray, step: np.ndarray, halvings: int = 1
     ) -> tuple[np.ndarray, int]:
         """``vertices + step``, with steps shortened wherever they would make faces cross.
 
@@ -438,7 +438,7 @@ class CrossingGuard:
 
 
 def move_without_crossing(
-    vertices: np.ndarray, faces: np.ndarray, step: np.ndarray, halvings: int = 3
+    vertices: np.ndarray, faces: np.ndarray, step: np.ndarray, halvings: int = 1
 ) -> tuple[np.ndarray, int]:
     """One :meth:`CrossingGuard.move` of a whole mesh."""
     return CrossingGuard(faces, np.asarray(step).any(axis=1)).move(vertices, step, halvings)

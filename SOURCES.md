@@ -42,7 +42,7 @@ Fischl 2000 = Fischl & Dale, PNAS 97:11050-11055, Methods.
 | Table of cells listing faces; test only faces sharing a cell | Dale 1999 (theirs 4 mm; ours 1.5 mm, measured for speed) |
 | A move is shortened until nothing crosses | Dale 1999; Fischl 2000 |
 | Pair test by segments through triangles, with the shared corner apart | Own derivation, from plane heights and barycentric coordinates. The papers cite Moller 1997, which was not read |
-| All vertices at once, halved up to three times, then dropped | Own idea |
+| All vertices at once, halved once, then dropped | Own idea. Measured on two brains: one halving scores as three do and saves about a quarter of the time |
 | Undoing crossings already in the input | Own idea: smoothest sheet through the rim |
 | Folded face: against the mean direction of the faces around it | Own definition |
 
