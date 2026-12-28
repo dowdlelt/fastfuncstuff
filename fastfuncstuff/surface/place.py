@@ -88,10 +88,10 @@ class BorderStats:
     def measure(cls, vertices, faces, image, tkr) -> BorderStats:
         """The same three numbers read on either side of a first mesh, on any brightness scale.
 
-        Medians, so a mesh that is wrong in places, or runs through the middle of the brain,
-        still gives the brightness of the two tissues. The gray spread is that around a *first*
-        mesh, which PlaceParams.pial_level is set for: around a finished white it is a third
-        smaller. So measure once, before placing the white, and keep the numbers for the pial.
+        Medians, and a spread without what is brighter than halfway, so a mesh that is wrong in
+        places, or runs through the middle of the brain, still gives the two tissues. Measure
+        once, on the first mesh, and keep the numbers for the pial: around a finished white
+        the gray spread is 5-9% smaller, and PlaceParams.pial_level counts in it.
         """
         from scipy.ndimage import map_coordinates
 
@@ -112,7 +112,8 @@ class BorderStats:
                 f"inside the mesh is no brighter ({white:.4g}) than outside ({gray:.4g}); "
                 "is this a T1-weighted image, and does the mesh lie on it?"
             )
-        return cls(white, gray, 1.4826 * float(np.median(np.abs(beside - gray))))
+        # Brighter than halfway is white matter, where the mesh lies too deep.
+        return cls(white, gray, float(beside[beside < (white + gray) / 2].std()))
 
 
 @dataclass(frozen=True)
