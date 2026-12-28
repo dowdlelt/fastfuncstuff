@@ -437,3 +437,32 @@ def test_stats_file_is_read_by_name(tmp_path):
     p.write_text("hemicode 1\n")
     with pytest.raises(ValueError, match="white_mean"):
         BorderStats.read(p)
+
+
+@pytest.mark.parametrize("scale", [1.0, 3.9])
+def test_brightness_is_measured_beside_the_first_mesh_on_any_scale(scale, tmp_path):
+    image, tkr = _ball()
+    noise = np.random.default_rng(0).normal(0, 5, image.shape)
+    v, f = _sphere(12.0)
+    got = BorderStats.measure(v, f, (image + noise) * scale, tkr)
+    assert got.white_mean == pytest.approx(110 * scale, abs=2 * scale)
+    assert got.gray_mean == pytest.approx(70 * scale, abs=2 * scale)
+    # Averaging between voxels takes some of the noise away.
+    assert 2 * scale < got.gray_std < 6 * scale
+    got.write(tmp_path / "stats")
+    back = BorderStats.read(tmp_path / "stats")
+    assert vars(back) == pytest.approx(vars(got), abs=1e-5)
+
+
+def test_an_image_with_dark_white_matter_is_refused():
+    image, tkr = _ball()
+    v, f = _sphere(12.0)
+    with pytest.raises(ValueError, match="T1-weighted"):
+        BorderStats.measure(v, f, 200 - image, tkr)
+
+
+def test_the_pial_command_does_not_measure_the_brightness_itself():
+    from fastfuncstuff.cli.util_placesurf import main
+
+    with pytest.raises(SystemExit, match="-save_stats"):
+        main("-surf pial -in lh.white -image t1.nii -out lh.pial".split())

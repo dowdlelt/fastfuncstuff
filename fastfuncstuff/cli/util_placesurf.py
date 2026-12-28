@@ -41,8 +41,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Start mesh: ?h.orig for white, ?h.white for pial, or with -patch the "
                    "finished surface to repair.")  # fmt: skip
     p.add_argument("-image", required=True, help="T1-weighted brain, e.g. brain.finalsurfs.mgz.")
-    p.add_argument("-stats", required=True, metavar="DAT",
-                   help="Tissue brightness, autodet.gw.stats.?h.dat.")  # fmt: skip
+    p.add_argument("-stats", metavar="DAT",
+                   help="Tissue brightness, autodet.gw.stats.?h.dat or a -save_stats file. "
+                   "Default for white: measured beside the start mesh, on any brightness scale. "
+                   "The pial and -patch need the file the white was placed with.")  # fmt: skip
+    p.add_argument("-save_stats", metavar="DAT",
+                   help="Write the tissue brightness used, for the pial's -stats.")  # fmt: skip
     p.add_argument("-out", required=True, help="Surface to write; never the input itself.")
     p.add_argument("-seg", help="aseg.presurf.mgz: hold vertices beside subcortical structures "
                    "still; for the pial also beside hippocampus and amygdala.")  # fmt: skip
@@ -79,6 +83,11 @@ def main(argv: list[str] | None = None) -> int:
         smoothed_start,
     )
 
+    if not args.stats and (args.surf == "pial" or args.patch):
+        raise SystemExit(
+            "ffs_util_placesurf: give -stats. The brightness is measured beside the first mesh "
+            "only; use -save_stats when placing the white, then -stats here"
+        )
     start = time.perf_counter()
     device = setup_device(args.device)
     surf = read_surface(args.input)
@@ -127,13 +136,24 @@ def main(argv: list[str] | None = None) -> int:
                 )
         elif not args.patch:
             white = given
+    data = np.asarray(image.dataobj, np.float32)
+    tkr = to_mesh @ np.asarray(image.affine)
+    if args.stats:
+        stats = BorderStats.read(args.stats)
+    else:
+        try:
+            stats = BorderStats.measure(given, surf.faces, data, tkr)
+        except ValueError as err:
+            raise SystemExit(f"ffs_util_placesurf: {err}") from None
+    if args.save_stats:
+        stats.write(args.save_stats)
     log = None if args.quiet else lambda m: print(f"  {m}", flush=True)
     x = place_surface(
         x,
         surf.faces,
-        np.asarray(image.dataobj, np.float32),
-        to_mesh @ np.asarray(image.affine),
-        BorderStats.read(args.stats),
+        data,
+        tkr,
+        stats,
         WHITE if args.surf == "white" else PIAL,
         hold,
         device,
@@ -142,6 +162,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     write_surface_like(args.out, args.input, x)
     if not args.quiet:
+        if not args.stats:
+            print(
+                f"  measured brightness: white {stats.white_mean:.4g}, gray "
+                f"{stats.gray_mean:.4g}, gray SD {stats.gray_std:.3g}"
+            )
         faults = surface_faults(x, surf.faces)
         print(
             f"ffs_util_placesurf: {args.surf}, {int((~hold).sum())} of {n} vertices free, "
