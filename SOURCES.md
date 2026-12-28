@@ -76,11 +76,18 @@ on through gray matter where no border is found (vertices jam).
 | A vertex of the white is cortex if the segmentation says cortex 1 mm outside it; one piece, with one gap | Own idea, from counting which labels lie -1 to 5 mm along the normals inside and outside FreeSurfer's label: at 1 mm 97-98% of cortex vertices lie in the side's cortex, the others almost never. Compared on ten sides of five people: 0.7, 1 and 1.3 mm, four averages over depth and the surface, and filling gaps under 100 mm^2 instead. This one differs from `?h.cortex.label` by 0.3-0.5% of the surface. For `?h.cortex+hipamyg.label` the difference is about 1%, mostly hippocampus that FreeSurfer leaves out |
 | Label numbers | FreeSurfer's published colour table, as in the aseg files |
 
+## Region labels and tables (`regions.py`)
+
+| What | From |
+|---|---|
+| A region label is that of the nearest vertex of fsaverage on the aligned sphere | Alignment by folding: Fischl 1999 (folding alignment). Labels are read from the user's own fsaverage, never copied. On four sides, with FreeSurfer's alignment: `aparc` agrees with FreeSurfer's per-person label on 93% of cortex, `aparc.a2009s` on 83%. A vote of the 8 nearest and smoothing gain 0.1% and are not used |
+| Vertices, area, volume, mean and SD of thickness per region | Plain sums and means; equal `?h.aparc.stats` to its rounding on two sides, given the same thickness |
+
 ## Thickness, area and volume
 
 | What | From |
 |---|---|
-| Thickness: distance to the closest point on the other surface, averaged both ways | Fischl 2000. FreeSurfer's `?h.thickness` reads 0.03 mm higher on the same surfaces (four sides); measured to the closest *vertex*, the median difference is 0 (two sides) |
+| Thickness: distance to the closest vertex of the other surface that faces the same way, averaged both ways | Average of the closest distances: Fischl 2000. The facing rule is our own, from asking where the plain distance departs from `?h.thickness` (two sides): in 87% of the vertices whose closest partner faces the opposite way, in 1% where it faces the same way. Cut-offs of -0.5 to 0.5 for the cosine between the normals compared; 0 is best: regional means within 0.02 mm of the file, where the plain distance is up to 0.35 lower |
 | Area: a third of each triangle around the vertex | Already in `mesh.py`; equals `?h.area` on two sides |
 | Gray matter volume: each wedge cut into three tetrahedra, absolute volumes, a third to each corner | Winkler et al. 2018, Cerebral Cortex 28:738-749, Materials and Methods, steps 1-3; equals `?h.volume` inside the cortex label on two sides |
 
