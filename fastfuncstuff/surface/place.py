@@ -115,16 +115,18 @@ class PlaceParams:
     gray_depth: float = 1.0  # mm outside it where the gray is read
     local_smooth: int = 30  # neighbour averagings of the two
     pial_level: float = 1.4  # pial border: this many gray SDs below the gray mean
-    rise: float = 0.25  # rise that marks the far bank of a sulcus, of the contrast
+    rise: float = 0.35  # rise that marks the far bank of a sulcus, of the contrast
     fill: int = 20  # neighbour averagings that carry the distance to where none was found
     min_depth: float = 0.8  # mm the pial keeps from the white
     flat: float = 0.05  # floor of a sulcus: this close to its lowest point, of the contrast
 
 
 WHITE = PlaceParams("white", (Round(0.0, 2.5, 2.5, 6, deeper=2.0), Round(0.0, 1.0, 1.0, 6)))
+# Smoothing helps the long first search, but wipes out the thin dark line between cortex and
+# dura, so the last two read the image as it is.
 PIAL = PlaceParams(
     "pial",
-    (Round(0.4, 0.0, 6.0, 20, together=8), Round(0.4, 1.0, 1.5, 10), Round(0.4, 1.0, 1.5, 10)),
+    (Round(0.4, 0.0, 6.0, 20, together=8), Round(0.0, 1.0, 1.5, 10), Round(0.0, 1.0, 1.5, 10)),
 )
 
 _STEP = 0.1  # mm between samples along a normal

@@ -351,6 +351,16 @@ def test_hippocampus_holds_only_when_asked_for():
     assert held_near_subcortex(v, f, seg, tkr, structures=NO_PIAL)[top].all()
 
 
+def test_pial_stops_at_a_thin_dark_line_before_dura():
+    """In an image smoothed by 0.4 mm the line fades, and one vertex in twenty passed 15.9."""
+    image, tkr = _ball()
+    r = np.linalg.norm(np.stack(np.indices(image.shape)) - 23.5, axis=0)
+    dura = 45 * np.clip(r - 15.4 + 0.5, 0, 1) * np.clip(17.4 - r + 0.5, 0, 1)
+    v, f = _sphere(12.0)
+    x = place_surface(v, f, image + dura.astype(np.float32), tkr, STATS, PIAL, device=CPU, white=v)
+    assert np.percentile(np.linalg.norm(x, axis=1), 95) < 15.6
+
+
 def test_averaging_counts_the_vertex_itself():
     v, f = _sphere(10.0, level=2)
     out = average_with_neighbours(v, f, 1)
