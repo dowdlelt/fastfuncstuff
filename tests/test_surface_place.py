@@ -467,11 +467,28 @@ def test_an_image_with_dark_white_matter_is_refused():
         BorderStats.measure(v, f, 200 - image, tkr)
 
 
-def test_the_pial_command_does_not_measure_the_brightness_itself():
+def test_a_patch_wants_the_brightness_its_surface_was_placed_with():
     from fastfuncstuff.cli.util_placesurf import main
 
     with pytest.raises(SystemExit, match="-save_stats"):
-        main("-surf pial -in lh.white -image t1.nii -out lh.pial".split())
+        main("-surf pial -in lh.pial -patch p.label -image t1.nii -out lh.pial2".split())
+
+
+def test_the_gray_spread_for_the_pial_does_not_hang_on_the_first_mesh():
+    image, tkr = _ball(24.0, 27.0, 72)
+    # Gray that darkens outwards, so what a mesh reads depends on where it lies.
+    r = np.linalg.norm(np.stack(np.indices(image.shape)) + tkr[0, 3], axis=0)
+    image = image - 12 * np.clip(r - 24, 0, 3)
+    noisy = image + np.random.default_rng(0).normal(0, 3, image.shape)
+    first, last = [], []
+    for radius in (24.0, 24.5):
+        v, f = _sphere(radius)
+        stats = BorderStats.measure(v, f, noisy, tkr)
+        white = place_surface(v, f, noisy, tkr, stats, WHITE)
+        first.append(stats.gray_std)
+        last.append(BorderStats.measure_for_pial(white, f, noisy, tkr).gray_std)
+    assert max(first) > 1.1 * min(first)
+    assert max(last) < 1.03 * min(last)
 
 
 def test_gray_volume_is_that_of_the_solid_between_the_surfaces():

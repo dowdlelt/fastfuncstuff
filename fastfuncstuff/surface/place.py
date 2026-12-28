@@ -55,6 +55,9 @@ NO_PIAL = (17, 18, 53, 54)
 #: Where BorderStats.measure reads the tissues, mm from the mesh along its normals.
 WHITE_AT = (-1.5, -1.25)
 GRAY_AT = (1.0, 1.25, 1.5)
+#: The gray spread beside a first mesh, which PlaceParams.pial_level was set on, over that
+#: beside the white placed from it.
+BESIDE_WHITE = 1.08
 
 
 @dataclass(frozen=True)
@@ -98,9 +101,8 @@ class BorderStats:
         """The same three numbers read on either side of a first mesh, on any brightness scale.
 
         Medians, and a spread without what is brighter than halfway, so a mesh that is wrong in
-        places, or runs through the middle of the brain, still gives the two tissues. Measure
-        once, on the first mesh, and keep the numbers for the pial: around a finished white
-        the gray spread is 5-9% smaller, and PlaceParams.pial_level counts in it.
+        places, or runs through the middle of the brain, still gives the two tissues. For the
+        white surface; the pial wants :meth:`measure_for_pial`.
         """
         from scipy.ndimage import map_coordinates
 
@@ -123,6 +125,17 @@ class BorderStats:
             )
         # Brighter than halfway is white matter, where the mesh lies too deep.
         return cls(white, gray, float(beside[beside < (white + gray) / 2].std()))
+
+    @classmethod
+    def measure_for_pial(cls, white, faces, image, tkr) -> BorderStats:
+        """The numbers for the pial, read beside the placed white surface.
+
+        The gray spread decides how dark the pial has to go, and beside a first mesh it
+        depends on how that mesh was made: 9-12% between two of the same brain, which made
+        the cortex 0.1 mm too thin. Both lead to nearly the same white, and to one spread.
+        """
+        stats = cls.measure(white, faces, image, tkr)
+        return replace(stats, gray_std=BESIDE_WHITE * stats.gray_std)
 
 
 def even_white(vertices, faces, image, tkr, reach: float = 10.0, passes: int = 2) -> np.ndarray:
