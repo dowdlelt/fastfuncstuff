@@ -24,6 +24,26 @@ FreeSurfer was used only through its output files, its run logs and its programs
 docstring names its papers (Dale, Fischl & Sereno 1999, section 2.7; Fischl & Dale 2000, Methods).
 The origin of its constants is in that session's own SOURCES.md, still to be merged here.
 
+## Taking off arteries and optic nerves
+
+`fastfuncstuff/surface/tubes.py`. Written from our own ideas and standard graph results; no paper or
+program for this step was read. It uses the segmentation file (aseg) only as labels.
+
+| Part | Source |
+|---|---|
+| Short loops from a shortest-path tree, each closed by one edge | As for the handles above |
+| Area behind a loop as a flow summed over its edges (areas sent along a tree of triangles to one drain) | Standard planar-graph fact (a flow with one drain; the discrete divergence theorem); the use here is our own |
+| Gain of a cut: area outside the brain, less brain, less the disk the loop could span | Own idea |
+| Cut, seal and relax | `handles.py`, unchanged |
+
+| Constant | Value | Why |
+|---|---|---|
+| `max_loop_mm` | 25 | own choice; the longest neck cut so far was 22.5 mm |
+| `root_spacing_mm` | 1.5 | as for the handles |
+| `inside_mm` | 0.5 | own choice: inside even a 2 mm artery |
+| `brain_weight`, `neck`, `min_gain_mm2` | 2, 2, 10 | own choice; first values tried, not tuned |
+| labels outside the brain | 0, 24, 30, 62, 85 | nothing, CSF, vessels, optic chiasm in the aseg label table |
+
 ## Constants
 
 All were chosen by judgement and tried on three people. None has been tuned in a sweep.
