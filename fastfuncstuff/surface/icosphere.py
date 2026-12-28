@@ -20,6 +20,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
+import torch
+
+from fastfuncstuff.utils import linalg_device
 
 __all__ = ["Icosphere", "icosphere", "mean_spacing_mm"]
 
@@ -185,14 +188,13 @@ class Icosphere:
         ``(values[idx] * w[..., None]).sum(1)`` upsamples; a gather is cheaper than a
         sparse product on a GPU and differentiable the same way.
         """
-        import torch
-
         fine = self.level if fine is None else fine
-        v, fs = self.tensors(device or "cpu", torch.float64)
+        device = torch.device(device or "cpu")
+        v, fs = self.tensors(linalg_device(device), torch.float64)
         pts = v[: self.n_vertices(fine)]
         face = self.locate(pts, coarse)
         w = self.barycentric(pts, face, coarse)
-        return fs[coarse][face], w.to(torch.float32)
+        return fs[coarse][face].to(device), w.to(torch.float32).to(device)
 
     def upsample_matrix(self, coarse: int, fine: int | None = None, device=None):
         """Sparse (V_fine, V_coarse) barycentric interpolation from ``coarse`` to ``fine``."""

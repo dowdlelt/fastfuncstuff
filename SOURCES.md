@@ -79,9 +79,8 @@ program for this step was read. It uses the segmentation file (aseg) only as lab
 | White matter where brightness is over half way from gray to white | own choice; compared with the tissue maps on the left side of two people: 0.5-1.3% of FreeSurfer's white missed by over 2 mm, against 3.2-6.3% |
 | Filling what lies over 2.5 mm from cortex, within 5 mm of a deep structure | own choice, first values tried; without the 5 mm limit the average brain's white matter filled sulci |
 | Ventricles followed through dark voxels enclosed by white matter; a cutoff halfway to the brightest white within 2 mm, for thin blades | own choice, after scores on held-back people and Logan's marks; checked on three people |
+| Bias field of the segmentation 45 mm, regularisation 1e-3 | own choice, from scores of 30 to 60 mm on an open scan and a held-back one |
 | Shading divided out along the white matter the segmentation is sure of, Gaussian of 10 mm, before the first mesh | own choice; the 10 mm as in `place.even_white` |
-| The same over 6 mm along white matter and cortex, only beyond 3%, for coil shading near the surface | own choice, after scores on a held-back scan; tried with artificial shading on three people |
-| No white matter within 1.5 mm of dark fluid, away from deep structures | own choice: cortex always lies between; keeps vessels in sulci out |
 | Front 5 mm of the amygdala inside the white surface | own choice, from FreeSurfer's output surfaces; 5, 8 and 12 mm did nearly the same |
 | Leaving out arteries: over 1.2 on the gray-to-white scale where the segmentation sees no white matter | own choice, after seeing the middle cerebral artery in the first mesh of one person |
 | Surface of the solid | Marching cubes, `skimage`; filling the cell where two sheets share an edge is our own |
