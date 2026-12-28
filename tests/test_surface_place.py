@@ -206,6 +206,20 @@ def test_white_stops_at_the_first_drop_where_bright_gray_makes_a_shelf(start, sh
     assert np.median(radius[shelf_side]) < np.median(unruled[shelf_side]) - 1.0
 
 
+@pytest.mark.parametrize(("start", "shelf_end", "steps"), [(13.0, 14.0, 2), (13.8, 15.0, 3)])
+def test_a_short_second_look_does_not_undo_the_first(start, shelf_end, steps):
+    """The second round sees 1 mm inwards, not to the clean white the first round read.
+
+    The first round stops part-way, with the border within that 1 mm. Reading the white
+    afresh there, the second went back out (12.5 to 12.9) or stayed (12.8).
+    """
+    image, tkr = _ball_with_shelf(shelf_end)
+    v, f = _sphere(start)
+    rounds = (Round(0.0, 2.5, 2.5, steps, deeper=2.0), Round(0.0, 1.0, 1.0, 12))
+    out = place_surface(v, f, image, tkr, STATS, replace(WHITE, rounds=rounds), device=CPU)
+    assert abs(np.median(np.linalg.norm(out, axis=1)[v[:, 0] > 7]) - 12.0) < 0.3
+
+
 def test_a_steady_slope_is_no_shelf():
     """Bright past the first drop, but with no second fall: the ordinary level holds."""
     image, tkr = _ball()
