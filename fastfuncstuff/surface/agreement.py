@@ -7,7 +7,7 @@ import numpy as np
 from fastfuncstuff.surface.crossing import crossing_faces, folded_faces
 from fastfuncstuff.surface.voxelize import MeshDistance
 
-__all__ = ["compare_surfaces", "surface_faults", "thickness"]
+__all__ = ["compare_surfaces", "gray_volume", "surface_faults", "thickness"]
 
 
 def surface_faults(vertices: np.ndarray, faces: np.ndarray) -> dict[str, int]:
@@ -45,3 +45,19 @@ def compare_surfaces(
 def thickness(white: np.ndarray, pial: np.ndarray, faces: np.ndarray) -> np.ndarray:
     """(V,) mm: mean of white-to-pial and pial-to-white closest distances (Fischl & Dale 2000)."""
     return 0.5 * (_to_surface(white, pial, faces) + _to_surface(pial, white, faces))
+
+
+def gray_volume(white: np.ndarray, pial: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """(V,) mm^3 of gray matter at each vertex, a third of each wedge around it.
+
+    The wedge between a white triangle and its pial one is cut into three tetrahedra, whose
+    volumes count without their sign (Winkler et al. 2018).
+    """
+    a, b, c = np.moveaxis(np.asarray(white, np.float64)[faces], 1, 0)
+    p, q, r = np.moveaxis(np.asarray(pial, np.float64)[faces], 1, 0)
+
+    def tetra(o, x, y, z):
+        return np.abs(np.einsum("ij,ij->i", np.cross(x - o, y - o), z - o)) / 6.0
+
+    wedge = tetra(p, a, b, c) + tetra(p, q, r, b) + tetra(p, r, b, c)
+    return np.bincount(np.asarray(faces).ravel(), np.repeat(wedge / 3.0, 3), len(white))

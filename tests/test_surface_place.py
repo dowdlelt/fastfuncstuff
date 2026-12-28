@@ -6,7 +6,12 @@ import numpy as np
 import pytest
 import torch
 
-from fastfuncstuff.surface.agreement import compare_surfaces, surface_faults, thickness
+from fastfuncstuff.surface.agreement import (
+    compare_surfaces,
+    gray_volume,
+    surface_faults,
+    thickness,
+)
 from fastfuncstuff.surface.crossing import (
     crossing_faces,
     folded_faces,
@@ -466,3 +471,16 @@ def test_the_pial_command_does_not_measure_the_brightness_itself():
 
     with pytest.raises(SystemExit, match="-save_stats"):
         main("-surf pial -in lh.white -image t1.nii -out lh.pial".split())
+
+
+def test_gray_volume_is_that_of_the_solid_between_the_surfaces():
+    v, f = _sphere(1.0)
+
+    def inside(x):
+        t = x[f]
+        return np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])).sum() / 6
+
+    white, pial = 12 * v, 15 * v
+    got = gray_volume(white, pial, f)
+    assert (got > 0).all()
+    assert got.sum() == pytest.approx(inside(pial) - inside(white), rel=1e-9)

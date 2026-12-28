@@ -68,6 +68,14 @@ Fischl 2000 = Fischl & Dale, PNAS 97:11050-11055, Methods.
 A gray level that follows the local gray brightness (worse on two of three brains); pushing
 on through gray matter where no border is found (vertices jam).
 
+## Thickness, area and volume
+
+| What | From |
+|---|---|
+| Thickness: distance to the closest point on the other surface, averaged both ways | Fischl 2000. FreeSurfer's `?h.thickness` reads 0.03 mm higher on the same surfaces (four sides); measured to the closest *vertex*, the median difference is 0 (two sides) |
+| Area: a third of each triangle around the vertex | Already in `mesh.py`; equals `?h.area` on two sides |
+| Gray matter volume: each wedge cut into three tetrahedra, absolute volumes, a third to each corner | Winkler et al. 2018, Cerebral Cortex 28:738-749, Materials and Methods, steps 1-3; equals `?h.volume` inside the cortex label on two sides |
+
 The faults that led to the 0.8 mm floor and the filled-in distances were reported by the
 tester `mac_agent` as places on the brain, in plain words: no code, constants or account of how
 FreeSurfer does a step.
