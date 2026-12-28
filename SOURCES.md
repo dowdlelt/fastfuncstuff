@@ -68,6 +68,19 @@ program for this step was read. It uses the segmentation file (aseg) only as lab
 | Goal of a sphere with little metric distortion | Fischl, Sereno & Dale 1999; its method (project, then undo folds) is not used |
 | Triangle size as seen from the centre, direction into a hole, step of 1.7 with halving, passes per level | own choice; step and passes compared on one hemisphere and a ball |
 
+## Inflation, sulcal depth, curvature, first turn
+
+`fastfuncstuff/surface/folding.py`.
+
+| Part | Source |
+|---|---|
+| Depth as movement along the normal while the surface unfolds | Fischl, Sereno & Dale 1999, eq. 9 |
+| Unfolding by neighbour means, scaled to the original area at the end; 400 steps | own choice; step counts and three ways of holding the size compared by correlation with FreeSurfer's `sulc` output |
+| Mean curvature from cotangents | Standard formula (Pinkall & Polthier 1993), from memory |
+| First turn from nearest vertices of the scaled brains | own choice; least-squares rotation, Kabsch 1976, from memory |
+| Registration itself | `surface/spherewarp.py`, already in this repository, defaults unchanged |
+| Template: fsaverage's `sphere.reg`, `avg_sulc`, `avg_curv`, `white_avg`, cortex label | Released data of FreeSurfer 8.2.0, read in place, not copied into this repository; read with Logan's permission |
+
 ## Constants
 
 All were chosen by judgement and tried on three people. None has been tuned in a sweep.
