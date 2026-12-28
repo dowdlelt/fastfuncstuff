@@ -97,7 +97,7 @@ class PlaceParams:
     level_range: tuple[float, float] = (0.45, 0.65)  # of the contrast; beyond, a misreading
     # Where gray matter is bright, as fractions of the contrast:
     drop: float = 0.25  # the first clear drop: this far below the brightest white inside
-    white_reach: float = 2.5  # mm inwards in which that white is looked for
+    white_reach: float = 4.0  # mm inwards of the first guess in which that white is looked for
     shelf: tuple[float, float] = (0.4, 0.5)  # gray past the drop this bright: no shelf, a shelf
     shelf_smooth: int = 10  # neighbour averagings of white, gray and whether it is a shelf
     shelf_top: float = 0.8  # highest level of the border on a shelf
