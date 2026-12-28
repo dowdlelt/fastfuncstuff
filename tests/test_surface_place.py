@@ -173,14 +173,18 @@ def test_white_border_does_not_depend_on_how_bright_the_gray_is_there():
         assert abs(np.median(radius[side]) - 12.0) < 0.12
 
 
-def test_white_stops_at_the_first_drop_where_bright_gray_makes_a_shelf():
-    """White, 2 mm of bright gray, then darker gray, on one side: the border is the first."""
+@pytest.mark.parametrize("start, shelf_end", [(11.5, 14.0), (13.8, 15.0)])
+def test_white_stops_at_the_first_drop_where_bright_gray_makes_a_shelf(start, shelf_end):
+    """White, 2 or 3 mm of bright gray, then darker: the border is the first drop.
+
+    From outside a wide shelf, the white must be looked for far enough inwards.
+    """
     image, tkr = _ball()
     r = np.linalg.norm(np.stack(np.indices(image.shape)) - 23.5, axis=0)
     near = np.where(np.indices(image.shape)[0] > 23.5, 94.0, 70.0)
-    drops = [np.clip(r - at + 0.5, 0, 1) for at in (12.0, 14.0, 15.5)]
+    drops = [np.clip(r - at + 0.5, 0, 1) for at in (12.0, shelf_end, 16.5)]
     image = 110 - (110 - near) * drops[0] - (near - 70) * drops[1] - 50 * drops[2]
-    v, f = _sphere(11.5)
+    v, f = _sphere(start)
     out = place_surface(v, f, image.astype(np.float32), tkr, STATS, WHITE, device=CPU)
     radius = np.linalg.norm(out, axis=1)
     for side in (v[:, 0] > 7, v[:, 0] < -7):
