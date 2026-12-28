@@ -26,7 +26,7 @@ from fastfuncstuff.memory import estimate_chunk_size
 from fastfuncstuff.processing.interp import trilinear_interpolate
 from fastfuncstuff.processing.weight import _gaussian_smooth_3d
 from fastfuncstuff.surface.crossing import CrossingGuard, gap_ahead, uncross
-from fastfuncstuff.surface.mesh import MeshTopology
+from fastfuncstuff.surface.mesh import MeshTopology, vertex_normals
 
 __all__ = [
     "PIAL",
@@ -51,9 +51,14 @@ SUBCORTICAL = (4, 5, 10, 11, 14, 15, 16, 26, 28, 31, 43, 44, 49, 50, 58, 60, 63,
 NO_PIAL = (17, 18, 53, 54)
 
 
+#: Where BorderStats.measure reads the tissues, mm from the mesh along its normals.
+WHITE_AT = (-1.5, -1.25)
+GRAY_AT = (1.0, 1.25, 1.5)
+
+
 @dataclass(frozen=True)
 class BorderStats:
-    """Brightness of the two tissues in this scan, from mris_autodet_gwstats' file."""
+    """Brightness of the two tissues in this scan, read from mris_autodet_gwstats' file or measured."""
 
     white_mean: float
     gray_mean: float
@@ -72,6 +77,42 @@ class BorderStats:
             return cls(*(float(values[k]) for k in names))
         except KeyError as missing:
             raise ValueError(f"{path} has no {missing} line; is it autodet.gw.stats?") from None
+
+    def write(self, path) -> None:
+        """Save them so that ``read`` gives them back."""
+        with open(path, "w") as fh:
+            for name, value in vars(self).items():
+                fh.write(f"{name} {value:.6f}\n")
+
+    @classmethod
+    def measure(cls, vertices, faces, image, tkr) -> BorderStats:
+        """The same three numbers read on either side of a first mesh, on any brightness scale.
+
+        Medians, so a mesh that is wrong in places, or runs through the middle of the brain,
+        still gives the brightness of the two tissues. The gray spread is that around a *first*
+        mesh, which PlaceParams.pial_level is set for: around a finished white it is a third
+        smaller. So measure once, before placing the white, and keep the numbers for the pial.
+        """
+        from scipy.ndimage import map_coordinates
+
+        x = np.asarray(vertices, np.float64)
+        x = smoothed_start(x, faces, 5, np.ones(len(x), bool))
+        normals = vertex_normals(x, MeshTopology.from_faces(faces))
+        inv = np.linalg.inv(tkr)
+
+        def read(depths):
+            p = np.concatenate([x + t * normals for t in depths]) @ inv[:3, :3].T + inv[:3, 3]
+            return map_coordinates(np.asarray(image, np.float32), p.T, order=1)
+
+        white = float(np.median(read(WHITE_AT)))
+        beside = read(GRAY_AT)
+        gray = float(np.median(beside))
+        if not white > gray:
+            raise ValueError(
+                f"inside the mesh is no brighter ({white:.4g}) than outside ({gray:.4g}); "
+                "is this a T1-weighted image, and does the mesh lie on it?"
+            )
+        return cls(white, gray, 1.4826 * float(np.median(np.abs(beside - gray))))
 
 
 @dataclass(frozen=True)
@@ -254,8 +295,6 @@ def held_near_subcortex(
 ) -> np.ndarray:
     """(V,) bool: vertices with one of ``structures`` within ``depth`` mm outwards."""
     from scipy.ndimage import map_coordinates
-
-    from fastfuncstuff.surface.mesh import vertex_normals
 
     n = vertex_normals(vertices, MeshTopology.from_faces(faces, len(vertices)))
     inv = np.linalg.inv(tkr)
@@ -464,8 +503,6 @@ def _make_room(x, faces, image, tkr, stats, params, hold, device, log) -> np.nda
     the same, and would be pulled in too far.
     """
     from scipy.ndimage import map_coordinates
-
-    from fastfuncstuff.surface.mesh import vertex_normals
 
     mesh = MeshTopology.from_faces(faces, len(x))
     n = vertex_normals(x, mesh)

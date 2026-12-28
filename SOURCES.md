@@ -22,7 +22,7 @@ FreeSurfer was used only through its output files, its run logs and its programs
 
 `fastfuncstuff/surface/place.py` was written by the clean_mac session and is used unchanged. Its
 docstring names its papers (Dale, Fischl & Sereno 1999, section 2.7; Fischl & Dale 2000, Methods).
-The origin of its constants is in that session's own SOURCES.md, still to be merged here.
+The origin of its constants is in "Sources of the surface placement" below.
 
 ## Taking off arteries and optic nerves
 
@@ -96,3 +96,85 @@ All were chosen by judgement and tried on three people. None has been tuned in a
 | smoothing steps 0.5 and -0.53 | | own choice within Taubin's condition (step back slightly larger) |
 | `tissue_mm` | 1 | own choice: about one voxel to each side |
 | nearest 3000 vertices, 10 mm cells, 0.5 mm samples | | own choice |
+
+# Sources of the surface placement
+
+Where every formula, rule and constant in `surface/place.py`, `surface/crossing.py`,
+`surface/agreement.py` and `cli/util_placesurf.py` came from. No FreeSurfer source, script or
+package was opened. FreeSurfer 8.0's finished files for three brains (tune01-03) were
+measured, which is what "measured" means below.
+
+Dale 1999 = Dale, Fischl & Sereno, NeuroImage 9:179-194, section 2.7.
+Fischl 2000 = Fischl & Dale, PNAS 97:11050-11055, Methods.
+
+## Forces and search (`place.py`)
+
+| What | From |
+|---|---|
+| Spring along the surface, towards the mean of the neighbours | Dale 1999, eq. 6 |
+| Spring across the surface | Dale 1999, eq. 5; not used: the next term does its work without flattening folds |
+| Term that keeps a patch's curvature | Idea from Fischl 2000 ("alter the surface so that the local surface has this curvature"); the form, height = c + k r^2 fitted over two rings without the centre, is our own derivation |
+| Descent with momentum | Fischl 2000 |
+| Trilinear sampling | Dale 1999; Fischl 2000 |
+| Several rounds, border searched anew in each | Fischl 2000. Its image blurs (2 to 0.25 mm) are not used: measured, blur moves the steepest place off FreeSurfer's surface (0.0 mm off without blur, 0.4 at 1 mm, 0.8 at 2 mm) |
+| Border as a place on the normal, not a brightness difference | Own idea |
+| First guess of the white level: gray mean + 0.55 of the white-gray contrast, nearest crossing | A target brightness is Dale 1999, eq. 7. Halfway was a guess from the median brightness at FreeSurfer's white (87.7 where halfway is 86.5; 77 where it is 75). Of halfway -4, -2, 0, +2, +4, +2 or +4 was nearest on tune01 and tune03. It beat the nearest or strongest steepest place on all three |
+| White level: halfway between the white 1.5 mm inside the first guess and the gray 1 mm outside it, both averaged 30 times over the surface | Own idea. By region, the brightness at FreeSurfer's finished white was 0.60-0.63 of the scan's contrast in precentral and 0.36-0.45 at the poles and rostral cingulate, on three left sides, so one level for all is wrong. Parts 0.45, 0.5, 0.55; averagings 10, 30, 100; gray 1, 1.5 mm; white 1, 1.5 mm compared on the same three. Reading twice or more, and leaving out dark gray readings, were tried and dropped. The level is kept within 0.45-0.65 of the contrast: without a bound, 2-10% of entorhinal cortex came out more than 1 mm off, with it under 0.5% on three left sides; five ranges compared |
+| White level on a bright shelf: halfway between the brightest white inside and the gray 1 mm past the first drop of 0.25 of the contrast, used where that gray is above 0.4-0.5 of the contrast, never above 0.8 | Own idea, from the two-step profiles clean_linux measured at finished surfaces in precentral cortex, where that session also measured FreeSurfer's border at 0.76-0.82. Drops 0.2, 0.25, 0.3; shelf 0.15-0.5; caps 0.75, 0.8, 0.85, none; averagings 5, 10, 20, 30 compared on three left sides. That white is looked for up to 4 mm inwards: with 2.5, places starting over 1 mm too far out never saw clean white (2.5 and 4 compared on six sides). The first round therefore reads 2 mm deeper than it looks for a border (clean_linux found that it did not). Looking for the border deeper too, or reading deeper in both rounds, pulled the insula in further. Used everywhere it pulls the white in by 0.1-0.2 mm, so it acts only on a shelf. Limit, on a synthetic ball: a 2 mm shelf comes out within 0.02 mm, a 1.5 mm one is only partly corrected |
+| It is a shelf only if the brightness falls more steeply again within 3 mm: by 0.15 (no) to 0.3 (yes) of the contrast per mm more than in the first drop. Averaged 3 times over the surface | Own idea. In the profiles clean_linux sent of places Logan judged, that difference is 0.31-0.97 where the white belongs further in, 0.16 at a gyral tip where it does not, -0.06 on an ordinary crown. Seven ranges from -0.05 to 0.3, views of 2, 2.5, 3 mm and averagings 3, 10 compared on three left sides |
+| On a shelf the second round keeps the white the first one read | clean_linux's idea, after finding that the second round undid part of the first. Compared on three left sides with reading 3.5 mm deeper everywhere (same gain, whole white 0.01-0.04 mm further in) and with keeping the whole level (pulls more of the rest in) |
+| In the first pial round each step is averaged 8 times over the neighbours, held vertices counting as still | Logan's rule that neighbours move together, and our own measurement: where the pial stopped short, the border was found but about half the vertices had over half their steps stopped by the crossing guard, with no far bank ahead. Moving a mesh by a smoothed step is known from the literature on active contours; nothing was taken from it. 0, 2, 5, 8, 10, 12, 20 averagings, in all rounds or the first, of the whole step or its outward part, and at blocked vertices only, compared on three left sides. No gain for the white, so not used there |
+| Where the white leaves under 1.2 mm of gray (first brightness 1.4 gray SD below the gray mean, averaged 3 times), it is placed again as on a shelf with the gray read 0.5 mm past the drop, but goes in only until there are 1.6 mm | Logan's remark that in many places no gray is left for the pial; turned into a second pass by clean_linux (1.2 mm, 3 averagings, 3 rings around are its first guesses); the stop at 1.6 mm is ours. FreeSurfer's white leaves under 1.2 mm in 0-0.1% of cortex on three left sides; where ours was truly too far out its room was 1.6-1.7 mm in the median. Without the stop 5-10% of postcentral cortex came out over 0.5 mm too far in on two of three sides. 1.4, 1.5, 1.6 compared on six sides. Logan found the version without the stop spiky; with it, 0.4-1.1% of the edges in these patches bend over 60 degrees, against 0.9-1.4% in FreeSurfer's (three sides), and averaging the steps over neighbours changed that little; it is kept because clean_linux gains a little more. Known cost, on a synthetic ball: cortex truly 1 mm thin gets its white 0.2-0.3 mm too far in |
+| The smoothing force flattens a vertex's bend only as far as it differs from the bend around it (4 neighbour averagings) | Own idea, after measuring the white's offset by curvature on three sides: 0.15-0.21 mm too far in at the sharpest 5% of crowns, near 0 elsewhere, and the brightness there showed the force, not the level, to be the cause. Weights 0, 0.05, 0.1, 0.2 and 1, 2, 4 averagings compared for distance and roughness; weight 0 fits best but ripples more than FreeSurfer's |
+| Tissue brightness without FreeSurfer's file: white = median 1.25-1.5 mm inside the first mesh (averaged 5 times), gray = median 1-1.5 mm outside it, spread = 1.4826 x median distance from that median | Own choice. Medians and modes at 0.5-3 mm compared with the numbers in `autodet.gw.stats` on ten sides of five people: these depths come within 3 units of white and gray (contrast 35-70); the spread is up to 2.5 above the file's. 1.4826 is the standard factor from that median to the SD of a normal distribution. Six sides placed with either: the white's median shift is at most 0.013 mm; the pial's 90% distance to FreeSurfer's is from 0.05 mm less to 0.07 mm more. Around a finished white the spread is a third smaller, so it is measured once, on the first mesh |
+| Pial level: 1.4 gray SD below the gray mean, first crossing | One global target is Dale 1999. Value measured: FreeSurfer's pial lies 1.41 and 1.31 SD below; 1.0 to 1.75 compared |
+| Dip where two banks touch, noticed by a rise of 0.35 of the contrast | Own idea; rises of 4, 8, 16 and none compared first (8 best at contrast 37, 16 at contrast 60), then 0.15, 0.25, 0.35, 0.5 of the contrast once the last rounds read the unsmoothed image, where a small rise is noise |
+| Only the first pial round smooths the image (0.4 mm); the last two read it as it is | Logan suspected the smoothing. Measured as the cortex whose pial lies over 0.5 mm past the first dark line outside the white: without smoothing 26-62% less on six sides. 0, 0.2, 0.4 mm in the first and in the last rounds compared on three left sides. Stopping each vertex at its own border instead gave 12% at most and was dropped |
+| The pial is held on the white beside hippocampus and amygdala too (aseg labels 17, 18, 53, 54, from the public colour table) | Found by clean_linux. Within 2 mm outwards, as for the other structures, that is 78-84% of the vertices FreeSurfer leaves on the white and we did not yet hold, and 25-52 cortex vertices a side |
+| Middle of the dip's floor, within 0.05 of the contrast | Own idea, for flat floors; no effect on distances up to 0.05 |
+| At most half of the gap to the far bank | Fischl 2000: opposing banks settle "at approximately the midpoint of the sulcus"; the ray search is our own |
+| Where no border is found: the distance is carried in from the cortex around, 20 averagings, and pulls weakly | Own idea; compared with staying put, going halfway to the far bank, and a fainter rise; stronger pulls (0.25, 0.5, 1) compared and worse |
+| Pial keeps 0.8 mm from the white | Own idea, below the 1 mm that 99% of cortex exceeds (Fischl 2000). 0, 0.5 and 0.8 compared: 0.8 left no pial-white crossing on tune01 lh, tune02 rh, tune03 lh |
+| White means, gray means, gray SD | Read from the run's `autodet.gw.stats.?h.dat` by name |
+| Five averagings of the start mesh (white) | The logged command (`--nsmooth 5`). That a vertex counts in its own mean: measured, this form reproduces the vertices FreeSurfer held still to under 0.001 mm |
+| Vertices held still beside subcortical structures | That it is done: help page (`--rip-bg`, `--rip-midline`). Which structures: measured on three left hemispheres, the share of still vertices within 2 mm of each aseg label. 0.83 to 1.00 for 4, 10, 14, 16, 26, 28, 43, 49, 60 and 251-255. Labels 5, 11, 15, 31, 44, 50, 58 and 63 were added as neighbours or by symmetry, not measured. Putamen (12) scored 0.85 to 0.90 and was left out by oversight; to be tested |
+| Outward probe of 2 mm in 0.5 mm steps | Own idea, from the 2 mm above |
+| Search 2.5 mm each way (white), 6 mm out (pial), then shorter | Own choice: white from the start distances (99% under 1.9 mm); pial from thickness, 99% under 4.5 mm (Fischl 2000), plus room |
+| Weights: image 0.3, tangential 0.8, curvature 0.1, momentum 0.3 | Measured: sweeps on one or more left hemispheres |
+| Largest step 0.3 mm; iterations per round | Measured for speed and distance: 0.3 and 0.5 mm; 24 and 40 pial iterations |
+| Two averagings of the border distance | Own idea; 0, 1, 2 and 4 compared |
+
+## Crossings (`crossing.py`)
+
+| What | From |
+|---|---|
+| Table of cells listing faces; test only faces sharing a cell | Dale 1999 (theirs 4 mm; ours 1.5 mm, measured for speed) |
+| A move is shortened until nothing crosses | Dale 1999; Fischl 2000 |
+| Pair test by segments through triangles, with the shared corner apart | Own derivation, from plane heights and barycentric coordinates. The papers cite Moller 1997, which was not read |
+| All vertices at once, halved once, then dropped | Own idea. Measured on two brains: one halving scores as three do and saves about a quarter of the time |
+| Undoing crossings already in the input | Own idea: smoothest sheet through the rim |
+| Folded face: against the mean direction of the faces around it | Own definition |
+
+## Scoring (`agreement.py`)
+
+| What | From |
+|---|---|
+| Thickness: mean of the closest distances both ways | Fischl 2000 |
+| Distance to the other surface | The hand-off, point 2 |
+
+## Tried and left out
+
+A gray level that follows the local gray brightness (worse on two of three brains); pushing
+on through gray matter where no border is found (vertices jam).
+
+## Thickness, area and volume
+
+| What | From |
+|---|---|
+| Thickness: distance to the closest point on the other surface, averaged both ways | Fischl 2000. FreeSurfer's `?h.thickness` reads 0.03 mm higher on the same surfaces (four sides); measured to the closest *vertex*, the median difference is 0 (two sides) |
+| Area: a third of each triangle around the vertex | Already in `mesh.py`; equals `?h.area` on two sides |
+| Gray matter volume: each wedge cut into three tetrahedra, absolute volumes, a third to each corner | Winkler et al. 2018, Cerebral Cortex 28:738-749, Materials and Methods, steps 1-3; equals `?h.volume` inside the cortex label on two sides |
+
+The faults that led to the 0.8 mm floor and the filled-in distances were reported by the
+tester `mac_agent` as places on the brain, in plain words: no code, constants or account of how
+FreeSurfer does a step.

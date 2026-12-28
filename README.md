@@ -202,6 +202,7 @@ Tools marked *(beta)* are working but less tested; exploratory ones are named `f
 | `ffs_util_config` | Finds AFNI, FSL, ANTs, FreeSurfer, MATLAB, SPM's TPM and AFNI's MNI template, and records them in one file the tools, benchmark and demo read. |
 | `ffs_util_blursurf` | Heat-kernel smoothing along the cortical surface (SurfSmooth HEAT_07): by a FWHM, to a target FWHM, or to a tSNR. |
 | `ffs_util_surfmask` | Vertex mask across runs for surface GLMs (intersection of per-run footprints, minus signal dropout). |
+| `ffs_util_placesurf` | Place the white or pial surface of a hemisphere on a T1, or re-place a patch of a finished one; triangles never cross. |
 
 ### Decomposition and dynamics
 
