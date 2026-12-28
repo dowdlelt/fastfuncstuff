@@ -296,6 +296,7 @@ def _shelf_level(
     params: PlaceParams,
     stats: BorderStats,
     reach: tuple[float, float],
+    kept: dict[str, Tensor],
 ) -> Tensor:
     """``level``, raised where bright gray matter makes a shelf outside the white.
 
@@ -304,6 +305,9 @@ def _shelf_level(
     or on the second step. So the first clear drop is looked for from the white side, and
     where the gray just past it is still bright and then falls more steeply, the border is
     halfway down that drop.
+
+    ``kept`` carries the white and the shelves from round to round: a later round looks less
+    far inwards, and on a shelf would read the white too dark and let the vertex go back.
     """
     contrast = stats.white_mean - stats.gray_mean
     # Without a crossing in reach, as once a vertex has left the far end of a shelf, s is 0
@@ -312,6 +316,8 @@ def _shelf_level(
     inside = (t[None] <= s[:, None]) & (t[None] >= s[:, None] - params.white_reach)
     top = torch.where(inside, profile, -torch.inf).max(1).values
     (top,) = _spread(mesh, params.shelf_smooth, torch.isfinite(top).to(t.dtype), top)
+    if kept:
+        top = top + kept["shelf"] * (kept["top"] - top).clamp_min(0)
     s, found = _white_edge(profile, t, top - params.drop * contrast, reach)
     k = ((s + params.gray_depth - t[0]) / _STEP).round().long().clamp(0, len(t) - 1)
     past = profile.gather(1, k[:, None])[:, 0]
@@ -335,6 +341,7 @@ def _shelf_level(
     (is_shelf,) = _spread(mesh, params.shelf_vote, found.to(t.dtype), is_shelf)
     first = past + params.local_level * (top - past)
     first = first.clamp(max=stats.gray_mean + params.shelf_top * contrast)
+    kept.update(top=top, shelf=is_shelf)
     return level + is_shelf * (first - level).clamp_min(0)
 
 
@@ -444,6 +451,7 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log, white=No
         base_n = mesh.normals(base)
 
     smooth, last_sigma = vol, 0.0
+    kept: dict[str, Tensor] = {}
     velocity = torch.zeros((len(x_np), 3), dtype=f32, device=device)
     for r, look in enumerate(params.rounds):
         if look.sigma != last_sigma:
@@ -470,6 +478,7 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log, white=No
                 params,
                 stats,
                 (look.reach_in, look.reach_out),
+                kept,
             )
             s, found = _white_edge(prof, t, level, (look.reach_in, look.reach_out))
         else:
