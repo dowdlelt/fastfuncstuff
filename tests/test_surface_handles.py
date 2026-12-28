@@ -3,14 +3,15 @@
 import numpy as np
 import pytest
 
+from fastfuncstuff.surface.crossing import crossing_faces
 from fastfuncstuff.surface.handles import (
     CUT,
     FILL,
-    crossing_triangles,
     cut_and_seal,
     edge_table,
     euler_number,
     remove_handles,
+    smooth_staircase,
 )
 
 WHITE, GREY = 110.0, 70.0
@@ -51,7 +52,7 @@ def check_sphere(res):
     assert len(np.unique(directed, axis=0)) == len(directed)  # consistently oriented
     assert np.array_equal(np.unique(res.faces), np.arange(len(res.vertices)))
     assert res.crossings == 0
-    assert len(crossing_triangles(res.vertices, res.faces)) == 0
+    assert not crossing_faces(res.vertices, res.faces).any()
 
 
 def test_grey_break_is_cut_there_and_nothing_else_moves():
@@ -61,6 +62,8 @@ def test_grey_break_is_cut_there_and_nothing_else_moves():
     check_sphere(res)
     assert [x.kind for x in res.repairs] == [CUT]
     assert np.linalg.norm(res.repairs[0].centre - [R, 0, 0]) < 1.5
+    assert not res.repaired[: len(v)][np.linalg.norm(v - [R, 0, 0], axis=1) > 6].any()
+    assert res.repaired[len(v) :].all()
     far = np.linalg.norm(v - [R, 0, 0], axis=1) > 6
     assert np.array_equal(res.vertices[: len(v)][far], v[far])
 
@@ -112,11 +115,50 @@ def test_crossings_are_found_and_touching_is_not_crossing():
     tet = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1.0]])
     tf = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]])
     two = np.concatenate([tf, tf + 4])
-    assert len(crossing_triangles(np.concatenate([tet, tet + [0.2, 0.15, 0.1]]), two))
-    assert not len(crossing_triangles(np.concatenate([tet, tet + [1.0, 0, 0]]), two))
+    assert crossing_faces(np.concatenate([tet, tet + [0.2, 0.15, 0.1]]), two).any()
+    assert not crossing_faces(np.concatenate([tet, tet + [1.0, 0, 0]]), two).any()
 
 
 def test_an_open_mesh_is_refused():
     v, f = torus()
     with pytest.raises(ValueError, match="not closed"):
         edge_table(f[1:], len(v))
+
+
+def voxel_ball(radius):
+    """The faces between a ball's voxels and the outside, as a closed staircase mesh."""
+    n = int(radius) + 3
+    ax = np.arange(-n, n + 1)
+    ball = np.stack(np.meshgrid(ax, ax, ax, indexing="ij"), -1)
+    ball = (ball**2).sum(-1) < radius**2
+    corners, tris = [], []
+    for k in range(3):
+        u, w = (k + 1) % 3, (k + 2) % 3
+        for side in (0, 1):
+            out = ball & ~np.roll(ball, -1 if side else 1, axis=k)
+            at = np.argwhere(out)
+            quad = []
+            for a, b in ((0, 0), (1, 0), (1, 1), (0, 1)):
+                c = at.copy()
+                c[:, k] += side
+                c[:, u] += a
+                c[:, w] += b
+                quad.append(c)
+            quad = quad if side else quad[::-1]
+            base = sum(len(c) for c in corners)
+            m = len(at)
+            corners += quad
+            i = base + np.arange(m)
+            tris += [np.stack([i, i + m, i + 2 * m], 1), np.stack([i, i + 2 * m, i + 3 * m], 1)]
+    v, inv = np.unique(np.concatenate(corners), axis=0, return_inverse=True)
+    return v - n - 0.5, inv.ravel()[np.concatenate(tris)]
+
+
+def test_smoothing_finds_the_ball_under_the_voxels():
+    v, f = voxel_ball(12.4)
+    out = smooth_staircase(v, f, 1.0)
+    volume = lambda x: np.einsum("ij,ij->", x[f[:, 0]], np.cross(x[f[:, 1]], x[f[:, 2]])) / 6  # noqa: E731
+    assert volume(out) == pytest.approx(volume(v), rel=0.02)
+    assert np.linalg.norm(out - v, axis=1).max() <= 0.75 + 1e-5  # float32 positions
+    assert np.linalg.norm(out, axis=1).std() < 0.5 * np.linalg.norm(v, axis=1).std()
+    assert not crossing_faces(out, f).any()

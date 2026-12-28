@@ -30,6 +30,8 @@ from numba import njit
 from scipy import sparse
 from scipy.spatial import KDTree
 
+from fastfuncstuff.surface.crossing import CrossingGuard, crossing_faces
+
 CUT, FILL = 0, 1
 
 
@@ -66,7 +68,8 @@ class HandleResult:
     faces: np.ndarray
     repairs: list[Repair]
     moved: np.ndarray  #: original vertices whose position changed
-    crossings: int  #: pairs of triangles that still cross near a repair
+    repaired: np.ndarray  #: per vertex: moved, or added by a repair
+    crossings: int  #: triangles still crossed by another near a repair
     timing: dict[str, float] = field(default_factory=dict)
 
 
@@ -519,121 +522,6 @@ def _relax(pos, free, weight, ptr, nbr, iterations):
             pos[free[i]] = new[i]
 
 
-# ---------------------------------------------------------------------------- crossings
-
-
-@njit(cache=True, nogil=True)
-def _orient(a, b, c, d):
-    u0, u1, u2 = a[0] - d[0], a[1] - d[1], a[2] - d[2]
-    v0, v1, v2 = b[0] - d[0], b[1] - d[1], b[2] - d[2]
-    w0, w1, w2 = c[0] - d[0], c[1] - d[1], c[2] - d[2]
-    return u0 * (v1 * w2 - v2 * w1) - u1 * (v0 * w2 - v2 * w0) + u2 * (v0 * w1 - v1 * w0)
-
-
-@njit(cache=True, nogil=True)
-def _segment_hits(p, q, a, b, c):
-    """Whether segment pq passes strictly through triangle abc (touching does not count)."""
-    eps = 1e-9
-    s, t = _orient(a, b, c, p), _orient(a, b, c, q)
-    if not ((s > eps and t < -eps) or (s < -eps and t > eps)):
-        return False
-    x, y, z = _orient(p, q, a, b), _orient(p, q, b, c), _orient(p, q, c, a)
-    return (x > eps and y > eps and z > eps) or (x < -eps and y < -eps and z < -eps)
-
-
-@njit(cache=True, nogil=True)
-def _crossing_pairs(pos, faces, subject, cell, limit):
-    """Pairs (i, j) of crossing triangles with i in ``subject``, by a hashed grid."""
-    nf = len(faces)
-    lo = np.empty((nf, 3), np.int64)
-    hi = np.empty((nf, 3), np.int64)
-    origin = np.array([pos[:, 0].min(), pos[:, 1].min(), pos[:, 2].min()])
-    want = np.zeros(nf, np.bool_)
-    for i in subject:
-        want[i] = True
-    blo = np.full(3, np.iinfo(np.int64).max)
-    bhi = np.full(3, -1)
-    for i in range(nf):
-        for k in range(3):
-            a, b, c = pos[faces[i, 0], k], pos[faces[i, 1], k], pos[faces[i, 2], k]
-            lo[i, k] = int((min(a, b, c) - origin[k]) / cell)
-            hi[i, k] = int((max(a, b, c) - origin[k]) / cell)
-            if want[i]:
-                blo[k] = min(blo[k], lo[i, k])
-                bhi[k] = max(bhi[k], hi[i, k])
-    dim = bhi - blo + 1
-    count = np.zeros(dim[0] * dim[1] * dim[2] + 1, np.int64)
-    for step in range(2):
-        if step:
-            total = 0
-            for i in range(len(count)):
-                c = count[i]
-                count[i] = total
-                total += c
-            items = np.empty(total, np.int64)
-            fill = count.copy()
-        for i in range(nf):
-            for x in range(max(lo[i, 0], blo[0]), min(hi[i, 0], bhi[0]) + 1):
-                for y in range(max(lo[i, 1], blo[1]), min(hi[i, 1], bhi[1]) + 1):
-                    for z in range(max(lo[i, 2], blo[2]), min(hi[i, 2], bhi[2]) + 1):
-                        g = ((x - blo[0]) * dim[1] + y - blo[1]) * dim[2] + z - blo[2]
-                        if step:
-                            items[fill[g]] = i
-                            fill[g] += 1
-                        else:
-                            count[g] += 1
-    seen = np.full(nf, -1)
-    out = np.empty((limit, 2), np.int64)
-    n = 0
-    for i in subject:
-        fi = faces[i]
-        for x in range(lo[i, 0], hi[i, 0] + 1):
-            for y in range(lo[i, 1], hi[i, 1] + 1):
-                for z in range(lo[i, 2], hi[i, 2] + 1):
-                    g = ((x - blo[0]) * dim[1] + y - blo[1]) * dim[2] + z - blo[2]
-                    for k in range(count[g], count[g + 1]):
-                        j = items[k]
-                        if j == i or seen[j] == i or (want[j] and j < i):
-                            continue
-                        seen[j] = i
-                        fj = faces[j]
-                        shared = 0
-                        for p in fi:
-                            for q in fj:
-                                shared += p == q
-                        if shared > 1:
-                            continue
-                        hit = False
-                        for s in range(3):
-                            p, q = fi[s], fi[(s + 1) % 3]
-                            if _segment_hits(pos[p], pos[q], pos[fj[0]], pos[fj[1]], pos[fj[2]]):
-                                hit = True
-                                break
-                            p, q = fj[s], fj[(s + 1) % 3]
-                            if _segment_hits(pos[p], pos[q], pos[fi[0]], pos[fi[1]], pos[fi[2]]):
-                                hit = True
-                                break
-                        if hit and n < limit:
-                            out[n, 0], out[n, 1] = i, j
-                            n += 1
-    return out[:n]
-
-
-def crossing_triangles(
-    vertices: np.ndarray, faces: np.ndarray, subject: np.ndarray | None = None
-) -> np.ndarray:
-    """(N, 2) pairs of triangles that pass through each other.
-
-    ``subject`` limits the check to pairs with at least one triangle in it.
-    """
-    subject = np.arange(len(faces)) if subject is None else np.asarray(subject, np.int64)
-    if not len(subject):
-        return np.empty((0, 2), np.int64)
-    pos = vertices.astype(np.float64)
-    cell = float(np.linalg.norm(pos[faces[:, 0]] - pos[faces[:, 1]], axis=1).mean()) * 1.5
-    return _crossing_pairs(pos, faces.astype(np.int64), subject, cell, 1_000_000)
-
-
 # ------------------------------------------------------------------------------ surgery
 
 
@@ -933,7 +821,43 @@ def remove_handles(
     crossings = _uncross(pos, faces, sealed, opt) if sealed else 0
     timing["crossings"] = perf_counter() - t3
     moved = np.nonzero((pos[:n_orig] != vertices.astype(np.float64)).any(1))[0]
-    return HandleResult(pos, faces, repairs, moved, crossings, timing)
+    repaired = np.ones(len(pos), bool)
+    repaired[:n_orig] = False
+    repaired[moved] = True
+    return HandleResult(pos, faces, repairs, moved, repaired, crossings, timing)
+
+
+def smooth_staircase(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    voxel_mm: float,
+    limit: float = 0.75,
+    iterations: int = 30,
+) -> np.ndarray:
+    """Take the voxel steps out of a mesh without shrinking it or leaving the tissue border.
+
+    A step towards the neighbours' mean and a slightly larger one back (Taubin 1995)
+    remove the steps and keep the folds. No vertex ends more than ``limit`` voxels
+    from where it began, the idea of constrained surface nets (Gibson 1998): plain
+    averaging looks smoother but drifts off the grey/white border. Moves *every*
+    vertex, so it is not for repairing a run whose other files must still fit.
+    """
+    start = vertices.astype(np.float64)
+    faces = faces.astype(np.int64)
+    e = edge_table(faces, len(start)).edges
+    n = len(start)
+    a = sparse.csr_matrix(
+        (np.ones(2 * len(e)), (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])), shape=(n, n)
+    )
+    inv = 1.0 / np.asarray(a.sum(1)).ravel()[:, None]
+    move = np.zeros_like(start)
+    for _ in range(iterations):
+        for step in (0.5, -0.53):
+            x = start + move
+            move += step * ((a @ x) * inv - x)
+        far = np.linalg.norm(move, axis=1, keepdims=True)
+        move *= np.minimum(1.0, limit * voxel_mm / np.maximum(far, 1e-12))
+    return CrossingGuard(faces, np.ones(n, bool)).move(start, move)[0]
 
 
 def _relax_near(pos, faces, touched, opt):
@@ -952,15 +876,15 @@ def _uncross(pos, faces, sealed, opt) -> int:
     n = len(pos)
     dist, par, pe = np.empty(n), np.empty(n, np.int64), np.empty(n, np.int64)
     _dijkstra(*mesh.csr, mesh.length, np.concatenate(sealed), 3 * opt.relax_mm, dist, par, pe)
-    subject = np.nonzero(np.isfinite(dist)[faces].any(1))[0]
-    pairs = np.empty((0, 2), np.int64)
+    subject = np.isfinite(dist)[faces].any(1)
+    crossed = np.zeros(len(faces), bool)
     for attempt in range(10):
-        pairs = crossing_triangles(pos, faces, subject)
-        if not len(pairs):
+        crossed = crossing_faces(pos, faces, subject)
+        if not crossed.any():
             break
         reach = 1.0 + 0.5 * attempt
-        src = np.unique(faces[pairs.ravel()])
+        src = np.unique(faces[crossed])
         _dijkstra(*mesh.csr, mesh.length, src, reach, dist, par, pe)
         free = np.nonzero(np.isfinite(dist))[0]
         _relax(pos, free, 0.5 * (1 - dist[free] / (reach + 0.5)), mesh.csr[0], mesh.csr[1], 10)
-    return len(pairs)
+    return int(crossed.sum())

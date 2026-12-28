@@ -1,6 +1,6 @@
 # Where the handle-removal method comes from
 
-`fastfuncstuff/surface/handles.py`. Written from published papers and measurements.
+`fastfuncstuff/surface/handles.py` and `crossing.py`. Written from published papers and measurements.
 FreeSurfer's source, scripts and Python packages, and ports of them, were not opened.
 FreeSurfer was used only through its output files, its run logs and its programs.
 
@@ -16,8 +16,9 @@ FreeSurfer was used only through its output files, its run logs and its programs
 | Choosing by white and grey intensity inside and outside, estimated from intact surface nearby | Segonne, Grimson & Fischl 2005, section 2.3 D; Segonne et al. 2007, section IV-C |
 | Scoring a loop by the tissue on the disk that would seal it, before any surgery | Own idea; replaces scoring each finished surface, which both papers name as the slow part |
 | Seal made of a disk with its own inner points, then relaxed towards neighbour means | Segonne et al. 2007, section IV-B; the concentric rings are our own |
-| Crossing triangles found through a spatial lookup table | Fischl et al. 2001, section II-C; Segonne et al. 2007, section IV-B |
-| Edge-through-triangle test by signed volumes | Standard computational geometry |
+| Smoothing that does not shrink: a step in, a larger step back | Taubin 1995; from memory of the paper, not re-read |
+| Holding each vertex near its voxel while smoothing | Gibson 1998 (constrained elastic surface nets); from memory; a distance limit here, not a box |
+| Everything in `surface/crossing.py` (crossing test, moves that cannot cross) | Written by another session, clean_mac, which names as sources Dale, Fischl & Sereno 1999, section 2.7 (cell table, shortened moves) and its own ideas (the rest) |
 
 ## Constants
 
@@ -30,5 +31,7 @@ All were chosen by judgement and tried on three people. None has been tuned in a
 | `max_loop_mm` | 60 | own choice; the longest loop used so far was 25 mm |
 | `area_weight` | 0.1 | own choice: breaks ties towards the smaller change |
 | `relax_mm`, `relax_iterations` | 2, 30 | 3 mm and 100 visibly shaved corners off intact surface near a cut |
+| smoothing: 30 passes, 0.75 voxel | | measured on the left side of three people, 10 settings: triangle angles as small as FreeSurfer's `orig.premesh` and the least spread of scan intensity over the vertices; going to 1 voxel gained little and gave more crossings |
+| smoothing steps 0.5 and -0.53 | | own choice within Taubin's condition (step back slightly larger) |
 | `tissue_mm` | 1 | own choice: about one voxel to each side |
 | nearest 3000 vertices, 10 mm cells, 0.5 mm samples | | own choice |
