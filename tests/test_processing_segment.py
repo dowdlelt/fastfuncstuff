@@ -1774,3 +1774,27 @@ def test_growing_in_a_box_matches_the_whole_volume():
             want = _smooth3((want > th).float() * mass, kernel)
         assert torch.equal(_grow_through(seed, mass, kernel, thresholds), want)
     assert (_grow_through(blob, mass, kernel, thresholds) > 0.15).sum() > (blob > 0).sum()
+
+
+def test_labels_in_one_pass_match_the_largest_share_of_each():
+    """One pass must give what resampling every label's own mask and an argmax give."""
+    from fastfuncstuff.processing.segment import cast_labels_to_input, cast_template_to_input
+
+    g = torch.Generator().manual_seed(3)
+    labels = torch.randint(0, 4, (5, 6, 7), generator=g, dtype=torch.int32) * 10
+    labels[1:3] = 20  # a stretch where all eight nodes agree
+    shape = (9, 10, 11)
+    fit = {
+        "sk": (2, 2, 2),
+        "twarp": torch.randn(5, 5, 6, 3, generator=g, dtype=torch.float64) * 0.5,
+        "vox2vox": torch.eye(4, dtype=torch.float64),
+    }
+    source = torch.diag(torch.tensor([1.3, 1.4, 1.5, 1.0], dtype=torch.float64))
+    source[:3, 3] = torch.tensor([0.4, 0.3, 0.6])  # some voxels fall outside on both sides
+    eye = torch.eye(4, dtype=torch.float64)
+    values = labels.unique()
+    shares = cast_template_to_input(
+        torch.stack([(labels == v).to(torch.float64) for v in values]), source, eye, fit, shape
+    )
+    got = cast_labels_to_input(labels, source, eye, fit, shape, chunk=97)
+    assert torch.equal(got, values[shares.argmax(dim=0)])

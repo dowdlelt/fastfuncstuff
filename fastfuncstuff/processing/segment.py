@@ -3514,6 +3514,55 @@ def cast_template_to_input(
     return out[0] if source.ndim == 3 else out
 
 
+def cast_labels_to_input(
+    labels: Tensor,
+    source_affine: Tensor,
+    tpm_affine: Tensor,
+    fit: dict,
+    out_shape: tuple[int, int, int],
+    *,
+    chunk: int = 2**20,
+) -> Tensor:
+    """Carry a template-space label image onto the input grid via the fitted transform.
+
+    Each voxel gets the label with the largest linearly sampled share, the lowest label on
+    a tie: what :func:`cast_template_to_input` of every label's own mask and an argmax give.
+    The share needs only the eight nodes around the sample, so one pass does all labels;
+    where those eight agree, which is nearly everywhere, there is nothing to weigh.
+    """
+    device = labels.device
+    nz, ny, nx = labels.shape
+    flat = labels.reshape(-1)
+    size = torch.tensor([nx, ny, nz], device=device)
+    corners = torch.tensor(
+        [[i, j, k] for k in (0, 1) for j in (0, 1) for i in (0, 1)], device=device
+    )
+    disp = full_resolution_warp(fit, out_shape, device=device).reshape(-1, 3)
+    to_source = plinalg.inv(source_affine.to(torch.float64)) @ tpm_affine.to(torch.float64)
+    to_source = to_source.to(device) @ fit["vox2vox"].to(device, torch.float64)
+
+    mz, my, mx = out_shape
+    out = torch.empty(mz * my * mx, dtype=labels.dtype, device=device)
+    for start in range(0, out.numel(), chunk):
+        at = torch.arange(start, min(start + chunk, out.numel()), device=device)
+        xyz = torch.stack([at % mx, (at // mx) % my, at // (mx * my)], dim=1)
+        pos = apply_affine_pts(xyz + disp[start : start + chunk], to_source)
+        pos = torch.minimum(pos.clamp_min(0.0), size - 1.0)
+        low = torch.minimum(pos.long(), (size - 2).clamp_min(0))
+        part = pos - low
+        node = torch.minimum(low[:, None] + corners, size - 1)  # (n, 8, 3)
+        near = flat[(node[..., 2] * ny + node[..., 1]) * nx + node[..., 0]]
+        best = near[:, 0].clone()
+        mixed = (near != near[:, :1]).any(dim=1).nonzero()[:, 0]
+        near, part = near[mixed], part[mixed]
+        weight = torch.where(corners.bool(), part[:, None], 1.0 - part[:, None]).prod(dim=-1)
+        share = ((near[:, :, None] == near[:, None, :]) * weight[:, None, :]).sum(dim=-1)
+        lead = share >= share.amax(dim=1, keepdim=True)
+        best[mixed] = near.masked_fill(~lead, torch.iinfo(near.dtype).max).amin(dim=1)
+        out[start : start + chunk] = best
+    return out.reshape(out_shape)
+
+
 # SPM's default 6-class TPM order (TPM.nii); used to label the diagnostic plot when the
 # caller doesn't supply names. Extra/fewer classes fall back to generic "class N".
 _SPM_TISSUE_NAMES = ["GM", "WM", "CSF", "bone", "soft tissue", "air/background"]

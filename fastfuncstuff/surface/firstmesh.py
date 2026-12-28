@@ -55,7 +55,7 @@ def segment_t1(
     import torch
 
     from fastfuncstuff.processing.presurf import segment_image
-    from fastfuncstuff.processing.segment import cast_template_to_input, load_tpm
+    from fastfuncstuff.processing.segment import cast_labels_to_input, load_tpm
     from fastfuncstuff.utils import linalg_device
 
     device = linalg_device(device)  # float64 throughout, which Metal does not have
@@ -78,20 +78,11 @@ def segment_t1(
     atlas = np.asarray(atlas).astype(np.int32)
     atlas = np.where(np.isin(atlas, CALLOSUM), CALLOSUM[0], atlas)
     at_affine = torch.as_tensor(np.asarray(atlas_affine), dtype=torch.float64, device=device)
-    best = labels = None
-    # One label at a time: the highest smoothly sampled share wins, so borders stay smooth.
-    for i in np.unique(atlas):
-        one = torch.as_tensor((atlas == i).transpose(2, 1, 0).astype(np.float32), device=device)
-        share = cast_template_to_input(
-            one, at_affine, tpm_affine, fit, tuple(vol.shape), device=device
-        )
-        if best is None or labels is None:
-            best, labels = share, torch.full_like(share, int(i), dtype=torch.int32)
-        else:
-            more = share > best
-            best[more] = share[more]
-            labels[more] = int(i)
-    assert labels is not None
+    # The highest smoothly sampled share wins, so borders stay smooth.
+    labels = cast_labels_to_input(
+        torch.as_tensor(atlas.transpose(2, 1, 0).copy(), device=device),
+        at_affine, tpm_affine, fit, tuple(vol.shape),
+    )  # fmt: skip
     size = np.linalg.norm(np.asarray(affine)[:3, :3], axis=0)
     return measure_tissue(image, tissue, labels.cpu().numpy().transpose(2, 1, 0), size)
 
