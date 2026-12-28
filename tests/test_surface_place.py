@@ -1,0 +1,235 @@
+"""Placing a surface: known borders are found, triangles never cross, held vertices stay."""
+
+import numpy as np
+import pytest
+import torch
+
+from fastfuncstuff.surface.agreement import compare_surfaces, surface_faults, thickness
+from fastfuncstuff.surface.crossing import (
+    crossing_faces,
+    folded_faces,
+    gap_ahead,
+    move_without_crossing,
+    uncross,
+)
+from fastfuncstuff.surface.icosphere import icosphere
+from fastfuncstuff.surface.mesh import MeshTopology, vertex_normals
+from fastfuncstuff.surface.place import (
+    PIAL,
+    WHITE,
+    BorderStats,
+    average_with_neighbours,
+    held_near_subcortex,
+    place_surface,
+)
+
+CPU = torch.device("cpu")
+STATS = BorderStats(white_mean=110.0, gray_mean=70.0, gray_std=10.0)
+
+
+def _sphere(radius, level=4):
+    ico = icosphere(level)
+    v = np.asarray(ico.vertices, np.float64)
+    f = np.asarray(ico.faces[-1], np.int32)
+    n = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    if (n * v[f[:, 0]]).sum() < 0:
+        f = f[:, ::-1].copy()
+    return radius * v, f
+
+
+def _ball(white=12.0, pial=15.0, n=48):
+    """White ball, gray shell, dark outside; borders blurred over a voxel as in a scan."""
+    tkr = np.eye(4)
+    tkr[:3, 3] = -(n - 1) / 2
+    r = np.linalg.norm(np.stack(np.indices((n,) * 3)) - (n - 1) / 2, axis=0)
+    step = lambda at: np.clip(r - at + 0.5, 0, 1)  # noqa: E731
+    return (110 - 40 * step(white) - 50 * step(pial)).astype(np.float32), tkr
+
+
+def _two_sheets(gap):
+    """Two flat triangulated squares facing each other, ``gap`` apart in z."""
+    g = np.stack(np.meshgrid(np.arange(9.0), np.arange(9.0), indexing="ij"), -1).reshape(-1, 2)
+    q = np.array([[i * 9 + j, i * 9 + j + 9, i * 9 + j + 1] for i in range(8) for j in range(8)])
+    w = np.array(
+        [[i * 9 + j + 9, i * 9 + j + 10, i * 9 + j + 1] for i in range(8) for j in range(8)]
+    )
+    up = np.concatenate([q, w])
+    low = np.c_[g, np.zeros(81)]
+    # Shifted, so no edge of one lies in the plane of an edge of the other.
+    high = np.c_[g + [0.31, 0.17], np.full(81, gap)]
+    return np.concatenate([low, high]), np.concatenate([up, up[:, ::-1] + 81]).astype(np.int32)
+
+
+def test_crossing_faces_agrees_with_every_pair_tested_by_geometry():
+    """Random triangle soup against a separate test: the planes' intervals on their line."""
+    rng = np.random.default_rng(3)
+    centre = rng.uniform(0, 6, (150, 1, 3))
+    tri = centre + rng.normal(0, 0.6, (150, 3, 3))
+
+    def interval(t, n, d, line):
+        h = t @ n - d
+        pts = [
+            t[a] + (h[a] / (h[a] - h[b])) * (t[b] - t[a])
+            for a, b in ((0, 1), (1, 2), (2, 0))
+            if h[a] * h[b] < 0
+        ]
+        return sorted(p @ line for p in pts)
+
+    want = np.zeros(150, bool)
+    for i in range(150):
+        ni = np.cross(tri[i, 1] - tri[i, 0], tri[i, 2] - tri[i, 0])
+        for j in range(i):
+            nj = np.cross(tri[j, 1] - tri[j, 0], tri[j, 2] - tri[j, 0])
+            line = np.cross(ni, nj)
+            a = interval(tri[i], nj, nj @ tri[j, 0], line)
+            b = interval(tri[j], ni, ni @ tri[i, 0], line)
+            if a and b and a[0] < b[1] and b[0] < a[1]:
+                want[[i, j]] = True
+    got = crossing_faces(tri.reshape(-1, 3), np.arange(450).reshape(-1, 3))
+    assert want.sum() > 20
+    np.testing.assert_array_equal(got, want)
+
+
+def test_faces_with_a_shared_corner_can_cross():
+    v = np.array([[0, 0, 0], [2, -1, 0], [2, 1, 0], [2, 0, -1], [2, 0.1, 1], [2, 5, 1]], float)
+    assert crossing_faces(v, np.array([[0, 1, 2], [0, 3, 4]])).all()
+    assert not crossing_faces(v, np.array([[0, 1, 2], [0, 4, 5]])).any()
+
+
+def test_a_move_stops_before_the_far_bank():
+    v, f = _two_sheets(1.0)
+    step = np.zeros_like(v)
+    bump = 0.8 * np.exp(-((v[:, :2] - 4) ** 2).sum(axis=1) / 6)
+    step[:81, 2], step[81:, 2] = bump[:81], -bump[81:]
+    assert crossing_faces(v + step, f).any()
+    out, shortened = move_without_crossing(v, f, step)
+    assert shortened > 0
+    assert not crossing_faces(out, f).any()
+    assert out[40, 2] > 0.05  # shortened, not refused
+    # Written as float32, as a surface file is, it is the same surface.
+    np.testing.assert_array_equal(out.astype(np.float32), out)
+
+
+def test_a_free_move_is_not_shortened():
+    v, f = _two_sheets(3.0)
+    step = np.zeros_like(v)
+    step[:81, 2] = 0.5
+    out, shortened = move_without_crossing(v, f, step)
+    assert shortened == 0
+    np.testing.assert_allclose(out, v + step, atol=1e-6)
+
+
+def test_gap_ahead_is_the_distance_to_the_far_bank():
+    v, f = _two_sheets(2.5)
+    n = np.zeros_like(v)
+    n[:81, 2], n[81:, 2] = 1, -1
+    gap = gap_ahead(v, f, n, reach=6.0)
+    inner = (v[:, :2] > 1).all(1) & (v[:, :2] < 7).all(1)
+    np.testing.assert_allclose(gap[inner], 2.5, atol=1e-5)
+    np.testing.assert_allclose(gap_ahead(v, f, -n, reach=6.0), 6.0)  # behind: nothing
+
+
+def test_uncross_undoes_a_poke_through_and_nothing_else():
+    v, f = _two_sheets(1.0)
+    v[40, 2] = 1.6  # one vertex pushed through the other sheet
+    assert crossing_faces(v, f).any()
+    out = uncross(v, f)
+    assert not crossing_faces(out, f).any()
+    assert (out != v).any(axis=1).sum() < 40
+    clean, _ = _two_sheets(1.0)
+    np.testing.assert_array_equal(uncross(clean, f), clean)
+
+
+def test_folded_faces_finds_a_flipped_triangle():
+    v, f = _two_sheets(3.0)
+    assert not folded_faces(v, f).any()
+    v[40, :2] += [2.4, 0]  # past its neighbour, in the plane
+    assert folded_faces(v, f).any()
+
+
+@pytest.mark.parametrize("start", [10.8, 13.4])
+def test_white_finds_the_border_from_either_side(start):
+    image, tkr = _ball()
+    v, f = _sphere(start)
+    x = place_surface(v, f, image, tkr, STATS, WHITE, device=CPU)
+    r = np.linalg.norm(x, axis=1)
+    # The level is 55% of the way up from gray, on a ramp one voxel wide.
+    assert abs(np.median(r) - 11.95) < 0.08
+    assert np.percentile(np.abs(r - np.median(r)), 99) < 0.15
+    assert surface_faults(x, f) == {"crossing": 0, "folded": 0}
+
+
+def test_pial_goes_out_to_the_dark_and_gives_the_thickness():
+    image, tkr = _ball()
+    v, f = _sphere(12.0)
+    x = place_surface(v, f, image, tkr, STATS, PIAL, device=CPU)
+    # 1.4 SD below gray is 56, which the ramp from 70 to 20 passes at 14.78.
+    assert abs(np.median(np.linalg.norm(x, axis=1)) - 14.78) < 0.12
+    assert abs(np.median(thickness(v, x, f)) - 2.78) < 0.12
+    assert surface_faults(x, f) == {"crossing": 0, "folded": 0}
+
+
+def test_two_banks_with_no_dark_between_them_meet_halfway():
+    """A sulcus too tight to see: all gray between two white blocks 5 mm apart."""
+    v, f = _two_sheets(5.0)
+    v[:, :2] = v[:, :2] * 0.9 + 6
+    v[:, 2] += 8
+    f = f.copy()
+    image = np.full((20, 20, 22), 70.0, np.float32)
+    image[:, :, :8] = image[:, :, 14:] = 110
+    x = place_surface(v, f, image, np.eye(4), STATS, PIAL, device=CPU)
+    inner = ((v[:, :2] > 8) & (v[:, :2] < 11)).all(axis=1)
+    low, high = x[:81][inner[:81], 2], x[81:][inner[81:], 2]
+    assert not crossing_faces(x, f).any()
+    assert abs(low.mean() - 10.5) < 0.4 and abs(high.mean() - 10.5) < 0.4
+
+
+def test_a_patch_moves_alone_and_as_it_would_in_the_whole_mesh():
+    image, tkr = _ball()
+    v, f = _sphere(11.2, level=5)
+    v = v.astype(np.float32).astype(np.float64)
+    hold = v[:, 2] < 9.5
+    assert 0.02 < (~hold).mean() < 0.3
+    x = place_surface(v, f, image, tkr, STATS, WHITE, hold=hold, device=CPU)
+    np.testing.assert_array_equal(x[hold], v[hold])
+    core = v[:, 2] > 10.5
+    assert abs(np.median(np.linalg.norm(x[core], axis=1)) - 11.95) < 0.08
+    from fastfuncstuff.surface.place import _place
+
+    whole = _place(v, f, ~hold, image, tkr, STATS, WHITE, CPU, None)
+    np.testing.assert_allclose(x, whole, atol=2e-5)
+
+
+def test_vertices_beside_a_subcortical_structure_are_held():
+    v, f = _sphere(10.0)
+    tkr = np.eye(4)
+    tkr[:3, 3] = -15
+    seg = np.zeros((31, 31, 31), np.int16)
+    seg[:, :, 25:29] = 10  # thalamus, on the far side of the top
+    held = held_near_subcortex(v, f, seg, tkr)
+    n = vertex_normals(v, MeshTopology.from_faces(f, len(v)))
+    assert held[n[:, 2] > 0.95].all()
+    assert not held[n[:, 2] < 0.5].any()
+
+
+def test_averaging_counts_the_vertex_itself():
+    v, f = _sphere(10.0, level=2)
+    out = average_with_neighbours(v, f, 1)
+    ring = np.unique(f[(f == 7).any(axis=1)])  # vertex 7 and its neighbours
+    np.testing.assert_allclose(out[7], v[ring].mean(axis=0), atol=1e-12)
+
+
+def test_a_surface_is_no_distance_from_itself_and_a_known_one_from_another():
+    v, f = _sphere(10.0, level=5)
+    same = compare_surfaces(v, v, f)
+    assert max(same.values()) < 1e-5
+    assert abs(compare_surfaces(v, v * 1.05, f)["median"] - 0.5) < 0.01
+
+
+def test_stats_file_is_read_by_name(tmp_path):
+    p = tmp_path / "autodet.gw.stats.lh.dat"
+    p.write_text("hemicode 1\ngray_std 9.5\nwhite_mean 105.0\ngray_mean 68.0\n")
+    assert BorderStats.read(p) == BorderStats(105.0, 68.0, 9.5)
+    p.write_text("hemicode 1\n")
+    with pytest.raises(ValueError, match="white_mean"):
+        BorderStats.read(p)

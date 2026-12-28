@@ -105,6 +105,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_shiftcorr": "1.0.0",
     "ffs_util_spikehunt": "1.0.0",
     "ffs_util_surf2layers": "1.0.0",
+    "ffs_util_placesurf": "1.0.0",
     "ffs_util_surfmask": "1.0.0",
     "ffs_util_surf2vox": "1.0.0",
     "ffs_util_surfplot": "1.0.0",

@@ -1,0 +1,52 @@
+# Sources of the surface placement
+
+Where every formula, rule and constant in `surface/place.py`, `surface/crossing.py`,
+`surface/agreement.py` and `cli/util_placesurf.py` came from. No FreeSurfer source, script or
+package was opened. FreeSurfer 8.0's finished files for three brains (tune01-03) were
+measured, which is what "measured" means below.
+
+Dale 1999 = Dale, Fischl & Sereno, NeuroImage 9:179-194, section 2.7.
+Fischl 2000 = Fischl & Dale, PNAS 97:11050-11055, Methods.
+
+## Forces and search (`place.py`)
+
+| What | From |
+|---|---|
+| Spring along the surface, towards the mean of the neighbours | Dale 1999, eq. 6 |
+| Spring across the surface | Dale 1999, eq. 5; not used: the next term does its work without flattening folds |
+| Term that keeps a patch's curvature | Idea from Fischl 2000 ("alter the surface so that the local surface has this curvature"); the form, height = c + k r^2 fitted over two rings without the centre, is our own derivation |
+| Descent with momentum | Fischl 2000 |
+| Trilinear sampling | Dale 1999; Fischl 2000 |
+| Several rounds, border searched anew in each | Fischl 2000. Its image blurs (2 to 0.25 mm) are not used: measured, blur moves the steepest place off FreeSurfer's surface (0.0 mm off without blur, 0.4 at 1 mm, 0.8 at 2 mm) |
+| Border as a place on the normal, not a brightness difference | Own idea |
+| White level: gray mean + 0.55 of the white-gray contrast, nearest crossing | A target brightness is Dale 1999, eq. 7. Halfway was a guess from the median brightness at FreeSurfer's white (87.7 where halfway is 86.5; 77 where it is 75). Of halfway -4, -2, 0, +2, +4, +2 or +4 was nearest on tune01 and tune03. It beat the nearest or strongest steepest place on all three |
+| Pial level: 1.4 gray SD below the gray mean, first crossing | One global target is Dale 1999. Value measured: FreeSurfer's pial lies 1.41 and 1.31 SD below; 1.0 to 1.75 compared |
+| Dip where two banks touch, noticed by a rise of 0.25 of the contrast | Own idea; rises of 4, 8, 16 and none compared (8 best at contrast 37, 16 at contrast 60) |
+| Middle of the dip's floor, within 0.05 of the contrast | Own idea, for flat floors; no effect on distances up to 0.05 |
+| At most half of the gap to the far bank | Fischl 2000: opposing banks settle "at approximately the midpoint of the sulcus"; the ray search is our own |
+| White means, gray means, gray SD | Read from the run's `autodet.gw.stats.?h.dat` by name |
+| Five averagings of the start mesh (white) | The logged command (`--nsmooth 5`). That a vertex counts in its own mean: measured, this form reproduces the vertices FreeSurfer held still to under 0.001 mm |
+| Vertices held still beside subcortical structures | That it is done: help page (`--rip-bg`, `--rip-midline`). Which structures: measured on three left hemispheres, the share of still vertices within 2 mm of each aseg label. 0.83 to 1.00 for 4, 10, 14, 16, 26, 28, 43, 49, 60 and 251-255. Labels 5, 11, 15, 31, 44, 50, 58 and 63 were added as neighbours or by symmetry, not measured. Putamen (12) scored 0.85 to 0.90 and was left out by oversight; to be tested |
+| Outward probe of 2 mm in 0.5 mm steps | Own idea, from the 2 mm above |
+| Search 2.5 mm each way (white), 6 mm out (pial), then shorter | Own choice: white from the start distances (99% under 1.9 mm); pial from thickness, 99% under 4.5 mm (Fischl 2000), plus room |
+| Weights: image 0.3, tangential 0.8, curvature 0.1, momentum 0.3 | Measured: sweeps on one or more left hemispheres |
+| Largest step 0.3 mm; iterations per round | Measured for speed and distance |
+| Two averagings of the border distance | Own idea; 0, 1, 2 and 4 compared |
+
+## Crossings (`crossing.py`)
+
+| What | From |
+|---|---|
+| Table of cells listing faces; test only faces sharing a cell | Dale 1999 (theirs 4 mm; ours 1.5 mm, measured for speed) |
+| A move is shortened until nothing crosses | Dale 1999; Fischl 2000 |
+| Pair test by segments through triangles, with the shared corner apart | Own derivation, from plane heights and barycentric coordinates. The papers cite Moller 1997, which was not read |
+| All vertices at once, halved up to three times, then dropped | Own idea |
+| Undoing crossings already in the input | Own idea: smoothest sheet through the rim |
+| Folded face: against the mean direction of the faces around it | Own definition |
+
+## Scoring (`agreement.py`)
+
+| What | From |
+|---|---|
+| Thickness: mean of the closest distances both ways | Fischl 2000 |
+| Distance to the other surface | The hand-off, point 2 |

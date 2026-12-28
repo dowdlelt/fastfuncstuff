@@ -138,6 +138,7 @@ SCRIPT_TO_MODULE: dict[str, str] = {
     "ffs_util_spikehunt": "fastfuncstuff.cli.util_spikehunt",
     "ffs_util_surf2layers": "fastfuncstuff.cli.util_surf2layers",
     "ffs_util_surf2vox": "fastfuncstuff.cli.util_surf2vox",
+    "ffs_util_placesurf": "fastfuncstuff.cli.util_placesurf",
     "ffs_util_surfmask": "fastfuncstuff.cli.util_surfmask",
     "ffs_util_surfplot": "fastfuncstuff.cli.util_surfplot",
     "ffs_util_tcorr": "fastfuncstuff.cli.util_tcorr",

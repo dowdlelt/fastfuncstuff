@@ -22,9 +22,10 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from fastfuncstuff.memory import estimate_chunk_size
 from fastfuncstuff.processing.interp import trilinear_interpolate
 from fastfuncstuff.processing.weight import _gaussian_smooth_3d
-from fastfuncstuff.surface.crossing import CrossingGuard, gap_ahead
+from fastfuncstuff.surface.crossing import CrossingGuard, gap_ahead, uncross
 from fastfuncstuff.surface.mesh import MeshTopology
 
 __all__ = [
@@ -36,6 +37,7 @@ __all__ = [
     "average_with_neighbours",
     "held_near_subcortex",
     "place_surface",
+    "smoothed_start",
 ]
 
 #: aseg structures whose border with the white matter is no cortex edge: beside them the
@@ -93,6 +95,7 @@ class PlaceParams:
     white_level: float = 0.55  # white border: gray mean + this much of the contrast
     pial_level: float = 1.4  # pial border: this many gray SDs below the gray mean
     rise: float = 0.25  # rise that marks the far bank of a sulcus, of the contrast
+    flat: float = 0.05  # floor of a sulcus: this close to its lowest point, of the contrast
 
 
 WHITE = PlaceParams("white", (Round(0.0, 2.5, 2.5, 6), Round(0.0, 1.0, 1.0, 6)))
@@ -178,6 +181,21 @@ def average_with_neighbours(vertices: np.ndarray, faces: np.ndarray, times: int)
     return x
 
 
+def smoothed_start(
+    vertices: np.ndarray, faces: np.ndarray, times: int, free: np.ndarray | None = None
+) -> np.ndarray:
+    """:func:`average_with_neighbours` of the ``free`` vertices, without crossings.
+
+    Crossings in the input are undone first: smoothing pulls such a knot tighter.
+    """
+    free = np.ones(len(vertices), bool) if free is None else np.asarray(free, bool)
+    x = uncross(np.asarray(vertices, np.float32), faces, free)
+    guard = CrossingGuard(faces, free)
+    for _ in range(times):
+        x, _ = guard.move(x, average_with_neighbours(x, faces, 1) - x)
+    return x
+
+
 def _to_voxels(x: Tensor, inv: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     p = x @ inv[:3, :3].T + inv[:3, 3]
     return p[..., 0], p[..., 1], p[..., 2]
@@ -185,9 +203,17 @@ def _to_voxels(x: Tensor, inv: Tensor) -> tuple[Tensor, Tensor, Tensor]:
 
 def _along(volume: Tensor, inv: Tensor, x: Tensor, n: Tensor, t: Tensor) -> Tensor:
     """(V, T) samples of an (i, j, k) volume at distances ``t`` along the normals."""
-    i, j, k = _to_voxels(x[:, None] + t[None, :, None] * n[:, None], inv)
-    # trilinear_interpolate reads (z, y, x) volumes; ours is (i, j, k), so i is its z.
-    return trilinear_interpolate(volume, k.ravel(), j.ravel(), i.ravel()).reshape(i.shape)
+    # Three coordinates, their grid twice over and the result, float32.
+    step = max(1, estimate_chunk_size(len(x), len(t), 0, x.device, bytes_per_item=40 * len(t)))
+    out = torch.empty((len(x), len(t)), dtype=torch.float32, device=x.device)
+    for a in range(0, len(x), step):
+        p, q = x[a : a + step], n[a : a + step]
+        i, j, k = _to_voxels(p[:, None] + t[None, :, None] * q[:, None], inv)
+        # trilinear_interpolate reads (z, y, x) volumes; ours is (i, j, k), so i is its z.
+        out[a : a + step] = trilinear_interpolate(volume, k.ravel(), j.ravel(), i.ravel()).reshape(
+            i.shape
+        )
+    return out
 
 
 def held_near_subcortex(
@@ -220,11 +246,14 @@ def _white_edge(profile: Tensor, t: Tensor, level: float) -> tuple[Tensor, Tenso
     return torch.where(found, t[k] + part * _STEP, 0.0), found
 
 
-def _pial_edge(profile: Tensor, t: Tensor, level: float, rise: float) -> tuple[Tensor, Tensor]:
+def _pial_edge(
+    profile: Tensor, t: Tensor, level: float, rise: float, flat: float
+) -> tuple[Tensor, Tensor]:
     """Distance to where the brightness first falls to ``level``, or the floor of its dip.
 
     Where two banks touch, the brightness never falls that far: it dips and rises again,
-    and the dip is the border.
+    and the dip is the border: the middle of the stretch within ``flat`` of its lowest point,
+    since gray matter on both sides can leave a floor with no lowest point of its own.
     """
     n_t = len(t)
     order = torch.arange(n_t, device=t.device)[None]
@@ -232,8 +261,24 @@ def _pial_edge(profile: Tensor, t: Tensor, level: float, rise: float) -> tuple[T
     first_below = torch.where(profile < level, order, n_t).min(1).values
     first_risen = torch.where(risen, order, n_t).min(1).values
     before = torch.where(order <= first_risen[:, None], profile, torch.inf)
-    k = torch.where(first_below <= first_risen, first_below.clamp(max=n_t - 1), before.argmin(1))
+    floor = before <= before.min(1, keepdim=True).values + flat
+    first = torch.where(floor, order, n_t).min(1).values
+    last = torch.where(floor, order, -1).max(1).values
+    k = torch.where(first_below <= first_risen, first_below.clamp(max=n_t - 1), (first + last) // 2)
     return t[k], (first_below < n_t) | (first_risen < n_t)
+
+
+def _around(vertices: np.ndarray, faces: np.ndarray, free: np.ndarray, reach: float):
+    """Vertices within ``reach`` mm of a free one, and the faces wholly among them."""
+    from scipy.spatial import KDTree
+
+    near = free.copy()
+    rest = np.flatnonzero(~free)
+    d, _ = KDTree(vertices[free]).query(vertices[rest], distance_upper_bound=reach)
+    near[rest[np.isfinite(d)]] = True
+    kept = np.asarray(faces)[near[faces].all(axis=1)]
+    number = np.cumsum(near) - 1
+    return near, number[kept].astype(np.int32)
 
 
 def place_surface(
@@ -250,21 +295,40 @@ def place_surface(
     """Move ``vertices`` (tkregister mm) onto the white or pial border in ``image``.
 
     ``tkr`` takes voxel indices of ``image`` to the vertices' frame; ``hold`` marks vertices
-    that may not move. The mesh keeps its vertices and faces.
+    that may not move; they come back exactly as they were given. The mesh keeps its vertices
+    and faces. When few vertices are free, as in a repair, only their surroundings are
+    worked on, with the same result.
     """
+    from fastfuncstuff.processing.numba_kernels import numba_threads
+
     device = device or torch.device("cpu")
+    given = np.asarray(vertices, np.float64)
+    may = np.ones(len(given), bool) if hold is None else ~np.asarray(hold, bool)
+    if not may.any():
+        return given.copy()
+    args = (image, tkr, stats, params, device, log)
+    with numba_threads():
+        if may.mean() > 0.5:
+            return _place(given, np.asarray(faces, np.int32), may, *args)
+        # Far enough for a far bank to be seen, and two rings of long triangles beyond.
+        reach = 2 * max(r.reach_out for r in params.rounds) + 3.0
+        near, sub = _around(given, faces, may, reach)
+        out = given.copy()
+        moved = _place(given[near], sub, may[near], *args)
+        out[may] = moved[may[near]]
+    return out
+
+
+def _place(x_np, faces_np, may, image, tkr, stats, params, device, log) -> np.ndarray:
     f32 = torch.float32
-    x_np = np.asarray(vertices, np.float64)
-    mesh = _Mesh(faces, len(x_np), device)
+    x_np = uncross(x_np.astype(np.float32), faces_np, may)
+    mesh = _Mesh(faces_np, len(x_np), device)
     vol = torch.as_tensor(np.asarray(image, np.float32), device=device)
     inv = torch.as_tensor(np.linalg.inv(tkr), dtype=f32, device=device)
     voxel = float(np.abs(np.linalg.det(tkr[:3, :3])) ** (1 / 3))
-    free = torch.ones(len(x_np), dtype=f32, device=device)
-    if hold is not None:
-        free[torch.as_tensor(np.asarray(hold, bool), device=device)] = 0
-    faces_np = np.asarray(faces, np.int32)
+    free = torch.as_tensor(may, dtype=f32, device=device)
     contrast = stats.white_mean - stats.gray_mean
-    guard = CrossingGuard(faces_np, free.cpu().numpy() > 0)
+    guard = CrossingGuard(faces_np, may)
 
     smooth, last_sigma = vol, 0.0
     velocity = torch.zeros((len(x_np), 3), dtype=f32, device=device)
@@ -281,7 +345,7 @@ def place_surface(
             s, found = _white_edge(prof, t, stats.gray_mean + params.white_level * contrast)
         else:
             level = stats.gray_mean - params.pial_level * stats.gray_std
-            s, found = _pial_edge(prof, t, level, params.rise * contrast)
+            s, found = _pial_edge(prof, t, level, params.rise * contrast, params.flat * contrast)
             # Neither bank may take more than half of the space between them.
             gap = gap_ahead(x_np, faces_np, n.cpu().numpy(), 2 * look.reach_out)
             half = torch.as_tensor(gap, dtype=f32, device=device) / 2

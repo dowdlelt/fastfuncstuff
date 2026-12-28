@@ -27,6 +27,7 @@ __all__ = [
     "folded_faces",
     "gap_ahead",
     "move_without_crossing",
+    "uncross",
 ]
 
 #: Cell of the face table, mm. About one triangle across: larger cells list more faces that
@@ -161,7 +162,7 @@ def _face_table(v, f, cell, w=None):
 def _corners(v, f):
     """Each face's corners as nine numbers in a row."""
     t = np.empty((len(f), 9))
-    for i in prange(len(f)):
+    for i in prange(len(f)):  # ty: ignore[not-iterable]  # numba prange
         for a in range(3):
             for c in range(3):
                 t[i, 3 * a + c] = v[f[i, a], c]
@@ -171,7 +172,7 @@ def _corners(v, f):
 @njit(cache=True, parallel=True)
 def _boxes(t, faces, lo, hi):
     """Bring the boxes of ``faces`` up to date with their corners."""
-    for m in prange(len(faces)):
+    for m in prange(len(faces)):  # ty: ignore[not-iterable]  # numba prange
         i = faces[m]
         for c in range(3):
             lo[i, c] = min(t[i, c], t[i, 3 + c], t[i, 6 + c])
@@ -185,7 +186,7 @@ def _mark_crossing(t, f, lo, hi, clo, chi, dims, start, items, todo, fresh, hit)
     ``clo``/``chi`` and the table are those of the whole move; ``lo``/``hi`` are the boxes
     as the faces stand now.
     """
-    for m in prange(len(todo)):
+    for m in prange(len(todo)):  # ty: ignore[not-iterable]  # numba prange
         i = todo[m]
         for x in range(clo[i, 0], chi[i, 0] + 1):
             for y in range(clo[i, 1], chi[i, 1] + 1):
@@ -230,7 +231,7 @@ def _shorten_hit(v, w, out, hit, count, halvings, faces_at, face_list, f, t, fre
         count[i] += 1
         scale = 0.0 if count[i] > halvings else 0.5 ** count[i]
         for c in range(3):
-            out[i, c] = v[i, c] + scale * (w[i, c] - v[i, c])
+            out[i, c] = np.float32(v[i, c] + scale * (w[i, c] - v[i, c]))
         for n in range(faces_at[i], faces_at[i + 1]):
             k = face_list[n]
             if not fresh[k]:
@@ -251,7 +252,7 @@ def _first_partner(v, f, cell, test):
     lo, hi, clo, chi, dims, start, items = _face_table(v, f, cell)
     t = _corners(v, f)
     out = np.full(len(f), -1, np.int32)
-    for i in prange(len(f)):
+    for i in prange(len(f)):  # ty: ignore[not-iterable]  # numba prange
         if not test[i]:
             continue
         for x in range(clo[i, 0], chi[i, 0] + 1):
@@ -282,7 +283,7 @@ def _gap(v, f, normals, reach, cell):
     ox, oy, oz = lo[:, 0].min(), lo[:, 1].min(), lo[:, 2].min()
     out = np.full(len(v), reach, np.float32)
     steps = int(np.ceil(2 * reach / cell)) + 1
-    for i in prange(len(v)):
+    for i in prange(len(v)):  # ty: ignore[not-iterable]  # numba prange
         px, py, pz = v[i, 0], v[i, 1], v[i, 2]
         nx, ny, nz = normals[i, 0], normals[i, 1], normals[i, 2]
         best = reach
@@ -410,7 +411,9 @@ class CrossingGuard:
         that already cross in ``vertices`` cannot be fixed here.
         """
         v = np.array(vertices, np.float64, order="C")
-        w = v + np.where(self.free[:, None], step, 0.0)
+        # Surface files hold float32, and rounding a finished surface to it can make faces
+        # that only just missed each other cross. So every position is a float32 one.
+        w = (v + np.where(self.free[:, None], step, 0.0)).astype(np.float32).astype(np.float64)
         if not np.isfinite(w).all():
             raise ValueError("a move is not a finite number")
         f, out = self.faces, w.copy()
@@ -439,3 +442,56 @@ def move_without_crossing(
 ) -> tuple[np.ndarray, int]:
     """One :meth:`CrossingGuard.move` of a whole mesh."""
     return CrossingGuard(faces, np.asarray(step).any(axis=1)).move(vertices, step, halvings)
+
+
+def uncross(
+    vertices: np.ndarray, faces: np.ndarray, free: np.ndarray | None = None, rings: int = 4
+) -> np.ndarray:
+    """Undo crossings already in a mesh, one knot of crossing faces at a time.
+
+    The knot, with up to ``rings`` rings around it, is replaced by the smoothest sheet
+    through its rim (every vertex at the mean of its neighbours), and the smallest disc that
+    leaves fewer crossing faces is kept. Two strands that truly pass through each other stay
+    as they are: that is a fault of the mesh's making, not of its placing. Only ``free``
+    vertices move, and a mesh without crossings comes back unchanged.
+    """
+    import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components
+    from scipy.sparse.linalg import spsolve
+
+    from fastfuncstuff.surface.mesh import MeshTopology
+
+    v = np.array(vertices, np.float64)
+    f = np.asarray(faces, np.int32)
+    free = np.ones(len(v), bool) if free is None else np.asarray(free, bool)
+    pairs = crossing_pairs(v, f)
+    if len(pairs) == 0:
+        return v
+    adj = MeshTopology.from_faces(f, len(v)).adjacency().astype(np.float64).tocsr()
+    adj.data[:] = 1
+    laplacian = (sp.diags(np.asarray(adj.sum(1)).ravel()) - adj).tocsr()
+    # Faces crossing each other, or sharing a corner while crossing, make one knot.
+    corners = f[pairs].reshape(len(pairs), 6)
+    links = sp.csr_matrix(
+        (np.ones(5 * len(pairs)), (np.repeat(corners[:, 0], 5), corners[:, 1:].ravel())),
+        shape=(len(v), len(v)),
+    )
+    _, knot = connected_components(links, directed=False)
+    for k in np.unique(knot[corners[:, 0]]):
+        near = np.zeros(len(v), bool)
+        near[corners[knot[corners] == k]] = True
+        before = int(crossing_faces(v, f).sum())
+        for _ in range(rings + 1):
+            inside = np.flatnonzero(near & free)
+            if len(inside) == 0:
+                break
+            rows = laplacian[inside]
+            rim = np.ones(len(v), bool)
+            rim[inside] = False
+            x = v.copy()
+            x[inside] = spsolve(rows[:, inside].tocsc(), -(rows[:, rim] @ v[rim]))
+            if np.isfinite(x).all() and crossing_faces(x, f).sum() < before:
+                v = x
+                break
+            near |= (adj @ near.astype(np.float64)) > 0
+    return v
