@@ -23,9 +23,9 @@ Log = Callable[[str], None]
 EDGE_MM = 0.87
 
 #: Mean squared difference of the folds from fsaverage's after alignment, in SDs squared.
-#: 0.57-0.69 where the alignment worked, 0.96-1.02 where it had failed; folded triangles
-#: do not tell the two apart.
-POOR_MATCH = 0.85
+#: At most 0.62 where over 87% of region labels agree with FreeSurfer's; at 0.67 it was 81%,
+#: at 0.84-0.88 67-72%. Folded triangles do not tell a failure.
+POOR_MATCH = 0.65
 
 
 class Steps:
@@ -294,13 +294,15 @@ def onto_fsaverage(
     white, pial, faces, sphere, depth, bend, cortex, fsaverage: Path, hemi: str, device
 ) -> tuple[np.ndarray, int, float]:
     """The sphere warped onto fsaverage's, triangles still folded, and the folds' mismatch."""
+    import nibabel as nib
     import nibabel.freesurfer as nfs
 
     from fastfuncstuff.surface import spherewarp
     from fastfuncstuff.surface.folding import turn_onto
     from fastfuncstuff.surface.icosphere import icosphere
+    from fastfuncstuff.surface.mesh import vertex_areas
     from fastfuncstuff.surface.remesh import sphere_lookup
-    from fastfuncstuff.surface.sphere import unfold
+    from fastfuncstuff.surface.sphere import match_density, unfold
 
     def there(name):
         return str(fsaverage / "surf" / f"{hemi}.{name}")
@@ -323,6 +325,8 @@ def onto_fsaverage(
     turn = turn_onto(white, sphere, nfs.read_geometry(there("white_avg"))[0], target)
     start = sphere @ turn.T
     start /= np.linalg.norm(start, axis=1, keepdims=True)
+    usual = np.asarray(nib.MGHImage.from_filename(there("white.avg.area.mgh")).dataobj).ravel()
+    start = match_density(start, vertex_areas(white, faces), target, usual)
     look = sphere_lookup(start, faces, fine.vertices[: fine.n_vertices(7)])
     moving = spherewarp.MovingData(
         names,

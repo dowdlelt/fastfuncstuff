@@ -383,6 +383,63 @@ def _area(faces, lengths):
     return total
 
 
+def match_density(
+    sphere: np.ndarray,
+    area: np.ndarray,
+    like: np.ndarray,
+    like_area: np.ndarray,
+    most: float = 0.1,
+    degree: int = 6,
+) -> np.ndarray:
+    """``sphere`` with its crowded regions flown into empty ones, as crowded as on ``like``.
+
+    A layout now and then blows up a whole region, by chance, and neither moving one vertex
+    at a time nor a warp led by folds brings that back. ``area``, ``like_area``: the surface
+    each vertex of either sphere stands for. Only the broad pattern counts, spherical
+    harmonics up to ``degree``: the flow is the gradient of the potential whose Laplacian is
+    the excess density (as in density-equalising maps, Gastner & Newman 2004). It ends once
+    the densities differ by ``most`` (SD, of a mean of 1).
+    """
+    import torch
+    from numpy.polynomial import legendre
+
+    from fastfuncstuff.surface.icosphere import icosphere
+
+    grid = icosphere(4)
+    nodes = grid.vertices
+    n = np.arange(1, degree + 1)
+    weight = (2 * n + 1) * np.exp(-n * (n + 1) / (degree * (degree + 1.0)))
+    cos = np.clip(nodes @ nodes.T, -1, 1)
+    density_of = legendre.legval(cos, np.r_[1, weight])
+    slope_of = legendre.legval(cos, legendre.legder(np.r_[0, -weight / (n * (n + 1))]))
+
+    def masses(at, share):
+        point = torch.as_tensor(at)
+        face = grid.locate(point)
+        corners = grid.faces[4][face.numpy()]
+        part = grid.barycentric(point, face).numpy()
+        mass = np.bincount(corners.ravel(), (share[:, None] * part).ravel(), len(nodes))
+        return mass / share.sum(), corners, part
+
+    def unit(x):
+        return x / np.linalg.norm(x, axis=1, keepdims=True)
+
+    size = float(np.linalg.norm(sphere, axis=1).mean())
+    pos = unit(np.asarray(sphere, np.float64))
+    wanted = masses(unit(np.asarray(like, np.float64)), np.asarray(like_area, float))[0]
+    for _ in range(60):
+        mass, corners, part = masses(pos, np.asarray(area, float))
+        density = density_of @ mass
+        if (density - density_of @ wanted).std() <= most:
+            break
+        flow = (slope_of * (mass - wanted)) @ nodes
+        flow -= (flow * nodes).sum(1, keepdims=True) * nodes
+        flow /= np.maximum(density, 0.3)[:, None]
+        pace = min(0.25, 0.05 / np.linalg.norm(flow, axis=1).max())
+        pos = unit(pos + pace * (flow[corners] * part[..., None]).sum(1))
+    return size * pos
+
+
 def to_sphere(
     vertices: np.ndarray, faces: np.ndarray, radius: float = 100.0, sweeps: int = 4
 ) -> SphereMap:

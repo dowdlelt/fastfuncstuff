@@ -5,7 +5,8 @@ import pytest
 from scipy.ndimage import gaussian_filter
 from skimage.measure import marching_cubes
 
-from fastfuncstuff.surface.sphere import to_sphere, unfold
+from fastfuncstuff.surface.icosphere import icosphere
+from fastfuncstuff.surface.sphere import match_density, to_sphere, unfold
 
 AX = np.arange(48) - 23.7
 X, Y, Z = np.meshgrid(AX, AX, AX, indexing="ij")
@@ -131,3 +132,24 @@ def test_unfold_repairs_folds_and_leaves_the_rest():
     assert (volumes(fixed, f) > 0).all()
     np.testing.assert_allclose(np.linalg.norm(fixed, axis=1), 100, rtol=1e-3)
     assert (np.linalg.norm(fixed - broken, axis=1) > 1e-6).mean() < 0.2
+
+
+def test_a_crowded_side_flows_out_to_the_density_of_the_other_sphere():
+    ico = icosphere(5)
+    f, even = ico.top_faces.astype(np.int64), 100 * ico.vertices
+    share = np.ones(len(even))
+
+    def drawn(by):  # everything towards the north pole
+        pos = ico.vertices + np.array([0, 0, by])
+        return 100 * pos / np.linalg.norm(pos, axis=1, keepdims=True)
+
+    def lean(pos):
+        return np.linalg.norm(pos.mean(0)) / 100
+
+    assert lean(drawn(0.45)) > 0.25
+    out = match_density(drawn(0.45), share, even, share)
+    assert lean(out) < 0.1
+    a, b, c = out[f].transpose(1, 0, 2)
+    assert (np.einsum("ij,ij->i", a, np.cross(b - a, c - a)) > 0).all()
+    # As uneven as the other sphere is what is wanted, not even.
+    np.testing.assert_allclose(match_density(drawn(0.2), share, drawn(0.2), share), drawn(0.2))
