@@ -381,6 +381,19 @@ def eval_log_bias(coef: Tensor, basis_x: Tensor, basis_y: Tensor, basis_z: Tenso
     return torch.einsum("iv,vi->v", contract_y, basis_x.to(dt))
 
 
+def eval_log_bias_lattice(
+    coef: Tensor, basis_x: Tensor, basis_y: Tensor, basis_z: Tensor
+) -> Tensor:
+    """:func:`eval_log_bias` on a whole lattice, for ``(n_chan, nbx, nby, nbz)`` coefficients.
+
+    The bases are per lattice line (``(nx, nbx)`` and so on), so each axis is summed once
+    for the lattice instead of once per sample. Returns ``(n_chan, nz, ny, nx)``.
+    """
+    along_z = torch.einsum("cijk,zk->cijz", coef, basis_z)
+    along_y = torch.einsum("cijz,yj->cizy", along_z, basis_y)
+    return torch.einsum("cizy,xi->czyx", along_y, basis_x)
+
+
 def bias_penalty_value(coef: Tensor, prec: Tensor) -> Tensor:
     """Bias regulariser ``0.5·Σ prec·coef²`` (negative log-prior on the DCT coeffs)."""
     return 0.5 * (prec.to(coef.dtype) * coef * coef).sum()
@@ -1963,15 +1976,16 @@ def fit_segment(
             dct_basis(coords[sl, 2] + 1.0, nz, nbz),
         )
 
+    def _log_bias_samples(coef_val: Tensor) -> Tensor:
+        """Log bias at every sample, ``(n_samp, n_chan)``, read off the sample lattice."""
+        with torch.no_grad():
+            field = eval_log_bias_lattice(coef_val, lat_b1, lat_b2, lat_b3)
+            return field.reshape(n_chan, -1)[:, kept_flat].T
+
     def corrected_full(coef_val: Tensor) -> Tensor:
         """Bias-corrected intensities at every sample (constant within a phase)."""
-        out = torch.empty((n_samp, n_chan), dtype=wdt, device=device)
         with torch.no_grad():
-            for sl in _chunks():
-                bx, by, bz = _basis(sl)
-                for c in range(n_chan):
-                    out[sl, c] = intens[sl, c] * torch.exp(eval_log_bias(coef_val[c], bx, by, bz))
-        return out
+            return intens * torch.exp(_log_bias_samples(coef_val))
 
     def warped_prior_raw(active_log_prior: Tensor) -> Tensor:
         """**Unweighted** warped-TPM prior at every sample (SPM's ``buf.dat``).
@@ -2160,14 +2174,11 @@ def fit_segment(
         Σ log|bias| (the change-of-variables Jacobian) − Σ 0.5·TᵀCT smoothness prior."""
         total = 0.0
         with torch.no_grad():
+            log_bias = _log_bias_samples(coef_val)
             for sl in _chunks():
-                bx, by, bz = _basis(sl)
-                logb = [eval_log_bias(coef_val[c], bx, by, bz) for c in range(n_chan)]
-                corr = torch.stack([intens[sl, c] * torch.exp(logb[c]) for c in range(n_chan)], 1)
+                corr = intens[sl] * torch.exp(log_bias[sl])
                 _, ll = gmm_responsibilities(corr, _prior_w(sl), means, covs, mix, tissue_of)
-                total += plinalg.stable_sum(ll).item() + sum(
-                    plinalg.stable_sum(lb).item() for lb in logb
-                )
+                total += plinalg.stable_sum(ll).item() + plinalg.stable_sum(log_bias[sl]).item()
         total -= sum(bias_penalty_value(coef_val[c], bias_prec).item() for c in range(n_chan))
         return total
 
@@ -2199,14 +2210,14 @@ def fit_segment(
             # mask (SPM's `wt1 = zeros(d(1:2)); wt1(buf(z).msk) = ...`)
             wt1_g = torch.zeros(n_grid, dtype=wdt, device=device)
             wt2_g = torch.zeros(n_grid, dtype=wdt, device=device)
+            # The objective at the starting point falls out of the same pass.
+            base = -sum(bias_penalty_value(coef_val[cc], bias_prec).item() for cc in range(n_chan))
             with torch.no_grad():
+                log_bias = _log_bias_samples(coef_val)
                 for sl in _bias_chunks():
-                    bx, by, bz = _basis(sl)
-                    corr = torch.stack(
-                        [intens[sl, cc] * torch.exp(eval_log_bias(coef_val[cc], bx, by, bz))
-                         for cc in range(n_chan)], dim=1,
-                    )  # fmt: skip
-                    resp, _ = gmm_responsibilities(corr, _prior_w(sl), means, covs, mix, tissue_of)
+                    corr = intens[sl] * torch.exp(log_bias[sl])
+                    resp, ll = gmm_responsibilities(corr, _prior_w(sl), means, covs, mix, tissue_of)
+                    base += plinalg.stable_sum(ll).item() + plinalg.stable_sum(log_bias[sl]).item()
                     # w0[v,k] = Σ_n1 prec[k,n1,c]·(mean[n1,k] − corrected[v,n1])  (US eq.34)
                     diff = means_w.T[None, :, :] - corr[:, None, :]  # (chunk, n_gauss, n_chan)
                     w0 = torch.einsum("kn,vkn->vk", prec_w[:, :, c], diff)
@@ -2225,7 +2236,6 @@ def fit_segment(
                 .to(wdt)
             )
             # Armijo backtracking on the true objective (SPM's bias line search)
-            base = _bias_objective(coef_val)
             armijo = 1.0
             for _ in range(12):
                 cand = coef_val.clone()
