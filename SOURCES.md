@@ -53,6 +53,8 @@ program for this step was read. It uses the segmentation file (aseg) only as lab
 | Split long edges, merge short ones, flip towards six neighbours, slide in the tangent plane, project back | Botsch & Kobbelt 2004, "A remeshing approach to multiresolution modeling"; from memory of the paper, not re-read |
 | Edge limits 4/3 and 4/5 of the wanted length | The same paper, from memory |
 | Merging only where the two ends share exactly two neighbours | Standard link condition for edge collapse; from memory |
+| Pockets of at most 60 triangles on a ring of three edges cut off where an edge is under 0.4 of the wanted length | own choice, after finding which check kept the collapsed edges of three hemispheres |
+| Up to three rounds more while triangles cross that `uncross` cannot free | own choice; one hemisphere of eight needed it |
 | Limits on turning (0.7 for a merge, 0.85 for a flip), at most 9 neighbours after a merge, 5 rounds | own choice; first values tried, not tuned |
 | Carrying data over by the closest point on the input | `surface/voxelize.py` and `surface/remesh.py`, already in this repository |
 
