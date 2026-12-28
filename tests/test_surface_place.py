@@ -1,5 +1,7 @@
 """Placing a surface: known borders are found, triangles never cross, held vertices stay."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import torch
@@ -18,6 +20,7 @@ from fastfuncstuff.surface.place import (
     PIAL,
     WHITE,
     BorderStats,
+    Round,
     average_with_neighbours,
     held_near_subcortex,
     place_surface,
@@ -173,22 +176,41 @@ def test_white_border_does_not_depend_on_how_bright_the_gray_is_there():
         assert abs(np.median(radius[side]) - 12.0) < 0.12
 
 
+def _ball_with_shelf(shelf_end):
+    """The ball with bright gray up to ``shelf_end`` on one side, then ordinary gray."""
+    image, tkr = _ball()
+    r = np.linalg.norm(np.stack(np.indices(image.shape)) - 23.5, axis=0)
+    near = np.where(np.indices(image.shape)[0] > 23.5, 94.0, 70.0)
+    drops = [np.clip(r - at + 0.5, 0, 1) for at in (12.0, shelf_end, 17.0)]
+    image = 110 - (110 - near) * drops[0] - (near - 70) * drops[1] - 50 * drops[2]
+    return image.astype(np.float32), tkr
+
+
 @pytest.mark.parametrize("start, shelf_end", [(11.5, 14.0), (13.8, 15.0)])
 def test_white_stops_at_the_first_drop_where_bright_gray_makes_a_shelf(start, shelf_end):
     """White, 2 or 3 mm of bright gray, then darker: the border is the first drop.
 
     From outside a wide shelf, the white must be looked for far enough inwards.
     """
-    image, tkr = _ball()
-    r = np.linalg.norm(np.stack(np.indices(image.shape)) - 23.5, axis=0)
-    near = np.where(np.indices(image.shape)[0] > 23.5, 94.0, 70.0)
-    drops = [np.clip(r - at + 0.5, 0, 1) for at in (12.0, shelf_end, 16.5)]
-    image = 110 - (110 - near) * drops[0] - (near - 70) * drops[1] - 50 * drops[2]
+    image, tkr = _ball_with_shelf(shelf_end)
     v, f = _sphere(start)
-    out = place_surface(v, f, image.astype(np.float32), tkr, STATS, WHITE, device=CPU)
+    out = place_surface(v, f, image, tkr, STATS, WHITE, device=CPU)
     radius = np.linalg.norm(out, axis=1)
     for side in (v[:, 0] > 7, v[:, 0] < -7):
         assert abs(np.median(radius[side]) - 12.0) < 0.12
+
+
+def test_white_is_read_deeper_than_the_border_is_looked_for():
+    """From 1.6 mm outside, a 1.7 mm look ends in the edge itself, short of clean white."""
+    image, tkr = _ball_with_shelf(15.0)
+    v, f = _sphere(13.6)
+    off = {}
+    for deeper in (0.0, 2.0):
+        params = replace(WHITE, rounds=(Round(0.0, 1.7, 2.5, 6, deeper=deeper),))
+        out = place_surface(v, f, image, tkr, STATS, params, device=CPU)
+        off[deeper] = abs(np.median(np.linalg.norm(out, axis=1)[v[:, 0] > 7]) - 12.0)
+    assert off[0.0] > 0.5
+    assert off[2.0] < 0.3
 
 
 def test_pial_goes_out_to_the_dark_and_gives_the_thickness():
