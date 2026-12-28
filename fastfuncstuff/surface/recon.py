@@ -311,6 +311,53 @@ def write_regions(folder: Path, hemi: str, sphere, cortex, maps, fsaverage: Path
         )
 
 
+def _aligned(template, moving, device):
+    """``spherewarp.register`` with its default levels, the first three on a coarser grid.
+
+    Those compare folds smoothed over 6 mm and more, for which the full grid is a waste: on
+    a CPU they take most of the time. Distortion still counts from the turned sphere, not
+    from what the first levels made of it.
+    """
+    from dataclasses import replace
+
+    from fastfuncstuff.surface import spherewarp
+    from fastfuncstuff.surface.icosphere import icosphere
+
+    fine, coarse = template.grid_level, template.grid_level - 1
+    grid = icosphere(fine)
+    n, m = grid.n_vertices(coarse), icosphere(moving.grid_level).n_vertices(moving.grid_level - 1)
+    first = spherewarp.register(
+        replace(template, mean=template.mean[:n], mask=template.mask[:n], grid_level=coarse),
+        replace(
+            moving,
+            data=moving.data[:m],
+            mask=moving.mask[:m],
+            anat=moving.anat[:m],
+            grid_level=moving.grid_level - 1,
+        ),
+        levels=spherewarp.DEFAULT_LEVELS[:3],
+        rotation_search=True,
+        device=device,
+        verbose=False,
+    )
+    corners, share = (np.asarray(x) for x in grid.upsample_weights(coarse, fine))
+
+    def finer(x):
+        x = (x[corners] * share[..., None]).sum(1)
+        return (x / np.linalg.norm(x, axis=1, keepdims=True)).astype(np.float32)
+
+    return spherewarp.register(
+        template,
+        moving,
+        levels=spherewarp.DEFAULT_LEVELS[3:],
+        start=finer(first.forward),
+        start_inverse=finer(first.inverse),
+        strain_reference=finer(first.start),
+        device=device,
+        verbose=False,
+    )
+
+
 def onto_fsaverage(
     white, pial, faces, sphere, depth, bend, cortex, fsaverage: Path, hemi: str, device
 ) -> tuple[np.ndarray, int, float]:
@@ -356,7 +403,7 @@ def onto_fsaverage(
         look.interpolate((white + pial) / 2).astype(np.float32),
         7,
     )
-    warp = spherewarp.register(template, moving, rotation_search=True, device=device, verbose=False)
+    warp = _aligned(template, moving, device)
     out = spherewarp.apply_to_points(warp, start, "inverse")
     # The warp lives on a grid coarser than a sub-millimetre mesh, and folds a few triangles.
     return *unfold(100 * out, faces), float(warp.history[-1]["data_after"])
