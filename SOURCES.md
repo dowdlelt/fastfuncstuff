@@ -12,6 +12,7 @@ FreeSurfer was used only through its output files, its run logs and its programs
 | Loops from a shortest-path tree and a spanning tree of the dual that avoids it | Erickson & Whittlesey 2005 (greedy homotopy generators); from memory of the paper, not re-read |
 | Naming a loop's homology class by bits on edges, XORed along the loop | Standard Z2 homology (crossings with a dual cycle basis); the arrangement here is our own |
 | Compatible loops = disjoint and linearly independent in homology | Own idea, from the same standard result |
+| Second search from each root only up to 1.5 times the longest loop first found within 4 mm, plus 5 mm | own choice; of 1352 loops chosen on two hemispheres none was longer than the first ones nearby plus 5 mm |
 | Heap Dijkstra; loops grown from many seeds, near-uniformly spread | Segonne et al. 2007, sections IV-A and IV-E (they grow fronts of triangles) |
 | Choosing by white and grey intensity inside and outside, estimated from intact surface nearby | Segonne, Grimson & Fischl 2005, section 2.3 D; Segonne et al. 2007, section IV-C |
 | Scoring a loop by the tissue on the disk that would seal it, before any surgery | Own idea; replaces scoring each finished surface, which both papers name as the slow part |

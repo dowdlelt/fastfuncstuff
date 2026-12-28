@@ -263,7 +263,7 @@ def _signatures(ptr, nbr, eid, edges, dual, n_faces, length, root):
 def _loops_at(roots, ptr, nbr, eid, edges, length, sig, max_len, per_root, out_v, out_ptr, src):
     """For each root, the shortest loop of each class that separates nothing.
 
-    Only a ball of half ``max_len`` is searched. Keeps the ``per_root`` shortest, each
+    Only a ball of half the root's ``max_len`` is searched. Keeps the ``per_root`` shortest, each
     trimmed to where its two paths meet. Returns the number of loops written.
     """
     n, words = len(ptr) - 1, sig.shape[1]
@@ -276,7 +276,7 @@ def _loops_at(roots, ptr, nbr, eid, edges, length, sig, max_len, per_root, out_v
     x = np.empty(words, np.uint64)
     n_loops = stamp = 0
     for ri in range(len(roots)):
-        root = roots[ri]
+        root, longest = roots[ri], max_len[ri]
         heap = [(0.0, root)]
         dist[root] = 0.0
         psig[root] = 0
@@ -299,7 +299,7 @@ def _loops_at(roots, ptr, nbr, eid, edges, length, sig, max_len, per_root, out_v
                     if parent[v] == w or parent[w] == v:
                         continue
                     total = nd + dist[w]
-                    if total > max_len:
+                    if total > longest:
                         continue
                     nonzero = False
                     for q in range(words):
@@ -326,7 +326,7 @@ def _loops_at(roots, ptr, nbr, eid, edges, length, sig, max_len, per_root, out_v
                     c_len[at], c_edge[at], c_u[at] = total, e, v
                     for q in range(words):
                         c_sig[at, q] = x[q]
-                elif nd < dist[w] and nd <= 0.5 * max_len:
+                elif nd < dist[w] and nd <= 0.5 * longest:
                     if dist[w] == np.inf:
                         ball[nb] = w
                         nb += 1
@@ -687,21 +687,25 @@ def _first_loops(edges, left, dist, parent) -> np.ndarray:
 
 
 def _loops(mesh: _Mesh, sig, roots, max_len, per_root, pool):
-    """Distinct loops through ``roots``: (vertices, offsets, root of each)."""
-    # A fixed split, so that ties between loops break the same way on any thread count.
-    parts = [roots[i::32] for i in range(32)]
+    """Distinct loops through ``roots``, each up to its ``max_len``.
 
-    def work(part):
+    Returns (vertices, offsets, root of each).
+    """
+    # A fixed split, so that ties between loops break the same way on any thread count.
+    parts = [(roots[i::32], max_len[i::32]) for i in range(32)]
+
+    def work(job):
+        part, longest = job
         ptr = np.zeros(per_root * len(part) + 2, np.int64)
         out = np.empty(max(1, len(part)) * per_root * 60, np.int64)
         src = np.empty(len(ptr), np.int64)
         k = _loops_at(
-            part, *mesh.csr, mesh.tab.edges, mesh.length, sig, max_len, per_root, out, ptr, src
+            part, *mesh.csr, mesh.tab.edges, mesh.length, sig, longest, per_root, out, ptr, src
         )
         return [(out[ptr[i] : ptr[i + 1]], part[src[i]]) for i in range(k)]
 
     seen: dict = {}
-    for found in pool.map(work, [p for p in parts if len(p)]):
+    for found in pool.map(work, [p for p in parts if len(p[0])]):
         for loop, root in found:
             seen.setdefault(np.sort(loop).tobytes(), (loop, root))
     loops = [x[0] for x in seen.values()]
@@ -709,6 +713,19 @@ def _loops(mesh: _Mesh, sig, roots, max_len, per_root, pool):
     np.cumsum([len(x) for x in loops], out=ptr[1:])
     flat = np.concatenate(loops) if loops else np.empty(0, np.int64)
     return flat, ptr, np.array([x[1] for x in seen.values()], np.int64)
+
+
+def _worth_searching(pos, roots, loops, opt) -> np.ndarray:
+    """How long a loop to look for at each root, from the ``loops`` already found nearby.
+
+    Most handles are a few mm around, and a search for the longest loop allowed walks over
+    a whole gyrus from every root.
+    """
+    sizes = [np.linalg.norm(pos[x] - pos[np.roll(x, 1)], axis=1).sum() for x in loops]
+    size = np.repeat(sizes, [len(x) for x in loops])
+    beside = KDTree(pos[np.concatenate(loops)]).query_ball_point(pos[roots], opt.search_mm)
+    longest = np.array([size[i].max() if i else opt.max_loop_mm for i in beside])
+    return np.minimum(1.5 * longest + 5.0, opt.max_loop_mm)
 
 
 def _tissue_at(points, smooth, normal, clean, vol, to_vox, step):
@@ -771,6 +788,7 @@ def remove_handles(
 
         def choose(
             roots,
+            max_len,
             mesh=mesh,
             sig=sig,
             pos=pos,
@@ -779,7 +797,7 @@ def remove_handles(
             clean=clean,
             genus=genus,
         ):
-            flat, ptr, root = _loops(mesh, sig, roots, opt.max_loop_mm, opt.loops_per_root, pool)
+            flat, ptr, root = _loops(mesh, sig, roots, max_len, opt.loops_per_root, pool)
             tissue = _tissue_at(pos[root], smooth, normal, clean, vol, to_vox, opt.tissue_mm)
             cost, kind = _score_loops(
                 flat, ptr, len(root), pos, normal, vol, to_vox, tissue, opt.area_weight
@@ -788,12 +806,14 @@ def remove_handles(
             return [(float(cost[q]), int(kind[q]), flat[ptr[q] : ptr[q + 1]]) for q in picks]
 
         # Coarse roots say where the handles are, dense ones there find the best loop.
-        found = choose(on[_spaced(pos[on], 2 * opt.root_spacing_mm)])
+        roots = on[_spaced(pos[on], 2 * opt.root_spacing_mm)]
+        found = choose(roots, np.full(len(roots), opt.max_loop_mm))
         if found:
             at = np.concatenate([c[2] for c in found])
             near = KDTree(pos[at]).query(pos, distance_upper_bound=opt.search_mm)[0]
             near = np.nonzero(np.isfinite(near))[0]
-            found = choose(near[_spaced(pos[near], opt.root_spacing_mm)])
+            roots = near[_spaced(pos[near], opt.root_spacing_mm)]
+            found = choose(roots, _worth_searching(pos, roots, [c[2] for c in found], opt))
         t2 = perf_counter()
         timing["choose"] += t2 - t1
         if not found:

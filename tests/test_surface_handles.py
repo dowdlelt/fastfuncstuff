@@ -7,6 +7,8 @@ from fastfuncstuff.surface.crossing import crossing_faces
 from fastfuncstuff.surface.handles import (
     CUT,
     FILL,
+    HandleOptions,
+    _worth_searching,
     cut_and_seal,
     edge_table,
     euler_number,
@@ -162,3 +164,18 @@ def test_smoothing_finds_the_ball_under_the_voxels():
     assert np.linalg.norm(out - v, axis=1).max() <= 0.75 + 1e-5  # float32 positions
     assert np.linalg.norm(out, axis=1).std() < 0.5 * np.linalg.norm(v, axis=1).std()
     assert not crossing_faces(out, f).any()
+
+
+def test_roots_search_as_far_as_the_loops_found_near_them():
+    # Searching 60 mm from every root took 65 of 73 s; no loop chosen was that long.
+    def ring(x, radius):
+        a = np.linspace(0, 2 * np.pi, 40, endpoint=False)
+        return np.stack([np.full(40, x), radius * np.cos(a), radius * np.sin(a)], 1)
+
+    pos = np.concatenate([ring(0, 0.5), ring(50, 4.0), [[0, 0, 1.0], [50, 0, 4.5], [25, 0, 0]]])
+    loops = [np.arange(40), np.arange(40, 80)]
+    opt = HandleOptions()
+    small, large, alone = _worth_searching(pos, np.array([80, 81, 82]), loops, opt)
+    assert 2 * np.pi * 0.5 < small < 12  # room for a longer loop, not for a gyrus
+    assert 2 * np.pi * 4 < large < opt.max_loop_mm
+    assert alone == opt.max_loop_mm
