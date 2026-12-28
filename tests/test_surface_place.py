@@ -159,6 +159,20 @@ def test_white_finds_the_border_from_either_side(start):
     assert surface_faults(x, f) == {"crossing": 0, "folded": 0}
 
 
+def test_white_border_does_not_depend_on_how_bright_the_gray_is_there():
+    """Bright gray on one side, as in motor cortex: one level for all is too far out there."""
+    image, tkr = _ball()
+    r = np.linalg.norm(np.stack(np.indices(image.shape)) - 23.5, axis=0)
+    gray = np.where(np.indices(image.shape)[0] > 23.5, 82.0, 70.0)
+    inner, outer = np.clip(r - 11.5, 0, 1), np.clip(r - 14.5, 0, 1)
+    image = (110 - (110 - gray) * inner - (gray - 20) * outer).astype(np.float32)
+    v, f = _sphere(11.0)
+    out = place_surface(v, f, image, tkr, STATS, WHITE, device=CPU)
+    radius = np.linalg.norm(out, axis=1)
+    for side in (v[:, 0] > 7, v[:, 0] < -7):
+        assert abs(np.median(radius[side]) - 12.0) < 0.12
+
+
 def test_pial_goes_out_to_the_dark_and_gives_the_thickness():
     image, tkr = _ball()
     v, f = _sphere(12.0)

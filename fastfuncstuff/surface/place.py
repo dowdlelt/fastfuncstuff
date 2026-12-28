@@ -92,7 +92,12 @@ class PlaceParams:
     momentum: float = 0.3
     max_step: float = 0.3  # mm per iteration
     target_smooth: int = 2  # neighbour averagings of the distance to the border
-    white_level: float = 0.55  # white border: gray mean + this much of the contrast
+    white_level: float = 0.55  # first guess of the white border: gray mean + this much contrast
+    local_level: float = 0.5  # the border itself: this far from the gray around to the white
+    level_range: tuple[float, float] = (0.45, 0.65)  # of the contrast; beyond, a misreading
+    white_depth: float = 1.5  # mm inside the first guess where the white around is read
+    gray_depth: float = 1.0  # mm outside it where the gray is read
+    local_smooth: int = 30  # neighbour averagings of the two
     pial_level: float = 1.4  # pial border: this many gray SDs below the gray mean
     rise: float = 0.25  # rise that marks the far bank of a sulcus, of the contrast
     fill: int = 20  # neighbour averagings that carry the distance to where none was found
@@ -236,14 +241,38 @@ def held_near_subcortex(
     return held
 
 
-def _white_edge(profile: Tensor, t: Tensor, level: float) -> tuple[Tensor, Tensor]:
-    """Distance to the nearest place where the brightness falls through ``level``."""
+def _local_level(
+    mesh: _Mesh, profile: Tensor, t: Tensor, level: Tensor, params: PlaceParams
+) -> Tensor:
+    """The white border's brightness from the white and gray matter around each vertex.
+
+    Gray matter is not equally bright everywhere: the motor cortex is brighter than most,
+    the frontal and temporal poles darker, and the border's brightness goes with it. Both
+    tissues are read a fixed way to either side of the border at ``level`` and averaged over
+    the surface, so that neighbours share one level.
+    """
+    s, found = _white_edge(profile, t, level)
+    w = found.to(profile.dtype)
+    both = []
+    for offset in (-params.white_depth, params.gray_depth):
+        k = ((s + offset - t[0]) / _STEP).round().long().clamp(0, len(t) - 1)
+        both.append(profile.gather(1, k[:, None])[:, 0] * w)
+    white, gray = both
+    for _ in range(params.local_smooth):
+        white, gray, w = (0.5 * (a + mesh.mean(a)) for a in (white, gray, w))
+    white, gray = white / w.clamp_min(1e-6), gray / w.clamp_min(1e-6)
+    return torch.where(w > 1e-3, gray + params.local_level * (white - gray), level)
+
+
+def _white_edge(profile: Tensor, t: Tensor, level: Tensor) -> tuple[Tensor, Tensor]:
+    """Distance to the nearest place where the brightness falls through each ``level``."""
+    level = level[:, None]
     a, b = profile[:, :-1], profile[:, 1:]
     falls = (a > level) & (b <= level)
     best, k = torch.where(falls, t[:-1].abs(), torch.inf).min(1)
     rows = torch.arange(len(k), device=k.device)
     a, b = a[rows, k], b[rows, k]
-    part = ((a - level) / (a - b).clamp_min(1e-6)).clamp(0, 1)
+    part = ((a - level[:, 0]) / (a - b).clamp_min(1e-6)).clamp(0, 1)
     found = torch.isfinite(best)
     return torch.where(found, t[k] + part * _STEP, 0.0), found
 
@@ -350,7 +379,10 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log, white=No
         n = mesh.normals(x)
         prof = _along(smooth, inv, x, n, t)
         if params.kind == "white":
-            s, found = _white_edge(prof, t, stats.gray_mean + params.white_level * contrast)
+            level = torch.full_like(prof[:, 0], stats.gray_mean + params.white_level * contrast)
+            level = _local_level(mesh, prof, t, level, params)
+            low, high = (stats.gray_mean + part * contrast for part in params.level_range)
+            s, found = _white_edge(prof, t, level.clamp(low, high))
         else:
             level = stats.gray_mean - params.pial_level * stats.gray_std
             s, found = _pial_edge(prof, t, level, params.rise * contrast, params.flat * contrast)
