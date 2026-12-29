@@ -281,7 +281,9 @@ class _Side:
         from fastfuncstuff.surface.mesh import vertex_areas
 
         self._save("white.preaparc", self.white)
-        self._save("pial.T1", self.pial)
+        # What the T1 alone gave, where a second scan has moved the pial since.
+        first = Path(self.path("pial.unmended"))
+        self._save("pial.T1", nfs.read_geometry(str(first))[0] if first.exists() else self.pial)
         area = vertex_areas(self.pial, self.faces)
         inner = nfs.read_morph_data(self.path("area"))
         for name, values in (
