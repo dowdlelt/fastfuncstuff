@@ -238,7 +238,7 @@ crowns come 0.03-0.05 mm closer, and the surface 25% rougher.
 | Part | Source |
 |---|---|
 | Rigid fits | `ffs_allineate`, already in this repository (AFNI, credited in PROVENANCE.md) |
-| UNI times INV2 rid of the coil | presurfer (Kashyap), as in `ffs_util_presurf`, already here |
+| UNI times INV2 rid of the coil | presurfer (Kashyap), as in `ffs_util_presurf`, already here. The coil field with a sample every 3 mm and no warp is our own choice, for speed, tried on one 0.7 mm MP2RAGE: the T1 differs by 1.3% (SD in the brain), by 0.3% once another field of 45 mm is taken out; 4 mm with the warp gave 1.8% |
 | Mean of repeats, each scaled by the median over the head | own choice |
 | A fit counts if it moves the head by 0.12 mm or more and mutual information goes up | own idea; 0.12 from two runs of one person |
 | A T2 lies right if gray is brighter than white in 80% of border pairs | own idea; 96% or more when lined up, 50% by chance |
