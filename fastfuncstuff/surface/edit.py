@@ -5,11 +5,10 @@ too far out" -- and the brush turns it into a smooth displacement of every
 vertex in a patch of cortex, in 3-D, not just on the slice being looked at.
 Each vertex then searches along its own normal, near where the drag would put
 it, for the strongest intensity edge of the expected polarity, and the patch
-is regularised so neighbours move together. Clean-room: the principle (place
-the boundary at the maximal gradient of the right sign along the normal,
-within a band around the current estimate, with smoothness between
-neighbours) is from Dale, Fischl & Sereno 1999 and Fischl & Dale 2000; none
-of FreeSurfer's code or constants are used.
+is regularised so neighbours move together. The principle (place the
+boundary at the maximal gradient of the right sign along the normal, within a
+band around the current estimate, with smoothness between neighbours) is from
+Dale, Fischl & Sereno 1999 and Fischl & Dale 2000.
 
 Invariants an edit keeps:
 

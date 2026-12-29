@@ -31,6 +31,10 @@ Give the scans as they came off the scanner; they are lined up here:
   -uni UNI -inv1 I1 -inv2 I2     an MP2RAGE: the T1 is UNI times INV2, as presurfer makes it,
                                  and INV2 tells dura from cortex
 With a T2 or an INV2, the pial surface is taken back out of dura it ran into (-mend).
+
+The folder also gets the volumes and tables other programs ask for: ribbon, aseg, aparc+aseg,
+wmparc, talairach.xfm, aseg.stats and more. Only the DKT atlas's regions need FreeSurfer's own
+program; without it they are left out. White matter lesions are not looked for.
 """
 ATLAS = "subjects/cvs_avg35_inMNI152/mri/aseg.mgz"
 
@@ -151,6 +155,8 @@ def main(argv: list[str] | None = None) -> int:
 
     from fastfuncstuff.cli_utils import setup_device
     from fastfuncstuff.io.afni import load_nifti
+    from fastfuncstuff.site_config import configured
+    from fastfuncstuff.surface.folder import complete_folder
     from fastfuncstuff.surface.recon import SHOW_DURA, prepare
 
     begin = time.perf_counter()
@@ -171,6 +177,8 @@ def main(argv: list[str] | None = None) -> int:
         hemis = ("lh", "rh") if args.hemi == "both" else (args.hemi,)
         mend = args.mend == "yes" or (args.mend == "auto" and any(n in others for n in SHOW_DURA))
         make_surfaces(folder, hemis, device, fsaverage, torch.get_num_threads(), log, mend)
+        home = configured("freesurfer")
+        complete_folder(folder, hemis, device, fsaverage, Path(home) if home else None, log, t1)
         log(f"done in {time.perf_counter() - begin:.0f} s on {device} -> {folder}")
     return 0
 

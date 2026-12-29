@@ -242,3 +242,18 @@ crowns come 0.03-0.05 mm closer, and the surface 25% rougher.
 | Mean of repeats, each scaled by the median over the head | own choice |
 | A fit counts if it moves the head by 0.12 mm or more and mutual information goes up | own idea; 0.12 from two runs of one person |
 | A T2 lies right if gray is brighter than white in 80% of border pairs | own idea; 96% or more when lined up, 50% by chance |
+
+## The rest of the folder
+
+`fastfuncstuff/surface/folder.py`.
+
+| Part | Source |
+|---|---|
+| What each file holds, its label numbers and value ranges | Read from finished subject folders and FreeSurfer's public colour tables |
+| Whole-brain measures (BrainSeg, SupraTentorial and so on) | Which labels each one adds up was worked out from the tables of four finished folders, whose numbers it gives to the last digit |
+| Voxels inside a surface | `voxelize.py` (winding number) |
+| Region of a voxel | Nearest labelled vertex; white matter up to 5 mm from cortex, the default stated in `mri_aparc2aseg`'s help |
+| Callosum in five parts of equal length along its long axis | Read from finished folders |
+| Transform to MNI305 space from the same folds on both brains | Own idea; least squares over all vertices |
+| Head size as a constant over the determinant of that transform | Buckner et al. 2004; the constant is the product of the two in every finished folder |
+| DKT regions | FreeSurfer's own `mris_ca_label`, run from the user's install |
