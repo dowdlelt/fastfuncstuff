@@ -238,3 +238,43 @@ def segment_image(
     if box is not None:
         out["box"] = box
     return fit, out
+
+
+#: presurfer's settings for ``ffs_segment``'s fit.
+SEGMENT_SETTINGS = dict(
+    ngaus=[2, 2, 2, 3, 4, 2],
+    biasreg=0.001,
+    biasfwhm=30.0,
+    reg=(0.0, 0.001, 0.5, 0.05, 0.2),
+    samp=2.0,
+)
+
+
+def inv2_without_coil(inv2: Tensor, affine, tpm: str, device: torch.device | str) -> Tensor:
+    """INV2 with the receive coil's brightness taken out, by presurfer's segmentation of it.
+
+    The segmentation is float64, so on Metal it runs on the CPU.
+    """
+    from ..utils import linalg_device
+    from .segment import load_tpm
+
+    where = linalg_device(torch.device(device))
+    log_prior, tpm_affine, bg_low, bg_high, _ = load_tpm(
+        str(tpm), add_background="no", device=where, verbose=False
+    )
+    if log_prior.shape[0] != len(SEGMENT_SETTINGS["ngaus"]):
+        raise ValueError(f"{tpm} has {log_prior.shape[0]} tissue classes, not SPM's 6")
+    whole = bool((inv2 == inv2.round()).all())
+    _, out = segment_image(
+        inv2.to(where),
+        torch.as_tensor(affine, dtype=torch.float64, device=where),
+        log_prior,
+        tpm_affine,
+        bg_low,
+        bg_high,
+        dither=1.0 if whole else 0.0,
+        device=where,
+        verbose=False,
+        **SEGMENT_SETTINGS,
+    )
+    return out["corrected"]

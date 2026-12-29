@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -88,7 +89,13 @@ def require(engine: str) -> str:
     return path
 
 
-def run_program(cmd: Sequence[str | Path], cwd: Path, threads: int, verb: int = 1) -> str:
+def run_program(
+    cmd: Sequence[str | Path],
+    cwd: Path,
+    threads: int,
+    verb: int = 1,
+    extra_env: dict[str, str] | None = None,
+) -> str:
     """Run one engine command; its output, or an error carrying the end of it."""
     argv = [str(c) for c in cmd]
     if verb >= 1:
@@ -103,6 +110,7 @@ def run_program(cmd: Sequence[str | Path], cwd: Path, threads: int, verb: int = 
         "AFNI_NIFTI_TYPE_WARN": "NO",
         "AFNI_AUTOGZIP": "NO",
         "FSLOUTPUTTYPE": "NIFTI",
+        **(extra_env or {}),
     }
     if Path(argv[0]).name == "mri_synthmorph":  # it finds its python and weights by this
         env["FREESURFER_HOME"] = str(Path(argv[0]).parents[1])
@@ -614,3 +622,137 @@ def run_tedana(
     for name in ("desc-ICA_mixing.tsv", "desc-tedana_metrics.tsv", "desc-denoised_bold.nii.gz"):
         _made(folder / name, "tedana", said)
     return folder
+
+
+# ------------------------------------------------------------------ FreeSurfer subjects
+
+
+@contextlib.contextmanager
+def freesurfer_subject(subject: str | Path, home: str):
+    """``(folder, name, environment)`` in which FreeSurfer's programs find ``subject`` by name.
+
+    They look subjects up under one folder, fsaverage beside them, wherever they really are: so
+    this is a folder of links.
+    """
+    subject = Path(subject).resolve()
+    with tempfile.TemporaryDirectory(prefix="ffs_engine_") as tmp:
+        d = Path(tmp)
+        (d / subject.name).symlink_to(subject)
+        if subject.name != "fsaverage":
+            (d / "fsaverage").symlink_to(Path(home) / "subjects" / "fsaverage")
+        yield (
+            d,
+            subject.name,
+            {
+                "FREESURFER_HOME": home,
+                "SUBJECTS_DIR": str(d),
+                "PATH": f"{home}/bin:{os.environ.get('PATH', '')}",
+            },
+        )
+
+
+def _table_commands(subject: Path, name: str, home: str, hemis: Sequence[str]) -> dict:
+    """What to run for each table in ``stats/`` that depends on the pial surface."""
+    commands: dict[str, list[str]] = {}
+    of = f"--subject {name}"
+    if (subject / "stats" / "synthseg.tiv.dat").exists():
+        of += " --stiv stats/synthseg.tiv.dat"
+    common = (
+        "--seed 1234 --pv mri/norm.mgz --excludeid 0 --brainmask mri/brainmask.mgz --in mri/norm.mgz"
+        f" --in-intensity-name norm --in-intensity-units MR --etiv --surf-wm-vol {of}"
+    )
+    commands["aseg.stats"] = (
+        f"mri_segstats --seg mri/aseg.mgz --sum stats/aseg.stats {common} --empty"
+        " --brain-vol-from-seg --excl-ctxgmwm --supratent --subcortgray --surf-ctx-vol --totalgray"
+        f" --euler --ctab {home}/ASegStatsLUT.txt"
+    ).split(" ")
+    commands["wmparc.stats"] = (
+        f"mri_segstats --seg mri/wmparc.mgz --sum stats/wmparc.stats {common}"
+        f" --ctab {home}/WMParcStatsLUT.txt"
+    ).split(" ")
+    for h in hemis:
+        for annot in sorted((subject / "label").glob(f"{h}.*.annot")):
+            atlas = annot.name[3:-6]
+            on_cortex = [] if atlas.startswith("BA_") else ["-cortex", f"label/{h}.cortex.label"]
+            for surface in ("white", "pial"):
+                table = f"{h}.{atlas}.stats" if surface == "white" else f"{h}.{atlas}.pial.stats"
+                commands[table] = [
+                    "mris_anatomical_stats", "-th3", "-mgz", *on_cortex, "-f", f"stats/{table}",
+                    "-b", "-a", f"label/{annot.name}", name, h, surface,
+                ]  # fmt: skip
+    return {k: c for k, c in commands.items() if (subject / "stats" / k).exists()}
+
+
+def update_freesurfer_tables(
+    subject: str | Path,
+    hemis: Sequence[str] = ("lh", "rh"),
+    workers: int = 4,
+    whole_brain: bool = True,
+) -> list[str]:
+    """Have FreeSurfer count its ``stats/`` tables again; the names of those it wrote.
+
+    Only tables the subject has, by the commands that FreeSurfer's own log of a subject shows.
+    ``whole_brain`` includes aseg.stats and wmparc.stats, 60 to 100 s where the rest take 5.
+    """
+    from . import site_config
+
+    home = site_config.get("freesurfer")
+    if not home or not (Path(home) / "bin" / "mris_anatomical_stats").is_file():
+        raise ExternalToolError("the tables in stats/ need FreeSurfer, which was not found here")
+    subject = Path(subject).resolve()
+    done = []
+    with freesurfer_subject(subject, home) as (d, name, env):
+
+        def run(command):
+            run_program([f"{home}/bin/{command[0]}", *command[1:]], d / name, 1, 0, env)
+
+        # The others copy the volumes of the whole brain from this one.
+        if (subject / "stats" / "brainvol.stats").exists():
+            run(["mri_brainvol_stats", "--subject", name])
+            done.append("brainvol.stats")
+        commands = _table_commands(subject, name, home, hemis)
+        if not whole_brain:
+            commands = {k: c for k, c in commands.items() if c[0] != "mri_segstats"}
+        with ThreadPoolExecutor(workers) as pool:
+            list(pool.map(run, commands.values()))
+    return done + list(commands)
+
+
+def find_autoflatten() -> tuple[str, str] | None:
+    """``(autoflatten, FreeSurfer's folder)``, or None: it carries its cuts over with FreeSurfer."""
+    from . import site_config
+
+    exe, home = site_config.get("autoflatten"), site_config.get("freesurfer")
+    ready = exe and home and (Path(home) / "bin" / "mri_label2label").is_file()
+    if not ready or not (Path(home) / "subjects" / "fsaverage" / "surf").is_dir():
+        return None
+    return exe, home
+
+
+def run_autoflatten(
+    subject: str | Path, hemis: Sequence[str] = ("lh", "rh"), threads: int = 4, verb: int = 1
+) -> list[str]:
+    """Cut and flatten a FreeSurfer subject with autoflatten; the names of the maps in its surf/.
+
+    The Gallant lab's program (doi 10.5281/zenodo.17933205), which lays out the surface halfway
+    between white and pial, ``?h.fiducial``, and writes that one too where it is missing.
+    """
+    found = find_autoflatten()
+    if found is None:
+        raise ExternalToolError(
+            "autoflatten needs its own program and FreeSurfer with fsaverage; "
+            "ffs_util_config shows what was found, -set autoflatten=/path/to/it adds one"
+        )
+    exe, home = found
+    surf = Path(subject).resolve() / "surf"
+    maps = [f"{h}.autoflatten.flat.patch.3d" for h in hemis]
+    with freesurfer_subject(subject, home) as (d, name, env):
+        # Not its own --n-cores: that sets an XLA flag newer jax (0.11) dies on.
+        env["NPROC"] = str(threads)
+        for h, made in zip(hemis, maps, strict=True):
+            said = run_program(
+                [exe, "run", d / name, "--output-dir", d / name / "surf", "--hemispheres", h],
+                d, threads, verb, env,
+            )  # fmt: skip
+            _made(surf / made, "autoflatten", said)
+    return maps

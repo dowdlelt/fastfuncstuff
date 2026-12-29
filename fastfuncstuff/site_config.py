@@ -53,6 +53,8 @@ SETTINGS: dict[str, Setting] = {
         Setting("matlab", "programs", "FFS_MATLAB", "exe", "the matlab program"),
         Setting("niimath", "programs", "FFS_BENCH_NIIMATH", "exe", "the niimath program"),
         Setting("tedana", "programs", "FFS_TEDANA", "exe", "the tedana program"),
+        Setting("autoflatten", "programs", "FFS_AUTOFLATTEN", "exe",
+                "the autoflatten program"),
         Setting("fireants", "programs", "FFS_FIREANTS_DIR", "dir",
                 "the folder holding FireANTs' fireants package", ("fireants/__init__.py",)),
         Setting("romeo", "programs", "ROMEO_PATH", "exe", "the ROMEO phase unwrapper"),
@@ -282,12 +284,16 @@ def _search(key: str) -> list[str]:
         return [str(p) for p in _on_path("matlab")] + _glob(*_MATLAB_INSTALLS)
     if key in ("niimath", "romeo"):
         return [str(p) for p in _on_path(key)]
-    if key in ("glmsingle_python", "tedana"):  # they often live in an environment of their own
+    if key in (
+        "glmsingle_python",
+        "tedana",
+        "autoflatten",
+    ):  # they often live in an environment of their own
         prefix = Path(sys.prefix)
         envs = prefix.parent if prefix.parent.name == "envs" else prefix / "envs"
-        if key == "tedana":
+        if key != "glmsingle_python":
             return [str(p) for p in _on_path(key)] + _glob(
-                f"{prefix}/bin/tedana", f"{envs}/*tedana*/bin/tedana", f"{envs}/*/bin/tedana"
+                f"{prefix}/bin/{key}", f"{envs}/*{key}*/bin/{key}", f"{envs}/*/bin/{key}"
             )
         return _glob(f"{envs}/py312_glmsingle/bin/python", f"{envs}/*glmsingle*/bin/python")
     if key == "fireants":

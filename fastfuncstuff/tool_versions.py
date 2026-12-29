@@ -82,15 +82,17 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_autobox": "1.0.1",  # 1.0.1: the clip level is AFNI's exactly: the box equals 3dAutobox's on 62 of 62 real scans (was 59, one 30 voxels off)
     "ffs_util_automask": "1.0.0",
     "ffs_util_b0fmap": "3.0.2",  # 3.0.2: runs the ROMEO set in ffs_util_config; 3.0.1: its CPU fits and sharp resampling are faster (allineate 5.7.1); 3.0.0: allineate 3.0 search
-    "ffs_util_blursurf": "1.0.0",
+    "ffs_util_blursurf": "1.0.1",  # 1.0.1: faster direct solver, same result up to rounding
     "ffs_util_complex": "1.0.0",
     "ffs_util_concalc": "1.0.0",
     "ffs_util_convert_medic": "1.0.1",  # 1.0.1: says that -displacement_map signs changed in warpkit 1.4.1
     "ffs_util_cost": "1.0.1",  # 1.0.1: the weight image's clip level is AFNI's 3dClipLevel exactly (ours counted the top histogram bin): the weight's rim moves by a few voxels on most whole-head T1w scans
     "ffs_util_eventcheck": "1.0.1",  # 1.0.1: TENT/CSPLIN load no sample outside the window (3dDeconvolve's index range)
     "ffs_util_extwarp": "0.2.0",  # 0.2.0: -engine synthmorph. FireANTs, SynthMorph, 3dQwarp or ANTs behind our warp-tool flags
+    "ffs_util_fsmend": "0.2.1",  # 0.2.1: four times faster, same surfaces; 0.2.0: -inv2; noise no longer passes for dura; half the white places dropped
     "ffs_util_fwhm": "1.1.0",  # 1.1: -acf_curve writes the empirical ACF (3dFWHMx -acf's columns)
     "ffs_util_gmm": "1.0.0",
+    "ffs_util_headscans": "1.0.0",
     "ffs_util_localstat": "2.1.1",  # 2.1: -global_signal check (report default, opt-in remove); 2.1.1: -stat ACF on the CPU on a Mac
     "ffs_util_mp2rage_denoise": "1.0.0",
     "ffs_util_noiseceiling": "1.0.0",
@@ -106,7 +108,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_spikehunt": "1.0.0",
     "ffs_util_surf2layers": "1.0.0",
     "ffs_util_placesurf": "4.0.0",  # 4.0.0: pial looks again, further, where it stopped short; 3.2.0: pial without -stats measures beside the white; 3.1.0: -even_along
-    "ffs_surffast": "0.6.2",  # 0.6.2: tissue and labels worked out only in a box round the brain (same up to a few voxels of label); 0.6.1: head found four times faster (same mask); 0.6.0: air around the head left out of the brightness fit; 0.5.1: white and pial placed in 60% of the time on the CPU (same surfaces up to rounding); 0.5.0: thin threads along vessels taken off the starting mesh; 0.4.0: recognises scans without a skull and aligns them by their outline; 0.3.5: alignment another 10% faster; 0.3.4: alignment 10-20% faster, labels within 0.3 points; 0.3.3: spikes cut off the starting mesh in compiled code, a few cut in another order; 0.3.2: arteries searched again only near the cuts; 0.3.1: tissue, labels and first mesh faster, same results; 0.3.0: handles found four times faster, 1-2% of them cut a little differently; 0.2.2: atlas labels carried over in one pass (same labels up to rounding); 0.2.1: segmentation a quarter faster on the CPU; 0.2.0: sound sphere layouts from any start; no collapsed or crossing triangles in the starting mesh; faster segmentation, same labels up to rounding
+    "ffs_surffast": "0.7.0",  # 0.7.0: tissue and labels worked out only in a box round the brain (same up to a few voxels of label), head found four times faster (same mask), air around the head left out of the brightness fit; 0.6.0: repeats of the T1, a T2 or an MP2RAGE; with a T2 or INV2 the pial surface is taken out of dura (one T1: same as before); 0.5.1: white and pial placed in 60% of the time on the CPU (same surfaces up to rounding); 0.5.0: thin threads along vessels taken off the starting mesh; 0.4.0: recognises scans without a skull and aligns them by their outline; 0.3.5: alignment another 10% faster; 0.3.4: alignment 10-20% faster, labels within 0.3 points; 0.3.3: spikes cut off the starting mesh in compiled code, a few cut in another order; 0.3.2: arteries searched again only near the cuts; 0.3.1: tissue, labels and first mesh faster, same results; 0.3.0: handles found four times faster, 1-2% of them cut a little differently; 0.2.2: atlas labels carried over in one pass (same labels up to rounding); 0.2.1: segmentation a quarter faster on the CPU; 0.2.0: sound sphere layouts from any start; no collapsed or crossing triangles in the starting mesh; faster segmentation, same labels up to rounding
     "ffs_util_surfmask": "1.0.0",
     "ffs_util_surf2vox": "1.0.0",
     "ffs_util_surfplot": "1.0.0",

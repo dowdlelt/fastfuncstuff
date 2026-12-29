@@ -1,4 +1,4 @@
-"""One T1 image to a folder of surfaces laid out as FreeSurfer lays out a subject.
+"""One head's scans to a folder of surfaces laid out as FreeSurfer lays out a subject.
 
 Every step lives in its own module; this one puts them in order, writes the files and
 keeps the time. Files use FreeSurfer's formats and names, so its viewer and every tool
@@ -28,6 +28,10 @@ EDGE_MM = 0.87
 #: triangles do not tell a failure.
 SQUARINGS = 2  # labels on eight sides: 91.30% with 2, 91.28% with 3 and 4
 POOR_MATCH = 0.75
+
+#: Scans beside the T1 that show dura dark, by the names :mod:`~fastfuncstuff.surface.scans` gives
+#: them, and their files in ``mri/``. On its voxels, as measured.
+SHOW_DURA = {"T2": "T2.mgz", "inv2": "inv2.mgz"}
 
 
 class Steps:
@@ -96,8 +100,10 @@ def geometry(header, name: str = "orig.mgz") -> dict:
     }
 
 
-def prepare(t1, folder: Path, tpm, atlas, device, log: Log) -> None:
-    """Write the volumes every later step reads."""
+def prepare(t1, folder: Path, tpm, atlas, device, log: Log, others: dict | None = None) -> None:
+    """Write the volumes every later step reads; ``others`` are more scans on the T1's voxels."""
+    import nibabel as nib
+
     from fastfuncstuff.processing.presurf import quantisation_step
     from fastfuncstuff.surface.firstmesh import segment_t1
 
@@ -114,6 +120,10 @@ def prepare(t1, folder: Path, tpm, atlas, device, log: Log) -> None:
         data, orig.affine, tpm, atlas.dataobj, atlas.affine, device, dither, log=log
     )
     write_volumes(orig, tissue, folder)
+    for name in SHOW_DURA.values():  # of an earlier run with other scans
+        (folder / "mri" / name).unlink(missing_ok=True)
+    for name, image in (others or {}).items():
+        nib.save(as_stored(image), folder / "mri" / SHOW_DURA.get(name, f"{name}.mgz"))
     step("brain, tissue, labels", f"white {tissue.white:.4g}, gray {tissue.gray:.4g}")
 
 
@@ -183,12 +193,21 @@ class _Side:
 
 
 def reconstruct_side(
-    folder: Path, hemi: str, device, fsaverage: Path | None, threads: int, log: Log
+    folder: Path,
+    hemi: str,
+    device,
+    fsaverage: Path | None,
+    threads: int,
+    log: Log,
+    mend: bool = False,
 ) -> None:
-    """All surfaces of one hemisphere, from the volumes in ``folder``."""
+    """All surfaces of one hemisphere, from the volumes in ``folder``.
+
+    ``mend`` takes the pial surface back out of dura and sinus it ran into.
+    """
     side = _Side(folder, hemi)
     start_side(side, threads, log)
-    finish_side(side, device, fsaverage, log)
+    finish_side(side, device, fsaverage, log, mend)
 
 
 def start_side(side: _Side, threads: int, log: Log) -> None:
@@ -219,7 +238,32 @@ def start_side(side: _Side, threads: int, log: Log) -> None:
     step("even triangles", f"{len(even.vertices)} vertices")
 
 
-def finish_side(side: _Side, device, fsaverage: Path | None, log: Log) -> None:
+def mended_pial(side: _Side, white, pial, faces, cortex) -> tuple[np.ndarray, np.ndarray]:
+    """``(pial, mm moved)`` with what ran out into dura brought back to where cortex ends."""
+    import nibabel as nib
+
+    from fastfuncstuff.surface.faults import dura_depth
+    from fastfuncstuff.surface.mesh import MeshTopology
+    from fastfuncstuff.surface.repair import pull_in
+
+    def scan(name: str) -> np.ndarray:
+        return np.asarray(nib.load(side.folder / "mri" / name).dataobj, np.float32)  # ty: ignore
+
+    topo = MeshTopology.from_faces(faces, len(white))
+    others = [n for n in SHOW_DURA.values() if (side.folder / "mri" / n).exists()]
+    out_by = dura_depth(
+        white,
+        pial,
+        topo,
+        cortex,
+        scan("orig.mgz"),
+        side.tkr,
+        others=[(scan(n), side.tkr) for n in others],
+    )
+    return pull_in(white, pial, topo, out_by)
+
+
+def finish_side(side: _Side, device, fsaverage: Path | None, log: Log, mend: bool = False) -> None:
     """Every other surface of one hemisphere, once its ``orig`` is there."""
     import nibabel.freesurfer as nfs
 
@@ -262,6 +306,21 @@ def finish_side(side: _Side, device, fsaverage: Path | None, log: Log) -> None:
     pial = place_surface(white, f, image, tkr, stats, PIAL, held, device, white=white)
     side.save("pial", pial, f)
     step("pial", f"{surface_faults(pial, f)['crossing']} crossing triangles")
+    # Before everything made from the pial: maps, tables, and the alignment, whose distortion is
+    # counted halfway between the surfaces.
+    for name in ("pial.unmended", "pial.moved"):
+        Path(side.path(name)).unlink(missing_ok=True)
+    if mend:
+        side.save("pial.unmended", pial, f)
+        pial, moved = mended_pial(side, white, pial, f, cortex)
+        side.save("pial", pial, f)
+        nfs.write_morph_data(side.path("pial.moved"), moved.astype(np.float32), len(f))
+        area = vertex_areas(white, f)
+        share = 100 * area[cortex & (moved > 0.3)].sum() / area[cortex].sum()
+        step(
+            "dura off the pial",
+            f"{share:.1f}% of cortex, {surface_faults(pial, f)['crossing']} crossing triangles",
+        )
 
     inflated, depth = inflate(white, f)
     bend = mean_curvature(white, f)
