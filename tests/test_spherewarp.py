@@ -29,6 +29,19 @@ def test_locate_finds_the_containing_face_at_every_level():
         assert _inside_score(p, v[fs[lv][face]]).min() > -1e-12
 
 
+def test_locating_through_the_table_agrees_with_the_descent():
+    ico = icosphere(6)
+    p = _random_dirs(200000, seed=2)
+    # Middles of cube faces, edges and corners too, where the table's cells meet.
+    ends = torch.cartesian_prod(*[torch.tensor([-1.0, 0.0, 1.0], dtype=torch.float64)] * 3)
+    p = torch.cat([p, ends[ends.abs().sum(1) > 0] + 1e-9])
+    v, fs = ico.tensors(CPU, torch.float64)
+    for lv in (3, 4, 6):
+        table, down = ico.locate(p, lv), ico._descend(p, lv)
+        one, two = (_inside_score(p, v[fs[lv][f]]) for f in (table, down))
+        assert (one - two).abs().max() < 1e-12
+
+
 def test_sampling_vertex_positions_reproduces_the_point():
     ico = icosphere(4)
     p = _random_dirs(5000, seed=1)

@@ -26,6 +26,7 @@ EDGE_MM = 0.87
 #: 0.52-0.69 where 81-94% of region labels agree with FreeSurfer's, in no clear order: some
 #: brains fold unlike the average. 0.83-0.88 where the alignment failed, at 67-74%. Folded
 #: triangles do not tell a failure.
+SQUARINGS = 2  # labels on eight sides: 91.30% with 2, 91.28% with 3 and 4
 POOR_MATCH = 0.75
 
 
@@ -337,6 +338,7 @@ def _aligned(template, moving, device):
         ),
         levels=spherewarp.DEFAULT_LEVELS[:3],
         rotation_search=True,
+        squarings=SQUARINGS,
         device=device,
         verbose=False,
     )
@@ -353,6 +355,7 @@ def _aligned(template, moving, device):
         start=finer(first.forward),
         start_inverse=finer(first.inverse),
         strain_reference=finer(first.start),
+        squarings=SQUARINGS,
         device=device,
         verbose=False,
     )

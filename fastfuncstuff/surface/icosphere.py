@@ -74,6 +74,18 @@ def _subdivide(v: np.ndarray, f: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.concatenate([v, mid]), child
 
 
+def _cell(points, size: int):
+    """Cell of a cube map, ``size`` cells a side, that each direction falls in."""
+    import torch
+
+    axis = points.abs().argmax(dim=1, keepdim=True)
+    main = points.gather(1, axis)
+    u = points.gather(1, (axis + 1) % 3) / main.abs()
+    v = points.gather(1, (axis + 2) % 3) / main.abs()
+    at = ((torch.cat([v, u], 1) + 1) * (size / 2)).long().clamp(0, size - 1)
+    return ((2 * axis[:, 0] + (main[:, 0] < 0)) * size + at[:, 0]) * size + at[:, 1]
+
+
 @dataclass
 class Icosphere:
     """Unit icosphere of ``level`` subdivisions with every coarser level's faces.
@@ -145,6 +157,52 @@ class Icosphere:
         import torch
 
         lv = self.level if level is None else level
+        if lv < 3:
+            return self._descend(points, lv)
+        with torch.no_grad():
+            p = points.detach()
+            size, face_at, beside = self._map(p.device, lv)
+            cand = beside[face_at[_cell(p, size)]]  # (N, 13)
+            normals = self.edge_normals(p.device, p.dtype)[lv]
+            s = torch.einsum("nd,njkd->njk", p, normals[cand]).amin(-1)
+            return cand.gather(1, s.argmax(dim=1, keepdim=True))[:, 0]
+
+    def _map(self, device, level: int):
+        """A cube map of the sphere: cells a side, the face at each cell's middle, and the
+        13 faces that share a corner with each face, itself included (cached).
+
+        A cell reaches less far from its middle than a face is high, so a point in it lies
+        in one of those 13. That saves the descent through all levels for every point.
+        """
+        import torch
+
+        key = ("map", str(device), level)
+        if key not in self._torch:
+            size = 3 * 2**level
+            at = (torch.arange(size, device=device, dtype=torch.float32) + 0.5) * 2 / size - 1
+            v, u = torch.meshgrid(at, at, indexing="ij")
+            one = torch.ones_like(u)
+            sides = [
+                torch.stack([x if a == axis else (u if a == (axis + 1) % 3 else v)
+                             for a in range(3)], -1).reshape(-1, 3)
+                for axis in range(3) for x in (one, -one)
+            ]  # fmt: skip
+            face_at = self._descend(torch.cat(sides), level)
+            f = np.asarray(self.faces[level])
+            order = np.argsort(f.ravel(), kind="stable") // 3
+            count = np.bincount(f.ravel())
+            first = np.cumsum(count) - count
+            slot = np.minimum(np.arange(6), count[:, None] - 1)  # 12 corners have five faces
+            near = np.sort(order[first[:, None] + slot][f].reshape(len(f), 18), axis=1)
+            again = np.concatenate([np.zeros((len(f), 1), bool), near[:, 1:] == near[:, :-1]], 1)
+            near = np.take_along_axis(near, np.argsort(again, axis=1, kind="stable"), 1)[:, :13]
+            self._torch[key] = (size, face_at, torch.as_tensor(near, device=device))
+        return self._torch[key]
+
+    def _descend(self, points, lv: int):
+        """:meth:`locate` from the 20 faces of level 0 down."""
+        import torch
+
         with torch.no_grad():
             p = points.detach()
             normals = self.edge_normals(p.device, p.dtype)

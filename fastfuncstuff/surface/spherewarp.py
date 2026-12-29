@@ -325,6 +325,7 @@ def register(
     start_inverse: np.ndarray | None = None,
     strain_reference: np.ndarray | None = None,
     lr_scale: float = 0.05,
+    squarings: int = 4,
     device=None,
     verbose: bool = True,
 ) -> SphereWarpResult:
@@ -339,6 +340,7 @@ def register(
     ``strain_space``: ``sphere`` measures distortion on the sphere; ``anat`` on the
     subject's midthickness (``moving.anat``), so the cortex, not its inflation, is
     what the regulariser protects.
+    ``squarings``: how often each step's warp is composed with itself, half of the cost.
     """
     import torch
     from tqdm import tqdm
@@ -420,7 +422,7 @@ def register(
             level=level,
         ):
             vel = _tangent((vel_c[up_idx] * up_w[..., None]).sum(1), x)
-            e = _exp(tico, vel, gl)
+            e = _exp(tico, vel, gl, squarings)
             y = _compose(tico, phi, e, gl)
             md = mico.sample(torch.cat([m, mmask], 1), y, ml)
             w = tmask * md[:, -1]
@@ -466,7 +468,7 @@ def register(
         with torch.no_grad():
             loss, d1, energy, nflip, e, y = evaluate(vel_c, True)
             vel = _tangent((vel_c[up_idx] * up_w[..., None]).sum(1), x)
-            e_inv = _exp(tico, -vel, gl)
+            e_inv = _exp(tico, -vel, gl, squarings)
             phi = y
             phi_inv = _compose(tico, e_inv, phi_inv, gl)
             step_mm = float(torch.arccos((e * x).sum(-1).clamp(-1, 1)).max()) * 100.0
