@@ -50,7 +50,7 @@ class Tissue:
 
 
 def segment_t1(
-    volume, affine, tpm_path, atlas, atlas_affine, device, dither=0.0, verbose=False
+    volume, affine, tpm_path, atlas, atlas_affine, device, dither=0.0, verbose=False, log=None
 ) -> Tissue:
     """Even the brightness, find the brain, and carry the atlas's labels over."""
     import torch
@@ -67,12 +67,17 @@ def segment_t1(
     prior, tpm_affine, low, high, _ = load_tpm(
         str(tpm_path), add_background="no", device=device, verbose=False
     )
+    bare = skull_removed(
+        vol, np.asarray(affine), prior, tpm_affine.cpu().numpy(), low, high, dither=dither
+    )
+    if bare and log is not None:
+        log("the skull seems to be removed: the brain's outline guides the alignment")
     # The segmentation's usual field, 60 mm, cannot follow the rise near a surface coil;
     # one of 40 mm turns the brightest rims too dark.
     fit, out = segment_image(
         vol, aff, prior, tpm_affine, low, high,
         biasfwhm=45.0, biasreg=1e-3, dither=dither, device=device, verbose=verbose,
-        brain_only=skull_removed(vol, np.asarray(affine)),
+        brain_only=bare,
     )  # fmt: skip
     tissue = out["posteriors"][:3].cpu().numpy().transpose(0, 3, 2, 1)
     image = out["corrected"].cpu().numpy().transpose(2, 1, 0).astype(np.float32)

@@ -110,7 +110,9 @@ def prepare(t1, folder: Path, tpm, atlas, device, log: Log) -> None:
     if size.max() > 1.5:
         log(f"warning: voxels of {size.max():.2f} mm are too coarse for good surfaces")
     dither = quantisation_step(t1.header) or step_between(data)
-    tissue = segment_t1(data, orig.affine, tpm, atlas.dataobj, atlas.affine, device, dither)
+    tissue = segment_t1(
+        data, orig.affine, tpm, atlas.dataobj, atlas.affine, device, dither, log=log
+    )
     write_volumes(orig, tissue, folder)
     step("brain, tissue, labels", f"white {tissue.white:.4g}, gray {tissue.gray:.4g}")
 

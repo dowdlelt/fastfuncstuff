@@ -338,11 +338,11 @@ def _stride(vox: np.ndarray, samp: float) -> list[int]:
     return [max(1, int(math.floor(samp / float(v) + 0.5))) for v in vox]
 
 
-def skull_removed(volume: Tensor, subj_affine: np.ndarray) -> bool:
-    """Whether ``volume`` holds a brain alone, with zeros all round it.
+def small_and_surrounded(volume: Tensor, subj_affine: np.ndarray) -> bool:
+    """Whether what is not zero is small enough for a brain alone, with zeros round it.
 
-    A brain and its fluid fill 1.0 to 2.0 litres, a head three or more. Little of a brain
-    touches the faces of the image, which tells it from a slab with empty corners.
+    A brain and its fluid fill 1.0 to 2.0 litres, a grown head three or more. Little of a
+    brain touches the faces of the image, which tells it from a slab with empty corners.
     """
     there = torch.isfinite(volume) & (volume != 0)
     litres = float(there.sum()) * abs(float(np.linalg.det(subj_affine[:3, :3]))) / 1e6
@@ -350,6 +350,37 @@ def skull_removed(volume: Tensor, subj_affine: np.ndarray) -> bool:
         return False
     faces = [there.select(axis, end) for axis in range(3) for end in (0, -1)]
     return max(float(f.float().mean()) for f in faces) < 0.25
+
+
+def skull_removed(
+    volume: Tensor,
+    subj_affine: np.ndarray,
+    log_prior: Tensor,
+    tpm_affine: np.ndarray,
+    bg_low: Tensor,
+    bg_high: Tensor,
+    *,
+    dither: float = 0.0,
+) -> bool:
+    """Whether ``volume`` holds a brain alone, its skull removed and set to zero.
+
+    A child's head with empty air can be as small, and taking it for a brain puts the
+    template 20 mm off. So whatever is small enough is aligned as a head first: of a brain
+    alone 77-93% then lies in the template's brain (64% and more with 7 voxels left round
+    it), of whole heads shrunk to 1.5 and 2.2 litres 33-56%.
+    """
+    if not small_and_surrounded(volume, subj_affine):
+        return False
+    world = affine_to_tpm(
+        volume, subj_affine, log_prior, tpm_affine, bg_low, bg_high, dither=dither
+    )
+    to_tpm = torch.as_tensor(
+        np.linalg.inv(tpm_affine) @ world @ subj_affine, dtype=torch.float64, device=volume.device
+    )
+    there = torch.nonzero(torch.isfinite(volume) & (volume != 0))
+    at = there[:: max(1, len(there) // 20000)].flip(1).to(torch.float64)
+    prior = sample_tpm_prior(log_prior, at @ to_tpm[:3, :3].T + to_tpm[:3, 3], bg_low, bg_high)
+    return float((prior[:, :3].sum(dim=1) > 0.5).double().mean()) > 0.65
 
 
 def affine_to_tpm(

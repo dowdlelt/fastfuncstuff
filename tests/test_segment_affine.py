@@ -14,6 +14,7 @@ from fastfuncstuff.processing.segment_affine import (
     params_to_affine,
     register_to_tpm,
     skull_removed,
+    small_and_surrounded,
 )
 
 CPU = torch.device("cpu")
@@ -141,15 +142,15 @@ def _brain_in_a_head():
     return (r < 69.4).double() * 100, (r < 98.5).double() * 50, affine
 
 
-def test_skull_removed_knows_a_brain_from_a_head_and_from_a_slab():
+def test_small_and_surrounded_knows_a_brain_from_a_head_and_from_a_slab():
     brain, head, affine = _brain_in_a_head()
-    assert skull_removed(brain, affine)
-    assert not skull_removed(torch.maximum(brain, head), affine)
-    assert not skull_removed(torch.zeros_like(brain), affine)
+    assert small_and_surrounded(brain, affine)
+    assert not small_and_surrounded(torch.maximum(brain, head), affine)
+    assert not small_and_surrounded(torch.zeros_like(brain), affine)
     # A slab of a head fills little, but its cut faces are full of tissue.
     slab = torch.maximum(brain, head)[28:38]
     assert 0 < float((slab != 0).sum()) * 27e-6 < 2.3
-    assert not skull_removed(slab, affine)
+    assert not small_and_surrounded(slab, affine)
 
 
 def test_empty_voxels_count_only_when_asked():
@@ -159,3 +160,20 @@ def test_empty_voxels_count_only_when_asked():
     counted = _Samples(brain, affine, 9.0, empty_is_air=True, **kw)
     assert counted.coords.shape[0] == brain[::3, ::3, ::3].numel()
     assert without.coords.shape[0] == int((brain[::3, ::3, ::3] != 0).sum())
+
+
+def test_a_small_whole_head_is_not_taken_for_a_bare_brain(monkeypatch):
+    """Both are small with zeros all round; only their place in the template differs."""
+    from fastfuncstuff.processing import segment_affine
+
+    brain, head, affine = _brain_in_a_head()
+    outside = torch.where(brain > 0, 0.01, 0.97)
+    log_prior = torch.stack([torch.where(brain > 0, 0.33, 0.01)] * 3 + [outside]).log()
+    bg = torch.tensor([0.0, 0.0, 0.0, 1.0], dtype=torch.float64)
+    # Heads differ in size; the alignment takes that out, so here it is known.
+    small = affine @ np.diag([0.8, 0.8, 0.8, 1.0])
+    monkeypatch.setattr(segment_affine, "affine_to_tpm", lambda *a, **k: np.diag([1.25] * 3 + [1]))
+    whole = torch.maximum(brain, head)
+    assert small_and_surrounded(whole, small)
+    assert not skull_removed(whole, small, log_prior, affine, bg, bg)
+    assert skull_removed(brain, small, log_prior, affine, bg, bg)
