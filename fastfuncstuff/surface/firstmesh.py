@@ -79,10 +79,11 @@ def segment_t1(
         vol, aff, prior, tpm_affine, low, high,
         biasfwhm=45.0, biasreg=1e-3, dither=dither, device=device, verbose=verbose,
         brain_only=bare, fit_mask=head_mask(vol, size),
+        # Brain and labels never come near the faces of the box this gives.
+        look_in=prior[:3].exp().sum(dim=0) > 0.1,
     )  # fmt: skip
     tissue = out["posteriors"][:3].cpu().numpy().transpose(0, 3, 2, 1)
     image = out["corrected"].cpu().numpy().transpose(2, 1, 0).astype(np.float32)
-    del out
 
     atlas = np.asarray(atlas).astype(np.int32)
     atlas = np.where(np.isin(atlas, CALLOSUM), CALLOSUM[0], atlas)
@@ -90,7 +91,7 @@ def segment_t1(
     # The highest smoothly sampled share wins, so borders stay smooth.
     labels = cast_labels_to_input(
         torch.as_tensor(atlas.transpose(2, 1, 0).copy(), device=device),
-        at_affine, tpm_affine, fit, tuple(vol.shape),
+        at_affine, tpm_affine, fit, tuple(vol.shape), box=out["box"],
     )  # fmt: skip
     return measure_tissue(image, tissue, labels.cpu().numpy().transpose(2, 1, 0), size)
 
@@ -137,11 +138,15 @@ def measure_tissue(image: np.ndarray, tissue: np.ndarray, labels: np.ndarray, vo
         raise ValueError("white matter is no brighter than gray; is this T1-weighted?")
     brain = tissue.sum(0) > 0.3
     level = np.where(brain, (image - gray) / (white - gray), 0)
+    # Past the reach of the widest filter in there, 4 SD of 3 mm, nothing outside counts.
+    box = _box(brain | (labels > 0), voxel_mm, 14)
+    level, share, labels, vessels = level[box], tissue[1][box], labels.copy(), np.zeros_like(brain)
     with ThreadPoolExecutor(1) as pool:
-        vessels = pool.submit(arteries, level, tissue[1], voxel_mm)
-        labels = whole_ventricles(level, labels, brain, voxel_mm)
-        labels = gray_by_brightness(level, labels, brain, voxel_mm)
-        return Tissue(image, brain, labels, white, gray, vessels.result())
+        found = pool.submit(arteries, level, share, voxel_mm)
+        part = whole_ventricles(level, labels[box], brain[box], voxel_mm)
+        labels[box] = gray_by_brightness(level, part, brain[box], voxel_mm)
+        vessels[box] = found.result()
+    return Tissue(image, brain, labels, white, gray, vessels)
 
 
 def _box(mask: np.ndarray, voxel_mm, margin_mm: float) -> tuple[slice, ...]:

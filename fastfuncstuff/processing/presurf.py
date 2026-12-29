@@ -185,6 +185,7 @@ def segment_image(
     dither: float = 0.0,
     mrf: float = 1.0,
     cleanup: int = 1,
+    look_in: Tensor | None = None,
     device: torch.device | str = "cpu",
     verbose: bool = True,
     **fit_kwargs,
@@ -193,9 +194,10 @@ def segment_image(
 
     ``fit_kwargs`` go to :func:`segment.fit_segment` (``ngaus``, ``biasreg``, ``reg``,
     ``samp``, …). Returns ``(fit, out)`` — ``out`` from :func:`segment.segment_apply`
-    (``posteriors``, ``corrected``, ``bias``).
+    (``posteriors``, ``corrected``, ``bias``). With ``look_in`` (bool, on the TPM's grid)
+    tissue is written only in the box around it, which ``out["box"]`` then holds.
     """
-    from .segment import fit_segment, segment_apply
+    from .segment import box_in_input, fit_segment, segment_apply
     from .segment_affine import affine_to_tpm
 
     world = np.eye(4)
@@ -227,8 +229,12 @@ def segment_image(
         verbose=verbose,
         **fit_kwargs,
     )
+    size = (int(volume.shape[-3]), int(volume.shape[-2]), int(volume.shape[-1]))
+    box = None if look_in is None else box_in_input(look_in, fit, size)
     out = segment_apply(
         volume, log_prior, bg_low, bg_high, fit, mrf=mrf, cleanup=cleanup,
-        device=device, verbose=verbose,
+        box=box, device=device, verbose=verbose,
     )  # fmt: skip
+    if box is not None:
+        out["box"] = box
     return fit, out
