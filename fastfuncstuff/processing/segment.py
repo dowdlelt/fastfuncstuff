@@ -1625,6 +1625,7 @@ def fit_segment(
     warp_cg_iters: int = 32,
     warp_smooth: float = 0.8,
     fit_chunk: int | None = None,
+    fit_mask: Tensor | None = None,
     dtype: torch.dtype = torch.float32,
     device: torch.device | str = "cpu",
     verbose: bool = True,
@@ -1778,6 +1779,9 @@ def fit_segment(
     common ``samp=3`` case is unaffected. The chunked accumulation is exact — the sums
     and autograd gradients are identical to the whole-batch result up to fp round-off.
 
+    ``fit_mask`` (bool, on the volume's grid) leaves the voxels outside it out of the fit,
+    as if they were zero. Air is the use: its many voxels, all noise, sway the bias field.
+
     Returns a dict with the fitted params (``means``/``covs``/``mix``/``tissue_of``/
     ``wp``/bias ``coef``/dense ``twarp``) and the geometry needed to expand tissue
     posteriors to full resolution (:func:`segment_apply`).
@@ -1848,6 +1852,8 @@ def fit_segment(
     def _samples(v: Tensor) -> tuple[Tensor, Tensor]:
         it = v[:, fz, fy, fx].T.contiguous()  # (n_grid, n_chan)
         kp = torch.isfinite(it).all(dim=1) & (it != 0).all(dim=1) & in_tpm
+        if fit_mask is not None:
+            kp &= fit_mask.to(device)[fz, fy, fx]
         return it, kp
 
     intens_f, keep = _samples(vols)

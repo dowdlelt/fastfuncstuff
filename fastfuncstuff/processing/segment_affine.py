@@ -338,6 +338,40 @@ def _stride(vox: np.ndarray, samp: float) -> list[int]:
     return [max(1, int(math.floor(samp / float(v) + 0.5))) for v in vox]
 
 
+def head_mask(volume: Tensor, vox: np.ndarray, margin_mm: float = 3.0) -> Tensor:
+    """(nz, ny, nx) bool: the head and ``margin_mm`` around it, without the air beyond.
+
+    The head is what is brighter than a tenth of the 95th percentile, in pieces of at least
+    a tenth of the largest: where the image ends above the neck, nothing bright joins scalp
+    and brain. Gaps are closed and cavities filled, so that most of the dark skull and the
+    sinuses stay in it. ``vox`` holds the voxel size along x, y and z.
+    """
+    from scipy import ndimage as ndi
+
+    v = torch.nan_to_num(volume).cpu().numpy()
+    size = np.asarray(vox, float)[::-1]
+    lit = v[v > 0]
+    if lit.size == 0:
+        return torch.ones(volume.shape, dtype=torch.bool, device=volume.device)
+    lit = v > 0.1 * np.quantile(lit[:: max(1, lit.size // 1_000_000)], 0.95)
+    # Opened, with whatever lies past the faces of the array taken for more of the same.
+    thick = ndi.binary_dilation(ndi.binary_erosion(lit, border_value=1))
+    pieces, n = ndi.label(thick)
+    if n == 0:  # nothing thicker than a voxel
+        return torch.ones(volume.shape, dtype=torch.bool, device=volume.device)
+    count = np.bincount(pieces.ravel())
+    count[0] = 0
+    head = (count >= 0.1 * count.max())[pieces]
+    steps = max(1, round(3.0 / float(size.min())))
+    # Closing shrinks back from the faces of the array too: where the image ends in the
+    # neck or the scalp it would take tissue away, so it is done in a larger one.
+    wide = ndi.binary_closing(np.pad(head, steps), iterations=steps)
+    head |= wide[(slice(steps, -steps),) * 3]
+    head = ndi.binary_fill_holes(head)
+    head = ndi.distance_transform_edt(~head, sampling=size) <= margin_mm
+    return torch.as_tensor(head, device=volume.device)
+
+
 def small_and_surrounded(volume: Tensor, subj_affine: np.ndarray) -> bool:
     """Whether what is not zero is small enough for a brain alone, with zeros round it.
 

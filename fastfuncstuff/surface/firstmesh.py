@@ -57,7 +57,7 @@ def segment_t1(
 
     from fastfuncstuff.processing.presurf import segment_image
     from fastfuncstuff.processing.segment import cast_labels_to_input, load_tpm
-    from fastfuncstuff.processing.segment_affine import skull_removed
+    from fastfuncstuff.processing.segment_affine import head_mask, skull_removed
     from fastfuncstuff.utils import linalg_device
 
     device = linalg_device(device)  # float64 throughout, which Metal does not have
@@ -72,12 +72,13 @@ def segment_t1(
     )
     if bare and log is not None:
         log("the skull seems to be removed: the brain's outline guides the alignment")
+    size = np.linalg.norm(np.asarray(affine)[:3, :3], axis=0)
     # The segmentation's usual field, 60 mm, cannot follow the rise near a surface coil;
     # one of 40 mm turns the brightest rims too dark.
     fit, out = segment_image(
         vol, aff, prior, tpm_affine, low, high,
         biasfwhm=45.0, biasreg=1e-3, dither=dither, device=device, verbose=verbose,
-        brain_only=bare,
+        brain_only=bare, fit_mask=head_mask(vol, size),
     )  # fmt: skip
     tissue = out["posteriors"][:3].cpu().numpy().transpose(0, 3, 2, 1)
     image = out["corrected"].cpu().numpy().transpose(2, 1, 0).astype(np.float32)
@@ -91,7 +92,6 @@ def segment_t1(
         torch.as_tensor(atlas.transpose(2, 1, 0).copy(), device=device),
         at_affine, tpm_affine, fit, tuple(vol.shape),
     )  # fmt: skip
-    size = np.linalg.norm(np.asarray(affine)[:3, :3], axis=0)
     return measure_tissue(image, tissue, labels.cpu().numpy().transpose(2, 1, 0), size)
 
 

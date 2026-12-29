@@ -177,3 +177,53 @@ def test_a_small_whole_head_is_not_taken_for_a_bare_brain(monkeypatch):
     assert small_and_surrounded(whole, small)
     assert not skull_removed(whole, small, log_prior, affine, bg, bg)
     assert skull_removed(brain, small, log_prior, affine, bg, bg)
+
+
+def test_head_mask_leaves_out_air_and_no_tissue():
+    from fastfuncstuff.processing.segment_affine import head_mask
+
+    n = 48
+    ax = np.arange(n) - n / 2 + 0.5
+    # Voxels of 2, 3 and 4 mm along x, y and z. The image ends in the middle of the head, at
+    # z = 0, so that dark skull parts the scalp from the brain everywhere.
+    z, y, x = np.meshgrid(4.0 * np.arange(n), 3.0 * ax, 2.0 * ax, indexing="ij")
+    r = np.sqrt((z / 1.5) ** 2 + y**2 + x**2)
+    head = r < 44
+    air = np.abs(np.random.default_rng(0).normal(0, 2, head.shape))
+    image = np.where(head, 100.0, air)
+    skull = (r > 26) & (r < 34)
+    image[skull] = 1.0
+    image[2, 2, 2] = 500.0  # a stray bright voxel is no head
+    got = head_mask(torch.as_tensor(image), np.array([2.0, 3.0, 4.0])).numpy()
+    assert got[head & ~skull].all()
+    assert not got[r > 44 + 1.5 * 8].any()
+    # Three mm reach the next voxel along y, but not along z.
+    side = np.flatnonzero(head[0, :, n // 2])[-1]
+    assert got[0, side + 1, n // 2] and not got[0, side + 3, n // 2]
+    top = np.flatnonzero(head[:, n // 2, n // 2])[-1]
+    assert not got[top + 1, n // 2, n // 2]
+
+
+def test_a_mask_leaves_voxels_out_of_the_fit_as_zeros_would():
+    from fastfuncstuff.processing.segment import fit_segment
+
+    brain, head, affine = _brain_in_a_head()
+    noise = torch.randn(brain.shape, generator=torch.Generator().manual_seed(0))
+    image = (torch.maximum(brain, head) + 5 + noise).float()
+    inside = head > 0
+    outside = torch.where(inside, 0.02, 0.94)
+    gray = torch.where(brain > 0, 0.9, 0.02)
+    log_prior = torch.stack([gray, 1 - gray - outside, outside]).clamp_min(1e-3).log().float()
+    bg = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64)
+    at = torch.as_tensor(affine)
+    kw = dict(samp=6.0, n_iter=2, min_iter=1, fit_warp=False, verbose=False)
+
+    def fit(volume, **more):
+        eye = torch.eye(4, dtype=torch.float64)
+        return fit_segment(volume, at, log_prior, at, bg, bg, eye, **kw, **more)
+
+    masked = fit(image, fit_mask=inside)
+    zeroed = fit(torch.where(inside, image, 0.0))
+    torch.testing.assert_close(masked["means"], zeroed["means"])
+    torch.testing.assert_close(masked["coef"], zeroed["coef"])
+    assert not torch.allclose(masked["means"], fit(image)["means"], rtol=1e-3)
