@@ -129,6 +129,7 @@ Tools marked *(beta)* are working but less tested; exploratory ones are named `f
 | `ffs_perm` *(beta)* | GPU-batched non-parametric permutation testing (sign-flip / label permutation; Nichols & Holmes 2002). Writes AFNI-compatible corrected t-stats and cluster tables (max cluster size correction). |
 | `ffs_clustsim` | Really really fast Monte-Carlo cluster-size thresholds (`3dClustSim`), from ACF parameters, a residual dataset, or a FWHM. AFNI or `pyrsos` compatible outputs |
 | `ffs_util_fwhm` | Whole-volume spatial smoothness of a residual dataset (`3dFWHMx`-style: classic FWHM + mixed ACF a/b/c; Cox et al. 2017). |
+| `ffs_util_headscans` | Bring the T1s, T2 and MP2RAGE images of one head together: one good T1 on its own voxels, the rest lined up to it. |
 | `ffs_util_localstat` | Local spatial statistics over a neighborhood (`3dLocalstat` / `3dLocalACF`-style) - but exceedingly fast. |
 | `ffs_util_updatedof` | Adjust the degrees of freedom of a stat bucket (e.g. after NORDIC) and convert t/F to z (for viewing in AFNI/`pyrsos`). |
 | `ffs_util_gmm` | Gaussian/Gamma mixture model of a statistic image (MELODIC-like mixture-model stage): fit the null, rescale to z, report P(signal). |

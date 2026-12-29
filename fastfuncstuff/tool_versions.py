@@ -91,6 +91,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_extwarp": "0.2.0",  # 0.2.0: -engine synthmorph. FireANTs, SynthMorph, 3dQwarp or ANTs behind our warp-tool flags
     "ffs_util_fwhm": "1.1.0",  # 1.1: -acf_curve writes the empirical ACF (3dFWHMx -acf's columns)
     "ffs_util_gmm": "1.0.0",
+    "ffs_util_headscans": "1.0.0",
     "ffs_util_localstat": "2.1.1",  # 2.1: -global_signal check (report default, opt-in remove); 2.1.1: -stat ACF on the CPU on a Mac
     "ffs_util_mp2rage_denoise": "1.0.0",
     "ffs_util_noiseceiling": "1.0.0",

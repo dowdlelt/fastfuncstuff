@@ -125,6 +125,7 @@ SCRIPT_TO_MODULE: dict[str, str] = {
     "ffs_util_extwarp": "fastfuncstuff.cli.util_extwarp",
     "ffs_util_fwhm": "fastfuncstuff.cli.util_fwhm",
     "ffs_util_gmm": "fastfuncstuff.cli.util_gmm",
+    "ffs_util_headscans": "fastfuncstuff.cli.util_headscans",
     "ffs_util_localstat": "fastfuncstuff.cli.util_localstat",
     "ffs_util_mp2rage_denoise": "fastfuncstuff.cli.util_mp2rage_denoise",
     "ffs_util_noiseceiling": "fastfuncstuff.cli.util_noiseceiling",

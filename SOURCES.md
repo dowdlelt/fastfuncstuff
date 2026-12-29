@@ -235,3 +235,18 @@ crowns come 0.03-0.05 mm closer, and the surface 25% rougher.
 The faults that led to the 0.8 mm floor and the filled-in distances were reported by the
 tester `mac_agent` as places on the brain, in plain words: no code, constants or account of how
 FreeSurfer does a step.
+
+# Where the scan input comes from
+
+`fastfuncstuff/surface/scans.py`, `line_up.py`, `cli/util_headscans.py`, and `inv2_without_coil` in
+`processing/presurf.py`. **Not clean-room:** the session that wrote them (mac_agent) has read FreeSurfer's source
+for other work. They hold none of its code, follow none of its programs and do not use its brightness
+scale.
+
+| Part | Source |
+|---|---|
+| Rigid fits | `ffs_allineate`, already in this repository (AFNI, credited in PROVENANCE.md) |
+| UNI times INV2 rid of the coil | presurfer (Kashyap), as in `ffs_util_presurf`, already here |
+| Mean of repeats, each scaled by the median over the head | own choice |
+| A fit counts if it moves the head by 0.12 mm or more and mutual information goes up | own idea; 0.12 from two runs of one person |
+| A T2 lies right if gray is brighter than white in 80% of border pairs | own idea; 96% or more when lined up, 50% by chance |
