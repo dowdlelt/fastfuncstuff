@@ -26,6 +26,7 @@ and the EM driver follow.
 
 from __future__ import annotations
 
+import math
 from contextlib import nullcontext
 
 import torch
@@ -1625,6 +1626,7 @@ def fit_segment(
     warp_cg_iters: int = 32,
     warp_smooth: float = 0.8,
     fit_chunk: int | None = None,
+    fit_mask: Tensor | None = None,
     dtype: torch.dtype = torch.float32,
     device: torch.device | str = "cpu",
     verbose: bool = True,
@@ -1778,6 +1780,9 @@ def fit_segment(
     common ``samp=3`` case is unaffected. The chunked accumulation is exact — the sums
     and autograd gradients are identical to the whole-batch result up to fp round-off.
 
+    ``fit_mask`` (bool, on the volume's grid) leaves the voxels outside it out of the fit,
+    as if they were zero. Air is the use: its many voxels, all noise, sway the bias field.
+
     Returns a dict with the fitted params (``means``/``covs``/``mix``/``tissue_of``/
     ``wp``/bias ``coef``/dense ``twarp``) and the geometry needed to expand tissue
     posteriors to full resolution (:func:`segment_apply`).
@@ -1848,6 +1853,8 @@ def fit_segment(
     def _samples(v: Tensor) -> tuple[Tensor, Tensor]:
         it = v[:, fz, fy, fx].T.contiguous()  # (n_grid, n_chan)
         kp = torch.isfinite(it).all(dim=1) & (it != 0).all(dim=1) & in_tpm
+        if fit_mask is not None:
+            kp &= fit_mask.to(device)[fz, fy, fx]
         return it, kp
 
     intens_f, keep = _samples(vols)
@@ -2639,6 +2646,43 @@ def fit_segment(
     }
 
 
+def box_in_input(
+    inside: Tensor, fit: dict, shape: tuple[int, int, int], margin_mm: float = 5.0
+) -> tuple[slice, slice, slice]:
+    """The z, y and x slices of the input that hold ``inside`` (bool, on the TPM's grid)."""
+    sk, twarp = fit["sk"], fit["twarp"]
+    axes = [
+        torch.arange(n, device=twarp.device, dtype=torch.float64) * k
+        for n, k in zip(twarp.shape[:3], (sk[2], sk[1], sk[0]), strict=True)
+    ]
+    z, y, x = torch.meshgrid(*axes, indexing="ij")
+    at = torch.stack([x, y, z], dim=-1).reshape(-1, 3) + twarp.reshape(-1, 3)
+    at = apply_affine_pts(at, fit["vox2vox"].to(twarp.device)).round().long()
+    size = torch.tensor([inside.shape[2], inside.shape[1], inside.shape[0]], device=at.device)
+    known = ((at >= 0) & (at < size)).all(dim=1)
+    i, j, k = at.clamp_min(0).minimum(size - 1).unbind(1)
+    there = (inside.to(at.device)[k, j, i] & known).reshape(twarp.shape[:3])
+    found = []
+    for axis, n in enumerate(shape):
+        step, mm = sk[2 - axis], fit["vox"][2 - axis]
+        nodes = torch.nonzero(there.any(dim=tuple(d for d in range(3) if d != axis)))
+        if len(nodes) == 0:
+            return (slice(0, shape[0]), slice(0, shape[1]), slice(0, shape[2]))
+        more = math.ceil(margin_mm / mm) + step
+        first, last = int(nodes[0]) * step - more, int(nodes[-1]) * step + more
+        found.append(slice(max(0, first), min(n, last + 1)))
+    return (found[0], found[1], found[2])
+
+
+def _with_background(
+    posteriors: Tensor, shape: tuple[int, int, int], box: tuple[slice, slice, slice], index: int
+) -> Tensor:
+    out = embed_in_full(posteriors, shape, box)
+    out[index] = 1.0
+    out[(index, *box)] = posteriors[index]
+    return out
+
+
 def segment_apply(
     volume: Tensor | list[Tensor],
     log_prior: Tensor,
@@ -2661,6 +2705,7 @@ def segment_apply(
     save_precleanup: bool = False,
     device: torch.device | str | None = None,
     chunk: int | None = None,
+    box: tuple[slice, slice, slice] | None = None,
     verbose: bool = True,
 ) -> dict:
     """Expand a fitted model (:func:`fit_segment`) to full-resolution outputs.
@@ -2695,6 +2740,9 @@ def segment_apply(
     stack/list. ``corrected``/``bias`` are then per channel (``(n_chan, nz, ny, nx)``),
     squeezed to 3-D for the single-channel case.
 
+    ``box`` (z, y and x slices, see :func:`box_in_input`) is where tissue is looked for;
+    beyond it every voxel is ``background_class``. The bias field covers the whole volume.
+
     Returns:
         posteriors: ``(n_tissue, nz, ny, nx)`` per-tissue posterior probability.
         corrected: bias-corrected intensity — ``(nz, ny, nx)`` or ``(n_chan, nz, ny, nx)``.
@@ -2723,7 +2771,10 @@ def segment_apply(
     means, covs, mix, tissue_of = (fit["means"], fit["covs"], fit["mix"], fit["tissue_of"])
     wp = fit["wp"].to(device)
 
-    n_vox = nz * ny * nx
+    full_shape, full_vols = (nz, ny, nx), vols
+    at_z, at_y, at_x = box or (slice(0, nz), slice(0, ny), slice(0, nx))
+    vols = vols[:, at_z, at_y, at_x]
+    n_vox = vols[0].numel()
     if chunk is None:
         from ..memory import bytes_per_voxel_segment_apply, estimate_chunk_size
 
@@ -2741,8 +2792,6 @@ def segment_apply(
     posteriors = torch.empty((n_tissue, n_vox), dtype=torch.float32, device="cpu")
     corrected_out = torch.empty((n_chan, n_vox), dtype=torch.float32, device="cpu")
     bias_out = torch.empty((n_chan, n_vox), dtype=torch.float32, device="cpu")
-    vols_flat = vols.reshape(n_chan, -1)
-
     twarp_c = [twarp[..., c].contiguous() for c in range(3)]  # (gz,gy,gx) each
     # prefilter once, not per chunk (the samp grid is small; the chunks are not)
     warp_coeffs = (
@@ -2755,7 +2804,7 @@ def segment_apply(
     bx_1d = dct_basis(torch.arange(nx, dtype=torch.float64, device=device) + 1.0, nx, nbx)
     by_1d = dct_basis(torch.arange(ny, dtype=torch.float64, device=device) + 1.0, ny, nby)
     bz_1d = dct_basis(torch.arange(nz, dtype=torch.float64, device=device) + 1.0, nz, nbz)
-    coef_xy = torch.einsum("cijk,xi,yj->ckyx", coef.to(torch.float64), bx_1d, by_1d)
+    coef_xy = torch.einsum("cijk,xi,yj->ckyx", coef.to(torch.float64), bx_1d[at_x], by_1d[at_y])
 
     # Precompute 1-D B-spline upsampling taps for the regular grid (12 taps vs 64).
     if warp_kernel != "linear":
@@ -2770,6 +2819,9 @@ def segment_apply(
         iz_w, wz_w = _bspline_taps(
             torch.arange(nz, dtype=w_dt, device=device) / sk[2], gz_w, degree=3
         )
+        ix_w, wx_w = ix_w[:, at_x], wx_w[:, at_x]
+        iy_w, wy_w = iy_w[:, at_y], wy_w[:, at_y]
+        iz_w, wz_w = iz_w[:, at_z], wz_w[:, at_z]
     else:
         ix_w = wx_w = iy_w = wy_w = iz_w = wz_w = None
 
@@ -2777,13 +2829,16 @@ def segment_apply(
     bg_idx = background_class % n_tissue
     if mask_outside_tpm and tpm_shape is None and verbose:
         print("  note: fit predates the TPM field-of-view record — output masking skipped")
+    x_grid = torch.arange(nx, dtype=torch.float64, device=device)[at_x]
+    y_grid = torch.arange(ny, dtype=torch.float64, device=device)[at_y]
+    z_grid = torch.arange(nz, dtype=torch.float64, device=device)[at_z]
+    nz, ny, nx = vols.shape[1:]  # from here on those of the box
+    vols_flat = vols.reshape(n_chan, -1)
     plane = ny * nx
     z_step = max(1, chunk // max(plane, 1))
     z_starts = range(0, nz, z_step)
     if _tqdm is not None and verbose and nz > z_step:
         z_starts = _tqdm(z_starts, desc="segment apply", leave=True)
-    x_grid = torch.arange(nx, dtype=torch.float64, device=device)
-    y_grid = torch.arange(ny, dtype=torch.float64, device=device)
     for z0 in z_starts:
         z1 = min(z0 + z_step, nz)
         zn = z1 - z0
@@ -2792,12 +2847,11 @@ def segment_apply(
         intens = vols_flat[:, start : start + count].to(torch.float64)  # (n_chan, count)
 
         # Separable 3-D bias evaluation for this z-slab.
-        log_bias = torch.einsum("ckyx,zk->czyx", coef_xy, bz_1d[z0:z1]).reshape(n_chan, count)
+        log_bias = torch.einsum("ckyx,zk->czyx", coef_xy, bz_1d[at_z][z0:z1]).reshape(n_chan, count)
         bias = torch.exp(log_bias)
         corrected = (intens * bias).T  # (count, n_chan)
 
-        z_1d = torch.arange(z0, z1, dtype=torch.float64, device=device)
-        z = z_1d[:, None, None].expand(zn, ny, nx).reshape(-1)
+        z = z_grid[z0:z1, None, None].expand(zn, ny, nx).reshape(-1)
         y = y_grid[None, :, None].expand(zn, ny, nx).reshape(-1)
         x = x_grid[None, None, :].expand(zn, ny, nx).reshape(-1)
 
@@ -2869,7 +2923,16 @@ def segment_apply(
         corrected_out[:, start : start + count] = corrected.T.to(torch.float32).cpu()
         bias_out[:, start : start + count] = bias.to(torch.float32).cpu()
 
-    posteriors = posteriors.reshape(n_tissue, nz, ny, nx)
+    if box is not None:
+        nz, ny, nx = full_shape
+        bias_out = torch.empty((n_chan, nz, ny, nx), dtype=torch.float32)
+        corrected_out = torch.empty_like(bias_out)
+        for c in range(n_chan):
+            along = eval_log_bias_lattice(coef[c : c + 1].to(torch.float64), bx_1d, by_1d, bz_1d)
+            bias = along[0].exp_()
+            corrected_out[c] = (bias * full_vols[c]).to(torch.float32).cpu()
+            bias_out[c] = bias.to(torch.float32).cpu()
+    posteriors = posteriors.reshape(n_tissue, *vols.shape[1:])
     precleanup = posteriors.clone() if save_precleanup else None
     if mrf > 0 or cleanup > 0 or debridge > 0 or dura_clean > 0:
         posteriors = posteriors.to(device)
@@ -2896,6 +2959,11 @@ def segment_apply(
                 csf_class=csf_class,
             )
         posteriors = posteriors.cpu()
+    if box is not None:
+        posteriors, precleanup = (
+            None if p is None else _with_background(p, full_shape, box, bg_idx)
+            for p in (posteriors, precleanup)
+        )
     corrected_r = corrected_out.reshape(n_chan, nz, ny, nx)
     bias_r = bias_out.reshape(n_chan, nz, ny, nx)
     out = {
@@ -3378,6 +3446,21 @@ def _full_resolution_warp(
     return disp.reshape(nz, ny, nx, 3)
 
 
+def _warp_in_box(fit: dict, box: tuple[slice, slice, slice], device: torch.device) -> Tensor:
+    """:func:`full_resolution_warp` in ``box`` alone, summed one axis at a time."""
+    twarp = fit["twarp"].to(device)
+    out = bspline3_coefficients(twarp.permute(3, 0, 1, 2).contiguous()).to(torch.float64)
+    for axis, (part, step) in enumerate(zip(box, fit["sk"][::-1], strict=True)):
+        n = twarp.shape[axis]
+        at = torch.arange(part.start, part.stop, device=device, dtype=torch.float64) / step
+        index, weight = _bspline_taps(at, n, degree=3)
+        lines = torch.zeros((len(at), n), dtype=torch.float64, device=device)
+        lines.scatter_add_(1, index.T, weight.T)
+        # Each round takes the first axis off and puts it last, so three keep the order.
+        out = torch.einsum("cijk,ai->cjka", out, lines)
+    return out.permute(1, 2, 3, 0)
+
+
 def _fullres_grid(
     shape: tuple[int, int, int], device: torch.device
 ) -> tuple[Tensor, Tensor, Tensor]:
@@ -3522,13 +3605,15 @@ def cast_labels_to_input(
     out_shape: tuple[int, int, int],
     *,
     chunk: int = 2**20,
+    box: tuple[slice, slice, slice] | None = None,
 ) -> Tensor:
     """Carry a template-space label image onto the input grid via the fitted transform.
 
     Each voxel gets the label with the largest linearly sampled share, the lowest label on
     a tie: what :func:`cast_template_to_input` of every label's own mask and an argmax give.
     The share needs only the eight nodes around the sample, so one pass does all labels;
-    where those eight agree, which is nearly everywhere, there is nothing to weigh.
+    where those eight agree, which is nearly everywhere, there is nothing to weigh. Beyond
+    ``box`` (see :func:`box_in_input`) every voxel is 0.
     """
     device = labels.device
     nz, ny, nx = labels.shape
@@ -3537,16 +3622,23 @@ def cast_labels_to_input(
     corners = torch.tensor(
         [[i, j, k] for k in (0, 1) for j in (0, 1) for i in (0, 1)], device=device
     )
-    disp = full_resolution_warp(fit, out_shape, device=device).reshape(-1, 3)
+    if box is None:
+        disp = full_resolution_warp(fit, out_shape, device=device).reshape(-1, 3)
+        part_shape, first = out_shape, torch.zeros(3, dtype=torch.long, device=device)
+    else:
+        disp = _warp_in_box(fit, box, device)
+        part_shape = (disp.shape[0], disp.shape[1], disp.shape[2])
+        disp = disp.reshape(-1, 3)
+        first = torch.tensor([box[2].start, box[1].start, box[0].start], device=device)
     to_source = plinalg.inv(source_affine.to(torch.float64)) @ tpm_affine.to(torch.float64)
     to_source = to_source.to(device) @ fit["vox2vox"].to(device).to(torch.float64)
 
-    mz, my, mx = out_shape
+    mz, my, mx = part_shape
     out = torch.empty(mz * my * mx, dtype=labels.dtype, device=device)
     for start in range(0, out.numel(), chunk):
         at = torch.arange(start, min(start + chunk, out.numel()), device=device)
         xyz = torch.stack([at % mx, (at // mx) % my, at // (mx * my)], dim=1)
-        pos = apply_affine_pts(xyz + disp[start : start + chunk], to_source)
+        pos = apply_affine_pts(xyz + first + disp[start : start + chunk], to_source)
         pos = torch.minimum(pos.clamp_min(0.0), size - 1.0)
         low = torch.minimum(pos.long(), (size - 2).clamp_min(0))
         part = pos - low
@@ -3560,7 +3652,8 @@ def cast_labels_to_input(
         lead = share >= share.amax(dim=1, keepdim=True)
         best[mixed] = near.masked_fill(~lead, torch.iinfo(near.dtype).max).amin(dim=1)
         out[start : start + chunk] = best
-    return out.reshape(out_shape)
+    out = out.reshape(part_shape)
+    return out if box is None else embed_in_full(out, out_shape, box)
 
 
 # SPM's default 6-class TPM order (TPM.nii); used to label the diagnostic plot when the

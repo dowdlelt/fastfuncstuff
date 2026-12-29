@@ -338,6 +338,76 @@ def _stride(vox: np.ndarray, samp: float) -> list[int]:
     return [max(1, int(math.floor(samp / float(v) + 0.5))) for v in vox]
 
 
+def _spread(mask: Tensor, steps: int = 1) -> Tensor:
+    """``mask`` grown ``steps`` times by the six voxels next to each."""
+    for _ in range(steps):
+        out = mask.clone()
+        for axis in range(3):
+            n = mask.shape[axis] - 1
+            out.narrow(axis, 1, n).logical_or_(mask.narrow(axis, 0, n))
+            out.narrow(axis, 0, n).logical_or_(mask.narrow(axis, 1, n))
+        mask = out
+    return mask
+
+
+def _within(mask: Tensor, size: np.ndarray, reach: float) -> Tensor:
+    """Voxels at most ``reach`` mm from ``mask``, whose voxels are ``size`` mm by axis."""
+    # Squared distances, one axis after the other, looked for no further than ``reach``.
+    far = torch.where(mask, 0.0, torch.inf).to(torch.float32)
+    for axis, mm in enumerate(size):
+        near, n = far.clone(), far.shape[axis]
+        for k in range(1, min(int(reach / mm + 1e-4), n - 1) + 1):
+            add = (k * float(mm)) ** 2
+            low, high = far.narrow(axis, 0, n - k), far.narrow(axis, k, n - k)
+            part = near.narrow(axis, k, n - k)
+            torch.minimum(part, low + add, out=part)
+            part = near.narrow(axis, 0, n - k)
+            torch.minimum(part, high + add, out=part)
+        far = near
+    return far <= reach**2 + 1e-4
+
+
+def head_mask(volume: Tensor, vox: np.ndarray, margin_mm: float = 3.0) -> Tensor:
+    """(nz, ny, nx) bool: the head and ``margin_mm`` around it, without the air beyond.
+
+    The head is what is brighter than a tenth of the 95th percentile, in pieces of at least
+    a tenth of the largest: where the image ends above the neck, nothing bright joins scalp
+    and brain. Gaps are closed and cavities filled, so that most of the dark skull and the
+    sinuses stay in it. ``vox`` holds the voxel size along x, y and z.
+    """
+    from scipy import ndimage as ndi
+
+    v = torch.nan_to_num(volume).cpu()
+    size = np.asarray(vox, float)[::-1].copy()
+    lit = v[v > 0].numpy()
+    if lit.size == 0:
+        return torch.ones(volume.shape, dtype=torch.bool, device=volume.device)
+    lit = v > 0.1 * float(np.quantile(lit[:: max(1, lit.size // 1_000_000)], 0.95))
+    # Opened, with whatever lies past the faces of the array taken for more of the same.
+    thick = _spread(~_spread(~lit))
+    pieces, n = ndi.label(thick.numpy())
+    if n == 0:  # nothing thicker than a voxel
+        return torch.ones(volume.shape, dtype=torch.bool, device=volume.device)
+    count = np.bincount(pieces.ravel())
+    count[0] = 0
+    head = torch.as_tensor((count >= 0.1 * count.max())[pieces])
+    steps = max(1, round(3.0 / float(size.min())))
+    # Closing shrinks back from the faces of the array too: where the image ends in the
+    # neck or the scalp it would take tissue away, so it is done in a larger one.
+    wide = torch.nn.functional.pad(head, (steps,) * 6)
+    wide = ~_spread(~_spread(wide, steps), steps)
+    head = head | wide[(slice(steps, -steps),) * 3]
+    # Cavities: pieces of the rest that do not reach a face of the array.
+    pieces, n = ndi.label(~head.numpy())
+    outside = np.zeros(n + 1, bool)
+    for axis in range(3):
+        for end in (0, -1):
+            outside[pieces.take(end, axis)] = True
+    outside[0] = False
+    head = torch.as_tensor(~outside[pieces])
+    return _within(head, size, margin_mm).to(volume.device)
+
+
 def small_and_surrounded(volume: Tensor, subj_affine: np.ndarray) -> bool:
     """Whether what is not zero is small enough for a brain alone, with zeros round it.
 

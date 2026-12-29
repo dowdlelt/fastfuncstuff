@@ -177,3 +177,93 @@ def test_a_small_whole_head_is_not_taken_for_a_bare_brain(monkeypatch):
     assert small_and_surrounded(whole, small)
     assert not skull_removed(whole, small, log_prior, affine, bg, bg)
     assert skull_removed(brain, small, log_prior, affine, bg, bg)
+
+
+def test_head_mask_leaves_out_air_and_no_tissue():
+    from fastfuncstuff.processing.segment_affine import head_mask
+
+    n = 48
+    ax = np.arange(n) - n / 2 + 0.5
+    # Voxels of 2, 3 and 4 mm along x, y and z. The image ends in the middle of the head, at
+    # z = 0, so that dark skull parts the scalp from the brain everywhere.
+    z, y, x = np.meshgrid(4.0 * np.arange(n), 3.0 * ax, 2.0 * ax, indexing="ij")
+    r = np.sqrt((z / 1.5) ** 2 + y**2 + x**2)
+    head = r < 44
+    air = np.abs(np.random.default_rng(0).normal(0, 2, head.shape))
+    image = np.where(head, 100.0, air)
+    skull = (r > 26) & (r < 34)
+    image[skull] = 1.0
+    image[2, 2, 2] = 500.0  # a stray bright voxel is no head
+    got = head_mask(torch.as_tensor(image), np.array([2.0, 3.0, 4.0])).numpy()
+    assert got[head & ~skull].all()
+    assert not got[r > 44 + 1.5 * 8].any()
+    # Three mm reach the next voxel along y, but not along z.
+    side = np.flatnonzero(head[0, :, n // 2])[-1]
+    assert got[0, side + 1, n // 2] and not got[0, side + 3, n // 2]
+    top = np.flatnonzero(head[:, n // 2, n // 2])[-1]
+    assert not got[top + 1, n // 2, n // 2]
+
+
+def test_a_mask_leaves_voxels_out_of_the_fit_as_zeros_would():
+    from fastfuncstuff.processing.segment import fit_segment
+
+    brain, head, affine = _brain_in_a_head()
+    noise = torch.randn(brain.shape, generator=torch.Generator().manual_seed(0))
+    image = (torch.maximum(brain, head) + 5 + noise).float()
+    inside = head > 0
+    outside = torch.where(inside, 0.02, 0.94)
+    gray = torch.where(brain > 0, 0.9, 0.02)
+    log_prior = torch.stack([gray, 1 - gray - outside, outside]).clamp_min(1e-3).log().float()
+    bg = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64)
+    at = torch.as_tensor(affine)
+    kw = dict(samp=6.0, n_iter=2, min_iter=1, fit_warp=False, verbose=False)
+
+    def fit(volume, **more):
+        eye = torch.eye(4, dtype=torch.float64)
+        return fit_segment(volume, at, log_prior, at, bg, bg, eye, **kw, **more)
+
+    masked = fit(image, fit_mask=inside)
+    zeroed = fit(torch.where(inside, image, 0.0))
+    torch.testing.assert_close(masked["means"], zeroed["means"])
+    torch.testing.assert_close(masked["coef"], zeroed["coef"])
+    assert not torch.allclose(masked["means"], fit(image)["means"], rtol=1e-3)
+
+
+def test_writing_only_a_box_around_the_brain_changes_nothing_in_it():
+    from fastfuncstuff.processing.segment import box_in_input, cast_labels_to_input, segment_apply
+
+    n = (34, 40, 46)  # z, y, x, all different, to catch a swapped axis
+    z, y, x = torch.meshgrid(*(torch.arange(k, dtype=torch.float64) for k in n), indexing="ij")
+    affine = torch.diag(torch.tensor([3.0, 3.0, 3.0, 1.0], dtype=torch.float64))
+    r = 3.0 * torch.sqrt((z - 14) ** 2 + (y - 18) ** 2 + (x - 26) ** 2)
+    gray, white = torch.sigmoid((24 - r) / 2), torch.sigmoid((14 - r) / 2)
+    prior = torch.stack([gray - white, white, 1 - gray]).clamp_min(1e-4)
+    bg = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64)
+    rng = torch.Generator().manual_seed(0)
+    image = 20 + 50 * (r < 24) + 40 * (r < 14) + 3 * torch.randn(n, generator=rng)
+    sk, grid = (3, 3, 3), tuple(len(range(0, k, 3)) for k in n)
+    fit = {
+        "n_tissue": 3, "sk": sk, "vox": (3.0, 3.0, 3.0), "bias_shape": (2, 2, 2),
+        "coef": 0.5 * torch.randn(1, 2, 2, 2, generator=rng),
+        "twarp": torch.randn(*grid, 3, generator=rng), "vox2vox": torch.eye(4).double(),
+        "means": torch.tensor([[70.0, 110.0, 20.0]]).double(),
+        "covs": torch.full((1, 1, 3), 60.0).double(), "mix": torch.ones(3).double(),
+        "tissue_of": torch.arange(3), "wp": torch.ones(3).double() / 3,
+    }  # fmt: skip
+    box = box_in_input(gray > 0.1, fit, n)
+    assert all((s.stop - s.start) < k for s, k in zip(box, n, strict=True))
+    args = (image.float(), prior.log().float(), bg, bg, fit)
+    whole = segment_apply(*args, verbose=False)
+    part = segment_apply(*args, box=box, verbose=False)
+    torch.testing.assert_close(part["corrected"], whole["corrected"])
+    torch.testing.assert_close(part["bias"], whole["bias"])
+    brain = whole["posteriors"][:2].sum(0) > 0.3
+    assert brain.any()
+    a, b = whole["posteriors"][:, brain], part["posteriors"][:, brain]
+    torch.testing.assert_close(b, a, atol=1e-5, rtol=1e-5)
+    assert torch.equal(part["posteriors"][:2].sum(0) > 0.3, brain)
+
+    labels = (gray > 0.5).int() + (white > 0.5).int()
+    every = cast_labels_to_input(labels, affine, affine, fit, n)
+    assert torch.equal(cast_labels_to_input(labels, affine, affine, fit, n, box=box), every)
+    assert set(every.unique().tolist()) == {0, 1, 2}
