@@ -8,6 +8,9 @@ and the best is cut and sealed (:func:`handles.cut_and_seal`).
 Shape alone cannot tell a tube from the tip of a thin gyrus. A segmentation can: a loop
 gains by the surface behind it that lies outside the brain, and loses by brain.
 
+It may miss a vessel deep in a fold, and call the thread that follows it gray matter. With
+``white`` given, very long pieces on a very short loop go as well, unless they are white.
+
 What lies behind a loop is known without walking over it. On a sphere-like mesh, send
 each triangle's area along a tree of triangles to one drain; the area behind any loop is
 the flow across it, a sum over the loop's edges alone.
@@ -55,6 +58,8 @@ class TubeOptions:
     neck: float = 2.0  #: surface behind a loop, in disks of the loop's length, to be a tube
     min_gain_mm2: float = 10.0  #: smaller stubs stay
     max_rounds: int = 10
+    thread_loop_mm: float = 8.0  #: longest loop round a thread that the labels call gray
+    thread_neck: float = 8.0  #: ``neck`` for such a thread
 
 
 @dataclass
@@ -199,12 +204,13 @@ def _behind(ptr, nbr, loop, drain):
     return away
 
 
-def _is_brain(pos, faces, labels, to_voxel, inside, not_brain) -> np.ndarray:
+def _label_under(pos, faces, labels, to_voxel, inside) -> np.ndarray:
+    """Label just inside each vertex, -1 beyond the image."""
     p = pos - inside * _vertex_normals(pos, faces)
     q = np.rint(p @ to_voxel[:3, :3].T + to_voxel[:3, 3]).astype(np.int64)
     ok = ((q >= 0) & (q < labels.shape)).all(1)
     q = np.where(ok[:, None], q, 0)
-    return ok & ~np.isin(labels[q[:, 0], q[:, 1], q[:, 2]], not_brain)
+    return np.where(ok, labels[q[:, 0], q[:, 1], q[:, 2]].astype(np.int64), -1)
 
 
 def remove_tubes(
@@ -215,11 +221,13 @@ def remove_tubes(
     options: TubeOptions | None = None,
     threads: int = 1,
     not_brain: tuple[int, ...] = NOT_BRAIN,
+    white: tuple[int, ...] = (),
 ) -> TubeResult:
     """Cut off what runs out of the brain through a narrow neck.
 
     The mesh must be closed and without handles. ``labels`` is a segmentation such as
     FreeSurfer's aseg and ``to_voxel`` the 4x4 affine from vertex coordinates to its voxels.
+    ``white``: its labels of white matter; threads outside them go too.
     """
     opt = options or TubeOptions()
     pos, faces = vertices.astype(np.float64), faces.astype(np.int64)
@@ -234,42 +242,56 @@ def remove_tubes(
     reach = opt.max_loop_mm / 2  # as far as a loop gets from its root
     for _ in range(opt.max_rounds):
         mesh = _mesh(pos, faces)
-        brain = _is_brain(pos, faces, labels, to_voxel, opt.inside_mm, not_brain)
-        at = np.nonzero(~brain)[0]
-        if not len(at) or not brain.any():
+        under = _label_under(pos, faces, labels, to_voxel, opt.inside_mm)
+        brain = (under >= 0) & ~np.isin(under, not_brain)
+        solid = np.isin(under, white)
+        at = np.nonzero(~brain if not brain.all() else ~solid)[0]
+        if not len(at) or not brain.any() or (brain.all() and not solid.any()):
             break
         n = len(pos)
         dist, parent, via = np.empty(n), np.empty(n, np.int64), np.empty(n, np.int64)
         _dijkstra(*mesh.csr, mesh.length, at, np.inf, dist, parent, via)
         drain = int(np.argmax(dist[faces].min(1)))  # the triangle deepest in brain
         near = np.nonzero(dist < 2 * opt.root_spacing_mm)[0]  # a neck may lie in brain
-        roots = near[_spaced(pos[near], opt.root_spacing_mm)]
-        if again is not None:  # a cut changes nothing for loops far from it
-            roots = roots[np.isfinite(again.query(pos[roots], distance_upper_bound=reach)[0])]
+        kinds = [] if brain.all() else [(near, brain, opt.max_loop_mm, opt.neck)]
+        if solid.any():
+            kinds.append((np.arange(n), solid, opt.thread_loop_mm, opt.thread_neck))
 
         a, b, c = pos[faces].transpose(1, 0, 2)
         size = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
-        part = brain[faces].mean(1)
-        area = np.stack([size * (1 - part), size * part], 1)
-        flow = _flows(faces, mesh.tab.face_edges, mesh.tab.edge_faces, mesh.tab.edges, area, drain)
-        best = np.empty((len(roots), 2))
+        found = []
+        for where, keep, longest, neck in kinds:
+            roots = where[_spaced(pos[where], opt.root_spacing_mm)]
+            if again is not None:  # a cut changes nothing for loops far from it
+                roots = roots[np.isfinite(again.query(pos[roots], distance_upper_bound=reach)[0])]
+            part = keep[faces].mean(1)
+            area = np.stack([size * (1 - part), size * part], 1)
+            tab = mesh.tab
+            flow = _flows(faces, tab.face_edges, tab.edge_faces, tab.edges, area, drain)
+            best = np.empty((len(roots), 2))
 
-        def weigh(part, roots=roots, mesh=mesh, flow=flow, best=best):
-            if len(part):
-                at = slice(part[0], part[-1] + 1)
-                _best_loops(
-                    roots[at],
-                    *mesh.csr,
-                    mesh.tab.edges,
-                    mesh.length,
-                    flow,
-                    opt.max_loop_mm,
-                    opt.brain_weight,
-                    opt.neck,
-                    best[at],
-                )
+            def weigh(
+                part, roots=roots, flow=flow, best=best, longest=longest, neck=neck, mesh=mesh
+            ):
+                if len(part):
+                    at = slice(part[0], part[-1] + 1)
+                    _best_loops(
+                        roots[at],
+                        *mesh.csr,
+                        mesh.tab.edges,
+                        mesh.length,
+                        flow,
+                        longest,
+                        opt.brain_weight,
+                        neck,
+                        best[at],
+                    )
 
-        list(pool.map(weigh, np.array_split(np.arange(len(roots)), 32)))
+            list(pool.map(weigh, np.array_split(np.arange(len(roots)), 32)))
+            found.append(np.column_stack([roots, best]))
+        roots = np.concatenate([x[:, 0] for x in found]).astype(np.int64)
+        best = np.concatenate([x[:, 1:] for x in found])
+        in_brain = size * brain[faces].mean(1)
 
         # Best first; a loop on or behind one already taken waits for the next round.
         loops, used = [], np.zeros(n, bool)
@@ -311,8 +333,8 @@ def remove_tubes(
                     pos[piece == off].mean(0),
                     pos[loop].mean(0),
                     float(np.linalg.norm(pos[loop] - pos[np.roll(loop, 1)], axis=1).sum()),
-                    float(area[f].sum()),
-                    float(area[f, 1].sum()),
+                    float(size[f].sum()),
+                    float(in_brain[f].sum()),
                 )
             )
         stay = np.nonzero(piece == main)[0]

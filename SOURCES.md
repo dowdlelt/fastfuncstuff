@@ -35,6 +35,7 @@ program for this step was read. It uses the segmentation file (aseg) only as lab
 | Short loops from a shortest-path tree, each closed by one edge | As for the handles above |
 | Area behind a loop as a flow summed over its edges (areas sent along a tree of triangles to one drain) | Standard planar-graph fact (a flow with one drain; the discrete divergence theorem); the use here is our own |
 | Gain of a cut: area outside the brain, less brain, less the disk the loop could span | Own idea |
+| Threads the labels call gray: the same loops, but any surface that is not white counts as gain, and the neck must be far narrower | Own idea, after seeing threads along vessels in the Sylvian and calcarine folds of one person as the cause of folds and of edges up to 24 mm on the sphere |
 | Cut, seal and relax | `handles.py`, unchanged |
 
 | Constant | Value | Why |
@@ -43,6 +44,7 @@ program for this step was read. It uses the segmentation file (aseg) only as lab
 | `root_spacing_mm` | 1.5 | as for the handles |
 | `inside_mm` | 0.5 | own choice: inside even a 2 mm artery |
 | `brain_weight`, `neck`, `min_gain_mm2` | 2, 2, 10 | own choice; first values tried, not tuned |
+| `thread_loop_mm`, `thread_neck` | 8, 8 | own choice, the strictest of five settings tried on two sides: of the corners it takes off 93 and 72% lie over 1 mm from the released reference surfaces, against 85 and 63% for the loosest |
 | labels outside the brain | 0, 24, 30, 62, 85 | nothing, CSF, vessels, optic chiasm in the aseg label table |
 
 ## Even triangles

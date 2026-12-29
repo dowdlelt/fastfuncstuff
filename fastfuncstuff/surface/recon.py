@@ -206,7 +206,9 @@ def start_side(side: _Side, threads: int, log: Log) -> None:
     step("first mesh", f"{len(v)} vertices, {handles} handles")
     fixed = remove_handles(v, f, inner, to_voxel, threads=threads)
     step("handles")
-    bare = remove_tubes(fixed.vertices, fixed.faces, tissue.labels, to_voxel, threads=threads)
+    bare = remove_tubes(
+        fixed.vertices, fixed.faces, tissue.labels, to_voxel, threads=threads, white=(2, 41)
+    )
     step("arteries and optic nerve", f"{len(bare.tubes)} taken off")
     v = smooth_staircase(bare.vertices, bare.faces, float(side.size.min()))
     v = smoothed_start(v, bare.faces, 3, side.beside(v, bare.faces, SUBCORTICAL + NO_PIAL))

@@ -92,3 +92,15 @@ def test_handles_are_refused():
     v, f = mesh(ring)
     with pytest.raises(ValueError, match="remove_handles"):
         remove_tubes(v, f, labels(ring), AFF)
+
+
+def test_thin_thread_of_gray_goes_but_not_a_thin_gyrus_of_white():
+    thread = np.maximum(np.hypot(Y, Z) - 1.2, np.maximum(-X, X - 32))
+    v, f = mesh(BALL, thread)
+    gray = np.where(BALL < 1, WHITE, 3)
+    assert not remove_tubes(v, f, gray, AFF).tubes
+    r = remove_tubes(v, f, gray, AFF, white=(WHITE,))
+    check_closed(r)
+    assert len(r.tubes) == 1 and np.linalg.norm(r.vertices, axis=1).max() < 17.5
+    blade = np.where(np.minimum(BALL, thread) < 1, WHITE, 3)
+    assert not remove_tubes(v, f, blade, AFF, white=(WHITE,)).tubes
