@@ -146,6 +146,7 @@ class _Samples:
         *,
         dither: float,
         seed: int,
+        empty_is_air: bool = False,
     ):
         vox = np.sqrt((subj_affine[:3, :3] ** 2).sum(axis=0))  # (vx, vy, vz)
         sk = _stride(vox, samp)
@@ -167,7 +168,9 @@ class _Samples:
         a2 = 255.0 / (hi - lo) if hi > lo else 1.0
         b2 = -a2 * lo
 
-        msk = finite & (g != 0)
+        # Zeros carry no intensity, but round a brain without its skull they say where the
+        # brain ends; there they join the darkest bin.
+        msk = finite if empty_is_air else finite & (g != 0)
         vals = g[msk]
         if dither:
             gen = torch.Generator(device="cpu").manual_seed(seed)
@@ -335,6 +338,55 @@ def _stride(vox: np.ndarray, samp: float) -> list[int]:
     return [max(1, int(math.floor(samp / float(v) + 0.5))) for v in vox]
 
 
+def small_and_surrounded(volume: Tensor, subj_affine: np.ndarray) -> bool:
+    """Whether what is not zero is small enough for a brain alone, with zeros round it.
+
+    A brain and its fluid fill 1.0 to 2.0 litres, a grown head three or more. Little of a
+    brain touches the faces of the image, which tells it from a slab with empty corners.
+    """
+    there = torch.isfinite(volume) & (volume != 0)
+    litres = float(there.sum()) * abs(float(np.linalg.det(subj_affine[:3, :3]))) / 1e6
+    if not 0 < litres < 2.3:
+        return False
+    faces = [there.select(axis, end) for axis in range(3) for end in (0, -1)]
+    return max(float(f.float().mean()) for f in faces) < 0.25
+
+
+def skull_removed(
+    volume: Tensor,
+    subj_affine: np.ndarray,
+    log_prior: Tensor,
+    tpm_affine: np.ndarray,
+    bg_low: Tensor,
+    bg_high: Tensor,
+    *,
+    dither: float = 0.0,
+) -> bool:
+    """Whether ``volume`` holds a brain alone, its skull removed and set to zero.
+
+    A child's head with empty air can be as small, and taking it for a brain puts the
+    template 20 mm off. So whatever is small enough is aligned both ways, and either sign
+    will do, by the share that then lies in the template's brain (five people, brains cut
+    out closely or with one voxel round them, whole heads shrunk to 1.5 and 2.2 litres):
+    as a head, brains 52-98% and heads 32-56%; by its outline, 94-97% and 68-90%. The first
+    fails where that alignment goes wrong, the second where much was left round the brain.
+    """
+    if not small_and_surrounded(volume, subj_affine):
+        return False
+    there = torch.nonzero(torch.isfinite(volume) & (volume != 0))
+    at = there[:: max(1, len(there) // 20000)].flip(1).to(torch.float64)
+    for brain_only, least in ((True, 0.92), (False, 0.65)):
+        world = affine_to_tpm(
+            volume, subj_affine, log_prior, tpm_affine, bg_low, bg_high,
+            dither=dither, brain_only=brain_only,
+        )  # fmt: skip
+        to_tpm = torch.as_tensor(np.linalg.inv(tpm_affine) @ world @ subj_affine).to(at)
+        prior = sample_tpm_prior(log_prior, at @ to_tpm[:3, :3].T + to_tpm[:3, 3], bg_low, bg_high)
+        if float((prior[:, :3].sum(dim=1) > 0.5).double().mean()) > least:
+            return True
+    return False
+
+
 def affine_to_tpm(
     volume: Tensor,
     subj_affine: np.ndarray,
@@ -347,10 +399,17 @@ def affine_to_tpm(
     fwhm: float = 0.0,
     regtype: str = "mni",
     dither: float = 0.0,
+    brain_only: bool = False,
     dtype: torch.dtype = torch.float32,
     verbose: bool = False,
 ) -> np.ndarray:
     """``run_affine``: SPM Segment's automatic subject→TPM affine.
+
+    ``brain_only`` is for a brain without its skull (see :func:`skull_removed`), where
+    nothing outside holds the template's size. The zeros, which SPM leaves out, count as
+    well, and the tissues after the first three (gray, white, fluid) become one: "not
+    brain" is all a zero says. On one brain the template was up to 33 mm off at the corners
+    of its box as SPM does it, 9 mm with the zeros and 2 mm with both.
 
     Headers often put the origin somewhere arbitrary, so coarse (8 mm) registrations
     start from identity — with the header origin, with the origin moved to the centre of
@@ -361,9 +420,15 @@ def affine_to_tpm(
     Returns:
         4×4 subject world → TPM world (SPM's ``Affine``; ``fit_segment``'s ``world_affine``).
     """
+    if brain_only and log_prior.shape[0] > 4:
+        rest = torch.logsumexp(log_prior[3:], dim=0, keepdim=True)
+        log_prior = torch.cat([log_prior[:3], rest])
+        bg_low, bg_high = (
+            torch.cat([b[:3], b[3:].sum(dim=0, keepdim=True)]) for b in (bg_low, bg_high)
+        )
     common = dict(log_prior=log_prior, tpm_affine=tpm_affine, bg_low=bg_low, bg_high=bg_high)
     kw = dict(regtype=regtype, dither=dither, dtype=dtype)
-    coarse = _Samples(volume, subj_affine, 8.0, dither=dither, seed=1)
+    coarse = _Samples(volume, subj_affine, 8.0, dither=dither, seed=1, empty_is_air=brain_only)
 
     # The FoV-centre and data-centroid starts only change the origin; the samples (in
     # voxels) are shared. A small/child head sitting off-centre in a large padded FoV
@@ -405,7 +470,7 @@ def affine_to_tpm(
         print(f"  affine starts: FoV-centre ll={ll1:.4f}, header-origin ll={ll2:.4f}{ll3_str}")
     aff = max(starts, key=lambda pair: pair[1] if math.isfinite(pair[1]) else float("-inf"))[0]
 
-    fine = _Samples(volume, subj_affine, samp, dither=dither, seed=1)
+    fine = _Samples(volume, subj_affine, samp, dither=dither, seed=1, empty_is_air=brain_only)
     aff, _ = register_to_tpm(
         volume, subj_affine, **common, samp=samp, fwhm=(fwhm + 1) * 16, init=aff, samples=fine, **kw
     )
