@@ -205,21 +205,37 @@ def strain_energy(j, fro2_over_j, kappa: float = KAPPA, mu: float = MU):
     return 0.5 * mu * (fro2_over_j**2 - 4.0) + 0.5 * kappa * (j * j + 1.0 / (j * j) - 2.0)
 
 
-def _strain_terms(ref_tri, def_tri, ref_area, outward_ref, outward_def):
-    """Mean strain energy and fold penalty of a deformed triangle set."""
+def _at_rest(tri, outward):
+    """What :func:`_strain_terms` needs of the reference triangles, which never change.
+
+    ``(m, over)``: the inverse of each triangle's Gram matrix as the factors of
+    ``|e1|^2, e1.e2, |e2|^2``, and one over its doubled area, signed by ``outward``.
+    """
     import torch
 
-    a = _frame2d(ref_tri)
-    b = _frame2d(def_tri)
-    f = b @ plinalg.inv(a)
-    # Signed areal ratio: orientation judged against each configuration's outward
-    # direction, since the in-plane frames always have positive determinant.
-    cr = torch.cross(ref_tri[:, 1] - ref_tri[:, 0], ref_tri[:, 2] - ref_tri[:, 0], dim=-1)
-    cd = torch.cross(def_tri[:, 1] - def_tri[:, 0], def_tri[:, 2] - def_tri[:, 0], dim=-1)
-    sign = torch.sign((cd * outward_def).sum(-1)) * torch.sign((cr * outward_ref).sum(-1))
-    j_signed = plinalg.det(f).abs() * sign
+    e1, e2 = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
+    c = torch.cross(e1, e2, dim=-1)
+    c2 = (c * c).sum(-1)
+    m = torch.stack([(e2 * e2).sum(-1), -2 * (e1 * e2).sum(-1), (e1 * e1).sum(-1)], 1)
+    return m / c2[:, None], torch.sign((c * outward).sum(-1)) / c2.sqrt()
+
+
+def _strain_terms(rest, def_tri, ref_area, outward_def):
+    """Mean strain energy and fold penalty of a deformed triangle set.
+
+    With F the deformation gradient, |F|^2 is the trace of the deformed Gram matrix times
+    the inverse of the reference one and |det F| the ratio of areas, so no frame in each
+    triangle's plane is needed.
+    """
+    import torch
+
+    m, over = rest
+    e1, e2 = def_tri[:, 1] - def_tri[:, 0], def_tri[:, 2] - def_tri[:, 0]
+    cd = torch.cross(e1, e2, dim=-1)
+    # Signed areal ratio: orientation judged against each configuration's outward direction.
+    j_signed = cd.norm(dim=-1) * over * torch.sign((cd.detach() * outward_def.detach()).sum(-1))
     j = j_signed.clamp_min(0.05)
-    fro2 = (f * f).sum((-1, -2))
+    fro2 = (torch.stack([(e1 * e1).sum(-1), (e1 * e2).sum(-1), (e2 * e2).sum(-1)], 1) * m).sum(1)
     w = strain_energy(j, (fro2 / j).clamp_min(2.0))
     wsum = ref_area.sum()
     energy = (w * ref_area).sum() / wsum
@@ -387,12 +403,13 @@ def register(
     ref_tri = ref_map[faces]
     ref_area = 0.5 * torch.cross(ref_tri[:, 1] - ref_tri[:, 0], ref_tri[:, 2] - ref_tri[:, 0],
                                  dim=-1).norm(dim=-1)  # fmt: skip
+    rest = _at_rest(ref_tri, ref_tri.mean(1))
     if strain_space == "anat":
         ref_pts = mico.sample(anat, ref_map, ml)
         ref_tri_a = ref_pts[faces]
         ref_area = 0.5 * torch.cross(ref_tri_a[:, 1] - ref_tri_a[:, 0],
                                      ref_tri_a[:, 2] - ref_tri_a[:, 0], dim=-1).norm(dim=-1)  # fmt: skip
-        outward_ref_a = _unit(ref_tri.mean(1))  # sphere orientation judges anatomy flips
+        rest_a = _at_rest(ref_tri_a, ref_tri.mean(1))  # sphere orientation judges anatomy flips
 
     for li, level in enumerate(levels):
         t_np, m_np, p_np = _prepare_level(template, moving, level, cache, device)
@@ -430,14 +447,12 @@ def register(
             data = ((resid * cw).sum(1) * w).sum() / w.sum().clamp_min(1e-6)
             if strain_space == "anat":
                 pts = mico.sample(anat, y, ml)
-                energy, fold, nflip = _strain_terms(ref_tri_a, pts[faces], ref_area,
-                                                    outward_ref_a, _unit(y[faces].mean(1)))  # fmt: skip
-                _, fold_s, nflip = _strain_terms(ref_tri, y[faces], ref_area,
-                                                 _unit(ref_tri.mean(1)), _unit(y[faces].mean(1)))  # fmt: skip
+                energy, fold, nflip = _strain_terms(rest_a, pts[faces], ref_area, y[faces].mean(1))  # fmt: skip
+                _, fold_s, nflip = _strain_terms(rest, y[faces], ref_area, y[faces].mean(1))  # fmt: skip
                 fold = fold + fold_s
             else:
-                energy, fold, nflip = _strain_terms(ref_tri, y[faces], ref_area,
-                                                    _unit(ref_tri.mean(1)), _unit(y[faces].mean(1)))  # fmt: skip
+                tri = y[faces]
+                energy, fold, nflip = _strain_terms(rest, tri, ref_area, tri.detach().mean(1))  # fmt: skip
             # Strain energies are ~1e-3 at useful distortions; scale to the data term.
             loss = data + level.strain * 10.0 * energy * (kappa + mu) / 2.0 + fold_weight * fold
             if want_terms:

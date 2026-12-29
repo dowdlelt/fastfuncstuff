@@ -85,6 +85,23 @@ def _smooth_field(level, n_blobs=12, seed=0, width=0.05):
 
 
 @pytest.mark.slow  # 27s
+def test_strain_terms_agree_with_the_distortion_and_count_flips():
+    g = torch.Generator().manual_seed(0)
+    out = torch.tensor([[0.0, 0.0, 1.0]], dtype=torch.float64).expand(500, 3)
+    ref = torch.tensor([[0.0, 0, 1], [1, 0, 1], [0, 1, 1]], dtype=torch.float64).expand(500, 3, 3)
+    ref = ref + 0.1 * torch.randn(500, 3, 3, generator=g, dtype=torch.float64)
+    new = ref + 0.1 * torch.randn(500, 3, 3, generator=g, dtype=torch.float64)
+    area = torch.ones(500, dtype=torch.float64)
+    rest = sw._at_rest(ref, out)
+    energy, fold, flips = sw._strain_terms(rest, new, area, out)
+    j, r = sw.triangle_distortion(ref, new)
+    assert energy.item() == pytest.approx(sw.strain_energy(j, r + 1 / r).mean().item(), rel=1e-9)
+    assert fold.item() == 0 and flips.item() == 0
+    new[:7] = new[:7, [0, 2, 1]]
+    _, fold, flips = sw._strain_terms(rest, new, area, out)
+    assert flips.item() == 7 and fold.item() > 0
+
+
 def test_register_recovers_a_known_smooth_warp():
     """A smooth ~5 degree warp applied to a synthetic map is found again."""
     gl = 5

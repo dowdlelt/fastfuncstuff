@@ -121,7 +121,8 @@ class Icosphere:
         return self._torch[key]
 
     def edge_normals(self, device, dtype=None):
-        """Per level, (F, 3, 3): each face's three great-circle plane normals (cached).
+        """Per level, (F, 3, 3): each face's three great-circle plane normals (cached),
+        the one opposite each corner in the corners' order.
 
         A direction is inside a face when its dot product with all three is >= 0, so
         the descent costs three dot products per candidate instead of three crosses.
@@ -137,9 +138,9 @@ class Icosphere:
                 c = v64[torch.as_tensor(f)]
                 n = torch.stack(
                     [
-                        torch.cross(c[:, 0], c[:, 1], dim=-1),
                         torch.cross(c[:, 1], c[:, 2], dim=-1),
                         torch.cross(c[:, 2], c[:, 0], dim=-1),
+                        torch.cross(c[:, 0], c[:, 1], dim=-1),
                     ],
                     1,
                 )
@@ -218,13 +219,10 @@ class Icosphere:
     def barycentric(self, points, face, level: int | None = None):
         """Radial-projection weights (N, 3) of ``points`` in ``face``; differentiable."""
         lv = self.level if level is None else level
-        v, fs = self.tensors(points.device, points.dtype)
-        tri = fs[lv][face]
-        a, b, c = v[tri[:, 0]], v[tri[:, 1]], v[tri[:, 2]]
-        w0 = _det(points, b, c)
-        w1 = _det(a, points, c)
-        w2 = _det(a, b, points)
-        w = __import__("torch").stack([w0, w1, w2], dim=1)
+        # A corner's weight is det(point, the other two corners).
+        w = torch.einsum(
+            "nd,nkd->nk", points, self.edge_normals(points.device, points.dtype)[lv][face]
+        )
         # No clamp at zero: located points are inside to rounding, and a clamp kills
         # the gradient of a point sitting exactly on a vertex -- which is every grid
         # point of an identity warp, so registration would never start moving.
@@ -270,10 +268,6 @@ class Icosphere:
             idx, w.reshape(-1).to(torch.float32), (len(pts), self.n_vertices(coarse))
         )
         return mat.coalesce()
-
-
-def _det(a, b, c):
-    return (a * __import__("torch").cross(b, c, dim=-1)).sum(-1)
 
 
 def _inside_score(p, corners):
