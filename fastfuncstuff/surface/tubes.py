@@ -26,6 +26,7 @@ import numpy as np
 from numba import njit
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
+from scipy.spatial import KDTree
 
 from fastfuncstuff.surface.handles import (
     HandleOptions,
@@ -228,7 +229,9 @@ def remove_tubes(
     kept = np.arange(len(pos))
     new = np.zeros(len(pos), bool)  # on or inside a seal
     tubes: list[Tube] = []
+    again = None  # where the round before found something
     pool = ThreadPoolExecutor(max(1, threads))  # the kernels release the GIL
+    reach = opt.max_loop_mm / 2  # as far as a loop gets from its root
     for _ in range(opt.max_rounds):
         mesh = _mesh(pos, faces)
         brain = _is_brain(pos, faces, labels, to_voxel, opt.inside_mm, not_brain)
@@ -241,6 +244,8 @@ def remove_tubes(
         drain = int(np.argmax(dist[faces].min(1)))  # the triangle deepest in brain
         near = np.nonzero(dist < 2 * opt.root_spacing_mm)[0]  # a neck may lie in brain
         roots = near[_spaced(pos[near], opt.root_spacing_mm)]
+        if again is not None:  # a cut changes nothing for loops far from it
+            roots = roots[np.isfinite(again.query(pos[roots], distance_upper_bound=reach)[0])]
 
         a, b, c = pos[faces].transpose(1, 0, 2)
         size = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
@@ -284,6 +289,8 @@ def remove_tubes(
             loops.append(loop)
         if not loops:
             break
+        worth = best[:, 0] >= opt.min_gain_mm2
+        again = KDTree(np.concatenate([pos[roots[worth]], *(pos[x] for x in loops)]))
 
         n_faces = len(faces)
         pos, faces, touched = cut_and_seal(pos, faces, loops)
