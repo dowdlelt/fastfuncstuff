@@ -128,16 +128,26 @@ def prepare(t1, folder: Path, tpm, atlas, device, log: Log, others: dict | None 
 
 
 def write_volumes(orig, tissue, folder: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
     import nibabel as nib
 
-    mri = folder / "mri"
-    nib.save(orig, mri / "orig.mgz")
     # Brightness as FreeSurfer's volumes have it, white matter at 110, for the viewers.
     even = (tissue.image * (110 / tissue.white)).astype(np.float32)
-    nib.save(nib.MGHImage(even, orig.affine), mri / "nu.mgz")
-    nib.save(nib.MGHImage(np.where(tissue.brain, even, 0), orig.affine), mri / "brainmask.mgz")
-    nib.save(nib.MGHImage(tissue.labels.astype(np.int32), orig.affine), mri / "aseg.presurf.mgz")
-    nib.save(nib.MGHImage(tissue.vessels.astype(np.uint8), orig.affine), mri / "vessels.mgz")
+    volumes = {
+        "nu": even,
+        "brainmask": np.where(tissue.brain, even, 0),
+        "aseg.presurf": tissue.labels.astype(np.int32),
+        "vessels": tissue.vessels.astype(np.uint8),
+    }
+    images = {name: nib.MGHImage(data, orig.affine) for name, data in volumes.items()}
+    images["orig"] = orig
+
+    def write(name: str) -> None:
+        nib.save(images[name], folder / "mri" / f"{name}.mgz")
+
+    with ThreadPoolExecutor(len(images)) as pool:  # nearly all of it is compression
+        list(pool.map(write, images))
     gray = 110 * tissue.gray / tissue.white
     (folder / "scripts" / "tissue.dat").write_text(f"white 110\ngray {gray:.6f}\n")
 
