@@ -106,7 +106,7 @@ TOOL_VERSIONS: dict[str, str] = {
     "ffs_util_spikehunt": "1.0.0",
     "ffs_util_surf2layers": "1.0.0",
     "ffs_util_placesurf": "4.0.0",  # 4.0.0: pial looks again, further, where it stopped short; 3.2.0: pial without -stats measures beside the white; 3.1.0: -even_along
-    "ffs_surffast": "0.3.4",  # 0.3.4: alignment 10-20% faster, labels within 0.3 points; 0.3.3: spikes cut off the starting mesh in compiled code, a few cut in another order; 0.3.2: arteries searched again only near the cuts; 0.3.1: tissue, labels and first mesh faster, same results; 0.3.0: handles found four times faster, 1-2% of them cut a little differently; 0.2.2: atlas labels carried over in one pass (same labels up to rounding); 0.2.1: segmentation a quarter faster on the CPU; 0.2.0: sound sphere layouts from any start; no collapsed or crossing triangles in the starting mesh; faster segmentation, same labels up to rounding
+    "ffs_surffast": "0.4.0",  # 0.4.0: recognises scans without a skull and aligns them by their outline; 0.3.4: alignment 10-20% faster, labels within 0.3 points; 0.3.3: spikes cut off the starting mesh in compiled code, a few cut in another order; 0.3.2: arteries searched again only near the cuts; 0.3.1: tissue, labels and first mesh faster, same results; 0.3.0: handles found four times faster, 1-2% of them cut a little differently; 0.2.2: atlas labels carried over in one pass (same labels up to rounding); 0.2.1: segmentation a quarter faster on the CPU; 0.2.0: sound sphere layouts from any start; no collapsed or crossing triangles in the starting mesh; faster segmentation, same labels up to rounding
     "ffs_util_surfmask": "1.0.0",
     "ffs_util_surf2vox": "1.0.0",
     "ffs_util_surfplot": "1.0.0",

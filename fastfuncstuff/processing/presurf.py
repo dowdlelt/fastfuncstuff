@@ -181,6 +181,7 @@ def segment_image(
     bg_high: Tensor,
     *,
     affreg: str = "mni",
+    brain_only: bool = False,
     dither: float = 0.0,
     mrf: float = 1.0,
     cleanup: int = 1,
@@ -210,6 +211,7 @@ def segment_image(
             fwhm=float(fit_kwargs.get("fwhm", 0.0)),
             regtype=affreg,
             dither=dither,
+            brain_only=brain_only,
             verbose=verbose,
         )
     fit = fit_segment(

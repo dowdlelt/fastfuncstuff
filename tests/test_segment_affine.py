@@ -8,10 +8,12 @@ import numpy as np
 import torch
 
 from fastfuncstuff.processing.segment_affine import (
+    _Samples,
     affine_to_params,
     affine_to_tpm,
     params_to_affine,
     register_to_tpm,
+    skull_removed,
 )
 
 CPU = torch.device("cpu")
@@ -127,3 +129,33 @@ def test_affine_to_tpm_recovers_off_centre_head_in_zero_padded_fov():
 
     est = affine_to_tpm(img, subj_aff, log_prior, tpm_aff, bg_lo, bg_hi, samp=3.0, regtype="rigid")
     assert abs(est[2, 3] - true[2, 3]) < 5.0, f"z translation {est[2, 3]:.1f} vs {true[2, 3]:.1f}"
+
+
+def _brain_in_a_head():
+    """A 1.4 l ball of brain in a 4 l ball of head, 3 mm voxels, on a 65-voxel cube."""
+    n = 65
+    ax = torch.arange(n, dtype=torch.float64) - n // 2
+    zz, yy, xx = torch.meshgrid(ax, ax, ax, indexing="ij")
+    r = torch.sqrt(xx**2 + yy**2 + zz**2) * 3.0
+    affine = np.diag([3.0, 3.0, 3.0, 1.0])
+    return (r < 69.4).double() * 100, (r < 98.5).double() * 50, affine
+
+
+def test_skull_removed_knows_a_brain_from_a_head_and_from_a_slab():
+    brain, head, affine = _brain_in_a_head()
+    assert skull_removed(brain, affine)
+    assert not skull_removed(torch.maximum(brain, head), affine)
+    assert not skull_removed(torch.zeros_like(brain), affine)
+    # A slab of a head fills little, but its cut faces are full of tissue.
+    slab = torch.maximum(brain, head)[28:38]
+    assert 0 < float((slab != 0).sum()) * 27e-6 < 2.3
+    assert not skull_removed(slab, affine)
+
+
+def test_empty_voxels_count_only_when_asked():
+    brain, _, affine = _brain_in_a_head()
+    kw = dict(dither=0.0, seed=1)
+    without = _Samples(brain, affine, 9.0, **kw)
+    counted = _Samples(brain, affine, 9.0, empty_is_air=True, **kw)
+    assert counted.coords.shape[0] == brain[::3, ::3, ::3].numel()
+    assert without.coords.shape[0] == int((brain[::3, ::3, ::3] != 0).sum())

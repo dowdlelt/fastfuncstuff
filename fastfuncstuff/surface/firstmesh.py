@@ -57,6 +57,7 @@ def segment_t1(
 
     from fastfuncstuff.processing.presurf import segment_image
     from fastfuncstuff.processing.segment import cast_labels_to_input, load_tpm
+    from fastfuncstuff.processing.segment_affine import skull_removed
     from fastfuncstuff.utils import linalg_device
 
     device = linalg_device(device)  # float64 throughout, which Metal does not have
@@ -71,6 +72,7 @@ def segment_t1(
     fit, out = segment_image(
         vol, aff, prior, tpm_affine, low, high,
         biasfwhm=45.0, biasreg=1e-3, dither=dither, device=device, verbose=verbose,
+        brain_only=skull_removed(vol, np.asarray(affine)),
     )  # fmt: skip
     tissue = out["posteriors"][:3].cpu().numpy().transpose(0, 3, 2, 1)
     image = out["corrected"].cpu().numpy().transpose(2, 1, 0).astype(np.float32)
