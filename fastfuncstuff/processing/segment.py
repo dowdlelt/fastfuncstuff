@@ -2646,6 +2646,16 @@ def fit_segment(
     }
 
 
+def bias_field(fit: dict, shape: tuple[int, int, int]) -> Tensor:
+    """The fitted field, which times the image evens it: float64, ``(n_chan, *shape)``."""
+    coef = fit["coef"].to(torch.float64)
+    x, y, z = (
+        dct_basis(torch.arange(n, dtype=torch.float64, device=coef.device) + 1.0, n, k)
+        for n, k in zip(shape[::-1], fit["bias_shape"], strict=True)
+    )
+    return eval_log_bias_lattice(coef, x, y, z).exp_()
+
+
 def box_in_input(
     inside: Tensor, fit: dict, shape: tuple[int, int, int], margin_mm: float = 5.0
 ) -> tuple[slice, slice, slice]:
