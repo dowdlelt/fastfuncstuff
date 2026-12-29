@@ -44,7 +44,7 @@ program for this step was read. It uses the segmentation file (aseg) only as lab
 | `root_spacing_mm` | 1.5 | as for the handles |
 | `inside_mm` | 0.5 | own choice: inside even a 2 mm artery |
 | `brain_weight`, `neck`, `min_gain_mm2` | 2, 2, 10 | own choice; first values tried, not tuned |
-| `thread_loop_mm`, `thread_neck` | 8, 8 | own choice, the strictest of five settings tried on two sides: of the corners it takes off 93 and 72% lie over 1 mm from the released reference surfaces, against 85 and 63% for the loosest |
+| `thread_loop_mm`, `thread_neck` | 8, 64 | `thread_neck` chosen from 8, 16, 32 and 64 on eight sides of four people against the released reference surfaces: at 8 a low-contrast scan lost 217 and 308 mm2 of white the reference has, at 64 none, and one side of another 14, while 85% of the false white on the worst side still went |
 | labels outside the brain | 0, 24, 30, 62, 85 | nothing, CSF, vessels, optic chiasm in the aseg label table |
 
 ## Even triangles

@@ -59,7 +59,7 @@ class TubeOptions:
     min_gain_mm2: float = 10.0  #: smaller stubs stay
     max_rounds: int = 10
     thread_loop_mm: float = 8.0  #: longest loop round a thread that the labels call gray
-    thread_neck: float = 8.0  #: ``neck`` for such a thread
+    thread_neck: float = 64.0  #: ``neck`` for such a thread
 
 
 @dataclass
@@ -125,9 +125,13 @@ def _flows(faces, face_edges, edge_faces, edges, area, drain):
 
 
 @njit(cache=True, nogil=True)
-def _best_loops(roots, ptr, nbr, eid, edges, length, flow, max_len, brain_weight, neck, out):
-    """For each root the loop with the largest gain: (gain, edge) into ``out``."""
+def _best_loops(roots, ptr, nbr, eid, edges, length, flow, total, max_len, brain_weight, neck, out):
+    """For each root the loop with the largest gain: (gain, edge) into ``out``.
+
+    What it takes off is the smaller side, as the drain itself may sit behind a neck.
+    """
     n = len(ptr) - 1
+    whole = total[0] + total[1]
     dist = np.full(n, np.inf)
     done = np.zeros(n, np.bool_)
     parent = np.full(n, -1)
@@ -153,6 +157,8 @@ def _best_loops(roots, ptr, nbr, eid, edges, length, flow, max_len, brain_weight
                         a1 = pot[v, 1] + sign * flow[e, 1] - pot[u, 1]
                         if a0 + a1 < 0:
                             a0, a1 = -a0, -a1
+                        if a0 + a1 > whole / 2:
+                            a0, a1 = total[0] - a0, total[1] - a1
                         gain = a0 - brain_weight * a1 - disk * (nd + dist[u]) ** 2
                         if gain > out[r, 0]:
                             out[r, 0] = gain
@@ -251,8 +257,8 @@ def remove_tubes(
         n = len(pos)
         dist, parent, via = np.empty(n), np.empty(n, np.int64), np.empty(n, np.int64)
         _dijkstra(*mesh.csr, mesh.length, at, np.inf, dist, parent, via)
-        drain = int(np.argmax(dist[faces].min(1)))  # the triangle deepest in brain
         near = np.nonzero(dist < 2 * opt.root_spacing_mm)[0]  # a neck may lie in brain
+        drain = int(np.argmax(dist[faces].min(1)))  # the triangle deepest in brain
         kinds = [] if brain.all() else [(near, brain, opt.max_loop_mm, opt.neck)]
         if solid.any():
             kinds.append((np.arange(n), solid, opt.thread_loop_mm, opt.thread_neck))
@@ -271,7 +277,14 @@ def remove_tubes(
             best = np.empty((len(roots), 2))
 
             def weigh(
-                part, roots=roots, flow=flow, best=best, longest=longest, neck=neck, mesh=mesh
+                part,
+                roots=roots,
+                flow=flow,
+                total=area.sum(0),
+                best=best,
+                longest=longest,
+                neck=neck,
+                mesh=mesh,
             ):
                 if len(part):
                     at = slice(part[0], part[-1] + 1)
@@ -281,6 +294,7 @@ def remove_tubes(
                         mesh.tab.edges,
                         mesh.length,
                         flow,
+                        total,
                         longest,
                         opt.brain_weight,
                         neck,
@@ -304,6 +318,9 @@ def remove_tubes(
             if len(loop) < 3 or used[loop].any():
                 continue
             behind = _behind(*mesh.csr[:2], loop, faces[drain, 0])
+            if 2 * behind.sum() > n:
+                behind = ~behind
+                behind[loop] = False
             if used[behind].any():  # it holds a smaller piece that was worth more
                 continue
             used[behind] = used[loop] = True
@@ -323,7 +340,7 @@ def remove_tubes(
             ),
             directed=False,
         )[1]
-        main = piece[faces[drain, 0]]
+        main = np.bincount(piece).argmax()
         for loop, seal in zip(loops, touched, strict=True):
             side = piece[seal]
             off = side[side != main][0]

@@ -94,13 +94,27 @@ def test_handles_are_refused():
         remove_tubes(v, f, labels(ring), AFF)
 
 
-def test_thin_thread_of_gray_goes_but_not_a_thin_gyrus_of_white():
-    thread = np.maximum(np.hypot(Y, Z) - 1.2, np.maximum(-X, X - 32))
-    v, f = mesh(BALL, thread)
+THREAD = np.minimum(
+    np.maximum(np.hypot(Y, Z) - 1.2, np.maximum(-X, X - 30)),
+    np.sqrt((X - 30) ** 2 + Y**2 + Z**2) - 6,
+)
+
+
+def test_thread_of_gray_goes_but_not_one_of_white():
+    v, f = mesh(BALL, THREAD)
     gray = np.where(BALL < 1, WHITE, 3)
     assert not remove_tubes(v, f, gray, AFF).tubes
     r = remove_tubes(v, f, gray, AFF, white=(WHITE,))
     check_closed(r)
     assert len(r.tubes) == 1 and np.linalg.norm(r.vertices, axis=1).max() < 17.5
-    blade = np.where(np.minimum(BALL, thread) < 1, WHITE, 3)
-    assert not remove_tubes(v, f, blade, AFF, white=(WHITE,)).tubes
+    white = np.where(np.minimum(BALL, THREAD) < 1, WHITE, 3)
+    assert not remove_tubes(v, f, white, AFF, white=(WHITE,)).tubes
+
+
+def test_the_brain_stays_when_the_place_deepest_in_it_is_on_the_thread():
+    v, f = mesh(BALL, THREAD)
+    seg = np.where(BALL < 1, WHITE, 3)
+    seg[X < -5] = CSF  # the thread's end is the farthest from it
+    r = remove_tubes(v, f, seg, AFF, white=(WHITE,))
+    check_closed(r)
+    assert len(r.tubes) == 1 and r.vertices[:, 0].min() < -13 and r.vertices[:, 0].max() < 17.5
