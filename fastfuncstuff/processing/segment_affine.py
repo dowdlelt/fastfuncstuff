@@ -365,22 +365,26 @@ def skull_removed(
     """Whether ``volume`` holds a brain alone, its skull removed and set to zero.
 
     A child's head with empty air can be as small, and taking it for a brain puts the
-    template 20 mm off. So whatever is small enough is aligned as a head first: of a brain
-    alone 77-93% then lies in the template's brain (64% and more with 7 voxels left round
-    it), of whole heads shrunk to 1.5 and 2.2 litres 33-56%.
+    template 20 mm off. So whatever is small enough is aligned both ways, and either sign
+    will do, by the share that then lies in the template's brain (five people, brains cut
+    out closely or with one voxel round them, whole heads shrunk to 1.5 and 2.2 litres):
+    as a head, brains 52-98% and heads 32-56%; by its outline, 94-97% and 68-90%. The first
+    fails where that alignment goes wrong, the second where much was left round the brain.
     """
     if not small_and_surrounded(volume, subj_affine):
         return False
-    world = affine_to_tpm(
-        volume, subj_affine, log_prior, tpm_affine, bg_low, bg_high, dither=dither
-    )
-    to_tpm = torch.as_tensor(
-        np.linalg.inv(tpm_affine) @ world @ subj_affine, dtype=torch.float64, device=volume.device
-    )
     there = torch.nonzero(torch.isfinite(volume) & (volume != 0))
     at = there[:: max(1, len(there) // 20000)].flip(1).to(torch.float64)
-    prior = sample_tpm_prior(log_prior, at @ to_tpm[:3, :3].T + to_tpm[:3, 3], bg_low, bg_high)
-    return float((prior[:, :3].sum(dim=1) > 0.5).double().mean()) > 0.65
+    for brain_only, least in ((True, 0.92), (False, 0.65)):
+        world = affine_to_tpm(
+            volume, subj_affine, log_prior, tpm_affine, bg_low, bg_high,
+            dither=dither, brain_only=brain_only,
+        )  # fmt: skip
+        to_tpm = torch.as_tensor(np.linalg.inv(tpm_affine) @ world @ subj_affine).to(at)
+        prior = sample_tpm_prior(log_prior, at @ to_tpm[:3, :3].T + to_tpm[:3, 3], bg_low, bg_high)
+        if float((prior[:, :3].sum(dim=1) > 0.5).double().mean()) > least:
+            return True
+    return False
 
 
 def affine_to_tpm(
