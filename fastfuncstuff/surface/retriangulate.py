@@ -269,6 +269,78 @@ def _tables(faces, n_cap):
     return vf, count, True
 
 
+@njit(cache=True)
+def _pocket(faces, vf, count, start, ring, seen, stamp, found):
+    """Triangles reached from ``start`` without crossing the ring, into ``found``; 0: too many."""
+    found[0], n, at = start, 1, 0
+    seen[start] = stamp
+    while at < n:
+        f = found[at]
+        at += 1
+        for k in range(3):
+            a, b = faces[f, k], faces[f, (k + 1) % 3]
+            on_a = a == ring[0] or a == ring[1] or a == ring[2]
+            if on_a and (b == ring[0] or b == ring[1] or b == ring[2]):
+                continue
+            for i in range(count[a]):
+                g = vf[a, i]
+                if seen[g] == stamp:
+                    continue
+                if faces[g, 0] == b or faces[g, 1] == b or faces[g, 2] == b:
+                    if n == len(found):
+                        return 0
+                    seen[g] = stamp
+                    found[n] = g
+                    n += 1
+    return n
+
+
+@njit(cache=True)
+def _cut_pockets(pos, faces, vf, count, shortest, largest):
+    seen = np.zeros(len(faces), np.int64)
+    one, two = np.empty(largest, np.int64), np.empty(largest, np.int64)
+    ring = np.empty(3, np.int64)
+    stamp = 0
+    for f in range(len(faces)):
+        for k in range(3):
+            if faces[f, 0] < 0:
+                break
+            a, b = faces[f, k], faces[f, (k + 1) % 3]
+            if a > b or _length2(pos, a, b) >= shortest * shortest:
+                continue
+            left, right, c, d = _sides(faces, vf, count, a, b)
+            ring[0], ring[1] = a, b
+            cut = False
+            for i in range(count[a]):
+                for j in range(3):
+                    x = faces[vf[a, i], j]
+                    if x in (a, b, c, d) or not _joined(faces, vf, count, b, x):
+                        continue
+                    ring[2] = x
+                    n1 = _pocket(faces, vf, count, left, ring, seen, stamp + 1, one)
+                    n2 = _pocket(faces, vf, count, right, ring, seen, stamp + 2, two)
+                    stamp += 2
+                    if n1 == 0 and n2 == 0:
+                        continue
+                    on_left = n2 == 0 or 0 < n1 <= n2
+                    gone, n, old = (one, n1, left) if on_left else (two, n2, right)
+                    for g in gone[:n]:
+                        for y in range(3):
+                            _drop(vf, count, faces[g, y], g)
+                        faces[g, 0] = faces[g, 1] = faces[g, 2] = -1
+                    # The new triangle runs along a-b as the one it replaces.
+                    faces[old, 0], faces[old, 1] = (a, b) if on_left else (b, a)
+                    faces[old, 2] = x
+                    for y in range(3):
+                        _add(vf, count, faces[old, y], old)
+                    cut = True
+                    break
+                if cut:
+                    break
+            if cut:
+                break
+
+
 def _cut_bubbles(pos, faces, shortest: float, largest: int = 60) -> np.ndarray:
     """``faces`` without the tiny pockets that hang on a ring of three edges.
 
@@ -276,67 +348,11 @@ def _cut_bubbles(pos, faces, shortest: float, largest: int = 60) -> np.ndarray:
     short edges stayed for good and drew together until triangles had no area. The side with
     at most ``largest`` triangles goes and one triangle closes the ring.
     """
+    vf, count, fits = _tables(faces, len(pos))
+    if not fits:
+        raise ValueError(f"a vertex has more than {_CAP} triangles")
     faces = np.array(faces)
-    e = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
-    e = e[e[:, 0] < e[:, 1]]  # a closed mesh has every edge once in each direction
-    short = e[np.linalg.norm(pos[e[:, 0]] - pos[e[:, 1]], axis=1) < shortest]
-    if not len(short):
-        return faces
-    order = np.argsort(faces.ravel(), kind="stable")
-    first = np.searchsorted(faces.ravel()[order], np.arange(len(pos) + 1))
-    at: dict[int, list[int]] = {}
-
-    def around(v):
-        if v not in at:
-            at[v] = [int(i) for i in order[first[v] : first[v + 1]] // 3]
-        return [i for i in at[v] if faces[i, 0] >= 0]
-
-    def across(i, ring):
-        """The triangles beside i, not over an edge of the ring."""
-        corners = [int(x) for x in faces[i]]
-        for k in range(3):
-            a, b = corners[k], corners[(k + 1) % 3]
-            if a in ring and b in ring:
-                continue
-            for j in around(a):
-                if j != i and b in faces[j]:
-                    yield j
-
-    def pocket(start, ring):
-        """Every triangle reached from ``start``, or None if they are too many."""
-        seen, todo = {start}, [start]
-        while todo:
-            for j in across(todo.pop(), ring):
-                if j not in seen:
-                    seen.add(j)
-                    todo.append(j)
-            if len(seen) > largest:
-                return None
-        return seen
-
-    for a, b in short.tolist():
-        beside = [i for i in around(a) if b in faces[i]]
-        if len(beside) != 2:
-            continue
-        tips = {int(x) for i in beside for x in faces[i]} - {a, b}
-        near = {int(x) for i in around(a) for x in faces[i]}
-        for c in near & {int(x) for i in around(b) for x in faces[i]} - {a, b} - tips:
-            ring = (a, b, c)
-            sides = [p for p in (pocket(i, ring) for i in beside) if p]
-            if not sides:
-                continue
-            gone = min(sides, key=len)
-            # The new triangle runs along a-b as the one it replaces.
-            old = next(i for i in beside if i in gone)
-            k = [int(x) for x in faces[old]].index(a)
-            new = (a, b, c) if faces[old, (k + 1) % 3] == b else (b, a, c)
-            faces[list(gone)] = -1
-            faces[old] = new
-            for v in ring:
-                around(v)
-                if old not in at[v]:
-                    at[v].append(old)
-            break
+    _cut_pockets(pos, faces, vf, count, shortest, largest)
     return faces[faces[:, 0] >= 0]
 
 
