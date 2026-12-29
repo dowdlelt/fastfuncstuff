@@ -81,7 +81,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     look.add_argument("-movie", nargs="?", const="", metavar="FILE",
                       help="Write a movie of the surfaces being made (.mp4, or a small .gif where "
                       "there is no ffmpeg). Default: qc/SUBJECT.movie.mp4 in the subject's "
-                      "folder. Takes about a minute more.")  # fmt: skip
+                      "folder. Takes about one to one and a half minutes more.")  # fmt: skip
     p.add_argument("-quiet", action="store_true", help="Write the log file only.")
     add_device_arg(p)
     args = p.parse_args(argv)
