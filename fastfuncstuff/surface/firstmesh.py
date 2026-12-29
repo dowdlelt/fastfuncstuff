@@ -8,6 +8,7 @@ of the insula and the occipital lobe, where the prior says gray.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -129,9 +130,32 @@ def measure_tissue(image: np.ndarray, tissue: np.ndarray, labels: np.ndarray, vo
         raise ValueError("white matter is no brighter than gray; is this T1-weighted?")
     brain = tissue.sum(0) > 0.3
     level = np.where(brain, (image - gray) / (white - gray), 0)
-    labels = whole_ventricles(level, labels, brain, voxel_mm)
-    labels = gray_by_brightness(level, labels, brain, voxel_mm)
-    return Tissue(image, brain, labels, white, gray, arteries(level, tissue[1], voxel_mm))
+    with ThreadPoolExecutor(1) as pool:
+        vessels = pool.submit(arteries, level, tissue[1], voxel_mm)
+        labels = whole_ventricles(level, labels, brain, voxel_mm)
+        labels = gray_by_brightness(level, labels, brain, voxel_mm)
+        return Tissue(image, brain, labels, white, gray, vessels.result())
+
+
+def _box(mask: np.ndarray, voxel_mm, margin_mm: float) -> tuple[slice, ...]:
+    """The part of the volume within ``margin_mm`` of ``mask``, as slices."""
+    box = []
+    for axis, (n, size) in enumerate(zip(mask.shape, voxel_mm, strict=True)):
+        on = np.nonzero(mask.any(tuple(a for a in range(3) if a != axis)))[0]
+        if not len(on):
+            return (slice(0, 0),) * 3
+        margin = int(np.ceil(margin_mm / size)) + 1
+        box.append(slice(max(int(on[0]) - margin, 0), min(int(on[-1]) + margin + 1, n)))
+    return tuple(box)
+
+
+def _depth_near(mask: np.ndarray, voxel_mm, reach_mm: float) -> np.ndarray:
+    """Distance to ``mask`` in mm where it is under ``reach_mm`` or so, elsewhere infinite."""
+    far = np.full(mask.shape, np.inf)
+    box = _box(mask, voxel_mm, reach_mm)
+    if box[0].stop:
+        far[box] = ndi.distance_transform_edt(~mask[box], sampling=voxel_mm)
+    return far
 
 
 def arteries(level: np.ndarray, white_share: np.ndarray, voxel_mm, reach_mm=1.5) -> np.ndarray:
@@ -148,8 +172,7 @@ def arteries(level: np.ndarray, white_share: np.ndarray, voxel_mm, reach_mm=1.5)
     volume = np.bincount(pieces.ravel()) * float(np.prod(voxel_mm))
     volume[0] = 0
     bright = (volume > 5)[pieces]  # mm3; smaller specks are noise
-    near = ndi.distance_transform_edt(~bright, sampling=voxel_mm) <= reach_mm
-    return near & (white_share < 0.5)
+    return (_depth_near(bright, voxel_mm, reach_mm) <= reach_mm) & (white_share < 0.5)
 
 
 def whole_ventricles(
@@ -169,22 +192,27 @@ def whole_ventricles(
     def around(x):
         return ndi.gaussian_filter(x.astype(np.float32), 3 / size)
 
-    enclosed = around((level > 0.5) | deep) > 0.65 * around(~dark | deep)
+    with ThreadPoolExecutor(2) as pool:  # scipy's filters release the GIL
+        bright, all_but_dark = pool.map(around, ((level > 0.5) | deep, ~dark | deep))
+    enclosed = bright > 0.65 * all_but_dark
     barred = np.isin(labels, (0, *NOT_CEREBRUM, THIRD_VENTRICLE))
     seed = known & dark
     grown = ndi.binary_propagation(seed, mask=seed | (dark & enclosed & brain & ~barred))
     # The rim, half fluid, unless it is called cortex or deep gray matter.
     rim = np.isin(labels, (*WHITE_LABEL.values(), *CHOROID)) & (level < 0.5)
     grown |= ndi.binary_dilation(grown) & rim
+    out = labels.copy()
+    new = grown & ~known
     # Fluid and callosum have no side of their own: that of the nearest label that has.
-    left, right = (np.isin(labels, SIDES[h]) for h in ("lh", "rh"))
+    box = _box(new, voxel_mm, 15)
+    if not new.any():
+        return out
+    left, right = (np.isin(labels[box], SIDES[h]) for h in ("lh", "rh"))
     nearest = ndi.distance_transform_edt(
         ~(left | right), sampling=voxel_mm, return_distances=False, return_indices=True
     )
-    left = left[tuple(nearest)]
-    out = labels.copy()
-    new = grown & ~known
-    out[new & left], out[new & ~left] = VENTRICLES[0], VENTRICLES[2]
+    left, new, inside = left[tuple(nearest)], new[box], out[box]
+    inside[new & left], inside[new & ~left] = VENTRICLES[0], VENTRICLES[2]
     return out
 
 
@@ -197,7 +225,7 @@ def gray_by_brightness(
     those cut the cortex label into pieces.
     """
     deep = np.isin(labels, (*FILLED["lh"], *FILLED["rh"], CALLOSUM[0], THIRD_VENTRICLE))
-    away = ndi.distance_transform_edt(~deep, sampling=voxel_mm) > near_mm
+    away = _depth_near(deep, voxel_mm, near_mm) > near_mm
     out = labels.copy()
     for hemi, white in WHITE_LABEL.items():
         out[(labels == white) & (level < 0.5) & brain & away] = CORTEX_LABEL[hemi]
@@ -255,8 +283,11 @@ def white_solid(
     inside = (WHITE_LABEL[hemi], *FILLED[hemi])
     outside = (side & ~np.isin(lab, inside) & ~middle) | (~side & ~middle)
     fill = np.isin(lab, (*FILLED[hemi], CALLOSUM[0]))
-    near = ndi.distance_transform_edt(~fill, sampling=voxel_mm) < near_mm
-    fill |= near & (ndi.distance_transform_edt(~outside, sampling=voxel_mm) > deep_mm)
+    near = _depth_near(fill, voxel_mm, near_mm) < near_mm
+    box = _box(near, voxel_mm, deep_mm)
+    fill[box] |= near[box] & (
+        ndi.distance_transform_edt(~outside[box], sampling=voxel_mm) > deep_mm
+    )
     amygdala = lab == AMYGDALA[hemi]
     if amygdala.any():
         front = np.nonzero(amygdala.any((0, 1)))[0].max() - amygdala_mm / voxel_mm[2]

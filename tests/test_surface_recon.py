@@ -226,3 +226,19 @@ def test_whole_numbers_stored_as_floating_point_are_found_out():
         assert step_between(stored) == pytest.approx(scale, rel=1e-4)
     assert step_between(rng.normal(800, 200, 20000).astype(np.float32)) == 0
     assert step_between(np.ones(10)) == 0
+
+
+def test_distances_in_a_box_are_those_of_the_whole_volume():
+    from scipy import ndimage as ndi
+
+    from fastfuncstuff.surface.firstmesh import _depth_near
+
+    size = (0.7, 1.0, 1.3)
+    mask = np.zeros((40, 36, 30), bool)
+    mask[20:23, 1:5, 14] = mask[30, 20, 29] = True  # one near a face, one on it
+    whole = ndi.distance_transform_edt(~mask, sampling=size)
+    near = _depth_near(mask, size, 4.0)
+    np.testing.assert_allclose(near[whole <= 4], whole[whole <= 4])
+    assert (near[whole > 4] > 4).all()
+    # Without anything to measure to, scipy measures to a point outside the volume.
+    assert np.isinf(_depth_near(np.zeros((5, 5, 5), bool), size, 4.0)).all()
