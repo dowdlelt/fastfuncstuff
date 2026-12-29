@@ -135,6 +135,29 @@ def test_register_recovers_a_known_smooth_warp():
     assert res.history[-1]["flipped"] == 0
 
 
+def test_register_gives_the_same_warp_whatever_the_threads():
+    """Torch's threads add gradients up in the order they arrive, and the fit makes much of
+    the rounding: two runs of one command once gave regions of different size."""
+    gl = 6
+    t = _smooth_field(gl, n_blobs=100, width=0.01)[:, None]
+    m = _smooth_field(gl, n_blobs=100, width=0.01, seed=1)[:, None]
+    tmpl = sw.TemplateData(names=["a"], mean=t, grid_level=gl)
+    mov = sw.MovingData(names=["a"], data=m, grid_level=gl)
+    levels = (sw.Level(control=4, fwhm=4.0, iters=6, strain=0.01),)
+    before = torch.get_num_threads()
+    warps = []
+    try:
+        for threads in (4, 4, 3):  # the subject here is the threads, so not the usual one
+            torch.set_num_threads(threads)
+            res = sw.register(tmpl, mov, levels, device=CPU, verbose=False)
+            warps.append(res.forward)
+    finally:
+        torch.set_num_threads(before)
+    np.testing.assert_array_equal(warps[0], warps[1])
+    np.testing.assert_array_equal(warps[0], warps[2])
+    assert not torch.are_deterministic_algorithms_enabled()  # the caller's setting is back
+
+
 _ATLAS = os.path.expandvars(
     "$FREESURFER_HOME/average/lh.folding.atlas.acfb40.noaparc.i12.2016-08-02.tif"
 )

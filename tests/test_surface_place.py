@@ -27,6 +27,7 @@ from fastfuncstuff.surface.place import (
     WHITE,
     BorderStats,
     Round,
+    _Mesh,
     average_with_neighbours,
     even_white,
     held_near_subcortex,
@@ -601,3 +602,25 @@ def test_topology_is_kept_only_for_the_same_faces():
     assert topology_of(f).n_vertices == 4
     f[1] = [1, 2, 3]  # changed in place by its owner
     assert (topology_of(f).faces == f).all()
+
+
+def test_normals_sum_every_triangle_of_a_vertex_and_none_of_a_loose_one():
+    v, f = _sphere(10.0, 3)
+    v = np.random.default_rng(0).normal(0, 0.1, v.shape) + v
+    loose = np.vstack([v, [[0.0, 0.0, 0.0]]])
+    mesh = _Mesh(f, len(loose), torch.device("cpu"))
+    n = mesh.normals(torch.as_tensor(loose, dtype=torch.float32)).numpy()
+    np.testing.assert_allclose(n[:-1], vertex_normals(v, MeshTopology.from_faces(f)), atol=1e-5)
+    np.testing.assert_array_equal(n[-1], 0)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_normals_are_the_same_every_time_on_a_gpu():
+    """Adding triangles to their corners from many threads made every run's white its own."""
+    v, f = _sphere(10.0, 6)
+    device = torch.device("cuda")
+    x = torch.as_tensor(v, dtype=torch.float32, device=device)
+    mesh = _Mesh(f, len(v), device)
+    first = mesh.normals(x)
+    assert all(torch.equal(first, mesh.normals(x)) for _ in range(20))

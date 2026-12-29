@@ -301,6 +301,15 @@ class _Mesh:
         self.faces = torch.as_tensor(np.asarray(faces, np.int64), device=device)
         self.n = n
         self.ring, self.ring_w = self._pad(adj, None, device)
+        # Each vertex's triangles. Adding every triangle to its corners instead sums in
+        # whatever order a GPU's threads arrive, and no two runs gave the same surface.
+        corner = np.asarray(faces, np.int64).ravel()
+        order = np.argsort(corner, kind="stable")
+        count = np.bincount(corner, minlength=n)
+        at = np.full((n, max(int(count.max()), 1)), len(faces), np.int64)
+        slot = np.arange(len(corner)) - np.repeat(np.cumsum(count) - count, count)
+        at[corner[order], slot] = order // 3
+        self.fans = torch.as_tensor(at, device=device)  # the number past the last: no triangle
         self.patch, self.patch_w = self._pad(two, second, device)
         # On the CPU one plain loop is several times faster than gathering whole tables.
         self.loops = device.type == "cpu"
@@ -335,9 +344,7 @@ class _Mesh:
     def normals(self, x: Tensor) -> Tensor:
         a, b, c = x[self.faces].unbind(1)
         fn = torch.linalg.cross(b - a, c - a)
-        n = torch.zeros_like(x)
-        for k in range(3):
-            n.index_add_(0, self.faces[:, k], fn)
+        n = torch.cat([fn, torch.zeros_like(fn[:1])])[self.fans].sum(1)
         return n / n.norm(dim=1, keepdim=True).clamp_min(1e-12)
 
     def bend(self, x: Tensor, n: Tensor) -> Tensor:

@@ -344,7 +344,11 @@ def finish_side(side: _Side, device, fsaverage: Path | None, log: Log, mend: boo
     ):
         nfs.write_morph_data(side.path(name), np.asarray(values, np.float32), len(f))
     step("inflated and maps")
-    sphere = to_sphere(white, f)
+    # From the starting mesh, not the white: that is the same to the last bit in every run on
+    # one device, and often between devices. Which vertex goes first when the mesh is thinned
+    # hangs on the last bit, and another order gives another layout: 1e-5 mm on the white
+    # moved the border of regions by 1 mm, and one small region's area by 24%.
+    sphere = to_sphere(nfs.read_geometry(side.path("orig"))[0], f)
     side.save("sphere", sphere.vertices, f)
     step("sphere", f"{sphere.folded} folded triangles")
     if fsaverage is not None:

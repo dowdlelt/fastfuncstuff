@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from fastfuncstuff import policy_linalg as plinalg
-from fastfuncstuff.utils import cpu_if_mps
+from fastfuncstuff.utils import cpu_if_mps, deterministic_scatter
 
 from .icosphere import Icosphere, icosphere, mean_spacing_mm
 
@@ -326,7 +326,20 @@ def _channel_weights(names: list[str], level: Level, base: dict[str, float]) -> 
 
 
 # -- registration ------------------------------------------------------------------
-def register(
+def register(template: TemplateData, moving: MovingData, *args, device=None, **kwargs):
+    """:func:`_register`, with the same sums in every run.
+
+    The fit makes much of little: from the rounding of sums added up in another order, two
+    runs on the CPU ended 0.3 mm apart in a tenth of cortex.
+    """
+    import torch
+
+    device = torch.device("cpu") if device is None else device
+    with deterministic_scatter():
+        return _register(template, moving, *args, device=device, **kwargs)
+
+
+def _register(
     template: TemplateData,
     moving: MovingData,
     levels=DEFAULT_LEVELS,
