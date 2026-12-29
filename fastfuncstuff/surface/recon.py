@@ -305,6 +305,7 @@ def finish_side(
     from fastfuncstuff.io.freesurfer import write_label
     from fastfuncstuff.surface.agreement import gray_volume, surface_faults, thickness
     from fastfuncstuff.surface.cortex import CORTEX, cortex_vertices
+    from fastfuncstuff.surface.firstmesh import WHITE_LABEL
     from fastfuncstuff.surface.folding import inflate, mean_curvature
     from fastfuncstuff.surface.mesh import vertex_areas
     from fastfuncstuff.surface.place import (
@@ -331,7 +332,9 @@ def finish_side(
     white = place_surface(v, f, image, tkr, stats, WHITE, near, device, watch=watch)
     white = smoothed_start(white, f, 3, side.beside(white, f, deep))
     side.save("white", white, f)
-    cortex = cortex_vertices(white, f, side.tissue.labels, tkr, CORTEX[hemi])
+    # The label of this side's own white matter outside its surface is a mistake of one of them.
+    silent = 0, WHITE_LABEL[hemi]
+    cortex = cortex_vertices(white, f, side.tissue.labels, tkr, CORTEX[hemi], silent=silent)
     ids = np.nonzero(cortex)[0]
     write_label(
         folder / "label" / f"{hemi}.cortex.label", ids, white[ids], np.zeros(len(ids)), folder.name

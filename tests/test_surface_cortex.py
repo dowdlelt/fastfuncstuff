@@ -39,6 +39,16 @@ def test_small_gaps_are_filled_and_islands_dropped():
     np.testing.assert_array_equal(cortex_vertices(v, f, seg, tkr, CORTEX["lh"]), want)
 
 
+def test_cortex_goes_on_where_there_is_no_label_or_a_wrong_one():
+    v, f, seg, tkr, grid = _hemisphere()
+    want = cortex_vertices(v, f, seg, tkr, CORTEX["lh"])
+    # Two bands around the surface: each cut what lies between it and the gap off as an island.
+    seg[(np.abs(grid[0]) < 1.5) & (seg == 3)] = 0
+    seg[(np.abs(grid[0] + 6) < 1) & (seg == 3)] = 2
+    got = cortex_vertices(v, f, seg, tkr, CORTEX["lh"], silent=(0, 2))
+    np.testing.assert_array_equal(got, want)
+
+
 def test_the_other_hemispheres_label_is_refused():
     v, f, seg, tkr, _ = _hemisphere()
     with pytest.raises(ValueError, match="none of the labels"):
