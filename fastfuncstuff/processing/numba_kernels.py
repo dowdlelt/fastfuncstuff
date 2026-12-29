@@ -3411,48 +3411,79 @@ def separable_resample_cpu(
 
 
 @njit(parallel=True, cache=True)
-def _mrf_half_sweep(data, field, colour, mrf, wz, wy, wx):
+def _mrf_half_sweep(data, field, moved, colour, first, mrf, wz, wy, wx):
     # One colour of the checkerboard: its neighbours are all the other colour, so the
     # in-place write is what spm_mrf.c does and matches the torch path's torch.where.
+    # ``field`` (z, y, x, tissue) and ``moved`` carry a border of zeros, which stands for
+    # the neighbours a voxel at the edge does not have.
+    # A voxel depends on its neighbours alone, so where none moved in the half-sweep just
+    # before, its value stands: most of the volume after a few rounds.
     nt, nz, ny, nx = data.shape
     for k in prange(nz):  # ty: ignore[not-iterable]
         tmp = np.empty(nt, np.float32)
+        z = k + 1
         for j in range(ny):
+            y = j + 1
             for i in range((colour + k + j) & 1, nx, 2):
+                x = i + 1
+                if not first and not (
+                    moved[z - 1, y, x]
+                    | moved[z + 1, y, x]
+                    | moved[z, y - 1, x]
+                    | moved[z, y + 1, x]
+                    | moved[z, y, x - 1]
+                    | moved[z, y, x + 1]
+                ):
+                    moved[z, y, x] = 0
+                    continue
                 s = _F0
                 for t in range(nt):
-                    a = _F0
-                    if k > 0:
-                        a += wz * field[t, k - 1, j, i]
-                    if k < nz - 1:
-                        a += wz * field[t, k + 1, j, i]
-                    if j > 0:
-                        a += wy * field[t, k, j - 1, i]
-                    if j < ny - 1:
-                        a += wy * field[t, k, j + 1, i]
-                    if i > 0:
-                        a += wx * field[t, k, j, i - 1]
-                    if i < nx - 1:
-                        a += wx * field[t, k, j, i + 1]
-                    u = data[t, k, j, i] * math.exp(mrf * (a / np.float32(6.0)))
+                    u = data[t, k, j, i]
+                    if u != _F0:
+                        a = wz * field[z - 1, y, x, t]
+                        a += wz * field[z + 1, y, x, t]
+                        a += wy * field[z, y - 1, x, t]
+                        a += wy * field[z, y + 1, x, t]
+                        a += wx * field[z, y, x - 1, t]
+                        a += wx * field[z, y, x + 1, t]
+                        u = u * math.exp(mrf * (a / np.float32(6.0)))
                     tmp[t] = u
                     s += u
                 s = max(s, np.float32(1e-20))
+                change = np.uint8(0)
                 for t in range(nt):
-                    field[t, k, j, i] = tmp[t] / s
+                    new = tmp[t] / s
+                    if new != field[z, y, x, t]:
+                        field[z, y, x, t] = new
+                        change = np.uint8(1)
+                moved[z, y, x] = change
+
+
+@njit(parallel=True, cache=True)
+def _mrf_tissue_first(field, out):
+    nt, nz, ny, nx = out.shape
+    for k in prange(nz):  # ty: ignore[not-iterable]
+        for t in range(nt):
+            for j in range(ny):
+                for i in range(nx):
+                    out[t, k, j, i] = field[k + 1, j + 1, i + 1, t]
 
 
 def mrf_red_black_cpu(data: Tensor, mrf: float, w: list[float], n_iter: int) -> Tensor:
     """``segment.mrf_cleanup`` on the CPU: ``data`` (tissue, z, y, x) float32, ``w`` the
     (z, y, x) neighbour weights. The state starts at zero, as SPM's does."""
     d = np.ascontiguousarray(data.numpy(), dtype=np.float32)
-    field = np.zeros_like(d)
+    padded = tuple(n + 2 for n in d.shape[1:])
+    field = np.zeros((*padded, d.shape[0]), np.float32)
+    moved = np.zeros(padded, np.uint8)
     wz, wy, wx = (np.float32(v) for v in w)
     with numba_threads():
-        for _ in range(n_iter):
+        for it in range(n_iter):
             for colour in (0, 1):
-                _mrf_half_sweep(d, field, colour, np.float32(mrf), wz, wy, wx)
-    return torch.from_numpy(field)
+                _mrf_half_sweep(d, field, moved, colour, it == 0, np.float32(mrf), wz, wy, wx)
+        out = np.empty_like(d)
+        _mrf_tissue_first(field, out)
+    return torch.from_numpy(out)
 
 
 @njit(inline="always")
