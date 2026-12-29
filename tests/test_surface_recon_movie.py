@@ -5,7 +5,13 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from fastfuncstuff.qc import style
-from fastfuncstuff.surface.recon_movie import Shape, camera, draw_shapes, rotation_between
+from fastfuncstuff.surface.recon_movie import (
+    Shape,
+    camera,
+    draw_shapes,
+    input_caption,
+    rotation_between,
+)
 from fastfuncstuff.surface.reel import Reel, read
 
 
@@ -62,3 +68,25 @@ def test_a_rotation_is_found_again():
     turn = Rotation.from_euler("xyz", [20, -50, 130], degrees=True).as_matrix()
     p = np.random.default_rng(0).normal(size=(50, 3))
     np.testing.assert_allclose(rotation_between(p, p @ turn.T), turn, atol=1e-10)
+
+
+def test_the_movie_says_when_its_first_picture_is_an_average(monkeypatch):
+    """The captions read what ``one_t1`` writes to the log, so both ends are held together."""
+    import nibabel as nib
+    import torch
+
+    from fastfuncstuff.surface import scans
+
+    image = nib.Nifti1Image(np.ones((2, 2, 2), np.float32), np.eye(4))
+    monkeypatch.setattr(scans, "read_scan", lambda path: image)
+    monkeypatch.setattr(scans, "average_t1", lambda t1, device: (image, [0.4, 0.9], 0))
+    monkeypatch.setattr(scans, "clean_t1", lambda *a: image)
+
+    def caption(t1, mp2rage=None):
+        how = scans.one_t1(t1, mp2rage, "tpm.nii", torch.device("cpu"))[1]
+        return input_caption([f"T1: {how}; T2: moved 0.4 mm to fit the T1"])
+
+    assert caption(["a", "b", "c"]) == ("Averaged input", "3 T1s")
+    assert caption(["a"]) == ("Input", "")
+    assert caption([], scans.Mp2rage("uni", "inv1", "inv2")) == ("Input", "UNI × INV2")
+    assert input_caption([]) == ("Input", "")  # one T1 alone: nothing was lined up

@@ -450,6 +450,14 @@ class _Studio:
         return self.log.get(step, (0.0, []))[1]
 
 
+def input_caption(notes: list[str]) -> tuple[str, str]:
+    """Title and note for the scan the run began with; ``notes``: the log's on lining up scans."""
+    how = " ".join(notes)
+    if averaged := re.search(r"T1: (\d+) T1s averaged", how):
+        return "Averaged input", f"{averaged[1]} T1s"
+    return "Input", "UNI × INV2" if "T1: UNI times INV2" in how else ""
+
+
 def _scenes(s: _Studio) -> list[_Scene]:
     hs = list(s.hemis.values())
     out: list[_Scene] = []
@@ -466,15 +474,14 @@ def _scenes(s: _Studio) -> list[_Scene]:
 
         return paint
 
-    out.append(_Scene("scan", "The scan", "as the tool was given it, before any correction", 3.0,
+    out.append(_Scene("input", *input_caption(s.notes("scans lined up")), 3.0,
                       volume(0.12, 0.42, lambda u: 0.0, lambda u: 0.0), (0, lined),
                       beside=sides))  # fmt: skip
     out.append(_Scene("brightness", "Brightness evened",
-                      "the coil's shading is fitted together with the tissue and divided out", 2.6,
+                      "coil shading removed", 2.6,
                       volume(0.42, 0.62, lambda u: _ease(1.2 * u), lambda u: 0.0),
                       (lined, (lined + known) / 2), beside=sides))  # fmt: skip
-    out.append(_Scene("tissue", "Tissue and deep structures",
-                      "white matter, cortex, fluid, deep gray matter, cerebellum and brainstem", 3.0,
+    out.append(_Scene("tissue", "Tissue", "", 3.0,
                       volume(0.62, 0.9, lambda u: 1.0, lambda u: 0.75 * _ease(2 * u)),
                       ((lined + known) / 2, known), beside=sides))  # fmt: skip
 
@@ -496,14 +503,13 @@ def _scenes(s: _Studio) -> list[_Scene]:
         return paint
 
     first = s.notes("first mesh")
-    out.append(_Scene("first mesh", "First mesh of the white matter",
-                      f"{_total(first, 'vertices'):,} vertices and {_total(first, 'handles'):,} "
-                      "handles and holes that no brain has (amber)", 3.2,
+    out.append(_Scene("first mesh", "First mesh",
+                      f"{_total(first, 'vertices'):,} vertices, {_total(first, 'handles'):,} "
+                      "handles (amber)", 3.2,
                       still("first mesh", "handles"), (known, s.when("first mesh"))))  # fmt: skip
     tubes = _total(s.notes("arteries and optic nerve"), "taken off")
-    out.append(_Scene("vessels", "Handles cut; vessels come off",
-                      f"one closed sheet a side now; {tubes} arteries and nerves still hang on it "
-                      "(amber)", 3.0,
+    out.append(_Scene("vessels", "Handles cut",
+                      f"{tubes} arteries and nerves (amber)", 3.0,
                       still("handles", "arteries"), (s.when("first mesh"), s.when("arteries"))))  # fmt: skip
 
     def to_white(u, view):
@@ -513,7 +519,7 @@ def _scenes(s: _Studio) -> list[_Scene]:
 
     points = _total(s.notes("even triangles"), "vertices")
     out.append(_Scene("white", "White surface",
-                      f"{points:,} vertices move to the border of white and gray matter", 3.6,
+                      f"{points:,} vertices", 3.6,
                       to_white, (s.when("arteries"), s.when("white"))))  # fmt: skip
 
     def to_pial(u, view):
@@ -527,8 +533,7 @@ def _scenes(s: _Studio) -> list[_Scene]:
         return s.brain(states, view), s.beside(s.lines([h.white for h in hs], pials))
 
     out.append(_Scene("pial", "Pial surface",
-                      "from there outwards to the fluid; the way it has gone is about the thickness of "
-                      "cortex", 4.4, to_pial, (s.when("white"), s.when("pial")),
+                      "distance from white", 4.4, to_pial, (s.when("white"), s.when("pial")),
                       scale=("0", f"{_THICK_MM:g} mm")))  # fmt: skip
 
     parts = [float(n.split("%")[0]) for n in s.notes("dura off the pial") if "%" in n]
@@ -547,8 +552,7 @@ def _scenes(s: _Studio) -> list[_Scene]:
 
         after = s.when("pial") + s.log.get("dura off the pial", (0.0, []))[0]
         out.append(_Scene("dura", "Out of the dura",
-                          "where the other scans show that it ran into dura or a sinus (amber, "
-                          f"{share:.1f}% of cortex), it is drawn back", 3.8, mend, (s.when("pial"), after)))  # fmt: skip
+                          f"{share:.1f}% of cortex (amber)", 3.8, mend, (s.when("pial"), after)))  # fmt: skip
 
     def blow(u, view):
         e = _ease(1.4 * u - 0.3)  # first parted, so that the halves do not swell into each other
@@ -565,8 +569,7 @@ def _scenes(s: _Studio) -> list[_Scene]:
         return s.brain(states, view, _ease(2.4 * u)), ending
 
     ending = s.beside(s.lines([h.white for h in hs], [h.pial for h in hs]))
-    out.append(_Scene("inflate", "Inflated", "every vertex goes to the middle of its neighbours; "
-                      "sulci stay dark", 3.6, blow,
+    out.append(_Scene("inflate", "Inflated", "sulci dark", 3.6, blow,
                       (s.when("inflated", False), s.when("inflated"))))  # fmt: skip
     done = s.when("inflated") + s.log.get("sphere", (0.0, []))[0]
 
@@ -581,7 +584,7 @@ def _scenes(s: _Studio) -> list[_Scene]:
         states = [(h.home + ball(h, _ease(1.1 * u)), h.faces, h.folds) for h in hs]
         return s.brain(states, view, 1.0), ending
 
-    out.append(_Scene("sphere", "A sphere", "laid out with as little stretching as possible", 2.8,
+    out.append(_Scene("sphere", "Sphere", "", 2.8,
                       unfold, (s.when("inflated"), done)))  # fmt: skip
     ends_at = done
     if all(h.average is not None for h in hs):
@@ -603,7 +606,7 @@ def _scenes(s: _Studio) -> list[_Scene]:
             states.append((h.home + v, h.faces, colour * (1 - _ease(2 * u - 1) * (1 - h.shade))))
         return s.brain(states, view, 1 - _ease(2.2 * u - 1.0)), ending
 
-    out.append(_Scene(last, "And back", "every vertex kept its place in cortex", 3.6, back,
+    out.append(_Scene(last, "Folded back", "", 3.6, back,
                       (total, total)))  # fmt: skip
 
     def finished(u, view):
@@ -611,8 +614,7 @@ def _scenes(s: _Studio) -> list[_Scene]:
         return s.brain(states, view), ending
 
     mm = np.concatenate([h.thickness[h.thickness > 0] for h in hs])
-    out.append(_Scene(last, "Done", f"cortex is {np.median(mm):.2f} mm thick in the middle; "
-                      "yellow the white surface, green the pial", 4.0, finished,
+    out.append(_Scene(last, "Done", f"median thickness {np.median(mm):.2f} mm", 4.0, finished,
                       (total, total)))  # fmt: skip
     return out
 
@@ -645,11 +647,10 @@ def _on_the_average(s: _Studio, begins: float) -> list[_Scene]:
         return s.brain(states, view, 1.0), average(view)
 
     ends = begins + s.log.get("alignment to fsaverage", (0.0, []))[0]
-    names = ("the average brain, left", "the average brain, right")
+    names = ("fsaverage, left", "fsaverage, right")
     if len(hs) == 1:
-        names = ("the average brain", "")
-    out = [_Scene("average", "Lined up with the average brain",
-                  "turned, then warped until its folds lie on those of fsaverage (right)", 4.0,
+        names = ("fsaverage", "")
+    out = [_Scene("average", "Aligned to fsaverage", "", 4.0,
                   align, (begins, ends), beside=names)]  # fmt: skip
     if any(h.regions is None for h in hs):
         return out
@@ -659,8 +660,7 @@ def _on_the_average(s: _Studio, begins: float) -> list[_Scene]:
                   for h in hs]  # fmt: skip
         return s.brain(states, view, 1.0), average(view)
 
-    out.append(_Scene("regions", "Region names from the average brain",
-                      "34 a side, and 74 of a finer atlas", 2.2, colour, (ends, ends),
+    out.append(_Scene("regions", "Regions", "", 2.2, colour, (ends, ends),
                       beside=names))  # fmt: skip
     return out
 
@@ -682,7 +682,7 @@ def _caption(frame: np.ndarray, scenes: list[_Scene], k: int, u: float, table) -
     text((20, 43), scene.note, 13, style.INK2)
     now = scene.clock[0] + min(1.0, u) * (scene.clock[1] - scene.clock[0])
     text((SIZE[0] - 20, 12), f"{int(now) // 60}:{int(now) % 60:02d}", 24, bold=True, anchor="ra")
-    text((SIZE[0] - 20, 43), "into the run", 13, style.INK2, anchor="ra")
+    text((SIZE[0] - 20, 43), "run time", 13, style.INK2, anchor="ra")
     x = SIZE[0] - _GAP - _SIDE[0]
     for m, words in enumerate(scene.beside):
         at = (x + 8, _TOP + 7 + m * (_SIDE[1] + 8))
