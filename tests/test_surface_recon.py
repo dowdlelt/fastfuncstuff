@@ -1,5 +1,7 @@
 """First mesh from labels and brightness, and files that lie where the input scan lies."""
 
+from types import SimpleNamespace
+
 import nibabel as nib
 import nibabel.freesurfer as nfs
 import numpy as np
@@ -21,7 +23,14 @@ from fastfuncstuff.surface.firstmesh import (
     whole_ventricles,
 )
 from fastfuncstuff.surface.handles import edge_table, euler_number
-from fastfuncstuff.surface.recon import as_stored, geometry, step_between
+from fastfuncstuff.surface.recon import (
+    SHOW_DURA,
+    as_stored,
+    geometry,
+    mended_pial,
+    step_between,
+)
+from tests.test_surface_faults import PIAL, WHITE, _ball, _head
 
 SHAPE = (70, 60, 50)
 I, J, K = np.meshgrid(*map(np.arange, SHAPE), indexing="ij")
@@ -242,3 +251,33 @@ def test_distances_in_a_box_are_those_of_the_whole_volume():
     assert (near[whole > 4] > 4).all()
     # Without anything to measure to, scipy measures to a point outside the volume.
     assert np.isinf(_depth_near(np.zeros((5, 5, 5), bool), size, 4.0)).all()
+
+
+def test_scans_must_be_given_and_a_t2_or_inv2_turns_mending_on():
+    with pytest.raises(SystemExit):
+        surffast.parse_args(["-subject", "x"])
+    args = surffast.parse_args(["-uni", "u.nii", "-inv2", "i.nii", "-subject", "x"])
+    assert args.input == [] and args.mend == "auto"
+
+
+def test_the_pial_comes_back_out_of_dura_whatever_the_axes_of_the_scan(tmp_path):
+    # Placed in the frame of the surface files, with the scan and the T2 read from the folder.
+    scan, affine = _head(bright_shell=True)
+    dark, _ = _head(bright_shell=False)
+    (tmp_path / "mri").mkdir()
+    turned = as_stored(nib.Nifti1Image(scan, affine))
+    nib.save(turned, tmp_path / "mri" / "orig.mgz")
+    nib.save(as_stored(nib.Nifti1Image(dark, affine)), tmp_path / "mri" / SHOW_DURA["T2"])
+    out, topo = _ball()
+    far = np.arccos(np.clip(out[:, 2], -1, 1)) * PIAL < 6
+    to_file = turned.header.get_vox2ras_tkr() @ np.linalg.inv(turned.affine)
+    white, pial = (
+        nib.affines.apply_affine(to_file, out * np.broadcast_to(r, len(out))[:, None])
+        for r in (WHITE, PIAL + 2.5 * far)
+    )
+    side = SimpleNamespace(folder=tmp_path, tkr=turned.header.get_vox2ras_tkr())
+    new, moved = mended_pial(side, white, pial, topo.faces, np.ones(len(out), bool))
+    r = np.linalg.norm(nib.affines.apply_affine(np.linalg.inv(to_file), new), axis=1)
+    assert np.median(r[far]) == pytest.approx(PIAL, abs=0.7)
+    np.testing.assert_array_equal(new[moved == 0], pial[moved == 0])
+    assert (moved > 0).mean() < 0.1
