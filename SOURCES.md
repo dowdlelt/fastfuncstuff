@@ -252,6 +252,7 @@ crowns come 0.03-0.05 mm closer, and the surface 25% rougher.
 | What each file holds, its label numbers and value ranges | Read from finished subject folders and FreeSurfer's public colour tables |
 | Whole-brain measures (BrainSeg, SupraTentorial and so on) | Which labels each one adds up was worked out from the tables of four finished folders, whose numbers it gives to the last digit |
 | BrainSegVol and SupraTentorialVol | About 0.8 of FreeSurfer 8's: its label volume also holds some 300 ml of fluid around the brain (24), ours does not. The measures without ventricles leave that fluid out, and agree |
+| Known limits of the volumes, from 11 people against FreeSurfer 8 | Ventricles with choroid plexus 1.1-2.2 times its volume; inferior horns Dice 0.2-0.7; hippocampus Dice 0.5-0.8; amygdala 0.7-0.9 of its volume. Cortex 0.92-1.02, white matter 0.95-0.98 |
 | Voxels inside a surface | `voxelize.py` (winding number) |
 | Region of a voxel | Nearest labelled vertex; white matter up to 5 mm from cortex, the default stated in `mri_aparc2aseg`'s help |
 | Callosum in five parts of equal length along its long axis | Read from finished folders |

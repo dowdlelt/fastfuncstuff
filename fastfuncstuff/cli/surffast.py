@@ -35,6 +35,8 @@ With a T2 or an INV2, the pial surface is taken back out of dura it ran into (-m
 The folder also gets the volumes and tables other programs ask for: ribbon, aseg, aparc+aseg,
 wmparc, talairach.xfm, aseg.stats and more. Only the DKT atlas's regions need FreeSurfer's own
 program; without it they are left out. White matter lesions are not looked for.
+Cortex and white matter volumes came within 8% of FreeSurfer's in 11 people. Use those of the
+ventricles (up to twice as large), hippocampus and amygdala with care.
 """
 ATLAS = "subjects/cvs_avg35_inMNI152/mri/aseg.mgz"
 
