@@ -204,7 +204,7 @@ Tools marked *(beta)* are working but less tested; exploratory ones are named `f
 | `ffs_util_blursurf` | Heat-kernel smoothing along the cortical surface (SurfSmooth HEAT_07): by a FWHM, to a target FWHM, or to a tSNR. |
 | `ffs_util_surfmask` | Vertex mask across runs for surface GLMs (intersection of per-run footprints, minus signal dropout). |
 | `ffs_util_placesurf` | Place the white or pial surface of a hemisphere on a T1, or re-place a patch of a finished one; triangles never cross. |
-| `ffs_surffast` | A T1 (or several), a T1 and a T2, or an MP2RAGE to a FreeSurfer-like folder of white, pial, inflated and spherical surfaces, aligned to fsaverage, in minutes. |
+| `ffs_surffast` | A T1 (or several), a T1 and a T2, or an MP2RAGE to a FreeSurfer-like folder of white, pial, inflated and spherical surfaces, aligned to fsaverage, in minutes. `-qc_plots` draws pages to check them by, `-movie` shows them being made. |
 | `ffs_util_fsmend` | Find where the surfaces of a finished FreeSurfer subject miss the scan, and take the pial surface out of dura in a copy. |
 
 ### Decomposition and dynamics

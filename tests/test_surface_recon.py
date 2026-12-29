@@ -260,6 +260,14 @@ def test_scans_must_be_given_and_a_t2_or_inv2_turns_mending_on():
     assert args.input == [] and args.mend == "auto"
 
 
+def test_pages_can_be_drawn_without_scans_but_a_movie_cannot(tmp_path):
+    assert surffast.parse_args(["-subject", "x", "-qc_plots"]).qc_plots
+    with pytest.raises(SystemExit):
+        surffast.parse_args(["-subject", "x", "-qc_plots", "-movie"])
+    with pytest.raises(SystemExit, match="not there"):
+        surffast.main(["-subject", "x", "-outdir", str(tmp_path), "-qc_plots"])
+
+
 def test_the_pial_comes_back_out_of_dura_whatever_the_axes_of_the_scan(tmp_path):
     # Placed in the frame of the surface files, with the scan and the T2 read from the folder.
     scan, affine = _head(bright_shell=True)

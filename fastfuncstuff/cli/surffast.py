@@ -6,6 +6,8 @@ Usage:
     ffs_surffast -input sub01_T1w.nii.gz -subject sub01 -outdir ~/surfaces
     ffs_surffast -input T1w.nii.gz -t2 T2w.nii.gz -subject sub01
     ffs_surffast -uni UNI.nii.gz -inv1 INV1.nii.gz -inv2 INV2.nii.gz -subject sub01
+    ffs_surffast -input T1w.nii.gz -subject sub01 -qc_plots -movie
+    ffs_surffast -subject sub01 -qc_plots                 (a folder that is there already)
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import time
 from pathlib import Path
 
 from fastfuncstuff.cli_help import FfsArgumentParser, add_device_arg
+from fastfuncstuff.qc.record import add_qc_args
 
 _DESCRIPTION = """\
 Makes the white, pial, inflated and spherical surfaces of both hemispheres, lines them up
@@ -37,6 +40,10 @@ wmparc, talairach.xfm, aseg.stats and more. Only the DKT atlas's regions need Fr
 program; without it they are left out. White matter lesions are not looked for.
 Cortex and white matter volumes came within 8% of FreeSurfer's in 11 people. Use those of the
 ventricles (up to twice as large), hippocampus and amygdala with care.
+
+To check the result, -qc_plots draws pages of it: the surfaces on the scan, thickness, where the
+pial was drawn out of dura, the folds on the average brain, the regions. For a folder that is
+there already, leave the scans out. -movie shows the surfaces of this very run being made.
 """
 ATLAS = "subjects/cvs_avg35_inMNI152/mri/aseg.mgz"
 
@@ -64,11 +71,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("-overwrite", action="store_true",
                    help="Write into a folder that exists; files of the same name are replaced. "
                    "Never one that recon-all made.")  # fmt: skip
+    add_qc_args(p)
+    look = next(g for g in p._action_groups if g.title == "Quality control")
+    look.add_argument("-qc_plots", action="store_true",
+                      help="The same into the folder qc of the subject. Without any scan, for a "
+                      "subject that is there already.")  # fmt: skip
+    look.add_argument("-movie", nargs="?", const="", metavar="FILE",
+                      help="Write a movie of the surfaces being made (.mp4, or a small .gif where "
+                      "there is no ffmpeg). Default: qc/SUBJECT.movie.mp4 in the subject's "
+                      "folder. Takes about a minute more.")  # fmt: skip
     p.add_argument("-quiet", action="store_true", help="Write the log file only.")
     add_device_arg(p)
     args = p.parse_args(argv)
     if not args.input and not args.uni:
-        p.error("give a T1 (-input) or the UNI of an MP2RAGE (-uni)")
+        if args.movie is not None:
+            p.error("-movie shows a run, so it needs the scans")
+        if args.qc is None and not args.qc_plots:
+            p.error("give a T1 (-input) or the UNI of an MP2RAGE (-uni)")
     return args
 
 
@@ -92,6 +111,15 @@ def _files(args) -> tuple[Path, Path, Path | None]:
     return Path(found["tpm"]), Path(found["atlas"]), Path(average) if average else None
 
 
+def _average(args) -> Path | None:
+    """fsaverage's folder, if there is one."""
+    from fastfuncstuff.site_config import configured
+
+    home = configured("freesurfer")
+    path = args.fsaverage or (home and Path(home) / "subjects/fsaverage")
+    return Path(path) if path and not args.no_register and Path(path).exists() else None
+
+
 def _scans(args, tpm: Path, device, log) -> tuple:
     """``(T1, the other scans on its voxels)`` from the files that were given."""
     from fastfuncstuff.io.afni import load_nifti
@@ -112,7 +140,13 @@ def _scans(args, tpm: Path, device, log) -> tuple:
 
 
 def _side(
-    folder: str, hemi: str, device: str, fsaverage: str | None, threads: int, mend: bool
+    folder: str,
+    hemi: str,
+    device: str,
+    fsaverage: str | None,
+    threads: int,
+    mend: bool,
+    film: bool,
 ) -> list[str]:
     """One hemisphere in its own process; returns its log."""
     import torch
@@ -122,12 +156,20 @@ def _side(
     lines: list[str] = []
     torch.set_num_threads(threads)
     average = Path(fsaverage) if fsaverage else None
-    reconstruct_side(Path(folder), hemi, torch.device(device), average, threads, lines.append, mend)
+    where = torch.device(device)
+    reconstruct_side(Path(folder), hemi, where, average, threads, lines.append, mend, film)
     return lines
 
 
 def make_surfaces(
-    folder: Path, hemis, device, fsaverage: Path | None, threads: int, log, mend: bool = False
+    folder: Path,
+    hemis,
+    device,
+    fsaverage: Path | None,
+    threads: int,
+    log,
+    mend: bool = False,
+    film: bool = False,
 ) -> None:
     """All surfaces from the volumes in ``folder``, the sides next to each other."""
     import multiprocessing as mp
@@ -138,16 +180,50 @@ def make_surfaces(
     # Processes, not threads: the mesh steps hold Python's lock. Spawned, because a forked
     # child cannot use the GPU.
     with ProcessPoolExecutor(len(hemis), mp_context=mp.get_context("spawn")) as pool:
-        jobs = [pool.submit(_side, str(folder), h, str(device), average, each, mend) for h in hemis]
+        same = (str(device), average, each, mend, film)
+        jobs = [pool.submit(_side, str(folder), h, *same) for h in hemis]
         for job in jobs:
             for line in job.result():
                 log(line)
 
 
+def _pages(args, folder: Path, fsaverage: Path | None, log) -> None:
+    from fastfuncstuff.surface.recon_figures import write_pages
+
+    begin = time.perf_counter()
+    for where in dict.fromkeys(filter(None, (args.qc, args.qc_plots and folder / "qc"))):
+        rec = write_pages(folder, where, args.qc_label or args.subject, fsaverage)
+        seconds = time.perf_counter() - begin
+        look = ", ".join(rec.flagged())
+        log(f"{'pages to check it by':<28s} {seconds:6.1f} s  {len(rec.figures)} in {where}"
+            + (f"; look at: {look}" if look else ""))  # fmt: skip
+
+
+def _movie(args, folder: Path, hemis, fsaverage: Path | None, threads: int, log) -> None:
+    from fastfuncstuff.surface.recon import reel_path
+    from fastfuncstuff.surface.recon_movie import write
+
+    begin = time.perf_counter()
+    path = Path(args.movie or folder / "qc" / f"{args.subject}.movie.mp4").expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    reels = {h: reel_path(folder, h) for h in hemis}
+    made = write(folder, reels, path, fsaverage, threads)
+    for reel in reels.values():
+        reel.unlink()
+    log(f"{'movie':<28s} {time.perf_counter() - begin:6.1f} s  {made}")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    tpm, atlas, fsaverage = _files(args)
     folder = Path(args.outdir).expanduser() / args.subject
+    if not args.input and not args.uni:
+        if not (folder / "surf").is_dir():
+            raise SystemExit(f"ffs_surffast: {folder} is not there; give scans to make it")
+        if (folder / "scripts" / "recon-all.log").exists() and args.qc_plots:
+            raise SystemExit(f"ffs_surffast: {folder} was made by recon-all; write to -qc DIR")
+        _pages(args, folder, _average(args), print)
+        return 0
+    tpm, atlas, fsaverage = _files(args)
     if (folder / "scripts" / "recon-all.log").exists():
         raise SystemExit(f"ffs_surffast: {folder} was made by recon-all; choose another name")
     if folder.exists() and any(folder.iterdir()) and not args.overwrite:
@@ -178,9 +254,14 @@ def main(argv: list[str] | None = None) -> int:
             torch.cuda.empty_cache()
         hemis = ("lh", "rh") if args.hemi == "both" else (args.hemi,)
         mend = args.mend == "yes" or (args.mend == "auto" and any(n in others for n in SHOW_DURA))
-        make_surfaces(folder, hemis, device, fsaverage, torch.get_num_threads(), log, mend)
+        threads, film = torch.get_num_threads(), args.movie is not None
+        make_surfaces(folder, hemis, device, fsaverage, threads, log, mend, film)
         home = configured("freesurfer")
         complete_folder(folder, hemis, device, fsaverage, Path(home) if home else None, log, t1)
+        if args.qc_plots or args.qc:
+            _pages(args, folder, fsaverage, log)
+        if film:
+            _movie(args, folder, hemis, fsaverage, threads, log)
         log(f"done in {time.perf_counter() - begin:.0f} s on {device} -> {folder}")
     return 0
 

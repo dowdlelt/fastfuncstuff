@@ -44,6 +44,41 @@ def cut(vertices: np.ndarray, faces: np.ndarray, axis: int, at: float) -> np.nda
     return ends[~np.isnan(ends[..., 0])].reshape(-1, 2, 3)
 
 
+@dataclass
+class Window:
+    """A piece of a plane through the scan; up is the head's top, or its front from above."""
+
+    axis: int  # cut across x, y or z ...
+    at: float  # ... here
+    across: int
+    up: int
+    middle: tuple[float, float]
+    mm: float  # per pixel
+    size: tuple[int, int]  # pixels, twice those shown
+
+    @property
+    def corner(self) -> tuple[float, float]:
+        w, h = self.size
+        return self.middle[0] - self.mm * w / 2, self.middle[1] + self.mm * h / 2
+
+    def points(self) -> np.ndarray:
+        (x0, y0), (w, h) = self.corner, self.size
+        p = np.empty((h, w, 3))
+        p[..., self.axis] = self.at
+        p[..., self.across] = x0 + self.mm * (np.arange(w) + 0.5)
+        p[..., self.up] = (y0 - self.mm * (np.arange(h) + 0.5))[:, None]
+        return p
+
+    def lines(self, v: np.ndarray, f: np.ndarray) -> np.ndarray:
+        """``(n, 4)`` pixels: where the surface goes through the plane."""
+        ends = cut(v, f, self.axis, self.at)
+        x0, y0 = self.corner
+        x, y = (ends[..., self.across] - x0) / self.mm, (y0 - ends[..., self.up]) / self.mm
+        out = np.stack([x[:, 0], y[:, 0], x[:, 1], y[:, 1]], 1)
+        wide = np.array([*self.size, *self.size])
+        return out[((out > -20) & (out < wide + 20)).all(1)]
+
+
 def draw_places(
     places: Sequence[Place], scan: np.ndarray, affine: np.ndarray, path: str | Path
 ) -> None:
@@ -100,4 +135,4 @@ def draw_places(
     fig.savefig(path, dpi=70, facecolor="#111")
 
 
-__all__ = ["Place", "cut", "draw_places"]
+__all__ = ["Place", "Window", "cut", "draw_places"]

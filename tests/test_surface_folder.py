@@ -180,3 +180,40 @@ def test_sides_take_turns_where_a_mac_crashes(tmp_path, monkeypatch):
     complete_folder(folder, ("lh", "rh"), torch.device("cpu"), None, None, print)
     assert calls == {"winding_number": 4, "smoothed_start": 2}
     assert most == {"winding_number": 1, "smoothed_start": 1}
+
+
+def test_pages_and_movie_of_one_side_without_an_average(tmp_path):
+    """The least a run can leave behind: no other side, no fsaverage, nothing mended."""
+    import shutil
+
+    import nibabel.freesurfer as nfs
+
+    from fastfuncstuff.surface.recon_figures import write_pages
+    from fastfuncstuff.surface.recon_movie import SIZE, frames
+    from fastfuncstuff.surface.reel import Reel
+
+    folder = tmp_path / "sub"
+    _small_folder(folder, ("lh",))
+    shutil.copy(folder / "mri/nu.mgz", folder / "mri/orig.mgz")
+    surf = folder / "surf"
+    v, f = nfs.read_geometry(str(surf / "lh.white"))
+    pial = nfs.read_geometry(str(surf / "lh.pial"))[0]
+    for name in ("inflated", "sphere"):
+        nfs.write_geometry(str(surf / f"lh.{name}"), v - v.mean(0), f)
+    for name in ("curv", "sulc"):
+        nfs.write_morph_data(str(surf / f"lh.{name}"), (v[:, 0] - v[:, 0].mean()), len(f))
+    ids = "\n".join(f"{i} 0 0 0 0" for i in range(len(v)))
+    (folder / "label/lh.cortex.label").write_text(f"#!ascii\n{len(v)}\n{ids}\n")
+    reel = Reel()
+    for step in ("first mesh", "handles", "arteries", "even"):
+        reel.show(step, v, f)
+    for step, end in (("white", v), ("pial", pial), ("inflated", v - v.mean(0))):
+        for share in (0.5, 1.0):
+            reel.show(step, share * end, f)
+    reel.write(tmp_path / "lh.npz")
+
+    rec = write_pages(folder, tmp_path / "qc")
+    assert [g["check"] for g in rec.figures] == ["volumes", "coronal", "axial", "thickness"]
+    assert all((tmp_path / "qc" / g["file"]).stat().st_size > 10_000 for g in rec.figures)
+    drawn = list(frames(folder, {"lh": tmp_path / "lh.npz"}, threads=2, every=40))
+    assert len(drawn) > 15 and {d.shape for d in drawn} == {(SIZE[1], SIZE[0], 3)}

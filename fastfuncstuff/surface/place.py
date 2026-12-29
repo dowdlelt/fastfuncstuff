@@ -28,6 +28,7 @@ from fastfuncstuff.processing.interp import trilinear_interpolate
 from fastfuncstuff.processing.weight import _gaussian_smooth_3d
 from fastfuncstuff.surface.crossing import CrossingGuard, gap_ahead, uncross
 from fastfuncstuff.surface.mesh import topology_of, vertex_normals
+from fastfuncstuff.surface.reel import Watch
 
 __all__ = [
     "PIAL",
@@ -612,6 +613,7 @@ def place_surface(
     device: torch.device | None = None,
     log=None,
     white: np.ndarray | None = None,
+    watch: Watch | None = None,
 ) -> np.ndarray:
     """Move ``vertices`` (tkregister mm) onto the white or pial border in ``image``.
 
@@ -619,13 +621,16 @@ def place_surface(
     that may not move; ``white``, for a pial surface, holds the white vertices it must stay
     outside of. Held vertices come back exactly as they were given. The mesh keeps its vertices
     and faces. When few vertices are free, as in a repair, only their surroundings are
-    worked on, with the same result.
+    worked on, with the same result. ``watch`` is shown the vertices after every step that
+    moves them all.
     """
     from fastfuncstuff.processing.numba_kernels import numba_threads
 
     if params.kind == "white" and params.room[0] > 0:
         plain = replace(params, room=(0.0, 0.0))
-        out = place_surface(vertices, faces, image, tkr, stats, plain, hold, device, log)
+        out = place_surface(
+            vertices, faces, image, tkr, stats, plain, hold, device, log, None, watch
+        )
         return _make_room(out, faces, image, tkr, stats, params, hold, device, log)
     device = device or torch.device("cpu")
     given = np.asarray(vertices, np.float64)
@@ -635,7 +640,7 @@ def place_surface(
     args = (image, tkr, stats, params, device, log)
     with numba_threads():
         if may.mean() > 0.5:
-            return _place(given, np.asarray(faces, np.int32), may, *args, white)
+            return _place(given, np.asarray(faces, np.int32), may, *args, white, watch)
         # Far enough for a far bank to be seen, and two rings of long triangles beyond.
         reach = 2 * max(r.reach_out for r in params.rounds) + 3.0
         near, sub = _around(given, faces, may, reach)
@@ -691,7 +696,9 @@ def _make_room(x, faces, image, tkr, stats, params, hold, device, log) -> np.nda
     return out
 
 
-def _place(x_np, faces_np, may, image, tkr, stats, params, device, log, white=None) -> np.ndarray:
+def _place(
+    x_np, faces_np, may, image, tkr, stats, params, device, log, white=None, watch=None
+) -> np.ndarray:
     f32 = torch.float32
     x_np = uncross(x_np.astype(np.float32), faces_np, may)
     mesh = _Mesh(faces_np, len(x_np), device)
@@ -792,6 +799,8 @@ def _place(x_np, faces_np, may, image, tkr, stats, params, device, log, white=No
             cut += short
             velocity = torch.as_tensor(new - x_np, dtype=f32, device=device)
             x_np = new
+            if watch is not None:
+                watch(x_np)
             x = torch.as_tensor(x_np, dtype=f32, device=device)
         if log is not None:
             left = float(((goal - x) * mesh.normals(x)).sum(1).abs().median())

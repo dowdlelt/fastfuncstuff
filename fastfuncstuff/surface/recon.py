@@ -15,6 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
+from fastfuncstuff.surface.reel import Reel
+
 Log = Callable[[str], None]
 
 #: Edge length of the final mesh. Placement smooths over counted neighbours, set on meshes
@@ -210,17 +212,26 @@ def reconstruct_side(
     threads: int,
     log: Log,
     mend: bool = False,
+    film: bool = False,
 ) -> None:
     """All surfaces of one hemisphere, from the volumes in ``folder``.
 
-    ``mend`` takes the pial surface back out of dura and sinus it ran into.
+    ``mend`` takes the pial surface back out of dura and sinus it ran into. ``film`` keeps
+    states of the mesh on the way in ``scripts/?h.reel.npz``.
     """
     side = _Side(folder, hemi)
-    start_side(side, threads, log)
-    finish_side(side, device, fsaverage, log, mend)
+    reel = Reel() if film else None
+    start_side(side, threads, log, reel)
+    finish_side(side, device, fsaverage, log, mend, reel)
+    if reel is not None:
+        reel.write(reel_path(folder, hemi))
 
 
-def start_side(side: _Side, threads: int, log: Log) -> None:
+def reel_path(folder: Path, hemi: str) -> Path:
+    return Path(folder) / "scripts" / f"{hemi}.reel.npz"
+
+
+def start_side(side: _Side, threads: int, log: Log, reel: Reel | None = None) -> None:
     """The mesh the surfaces grow from, ``surf/?h.orig``."""
     from fastfuncstuff.surface.firstmesh import first_mesh
     from fastfuncstuff.surface.handles import euler_number, remove_handles, smooth_staircase
@@ -235,16 +246,23 @@ def start_side(side: _Side, threads: int, log: Log) -> None:
     v, f = first_mesh(tissue, hemi, side.tkr, side.size)
     handles = (2 - euler_number(f, len(v))) // 2
     step("first mesh", f"{len(v)} vertices, {handles} handles")
+    if reel is not None:
+        reel.show("first mesh", v, f)
     fixed = remove_handles(v, f, inner, to_voxel, threads=threads)
     step("handles")
     bare = remove_tubes(
         fixed.vertices, fixed.faces, tissue.labels, to_voxel, threads=threads, white=(2, 41)
     )
     step("arteries and optic nerve", f"{len(bare.tubes)} taken off")
+    if reel is not None:
+        reel.show("handles", fixed.vertices, fixed.faces)
+        reel.show("arteries", bare.vertices, bare.faces)
     v = smooth_staircase(bare.vertices, bare.faces, float(side.size.min()))
     v = smoothed_start(v, bare.faces, 3, side.beside(v, bare.faces, SUBCORTICAL + NO_PIAL))
     even = even_triangles(v, bare.faces, edge_mm=EDGE_MM)
     side.save("orig", even.vertices, even.faces)
+    if reel is not None:
+        reel.show("even", even.vertices, even.faces)
     step("even triangles", f"{len(even.vertices)} vertices")
 
 
@@ -273,7 +291,14 @@ def mended_pial(side: _Side, white, pial, faces, cortex) -> tuple[np.ndarray, np
     return pull_in(white, pial, topo, out_by)
 
 
-def finish_side(side: _Side, device, fsaverage: Path | None, log: Log, mend: bool = False) -> None:
+def finish_side(
+    side: _Side,
+    device,
+    fsaverage: Path | None,
+    log: Log,
+    mend: bool = False,
+    reel: Reel | None = None,
+) -> None:
     """Every other surface of one hemisphere, once its ``orig`` is there."""
     import nibabel.freesurfer as nfs
 
@@ -301,7 +326,9 @@ def finish_side(side: _Side, device, fsaverage: Path | None, log: Log, mend: boo
     v, f = np.asarray(v, float), np.asarray(f, np.int64)
     image = even_white(v, f, side.tissue.image, tkr)
     stats = BorderStats.measure(v, f, image, tkr)
-    white = place_surface(v, f, image, tkr, stats, WHITE, side.beside(v, f, SUBCORTICAL), device)
+    near = side.beside(v, f, SUBCORTICAL)
+    watch = reel.watch("white", f) if reel is not None else None
+    white = place_surface(v, f, image, tkr, stats, WHITE, near, device, watch=watch)
     white = smoothed_start(white, f, 3, side.beside(white, f, deep))
     side.save("white", white, f)
     cortex = cortex_vertices(white, f, side.tissue.labels, tkr, CORTEX[hemi])
@@ -313,7 +340,8 @@ def finish_side(side: _Side, device, fsaverage: Path | None, log: Log, mend: boo
     held = side.beside(white, f, deep) | ~cortex
     stats = BorderStats.measure_for_pial(white, f, image, tkr)
     stats.write(side.brightness)
-    pial = place_surface(white, f, image, tkr, stats, PIAL, held, device, white=white)
+    watch = reel.watch("pial", f) if reel is not None else None
+    pial = place_surface(white, f, image, tkr, stats, PIAL, held, device, white=white, watch=watch)
     side.save("pial", pial, f)
     step("pial", f"{surface_faults(pial, f)['crossing']} crossing triangles")
     # Before everything made from the pial: maps, tables, and the alignment, whose distortion is
@@ -332,7 +360,8 @@ def finish_side(side: _Side, device, fsaverage: Path | None, log: Log, mend: boo
             f"{share:.1f}% of cortex, {surface_faults(pial, f)['crossing']} crossing triangles",
         )
 
-    inflated, depth = inflate(white, f)
+    watch = reel.watch("inflated", f) if reel is not None else None
+    inflated, depth = inflate(white, f, watch=watch)
     bend = mean_curvature(white, f)
     side.save("inflated", inflated, f)
     for name, values in (

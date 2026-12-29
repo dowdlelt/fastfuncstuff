@@ -10,6 +10,8 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.spatial import KDTree
 
+from fastfuncstuff.surface.reel import Watch
+
 
 def _normals(x: np.ndarray, faces: np.ndarray) -> np.ndarray:
     """Normals weighted by area, facing out when the triangles do."""
@@ -34,7 +36,7 @@ def _neighbour_mean(faces: np.ndarray, n: int) -> csr_matrix:
 
 
 def inflate(
-    vertices: np.ndarray, faces: np.ndarray, steps: int = 400
+    vertices: np.ndarray, faces: np.ndarray, steps: int = 400, watch: Watch | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
     """The inflated surface, and how deep in a sulcus each vertex lay, in mm.
 
@@ -42,6 +44,7 @@ def inflate(
     travelled along the normal on the way (Fischl, Sereno & Dale 1999, eq. 9): positive in
     sulci, which move out, negative on gyri, mean zero. The inflated surface is scaled
     back to the area of the original, centred on zero, and has the same vertices.
+    ``watch`` is shown every step, which shrinks until then.
     """
     x = np.asarray(vertices, np.float32)
     x = x - x.mean(0)
@@ -54,6 +57,8 @@ def inflate(
         new = np.asarray(mean @ x)
         depth += ((new - x) * normal).sum(1)
         x = new
+        if watch is not None:
+            watch(x)
         if i % 5 == 4:
             normal = _normals(x, f)
     # Scaled at the end only: growing on the way moves every vertex out along its normal,
