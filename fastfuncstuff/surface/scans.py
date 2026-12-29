@@ -13,6 +13,7 @@ not spoiled.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,11 @@ _STAYS = 0.12
 #: Share of border voxel pairs a T2 must have the right way round, gray brighter than white.
 #: Lined up it is 0.96 or more, by chance 0.5.
 _LINED_UP = 0.8
+#: Repeats of one scan with voxels below this, mm, are fitted on averages of 2 x 2 x 2 of them.
+#: Moved by a known amount, a 0.8 mm T1 was found back to 0.08 mm (0.04 on all its voxels) in
+#: 1.5 s instead of 7 to 17. At 1 mm that gave up to 0.13 mm and saves 2 s, and a T2 fitted to a
+#: T1 this way was up to 0.9 mm off.
+_FINE = 0.9
 
 
 def read_scan(path: str | Path) -> nib.Nifti1Image:
@@ -62,6 +68,22 @@ def _onto(base, moving, device, cost, inside=None) -> np.ndarray:
     return fit(*_to_fit(base, device, inside), *_to_fit(moving, device), cost=cost)
 
 
+def _halved(scan: torch.Tensor, header: dict) -> tuple[torch.Tensor, dict]:
+    """Averages of 2 x 2 x 2 voxels, on their own grid."""
+    to_first = np.diag([2.0, 2.0, 2.0, 1.0])
+    to_first[:3, 3] = 0.5
+    small = torch.nn.functional.avg_pool3d(scan[None, None], 2)[0, 0]
+    return small, {"affine": header["affine"] @ to_first}
+
+
+def _repeat_onto(first, other, device) -> np.ndarray:
+    """:func:`_onto` for two scans of one kind, which small voxels only make slower."""
+    scans = [_to_fit(first, device), _to_fit(other, device)]
+    if max(np.linalg.norm(h["affine"][:3, :3], axis=0).max() for _, h in scans) < _FINE:
+        scans = [_halved(*s) for s in scans]
+    return fit(*scans[0], *scans[1], cost="lpa")
+
+
 def _sample(image, to_image: np.ndarray, shape, affine) -> np.ndarray:
     """``image`` at the voxels of another grid; ``to_image`` takes that grid's mm to the image's."""
     m = np.linalg.inv(image.affine) @ to_image @ affine
@@ -75,14 +97,18 @@ def _mean_of(
     images: Sequence, maps: Sequence[np.ndarray], shape, affine, floor: float = 0.0
 ) -> np.ndarray:
     """The images averaged on one grid, each first scaled to the brightness of the first."""
-    first = _sample(images[0], maps[0], shape, affine)
-    if len(images) == 1:
-        return np.maximum(first, floor)
-    head = first > first.mean()
-    total = first.astype(np.float64)
-    for image, to_image in zip(images[1:], maps[1:], strict=True):
-        other = _sample(image, to_image, shape, affine)
-        total += other * (np.median(first[head]) / max(float(np.median(other[head])), 1e-6))
+    # Side by side, scipy uses one core for each; a few at a time, as each holds a whole head.
+    with ThreadPoolExecutor(min(4, len(images))) as pool:
+        sampled = pool.map(
+            lambda x: _sample(x[0], x[1], shape, affine), zip(images, maps, strict=True)
+        )
+        first = next(sampled)
+        if len(images) == 1:
+            return np.maximum(first, floor)
+        head = first > first.mean()
+        total = first.astype(np.float64)
+        for other in sampled:
+            total += other * (np.median(first[head]) / max(float(np.median(other[head])), 1e-6))
     return np.maximum(total / len(images), floor).astype(np.float32)
 
 
@@ -98,7 +124,7 @@ def average_t1(
     at = next(i for i, s in enumerate(size) if s < 1.01 * min(size))
     images.insert(0, images.pop(at))
     first = images[0]
-    maps = [np.eye(4)] + [_onto(first, other, device, "lpa") for other in images[1:]]
+    maps = [np.eye(4)] + [_repeat_onto(first, other, device) for other in images[1:]]
     data = np.asarray(first.dataobj)
     head = apply_affine(first.affine, np.argwhere(data > data.mean())[::997])
     away = [moved_by(m, head) for m in maps[1:]]
@@ -174,7 +200,7 @@ def t2_on_t1(
     """
     images = [read_scan(p) for p in paths]
     to_first, moved = _found(images[0], t1, brain, affine, device, "lpc")
-    maps = [to_first] + [_onto(images[0], x, device, "lpa") @ to_first for x in images[1:]]
+    maps = [to_first] + [_repeat_onto(images[0], x, device) @ to_first for x in images[1:]]
     return _mean_of(images, maps, t1.shape, affine), moved
 
 

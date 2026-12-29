@@ -202,3 +202,35 @@ def test_the_command_writes_scans_that_lie_where_the_t1_did(tmp_path, head):
     back = nib.load(tmp_path / "out" / "a_T1.nii.gz")
     np.testing.assert_allclose(back.affine, tilt, atol=1e-5)
     np.testing.assert_allclose(np.asarray(back.dataobj), t1, atol=1e-3)
+
+
+def test_small_voxels_are_halved_for_repeats_only_and_stay_in_place(tmp_path, monkeypatch, head):
+    _, t1, t2 = head
+    seen = []
+
+    def fit(base, base_header, moving, moving_header, cost):
+        def middle(scan, header):  # of the brightness, in scanner mm
+            x, y, z = np.indices(scan.shape)
+            at = np.stack([z, y, x], -1).reshape(-1, 3)  # the arrays run z, y, x
+            mean = np.average(at, axis=0, weights=scan.numpy().ravel())
+            return header["affine"][:3, :3] @ mean + header["affine"][:3, 3]
+
+        seen.append((tuple(base.shape), middle(base, base_header), middle(moving, moving_header)))
+        return np.eye(4)
+
+    monkeypatch.setattr(scans, "fit", fit)
+    for mm, side in ((0.8, 20), (1.0, 40)):
+        affine = np.diag([mm, mm, mm, 1.0])
+        affine[:3, 3] = -7, 3, 11
+        a, b = (_write(tmp_path, n, t1, affine) for n in "ab")
+        c, d = (_write(tmp_path, n, t2, affine) for n in "cd")
+        seen.clear()
+        average_t1([a, b], CPU)
+        t2_on_t1([c, d], t1, affine, CPU)
+        shapes = [s[0][0] for s in seen]
+        assert shapes == [side, 40, side]  # T1 repeat, T2 on the T1, T2 repeat
+        for _, base, moving in seen:
+            np.testing.assert_allclose(
+                base, affine[:3, :3] @ np.full(3, 19.5) + affine[:3, 3], atol=1e-3
+            )
+            np.testing.assert_allclose(moving, base, atol=1e-3)
