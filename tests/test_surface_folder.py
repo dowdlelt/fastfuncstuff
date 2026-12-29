@@ -88,42 +88,52 @@ def test_measures_follow_their_definitions():
     assert 1.4e6 < MNI305_HEAD < 2.5e6
 
 
-def test_whole_folder_with_one_side_and_no_freesurfer(tmp_path):
+def _small_folder(folder, hemis):
+    """Balls for hemispheres, with just the files the last step reads."""
     import nibabel as nib
     import nibabel.freesurfer as nfs
-    import torch
     from skimage.measure import marching_cubes
 
     from fastfuncstuff.surface.recon import geometry
 
-    shape = (40, 44, 48)
-    affine = np.array([[-1.0, 0, 0, 20], [0, 0, 1, -24], [0, -1, 0, 22], [0, 0, 0, 1]])
+    shape = (74, 44, 48)
+    affine = np.array([[-1.0, 0, 0, 37], [0, 0, 1, -24], [0, -1, 0, 22], [0, 0, 0, 1]])
     image = nib.MGHImage(np.full(shape, 90, np.float32), affine)
-    folder = tmp_path / "sub"
     for sub in ("mri", "surf", "label", "scripts"):
         (folder / sub).mkdir(parents=True)
-    centre = (20, 22, 24)
-    labels = np.where(_ball(shape, centre, 15), 3, 0)
-    labels[_ball(shape, centre, 6)] = 2
+    tkr = image.header.get_vox2ras_tkr()
+    labels = np.zeros(shape, np.int32)
+    centres = {"rh": (20, 22, 24), "lh": (53, 22, 24)}
+    for h in hemis:
+        cortex, white = {"lh": (3, 2), "rh": (42, 41)}[h]
+        labels[_ball(shape, centres[h], 15)] = cortex
+        labels[_ball(shape, centres[h], 6)] = white
+        off = np.indices(shape) - np.reshape(centres[h], (3, 1, 1, 1))
+        v, f = marching_cubes(10 - np.sqrt((off**2).sum(0)), 0)[:2]
+        v = v @ tkr[:3, :3].T + tkr[:3, 3]
+        middle = v.mean(0)
+        a, b, c = (v[f] - middle).transpose(1, 0, 2)
+        if np.einsum("ij,ij->i", a, np.cross(b, c)).sum() < 0:
+            f = f[:, ::-1]
+        for name, scale in (("white", 1.0), ("pial", 1.3)):
+            path = str(folder / f"surf/{h}.{name}")
+            nfs.write_geometry(path, middle + scale * (v - middle), f, "", geometry(image.header))
+        for name in ("area", "volume", "thickness"):
+            path = str(folder / f"surf/{h}.{name}")
+            nfs.write_morph_data(path, np.ones(len(v), np.float32), len(f))
     nib.save(image, folder / "mri/nu.mgz")
     nib.save(image, folder / "mri/brainmask.mgz")
-    nib.save(nib.MGHImage(labels.astype(np.int32), affine), folder / "mri/aseg.presurf.mgz")
-    tkr = image.header.get_vox2ras_tkr()
-    distance = np.sqrt(((np.indices(shape) - np.reshape(centre, (3, 1, 1, 1))) ** 2).sum(0))
-    v, f = marching_cubes(10 - distance, 0)[:2]
-    v = v @ tkr[:3, :3].T + tkr[:3, 3]
-    middle = v.mean(0)
-    a, b, c = (v[f] - middle).transpose(1, 0, 2)
-    if np.einsum("ij,ij->i", a, np.cross(b, c)).sum() < 0:
-        f = f[:, ::-1]
-    for name, scale in (("white", 1.0), ("pial", 1.3)):
-        path = str(folder / f"surf/lh.{name}")
-        nfs.write_geometry(path, middle + scale * (v - middle), f, "", geometry(image.header))
-    for name in ("area", "volume", "thickness"):
-        nfs.write_morph_data(str(folder / f"surf/lh.{name}"), np.ones(len(v), np.float32), len(f))
+    nib.save(nib.MGHImage(labels, affine), folder / "mri/aseg.presurf.mgz")
+    return image
 
-    said = []
-    complete_folder(folder, ("lh",), torch.device("cpu"), None, None, said.append, scan=image)
+
+def test_whole_folder_with_one_side_and_no_freesurfer(tmp_path):
+    import nibabel as nib
+    import torch
+
+    folder = tmp_path / "sub"
+    image = _small_folder(folder, ("lh",))
+    complete_folder(folder, ("lh",), torch.device("cpu"), None, None, print, scan=image)
 
     aseg = np.asarray(nib.load(folder / "mri/aseg.mgz").dataobj)
     assert (aseg == 2).sum() == pytest.approx(4 / 3 * np.pi * 10**3, rel=0.03)
@@ -133,3 +143,40 @@ def test_whole_folder_with_one_side_and_no_freesurfer(tmp_path):
         assert (folder / name).exists(), name
     assert not (folder / "mri/transforms/talairach.xfm").exists()  # nothing to line up with
     assert not (folder / "mri/rh.ribbon.mgz").exists()
+
+
+def test_sides_take_turns_where_a_mac_crashes(tmp_path, monkeypatch):
+    """Metal and Numba's workqueue layer both end the program when two threads enter them."""
+    import threading
+    import time
+
+    import torch
+
+    from fastfuncstuff.surface import place, voxelize
+
+    inside, most, calls, lock = {}, {}, {}, threading.Lock()
+
+    def watched(module, name):
+        real = getattr(module, name)
+
+        def run(*args, **kwargs):
+            with lock:
+                calls[name] = calls.get(name, 0) + 1
+                inside[name] = inside.get(name, 0) + 1
+                most[name] = max(most.get(name, 0), inside[name])
+            time.sleep(0.1)
+            try:
+                return real(*args, **kwargs)
+            finally:
+                with lock:
+                    inside[name] -= 1
+
+        monkeypatch.setattr(module, name, run)
+
+    watched(voxelize, "winding_number")
+    watched(place, "smoothed_start")
+    folder = tmp_path / "sub"
+    _small_folder(folder, ("lh", "rh"))
+    complete_folder(folder, ("lh", "rh"), torch.device("cpu"), None, None, print)
+    assert calls == {"winding_number": 4, "smoothed_start": 2}
+    assert most == {"winding_number": 1, "smoothed_start": 1}

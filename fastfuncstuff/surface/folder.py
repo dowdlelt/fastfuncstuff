@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -44,6 +45,9 @@ LATERAL_VENTRICLES = (4, 5, 31, 43, 44, 63)
 ALL_FLUID = (*LATERAL_VENTRICLES, 14, 15, 24, 72)
 DEEP_GRAY = (9, 10, 11, 12, 13, 17, 18, 26, 28, 48, 49, 50, 51, 52, 53, 54, 58, 60)
 CEREBELLAR_CORTEX = (8, 47)
+#: Moves without crossings run in compiled threads of their own. Numba's only thread layer on
+#: a Mac stops the program when two of ours enter it at once.
+_ONE_AT_A_TIME = threading.Lock()
 #: mm^3. Head size is this over the determinant of the transform to MNI305 space
 #: (Buckner et al. 2004); every finished folder's table and transform multiply to it.
 MNI305_HEAD = 1948106.0
@@ -271,7 +275,9 @@ class _Side:
     def write_smooth(self) -> None:
         from fastfuncstuff.surface.place import smoothed_start
 
-        self._save("smoothwm", smoothed_start(self.white, self.faces, 3))
+        with _ONE_AT_A_TIME:
+            smooth = smoothed_start(self.white, self.faces, 3)
+        self._save("smoothwm", smooth)
 
     def write_surfaces(self) -> None:
         """The surfaces and maps other programs expect beside the main ones."""
@@ -426,7 +432,8 @@ def complete_folder(
         presurf = np.asarray(nib.load(mri / "aseg.presurf.mgz").dataobj)  # ty: ignore
         tkr = orig.header.get_vox2ras_tkr()
         sides = [_Side(folder, h, tkr, shape, device) for h in hemis]
-        list(pool.map(_Side.load, sides))
+        for side in sides:  # in turn: two threads in Metal end in a crash inside torch
+            side.load()
         smooth = [pool.submit(s.write_smooth) for s in sides]
 
         def dkt_regions(side, ready):
