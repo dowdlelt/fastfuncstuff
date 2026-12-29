@@ -43,7 +43,9 @@ ventricles (up to twice as large), hippocampus and amygdala with care.
 
 To check the result, -qc_plots draws pages of it: the surfaces on the scan, thickness, where the
 pial was drawn out of dura, the folds on the average brain, the regions. For a folder that is
-there already, leave the scans out. -movie shows the surfaces of this very run being made.
+there already, leave the scans out; a folder of FreeSurfer's own works too, with -qc DIR, and
+with one DIR for both the pages lie next to each other. -movie shows the surfaces of this very
+run being made.
 """
 ATLAS = "subjects/cvs_avg35_inMNI152/mri/aseg.mgz"
 
