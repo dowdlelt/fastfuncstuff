@@ -570,3 +570,34 @@ def test_evening_leaves_an_even_image_alone():
     image, tkr = _ball()
     v, f = _sphere(12.0)
     np.testing.assert_allclose(even_white(v, f, image, tkr), image, rtol=0.01)
+
+
+def test_plain_loops_match_the_tensor_version():
+    """The CPU loops for the neighbour mean and the bend, against what a GPU runs."""
+    from fastfuncstuff.surface.place import _Mesh
+
+    v, f = _sphere(5.0, 3)[:2]
+    # One vertex without a face: it has no mean, and must not stop the others.
+    x = torch.as_tensor(np.r_[v, [[9.0, 9.0, 9.0]]], dtype=torch.float32)
+    x = x + 0.05 * torch.randn(x.shape, generator=torch.Generator().manual_seed(0))
+    mesh = _Mesh(f, len(x), torch.device("cpu"))
+    assert mesh.loops
+    n = mesh.normals(x)
+    got = [mesh.mean(x), mesh.mean(x[:, 0]), mesh.bend(x, n)]
+    mesh.loops = False
+    want = [mesh.mean(x), mesh.mean(x[:, 0]), mesh.bend(x, n)]
+    for a, b in zip(got, want, strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-5, equal_nan=True)
+    assert torch.isfinite(got[0][:-1]).all()
+
+
+def test_topology_is_kept_only_for_the_same_faces():
+    from fastfuncstuff.surface.mesh import topology_of
+
+    f = np.array([[0, 1, 2], [0, 2, 3]])
+    first = topology_of(f)
+    assert topology_of(f.astype(np.int32)) is first
+    assert topology_of(f, 6).n_vertices == 6
+    assert topology_of(f).n_vertices == 4
+    f[1] = [1, 2, 3]  # changed in place by its owner
+    assert (topology_of(f).faces == f).all()

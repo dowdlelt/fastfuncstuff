@@ -20,13 +20,14 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
+from numba import njit, prange
 from torch import Tensor
 
 from fastfuncstuff.memory import estimate_chunk_size
 from fastfuncstuff.processing.interp import trilinear_interpolate
 from fastfuncstuff.processing.weight import _gaussian_smooth_3d
 from fastfuncstuff.surface.crossing import CrossingGuard, gap_ahead, uncross
-from fastfuncstuff.surface.mesh import MeshTopology, vertex_normals
+from fastfuncstuff.surface.mesh import topology_of, vertex_normals
 
 __all__ = [
     "PIAL",
@@ -108,7 +109,7 @@ class BorderStats:
 
         x = np.asarray(vertices, np.float64)
         x = smoothed_start(x, faces, 5, np.ones(len(x), bool))
-        normals = vertex_normals(x, MeshTopology.from_faces(faces))
+        normals = vertex_normals(x, topology_of(faces))
         inv = np.linalg.inv(tkr)
 
         def read(depths):
@@ -152,7 +153,7 @@ def even_white(vertices, faces, image, tkr, reach: float = 10.0, passes: int = 2
     image = np.asarray(image, np.float32)
     x = np.asarray(vertices, np.float64)
     x = smoothed_start(x, faces, 5, np.ones(len(x), bool))
-    normals = vertex_normals(x, MeshTopology.from_faces(faces))
+    normals = vertex_normals(x, topology_of(faces))
     inv = np.linalg.inv(tkr)
     p = np.concatenate([x + t * normals for t in WHITE_AT]) @ inv[:3, :3].T + inv[:3, 3]
     p = p[((p >= 0) & (p <= np.array(image.shape) - 1)).all(1)]
@@ -257,11 +258,42 @@ PIAL = PlaceParams(
 _STEP = 0.1  # mm between samples along a normal
 
 
+@njit(cache=True, parallel=True)
+def _ring_mean(x, ring, count, out):
+    for i in prange(len(ring)):  # ty: ignore[not-iterable]  # numba prange
+        for c in range(x.shape[1]):
+            total = np.float32(0)
+            for k in range(count[i]):
+                total += x[ring[i, k], c]
+            # A vertex cut off from its neighbours, as at the rim of a repair, has no mean.
+            out[i, c] = total / np.float32(count[i]) if count[i] else np.float32(np.nan)
+
+
+@njit(cache=True, parallel=True)
+def _patch_bend(x, n, patch, weight, out):
+    for i in prange(len(patch)):  # ty: ignore[not-iterable]  # numba prange
+        s0 = s1 = s2 = t0 = t1 = np.float32(0)
+        for k in range(patch.shape[1]):
+            if weight[i, k] == 0:
+                continue
+            j = patch[i, k]
+            a, b, c = x[j, 0] - x[i, 0], x[j, 1] - x[i, 1], x[j, 2] - x[i, 2]
+            h = a * n[i, 0] + b * n[i, 1] + c * n[i, 2]
+            r2 = a * a + b * b + c * c - h * h
+            s0 += np.float32(1)
+            s1 += r2
+            s2 += r2 * r2
+            t0 += h
+            t1 += h * r2
+        det = s0 * s2 - s1 * s1
+        out[i] = (t0 * s2 - t1 * s1) / det if det > 1e-6 else t0 / max(s0, np.float32(1))
+
+
 class _Mesh:
     """The neighbour tables the forces need, padded, on the device."""
 
     def __init__(self, faces: np.ndarray, n: int, device: torch.device, second: int = 24):
-        adj = MeshTopology.from_faces(faces, n).adjacency().astype(np.float32).tocsr()
+        adj = topology_of(faces, n).adjacency().astype(np.float32).tocsr()
         adj.data[:] = 1
         two = (adj @ adj + adj).tocsr()
         two.setdiag(0)
@@ -270,6 +302,11 @@ class _Mesh:
         self.n = n
         self.ring, self.ring_w = self._pad(adj, None, device)
         self.patch, self.patch_w = self._pad(two, second, device)
+        # On the CPU one plain loop is several times faster than gathering whole tables.
+        self.loops = device.type == "cpu"
+        if self.loops:
+            self._ring, self._count = self.ring.numpy(), np.diff(adj.indptr)
+            self._patch, self._patch_w = self.patch.numpy(), self.patch_w.numpy()
 
     @staticmethod
     def _pad(a, cap, device):
@@ -287,6 +324,11 @@ class _Mesh:
 
     def mean(self, x: Tensor) -> Tensor:
         """Mean over the direct neighbours of a (V,) or (V, 3) field."""
+        if self.loops and x.dtype == torch.float32:
+            out = torch.empty_like(x, memory_format=torch.contiguous_format)
+            field = x.contiguous().numpy().reshape(self.n, -1)
+            _ring_mean(field, self._ring, self._count, out.numpy().reshape(self.n, -1))
+            return out
         w = self.ring_w if x.ndim == 1 else self.ring_w[..., None]
         return (x[self.ring] * w).sum(1) / self.ring_w.sum(1).reshape(-1, *[1] * (x.ndim - 1))
 
@@ -305,6 +347,11 @@ class _Mesh:
         centre vertex left out; c is where a surface of the patch's curvature passes the
         vertex. A sphere gives zero, so this does not shrink a gyrus as a spring does.
         """
+        if self.loops and x.dtype == torch.float32:
+            out = torch.empty(self.n, dtype=x.dtype)
+            at, normal = x.contiguous().numpy(), n.contiguous().numpy()
+            _patch_bend(at, normal, self._patch, self._patch_w, out.numpy())
+            return out
         d = x[self.patch] - x[:, None]
         h = (d * n[:, None]).sum(-1)
         r2 = (d * d).sum(-1) - h * h
@@ -322,7 +369,7 @@ def average_with_neighbours(vertices: np.ndarray, faces: np.ndarray, times: int)
     import scipy.sparse as sp
 
     n = len(vertices)
-    a = MeshTopology.from_faces(faces, n).adjacency().astype(np.float64)
+    a = topology_of(faces, n).adjacency().astype(np.float64)
     a.data[:] = 1
     a = a + sp.identity(n)
     w = sp.diags(1 / np.asarray(a.sum(1)).ravel()) @ a
@@ -378,7 +425,7 @@ def held_near_subcortex(
     """(V,) bool: vertices with one of ``structures`` within ``depth`` mm outwards."""
     from scipy.ndimage import map_coordinates
 
-    n = vertex_normals(vertices, MeshTopology.from_faces(faces, len(vertices)))
+    n = vertex_normals(vertices, topology_of(faces, len(vertices)))
     inv = np.linalg.inv(tkr)
     mask = np.isin(np.asarray(seg).astype(np.int32), structures).astype(np.uint8)
     held = np.zeros(len(vertices), bool)
@@ -602,7 +649,7 @@ def _make_room(x, faces, image, tkr, stats, params, hold, device, log) -> np.nda
     """
     from scipy.ndimage import map_coordinates
 
-    mesh = MeshTopology.from_faces(faces, len(x))
+    mesh = topology_of(faces, len(x))
     n = vertex_normals(x, mesh)
     inv = np.linalg.inv(tkr)
     dark = stats.gray_mean - params.pial_level * stats.gray_std

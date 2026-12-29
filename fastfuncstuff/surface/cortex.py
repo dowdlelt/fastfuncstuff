@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from fastfuncstuff.surface.mesh import MeshTopology, vertex_areas, vertex_normals
+from fastfuncstuff.surface.mesh import topology_of, vertex_areas, vertex_normals
 
 __all__ = ["CORTEX", "HIPPOCAMPUS_AMYGDALA", "cortex_vertices"]
 
@@ -31,7 +31,7 @@ def cortex_vertices(
     from scipy.sparse.csgraph import connected_components
 
     x = np.asarray(white, np.float64)
-    topo = MeshTopology.from_faces(faces, len(x))
+    topo = topology_of(faces, len(x))
     inv = np.linalg.inv(tkr)
     p = (x + depth * vertex_normals(x, topo)) @ inv[:3, :3].T + inv[:3, 3]
     mask = np.isin(np.asarray(seg).astype(np.int32), structures).astype(np.float32)
