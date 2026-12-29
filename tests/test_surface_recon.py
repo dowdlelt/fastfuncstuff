@@ -281,3 +281,24 @@ def test_the_pial_comes_back_out_of_dura_whatever_the_axes_of_the_scan(tmp_path)
     assert np.median(r[far]) == pytest.approx(PIAL, abs=0.7)
     np.testing.assert_array_equal(new[moved == 0], pial[moved == 0])
     assert (moved > 0).mean() < 0.1
+
+
+def test_the_inferior_horn_is_the_ventricle_beside_the_front_of_the_hippocampus():
+    from fastfuncstuff.surface.firstmesh import name_inferior_horns
+
+    labels = np.zeros((20, 40, 40), int)  # right, front, up; 1 mm
+    labels[8:12, 10:30, 5:9] = 17  # hippocampus, its back end at 10
+    labels[8:12, 10:30, 25:30] = 10  # thalamus
+    labels[8:12, 6:30, 9:11] = 4  # fluid on the hippocampus, on past its back end
+    labels[8:12, 6:30, 23:25] = 4  # fluid under the thalamus
+    want = labels.copy()
+    want[8:12, 16:30, 9:11] = 5
+    assert (name_inferior_horns(labels, np.eye(4)) == want).all()
+    # The same brain stored left, down, front, as the tool has it.
+    affine = np.array([[-1.0, 0, 0, 19], [0, 0, 1, 0], [0, -1, 0, 39], [0, 0, 0, 1]])
+    turn = lambda x: x[::-1, :, ::-1].transpose(0, 2, 1)  # noqa: E731
+    assert (name_inferior_horns(turn(labels), affine) == turn(want)).all()
+    # Without the structures beside it nothing can be told apart.
+    assert (
+        name_inferior_horns(np.where(labels == 10, 0, labels), np.eye(4))[labels == 4] == 4
+    ).all()

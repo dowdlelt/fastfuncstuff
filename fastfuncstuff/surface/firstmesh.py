@@ -9,7 +9,7 @@ of the insula and the occipital lobe, where the prior says gray.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy import ndimage as ndi
@@ -93,7 +93,8 @@ def segment_t1(
         torch.as_tensor(atlas.transpose(2, 1, 0).copy(), device=device),
         at_affine, tpm_affine, fit, tuple(vol.shape), box=out["box"],
     )  # fmt: skip
-    return measure_tissue(image, tissue, labels.cpu().numpy().transpose(2, 1, 0), size)
+    found = measure_tissue(image, tissue, labels.cpu().numpy().transpose(2, 1, 0), size)
+    return replace(found, labels=name_inferior_horns(found.labels, np.asarray(affine)))
 
 
 def evened(image: np.ndarray, sure: np.ndarray, voxel_mm, reach_mm: float = 10.0) -> np.ndarray:
@@ -225,6 +226,35 @@ def whole_ventricles(
     )
     left, new, inside = left[tuple(nearest)], new[box], out[box]
     inside[new & left], inside[new & ~left] = VENTRICLES[0], VENTRICLES[2]
+    return out
+
+
+def name_inferior_horns(labels: np.ndarray, affine: np.ndarray) -> np.ndarray:
+    """The labels with the lateral ventricle called its inferior horn in the temporal lobe.
+
+    The average brain hardly has one. The horn is what lies nearer to hippocampus or
+    amygdala than to thalamus or caudate, from 5 mm ahead of the hippocampus's back end.
+    """
+    from scipy.spatial import KDTree
+
+    out = labels.copy()
+    ids = np.flatnonzero(labels)  # most of the volume is empty
+    kind = labels.ravel()[ids]
+    for lateral, horn, hippocampus, amygdala, thalamus, caudate in (
+        (4, 5, 17, 18, 10, 11),
+        (43, 44, 53, 54, 49, 50),
+    ):
+        fluid, back, temporal, deep = (
+            np.stack(np.unravel_index(ids[np.isin(kind, k)], labels.shape), axis=1)
+            for k in ((lateral, horn), hippocampus, (hippocampus, amygdala), (thalamus, caudate))
+        )
+        if min(len(fluid), len(back), len(deep)) == 0:
+            continue
+        mm = [x @ affine[:3, :3].T + affine[:3, 3] for x in (fluid, back, temporal, deep)]
+        there = mm[0][:, 1] > mm[1][:, 1].min() + 5
+        near, far = (KDTree(x).query(mm[0][there])[0] for x in mm[2:])
+        there[there] = near < far
+        out[tuple(fluid.T)] = np.where(there, horn, lateral)
     return out
 
 
