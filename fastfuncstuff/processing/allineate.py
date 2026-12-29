@@ -32,7 +32,7 @@ from torch import Tensor
 
 from fastfuncstuff import policy_linalg as plinalg
 from fastfuncstuff.memory import compute_registration_candidate_batch_size, empty_device_cache
-from fastfuncstuff.utils import cpu_if_mps, widest_float_dtype
+from fastfuncstuff.utils import cpu_if_mps, deterministic_scatter, widest_float_dtype
 
 from . import cost_hist
 from .affine import (
@@ -455,19 +455,8 @@ def _recording_movie(recorder, device: torch.device):
 _pivot: ContextVar[tuple[Tensor, Tensor] | None] = ContextVar("_ffs_allineate_pivot", default=None)
 
 
-def _set_deterministic(on: bool, warn_only: bool) -> None:
-    """``torch.use_deterministic_algorithms`` for eager kernels only. torch's own also sets a
-    flag of its compiler's, importing the compiler (900 modules, 0.8 s a process) to do so;
-    nothing under :func:`_deterministic_scatter` compiles."""
-    if "torch._inductor.config" in sys.modules:
-        torch.use_deterministic_algorithms(on, warn_only=warn_only)
-    else:
-        torch._C._set_deterministic_algorithms(on, warn_only=warn_only)
-
-
-@contextmanager
-def _deterministic_scatter():
-    """Deterministic CUDA scatters for one alignment, then the caller's setting back.
+def _deterministic(fn):
+    """``fn`` run under :func:`deterministic_scatter`.
 
     The blok sums and joint histograms are index_add_ deposits, whose float atomics sum
     in a different order every run. Near-tied coarse candidates then trade places and
@@ -475,30 +464,10 @@ def _deterministic_scatter():
     run to run (12-07), while the CPU repeated bit for bit. Only the choices are wrapped
     (the start and the coarse search): there the deterministic index_add measured no
     slower, while over the refinement it made lpc+ZZ 1.5x slower, for differences inside
-    one basin. grid_sample's backward has no deterministic CUDA kernel; it warns and did
-    not move the result."""
-    import warnings
-
-    was, warn_only = (
-        torch.are_deterministic_algorithms_enabled(),
-        torch.is_deterministic_algorithms_warn_only_enabled(),
-    )
-    _set_deterministic(True, True)
-    try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore", message=".*does not have a deterministic implementation"
-            )
-            yield
-    finally:
-        _set_deterministic(was, warn_only)
-
-
-def _deterministic(fn):
-    """``fn`` run under :func:`_deterministic_scatter`."""
+    one basin. grid_sample's backward did not move the result."""
 
     def run(*args, **kwargs):
-        with _deterministic_scatter():
+        with deterministic_scatter():
             return fn(*args, **kwargs)
 
     return run
@@ -5389,7 +5358,7 @@ def _align(
     cmass_final = setup.cmass_matrix
     if full_to_work is not None:
         cmass_final = cmass_final @ full_to_work
-    with _deterministic_scatter():
+    with deterministic_scatter():
         setup, config, other_start = _header_or_cmass_start(
             setup, base, base_header, source_native, source_header, config, device, verb,
             force_cross_grid=full_to_work is not None,

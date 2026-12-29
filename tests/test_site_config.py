@@ -61,12 +61,13 @@ def test_order_is_environment_then_file_then_search(machine, monkeypatch):
     assert sc.source("matlab") == ("/not/there/matlab", "environment")
 
 
-def test_tedana_is_found_in_an_environment_of_its_own(machine):
-    _exe(machine / "env/envs/movies/bin/tedana")
-    own = _exe(machine / "env/envs/py312_tedana/bin/tedana")
-    assert sc.source("tedana") == (own, "search")
-    on_path = _exe(machine / "bin/tedana")
-    assert sc.get("tedana") == on_path
+@pytest.mark.parametrize("tool", ["tedana", "autoflatten"])
+def test_a_python_tool_is_found_in_an_environment_of_its_own(machine, tool):
+    _exe(machine / f"env/envs/movies/bin/{tool}")
+    own = _exe(machine / f"env/envs/py312_{tool}/bin/{tool}")
+    assert sc.source(tool) == (own, "search")
+    on_path = _exe(machine / f"bin/{tool}")
+    assert sc.get(tool) == on_path
 
 
 def test_a_configured_fireants_is_the_one_used(machine):

@@ -57,26 +57,17 @@ _step = spinner  # stage announcements are just the shared spinner
 
 
 def _dither_step(header_info, mode: str) -> float:
-    """Quantisation step to dither an integer-stored image by (SPM's ``scrand``).
+    """``mode`` is ``auto`` (SPM's rule, :func:`presurf.quantisation_step`), ``off`` or a step."""
+    from fastfuncstuff.processing.presurf import quantisation_step
 
-    ``spm_preproc8.m:212-217`` takes ``V.pinfo(1)`` — the NIfTI scaling slope — for
-    integer datatypes and 0 otherwise, then adds uniform noise of one step to the sampled
-    intensities. An int16 image has its intensities on a lattice of that slope, and a
-    Gaussian will happily collapse onto one of those spikes, leaving the bias field an
-    aliasing pattern to chase. ``mode`` is ``auto`` (SPM's rule), ``off``, or a literal step.
-    """
     if mode == "off":
         return 0.0
     if mode != "auto":
         return float(mode)
     try:
-        hdr = header_info["header"]
-        if np.issubdtype(np.dtype(hdr.get_data_dtype()), np.integer):
-            slope, _ = hdr.get_slope_inter()
-            return float(slope) if slope else 1.0
+        return quantisation_step(header_info["header"])
     except Exception:  # odd/absent header — dithering is a refinement, not a requirement
         return 0.0
-    return 0.0
 
 
 def _strip_ext(prefix: str) -> str:

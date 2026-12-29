@@ -214,10 +214,9 @@ def _torch_at_least(minimum: tuple[int, int]) -> bool:
 # CPU-float32 time over MPS time, so "12000x slower" means MPS took that much
 # longer. Re-run scripts/bench_mps_policy.py after a torch upgrade.
 _MPS_CPU_OPS: dict[str, str] = {
-    # Unmeasured, routed off Metal conservatively: torch's CSR @ dense coverage on
-    # MPS is patchy across releases, and the surface fold is one small product a
-    # frame. Re-measure with scripts/bench_mps_policy.py before moving it.
-    "sparse_csr_mm": "unmeasured: CSR @ dense support on Metal not verified (surface fold)",
+    # A sparse CSR tensor cannot be made on Metal at all: "Could not run
+    # 'new_compressed_tensor' from the 'mps:0' device" (ffs_surffast, sphere alignment).
+    "sparse_csr_mm": "unmeasured: cannot be made on Metal at all (surface fold, sphere smoothing)",
     # 2.14's Jacobi QR is a catastrophe at the tall-skinny shapes every nuisance
     # projector in this codebase uses. Not a typo: a (2000,300) QR takes over
     # nine minutes on Metal against 5.8 ms on the CPU.
@@ -2091,3 +2090,38 @@ def quantiles(v: torch.Tensor, qs: tuple[float, ...] | list[float]) -> list[floa
         raise ValueError("quantiles of an empty tensor")
     idx = torch.tensor([min(n - 1, max(0, int(round(q * (n - 1))))) for q in qs], device=s.device)
     return s[idx].tolist()
+
+
+def _set_deterministic(on: bool, warn_only: bool) -> None:
+    """``torch.use_deterministic_algorithms`` for eager kernels only. torch's own also sets a
+    flag of its compiler's, importing the compiler (900 modules, 0.8 s a process) to do so;
+    nothing under :func:`deterministic_scatter` compiles."""
+    import sys
+
+    if "torch._inductor.config" in sys.modules:
+        torch.use_deterministic_algorithms(on, warn_only=warn_only)
+    else:
+        torch._C._set_deterministic_algorithms(on, warn_only=warn_only)
+
+
+@contextlib.contextmanager
+def deterministic_scatter():
+    """Scatters that add in the same order every run, then the caller's setting back.
+
+    ``index_add_`` on CUDA, and ``index_put_`` with accumulation (what indexing does on the
+    way back) on both CUDA and the CPU, add floats from many threads in whatever order they
+    arrive. An operation without a repeatable kernel, as ``grid_sample``'s backward on CUDA,
+    runs as it always does."""
+    was, warn_only = (
+        torch.are_deterministic_algorithms_enabled(),
+        torch.is_deterministic_algorithms_warn_only_enabled(),
+    )
+    _set_deterministic(True, True)
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message=".*does not have a deterministic implementation"
+            )
+            yield
+    finally:
+        _set_deterministic(was, warn_only)

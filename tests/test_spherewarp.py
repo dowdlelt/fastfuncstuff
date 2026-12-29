@@ -29,6 +29,19 @@ def test_locate_finds_the_containing_face_at_every_level():
         assert _inside_score(p, v[fs[lv][face]]).min() > -1e-12
 
 
+def test_locating_through_the_table_agrees_with_the_descent():
+    ico = icosphere(6)
+    p = _random_dirs(200000, seed=2)
+    # Middles of cube faces, edges and corners too, where the table's cells meet.
+    ends = torch.cartesian_prod(*[torch.tensor([-1.0, 0.0, 1.0], dtype=torch.float64)] * 3)
+    p = torch.cat([p, ends[ends.abs().sum(1) > 0] + 1e-9])
+    v, fs = ico.tensors(CPU, torch.float64)
+    for lv in (3, 4, 6):
+        table, down = ico.locate(p, lv), ico._descend(p, lv)
+        one, two = (_inside_score(p, v[fs[lv][f]]) for f in (table, down))
+        assert (one - two).abs().max() < 1e-12
+
+
 def test_sampling_vertex_positions_reproduces_the_point():
     ico = icosphere(4)
     p = _random_dirs(5000, seed=1)
@@ -72,6 +85,23 @@ def _smooth_field(level, n_blobs=12, seed=0, width=0.05):
 
 
 @pytest.mark.slow  # 27s
+def test_strain_terms_agree_with_the_distortion_and_count_flips():
+    g = torch.Generator().manual_seed(0)
+    out = torch.tensor([[0.0, 0.0, 1.0]], dtype=torch.float64).expand(500, 3)
+    ref = torch.tensor([[0.0, 0, 1], [1, 0, 1], [0, 1, 1]], dtype=torch.float64).expand(500, 3, 3)
+    ref = ref + 0.1 * torch.randn(500, 3, 3, generator=g, dtype=torch.float64)
+    new = ref + 0.1 * torch.randn(500, 3, 3, generator=g, dtype=torch.float64)
+    area = torch.ones(500, dtype=torch.float64)
+    rest = sw._at_rest(ref, out)
+    energy, fold, flips = sw._strain_terms(rest, new, area, out)
+    j, r = sw.triangle_distortion(ref, new)
+    assert energy.item() == pytest.approx(sw.strain_energy(j, r + 1 / r).mean().item(), rel=1e-9)
+    assert fold.item() == 0 and flips.item() == 0
+    new[:7] = new[:7, [0, 2, 1]]
+    _, fold, flips = sw._strain_terms(rest, new, area, out)
+    assert flips.item() == 7 and fold.item() > 0
+
+
 def test_register_recovers_a_known_smooth_warp():
     """A smooth ~5 degree warp applied to a synthetic map is found again."""
     gl = 5
@@ -103,6 +133,29 @@ def test_register_recovers_a_known_smooth_warp():
     roundtrip = sw._compose(ico, torch.as_tensor(res.inverse), torch.as_tensor(res.forward), gl)
     assert torch.arccos((roundtrip * x).sum(1).clamp(-1, 1)).max() < 0.05 * moved.max()
     assert res.history[-1]["flipped"] == 0
+
+
+def test_register_gives_the_same_warp_whatever_the_threads():
+    """Torch's threads add gradients up in the order they arrive, and the fit makes much of
+    the rounding: two runs of one command once gave regions of different size."""
+    gl = 6
+    t = _smooth_field(gl, n_blobs=100, width=0.01)[:, None]
+    m = _smooth_field(gl, n_blobs=100, width=0.01, seed=1)[:, None]
+    tmpl = sw.TemplateData(names=["a"], mean=t, grid_level=gl)
+    mov = sw.MovingData(names=["a"], data=m, grid_level=gl)
+    levels = (sw.Level(control=4, fwhm=4.0, iters=6, strain=0.01),)
+    before = torch.get_num_threads()
+    warps = []
+    try:
+        for threads in (4, 4, 3):  # the subject here is the threads, so not the usual one
+            torch.set_num_threads(threads)
+            res = sw.register(tmpl, mov, levels, device=CPU, verbose=False)
+            warps.append(res.forward)
+    finally:
+        torch.set_num_threads(before)
+    np.testing.assert_array_equal(warps[0], warps[1])
+    np.testing.assert_array_equal(warps[0], warps[2])
+    assert not torch.are_deterministic_algorithms_enabled()  # the caller's setting is back
 
 
 _ATLAS = os.path.expandvars(

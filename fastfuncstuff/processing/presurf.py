@@ -157,6 +157,21 @@ def warped_brain_prior(
     return out[0] if out.ndim == 4 else out
 
 
+def quantisation_step(header) -> float:
+    """Step to dither an integer-stored image by (SPM's ``scrand``); 0 for floating point.
+
+    ``spm_preproc8.m:212-217`` takes ``V.pinfo(1)``, the scaling slope, for integer
+    datatypes and adds uniform noise of one step to the sampled intensities. They lie on a
+    lattice otherwise, and a Gaussian will happily collapse onto one of its spikes, leaving
+    the bias field an aliasing pattern to chase: an 8-bit T1 lost a third of its white
+    surface that way.
+    """
+    if not np.issubdtype(np.dtype(header.get_data_dtype()), np.integer):
+        return 0.0
+    slope = header.get_slope_inter()[0]
+    return float(slope) if slope else 1.0
+
+
 def segment_image(
     volume: Tensor,
     subj_affine: Tensor,
@@ -166,9 +181,11 @@ def segment_image(
     bg_high: Tensor,
     *,
     affreg: str = "mni",
+    brain_only: bool = False,
     dither: float = 0.0,
     mrf: float = 1.0,
     cleanup: int = 1,
+    look_in: Tensor | None = None,
     device: torch.device | str = "cpu",
     verbose: bool = True,
     **fit_kwargs,
@@ -177,9 +194,10 @@ def segment_image(
 
     ``fit_kwargs`` go to :func:`segment.fit_segment` (``ngaus``, ``biasreg``, ``reg``,
     ``samp``, …). Returns ``(fit, out)`` — ``out`` from :func:`segment.segment_apply`
-    (``posteriors``, ``corrected``, ``bias``).
+    (``posteriors``, ``corrected``, ``bias``). With ``look_in`` (bool, on the TPM's grid)
+    tissue is written only in the box around it, which ``out["box"]`` then holds.
     """
-    from .segment import fit_segment, segment_apply
+    from .segment import box_in_input, fit_segment, segment_apply
     from .segment_affine import affine_to_tpm
 
     world = np.eye(4)
@@ -195,6 +213,7 @@ def segment_image(
             fwhm=float(fit_kwargs.get("fwhm", 0.0)),
             regtype=affreg,
             dither=dither,
+            brain_only=brain_only,
             verbose=verbose,
         )
     fit = fit_segment(
@@ -210,8 +229,55 @@ def segment_image(
         verbose=verbose,
         **fit_kwargs,
     )
+    size = (int(volume.shape[-3]), int(volume.shape[-2]), int(volume.shape[-1]))
+    box = None if look_in is None else box_in_input(look_in, fit, size)
     out = segment_apply(
         volume, log_prior, bg_low, bg_high, fit, mrf=mrf, cleanup=cleanup,
-        device=device, verbose=verbose,
+        box=box, device=device, verbose=verbose,
     )  # fmt: skip
+    if box is not None:
+        out["box"] = box
     return fit, out
+
+
+#: presurfer's settings for ``ffs_segment``'s fit.
+SEGMENT_SETTINGS = dict(
+    ngaus=[2, 2, 2, 3, 4, 2],
+    biasreg=0.001,
+    biasfwhm=30.0,
+    reg=(0.0, 0.001, 0.5, 0.05, 0.2),
+    samp=2.0,
+)
+
+
+def inv2_without_coil(inv2: Tensor, affine, tpm: str, device: torch.device | str) -> Tensor:
+    """INV2 with the receive coil's brightness taken out, from a light segmentation of it.
+
+    Only the smooth field is wanted. So this is presurfer's segmentation with a sample every
+    3 mm instead of 2, the template aligned but not warped, and no tissue written: a fifth of
+    the time for a field 1-2% different, and smoothly so, which is nothing to a caller who
+    evens the T1 again. ``ffs_util_presurf`` keeps presurfer's own. The segmentation is
+    float64, so on Metal it runs on the CPU.
+    """
+    from ..utils import linalg_device
+    from .segment import bias_field, fit_segment, load_tpm
+    from .segment_affine import affine_to_tpm
+
+    where = linalg_device(torch.device(device))
+    log_prior, tpm_affine, bg_low, bg_high, _ = load_tpm(
+        str(tpm), add_background="no", device=where, verbose=False
+    )
+    if log_prior.shape[0] != len(SEGMENT_SETTINGS["ngaus"]):
+        raise ValueError(f"{tpm} has {log_prior.shape[0]} tissue classes, not SPM's 6")
+    dither = 1.0 if bool((inv2 == inv2.round()).all()) else 0.0
+    volume, to_world = inv2.to(where), np.asarray(affine, dtype=np.float64)
+    world = affine_to_tpm(
+        volume, to_world, log_prior, tpm_affine.cpu().numpy(), bg_low, bg_high, dither=dither
+    )
+    fit = fit_segment(
+        volume, torch.as_tensor(to_world, device=where), log_prior, tpm_affine, bg_low, bg_high,
+        torch.as_tensor(world, dtype=torch.float64, device=where), dither=dither, device=where,
+        verbose=False, **(SEGMENT_SETTINGS | {"samp": 3.0, "fit_warp": False}),
+    )  # fmt: skip
+    field = bias_field(fit, (volume.shape[0], volume.shape[1], volume.shape[2]))[0]
+    return (volume * field).to(torch.float32)

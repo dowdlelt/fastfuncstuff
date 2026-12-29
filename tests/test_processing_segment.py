@@ -17,6 +17,7 @@ from fastfuncstuff.processing.segment import (
     dct_basis,
     embed_in_full,
     eval_log_bias,
+    eval_log_bias_lattice,
     fit_segment,
     fudge_factor,
     gmm_moments,
@@ -25,6 +26,23 @@ from fastfuncstuff.processing.segment import (
     update_tissue_weights,
     warp_penalty,
 )
+
+
+def test_log_bias_on_a_lattice_matches_the_sum_per_sample():
+    # Unequal sizes on every axis, so that a mixed-up axis cannot pass.
+    gen = torch.Generator().manual_seed(0)
+    (nx, ny, nz), (kx, ky, kz) = (7, 9, 11), (3, 4, 5)
+    coef = torch.randn((2, kx, ky, kz), generator=gen, dtype=torch.float64)
+    x, y, z = (torch.arange(n, dtype=torch.float64) for n in (nx, ny, nz))
+    lattice = eval_log_bias_lattice(
+        coef, dct_basis(x + 1, nx, kx), dct_basis(y + 1, ny, ky), dct_basis(z + 1, nz, kz)
+    )
+    zz, yy, xx = (g.reshape(-1) for g in torch.meshgrid(z, y, x, indexing="ij"))
+    bases = dct_basis(xx + 1, nx, kx), dct_basis(yy + 1, ny, ky), dct_basis(zz + 1, nz, kz)
+    for channel in range(2):
+        torch.testing.assert_close(
+            lattice[channel].reshape(-1), eval_log_bias(coef[channel], *bases)
+        )
 
 
 def _fit_gmm(corrected, prior, means, covs, mix, tissue_of, *, iters=60):
@@ -1713,3 +1731,70 @@ def test_brain_mask_from_tissues_keeps_one_filled_brain():
     assert bool(m[hole].all()), "interior hole not filled"
     assert not bool(m[island].any()), "island outside the brain kept"
     assert int(m.sum()) == int(ball.sum())
+
+
+def test_dct_precond_is_the_same_by_fft_and_by_matrix(monkeypatch):
+    """Grid lengths with a large prime take the matrix route; both must be one operator."""
+    from fastfuncstuff.processing import segment as seg
+
+    torch.manual_seed(0)
+    shape = (7, 11, 9)
+    r = torch.randn(*shape, 3, dtype=torch.float64)
+    out = []
+    for max_prime in (61, 2):
+        monkeypatch.setattr(seg, "_DCT_FFT_MAX_PRIME", max_prime)
+        apply = seg._dct_precond(
+            (0.0, 0.0, 0.1, 0.01, 0.04),
+            (3.0, 2.5, 3.5),
+            shape,
+            torch.tensor([0.01, 0.02, 0.03], dtype=torch.float64),
+            device=torch.device("cpu"),
+            dtype=torch.float64,
+        )
+        out.append(apply(r))
+    torch.testing.assert_close(out[0], out[1], rtol=1e-10, atol=1e-10)
+    assert [seg._largest_prime_factor(n) for n in (1, 2, 64, 67, 82)] == [1, 2, 2, 67, 41]
+
+
+def test_growing_in_a_box_matches_the_whole_volume():
+    """The box must follow growth, shrink after erosion and keep the volume's own edges."""
+    from fastfuncstuff.processing.segment import _grow_through, _smooth3
+
+    kernel = torch.tensor([0.3, 0.4, 0.3])
+    g = torch.Generator().manual_seed(1)
+    mass = torch.rand(20, 24, 22, generator=g) * 0.5 + 0.5
+    mass[:, 14:16] = 0.0  # a wall the growth may not cross
+    blob = torch.zeros_like(mass)
+    blob[0:5, 3:9, 8:14] = 1.0  # touches the edge of the volume
+    blob[18, 20, 20] = 1.0  # a lone voxel the erosion removes
+    thresholds = [0.6] * 2 + [0.15] * 10
+    for seed in (blob, torch.zeros_like(blob)):
+        want = seed
+        for th in thresholds:
+            want = _smooth3((want > th).float() * mass, kernel)
+        assert torch.equal(_grow_through(seed, mass, kernel, thresholds), want)
+    assert (_grow_through(blob, mass, kernel, thresholds) > 0.15).sum() > (blob > 0).sum()
+
+
+def test_labels_in_one_pass_match_the_largest_share_of_each():
+    """One pass must give what resampling every label's own mask and an argmax give."""
+    from fastfuncstuff.processing.segment import cast_labels_to_input, cast_template_to_input
+
+    g = torch.Generator().manual_seed(3)
+    labels = torch.randint(0, 4, (5, 6, 7), generator=g, dtype=torch.int32) * 10
+    labels[1:3] = 20  # a stretch where all eight nodes agree
+    shape = (9, 10, 11)
+    fit = {
+        "sk": (2, 2, 2),
+        "twarp": torch.randn(5, 5, 6, 3, generator=g, dtype=torch.float64) * 0.5,
+        "vox2vox": torch.eye(4, dtype=torch.float64),
+    }
+    source = torch.diag(torch.tensor([1.3, 1.4, 1.5, 1.0], dtype=torch.float64))
+    source[:3, 3] = torch.tensor([0.4, 0.3, 0.6])  # some voxels fall outside on both sides
+    eye = torch.eye(4, dtype=torch.float64)
+    values = labels.unique()
+    shares = cast_template_to_input(
+        torch.stack([(labels == v).to(torch.float64) for v in values]), source, eye, fit, shape
+    )
+    got = cast_labels_to_input(labels, source, eye, fit, shape, chunk=97)
+    assert torch.equal(got, values[shares.argmax(dim=0)])

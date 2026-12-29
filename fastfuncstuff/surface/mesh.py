@@ -92,6 +92,30 @@ class MeshTopology:
         return out
 
 
+_last_topology: MeshTopology | None = None
+
+
+def topology_of(faces: np.ndarray, n_vertices: int | None = None) -> MeshTopology:
+    """:meth:`MeshTopology.from_faces`, kept for the next call with the same faces.
+
+    For steps that take plain arrays and each need the topology of the one mesh they all
+    work on. Shared, so read it only.
+    """
+    global _last_topology
+    faces = np.asarray(faces)
+    last = _last_topology
+    if (
+        last is None
+        or (n_vertices is not None and last.n_vertices != n_vertices)
+        or not np.array_equal(last.faces, faces)
+        or (n_vertices is None and last.n_vertices != int(faces.max()) + 1)
+    ):
+        # A copy: the caller may change its own array later.
+        last = MeshTopology.from_faces(np.array(faces, np.int64, order="C"), n_vertices)
+        _last_topology = last
+    return last
+
+
 def _rings(topo: MeshTopology, ids: np.ndarray, rings: int):
     """Rows ``ids`` of the ``rings``-ring neighbourhood (self excluded), 0/1 CSR."""
     adj = topo.adjacency()

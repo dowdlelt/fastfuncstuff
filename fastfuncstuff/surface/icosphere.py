@@ -20,6 +20,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
+import torch
+
+from fastfuncstuff.utils import linalg_device
 
 __all__ = ["Icosphere", "icosphere", "mean_spacing_mm"]
 
@@ -71,6 +74,18 @@ def _subdivide(v: np.ndarray, f: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.concatenate([v, mid]), child
 
 
+def _cell(points, size: int):
+    """Cell of a cube map, ``size`` cells a side, that each direction falls in."""
+    import torch
+
+    axis = points.abs().argmax(dim=1, keepdim=True)
+    main = points.gather(1, axis)
+    u = points.gather(1, (axis + 1) % 3) / main.abs()
+    v = points.gather(1, (axis + 2) % 3) / main.abs()
+    at = ((torch.cat([v, u], 1) + 1) * (size / 2)).long().clamp(0, size - 1)
+    return ((2 * axis[:, 0] + (main[:, 0] < 0)) * size + at[:, 0]) * size + at[:, 1]
+
+
 @dataclass
 class Icosphere:
     """Unit icosphere of ``level`` subdivisions with every coarser level's faces.
@@ -106,7 +121,8 @@ class Icosphere:
         return self._torch[key]
 
     def edge_normals(self, device, dtype=None):
-        """Per level, (F, 3, 3): each face's three great-circle plane normals (cached).
+        """Per level, (F, 3, 3): each face's three great-circle plane normals (cached),
+        the one opposite each corner in the corners' order.
 
         A direction is inside a face when its dot product with all three is >= 0, so
         the descent costs three dot products per candidate instead of three crosses.
@@ -122,9 +138,9 @@ class Icosphere:
                 c = v64[torch.as_tensor(f)]
                 n = torch.stack(
                     [
-                        torch.cross(c[:, 0], c[:, 1], dim=-1),
                         torch.cross(c[:, 1], c[:, 2], dim=-1),
                         torch.cross(c[:, 2], c[:, 0], dim=-1),
+                        torch.cross(c[:, 0], c[:, 1], dim=-1),
                     ],
                     1,
                 )
@@ -142,6 +158,52 @@ class Icosphere:
         import torch
 
         lv = self.level if level is None else level
+        if lv < 3:
+            return self._descend(points, lv)
+        with torch.no_grad():
+            p = points.detach()
+            size, face_at, beside = self._map(p.device, lv)
+            cand = beside[face_at[_cell(p, size)]]  # (N, 13)
+            normals = self.edge_normals(p.device, p.dtype)[lv]
+            s = torch.einsum("nd,njkd->njk", p, normals[cand]).amin(-1)
+            return cand.gather(1, s.argmax(dim=1, keepdim=True))[:, 0]
+
+    def _map(self, device, level: int):
+        """A cube map of the sphere: cells a side, the face at each cell's middle, and the
+        13 faces that share a corner with each face, itself included (cached).
+
+        A cell reaches less far from its middle than a face is high, so a point in it lies
+        in one of those 13. That saves the descent through all levels for every point.
+        """
+        import torch
+
+        key = ("map", str(device), level)
+        if key not in self._torch:
+            size = 3 * 2**level
+            at = (torch.arange(size, device=device, dtype=torch.float32) + 0.5) * 2 / size - 1
+            v, u = torch.meshgrid(at, at, indexing="ij")
+            one = torch.ones_like(u)
+            sides = [
+                torch.stack([x if a == axis else (u if a == (axis + 1) % 3 else v)
+                             for a in range(3)], -1).reshape(-1, 3)
+                for axis in range(3) for x in (one, -one)
+            ]  # fmt: skip
+            face_at = self._descend(torch.cat(sides), level)
+            f = np.asarray(self.faces[level])
+            order = np.argsort(f.ravel(), kind="stable") // 3
+            count = np.bincount(f.ravel())
+            first = np.cumsum(count) - count
+            slot = np.minimum(np.arange(6), count[:, None] - 1)  # 12 corners have five faces
+            near = np.sort(order[first[:, None] + slot][f].reshape(len(f), 18), axis=1)
+            again = np.concatenate([np.zeros((len(f), 1), bool), near[:, 1:] == near[:, :-1]], 1)
+            near = np.take_along_axis(near, np.argsort(again, axis=1, kind="stable"), 1)[:, :13]
+            self._torch[key] = (size, face_at, torch.as_tensor(near, device=device))
+        return self._torch[key]
+
+    def _descend(self, points, lv: int):
+        """:meth:`locate` from the 20 faces of level 0 down."""
+        import torch
+
         with torch.no_grad():
             p = points.detach()
             normals = self.edge_normals(p.device, p.dtype)
@@ -157,13 +219,10 @@ class Icosphere:
     def barycentric(self, points, face, level: int | None = None):
         """Radial-projection weights (N, 3) of ``points`` in ``face``; differentiable."""
         lv = self.level if level is None else level
-        v, fs = self.tensors(points.device, points.dtype)
-        tri = fs[lv][face]
-        a, b, c = v[tri[:, 0]], v[tri[:, 1]], v[tri[:, 2]]
-        w0 = _det(points, b, c)
-        w1 = _det(a, points, c)
-        w2 = _det(a, b, points)
-        w = __import__("torch").stack([w0, w1, w2], dim=1)
+        # A corner's weight is det(point, the other two corners).
+        w = torch.einsum(
+            "nd,nkd->nk", points, self.edge_normals(points.device, points.dtype)[lv][face]
+        )
         # No clamp at zero: located points are inside to rounding, and a clamp kills
         # the gradient of a point sitting exactly on a vertex -- which is every grid
         # point of an identity warp, so registration would never start moving.
@@ -185,14 +244,13 @@ class Icosphere:
         ``(values[idx] * w[..., None]).sum(1)`` upsamples; a gather is cheaper than a
         sparse product on a GPU and differentiable the same way.
         """
-        import torch
-
         fine = self.level if fine is None else fine
-        v, fs = self.tensors(device or "cpu", torch.float64)
+        device = torch.device(device or "cpu")
+        v, fs = self.tensors(linalg_device(device), torch.float64)
         pts = v[: self.n_vertices(fine)]
         face = self.locate(pts, coarse)
         w = self.barycentric(pts, face, coarse)
-        return fs[coarse][face], w.to(torch.float32)
+        return fs[coarse][face].to(device), w.to(torch.float32).to(device)
 
     def upsample_matrix(self, coarse: int, fine: int | None = None, device=None):
         """Sparse (V_fine, V_coarse) barycentric interpolation from ``coarse`` to ``fine``."""
@@ -210,10 +268,6 @@ class Icosphere:
             idx, w.reshape(-1).to(torch.float32), (len(pts), self.n_vertices(coarse))
         )
         return mat.coalesce()
-
-
-def _det(a, b, c):
-    return (a * __import__("torch").cross(b, c, dim=-1)).sum(-1)
 
 
 def _inside_score(p, corners):

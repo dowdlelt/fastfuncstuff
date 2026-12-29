@@ -155,3 +155,18 @@ def test_util_presurf_cli_denoise_reg(tmp_path):
     assert rc == 0
     for name in ("UNIreg", "UNIreg_stripped", "inv2_denoised", "stripmask", "brainmask"):
         assert (tmp_path / "o" / f"s_{name}.nii.gz").exists(), name
+
+
+def test_bias_field_is_the_one_the_tissue_is_written_with():
+    from fastfuncstuff.processing.segment import bias_field, dct_basis, eval_log_bias
+
+    shape, orders = (5, 6, 7), (2, 3, 4)  # z, y, x and the field's terms along x, y, z
+    coef = torch.randn(1, *orders, generator=torch.Generator().manual_seed(0))
+    got = bias_field({"coef": coef, "bias_shape": orders}, shape)
+    z, y, x = torch.meshgrid(*(torch.arange(n) for n in shape), indexing="ij")
+    at = [
+        dct_basis(c.reshape(-1).double() + 1, n, k)
+        for c, n, k in zip((x, y, z), shape[::-1], orders, strict=True)
+    ]
+    want = eval_log_bias(coef[0].double(), *at).exp().reshape(shape)
+    torch.testing.assert_close(got[0], want)
